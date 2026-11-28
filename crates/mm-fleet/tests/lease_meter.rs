@@ -4,7 +4,9 @@ use std::sync::OnceLock;
 
 use chrono::{DateTime, Duration, Utc};
 use mm_db::metering_db::PgMeteringDb;
+use mm_db::wallet_db::PgWalletDb;
 use mm_fleet::lease_meter::sweep_relay_hours;
+use mm_fleet::rating::rate_pending;
 use sqlx::PgPool;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -37,6 +39,7 @@ async fn wipe(pool: &PgPool) {
         "mm_rate_card",
         "mm_broadcaster_wallet",
         "mm_relay_usage_samples",
+        "mm_fleet_desired",
         "mm_fleet_nodes",
         "mm_streams",
         "mm_rooms",
@@ -93,6 +96,39 @@ async fn fanout_node(pool: &PgPool, id: &str, kind: &str, started: DateTime<Utc>
     .execute(pool)
     .await
     .expect("node");
+}
+
+/// Make `id` (already a node row) a relay of the shared pool: an autoscale desired row
+/// the operator pays for, its funding copied onto the node row as the runner does.
+async fn pool_relay(pool: &PgPool, id: &str) {
+    sqlx::query(
+        "INSERT INTO mm_fleet_desired
+             (mm_node_id, flavor, ownership, region, size, destroy_deadline, funding,
+              purpose, created_by, lease_source, lease_request_id)
+         VALUES ($1, 'fanout', 'rented', 'fsn1', 'planned', now() + interval '1 hour',
+                 'operator', 'broadcast', 'media-path', 'autoscale', gen_random_uuid())",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .expect("desired");
+    sqlx::query("UPDATE mm_fleet_nodes SET funding = 'operator' WHERE mm_node_id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("node funding");
+}
+
+async fn rate_card(pool: &PgPool, version: i32, unit: &str, price: i64) {
+    sqlx::query(
+        "INSERT INTO mm_rate_card (version, currency, unit, price_minor) VALUES ($1, 'usd', $2, $3)",
+    )
+    .bind(version)
+    .bind(unit)
+    .bind(price)
+    .execute(pool)
+    .await
+    .expect("rate card");
 }
 
 async fn mark_gone(pool: &PgPool, id: &str, gone_at: DateTime<Utc>) {
@@ -309,4 +345,88 @@ pg_test!(a_quiet_relay_still_bills_the_house_for_the_period, pool, {
     assert_eq!(r[0].1, 1000, "hetzner is hour-quantized: the whole hour to the house");
     assert_eq!(r[0].3, "bc-idle-fanout-0", "no broadcast at all: the node id stands in");
     assert_eq!(r[0].4, "house");
+});
+
+// A relay of the shared pool (autoscale, operator-funded) is charged like any other
+// relay: each period is split between the streams it served by their share of the
+// samples, a stream with an account pays its share from its wallet, and the share
+// of a stream without one falls on the house. The operator funds the machine; the
+// streams still pay for what they drew from it.
+pg_test!(a_pool_relay_is_charged_to_the_streams_it_served_by_share, pool, {
+    stream(&pool, "a", "@alice:example.org").await;
+    stream(&pool, "b", "@bob:example.org").await; // @bob has no account
+    let wallets = PgWalletDb::new(pool.clone());
+    wallets.create_wallet("@alice:example.org", "usd", 0).await.expect("wallet");
+    wallets
+        .deposit("@alice:example.org", "usd", 1000, "dep-alice")
+        .await
+        .expect("deposit");
+
+    let now = Utc::now();
+    let started = now - Duration::minutes(61);
+    fanout_node(&pool, "lease-0000-0", "hetzner", started).await;
+    pool_relay(&pool, "lease-0000-0").await;
+    for minute in [10, 20, 30] {
+        let at = started + Duration::minutes(minute);
+        sample(&pool, "lease-0000-0", "a", at, 3).await;
+        sample(&pool, "lease-0000-0", "b", at, 1).await;
+    }
+
+    let meter = PgMeteringDb::new(pool.clone());
+    let s = sweep_relay_hours(&pool, &meter, now).await;
+    assert_eq!(s.events_written, 2, "{:?}", s.errors);
+
+    let r = rows(&pool, "lease-0000-0").await;
+    assert_eq!(r.len(), 2, "one row per stream for the first hour: {r:?}");
+    let a = r.iter().find(|row| row.3 == "a").expect("a row for stream a");
+    let b = r.iter().find(|row| row.3 == "b").expect("a row for stream b");
+    // (unit, quantity_milli, payer, broadcast_id, user_id)
+    assert_eq!(
+        (a.0.as_str(), a.1, a.2.as_str(), a.4.as_str()),
+        ("relay_hour", 750, "wallet", "@alice:example.org"),
+        "three samples in four: @alice's wallet pays 750 thousandths"
+    );
+    assert_eq!(
+        (b.0.as_str(), b.1, b.2.as_str(), b.4.as_str()),
+        ("relay_hour", 250, "house", "house"),
+        "@bob has no account: his 250 thousandths fall on the house"
+    );
+
+    let rated = |broadcast: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT rated_at IS NOT NULL FROM mm_usage_events
+                  WHERE mm_node_id = 'lease-0000-0' AND broadcast_id = $1",
+            )
+            .bind(broadcast)
+            .fetch_one(&pool)
+            .await
+            .expect("rated_at")
+        }
+    };
+    assert!(!rated("a").await, "@alice's share waits for rating");
+    assert!(rated("b").await, "the house share is written already rated");
+
+    rate_card(&pool, 1, "relay_hour", 400).await;
+    let r = rate_pending(&meter, &wallets, 100, now).await.expect("rate");
+    assert_eq!(r.rated, 1);
+    assert_eq!(r.charged_minor, 300, "750 thousandths of an hour at 400");
+    let balance = wallets
+        .get("@alice:example.org")
+        .await
+        .expect("get")
+        .expect("wallet")
+        .balance_minor;
+    assert_eq!(balance, 700);
+
+    let (version, tx): (Option<i32>, Option<i64>) = sqlx::query_as(
+        "SELECT rate_card_version, transaction_id FROM mm_usage_events
+          WHERE mm_node_id = 'lease-0000-0' AND broadcast_id = 'a'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read back");
+    assert_eq!(version, Some(1));
+    assert!(tx.is_some(), "@alice's charge is traceable from her row");
 });

@@ -129,6 +129,7 @@ pub fn owed_minor(card: &RateCard, unrated: &[(String, i64)]) -> i64 {
             "egress_gb" => card.egress_gb_minor,
             "gpu_minute" => card.gpu_minute_minor,
             "node_minute" => card.node_minute_minor,
+            "relay_hour" => card.relay_hour_minor,
             _ => 0,
         };
         owed = owed.saturating_add(charge_minor(*milli, price));
@@ -262,6 +263,7 @@ mod tests {
             node_minute_minor: node,
             gpu_minute_minor: gpu,
             egress_gb_minor: egress,
+            relay_hour_minor: 0,
         }
     }
 
@@ -342,5 +344,15 @@ mod tests {
         assert_eq!(available_after_owed(1_000, 300), 700);
         assert_eq!(available_after_owed(100, 300), -200, "and can take it below zero");
         assert_eq!(available_after_owed(100, -5), 100, "a negative owed figure is ignored");
+    }
+
+    /// Relay-hours the meter wrote and rating has not charged yet are owed at the
+    /// card's price, not at zero: a quarter relay-hour at 1200 is 300, beside 2 GB of
+    /// egress at 100.
+    #[test]
+    fn unpaid_relay_hours_are_owed_at_the_card_price() {
+        let card = RateCard { relay_hour_minor: 1200, ..card(0, 0, 100) };
+        let owed = owed_minor(&card, &[("relay_hour".into(), 250), ("egress_gb".into(), 2000)]);
+        assert_eq!(owed, 300 + 200);
     }
 }

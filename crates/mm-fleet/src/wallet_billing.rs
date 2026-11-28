@@ -55,6 +55,8 @@ pub struct RateCard {
     pub node_minute_minor: i64,
     pub gpu_minute_minor: i64,
     pub egress_gb_minor: i64,
+    /// One relay-hour (the relay-hour meter's unit); 0 when the card has no such row.
+    pub relay_hour_minor: i64,
 }
 
 pub struct WalletBillingSource {
@@ -157,6 +159,7 @@ pub async fn read_rate_card(pool: &PgPool, currency: &str) -> Result<RateCard, S
             "node_minute" => card.node_minute_minor = *price,
             "gpu_minute" => card.gpu_minute_minor = *price,
             "egress_gb" => card.egress_gb_minor = *price,
+            "relay_hour" => card.relay_hour_minor = *price,
             // storage_gb_month is a recurring charge on the recording, not part
             // of a live broadcast's burn rate (§17.2).
             _ => {}
@@ -304,6 +307,7 @@ mod tests {
             node_minute_minor: 1,
             gpu_minute_minor: 4,
             egress_gb_minor: 9,
+            relay_hour_minor: 0,
         }
     }
 

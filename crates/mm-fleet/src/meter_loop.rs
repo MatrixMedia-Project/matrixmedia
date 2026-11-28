@@ -122,8 +122,8 @@ pub fn publish(tick: &MeterTick, billing_enabled: bool) {
         let g = &mm_core::metrics_global::BILLING_UNRATED_EVENTS;
         g.reset();
         // Exactly one of the two carries the count. They are separate labels because
-        // they want separate alerts: rising while disabled is an unsent bill growing,
-        // rising while enabled is rating stalled.
+        // they want separate alerts: rising while disabled is usage that will be
+        // written off when billing is enabled, rising while enabled is rating stalled.
         let reason = if billing_enabled {
             "billing_enabled"
         } else {
@@ -163,7 +163,7 @@ pub fn node_kind(mm_node_id: &str) -> &'static str {
 /// Log a tick at the right volume.
 ///
 /// A meter on a one-minute timer logs 1,440 times a day, so a tick that found
-/// nothing says nothing. The "billing is off and a bill is accumulating" warning is
+/// nothing says nothing. The "billing is off and usage is accumulating" warning is
 /// rate-limited by [`backlog_warning_due`] — see there for why "on change" was wrong.
 ///
 /// `last_warned` is the backlog at the last warning; the return value is the one to
@@ -225,6 +225,14 @@ pub fn log_tick(tick: &MeterTick, billing_enabled: bool, last_warned: Option<i64
              were written off, not charged"
         );
     }
+    if let Some(ChargingChange::Stopped) = tick.charging {
+        // Logged like `Started`, so instances that disagree about the setting show
+        // as a pair of warnings every tick instead of flipping silently.
+        tracing::warn!(
+            "billing switched off: usage metered from now on is recorded and will be \
+             written off, not charged, when billing is enabled again"
+        );
+    }
 
     match (&tick.rating, billing_enabled) {
         (Some(r), _) => {
@@ -279,7 +287,7 @@ pub fn log_tick(tick: &MeterTick, billing_enabled: bool, last_warned: Option<i64
     last_warned
 }
 
-/// Should the "billing is off and a bill is accumulating" warning fire?
+/// Should the "billing is off and usage is accumulating" warning fire?
 ///
 /// **On doubling, not on change.** The first version fired whenever the backlog
 /// differed from last tick's, which was described as "not per tick" — but the backlog

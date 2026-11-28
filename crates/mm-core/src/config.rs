@@ -2064,11 +2064,12 @@ pub struct FleetConfig {
     /// row in a table, and a row can arrive from a seed file, a fixture or a
     /// one-click template; money moving must require someone to say so.
     ///
-    /// ⚠️ **Enabling this charges the whole backlog.** The rating queue is every
-    /// unrated event ever metered, so flipping this after three weeks of metering
-    /// bills three weeks in one tick. The meter logs the pending count while
-    /// billing is off, and `mm_billing_unrated_events` reports it, precisely so an
-    /// operator can see what they are about to charge first.
+    /// **Usage metered while this is off is never charged.** The tick that enables
+    /// it writes off every usage event metered while it was off (rated without a
+    /// charge, `waived_reason = 'billing_off'`), and only usage metered from then on
+    /// is charged; switching it off and on again writes off the gap. The meter logs
+    /// the pending count while billing is off, and `mm_billing_unrated_events`
+    /// reports it, so an operator can see how much usage is being given away.
     #[serde(default)]
     pub billing_enabled: bool,
 
@@ -2526,7 +2527,7 @@ mod tests {
             assert!(
                 !fleet.billing_enabled,
                 "{how}: billing defaulted ON — deploying this release would start \
-                 charging wallets, including the entire accumulated backlog"
+                 charging wallets"
             );
             assert!(fleet.rating_batch > 0, "{how}: a batch of 0 rates nothing, forever");
         }

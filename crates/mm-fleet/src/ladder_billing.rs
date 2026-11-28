@@ -17,8 +17,9 @@
 //! - the nodes that **exist** for the broadcast, and no phantom one;
 //! - egress at its **measured** recent rate, projected over the horizon;
 //! - and it subtracts usage **already metered but not yet charged** from the balance.
-//!   Without that, with billing off the forecast says "healthy" while an unbilled
-//!   backlog grows — and the moment billing is enabled the balance drops by all of it.
+//!   Without that, the forecast says "healthy" on a balance that rating is about to
+//!   reduce. With billing off, that usage is written off when billing is enabled, not
+//!   charged, so there the subtraction errs on the cautious side.
 //!
 //! Every unit actually in use must have a price. One that does not makes the
 //! broadcast unpriceable, and the ladder skips an unpriceable broadcast rather than
@@ -337,8 +338,8 @@ mod tests {
         assert!(project_run_cost_minor(&card(10, 0, 9), &gpu, HOUR, BillingIncrement::PerHour).is_err());
     }
 
-    /// Usage metered and not yet charged is owed from the same balance. With billing
-    /// off, ignoring it forecasts "healthy" while the backlog grows.
+    /// Usage metered and not yet charged is owed from the same balance. Ignoring it
+    /// forecasts "healthy" on a balance that rating is about to reduce.
     #[test]
     fn unrated_usage_reduces_the_balance_judged() {
         assert_eq!(available_after_owed(1_000, 300), 700);

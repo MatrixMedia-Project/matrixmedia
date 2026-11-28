@@ -347,14 +347,13 @@ pub static FLEET_PROVIDERS_UNVERIFIED: LazyLock<IntGauge> = LazyLock::new(|| {
 
 /// Metered usage that has not been charged yet.
 ///
-/// **The number to look at before enabling billing.** The rating queue is every
-/// unrated event ever metered, so it grows for as long as metering runs without
-/// `billing_enabled` — and the tick that turns billing on charges all of it. This
-/// gauge is how an operator sees the size of that bill in advance instead of
-/// discovering it from support tickets.
+/// While billing is off (`reason="billing_disabled"`) it counts usage metered
+/// without `billing_enabled`: usage that is never charged, because the tick that
+/// turns billing on writes all of it off. It is not a bill waiting to be sent; it
+/// is how much usage is being given away.
 ///
-/// Also the stall signal once billing IS on: a queue that only grows means rating
-/// is failing, and `reason` says why without needing the logs. Unlabelled by user
+/// While billing is on (`reason="billing_enabled"`) it is the stall signal: a queue
+/// that only grows means rating is behind or failing. Unlabelled by user
 /// or broadcast — both are unbounded.
 pub static BILLING_UNRATED_EVENTS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     IntGaugeVec::new(

@@ -93,7 +93,7 @@ impl Payer {
     }
 
     /// Rows nobody is charged for are written already rated, so they never sit in
-    /// the rating queue or inflate the "unsent bill" backlog (design §4.3, review B9).
+    /// the rating queue or inflate the unrated backlog (design §4.3, review B9).
     pub fn is_rated_at_write(self) -> bool {
         !matches!(self, Self::Wallet)
     }

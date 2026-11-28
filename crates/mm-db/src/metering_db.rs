@@ -288,7 +288,8 @@ impl PgMeteringDb {
 
     /// Count unrated usage events.
     ///
-    /// The size of the bill that enabling billing would send. Cheap enough to run
+    /// While billing is off, the usage that enabling billing would write off; while
+    /// it is on, the usage rating has not charged yet. Cheap enough to run
     /// every tick: V035's partial index on `rated_at IS NULL` is exactly this
     /// predicate, so it is an index-only count of the queue, not a table scan.
     pub async fn unrated_count(&self) -> Result<i64, MeteringDbError> {

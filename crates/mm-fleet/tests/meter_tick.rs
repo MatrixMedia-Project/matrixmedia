@@ -12,7 +12,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use chrono::{Duration, Utc};
 use mm_core::switch_client::SwitchClient;
-use mm_db::metering_db::PgMeteringDb;
+use mm_db::metering_db::{ChargingChange, PgMeteringDb};
 use mm_db::wallet_db::PgWalletDb;
 use mm_fleet::meter_loop::meter_tick;
 use mm_fleet::metering::MeteredNode;
@@ -48,6 +48,9 @@ async fn wipe(pool: &PgPool) {
         .expect("maintenance door");
     for t in [
         "mm_egress_baseline",
+        // Since when charging is on: left over from a previous test, it would make
+        // the next billing-enabled tick `Unchanged` instead of `Started`.
+        "mm_billing_state",
         "mm_usage_events",
         "mm_wallet_transactions",
         "mm_rate_card",
@@ -199,6 +202,23 @@ async fn balance(pool: &PgPool, user: &str) -> i64 {
         .balance_minor
 }
 
+/// Ledger rows of one user: the deposit, plus one per charge.
+async fn ledger_rows(pool: &PgPool, user: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM mm_wallet_transactions WHERE user_id = $1")
+        .bind(user)
+        .fetch_one(pool)
+        .await
+        .expect("ledger rows")
+}
+
+/// Usage rows written off because billing was off.
+async fn waived_rows(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM mm_usage_events WHERE waived_reason = 'billing_off'")
+        .fetch_one(pool)
+        .await
+        .expect("waived rows")
+}
+
 /// Two gigabytes, as the switch would report them (decimal GB — FR-304).
 const TWO_GB: i64 = 2_000_000_000;
 
@@ -246,7 +266,7 @@ pg_test!(with_billing_off_usage_is_recorded_and_no_money_moves, pool, {
     assert_eq!(
         tick.unrated_backlog,
         Some(1),
-        "and the bill that enabling billing would send must be countable"
+        "and the usage waiting while billing is off must be countable"
     );
 });
 
@@ -273,11 +293,11 @@ pg_test!(the_backlog_grows_while_billing_is_off, pool, {
 
 // ── Turning billing on ───────────────────────────────────────────────────────
 
-// ⚠️ The documented consequence of metering early and charging later: the first
-// billed tick charges EVERYTHING accumulated. Asserted rather than merely commented,
-// because this is the behaviour that surprises an operator, and a test is the only
-// place it cannot be quietly changed.
-pg_test!(the_first_billed_tick_charges_the_whole_backlog, pool, {
+// Usage metered while billing was off is never charged (owner ruling): the tick that
+// switches billing on writes the whole backlog off, this tick's own usage included,
+// and charges nothing. Rewritten from the old rule, under which this tick charged
+// all four intervals at once.
+pg_test!(the_first_billed_tick_writes_off_the_whole_backlog, pool, {
     billable_broadcast(&pool, "b1", "@host:hs", 100_000).await;
     let (base, sw) = fake_switch(reading("e1", &[("stream-b1", 0)])).await;
     let nodes = vec![node("origin", &base)];
@@ -297,12 +317,130 @@ pg_test!(the_first_billed_tick_charges_the_whole_backlog, pool, {
     *sw.reading.lock().unwrap() = reading("e1", &[("stream-b1", TWO_GB * 4)]);
     let tick = meter_tick(&meter, &wallet, &nodes, true, 500, t0 + Duration::seconds(240)).await;
 
+    assert_eq!(
+        tick.charging,
+        Some(ChargingChange::Started { waived_events: 4 }),
+        "three backlogged intervals plus this tick's are written off"
+    );
     let r = tick.rating.expect("billing on means a rating pass ran");
-    assert_eq!(r.rated, 4, "three backlogged intervals plus this tick's");
-    // 2 GB at 9 per GB = 18, four times.
-    assert_eq!(r.charged_minor, 72);
-    assert_eq!(balance(&pool, "@host:hs").await, 100_000 - 72);
+    assert_eq!(r.rated, 0, "nothing left to charge");
+    assert_eq!(r.charged_minor, 0);
+    assert_eq!(balance(&pool, "@host:hs").await, 100_000);
+    assert_eq!(ledger_rows(&pool, "@host:hs").await, 1, "only the deposit");
     assert_eq!(tick.unrated_backlog, Some(0), "the queue must be empty after");
+});
+
+// The owner's rule end to end: what was metered while billing was off is written
+// off when it is switched on, and only what is metered afterwards is charged.
+pg_test!(usage_metered_while_billing_was_off_is_never_charged, pool, {
+    let alice = "@alice:example.org";
+    billable_broadcast(&pool, "b1", alice, 1000).await;
+    rate_card(&pool, 9).await; // 2 GB at 9 per GB = 18.
+    let (base, sw) = fake_switch(reading("e1", &[("stream-b1", 0)])).await;
+    let nodes = vec![node("origin", &base)];
+    let meter = PgMeteringDb::new(pool.clone());
+    let wallet = PgWalletDb::new(pool.clone());
+    let t0 = Utc::now();
+    let t2 = t0 + Duration::seconds(120);
+
+    // The first poll only sets the baseline.
+    meter_tick(&meter, &wallet, &nodes, false, 500, t0).await;
+
+    // Tick 1, billing off, the switch reports bytes.
+    *sw.reading.lock().unwrap() = reading("e1", &[("stream-b1", TWO_GB)]);
+    let tick1 = meter_tick(&meter, &wallet, &nodes, false, 500, t0 + Duration::seconds(60)).await;
+    assert_eq!(tick1.sweep.events_written, 1);
+    assert_eq!(tick1.charging, Some(ChargingChange::Unchanged));
+    assert!(tick1.rating.is_none());
+    assert_eq!(tick1.unrated_backlog, Some(1), "the usage is recorded, unrated");
+    assert_eq!(balance(&pool, alice).await, 1000);
+    assert_eq!(waived_rows(&pool).await, 0, "billing off waives nothing yet");
+    assert_eq!(ledger_rows(&pool, alice).await, 1, "only the deposit");
+
+    // Tick 2, billing on, more bytes: tick 1's usage and this tick's are written off.
+    *sw.reading.lock().unwrap() = reading("e1", &[("stream-b1", TWO_GB * 2)]);
+    let tick2 = meter_tick(&meter, &wallet, &nodes, true, 500, t2).await;
+    assert_eq!(tick2.sweep.events_written, 1);
+    assert_eq!(
+        tick2.charging,
+        Some(ChargingChange::Started { waived_events: 2 })
+    );
+    assert_eq!(balance(&pool, alice).await, 1000, "nothing charged");
+    assert_eq!(tick2.unrated_backlog, Some(0));
+    assert_eq!(ledger_rows(&pool, alice).await, 1, "the write-off writes no ledger row");
+    // Every waived row: reason 'billing_off', no transaction, rated at the switch-on
+    // moment with the newest card version.
+    let waived: Vec<(Option<i64>, i32, bool)> = sqlx::query_as(
+        "SELECT transaction_id, rate_card_version, rated_at = $1
+           FROM mm_usage_events WHERE waived_reason = 'billing_off' ORDER BY id",
+    )
+    .bind(t2)
+    .fetch_all(&pool)
+    .await
+    .expect("waived rows");
+    assert_eq!(waived, vec![(None, 1, true), (None, 1, true)]);
+    let since: Option<chrono::DateTime<Utc>> =
+        sqlx::query_scalar("SELECT charging_since FROM mm_billing_state")
+            .fetch_one(&pool)
+            .await
+            .expect("billing state");
+    assert!(since.is_some(), "charging is on from now");
+
+    // Tick 3, billing on, more bytes: this usage is charged.
+    *sw.reading.lock().unwrap() = reading("e1", &[("stream-b1", TWO_GB * 3)]);
+    let tick3 = meter_tick(&meter, &wallet, &nodes, true, 500, t0 + Duration::seconds(180)).await;
+    assert_eq!(tick3.charging, Some(ChargingChange::Unchanged));
+    assert_eq!(tick3.rating.expect("rating ran").rated, 1);
+    assert_eq!(balance(&pool, alice).await, 1000 - 18);
+    assert_eq!(waived_rows(&pool).await, 2, "nothing more is written off");
+    assert_eq!(tick3.unrated_backlog, Some(0));
+});
+
+// Each time billing is switched on, the usage of the gap since it was switched off
+// is written off; what was charged before the gap stays charged.
+pg_test!(switching_billing_off_and_on_again_writes_off_the_gap, pool, {
+    let alice = "@alice:example.org";
+    billable_broadcast(&pool, "b1", alice, 1000).await;
+    rate_card(&pool, 9).await;
+    let (base, sw) = fake_switch(reading("e1", &[("stream-b1", 0)])).await;
+    let nodes = vec![node("origin", &base)];
+    let meter = PgMeteringDb::new(pool.clone());
+    let wallet = PgWalletDb::new(pool.clone());
+    let t0 = Utc::now();
+    let at = |i: i64| t0 + Duration::seconds(60 * i);
+
+    // On: nothing metered yet, so nothing to write off.
+    let on = meter_tick(&meter, &wallet, &nodes, true, 500, at(0)).await;
+    assert_eq!(on.charging, Some(ChargingChange::Started { waived_events: 0 }));
+    *sw.reading.lock().unwrap() = reading("e1", &[("stream-b1", TWO_GB)]);
+    let charged = meter_tick(&meter, &wallet, &nodes, true, 500, at(1)).await;
+    assert_eq!(charged.charging, Some(ChargingChange::Unchanged));
+    assert_eq!(balance(&pool, alice).await, 1000 - 18);
+
+    // Off, and usage during the gap.
+    *sw.reading.lock().unwrap() = reading("e1", &[("stream-b1", TWO_GB * 2)]);
+    let off = meter_tick(&meter, &wallet, &nodes, false, 500, at(2)).await;
+    assert_eq!(off.charging, Some(ChargingChange::Stopped));
+    assert!(off.rating.is_none());
+    *sw.reading.lock().unwrap() = reading("e1", &[("stream-b1", TWO_GB * 3)]);
+    let gap = meter_tick(&meter, &wallet, &nodes, false, 500, at(3)).await;
+    assert_eq!(gap.charging, Some(ChargingChange::Unchanged));
+    assert_eq!(gap.unrated_backlog, Some(2));
+    let since: Option<chrono::DateTime<Utc>> =
+        sqlx::query_scalar("SELECT charging_since FROM mm_billing_state")
+            .fetch_one(&pool)
+            .await
+            .expect("billing state");
+    assert_eq!(since, None, "off clears charging_since");
+
+    // On again: the two gap intervals and this tick's are written off.
+    *sw.reading.lock().unwrap() = reading("e1", &[("stream-b1", TWO_GB * 4)]);
+    let again = meter_tick(&meter, &wallet, &nodes, true, 500, at(4)).await;
+    assert_eq!(again.charging, Some(ChargingChange::Started { waived_events: 3 }));
+    assert_eq!(balance(&pool, alice).await, 1000 - 18, "the gap costs nothing");
+    assert_eq!(again.unrated_backlog, Some(0));
+    assert_eq!(waived_rows(&pool).await, 3);
+    assert_eq!(ledger_rows(&pool, alice).await, 2, "the deposit and the one charge");
 });
 
 // ── The order of the two halves ──────────────────────────────────────────────
@@ -490,6 +628,12 @@ pg_test!(a_wallet_transcoders_minutes_are_metered_and_charged_in_one_tick, pool,
     .await
     .expect("gpu rate");
     let now = Utc::now();
+    let meter = PgMeteringDb::new(pool.clone());
+    let wallet = PgWalletDb::new(pool.clone());
+    // Billing was switched on by an earlier tick, before the transcoder existed:
+    // the tick that switches it on writes off what it meters itself.
+    let on = meter_tick(&meter, &wallet, &[], true, 500, now - Duration::seconds(1)).await;
+    assert_eq!(on.charging, Some(ChargingChange::Started { waived_events: 0 }));
     sqlx::query(
         "INSERT INTO mm_fleet_nodes (mm_node_id, flavor, ownership, provider, state, destroy_deadline, billing_started_at, funding)
          VALUES ('bc-b1-transcode-0', 'transcode', 'rented', 'dry-run', 'healthy', now() + interval '1 hour', $1, 'wallet')",
@@ -498,8 +642,6 @@ pg_test!(a_wallet_transcoders_minutes_are_metered_and_charged_in_one_tick, pool,
     .execute(&pool)
     .await
     .expect("transcoder");
-    let meter = PgMeteringDb::new(pool.clone());
-    let wallet = PgWalletDb::new(pool.clone());
 
     let tick = meter_tick(&meter, &wallet, &[], true, 500, now).await;
 

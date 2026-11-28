@@ -848,7 +848,7 @@ pub async fn run(
                 );
             } else {
                 info!(
-                    "Egress meter enabled (tick {meter_secs}s); billing is OFF, so                      usage accumulates unrated (MM_BILLING_ENABLED=true to charge)"
+                    "Egress meter enabled (tick {meter_secs}s); billing is OFF, so                      usage is recorded and will be written off, not charged, when billing is enabled (MM_BILLING_ENABLED=true)"
                 );
             }
             let meter_pool = pool.clone();

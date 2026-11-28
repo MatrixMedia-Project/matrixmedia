@@ -150,6 +150,20 @@ impl NoticeKind {
             NoticeKind::AllowanceEnded => "allowance_ended".to_owned(),
         }
     }
+
+    /// The kind a stored key names: the exact inverse of [`NoticeKind::key`].
+    /// `None` for anything `key` would never produce.
+    pub fn parse(key: &str) -> Option<NoticeKind> {
+        let kind = match key {
+            "low_time" => NoticeKind::LowTime,
+            "below_zero" => NoticeKind::BelowZero,
+            "allowance_time" => NoticeKind::AllowanceTime,
+            "allowance_ended" => NoticeKind::AllowanceEnded,
+            _ => NoticeKind::AtBalance(key.strip_prefix("at_balance:")?.parse().ok()?),
+        };
+        // Only the spelling `key` writes: "at_balance:+5" or "at_balance:05" is not one.
+        (kind.key() == key).then_some(kind)
+    }
 }
 
 /// Is `minutes` within the lead? An unknown time never is, and a lead of 0
@@ -489,6 +503,32 @@ mod tests {
             (NoticeKind::AllowanceEnded, "allowance_ended"),
         ] {
             assert_eq!(kind.key(), key);
+        }
+    }
+
+    #[test]
+    fn a_key_parses_back_to_its_kind() {
+        for kind in [
+            AtBalance(500),
+            AtBalance(-20),
+            LowTime,
+            BelowZero,
+            AllowanceTime,
+            NoticeKind::AllowanceEnded,
+        ] {
+            assert_eq!(NoticeKind::parse(&kind.key()), Some(kind), "{kind:?}");
+        }
+        for garbage in [
+            "",
+            "garbage",
+            "at_balance:",
+            "at_balance:abc",
+            "at_balance:+500",
+            "at_balance:0500",
+            "restored",
+            "LOW_TIME",
+        ] {
+            assert_eq!(NoticeKind::parse(garbage), None, "{garbage:?}");
         }
     }
 

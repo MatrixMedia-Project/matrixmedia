@@ -26,6 +26,7 @@ pub mod adapters;
 pub mod akamai;
 pub mod checks;
 pub mod control_db;
+pub mod credit_source;
 pub mod desired;
 pub mod endpoint;
 pub mod gcp;

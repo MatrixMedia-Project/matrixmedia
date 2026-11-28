@@ -844,11 +844,11 @@ pub async fn run(
             let batch = config.fleet.rating_batch;
             if billing {
                 info!(
-                    "Egress meter ENABLED (tick {meter_secs}s) and BILLING IS ON —                      wallets will be charged, batch {batch}"
+                    "Egress meter ENABLED (tick {meter_secs}s) and BILLING IS ON — wallets will be charged, batch {batch}"
                 );
             } else {
                 info!(
-                    "Egress meter enabled (tick {meter_secs}s); billing is OFF, so                      usage is recorded and will be written off, not charged, when billing is enabled (MM_BILLING_ENABLED=true)"
+                    "Egress meter enabled (tick {meter_secs}s); billing is OFF, so usage is recorded and will be written off, not charged, when billing is enabled (MM_BILLING_ENABLED=true)"
                 );
             }
             let meter_pool = pool.clone();

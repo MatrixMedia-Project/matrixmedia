@@ -301,13 +301,36 @@ impl PgMeteringDb {
 
     /// Record whether charging is on, and write off what was metered while it was off.
     ///
-    /// Usage metered while billing is off is never charged (owner ruling). When billing
-    /// is enabled and `mm_billing_state.charging_since` is NULL, this sets it to `now`
-    /// and marks every unrated `wallet` usage event up to `now` as rated at `now` with
-    /// the newest card version (0 if there is none), no transaction, and
-    /// `waived_reason = 'billing_off'`: V035's "rated without a charge" shape. No
-    /// ledger row is written and no balance moves. When billing is disabled and
-    /// `charging_since` is set, it is cleared, so the next switch-on writes off the gap.
+    /// Usage metered while billing is off is never charged (owner ruling). The single
+    /// `mm_billing_state` row holds `charging_since` (NULL = billing is off) and
+    /// `stopped_at` (the last switch-off; NULL = never switched off).
+    ///
+    /// - Enabled, `charging_since` NULL (`Started`): set `charging_since = now` and
+    ///   write off the unrated `wallet` usage events with `occurred_at <= now` and,
+    ///   if billing was switched off before, `occurred_at > stopped_at`: marked rated
+    ///   at `now` with the newest card version (0 if there is none), no transaction,
+    ///   and `waived_reason = 'billing_off'` (V035's "rated without a charge" shape).
+    ///   No ledger row is written and no balance moves. So the first switch-on ever
+    ///   writes off the whole old backlog, and a later off-and-on writes off only what
+    ///   was metered after the stop. Usage from a billing-on period that could not be
+    ///   charged (an empty wallet, no price, past the batch) stays unrated and owed.
+    /// - Disabled, `charging_since` set (`Stopped`): clear it and set `stopped_at = now`.
+    /// - Otherwise `Unchanged`.
+    ///
+    /// An event that already has a ledger charge under the rater's key is never
+    /// written off: the rater charges first and marks the event afterwards, so an
+    /// interrupted pass leaves the event unrated with its money moved. It stays
+    /// unrated and the next rating pass recovers it as already applied.
+    ///
+    /// An install that was already running with billing on before this existed has
+    /// no state row, so its first tick is a first switch-on and writes off everything
+    /// unrated. That is intended: before this, nothing could put money into a wallet,
+    /// so that usage could never have been paid.
+    ///
+    /// Known limit: the cut is by when a row is WRITTEN (`occurred_at` is the tick
+    /// that wrote it). A relay period, or the delta of a node that was unreachable,
+    /// that began while billing was off and is written after the switch-on is charged
+    /// in full: at most one provider billing period per node.
     ///
     /// One transaction, the single state row inserted if absent and then locked
     /// before it is read: when two instances tick at once, only the one that flips
@@ -323,11 +346,13 @@ impl PgMeteringDb {
             .execute(&mut *tx)
             .await
             .map_err(db)?;
-        let charging_since: Option<DateTime<Utc>> =
-            sqlx::query_scalar("SELECT charging_since FROM mm_billing_state WHERE id FOR UPDATE")
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(db)?;
+        let (charging_since, stopped_at): (Option<DateTime<Utc>>, Option<DateTime<Utc>>) =
+            sqlx::query_as(
+                "SELECT charging_since, stopped_at FROM mm_billing_state WHERE id FOR UPDATE",
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db)?;
 
         let change = match (billing_enabled, charging_since) {
             (true, None) => {
@@ -336,14 +361,23 @@ impl PgMeteringDb {
                     .execute(&mut *tx)
                     .await
                     .map_err(db)?;
+                // `'rate:' || idempotency_key` MUST agree with
+                // `mm_fleet::rating::charge_idempotency_key`, the key the rater charges
+                // under; a mismatch would let the write-off mark a charged event as
+                // given away.
                 let waived = sqlx::query(
                     "UPDATE mm_usage_events
                         SET rated_at = $1,
                             rate_card_version = COALESCE((SELECT MAX(version) FROM mm_rate_card), 0),
                             waived_reason = 'billing_off'
-                      WHERE rated_at IS NULL AND payer = 'wallet' AND occurred_at <= $1",
+                      WHERE rated_at IS NULL AND payer = 'wallet' AND occurred_at <= $1
+                        AND ($2::timestamptz IS NULL OR occurred_at > $2)
+                        AND NOT EXISTS (
+                            SELECT 1 FROM mm_wallet_transactions t
+                             WHERE t.idempotency_key = 'rate:' || mm_usage_events.idempotency_key)",
                 )
                 .bind(now)
+                .bind(stopped_at)
                 .execute(&mut *tx)
                 .await
                 .map_err(db)?
@@ -353,10 +387,13 @@ impl PgMeteringDb {
                 }
             }
             (false, Some(_)) => {
-                sqlx::query("UPDATE mm_billing_state SET charging_since = NULL WHERE id")
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(db)?;
+                sqlx::query(
+                    "UPDATE mm_billing_state SET charging_since = NULL, stopped_at = $1 WHERE id",
+                )
+                .bind(now)
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
                 ChargingChange::Stopped
             }
             _ => ChargingChange::Unchanged,

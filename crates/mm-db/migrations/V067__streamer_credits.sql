@@ -6,7 +6,8 @@
 -- `actor`: who made a deposit or an adjustment. A usage event records why it
 -- was not charged (`waived_reason`), and a stream records when its relays were
 -- stopped (`relays_stopped_at`). `mm_billing_state` is a single row that says
--- since when charging is on (NULL = billing is off). `mm_credit_notices` holds
+-- since when charging is on (NULL = billing is off) and when it was last switched
+-- off. `mm_credit_notices` holds
 -- the notices sent to a streamer about their balance (at most one open notice
 -- per user and kind), and `mm_account_rooms` the room each streamer receives
 -- them in.
@@ -24,7 +25,8 @@ ALTER TABLE mm_usage_events ADD COLUMN IF NOT EXISTS waived_reason TEXT
     CHECK (waived_reason IS NULL OR waived_reason IN ('billing_off'));
 ALTER TABLE mm_streams ADD COLUMN IF NOT EXISTS relays_stopped_at TIMESTAMPTZ;
 CREATE TABLE IF NOT EXISTS mm_billing_state (
-    id BOOLEAN PRIMARY KEY DEFAULT true CHECK (id), charging_since TIMESTAMPTZ);   -- NULL = billing is off
+    id BOOLEAN PRIMARY KEY DEFAULT true CHECK (id), charging_since TIMESTAMPTZ,    -- NULL = billing is off
+    stopped_at TIMESTAMPTZ);                                                        -- last switch-off; NULL = never
 CREATE TABLE IF NOT EXISTS mm_credit_notices (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     user_id TEXT NOT NULL, kind TEXT NOT NULL,

@@ -1932,6 +1932,21 @@ impl Config {
             self.fleet.billing_enabled = on;
         }
 
+        // Outside the setting's range (0 to 1440) is refused like a typo.
+        if let Ok(v) = std::env::var("MM_CREDIT_NOTIFY_BEFORE_MINUTES") {
+            match v.trim().parse::<u32>() {
+                Ok(minutes) if minutes <= 1440 => {
+                    info!("Config override: MM_CREDIT_NOTIFY_BEFORE_MINUTES={minutes}");
+                    self.fleet.credit_notify_before_minutes = minutes;
+                }
+                _ => tracing::error!(
+                    value = %v,
+                    "MM_CREDIT_NOTIFY_BEFORE_MINUTES is not a number of minutes from 0 to 1440 \
+                     — keeping the configured notice time"
+                ),
+            }
+        }
+
         // --- Fleet kill-switch (FR-341) ---
         //
         // An unparseable value does NOT fall through to whatever was configured:
@@ -2180,12 +2195,57 @@ pub struct FleetConfig {
     /// rents nothing until an operator also raises this ceiling.
     #[serde(default)]
     pub max_relay_nodes: u32,
+
+    /// How many minutes ahead of running out a streamer is warned. Default 15.
+    /// Does nothing while billing is off.
+    #[serde(default = "default_credit_notify_before_minutes")]
+    pub credit_notify_before_minutes: u32,
+
+    /// Balances, in whole minor units of `wallet_currency`, that each get a
+    /// one-off notice when an account drops below them. Default empty. Read
+    /// through [`Self::credit_settings`], which drops entries that are not
+    /// positive whole numbers.
+    #[serde(default)]
+    pub credit_notify_at: Vec<String>,
+
+    /// How far below zero an ordinary account may go, in minor units. Default 0.
+    #[serde(default)]
+    pub credit_minus_allowance_minor: i64,
+
+    /// How far below zero a keep-active account may go, in minor units.
+    /// **Default 0 — no limit.**
+    #[serde(default)]
+    pub credit_keep_active_threshold_minor: i64,
 }
 
 impl FleetConfig {
     /// [`Self::orphan_min_age_secs`] as a duration.
     pub fn orphan_min_age(&self) -> chrono::Duration {
         chrono::Duration::seconds(i64::try_from(self.orphan_min_age_secs).unwrap_or(i64::MAX))
+    }
+
+    /// The credit settings as the credit rules read them.
+    ///
+    /// The one place that guarantees what [`crate::fleet::credit`] trusts: a value
+    /// from the environment or a config file never passes the registry's ranges.
+    /// Notice balances that are not positive whole numbers are dropped, the rest
+    /// sorted descending without duplicates; a negative allowance is 0; a
+    /// keep-active threshold of 0 or below is no limit.
+    pub fn credit_settings(&self) -> crate::fleet::credit::CreditSettings {
+        let mut notify_at_minor: Vec<i64> = self
+            .credit_notify_at
+            .iter()
+            .filter_map(|s| s.trim().parse::<i64>().ok().filter(|n| *n > 0))
+            .collect();
+        notify_at_minor.sort_unstable_by(|a, b| b.cmp(a));
+        notify_at_minor.dedup();
+        crate::fleet::credit::CreditSettings {
+            notify_before_minutes: self.credit_notify_before_minutes,
+            notify_at_minor,
+            minus_allowance_minor: self.credit_minus_allowance_minor.max(0),
+            keep_active_threshold_minor: Some(self.credit_keep_active_threshold_minor)
+                .filter(|t| *t > 0),
+        }
     }
 }
 
@@ -2219,6 +2279,10 @@ fn default_capacity_cooldown_secs() -> u64 {
 
 fn default_relay_viewer_threshold() -> u32 {
     50
+}
+
+fn default_credit_notify_before_minutes() -> u32 {
+    15
 }
 
 fn default_wallet_currency() -> String {
@@ -2274,6 +2338,11 @@ impl Default for FleetConfig {
             relay_viewer_threshold: default_relay_viewer_threshold(),
             // 0 = no relay nodes, see the field doc.
             max_relay_nodes: 0,
+            credit_notify_before_minutes: default_credit_notify_before_minutes(),
+            credit_notify_at: Vec::new(),
+            credit_minus_allowance_minor: 0,
+            // 0 = no limit, see the field doc.
+            credit_keep_active_threshold_minor: 0,
         }
     }
 }
@@ -2568,6 +2637,57 @@ mod tests {
             assert_eq!(fleet.relay_viewer_threshold, 50, "{how}");
             assert_eq!(fleet.max_relay_nodes, 0, "{how}");
         }
+    }
+
+    #[test]
+    fn the_credit_settings_default_to_the_owners_numbers() {
+        let parsed: Config = toml::from_str("[server]\nclient_bind = \"0.0.0.0:8080\"\n")
+            .expect("parse");
+        let in_code = FleetConfig::default();
+        for (how, fleet) in [("parsed from toml", &parsed.fleet), ("::default()", &in_code)] {
+            let c = fleet.credit_settings();
+            assert_eq!(
+                (c.notify_before_minutes, c.minus_allowance_minor, c.keep_active_threshold_minor),
+                (15, 0, None),
+                "{how}"
+            );
+            assert!(c.notify_at_minor.is_empty(), "{how}");
+        }
+    }
+
+    /// `credit_settings` is the one place that guarantees what the credit rules trust:
+    /// a value from the environment or a config file never passes the registry's ranges.
+    #[test]
+    fn listed_balances_are_parsed_sorted_and_cleaned() {
+        let mut fleet = FleetConfig {
+            credit_notify_at: ["500", "2000", "x", "0", "500"].map(String::from).to_vec(),
+            credit_keep_active_threshold_minor: 1000,
+            ..FleetConfig::default()
+        };
+        let c = fleet.credit_settings();
+        assert_eq!(c.notify_at_minor, vec![2000, 500]);
+        assert_eq!(c.keep_active_threshold_minor, Some(1000));
+
+        fleet.credit_notify_at = ["-300", "5.00", " 700 ", ""].map(String::from).to_vec();
+        assert_eq!(fleet.credit_settings().notify_at_minor, vec![700]);
+
+        fleet.credit_minus_allowance_minor = 250;
+        assert_eq!(fleet.credit_settings().minus_allowance_minor, 250);
+        fleet.credit_minus_allowance_minor = -250;
+        assert_eq!(
+            fleet.credit_settings().minus_allowance_minor,
+            0,
+            "a negative allowance is clamped to 0"
+        );
+
+        fleet.credit_keep_active_threshold_minor = 0;
+        assert_eq!(fleet.credit_settings().keep_active_threshold_minor, None);
+        fleet.credit_keep_active_threshold_minor = -1000;
+        assert_eq!(
+            fleet.credit_settings().keep_active_threshold_minor,
+            None,
+            "a negative keep-active threshold means no limit, as 0 does"
+        );
     }
 
     #[test]

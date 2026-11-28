@@ -258,6 +258,17 @@ async fn patch_settings(
         }
     }
 
+    // Notice balances the credit rules would drop are refused instead, so a saved list is
+    // the list in force. Checked only on a valid list (anything else is the save's 422).
+    if let Some(new) = body.changes.get("fleet.credit_notify_at")
+        && find("fleet.credit_notify_at").is_some_and(|d| d.validate(new).is_ok())
+        && !notify_at_entries_are_whole_amounts(new)
+    {
+        return Err(SettingsApiError::BadRequest(
+            "fleet.credit_notify_at entries are whole amounts in minor units, for example 500".into(),
+        ));
+    }
+
     match svc.save(&body.changes, body.expected_rev, &auth.actor()).await {
         // Committed: always answered as a success (never 500 if reading back fails).
         Ok(saved) => Ok(Json(svc.view_after_save(saved).await)),
@@ -300,6 +311,16 @@ fn media_path_blockers(
         .filter_map(|(missing, need)| missing.then_some(need))
         .collect(),
     }
+}
+
+/// Is every entry of a `fleet.credit_notify_at` list a positive whole number? The same
+/// rule `FleetConfig::credit_settings` reads the list by.
+fn notify_at_entries_are_whole_amounts(list: &Value) -> bool {
+    list.as_array().into_iter().flatten().all(|item| {
+        item.as_str()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .is_some_and(|n| n > 0)
+    })
 }
 
 async fn apply_settings(
@@ -415,5 +436,15 @@ mod tests {
             media_path_blockers(MediaPath::RelayEntry, FleetMode::On, true, 2, true),
             vec!["relay_entry is not available in this version"]
         );
+    }
+
+    #[test]
+    fn notice_balances_are_positive_whole_amounts() {
+        assert!(notify_at_entries_are_whole_amounts(&json!(["500", "2000"])));
+        assert!(notify_at_entries_are_whole_amounts(&json!([])));
+        for bad in ["5.00", "0", "-500", "x", "500 EUR"] {
+            assert!(!notify_at_entries_are_whole_amounts(&json!([bad])), "{bad}");
+        }
+        assert!(!notify_at_entries_are_whole_amounts(&json!(["500", "5.00"])));
     }
 }

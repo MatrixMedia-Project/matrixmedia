@@ -460,3 +460,64 @@ pg_test!(no_rate_card_is_an_error, pool, {
         .expect_err("no rate card");
     assert!(err.contains("no rate card"), "{err}");
 });
+
+// Fix round 1 (review I1). Once the meter has consumed her samples and written an
+// unrated relay_hour row, there are no samples left to trip the relay check. Owed usage
+// of a unit with no price must still be an error, never owed at zero.
+pg_test!(unpaid_usage_of_a_unit_with_no_price_is_an_error, pool, {
+    let now = now_s();
+    stream(&pool, "s-alice", ALICE, 3_600).await;
+    wallet(&pool, ALICE, "eur", 1_000).await;
+    price(&pool, "egress_gb", 100).await;
+    usage(&pool, ALICE, "s-alice", "relay_hour", 250, now - Duration::hours(2), "u-relay").await;
+
+    let err = PgCreditSource::new(pool.clone(), "eur")
+        .quote(ALICE, now)
+        .await
+        .expect_err("owed relay-hours with no price");
+    assert!(err.contains("relay_hour"), "{err}");
+
+    // The same account once the card prices relay-hours: owed at that price.
+    price(&pool, "relay_hour", 1_200).await;
+    let q = PgCreditSource::new(pool.clone(), "eur")
+        .quote(ALICE, now)
+        .await
+        .expect("quote")
+        .expect("an account");
+    assert_eq!(q.owed_minor, 300);
+    assert_eq!(q.accruing_minor, 0);
+    assert_eq!(q.account.position_minor, 700);
+});
+
+// A unit the card struct does not know at all is unpriced too.
+pg_test!(unpaid_usage_of_a_unit_the_card_does_not_know_is_an_error, pool, {
+    let now = now_s();
+    stream(&pool, "s-alice", ALICE, 3_600).await;
+    wallet(&pool, ALICE, "eur", 1_000).await;
+    price(&pool, "egress_gb", 100).await;
+    price(&pool, "storage_gb_month", 50).await;
+    usage(&pool, ALICE, "s-alice", "storage_gb_month", 1_000, now - Duration::hours(2), "u-storage").await;
+
+    let err = PgCreditSource::new(pool.clone(), "eur")
+        .quote(ALICE, now)
+        .await
+        .expect_err("owed usage of a unit the card struct does not price");
+    assert!(err.contains("storage_gb_month"), "{err}");
+});
+
+// A row of quantity 0 owes nothing, so an unpriced unit there is not in use.
+pg_test!(an_empty_row_of_an_unpriced_unit_is_not_an_error, pool, {
+    let now = now_s();
+    stream(&pool, "s-alice", ALICE, 3_600).await;
+    wallet(&pool, ALICE, "eur", 1_000).await;
+    price(&pool, "egress_gb", 100).await;
+    usage(&pool, ALICE, "s-alice", "relay_hour", 0, now - Duration::hours(2), "u-relay").await;
+
+    let q = PgCreditSource::new(pool.clone(), "eur")
+        .quote(ALICE, now)
+        .await
+        .expect("quote")
+        .expect("an account");
+    assert_eq!(q.owed_minor, 0);
+    assert_eq!(q.account.position_minor, 1_000);
+});

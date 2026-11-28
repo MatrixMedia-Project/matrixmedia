@@ -24,6 +24,13 @@
 //! measured on its live streams exactly as the ladder's quote measures it, and an hour
 //! of every transcoder the wallet pays for.
 //!
+//! **Which way the estimate errs.** An open period counts elapsed time times the
+//! share so far. On a provider with an hourly billing clock the meter later charges
+//! the whole period times the final share, so until a period closes the position can
+//! read too high by up to one relay-hour share per relay. A gone relay's final window
+//! is not counted until the meter sweeps it. Both lean toward the position reading
+//! high.
+//!
 //! This module only computes numbers. What they mean (served, warned, refused) is the
 //! credit rules' business. A unit in use with no price is an error, never a zero: a
 //! zero would read as "costs nothing" and keep an account healthy on money it does not
@@ -37,7 +44,7 @@ use sqlx::PgPool;
 
 use crate::ladder_billing::{owed_minor, EGRESS_RATE_WINDOW_SECS, UNRATED_USAGE_SQL};
 use crate::rating::charge_minor;
-use crate::wallet_billing::{read_rate_card, WALLET_NODE_COUNTS_SQL};
+use crate::wallet_billing::{read_rate_card, RateCard, WALLET_NODE_COUNTS_SQL};
 
 /// One account's position and burn, with the parts they are made of.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +109,36 @@ pub fn position_minor(ledger_minor: i64, owed_minor: i64, accruing_minor: i64) -
     ledger_minor
         .saturating_sub(owed_minor)
         .saturating_sub(accruing_minor)
+}
+
+/// The card's price for `unit`, or `None` for a unit the card does not price at all.
+///
+/// Mirrors the match in `ladder_billing::owed_minor` (left unchanged for its other
+/// callers); `the_price_lookup_agrees_with_owed_minor` holds the two together.
+fn unit_price_minor(card: &RateCard, unit: &str) -> Option<i64> {
+    match unit {
+        "egress_gb" => Some(card.egress_gb_minor),
+        "gpu_minute" => Some(card.gpu_minute_minor),
+        "node_minute" => Some(card.node_minute_minor),
+        "relay_hour" => Some(card.relay_hour_minor),
+        _ => None,
+    }
+}
+
+/// Usage metered and not yet charged (rows of `UNRATED_USAGE_SQL`) must have a price
+/// above 0 for its unit. `owed_minor` would count it at zero, and the rating pass cannot
+/// charge it either, so the position would read high while the backlog grows.
+fn check_owed_is_priced(card: &RateCard, unrated: &[(String, i64)]) -> Result<(), String> {
+    for (unit, milli) in unrated {
+        if *milli > 0 && unit_price_minor(card, unit).unwrap_or(0) <= 0 {
+            return Err(format!(
+                "rate card {} has no {unit} price, and {milli} milli of {unit} is metered \
+                 and not yet charged",
+                card.version
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn clamp_i64(v: i128) -> i64 {
@@ -194,6 +231,7 @@ impl CreditSource for PgCreditSource {
             .fetch_all(&self.pool)
             .await
             .map_err(|e| format!("reading unrated usage failed: {e}"))?;
+        check_owed_is_priced(&card, &unrated)?;
         let owed = owed_minor(&card, &unrated);
 
         // Relays: open periods and the recent window, per relay.
@@ -328,5 +366,46 @@ mod tests {
         assert_eq!(relay_burn_milli_per_hour(&[(1, 2), (3, 4)]), 1250);
         assert_eq!(relay_burn_milli_per_hour(&[(0, 5), (0, 0)]), 0);
         assert_eq!(relay_burn_milli_per_hour(&[(i64::MAX, i64::MAX)]), 1000);
+    }
+
+    fn priced_card() -> RateCard {
+        RateCard {
+            version: 7,
+            node_minute_minor: 2,
+            gpu_minute_minor: 3,
+            egress_gb_minor: 5,
+            relay_hour_minor: 11,
+        }
+    }
+
+    /// The check and the pricing must agree on which units the card knows: walking
+    /// the five rate card units, a whole unit of each is owed at exactly the price
+    /// the check reads, and `storage_gb_month` (not a live burn unit) is unknown to both.
+    #[test]
+    fn the_price_lookup_agrees_with_owed_minor() {
+        let card = priced_card();
+        for unit in ["node_minute", "gpu_minute", "egress_gb", "relay_hour", "storage_gb_month"] {
+            let owed = owed_minor(&card, &[(unit.to_string(), 1000)]);
+            assert_eq!(owed, unit_price_minor(&card, unit).unwrap_or(0), "{unit}");
+        }
+        assert_eq!(unit_price_minor(&card, "relay_hour"), Some(11));
+        assert_eq!(unit_price_minor(&card, "storage_gb_month"), None);
+    }
+
+    #[test]
+    fn owed_usage_with_no_price_is_refused() {
+        let no_relay = RateCard { relay_hour_minor: 0, ..priced_card() };
+        let err = check_owed_is_priced(&no_relay, &[("relay_hour".into(), 250)]).unwrap_err();
+        assert!(err.contains("relay_hour") && err.contains('7'), "{err}");
+
+        let err = check_owed_is_priced(&priced_card(), &[("storage_gb_month".into(), 1)])
+            .unwrap_err();
+        assert!(err.contains("storage_gb_month"), "{err}");
+
+        assert_eq!(check_owed_is_priced(&no_relay, &[("relay_hour".into(), 0)]), Ok(()));
+        assert_eq!(
+            check_owed_is_priced(&priced_card(), &[("relay_hour".into(), 250), ("egress_gb".into(), 9)]),
+            Ok(())
+        );
     }
 }

@@ -834,6 +834,7 @@ pub(crate) mod fixtures {
             link_access: "members".into(),
             paywall_price_sats: None,
             media_path: "core".into(),
+            relays_stopped_at: None,
         }
     }
 

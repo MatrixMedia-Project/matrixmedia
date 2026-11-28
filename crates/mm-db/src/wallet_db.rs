@@ -58,6 +58,11 @@ pub struct Wallet {
     pub balance_minor: i64,
     pub credit_limit_minor: i64,
     pub updated_at: DateTime<Utc>,
+    /// An operator flag on the account (V067). Off until an operator sets it.
+    pub keep_active: bool,
+    /// How far below zero this account may run (V067). `None` = the server-wide
+    /// setting applies.
+    pub minus_allowance_minor: Option<i64>,
 }
 
 impl Wallet {
@@ -68,6 +73,58 @@ impl Wallet {
     /// and a wallet in credit whose limit is already breached cannot.
     pub fn spendable_minor(&self) -> i64 {
         self.balance_minor + self.credit_limit_minor
+    }
+}
+
+/// The two ledger entries an operator makes by hand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperatorEntry {
+    /// Money paid in: always positive.
+    Deposit,
+    /// A correction either way: never zero.
+    Adjustment,
+}
+
+/// One ledger row, as an operator reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LedgerEntry {
+    pub id: i64,
+    pub kind: String,
+    /// Signed: deposits, refunds and upward adjustments add; charges subtract.
+    pub amount_minor: i64,
+    pub note: Option<String>,
+    /// Who made a deposit or an adjustment (V067). `None` for charges, refunds
+    /// and rows written before V067.
+    pub actor: Option<String>,
+    pub broadcast_id: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// The columns `get` and `list` read, in the order of [`WalletRow`].
+const WALLET_COLUMNS: &str = "user_id, currency, balance_minor, credit_limit_minor, updated_at, \
+                              keep_active, minus_allowance_minor";
+
+type WalletRow = (String, String, i64, i64, DateTime<Utc>, bool, Option<i64>);
+
+fn wallet_from_row(
+    (
+        user_id,
+        currency,
+        balance_minor,
+        credit_limit_minor,
+        updated_at,
+        keep_active,
+        minus_allowance_minor,
+    ): WalletRow,
+) -> Wallet {
+    Wallet {
+        user_id,
+        currency,
+        balance_minor,
+        credit_limit_minor,
+        updated_at,
+        keep_active,
+        minus_allowance_minor,
     }
 }
 
@@ -112,24 +169,151 @@ impl PgWalletDb {
     }
 
     pub async fn get(&self, user_id: &str) -> Result<Option<Wallet>, WalletError> {
-        let row: Option<(String, String, i64, i64, DateTime<Utc>)> = sqlx::query_as(
-            "SELECT user_id, currency, balance_minor, credit_limit_minor, updated_at
-               FROM mm_broadcaster_wallet WHERE user_id = $1",
-        )
+        let row: Option<WalletRow> = sqlx::query_as(&format!(
+            "SELECT {WALLET_COLUMNS} FROM mm_broadcaster_wallet WHERE user_id = $1"
+        ))
         .bind(user_id)
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| WalletError::Db(e.to_string()))?;
 
-        Ok(row.map(
-            |(user_id, currency, balance_minor, credit_limit_minor, updated_at)| Wallet {
+        Ok(row.map(wallet_from_row))
+    }
+
+    /// Up to `limit` accounts, ordered by user id.
+    pub async fn list(&self, limit: i64) -> Result<Vec<Wallet>, WalletError> {
+        let rows: Vec<WalletRow> = sqlx::query_as(&format!(
+            "SELECT {WALLET_COLUMNS} FROM mm_broadcaster_wallet ORDER BY user_id LIMIT $1"
+        ))
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| WalletError::Db(e.to_string()))?;
+
+        Ok(rows.into_iter().map(wallet_from_row).collect())
+    }
+
+    /// Up to `limit` of the account's ledger rows, newest first.
+    pub async fn entries(
+        &self,
+        user_id: &str,
+        limit: i64,
+    ) -> Result<Vec<LedgerEntry>, WalletError> {
+        #[allow(clippy::type_complexity)]
+        let rows: Vec<(
+            i64,
+            String,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            DateTime<Utc>,
+        )> = sqlx::query_as(
+            "SELECT id, kind, amount_minor, note, actor, broadcast_id, created_at
+               FROM mm_wallet_transactions
+              WHERE user_id = $1
+              ORDER BY created_at DESC, id DESC
+              LIMIT $2",
+        )
+        .bind(user_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| WalletError::Db(e.to_string()))?;
+
+        Ok(rows
+            .into_iter()
+            .map(
+                |(id, kind, amount_minor, note, actor, broadcast_id, created_at)| LedgerEntry {
+                    id,
+                    kind,
+                    amount_minor,
+                    note,
+                    actor,
+                    broadcast_id,
+                    created_at,
+                },
+            )
+            .collect())
+    }
+
+    /// Set the account's keep-active flag. `Ok(false)` = there is no account.
+    pub async fn set_keep_active(&self, user_id: &str, on: bool) -> Result<bool, WalletError> {
+        let res =
+            sqlx::query("UPDATE mm_broadcaster_wallet SET keep_active = $2 WHERE user_id = $1")
+                .bind(user_id)
+                .bind(on)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| WalletError::Db(e.to_string()))?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Set the account's own minus allowance; `None` returns it to the
+    /// server-wide setting. A negative value is refused by the schema.
+    /// `Ok(false)` = there is no account.
+    pub async fn set_minus_allowance(
+        &self,
+        user_id: &str,
+        minor: Option<i64>,
+    ) -> Result<bool, WalletError> {
+        let res = sqlx::query(
+            "UPDATE mm_broadcaster_wallet SET minus_allowance_minor = $2 WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .bind(minor)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| WalletError::Db(e.to_string()))?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// A deposit or adjustment made by an operator, recording who (`actor`) and
+    /// why (`note`). Opens the account first if there is none (credit limit 0).
+    ///
+    /// A deposit that is not positive and an adjustment of zero are refused here,
+    /// before the database is touched. Everything else is the schema's call: a
+    /// downward adjustment past the credit limit comes back as
+    /// `InsufficientFunds`, and a replayed key as `AlreadyApplied`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn operator_entry(
+        &self,
+        user_id: &str,
+        currency: &str,
+        kind: OperatorEntry,
+        amount_minor: i64,
+        idempotency_key: &str,
+        actor: &str,
+        note: &str,
+    ) -> Result<ChargeOutcome, WalletError> {
+        let kind = match kind {
+            OperatorEntry::Deposit if amount_minor <= 0 => {
+                return Err(WalletError::Db(format!(
+                    "deposit amount must be positive, got {amount_minor}"
+                )));
+            }
+            OperatorEntry::Adjustment if amount_minor == 0 => {
+                return Err(WalletError::Db(
+                    "adjustment amount must not be zero".to_string(),
+                ));
+            }
+            OperatorEntry::Deposit => "deposit",
+            OperatorEntry::Adjustment => "adjustment",
+        };
+        self.create_wallet(user_id, currency, 0).await?;
+        treat_replay_as_success(
+            self.movement(
                 user_id,
                 currency,
-                balance_minor,
-                credit_limit_minor,
-                updated_at,
-            },
-        ))
+                kind,
+                amount_minor,
+                idempotency_key,
+                None,
+                Some(note),
+                Some(actor),
+            )
+            .await,
+        )
     }
 
     pub async fn deposit(
@@ -139,8 +323,17 @@ impl PgWalletDb {
         amount_minor: i64,
         idempotency_key: &str,
     ) -> Result<ChargeOutcome, WalletError> {
-        self.movement(user_id, currency, "deposit", amount_minor, idempotency_key, None, None)
-            .await
+        self.movement(
+            user_id,
+            currency,
+            "deposit",
+            amount_minor,
+            idempotency_key,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     /// Charge `amount_minor` (a **positive** number) against the wallet.
@@ -171,6 +364,7 @@ impl PgWalletDb {
             idempotency_key,
             broadcast_id,
             None,
+            None,
         )
         .await
     }
@@ -191,6 +385,7 @@ impl PgWalletDb {
             idempotency_key,
             broadcast_id,
             None,
+            None,
         )
         .await
     }
@@ -206,11 +401,12 @@ impl PgWalletDb {
         idempotency_key: &str,
         broadcast_id: Option<&str>,
         note: Option<&str>,
+        actor: Option<&str>,
     ) -> Result<ChargeOutcome, WalletError> {
         let res = sqlx::query(
             "INSERT INTO mm_wallet_transactions
-                 (user_id, currency, kind, amount_minor, idempotency_key, broadcast_id, note)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                 (user_id, currency, kind, amount_minor, idempotency_key, broadcast_id, note, actor)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
         )
         .bind(user_id)
         .bind(currency)
@@ -219,6 +415,7 @@ impl PgWalletDb {
         .bind(idempotency_key)
         .bind(broadcast_id)
         .bind(note)
+        .bind(actor)
         .execute(&self.pool)
         .await;
 

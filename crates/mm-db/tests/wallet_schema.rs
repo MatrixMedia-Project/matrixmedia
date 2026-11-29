@@ -930,4 +930,27 @@ pg_test!(the_account_controls_change_inside_a_callers_transaction, pool, {
         !update_keep_active(&pool, "@nobody:example.org", true).await.expect("no error"),
         "no account means false, not an error"
     );
+
+    // Each change moves `updated_at`, which the admin view shows.
+    let backdate = || {
+        sqlx::query(
+            "UPDATE mm_broadcaster_wallet SET updated_at = now() - interval '1 day'
+              WHERE user_id = '@ivy:example.org'",
+        )
+        .execute(&pool)
+    };
+    let fresh = || {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT updated_at > now() - interval '1 hour' FROM mm_broadcaster_wallet
+              WHERE user_id = '@ivy:example.org'",
+        )
+        .fetch_one(&pool)
+    };
+    backdate().await.expect("backdate");
+    assert!(update_keep_active(&pool, "@ivy:example.org", false).await.expect("flag"));
+    let flag_moved = fresh().await.expect("read");
+    backdate().await.expect("backdate");
+    assert!(update_minus_allowance(&pool, "@ivy:example.org", None).await.expect("allowance"));
+    let allowance_moved = fresh().await.expect("read");
+    assert_eq!((flag_moved, allowance_moved), (true, true), "updated_at moves with each control");
 });

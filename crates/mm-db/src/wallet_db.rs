@@ -556,7 +556,9 @@ pub async fn update_keep_active(
     user_id: &str,
     on: bool,
 ) -> Result<bool, WalletError> {
-    let res = sqlx::query("UPDATE mm_broadcaster_wallet SET keep_active = $2 WHERE user_id = $1")
+    let res = sqlx::query(
+        "UPDATE mm_broadcaster_wallet SET keep_active = $2, updated_at = now() WHERE user_id = $1",
+    )
         .bind(user_id)
         .bind(on)
         .execute(exec)
@@ -573,7 +575,10 @@ pub async fn update_minus_allowance(
     minor: Option<i64>,
 ) -> Result<bool, WalletError> {
     let res =
-        sqlx::query("UPDATE mm_broadcaster_wallet SET minus_allowance_minor = $2 WHERE user_id = $1")
+        sqlx::query(
+            "UPDATE mm_broadcaster_wallet SET minus_allowance_minor = $2, updated_at = now()
+              WHERE user_id = $1",
+        )
             .bind(user_id)
             .bind(minor)
             .execute(exec)

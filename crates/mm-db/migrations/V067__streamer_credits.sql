@@ -21,8 +21,9 @@ ALTER TABLE mm_broadcaster_wallet ADD COLUMN IF NOT EXISTS keep_active BOOLEAN N
 ALTER TABLE mm_broadcaster_wallet ADD COLUMN IF NOT EXISTS minus_allowance_minor BIGINT
     CHECK (minus_allowance_minor IS NULL OR minus_allowance_minor >= 0);      -- NULL = the server-wide setting
 ALTER TABLE mm_wallet_transactions ADD COLUMN IF NOT EXISTS actor TEXT;       -- who made a deposit or adjustment
-ALTER TABLE mm_usage_events ADD COLUMN IF NOT EXISTS waived_reason TEXT
-    CHECK (waived_reason IS NULL OR waived_reason IN ('billing_off'));
+-- Why a usage event was not charged. The only value written is 'billing_off'. No
+-- CHECK: adding one scans this, the largest table here, under an exclusive lock.
+ALTER TABLE mm_usage_events ADD COLUMN IF NOT EXISTS waived_reason TEXT;
 ALTER TABLE mm_streams ADD COLUMN IF NOT EXISTS relays_stopped_at TIMESTAMPTZ;
 CREATE TABLE IF NOT EXISTS mm_billing_state (
     id BOOLEAN PRIMARY KEY DEFAULT true CHECK (id), charging_since TIMESTAMPTZ,    -- NULL = billing is off

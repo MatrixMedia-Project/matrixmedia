@@ -7,6 +7,7 @@
 //! reasons CR-604 requires.
 
 use chrono::{DateTime, Utc};
+use mm_core::fleet::ladder::DemotionStep;
 use sqlx::PgPool;
 
 /// A broadcast's persisted ladder state.
@@ -239,19 +240,17 @@ impl PgLadderDb {
     /// delivered when the credit notice announcing it was delivered first. A decision
     /// is internal and never sent, and a lift needs no notice, so neither counts; an
     /// unrecognised rung string does not count either.
+    ///
+    /// The rung order is [`DemotionStep::ALL`]'s, bound as an array, so the two cannot
+    /// drift apart.
     pub async fn undelivered_statements(&self) -> Result<i64, LadderDbError> {
+        let order: Vec<&str> = DemotionStep::ALL.iter().map(|s| s.as_str()).collect();
         sqlx::query_scalar(
             "SELECT count(*) FROM mm_demotion_events
               WHERE delivered_at IS NULL AND kind = 'applied'
-                AND array_position(
-                        ARRAY['healthy', 'stop_provisioning', 'reduce_quality',
-                              'drain_to_origin', 'end_with_slate', 'overrun']::TEXT[],
-                        to_step)
-                  > array_position(
-                        ARRAY['healthy', 'stop_provisioning', 'reduce_quality',
-                              'drain_to_origin', 'end_with_slate', 'overrun']::TEXT[],
-                        from_step)",
+                AND array_position($1::TEXT[], to_step) > array_position($1::TEXT[], from_step)",
         )
+        .bind(&order)
         .fetch_one(&self.pool)
         .await
         .map_err(db)

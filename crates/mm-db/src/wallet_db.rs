@@ -154,18 +154,9 @@ impl PgWalletDb {
         currency: &str,
         credit_limit_minor: i64,
     ) -> Result<(), WalletError> {
-        sqlx::query(
-            "INSERT INTO mm_broadcaster_wallet (user_id, currency, credit_limit_minor)
-             VALUES ($1, $2, $3)
-             ON CONFLICT (user_id) DO NOTHING",
-        )
-        .bind(user_id)
-        .bind(currency)
-        .bind(credit_limit_minor)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| WalletError::Db(e.to_string()))?;
-        Ok(())
+        insert_wallet(&self.pool, user_id, currency, credit_limit_minor)
+            .await
+            .map_err(|e| WalletError::Db(e.to_string()))
     }
 
     pub async fn get(&self, user_id: &str) -> Result<Option<Wallet>, WalletError> {
@@ -314,7 +305,11 @@ impl PgWalletDb {
     }
 
     /// A deposit or adjustment made by an operator, recording who (`actor`) and
-    /// why (`note`). Opens the account first if there is none (credit limit 0).
+    /// why (`note`). Opens the account if there is none (credit limit 0).
+    ///
+    /// Opening the account and writing the entry are one transaction: a refused or
+    /// failed entry leaves no account behind, since an account row is what makes a
+    /// streamer's usage billable.
     ///
     /// A deposit that is not positive and an adjustment of zero are refused here,
     /// before the database is touched. Everything else is the schema's call: a
@@ -345,20 +340,39 @@ impl PgWalletDb {
             OperatorEntry::Deposit => "deposit",
             OperatorEntry::Adjustment => "adjustment",
         };
-        self.create_wallet(user_id, currency, 0).await?;
-        treat_replay_as_success(
-            self.movement(
-                user_id,
-                currency,
-                kind,
-                amount_minor,
-                idempotency_key,
-                None,
-                Some(note),
-                Some(actor),
-            )
-            .await,
-        )
+        let row = MovementRow {
+            user_id,
+            currency,
+            kind,
+            signed_amount_minor: amount_minor,
+            idempotency_key,
+            broadcast_id: None,
+            note: Some(note),
+            actor: Some(actor),
+        };
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| WalletError::Db(e.to_string()))?;
+        if let Err(e) = insert_wallet(&mut *tx, user_id, currency, 0).await {
+            return Err(WalletError::Db(e.to_string()));
+        }
+        // Any refusal rolls the account back with the entry, before `classify`
+        // reads on the pool.
+        let res = match insert_movement(&mut *tx, &row).await {
+            Ok(()) => tx.commit().await,
+            Err(e) => {
+                if let Err(rb) = tx.rollback().await {
+                    tracing::warn!(error = %rb, "wallet: rolling back a refused entry failed");
+                }
+                Err(e)
+            }
+        };
+        treat_replay_as_success(match res {
+            Ok(()) => Ok(ChargeOutcome::Applied),
+            Err(e) => Err(self.classify(e, user_id, currency, amount_minor).await),
+        })
     }
 
     pub async fn deposit(
@@ -448,24 +462,18 @@ impl PgWalletDb {
         note: Option<&str>,
         actor: Option<&str>,
     ) -> Result<ChargeOutcome, WalletError> {
-        let res = sqlx::query(
-            "INSERT INTO mm_wallet_transactions
-                 (user_id, currency, kind, amount_minor, idempotency_key, broadcast_id, note, actor)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-        )
-        .bind(user_id)
-        .bind(currency)
-        .bind(kind)
-        .bind(signed_amount_minor)
-        .bind(idempotency_key)
-        .bind(broadcast_id)
-        .bind(note)
-        .bind(actor)
-        .execute(&self.pool)
-        .await;
-
-        match res {
-            Ok(_) => Ok(ChargeOutcome::Applied),
+        let row = MovementRow {
+            user_id,
+            currency,
+            kind,
+            signed_amount_minor,
+            idempotency_key,
+            broadcast_id,
+            note,
+            actor,
+        };
+        match insert_movement(&self.pool, &row).await {
+            Ok(()) => Ok(ChargeOutcome::Applied),
             Err(e) => Err(self.classify(e, user_id, currency, signed_amount_minor).await),
         }
     }
@@ -522,6 +530,62 @@ impl PgWalletDb {
             _ => WalletError::Db(e.to_string()),
         }
     }
+}
+
+/// Open an account if there is none; an existing one is left exactly as it is.
+async fn insert_wallet(
+    exec: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    currency: &str,
+    credit_limit_minor: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO mm_broadcaster_wallet (user_id, currency, credit_limit_minor)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (user_id) DO NOTHING",
+    )
+    .bind(user_id)
+    .bind(currency)
+    .bind(credit_limit_minor)
+    .execute(exec)
+    .await?;
+    Ok(())
+}
+
+/// One ledger row about to be written.
+struct MovementRow<'a> {
+    user_id: &'a str,
+    currency: &'a str,
+    kind: &'a str,
+    signed_amount_minor: i64,
+    idempotency_key: &'a str,
+    broadcast_id: Option<&'a str>,
+    note: Option<&'a str>,
+    actor: Option<&'a str>,
+}
+
+/// The ledger insert, on the pool or inside a transaction. The schema's refusals
+/// come back as the raw database error, for [`PgWalletDb::classify`] to name.
+async fn insert_movement(
+    exec: impl sqlx::PgExecutor<'_>,
+    r: &MovementRow<'_>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO mm_wallet_transactions
+             (user_id, currency, kind, amount_minor, idempotency_key, broadcast_id, note, actor)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(r.user_id)
+    .bind(r.currency)
+    .bind(r.kind)
+    .bind(r.signed_amount_minor)
+    .bind(r.idempotency_key)
+    .bind(r.broadcast_id)
+    .bind(r.note)
+    .bind(r.actor)
+    .execute(exec)
+    .await?;
+    Ok(())
 }
 
 /// Wraps a movement so a replay reads as success.

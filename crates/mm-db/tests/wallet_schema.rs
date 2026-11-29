@@ -812,3 +812,87 @@ pg_test!(the_entry_stored_under_a_key_can_be_read_back, pool, {
     assert_eq!(charge.amount_minor, -20);
     assert_eq!(charge.broadcast_id.as_deref(), Some("b9"));
 });
+
+// The account is opened and the entry written in one transaction: an entry the
+// schema refuses takes the account it would have opened with it, because an
+// account row is what makes a streamer's usage billable.
+pg_test!(a_refused_first_entry_leaves_no_account, pool, {
+    let db = PgWalletDb::new(pool.clone());
+    let err = db
+        .operator_entry(
+            "@fay:example.org",
+            "eur",
+            OperatorEntry::Adjustment,
+            -150,
+            "admin:k-fay",
+            "@op:example.org",
+            "correction",
+        )
+        .await
+        .expect_err("a first entry below zero must be refused");
+    assert!(
+        matches!(err, WalletError::InsufficientFunds { requested_minor: -150, .. }),
+        "got {err}"
+    );
+    assert!(
+        db.get("@fay:example.org").await.expect("get").is_none(),
+        "the refused entry left no account behind"
+    );
+    assert_eq!(ledger_rows(&pool, "@fay:example.org").await, 0);
+});
+
+// A replay inside the transaction is still a success that moves nothing, and the
+// account the first entry opened stays.
+pg_test!(a_replayed_entry_is_still_a_success_inside_the_transaction, pool, {
+    let db = PgWalletDb::new(pool.clone());
+    let entry = || {
+        db.operator_entry(
+            "@gus:example.org",
+            "eur",
+            OperatorEntry::Deposit,
+            400,
+            "admin:k-gus",
+            "@op:example.org",
+            "bank transfer",
+        )
+    };
+    assert_eq!(entry().await.expect("first"), ChargeOutcome::Applied);
+    assert_eq!(entry().await.expect("replay"), ChargeOutcome::AlreadyApplied);
+    assert_eq!(balance(&pool, "@gus:example.org").await, 400, "the money moved once");
+    assert_eq!(ledger_rows(&pool, "@gus:example.org").await, 1);
+    let w = db.get("@gus:example.org").await.expect("get").expect("the account exists");
+    assert_eq!(w.currency, "eur");
+});
+
+// An entry in a currency the account does not hold is refused, and the account
+// is exactly as it was.
+pg_test!(an_entry_in_another_currency_leaves_the_account_as_it_was, pool, {
+    let db = PgWalletDb::new(pool.clone());
+    new_wallet(&pool, "@hal:example.org", "usd", 0).await;
+    tx(&pool, "@hal:example.org", "usd", "deposit", 900, "hal-d1")
+        .await
+        .expect("deposit");
+    let err = db
+        .operator_entry(
+            "@hal:example.org",
+            "eur",
+            OperatorEntry::Deposit,
+            100,
+            "admin:k-hal",
+            "@op:example.org",
+            "bank transfer",
+        )
+        .await
+        .expect_err("an eur entry on a usd account must be refused");
+    assert!(
+        matches!(
+            &err,
+            WalletError::CurrencyMismatch { wallet, attempted, .. } if wallet == "usd" && attempted == "eur"
+        ),
+        "got {err}"
+    );
+    let w = db.get("@hal:example.org").await.expect("get").expect("wallet");
+    assert_eq!(w.currency, "usd");
+    assert_eq!(w.balance_minor, 900);
+    assert_eq!(ledger_rows(&pool, "@hal:example.org").await, 1);
+});

@@ -58,13 +58,19 @@ jobs:
       # Postgres is installed via apt (not a `services:` container) because the
       # ARC runners have no Docker-in-Docker (platform handoff
       # 2026-05-08-custom-runner-image-and-dind).
+      #
+      # Both mm-runners are on one host and share /var/lib/apt, and cargo-test and spec-gen
+      # reach this step in the same second. `-o DPkg::Lock::Timeout` does not cover that: apt
+      # waits that long only for the dpkg locks (apt-get install). `apt-get update` takes
+      # /var/lib/apt/lists/lock without waiting, so the second job failed at once with "E:
+      # Could not get lock /var/lib/apt/lists/lock", exit code 100, and ran no test (pull
+      # request #212, 2026-11-28). scripts/ci-apt-get.sh runs the same apt-get and, while
+      # another process holds an apt lock, tries again for up to 3 minutes before it fails the
+      # step. Any other apt error still fails at once. The reasons are in the script.
       - name: install build toolchain + postgres
         run: |
-          # DPkg::Lock::Timeout: a sibling job on the shared self-hosted
-          # runners may hold the apt lists lock; wait it out instead of
-          # failing the run in 8 seconds.
-          sudo apt-get -o DPkg::Lock::Timeout=180 update -qq
-          sudo apt-get -o DPkg::Lock::Timeout=180 install -y -qq --no-install-recommends \
+          bash scripts/ci-apt-get.sh update -qq
+          bash scripts/ci-apt-get.sh install -y -qq --no-install-recommends \
             build-essential pkg-config libssl-dev postgresql postgresql-client
           # Start the auto-created cluster (service works on the Ubuntu runner
           # image; pg_ctlcluster is the fallback if init is absent).
@@ -156,9 +162,9 @@ jobs:
       # has no C compiler); no postgres needed — the emitter only builds.
       - name: install build toolchain
         run: |
-          # Wait out the apt lists lock (shared self-hosted runners, see cargo-test).
-          sudo apt-get -o DPkg::Lock::Timeout=180 update -qq
-          sudo apt-get -o DPkg::Lock::Timeout=180 install -y -qq --no-install-recommends \
+          # Waits while another job on the host holds an apt lock: see cargo-test.
+          bash scripts/ci-apt-get.sh update -qq
+          bash scripts/ci-apt-get.sh install -y -qq --no-install-recommends \
             build-essential pkg-config libssl-dev
 
       # Own CARGO_HOME per runner, and rust-cache leaves bin/ alone: see cargo-test.

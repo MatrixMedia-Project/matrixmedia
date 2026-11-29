@@ -1139,6 +1139,32 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/_mm/client/v1/credits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The caller's own credit standing, for an in-app banner
+         * @description Read-only, and only about the authenticated caller: no parameter names
+         *     another user. Always 200. Only `{"enforced": false}` while the credit
+         *     rules are not in force for the caller: billing off, the server only
+         *     observing, no account, or an account that cannot be read. Otherwise the
+         *     balance, whether the caller may go live, their standing, the minutes
+         *     left, and the newest notice the bot delivered to them that is still
+         *     open. Apps built before this route never call it.
+         */
+        get: operations["getCredits"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/_mm/client/v1/turn-credentials": {
         parameters: {
             query?: never;
@@ -1929,6 +1955,48 @@ export interface components {
             active_streams: components["schemas"]["ActiveStreamEntry"][];
         };
         /**
+         * @description Body of `GET /credits`: the caller's own account, for an in-app banner.
+         *     While the credit rules are not in force for the caller (billing off,
+         *     the server only observing, no account, or an account that cannot be
+         *     read) only `enforced: false` is sent; every other field is absent,
+         *     never null. Mirrors mm-api's `CreditsResponse`
+         *     (crates/mm-api/src/client.rs).
+         */
+        CreditsResponse: {
+            /** @description Whether the credit rules are in force for the caller. */
+            enforced: boolean;
+            /**
+             * Format: int64
+             * @description The account's position in minor currency units: the balance less
+             *     usage not yet charged. Below zero is credit extended.
+             */
+            balance_minor?: number | null;
+            /** @description The account's currency, lower-case (for example `eur`). */
+            currency?: string | null;
+            /** @description Whether the caller may start a new stream now. */
+            can_go_live?: boolean | null;
+            /** @description `served`, `in_allowance` or `allowance_ended`. */
+            standing?: string | null;
+            /**
+             * Format: int32
+             * @description Whole minutes until zero for a positive balance, until the end of
+             *     the allowance at or below zero. Absent when nothing is burning,
+             *     when there is no limit, or when the allowance has already ended.
+             */
+            minutes_left?: number | null;
+            /** @description The newest notice delivered to the caller that is still open. */
+            notice?: null | components["schemas"]["CreditNotice"];
+        };
+        /** @description A credit notice the bot delivered to the caller. */
+        CreditNotice: {
+            /** @description The notice's kind, for example `below_zero` or `at_balance:500`. */
+            kind: string;
+            /** @description The text the bot sent. */
+            message: string;
+            /** @description RFC 3339 time the notice was delivered. */
+            sent_at: string;
+        };
+        /**
          * @description Short-lived coturn REST credentials from `GET /turn-credentials`.
          *     Endpoint is opt-in server-side (`MM_TURN_SHARED_SECRET`); returns
          *     404 when unset. Mirrors mm-api's `TurnCredentialsResponse`.
@@ -2449,6 +2517,26 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
+            /**
+             * @description The account balance is below zero (`MM_BALANCE_TOO_LOW`): a new
+             *     stream cannot start until credits are added. Only while the
+             *     server's credit rules are in force.
+             */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "error": "MM_BALANCE_TOO_LOW",
+                     *       "message": "You cannot start a stream while your account balance is below zero. Add credits, then try again.",
+                     *       "retry_after_ms": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             403: components["responses"]["Forbidden"];
             409: components["responses"]["Conflict"];
             429: components["responses"]["RateLimited"];
@@ -3900,6 +3988,27 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ActiveStreamsResponse"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    getCredits: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The caller's own credit standing; only `enforced` is present while the credit rules are not in force. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreditsResponse"];
                 };
             };
             401: components["responses"]["Unauthorized"];

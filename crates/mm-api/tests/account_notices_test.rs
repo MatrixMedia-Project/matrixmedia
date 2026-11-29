@@ -250,6 +250,220 @@ async fn a_refused_reinvite_still_delivers() {
     assert_eq!(sends[0].body["body"], json!("hello"));
 }
 
+// ---------------------------------------------------------------------------
+// The credits route (`GET /_mm/client/v1/credits`), through `credits_for`.
+// ---------------------------------------------------------------------------
+
+const BOB: &str = "@bob:example.org";
+const CAROL: &str = "@carol:example.org";
+
+/// The lock, migrations, and the wallet, usage, rate card and notice tables wiped.
+async fn fresh_credits() -> Option<(PgPool, MutexGuard<'static, ()>)> {
+    let guard = lock().lock().await;
+    let pool = try_pool().await?;
+    mm_db::run_pg_migrations(&pool).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL mm.ledger_maintenance = 'on'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    for t in [
+        "mm_credit_notices",
+        "mm_usage_events",
+        "mm_wallet_transactions",
+        "mm_rate_card",
+        "mm_broadcaster_wallet",
+    ] {
+        sqlx::query(&format!("DELETE FROM {t}"))
+            .execute(&mut *tx)
+            .await
+            .unwrap_or_else(|e| panic!("wipe {t}: {e}"));
+    }
+    tx.commit().await.unwrap();
+    Some((pool, guard))
+}
+
+/// An account in eur holding `deposit`, owing `owed_milli` thousandths of a GB of
+/// egress not yet charged.
+async fn account(pool: &PgPool, user: &str, deposit: i64, owed_milli: i64) {
+    let w = mm_db::wallet_db::PgWalletDb::new(pool.clone());
+    w.create_wallet(user, "eur", 0).await.expect("wallet");
+    if deposit > 0 {
+        w.deposit(user, "eur", deposit, &format!("dep-{user}"))
+            .await
+            .expect("deposit");
+    }
+    if owed_milli > 0 {
+        sqlx::query(
+            "INSERT INTO mm_usage_events (user_id, broadcast_id, unit, quantity_milli, idempotency_key, occurred_at)
+             VALUES ($1, 'b-credits', 'egress_gb', $2, $3, now() - interval '5 minutes')",
+        )
+        .bind(user)
+        .bind(owed_milli)
+        .bind(format!("credits-{user}"))
+        .execute(pool)
+        .await
+        .expect("usage");
+    }
+}
+
+async fn notice_row(
+    pool: &PgPool,
+    user: &str,
+    kind: &str,
+    message: &str,
+    delivered_at: Option<&str>,
+    cleared_at: Option<&str>,
+) {
+    sqlx::query(
+        "INSERT INTO mm_credit_notices (user_id, kind, message, position_minor, delivered_at, cleared_at)
+         VALUES ($1, $2, $3, -50, $4::timestamptz, $5::timestamptz)",
+    )
+    .bind(user)
+    .bind(kind)
+    .bind(message)
+    .bind(delivered_at)
+    .bind(cleared_at)
+    .execute(pool)
+    .await
+    .expect("notice row");
+}
+
+fn credits_config(
+    billing_enabled: bool,
+    mode: mm_core::fleet::ladder::LadderMode,
+) -> mm_core::config::Config {
+    let mut cfg = mm_core::config::Config::default();
+    cfg.fleet.billing_enabled = billing_enabled;
+    cfg.fleet.ladder_mode = mode;
+    cfg.fleet.wallet_currency = "eur".into();
+    cfg.fleet.credit_minus_allowance_minor = 0;
+    cfg
+}
+
+#[tokio::test]
+async fn the_credits_route_answers_only_when_the_rules_are_in_force() {
+    use mm_api::credit_gate::credits_for;
+    use mm_core::fleet::ladder::LadderMode;
+
+    let Some((pool, _guard)) = fresh_credits().await else {
+        return;
+    };
+    for (unit, p) in [("egress_gb", 150), ("relay_hour", 1200)] {
+        sqlx::query(
+            "INSERT INTO mm_rate_card (version, currency, unit, price_minor) VALUES (1, 'eur', $1, $2)",
+        )
+        .bind(unit)
+        .bind(p)
+        .execute(&pool)
+        .await
+        .expect("price");
+    }
+    // Alice deposited 100 and owes 150 for one metered GB: position -50, with her own
+    // allowance of 200.
+    account(&pool, ALICE, 100, 1000).await;
+    assert!(
+        mm_db::wallet_db::PgWalletDb::new(pool.clone())
+            .set_minus_allowance(ALICE, Some(200))
+            .await
+            .unwrap()
+    );
+    // Her open, delivered below-zero notice is the one reported; an open notice not yet
+    // delivered and a cleared one delivered later are not.
+    notice_row(
+        &pool,
+        ALICE,
+        "below_zero",
+        "Your balance is below zero.",
+        Some("2026-11-28T10:00:00Z"),
+        None,
+    )
+    .await;
+    notice_row(&pool, ALICE, "allowance_time", "Not delivered yet.", None, None).await;
+    notice_row(
+        &pool,
+        ALICE,
+        "at_balance:500",
+        "Already cleared.",
+        Some("2026-11-28T11:00:00Z"),
+        Some("2026-11-28T11:30:00Z"),
+    )
+    .await;
+    // Carol owes 300 with nothing deposited: position -300, past the allowance of 0.
+    account(&pool, CAROL, 0, 2000).await;
+
+    let now = chrono::Utc::now();
+
+    // Billing off: `{"enforced": false}` and no other key.
+    let off = credits_for(
+        Some(&pool),
+        &credits_config(false, LadderMode::Degrade),
+        ALICE,
+        now,
+    )
+    .await;
+    assert_eq!(serde_json::to_value(&off).unwrap(), json!({ "enforced": false }));
+    assert_eq!(serde_json::to_string(&off).unwrap(), r#"{"enforced":false}"#);
+
+    // Only observing: the same.
+    let observe = credits_for(
+        Some(&pool),
+        &credits_config(true, LadderMode::Observe),
+        ALICE,
+        now,
+    )
+    .await;
+    assert_eq!(serde_json::to_value(&observe).unwrap(), json!({ "enforced": false }));
+
+    // No database: the same.
+    let degrade = credits_config(true, LadderMode::Degrade);
+    let no_db = credits_for(None, &degrade, ALICE, now).await;
+    assert_eq!(serde_json::to_value(&no_db).unwrap(), json!({ "enforced": false }));
+
+    // Billing on, Degrade: Alice's own account, below zero and in her allowance. Nothing
+    // is burning, so no minutes are known.
+    let alice = credits_for(Some(&pool), &degrade, ALICE, now).await;
+    assert_eq!(
+        serde_json::to_value(&alice).unwrap(),
+        json!({
+            "enforced": true,
+            "balance_minor": -50,
+            "currency": "eur",
+            "can_go_live": false,
+            "standing": "in_allowance",
+            "notice": {
+                "kind": "below_zero",
+                "message": "Your balance is below zero.",
+                "sent_at": "2026-11-28T10:00:00+00:00"
+            }
+        })
+    );
+    assert!(alice.enforced);
+    assert_eq!(alice.balance_minor, Some(-50));
+    assert_eq!(alice.can_go_live, Some(false));
+    assert_eq!(alice.standing.as_deref(), Some("in_allowance"));
+    assert_eq!(alice.notice.as_ref().map(|n| n.kind.as_str()), Some("below_zero"));
+
+    // Another user (no account) gets `{"enforced": false}`, never Alice's numbers.
+    let bob = credits_for(Some(&pool), &degrade, BOB, now).await;
+    assert_eq!(serde_json::to_value(&bob).unwrap(), json!({ "enforced": false }));
+
+    // An account at the end of its allowance: may not go live, no minutes left.
+    let carol = credits_for(Some(&pool), &degrade, CAROL, now).await;
+    assert_eq!(
+        serde_json::to_value(&carol).unwrap(),
+        json!({
+            "enforced": true,
+            "balance_minor": -300,
+            "currency": "eur",
+            "can_go_live": false,
+            "standing": "allowance_ended"
+        })
+    );
+    assert_eq!(carol.minutes_left, None);
+    assert!(carol.notice.is_none(), "Carol has no notice, and never Alice's");
+}
+
 #[tokio::test]
 async fn a_homeserver_that_refuses_the_room_is_an_error_and_stores_nothing() {
     let Some(h) = fresh().await else { return };

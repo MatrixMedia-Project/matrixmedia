@@ -9,14 +9,22 @@
 //! In `create_stream_record` the gate runs after the active-stream check, so a room
 //! that is already live still answers 409 `MM_STREAM_ACTIVE` naming its stream (the
 //! answer apps resume by), and before the E2EE checks and the SFU room creation.
+//!
+//! [`credits_for`] reads the same numbers for the in-app banner
+//! (`GET /_mm/client/v1/credits`): only the caller's own account, never written to.
 
 use chrono::{DateTime, Utc};
 use mm_core::config::Config;
-use mm_core::fleet::credit::{may_start_stream, may_use_relays_at_start, CreditSettings};
+use mm_core::fleet::credit::{
+    floor_minor, may_start_stream, may_use_relays_at_start, minutes_until, standing, Account,
+    CreditSettings, Standing,
+};
 use mm_core::fleet::ladder::LadderMode;
 use mm_fleet::credit_source::{AccountQuote, CreditSource, PgCreditSource};
 use sqlx::PgPool;
 
+use crate::account_notices::newest_delivered_notice;
+use crate::client::{CreditNotice, CreditsResponse};
 use crate::state::SharedState;
 
 /// The answer to a go-live refused because the account is below zero.
@@ -103,10 +111,111 @@ pub async fn start_decision(state: &SharedState, cfg: &Config, host_user_id: &st
     start_decision_with(state.pg_pool.as_ref(), cfg, host_user_id, Utc::now()).await
 }
 
+/// The credits route's answer while the rules are not in force for this caller.
+fn not_enforced() -> CreditsResponse {
+    CreditsResponse {
+        enforced: false,
+        balance_minor: None,
+        currency: None,
+        can_go_live: None,
+        standing: None,
+        minutes_left: None,
+        notice: None,
+    }
+}
+
+/// The wire name of a standing.
+fn standing_name(s: Standing) -> &'static str {
+    match s {
+        Standing::Served => "served",
+        Standing::InAllowance => "in_allowance",
+        Standing::AllowanceEnded => "allowance_ended",
+    }
+}
+
+/// Minutes until zero for a positive position, until the floor at or below zero.
+/// `None` when nothing is burning, when there is no floor to reach below zero, or when
+/// the allowance has already ended.
+fn minutes_left(a: &Account, s: &CreditSettings, burn_minor_per_hour: i64) -> Option<u32> {
+    if standing(a, s) == Standing::AllowanceEnded {
+        return None;
+    }
+    if a.position_minor > 0 {
+        return minutes_until(a.position_minor, burn_minor_per_hour);
+    }
+    let floor = floor_minor(a, s)?;
+    minutes_until(a.position_minor.saturating_add(floor), burn_minor_per_hour)
+}
+
+/// The credits route's answer for an account the rules are in force for.
+pub fn credits_answer(
+    quote: &AccountQuote,
+    settings: &CreditSettings,
+    notice: Option<CreditNotice>,
+) -> CreditsResponse {
+    let a = &quote.account;
+    CreditsResponse {
+        enforced: true,
+        balance_minor: Some(a.position_minor),
+        currency: Some(quote.currency.clone()),
+        can_go_live: Some(may_start_stream(a, settings)),
+        standing: Some(standing_name(standing(a, settings)).to_owned()),
+        minutes_left: minutes_left(a, settings, quote.burn_minor_per_hour),
+        notice,
+    }
+}
+
+/// `GET /_mm/client/v1/credits` for `user_id` at `now`: the caller's own account only.
+///
+/// `{"enforced": false}` and nothing else when billing is off, the ladder only
+/// observes, there is no database, the user has no account, or the account cannot be
+/// read or priced (logged once, without the balance). The same on/off rule as
+/// [`start_decision_with`], except that this route never reads anything in `Observe`.
+/// A notice that cannot be read is logged and left out; the numbers still answer.
+pub async fn credits_for(
+    pool: Option<&PgPool>,
+    cfg: &Config,
+    user_id: &str,
+    now: DateTime<Utc>,
+) -> CreditsResponse {
+    let Some(pool) = pool else {
+        return not_enforced();
+    };
+    if !cfg.fleet.billing_enabled || cfg.fleet.ladder_mode == LadderMode::Observe {
+        return not_enforced();
+    }
+    let quote = match PgCreditSource::new(pool.clone(), cfg.fleet.wallet_currency.clone())
+        .quote(user_id, now)
+        .await
+    {
+        Ok(Some(q)) => q,
+        Ok(None) => return not_enforced(),
+        Err(e) => {
+            tracing::warn!(
+                user_id = %user_id,
+                error = %e,
+                "credits route: the account could not be read or priced; answering not enforced"
+            );
+            return not_enforced();
+        }
+    };
+    let notice = match newest_delivered_notice(pool, user_id).await {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!(
+                user_id = %user_id,
+                error = %e,
+                "credits route: the newest notice could not be read; answering without it"
+            );
+            None
+        }
+    };
+    credits_answer(&quote, &cfg.fleet.credit_settings(), notice)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mm_core::fleet::credit::Account;
     use StartDecision::{Go, Refuse};
 
     fn settings(allowance: i64) -> CreditSettings {
@@ -197,5 +306,88 @@ mod tests {
             start_decision_with(None, &cfg, "@alice:example.org", Utc::now()).await,
             Go { relays: true }
         );
+    }
+
+    fn burning(
+        position_minor: i64,
+        keep_active: bool,
+        allowance: Option<i64>,
+        burn: i64,
+    ) -> AccountQuote {
+        AccountQuote {
+            account: Account {
+                position_minor,
+                keep_active,
+                allowance_minor: allowance,
+            },
+            currency: "eur".into(),
+            ledger_minor: position_minor,
+            owed_minor: 0,
+            accruing_minor: 0,
+            burn_minor_per_hour: burn,
+            relay_hour_price_minor: Some(1200),
+        }
+    }
+
+    #[test]
+    fn the_credits_answer_counts_minutes_to_zero_then_to_the_floor() {
+        let s = settings(0);
+        // 1200 at 600 an hour: 120 minutes to zero.
+        let a = credits_answer(&burning(1200, false, None, 600), &s, None);
+        assert_eq!(
+            serde_json::to_value(&a).unwrap(),
+            serde_json::json!({
+                "enforced": true,
+                "balance_minor": 1200,
+                "currency": "eur",
+                "can_go_live": true,
+                "standing": "served",
+                "minutes_left": 120
+            })
+        );
+        // -50 with an allowance of 200 at 600 an hour: 150 left, 15 minutes.
+        let a = credits_answer(&burning(-50, false, Some(200), 600), &s, None);
+        assert_eq!(a.standing.as_deref(), Some("in_allowance"));
+        assert_eq!(a.can_go_live, Some(false));
+        assert_eq!(a.minutes_left, Some(15));
+        // Nothing burning: no minutes.
+        assert_eq!(credits_answer(&burning(1200, false, None, 0), &s, None).minutes_left, None);
+        // At the end of the allowance: no minutes, even while burning.
+        let a = credits_answer(&burning(-300, false, Some(200), 600), &s, None);
+        assert_eq!(a.standing.as_deref(), Some("allowance_ended"));
+        assert_eq!(a.can_go_live, Some(false));
+        assert_eq!(a.minutes_left, None);
+        // A keep-active account below zero with no limit has no floor to reach.
+        let a = credits_answer(&burning(-500, true, None, 600), &s, None);
+        assert_eq!(a.standing.as_deref(), Some("served"));
+        assert_eq!(a.can_go_live, Some(true));
+        assert_eq!(a.minutes_left, None);
+    }
+
+    #[test]
+    fn the_credits_answer_carries_the_notice() {
+        let notice = CreditNotice {
+            kind: "below_zero".into(),
+            message: "Your balance is below zero.".into(),
+            sent_at: "2026-11-28T10:00:00+00:00".into(),
+        };
+        let a = credits_answer(&burning(-50, false, Some(200), 0), &settings(0), Some(notice));
+        assert_eq!(
+            serde_json::to_value(&a).unwrap()["notice"],
+            serde_json::json!({
+                "kind": "below_zero",
+                "message": "Your balance is below zero.",
+                "sent_at": "2026-11-28T10:00:00+00:00"
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_database_the_credits_route_is_not_enforced() {
+        let mut cfg = Config::default();
+        cfg.fleet.billing_enabled = true;
+        cfg.fleet.ladder_mode = LadderMode::Degrade;
+        let a = credits_for(None, &cfg, "@alice:example.org", Utc::now()).await;
+        assert_eq!(serde_json::to_string(&a).unwrap(), r#"{"enforced":false}"#);
     }
 }

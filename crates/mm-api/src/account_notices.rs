@@ -9,12 +9,18 @@
 //!
 //! The shape follows [`crate::follow_rooms::ensure_follow_room`]: a stored room is
 //! re-invited to and returned; otherwise the room is created, stored and returned.
+//!
+//! [`newest_delivered_notice`] reads back the newest notice a streamer was sent and that
+//! is still open, for the in-app banner (`GET /_mm/client/v1/credits`).
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use mm_core::error::MMError;
 use mm_fleet::credit_notices::CreditNotifier;
 use mm_matrix::client::HomeserverClient;
 use sqlx::PgPool;
+
+use crate::client::CreditNotice;
 
 /// The createRoom body for a streamer's account room: a direct chat with the bot, the
 /// streamer invited, and history visible from the invite on, so a streamer who accepts
@@ -84,6 +90,30 @@ pub async fn ensure_account_room(
     stored_room(pool, user_id).await?.ok_or_else(|| {
         MMError::Database("account room missing right after it was stored".to_owned())
     })
+}
+
+/// The newest notice delivered to `user_id` that is still open (`cleared_at IS NULL`,
+/// `delivered_at IS NOT NULL`, newest by `delivered_at`), for the credits route. Only
+/// that user's rows are read. `Ok(None)` when there is none.
+pub async fn newest_delivered_notice(
+    pool: &PgPool,
+    user_id: &str,
+) -> Result<Option<CreditNotice>, MMError> {
+    let row: Option<(String, String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT kind, message, delivered_at FROM mm_credit_notices
+          WHERE user_id = $1 AND cleared_at IS NULL AND delivered_at IS NOT NULL
+          ORDER BY delivered_at DESC, id DESC
+          LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| MMError::Database(format!("credit notice lookup failed: {e}")))?;
+    Ok(row.map(|(kind, message, delivered_at)| CreditNotice {
+        kind,
+        message,
+        sent_at: delivered_at.to_rfc3339(),
+    }))
 }
 
 /// Delivers credit notices into each streamer's account room, as the bot.

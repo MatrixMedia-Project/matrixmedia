@@ -506,6 +506,7 @@ fn api_router() -> OpenApiRouter<SharedState> {
         .routes(routes!(start_recording, stop_recording))
         .routes(routes!(list_room_streams))
         .routes(routes!(list_active_mine))
+        .routes(routes!(get_credits))
         .routes(routes!(get_turn_credentials))
         .routes(routes!(list_room_recordings))
         .routes(routes!(get_recording, delete_recording))
@@ -1071,6 +1072,7 @@ pub async fn publish_stream_started_with(
         (status = 201, description = "Stream created", body = CreateStreamResponse),
         (status = 401, description = "Missing/invalid MM JWT", body = ErrorResponse),
         (status = 403, description = "Caller lacks streaming permission or is suspended", body = ErrorResponse),
+        (status = 402, description = "The account balance is below zero (MM_BALANCE_TOO_LOW)", body = ErrorResponse),
         (status = 409, description = "A stream is already active in this room", body = ErrorResponse),
         (status = 501, description = "E2EE flag conflicts with server config: requested but disabled, or required but not requested (MM_FEATURE_DISABLED)", body = ErrorResponse),
     ),
@@ -5412,6 +5414,78 @@ async fn list_active_mine(
         })
         .collect();
     Ok(Json(ActiveStreamsResponse { active_streams: entries }))
+}
+
+/// Response body for `GET /credits`: the caller's own account, for an in-app banner.
+///
+/// While the credit rules are not in force for the caller (billing off, the ladder
+/// only observing, no account, or an account that cannot be read) only
+/// `enforced: false` is sent; every other field is absent, never null.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct CreditsResponse {
+    /// Whether the credit rules are in force for the caller.
+    pub enforced: bool,
+    /// The account's position in minor currency units: the balance less usage not yet
+    /// charged. Below zero is credit extended.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub balance_minor: Option<i64>,
+    /// The account's currency, lower-case (for example `eur`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    /// Whether the caller may start a new stream now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub can_go_live: Option<bool>,
+    /// `served`, `in_allowance` or `allowance_ended`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub standing: Option<String>,
+    /// Whole minutes until zero for a positive balance, until the end of the allowance
+    /// at or below zero. Absent when nothing is burning, when there is no limit, or
+    /// when the allowance has already ended.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minutes_left: Option<u32>,
+    /// The newest notice delivered to the caller that is still open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<CreditNotice>,
+}
+
+/// A credit notice the bot delivered to the caller.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct CreditNotice {
+    /// The notice's kind, for example `below_zero` or `at_balance:500`.
+    pub kind: String,
+    /// The text the bot sent.
+    pub message: String,
+    /// RFC 3339 time the notice was delivered.
+    pub sent_at: String,
+}
+
+/// GET /credits -- the caller's own credit standing, for an in-app banner.
+///
+/// Read-only, and only about the authenticated caller: no parameter names another
+/// user. Always 200. Only `{"enforced": false}` while the credit rules are not in
+/// force for the caller: billing off, the server only observing, no account, or an
+/// account that cannot be read. The logic is `credit_gate::credits_for`.
+#[utoipa::path(
+    get,
+    path = "/credits",
+    tag = "streams",
+    responses(
+        (status = 200, description = "The caller's own credit standing; only `enforced: false` while the credit rules are not in force", body = CreditsResponse),
+        (status = 401, description = "Missing/invalid MM JWT", body = ErrorResponse),
+    ),
+    security(("mm_jwt" = [])),
+)]
+async fn get_credits(auth: AuthUser, State(state): State<SharedState>) -> Json<CreditsResponse> {
+    let cfg = state.config();
+    Json(
+        crate::credit_gate::credits_for(
+            state.pg_pool.as_ref(),
+            &cfg,
+            &auth.user_id.0,
+            chrono::Utc::now(),
+        )
+        .await,
+    )
 }
 
 // ---------------------------------------------------------------------------

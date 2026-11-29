@@ -451,6 +451,13 @@ async fn notice_rows(pool: &PgPool) -> i64 {
         .expect("count notices")
 }
 
+async fn open_notice_rows(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM mm_credit_notices WHERE cleared_at IS NULL")
+        .fetch_one(pool)
+        .await
+        .expect("count open notices")
+}
+
 macro_rules! pg_test {
     ($name:ident, $pool:ident, $body:block) => {
         #[tokio::test]
@@ -1168,4 +1175,42 @@ pg_test!(the_undelivered_gauge_counts_only_imposed_restrictions, pool, {
     .expect("record");
 
     assert_eq!(db.undelivered_statements().await.expect("count"), 1);
+});
+
+// ── Final fix wave F2: open notices do not survive a time the rules were off ──
+
+/// A delivered `allowance_ended` notice two days old is still open; `off` is a tick
+/// with the rules not in force. It closes the row, so when the rules are back the
+/// streamer is warned afresh and the lead runs from that new warning.
+async fn an_old_announcement_is_closed_by(pool: &PgPool, off: LadderRules) {
+    live_broadcast(pool, "b1", ALICE).await;
+    let t0 = now_s();
+    seed_notice(pool, ALICE, "allowance_ended", t0 - Duration::days(2)).await;
+    let h = Harness::new(pool);
+    h.credits.set(ALICE, -200, 1200);
+
+    let r = h.tick(&off, t0).await;
+    assert!(r.actuation_failures.is_empty(), "{:?}", r.actuation_failures);
+    assert_eq!(open_notice_rows(pool).await, 0, "the old announcement is closed");
+    assert!(h.messages().is_empty(), "{:?}", h.messages());
+
+    let r = h.tick(&degrade(), t0 + minutes(1)).await;
+    assert_eq!(h.messages().len(), 1, "a new notice: {:?}", h.messages());
+    assert_eq!(h.messages_containing("in about 15 minutes"), 1, "{:?}", h.messages());
+    assert_eq!(r.notices_sent, vec![(ALICE.to_string(), "allowance_ended".to_string())]);
+    assert!(
+        !h.calls().iter().any(|c| c.starts_with("drain_to_origin")),
+        "relays stopped on the old announcement: {:?}",
+        h.calls()
+    );
+    assert_eq!(r.waiting_for_notice, vec!["b1".to_string()]);
+}
+
+pg_test!(an_old_announcement_does_not_count_after_the_rules_were_off, pool, {
+    an_old_announcement_is_closed_by(&pool, rules(LadderMode::Observe)).await;
+});
+
+pg_test!(an_old_announcement_does_not_count_after_billing_was_off, pool, {
+    an_old_announcement_is_closed_by(&pool, LadderRules { billing_enabled: false, ..degrade() })
+        .await;
 });

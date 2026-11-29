@@ -355,6 +355,23 @@ async fn close(pool: &PgPool, id: i64, now: DateTime<Utc>) -> Result<bool, Strin
         .map_err(|e| format!("credit notices: close a notice: {e}"))
 }
 
+/// Close every open notice of every user; returns how many were closed.
+///
+/// The low-balance loop calls this on each tick while the rules are not in force
+/// (billing off, or mode observe): whatever those notices announced was lifted
+/// without a word, so none of them may stand as "the announcement" when the rules
+/// come back. The next notice pass then warns afresh and the lead runs from that new
+/// warning. While the rules are in force [`notice_pass`] owns the rows, and this
+/// must not run.
+pub async fn close_all_open(pool: &PgPool, now: DateTime<Utc>) -> Result<u64, String> {
+    sqlx::query("UPDATE mm_credit_notices SET cleared_at = $1 WHERE cleared_at IS NULL")
+        .bind(now)
+        .execute(pool)
+        .await
+        .map(|done| done.rows_affected())
+        .map_err(|e| format!("credit notices: close every open notice: {e}"))
+}
+
 /// Open a row for `key`; `None` when the user already has an open one.
 async fn insert_open(
     pool: &PgPool,

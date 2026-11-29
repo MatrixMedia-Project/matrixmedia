@@ -18,6 +18,9 @@
 //!   notice lead time has passed since. Until then the stream waits
 //!   ([`LadderReport::waiting_for_notice`]).
 //! - With billing off nobody is judged, and whatever was applied earlier is lifted.
+//! - While the rules are not in force (billing off, or mode observe) every open credit
+//!   notice is closed each tick, so an announcement made before can never count as the
+//!   warning for a stop once the rules are back.
 //! - A host with no account, or an account that cannot be priced, is never demoted and
 //!   never warned: its streams with nothing in force are skipped, and anything in force
 //!   is lifted after the usual dwell.
@@ -54,7 +57,7 @@ pub use mm_core::fleet::ladder::LadderMode;
 use mm_db::ladder_db::{DemotionEvent, Evaluation, EventKind, LiveBroadcast, PgLadderDb};
 use sqlx::PgPool;
 
-use crate::credit_notices::{notice_pass, CreditNotifier};
+use crate::credit_notices::{close_all_open, notice_pass, CreditNotifier};
 use crate::credit_source::{AccountQuote, CreditSource};
 use crate::relay_stop::stopped_streams;
 
@@ -358,6 +361,21 @@ async fn read_stopped(ctx: &LadderContext<'_>, report: &mut LadderReport) -> Has
     }
 }
 
+/// The rules are not in force (billing off, or mode observe): every open notice is
+/// closed, so an announcement from before can never count once they are back. A failure
+/// is reported and the tick carries on; the next tick tries again.
+async fn close_notices_while_off(
+    ctx: &LadderContext<'_>,
+    report: &mut LadderReport,
+    now: DateTime<Utc>,
+) {
+    if let Err(e) = close_all_open(ctx.notices, now).await {
+        report
+            .actuation_failures
+            .push(("(credit notices)".to_owned(), e));
+    }
+}
+
 /// Evaluate every live broadcast and act according to `rules`.
 ///
 /// Every live broadcast, every tick: the list is walked in pages of `page_size`
@@ -374,6 +392,9 @@ pub async fn ladder_tick(
 ) -> Result<LadderReport, String> {
     let mut report = LadderReport::default();
     let stopped = read_stopped(ctx, &mut report).await;
+    if !rules.billing_enabled || rules.mode == LadderMode::Observe {
+        close_notices_while_off(ctx, &mut report, now).await;
+    }
     if !rules.billing_enabled {
         lift_everything(ctx, rules.page_size, &stopped, &mut report, now).await?;
         return Ok(report);

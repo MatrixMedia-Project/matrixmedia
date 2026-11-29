@@ -328,9 +328,11 @@ impl PgMeteringDb {
     /// so that usage could never have been paid.
     ///
     /// Known limit: the cut is by when a row is WRITTEN (`occurred_at` is the tick
-    /// that wrote it). A relay period, or the delta of a node that was unreachable,
-    /// that began while billing was off and is written after the switch-on is charged
-    /// in full: at most one provider billing period per node.
+    /// that wrote it). A relay period that began while billing was off and is written
+    /// after the switch-on is charged in full: at most one provider billing period per
+    /// node. The egress delta of a node that was unreachable has no such bound: written
+    /// when the node answers again, after the switch-on, it can cover the whole time
+    /// billing was off, and it is charged in full.
     ///
     /// One transaction, the single state row inserted if absent and then locked
     /// before it is read: when two instances tick at once, only the one that flips

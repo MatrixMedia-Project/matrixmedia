@@ -36,8 +36,10 @@ use crate::fleet::credit::Standing;
 pub enum DemotionStep {
     /// Normal operation. No viewer impact.
     Healthy,
-    /// The account is below zero, inside its allowance: no new stream and no new
-    /// capacity. **No viewer impact** — this stream carries on unchanged.
+    /// The account is at or below zero, inside its allowance. **No effect on the
+    /// stream**: it carries on unchanged, and pool relays are still added for it. No new
+    /// wallet-paid transcoder is ordered on this rung ([`Self::allows_provisioning`]);
+    /// whether a new stream may start is the go-live gate's decision, from the account.
     StopProvisioning,
     /// No longer entered, and has no effect: the earlier rule dropped quality and
     /// stopped recording here. Kept so rows written under that rule parse.

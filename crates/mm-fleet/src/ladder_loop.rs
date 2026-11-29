@@ -34,10 +34,16 @@
 //!
 //! | Rung | Effect |
 //! |---|---|
-//! | `StopProvisioning` | No new stream, no added capacity: enforced at the go-live gate and by the planner's balance gate. This stream carries on unchanged |
+//! | `StopProvisioning` | The account is at or below zero; no effect on the stream. Pool relays are still added for it; whether a new stream may start is the go-live gate's decision, from the account |
 //! | `ReduceQuality` | None. No longer entered; kept so rows written under the earlier rule parse |
 //! | `DrainToOrigin` | Relay delivery stops for this stream (`drain_to_origin`) and it continues from the core; viewers on relays reconnect. Undone by `resume_relays` |
 //! | `EndWithSlate`, `Overrun` | Nothing reaches them: no standing maps to them and every mode caps at `DrainToOrigin` |
+//!
+//! ## One instance
+//!
+//! The loop assumes one server instance runs it: with two, a notice can be sent twice
+//! and the recovery dwell is counted twice as fast. Nothing worse: the relay-stop
+//! marker, the write-off and the admin writes are safe with several instances.
 //!
 //! ## Observe
 //!
@@ -808,8 +814,8 @@ async fn actuate(
     });
     for rung in rungs {
         let result = match rung {
-            // No side effect of its own: StopProvisioning is enforced at the go-live
-            // gate and by the planner's balance gate.
+            // No side effect of its own: StopProvisioning only records that the account
+            // is at or below zero; the stream carries on unchanged.
             DemotionStep::Healthy
             | DemotionStep::StopProvisioning
             | DemotionStep::ReduceQuality

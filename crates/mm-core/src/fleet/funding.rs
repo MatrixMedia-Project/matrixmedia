@@ -408,11 +408,10 @@ fn wallet_rule(i: &FundingInputs) -> FundingDecision {
     }
     // A new wallet GPU is new capacity, so it is ordered only on a rung that allows
     // provisioning — `healthy` (design §3.4 rule 6, §3.8). Rule 3 keeps a running
-    // one through `stop_provisioning`, but ordering there would loop: the ladder's
-    // coverage (which counts measured egress) is already below 1 while the quote has
-    // no egress term, so the next ladder tick reaches `reduce_quality`, releases it,
-    // recovers, and orders again — rent-release-rent, billing boot minutes and
-    // oscillating viewer quality (FR-311).
+    // one through `stop_provisioning`, the rung of an account at or below zero, and
+    // releases it on any harsher rung. A new one is not ordered there: it would be paid
+    // from a balance already used up, and released again as soon as the account
+    // reaches the end of its allowance (FR-311: no rent-release-rent).
     if !i.ladder_applied_step.allows_provisioning() {
         return FundingDecision::None(NotFunded::LadderReducedQuality);
     }

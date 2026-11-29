@@ -38,6 +38,11 @@
 //! the second insert of a kind and that pass leaves the sending to the one that owns
 //! the row. The one gap: both passes can re-send the same undelivered row in step 1.
 //!
+//! **One instance.** The low-balance loop that runs these passes assumes one server
+//! instance runs it: with two, a notice can be sent twice and the recovery dwell is
+//! counted twice as fast. Nothing worse: the relay-stop marker, the write-off and the
+//! admin writes are safe with several instances.
+//!
 //! Every timestamp written here is the `now` passed in, not the database clock.
 
 use std::sync::Mutex;
@@ -60,8 +65,9 @@ pub trait CreditNotifier: Send + Sync {
     async fn send(&self, user_id: &str, text: &str) -> Result<(), String>;
 }
 
-/// Keeps every message it accepts, and refuses all of them while `failing` is set.
-/// For tests, and for a server with no way to reach streamers yet.
+/// A test double: keeps every message it accepts, and refuses all of them while
+/// `failing` is set. Not for a running server, where a notice it "accepts" would count
+/// as delivered and start the lead before a stop without reaching anyone.
 #[derive(Debug, Default)]
 pub struct RecordingNotifier {
     pub sent: Mutex<Vec<(String, String)>>,

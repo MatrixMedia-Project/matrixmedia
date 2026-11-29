@@ -1967,8 +1967,9 @@ export interface components {
             enforced: boolean;
             /**
              * Format: int64
-             * @description The account's position in minor currency units: the balance less
-             *     usage not yet charged. Below zero is credit extended.
+             * @description The account's position in minor currency units: the ledger
+             *     balance, less usage not yet charged, less the account's share of
+             *     relay billing periods still open. Below zero is credit extended.
              */
             balance_minor?: number | null;
             /** @description The account's currency, lower-case (for example `eur`). */

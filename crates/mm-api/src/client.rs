@@ -5425,8 +5425,9 @@ async fn list_active_mine(
 pub struct CreditsResponse {
     /// Whether the credit rules are in force for the caller.
     pub enforced: bool,
-    /// The account's position in minor currency units: the balance less usage not yet
-    /// charged. Below zero is credit extended.
+    /// The account's position in minor currency units: the ledger balance, less usage
+    /// not yet charged, less the account's share of relay billing periods still open.
+    /// Below zero is credit extended.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub balance_minor: Option<i64>,
     /// The account's currency, lower-case (for example `eur`).

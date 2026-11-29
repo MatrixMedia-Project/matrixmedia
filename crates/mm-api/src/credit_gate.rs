@@ -88,6 +88,7 @@ pub async fn start_decision_with(
         return StartDecision::Go { relays: true };
     }
     let settings = cfg.fleet.credit_settings();
+    let mode = cfg.fleet.ladder_mode;
     let quote = PgCreditSource::new(pool.clone(), cfg.fleet.wallet_currency.clone())
         .quote(host_user_id, now)
         .await;
@@ -95,10 +96,10 @@ pub async fn start_decision_with(
         tracing::warn!(
             user_id = %host_user_id,
             error = %e,
-            "go-live gate: the account could not be read or priced; the stream starts on the core"
+            "go-live gate: the account could not be read or priced; {}",
+            when_unpriced(mode)
         );
     }
-    let mode = cfg.fleet.ladder_mode;
     if mode == LadderMode::Observe {
         let would = match decide_start(true, LadderMode::Degrade, &quote, &settings) {
             StartDecision::Refuse => "refuse the stream",
@@ -111,6 +112,16 @@ pub async fn start_decision_with(
         );
     }
     decide_start(true, mode, &quote, &settings)
+}
+
+/// What becomes of a stream whose account could not be read or priced, for the log
+/// line: on the core where the rules are in force, as today while only observing.
+fn when_unpriced(mode: LadderMode) -> &'static str {
+    if mode == LadderMode::Observe {
+        "observe mode: the stream starts as today"
+    } else {
+        "the stream starts on the core"
+    }
 }
 
 /// [`start_decision_with`] on the state's database, now.
@@ -333,6 +344,19 @@ mod tests {
             (true, LadderMode::Full, true),
         ] {
             assert_eq!(rules_in_force(billing, mode), want, "billing {billing}, {mode}");
+        }
+    }
+
+    /// The log line for an unpriced account says what the gate then does.
+    #[test]
+    fn the_unpriced_log_line_matches_the_decision() {
+        let s = settings(0);
+        let unpriced: Result<Option<AccountQuote>, String> = Err("no rate card".into());
+        assert_eq!(decide_start(true, LadderMode::Observe, &unpriced, &s), Go { relays: true });
+        assert!(when_unpriced(LadderMode::Observe).contains("starts as today"));
+        for mode in [LadderMode::Degrade, LadderMode::Full] {
+            assert_eq!(decide_start(true, mode, &unpriced, &s), Go { relays: false });
+            assert_eq!(when_unpriced(mode), "the stream starts on the core");
         }
     }
 

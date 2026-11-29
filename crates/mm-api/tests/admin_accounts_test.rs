@@ -89,8 +89,22 @@ fn lock() -> &'static Mutex<()> {
     L.get_or_init(|| Mutex::new(()))
 }
 
-/// Wipes the money tables (through the ledger's maintenance door) and the audit log, and
-/// prices one unit so a quote can succeed: `egress_gb` at 300 per GB, in euros.
+/// Charging recorded as on, the way the meter's `sync_charging` leaves the single
+/// `mm_billing_state` row once billing is switched on, so usage not yet charged is owed.
+async fn charging_recorded(pool: &PgPool) {
+    sqlx::query(
+        "INSERT INTO mm_billing_state (id, charging_since, stopped_at) VALUES (true, now(), NULL)
+         ON CONFLICT (id) DO UPDATE SET charging_since = EXCLUDED.charging_since,
+                                        stopped_at = EXCLUDED.stopped_at",
+    )
+    .execute(pool)
+    .await
+    .expect("charging recorded");
+}
+
+/// Wipes the money tables (through the ledger's maintenance door) and the audit log,
+/// prices one unit so a quote can succeed (`egress_gb` at 300 per GB, in euros), and
+/// records charging as on, so usage not yet charged is owed.
 async fn fresh() -> Option<(PgPool, MutexGuard<'static, ()>)> {
     let guard = lock().lock().await;
     let pool = try_pool().await?;
@@ -120,6 +134,7 @@ async fn fresh() -> Option<(PgPool, MutexGuard<'static, ()>)> {
     .execute(&pool)
     .await
     .unwrap();
+    charging_recorded(&pool).await;
     Some((pool, guard))
 }
 

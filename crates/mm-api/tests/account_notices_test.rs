@@ -257,7 +257,21 @@ async fn a_refused_reinvite_still_delivers() {
 const BOB: &str = "@bob:example.org";
 const CAROL: &str = "@carol:example.org";
 
-/// The lock, migrations, and the wallet, usage, rate card and notice tables wiped.
+/// Charging recorded as on, the way the meter's `sync_charging` leaves the single
+/// `mm_billing_state` row once billing is switched on, so usage not yet charged is owed.
+async fn charging_recorded(pool: &PgPool) {
+    sqlx::query(
+        "INSERT INTO mm_billing_state (id, charging_since, stopped_at) VALUES (true, now(), NULL)
+         ON CONFLICT (id) DO UPDATE SET charging_since = EXCLUDED.charging_since,
+                                        stopped_at = EXCLUDED.stopped_at",
+    )
+    .execute(pool)
+    .await
+    .expect("charging recorded");
+}
+
+/// The lock, migrations, and the wallet, usage, rate card and notice tables wiped;
+/// charging recorded as on, so usage not yet charged is owed.
 async fn fresh_credits() -> Option<(PgPool, MutexGuard<'static, ()>)> {
     let guard = lock().lock().await;
     let pool = try_pool().await?;
@@ -280,6 +294,7 @@ async fn fresh_credits() -> Option<(PgPool, MutexGuard<'static, ()>)> {
             .unwrap_or_else(|e| panic!("wipe {t}: {e}"));
     }
     tx.commit().await.unwrap();
+    charging_recorded(&pool).await;
     Some((pool, guard))
 }
 

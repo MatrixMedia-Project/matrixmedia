@@ -47,6 +47,7 @@ async fn wipe(pool: &PgPool) {
         "mm_fleet_nodes",
         "mm_streams",
         "mm_rooms",
+        "mm_billing_state",
     ] {
         sqlx::query(&format!("DELETE FROM {t}"))
             .execute(&mut *tx)
@@ -144,6 +145,31 @@ async fn waived(pool: &PgPool, user: &str, broadcast: &str, unit: &str, milli: i
     .expect("waived usage");
 }
 
+/// Charging recorded as on, the way the meter's `sync_charging` leaves the single
+/// `mm_billing_state` row once billing is switched on: usage not yet charged is owed.
+async fn charging_recorded(pool: &PgPool) {
+    sqlx::query(
+        "INSERT INTO mm_billing_state (id, charging_since, stopped_at) VALUES (true, now(), NULL)
+         ON CONFLICT (id) DO UPDATE SET charging_since = EXCLUDED.charging_since,
+                                        stopped_at = EXCLUDED.stopped_at",
+    )
+    .execute(pool)
+    .await
+    .expect("charging recorded");
+}
+
+/// Billing switched off at `at`, the way `sync_charging` leaves the row then.
+async fn billing_stopped_at(pool: &PgPool, at: DateTime<Utc>) {
+    sqlx::query(
+        "INSERT INTO mm_billing_state (id, charging_since, stopped_at) VALUES (true, NULL, $1)
+         ON CONFLICT (id) DO UPDATE SET charging_since = NULL, stopped_at = EXCLUDED.stopped_at",
+    )
+    .bind(at)
+    .execute(pool)
+    .await
+    .expect("billing stopped");
+}
+
 async fn fanout_node(pool: &PgPool, id: &str, started: DateTime<Utc>) {
     sqlx::query(
         "INSERT INTO mm_fleet_nodes (mm_node_id, flavor, ownership, provider, state, destroy_deadline, billing_started_at)
@@ -230,6 +256,7 @@ pg_test!(a_user_without_a_wallet_has_no_account, pool, {
 // 30 minutes ago, where she drew 3 of the 4 viewer-samples.
 pg_test!(a_quote_adds_up_ledger_owed_and_accruing, pool, {
     let now = now_s();
+    charging_recorded(&pool).await;
     stream(&pool, "s-alice", ALICE, 3_600).await;
     stream(&pool, "s-bob", BOB, 3_600).await;
     wallet(&pool, ALICE, "eur", 1_000).await;
@@ -279,6 +306,7 @@ pg_test!(the_account_carries_the_flag_and_own_allowance, pool, {
 
 pg_test!(waived_usage_is_not_owed, pool, {
     let now = now_s();
+    charging_recorded(&pool).await;
     stream(&pool, "s-alice", ALICE, 3_600).await;
     wallet(&pool, ALICE, "eur", 1_000).await;
     price(&pool, "egress_gb", 100).await;
@@ -466,6 +494,7 @@ pg_test!(no_rate_card_is_an_error, pool, {
 // of a unit with no price must still be an error, never owed at zero.
 pg_test!(unpaid_usage_of_a_unit_with_no_price_is_an_error, pool, {
     let now = now_s();
+    charging_recorded(&pool).await;
     stream(&pool, "s-alice", ALICE, 3_600).await;
     wallet(&pool, ALICE, "eur", 1_000).await;
     price(&pool, "egress_gb", 100).await;
@@ -492,6 +521,7 @@ pg_test!(unpaid_usage_of_a_unit_with_no_price_is_an_error, pool, {
 // A unit the card struct does not know at all is unpriced too.
 pg_test!(unpaid_usage_of_a_unit_the_card_does_not_know_is_an_error, pool, {
     let now = now_s();
+    charging_recorded(&pool).await;
     stream(&pool, "s-alice", ALICE, 3_600).await;
     wallet(&pool, ALICE, "eur", 1_000).await;
     price(&pool, "egress_gb", 100).await;
@@ -512,6 +542,86 @@ pg_test!(an_empty_row_of_an_unpriced_unit_is_not_an_error, pool, {
     wallet(&pool, ALICE, "eur", 1_000).await;
     price(&pool, "egress_gb", 100).await;
     usage(&pool, ALICE, "s-alice", "relay_hour", 0, now - Duration::hours(2), "u-relay").await;
+
+    let q = PgCreditSource::new(pool.clone(), "eur")
+        .quote(ALICE, now)
+        .await
+        .expect("quote")
+        .expect("an account");
+    assert_eq!(q.owed_minor, 0);
+    assert_eq!(q.account.position_minor, 1_000);
+});
+
+// Final fix wave F1. Usage metered while billing is off is written off when billing is
+// switched on; until the meter records the switch it must not count against anyone.
+pg_test!(usage_that_will_be_written_off_is_not_owed, pool, {
+    let now = now_s();
+    stream(&pool, "s-alice", ALICE, 3_600).await;
+    wallet(&pool, ALICE, "eur", 1_000).await;
+    price(&pool, "egress_gb", 100).await;
+    price(&pool, "relay_hour", 1_200).await;
+    usage(&pool, ALICE, "s-alice", "egress_gb", 2_000, now - Duration::hours(2), "u-egress").await;
+    usage(&pool, ALICE, "s-alice", "relay_hour", 250, now - Duration::hours(2), "u-relay").await;
+
+    // No `mm_billing_state` row: billing never recorded as on.
+    let q = PgCreditSource::new(pool.clone(), "eur")
+        .quote(ALICE, now)
+        .await
+        .expect("quote")
+        .expect("an account");
+    assert_eq!(q.owed_minor, 0);
+    assert_eq!(q.account.position_minor, q.ledger_minor);
+    assert_eq!(q.account.position_minor, 1_000);
+});
+
+// Usage from a billing-on period that was never charged stays owed after billing is
+// switched off; usage metered after the stop will be written off.
+pg_test!(debt_from_before_the_last_stop_is_still_owed_while_billing_is_off, pool, {
+    let now = now_s();
+    let stop = now - Duration::hours(1);
+    stream(&pool, "s-alice", ALICE, 7_200).await;
+    wallet(&pool, ALICE, "eur", 1_000).await;
+    price(&pool, "egress_gb", 100).await;
+    billing_stopped_at(&pool, stop).await;
+    usage(&pool, ALICE, "s-alice", "egress_gb", 2_000, stop - Duration::minutes(1), "u-before").await;
+    usage(&pool, ALICE, "s-alice", "egress_gb", 3_000, stop + Duration::minutes(1), "u-after").await;
+
+    let q = PgCreditSource::new(pool.clone(), "eur")
+        .quote(ALICE, now)
+        .await
+        .expect("quote")
+        .expect("an account");
+    assert_eq!(q.owed_minor, 200, "only the row from before the stop");
+    assert_eq!(q.account.position_minor, 800);
+});
+
+pg_test!(with_charging_recorded_all_unrated_usage_is_owed, pool, {
+    let now = now_s();
+    let stop = now - Duration::hours(1);
+    stream(&pool, "s-alice", ALICE, 7_200).await;
+    wallet(&pool, ALICE, "eur", 1_000).await;
+    price(&pool, "egress_gb", 100).await;
+    usage(&pool, ALICE, "s-alice", "egress_gb", 2_000, stop - Duration::minutes(1), "u-before").await;
+    usage(&pool, ALICE, "s-alice", "egress_gb", 3_000, stop + Duration::minutes(1), "u-after").await;
+    charging_recorded(&pool).await;
+
+    let q = PgCreditSource::new(pool.clone(), "eur")
+        .quote(ALICE, now)
+        .await
+        .expect("quote")
+        .expect("an account");
+    assert_eq!(q.owed_minor, 500, "both rows");
+    assert_eq!(q.account.position_minor, 500);
+});
+
+// The "unit with no price" check is about what is counted: a row that will be written
+// off is not in use.
+pg_test!(an_unpriced_row_that_will_be_written_off_is_not_an_error, pool, {
+    let now = now_s();
+    stream(&pool, "s-alice", ALICE, 3_600).await;
+    wallet(&pool, ALICE, "eur", 1_000).await;
+    price(&pool, "egress_gb", 100).await;
+    usage(&pool, ALICE, "s-alice", "relay_hour", 250, now - Duration::hours(2), "u-relay").await;
 
     let q = PgCreditSource::new(pool.clone(), "eur")
         .quote(ALICE, now)

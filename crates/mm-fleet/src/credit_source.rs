@@ -31,6 +31,16 @@
 //! is not counted until the meter sweeps it. Both lean toward the position reading
 //! high.
 //!
+//! **Which usage is owed.** Usage metered while billing is off is never charged: when
+//! billing is switched on, the meter (`PgMeteringDb::sync_charging`) records the switch
+//! in `mm_billing_state` and writes that usage off. Billing is a start-up setting, so
+//! the switch is a restart, and this quote can run before the meter's first tick has
+//! recorded it. So owed counts only usage that will really be charged: with
+//! `charging_since` set, every unrated wallet row; with it NULL (billing off, or on and
+//! not yet recorded), only the rows from before the last switch-off (`occurred_at <=
+//! stopped_at`), and none when billing was never switched off. The same cut as the
+//! write-off's, so nothing is both owed and written off.
+//!
 //! This module only computes numbers. What they mean (served, warned, refused) is the
 //! credit rules' business. A unit in use with no price is an error, never a zero: a
 //! zero would read as "costs nothing" and keep an account healthy on money it does not
@@ -145,6 +155,13 @@ fn clamp_i64(v: i128) -> i64 {
     i64::try_from(v).unwrap_or(if v < 0 { i64::MIN } else { i64::MAX })
 }
 
+/// [`UNRATED_USAGE_SQL`] limited to rows metered at or before `$2`: what stays owed
+/// while charging is not recorded as on, the rest being written off at the switch-on.
+const UNRATED_USAGE_UNTIL_SQL: &str = "SELECT unit, SUM(quantity_milli)::BIGINT
+   FROM mm_usage_events
+  WHERE user_id = $1 AND rated_at IS NULL AND payer = 'wallet' AND occurred_at <= $2
+  GROUP BY unit";
+
 /// Per fan-out relay that is not gone and has a billing start: where its open period
 /// began (the later of the billing start and the meter clock, as the meter's next
 /// window would), and the viewer-sample weights of the user's streams and of all
@@ -225,12 +242,31 @@ impl CreditSource for PgCreditSource {
         }
         let card = read_rate_card(&self.pool, &self.currency).await?;
 
-        // Owed: metered, not yet charged. Waived rows are rated, so they are not here.
-        let unrated: Vec<(String, i64)> = sqlx::query_as(UNRATED_USAGE_SQL)
-            .bind(user_id)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| format!("reading unrated usage failed: {e}"))?;
+        // Owed: metered, not yet charged, and not to be written off (see the module
+        // docs). Waived rows are rated, so they are never here. No state row reads as
+        // both columns NULL.
+        let (charging_since, stopped_at): (Option<DateTime<Utc>>, Option<DateTime<Utc>>) =
+            sqlx::query_as("SELECT charging_since, stopped_at FROM mm_billing_state WHERE id")
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| format!("reading the billing state failed: {e}"))?
+                .unwrap_or((None, None));
+        let owed_query = match (charging_since, stopped_at) {
+            (Some(_), _) => Some(sqlx::query_as(UNRATED_USAGE_SQL).bind(user_id)),
+            (None, Some(stop)) => {
+                Some(sqlx::query_as(UNRATED_USAGE_UNTIL_SQL).bind(user_id).bind(stop))
+            }
+            // Never switched off and not recorded as on: all of it will be written off.
+            (None, None) => None,
+        };
+        let unrated: Vec<(String, i64)> = match owed_query {
+            Some(q) => q
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| format!("reading unrated usage failed: {e}"))?,
+            None => Vec::new(),
+        };
+        // Only the rows counted: a row that will be written off is not in use.
         check_owed_is_priced(&card, &unrated)?;
         let owed = owed_minor(&card, &unrated);
 

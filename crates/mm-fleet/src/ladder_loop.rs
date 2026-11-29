@@ -22,8 +22,9 @@
 //!   never warned: its streams with nothing in force are skipped, and anything in force
 //!   is lifted after the usual dwell.
 //! - The stop marker never outlives its reason: whenever relay delivery is stopped for
-//!   a stream and nothing calls for the drain, `resume_relays` runs, whatever the
-//!   recorded rung (a drain can mark the stream and still fail).
+//!   a stream and nothing calls for the drain (waiting for the notice does not count
+//!   as nothing), `resume_relays` runs, whatever the recorded rung (a drain can mark
+//!   the stream and still fail).
 //! - What to apply is decided in one pure function, [`decide`].
 //!
 //! ## What each rung does
@@ -262,8 +263,8 @@ pub struct Decision {
     pub want: DemotionStep,
     /// The notice gate held a drain back: the stream waits for its notice.
     pub waiting_for_notice: bool,
-    /// Relay delivery must be resumed: it is (or may be) stopped and `want` does not
-    /// drain.
+    /// Relay delivery must be resumed: it is (or may be) stopped and nothing calls for
+    /// the drain. Waiting for the notice does not count as nothing.
     pub resume_relays: bool,
 }
 
@@ -283,8 +284,11 @@ pub struct Decision {
 ///    force while a recovery proves itself, it never puts a new one in place.
 /// 3. The notice gate: a drain not yet applied is held back to `StopProvisioning`
 ///    unless `may_stop`; the stream is then waiting for its notice.
-/// 4. Relay delivery is resumed whenever it is stopped and `want` does not drain,
-///    whatever the recorded rung: the marker never outlives its reason.
+/// 4. Relay delivery is resumed whenever it is stopped and nothing calls for the drain
+///    — judged on `want` BEFORE the notice gate, whatever the recorded rung. The marker
+///    never outlives its reason, and a marked stream whose drain is still called for
+///    keeps it on a tick where the gate holds (its notice pass failed, say): the marker
+///    is only ever set by a drain that passed the gate.
 pub fn decide(
     target: DemotionStep,
     computed: DemotionStep,
@@ -293,10 +297,11 @@ pub fn decide(
     may_stop: bool,
     marker_set: bool,
 ) -> Decision {
-    let mut want = mode.cap(target);
-    if want > applied {
-        want = want.min(mode.cap(computed)).max(applied);
+    let mut before_gate = mode.cap(target);
+    if before_gate > applied {
+        before_gate = before_gate.min(mode.cap(computed)).max(applied);
     }
+    let mut want = before_gate;
     let mut waiting_for_notice = false;
     if want.drains_fanout() && !applied.drains_fanout() && !may_stop {
         want = want.min(DemotionStep::StopProvisioning);
@@ -305,7 +310,7 @@ pub fn decide(
     Decision {
         want,
         waiting_for_notice,
-        resume_relays: marker_set && !want.drains_fanout(),
+        resume_relays: marker_set && !before_gate.drains_fanout(),
     }
 }
 
@@ -1004,12 +1009,16 @@ mod tests {
                                         && mode != LadderMode::Observe,
                                     "{row}"
                                 );
-                                // (5) The marker never outlives its reason.
-                                assert_eq!(
-                                    d.resume_relays,
-                                    marker_set && !d.want.drains_fanout(),
-                                    "{row}"
-                                );
+                                // (5) The marker never outlives its reason, and waiting for
+                                // the notice is not a reason to drop it. Whether the drain
+                                // is called for before the notice gate, worked out here on
+                                // its own: the mode acts, the target is the drain, and
+                                // either it is applied already or this evaluation computes
+                                // it too.
+                                let called_for = mode != LadderMode::Observe
+                                    && target >= DrainToOrigin
+                                    && (applied.drains_fanout() || computed == DrainToOrigin);
+                                assert_eq!(d.resume_relays, marker_set && !called_for, "{row}");
                                 // (6) Full is Degrade.
                                 if mode == LadderMode::Full {
                                     assert_eq!(d, degrade, "{row}");
@@ -1055,6 +1064,11 @@ mod tests {
         // A marker left by a crash on a healthy stream with no rung recorded.
         let d = decide(Healthy, Healthy, Healthy, degrade, false, true);
         assert_eq!((d.want, d.resume_relays), (Healthy, true));
+
+        // A marked stream whose drain is still called for, on a tick whose notice pass
+        // failed: it waits, keeps its marker, and is neither resumed nor re-drained.
+        let d = decide(DrainToOrigin, DrainToOrigin, StopProvisioning, degrade, false, true);
+        assert_eq!((d.want, d.waiting_for_notice, d.resume_relays), (StopProvisioning, true, false));
 
         // The first tick at the end of the allowance: waits for the notice.
         let d = decide(DrainToOrigin, DrainToOrigin, Healthy, degrade, false, false);

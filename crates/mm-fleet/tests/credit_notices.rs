@@ -523,7 +523,7 @@ db_test!(
 );
 
 db_test!(
-    a_row_resent_and_cleared_in_one_pass_uses_its_stored_message,
+    a_resent_notice_is_written_afresh_from_the_current_quote,
     pool,
     {
         let n = RecordingNotifier::default();
@@ -539,20 +539,155 @@ db_test!(
         )
         .await;
 
-        let pass = notice_pass(&pool, &n, ALICE, &quote(500, 0), &s, t0)
+        // below_zero is still the most severe kind in force at -50 with nothing burning.
+        let pass = notice_pass(&pool, &n, ALICE, &quote(-50, 0), &s, t0)
             .await
             .expect("pass");
-        assert_eq!(pass.sent, keys(&["below_zero", "restored"]));
+        assert_eq!(pass.sent, keys(&["below_zero"]));
         let sent = texts(&n);
-        assert_eq!(sent.len(), 2);
-        assert_eq!(sent[0], "stored below-zero text");
-        assert!(sent[1].contains("have been lifted"), "{}", sent[1]);
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("below zero (-0.50 EUR)"), "{}", sent[0]);
         let all = rows(&pool, ALICE).await;
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].message, sent[0]);
+        assert_eq!(all[0].position_minor, -50);
+        assert_eq!(all[0].created_at, t0 - Duration::minutes(5));
         assert_eq!(all[0].delivered_at, Some(t0));
-        assert_eq!(all[0].cleared_at, Some(t0));
-        assert_eq!(all[1].kind, "restored");
+        assert_eq!(all[0].cleared_at, None);
     }
 );
+
+db_test!(
+    after_an_outage_only_the_most_severe_notice_is_sent_with_current_numbers,
+    pool,
+    {
+        let n = RecordingNotifier::default();
+        n.failing.store(true, Ordering::SeqCst);
+        let s = settings(vec![], 200);
+        let t0 = now_s();
+        let at = |m: i64| t0 + Duration::minutes(m);
+        notice_pass(&pool, &n, ALICE, &quote(300, 1200), &s, at(0))
+            .await
+            .expect("refused low_time");
+        let first = rows(&pool, ALICE).await;
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].kind, "low_time");
+        assert_eq!(first[0].delivered_at, None);
+        notice_pass(&pool, &n, ALICE, &quote(-200, 1200), &s, at(1))
+            .await
+            .expect("refused allowance_ended");
+        let ended: Vec<Row> = rows(&pool, ALICE)
+            .await
+            .into_iter()
+            .filter(|r| r.kind == "allowance_ended")
+            .collect();
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].delivered_at, None);
+
+        n.failing.store(false, Ordering::SeqCst);
+        let now = at(2);
+        let pass = notice_pass(&pool, &n, ALICE, &quote(-210, 1200), &s, now)
+            .await
+            .expect("recovery");
+        assert_eq!(pass.sent, keys(&["allowance_ended"]));
+        assert_eq!(pass.failed, None);
+        let sent = texts(&n);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(
+            sent[0].contains("has reached the end of its allowance"),
+            "{}",
+            sent[0]
+        );
+        assert!(sent[0].contains("-2.10"), "{}", sent[0]);
+        assert!(sent[0].contains("in about 15 minutes"), "{}", sent[0]);
+        assert_eq!(pass.stop_announced_at, Some(now));
+        let all = rows(&pool, ALICE).await;
+        let low = all
+            .iter()
+            .find(|r| r.kind == "low_time")
+            .expect("low_time row");
+        assert!(low.cleared_at.is_some());
+        assert_eq!(low.delivered_at, None);
+        let open_rows = open(&all);
+        assert_eq!(open_rows.len(), 1);
+        assert_eq!(open_rows[0].kind, "allowance_ended");
+        assert_eq!(open_rows[0].message, sent[0]);
+        assert_eq!(open_rows[0].position_minor, -210);
+        assert_eq!(open_rows[0].delivered_at, Some(now));
+    }
+);
+
+db_test!(
+    a_lifted_message_follows_only_a_delivered_restriction,
+    pool,
+    {
+        let n = RecordingNotifier::default();
+        n.failing.store(true, Ordering::SeqCst);
+        let s = settings(vec![], 200);
+        let t0 = now_s();
+        notice_pass(&pool, &n, ALICE, &quote(-50, 0), &s, t0)
+            .await
+            .expect("refused below_zero");
+        let before = rows(&pool, ALICE).await;
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].kind, "below_zero");
+        assert_eq!(before[0].delivered_at, None);
+
+        n.failing.store(false, Ordering::SeqCst);
+        let pass = notice_pass(
+            &pool,
+            &n,
+            ALICE,
+            &quote(500, 0),
+            &s,
+            t0 + Duration::minutes(1),
+        )
+        .await
+        .expect("top-up");
+        assert_eq!(pass.sent, Vec::<String>::new());
+        assert!(
+            texts(&n).iter().all(|t| !t.contains("have been lifted")),
+            "{:?}",
+            texts(&n)
+        );
+        let all = rows(&pool, ALICE).await;
+        assert!(open(&all).is_empty());
+        assert!(all.iter().all(|r| r.kind != "restored"));
+        assert_eq!(all[0].delivered_at, None);
+    }
+);
+
+db_test!(a_superseded_undelivered_warning_is_closed_unsent, pool, {
+    let n = RecordingNotifier::default();
+    n.failing.store(true, Ordering::SeqCst);
+    let s = settings(vec![], 200);
+    let t0 = now_s();
+    notice_pass(&pool, &n, ALICE, &quote(-50, 0), &s, t0)
+        .await
+        .expect("refused below_zero");
+
+    n.failing.store(false, Ordering::SeqCst);
+    let t1 = t0 + Duration::minutes(1);
+    // 150 above the floor at 1200 an hour: 7 minutes, so allowance_time is the most severe.
+    let pass = notice_pass(&pool, &n, ALICE, &quote(-50, 1200), &s, t1)
+        .await
+        .expect("pass");
+    assert_eq!(pass.sent, keys(&["allowance_time"]));
+    let sent = texts(&n);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(
+        sent[0].contains("in about 7 minutes delivery through relay servers stops"),
+        "{}",
+        sent[0]
+    );
+    let all = rows(&pool, ALICE).await;
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].kind, "below_zero");
+    assert_eq!(all[0].cleared_at, Some(t1));
+    assert_eq!(all[0].delivered_at, None);
+    assert_eq!(all[1].kind, "allowance_time");
+    assert_eq!(all[1].delivered_at, Some(t1));
+});
 
 db_test!(
     the_end_of_allowance_counts_the_grace_from_the_earlier_announcement,
@@ -664,11 +799,12 @@ db_test!(an_unknown_stored_kind_is_closed_and_ignored, pool, {
 });
 
 /// Accepts every message and, on the first, plays a second pass for the same user
-/// that has just inserted the open `allowance_ended` row.
+/// that has just inserted an open row of `kind`.
 struct RacingNotifier {
     pool: PgPool,
     inner: RecordingNotifier,
     raced: AtomicBool,
+    kind: &'static str,
     at: DateTime<Utc>,
 }
 
@@ -679,7 +815,7 @@ impl CreditNotifier for RacingNotifier {
             seed(
                 &self.pool,
                 user_id,
-                "allowance_ended",
+                self.kind,
                 "the other pass",
                 self.at,
                 None,
@@ -696,33 +832,41 @@ db_test!(a_pass_that_loses_the_race_for_a_kind_carries_on, pool, {
         pool: pool.clone(),
         inner: RecordingNotifier::default(),
         raced: AtomicBool::new(false),
+        kind: "low_time",
         at: t0,
     };
     let s = settings(vec![], 200);
-    // An undelivered below_zero is re-sent first; while it is, the other pass inserts
-    // allowance_ended, so this pass's own insert is refused by the unique index.
+    // A delivered below_zero clears at 300, so "restored" is sent first; while it is,
+    // the other pass inserts low_time, so this pass's own insert is refused by the
+    // unique index.
+    let hour_ago = t0 - Duration::hours(1);
     seed(
         &pool,
         ALICE,
         "below_zero",
-        "stored below-zero text",
-        t0 - Duration::minutes(5),
-        None,
+        "below zero",
+        hour_ago,
+        Some(hour_ago),
     )
     .await;
-    let pass = notice_pass(&pool, &n, ALICE, &quote(-200, 1200), &s, t0)
+    let pass = notice_pass(&pool, &n, ALICE, &quote(300, 1200), &s, t0)
         .await
         .expect("losing the race is not an error");
-    assert_eq!(pass.sent, keys(&["below_zero"]));
+    assert_eq!(pass.sent, keys(&["restored"]));
     assert_eq!(pass.failed, None);
-    assert_eq!(texts(&n.inner), vec!["stored below-zero text".to_owned()]);
+    let sent = texts(&n.inner);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("have been lifted"), "{}", sent[0]);
     let all = rows(&pool, ALICE).await;
-    assert_eq!(all.len(), 2);
-    assert_eq!(all[1].kind, "allowance_ended");
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0].cleared_at, Some(t0));
+    assert_eq!(all[1].kind, "low_time");
     assert_eq!(all[1].message, "the other pass");
-    // The other pass has not delivered it yet, so the stop is not announced.
+    assert_eq!(all[1].cleared_at, None);
+    assert_eq!(all[2].kind, "restored");
+    // The other pass has not delivered its row yet.
+    assert!(!pass.delivered_open);
     assert_eq!(pass.stop_announced_at, None);
-    assert!(pass.delivered_open);
 });
 
 db_test!(two_passes_at_once_leave_one_open_row, pool, {

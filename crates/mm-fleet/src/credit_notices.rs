@@ -10,17 +10,23 @@
 //! `cleared_at` is NULL, and a unique index allows at most one open row per user and
 //! kind: that open row is what stops the same notice being sent again. A notice counts
 //! as sent only when the [`CreditNotifier`] accepted it (`delivered_at`); a row that
-//! was refused stays open and undelivered and is re-sent, with its stored text, on the
-//! next pass. When the condition goes away the row is closed, and the next episode
-//! opens a new one.
+//! was refused stays open and undelivered, and the next pass either re-sends it,
+//! reworded for the account as it is then, or closes it unsent when it is no longer
+//! the most severe kind in force. When the condition goes away the row is closed, and
+//! the next episode opens a new one.
 //!
 //! **One pass** ([`notice_pass`]), for one account, in order:
-//! 1. re-send every open row with no `delivered_at`, using its stored message;
-//! 2. close every open row whose condition has gone away; if that lifted a restriction
-//!    (`below_zero`, `allowance_time` or `allowance_ended`) and the position is above
-//!    zero, say so once with [`restored_text`], stored as a row that is already closed
-//!    and never retried;
-//! 3. open and send the notice that is due, if any.
+//! 1. of the open rows with no `delivered_at`, re-send at most one: the row of the most
+//!    severe kind in force now, with its text written afresh from the current quote
+//!    (stored back with the position it was written for). Every other undelivered row
+//!    is closed unsent: after an outage the streamer hears where things stand now, not
+//!    the backlog, and never a milder notice while a more severe one is in force;
+//! 2. close every open row whose condition has gone away; if that closed a restriction
+//!    (`below_zero`, `allowance_time` or `allowance_ended`) the streamer had been told
+//!    about, and the position is above zero, say so once with [`restored_text`], stored
+//!    as a row that is already closed and never retried;
+//! 3. open and send the notice that is due, if any (a kind re-sent in step 1 is still
+//!    open, so it is not due again).
 //!
 //! **When the stop counts as announced.** [`NoticePass::stop_announced_at`] is when the
 //! streamer was first told, in the episode still open, that relay delivery will stop:
@@ -79,8 +85,8 @@ impl CreditNotifier for RecordingNotifier {
 /// What one pass did, and where the account's notices stand after it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NoticePass {
-    /// Kind keys handed to the notifier and accepted in this pass, in order: re-sent
-    /// kinds, then `"restored"`, then the newly due kind.
+    /// Kind keys handed to the notifier and accepted in this pass, in order: the
+    /// re-sent kind, then `"restored"`, then the newly due kind.
     pub sent: Vec<String>,
     /// The first refusal from the notifier in this pass, if any.
     pub failed: Option<String>,
@@ -102,7 +108,6 @@ fn lifts_a_restriction(kind: &NoticeKind) -> bool {
 struct OpenRow {
     id: i64,
     kind: NoticeKind,
-    message: String,
     delivered_at: Option<DateTime<Utc>>,
 }
 
@@ -123,12 +128,11 @@ pub async fn notice_pass(
     let mut pass = NoticePass::default();
 
     let mut open = Vec::new();
-    for (id, key, message, delivered_at) in read_open(pool, user_id).await? {
+    for (id, key, delivered_at) in read_open(pool, user_id).await? {
         match NoticeKind::parse(&key) {
             Some(kind) => open.push(OpenRow {
                 id,
                 kind,
-                message,
                 delivered_at,
             }),
             None => {
@@ -143,10 +147,30 @@ pub async fn notice_pass(
         }
     }
 
-    // 1. Re-send what was refused before, as it was worded then.
-    for row in open.iter_mut().filter(|r| r.delivered_at.is_none()) {
+    let in_force = notices_in_force(account, settings, burn);
+    let most_severe = in_force.last().copied();
+
+    // 1. Of what was refused before, re-send only the most severe kind in force, worded
+    //    for the account as it is now. The rest were never delivered and are stale or
+    //    superseded: close them unsent.
+    let mut kept = Vec::with_capacity(open.len());
+    let mut resend = None;
+    for row in open {
+        if row.delivered_at.is_some() {
+            kept.push(row);
+        } else if Some(row.kind) == most_severe {
+            resend = Some(row);
+        } else {
+            close(pool, row.id, now).await?;
+        }
+    }
+    let mut open = kept;
+    if let Some(mut row) = resend {
+        let grace = grace_for_a_new_notice(&open, quote, settings, now);
         let key = row.kind.key();
-        match notifier.send(user_id, &row.message).await {
+        let text = notice_text(&row.kind, quote, settings, grace);
+        reword(pool, row.id, &text, account.position_minor).await?;
+        match notifier.send(user_id, &text).await {
             Ok(()) => {
                 mark_delivered(pool, row.id, now).await?;
                 row.delivered_at = Some(now);
@@ -160,15 +184,18 @@ pub async fn notice_pass(
                 "it is re-sent on the next pass",
             ),
         }
+        open.push(row);
     }
 
-    // 2. Close what no longer holds, and say once that restrictions are lifted.
+    // 2. Close what no longer holds, and say once that restrictions are lifted: only a
+    //    restriction the streamer was told about can be lifted.
     let mut lifted = false;
     let mut still_open = Vec::with_capacity(open.len());
     for row in open {
         if notice_clears(&row.kind, account, settings, burn) {
             // A racing pass may have closed it already; only the one that did counts.
-            lifted |= close(pool, row.id, now).await? && lifts_a_restriction(&row.kind);
+            let closed_here = close(pool, row.id, now).await?;
+            lifted |= closed_here && row.delivered_at.is_some() && lifts_a_restriction(&row.kind);
         } else {
             still_open.push(row);
         }
@@ -184,16 +211,11 @@ pub async fn notice_pass(
         }
     }
 
-    // 3. Open and send the notice that is due.
+    // 3. Open and send the notice that is due. A row re-sent in step 1 is still open,
+    //    so its kind is not due again here.
     let open_keys: Vec<String> = still_open.iter().map(|r| r.kind.key()).collect();
-    let in_force = notices_in_force(account, settings, burn);
     if let Some(kind) = notice_due(&in_force, &open_keys) {
-        let announced = oldest_announcement(
-            still_open.iter().map(|r| (r.kind, r.delivered_at)),
-            account,
-            settings,
-        );
-        let grace = grace_minutes(announced, settings.notify_before_minutes, now);
+        let grace = grace_for_a_new_notice(&still_open, quote, settings, now);
         let key = kind.key();
         let text = notice_text(&kind, quote, settings, grace);
         // None: another pass holds the open row for this kind and does the sending.
@@ -218,11 +240,11 @@ pub async fn notice_pass(
 
     // Where things stand, read back so a racing pass's rows count too.
     let after = read_open(pool, user_id).await?;
-    pass.delivered_open = after.iter().any(|(_, _, _, delivered)| delivered.is_some());
+    pass.delivered_open = after.iter().any(|(_, _, delivered)| delivered.is_some());
     pass.stop_announced_at = oldest_announcement(
         after
             .iter()
-            .filter_map(|(_, key, _, delivered)| NoticeKind::parse(key).map(|k| (k, *delivered))),
+            .filter_map(|(_, key, delivered)| NoticeKind::parse(key).map(|k| (k, *delivered))),
         account,
         settings,
     );
@@ -232,6 +254,28 @@ pub async fn notice_pass(
 fn refused(pass: &mut NoticePass, user_id: &str, key: &str, error: String, then: &str) {
     tracing::warn!(user_id, kind = key, %error, "a credit notice was not accepted; {then}");
     pass.failed.get_or_insert(error);
+}
+
+/// The grace for a notice written now, counted from the stop's announcement among
+/// `others`: the open rows besides it, less any that clear this pass, exactly as step 3
+/// sees them.
+fn grace_for_a_new_notice(
+    others: &[OpenRow],
+    quote: &AccountQuote,
+    settings: &CreditSettings,
+    now: DateTime<Utc>,
+) -> u32 {
+    let account = &quote.account;
+    let burn = quote.burn_minor_per_hour;
+    let announced = oldest_announcement(
+        others
+            .iter()
+            .filter(|r| !notice_clears(&r.kind, account, settings, burn))
+            .map(|r| (r.kind, r.delivered_at)),
+        account,
+        settings,
+    );
+    grace_minutes(announced, settings.notify_before_minutes, now)
 }
 
 /// The oldest delivery among `rows` whose kind announces the stop.
@@ -259,11 +303,11 @@ fn grace_minutes(announced: Option<DateTime<Utc>>, lead: u32, now: DateTime<Utc>
     }
 }
 
-type OpenRecord = (i64, String, String, Option<DateTime<Utc>>);
+type OpenRecord = (i64, String, Option<DateTime<Utc>>);
 
 async fn read_open(pool: &PgPool, user_id: &str) -> Result<Vec<OpenRecord>, String> {
     sqlx::query_as(
-        "SELECT id, kind, message, delivered_at FROM mm_credit_notices
+        "SELECT id, kind, delivered_at FROM mm_credit_notices
          WHERE user_id = $1 AND cleared_at IS NULL ORDER BY id",
     )
     .bind(user_id)
@@ -282,6 +326,22 @@ async fn mark_delivered(pool: &PgPool, id: i64, now: DateTime<Utc>) -> Result<()
     .await
     .map(|_| ())
     .map_err(|e| format!("credit notices: record a delivery: {e}"))
+}
+
+/// Store the text an undelivered row is about to be re-sent with, and the position it
+/// was written for.
+async fn reword(pool: &PgPool, id: i64, message: &str, position_minor: i64) -> Result<(), String> {
+    sqlx::query(
+        "UPDATE mm_credit_notices SET message = $2, position_minor = $3
+         WHERE id = $1 AND delivered_at IS NULL",
+    )
+    .bind(id)
+    .bind(message)
+    .bind(position_minor)
+    .execute(pool)
+    .await
+    .map(|_| ())
+    .map_err(|e| format!("credit notices: reword a notice: {e}"))
 }
 
 /// Close an open row; `false` when it was closed already.
@@ -378,10 +438,10 @@ pub fn notice_text(
             money(x, &quote.currency)
         ),
         NoticeKind::LowTime => {
-            let n = minutes_until(position, burn).unwrap_or(lead);
+            let lasts = about_minutes(minutes_until(position, burn).unwrap_or(lead), " more");
             format!(
                 "Your MatrixMedia credits are running low: at the current rate your balance \
-                 of {bal} lasts about {n} more minutes. When credits run out a live stream is \
+                 of {bal} lasts {lasts}. When credits run out a live stream is \
                  not ended, but it may lose its relay servers and you may be unable to start \
                  a new one. Add credits to avoid this."
             )
@@ -398,8 +458,9 @@ pub fn notice_text(
             let n = floor_minor(account, settings)
                 .and_then(|floor| minutes_until(position.saturating_add(floor), burn))
                 .unwrap_or(lead);
+            let within = about_minutes(n, "");
             format!(
-                "Your MatrixMedia balance is {bal}. At the current rate, in about {n} minutes \
+                "Your MatrixMedia balance is {bal}. At the current rate, in {within} \
                  delivery through relay servers stops and your stream continues from the \
                  main server. It is not ended. Add credits to avoid this."
             )
@@ -408,7 +469,7 @@ pub fn notice_text(
             let when = if grace_minutes == 0 {
                 "within a minute".to_owned()
             } else {
-                format!("in about {grace_minutes} minutes")
+                format!("in {}", about_minutes(grace_minutes, ""))
             };
             format!(
                 "Your MatrixMedia balance ({bal}) has reached the end of its allowance. \
@@ -417,6 +478,17 @@ pub fn notice_text(
                  balance is back to zero or above."
             )
         }
+    }
+}
+
+/// A minute count as the texts say it: "about 15{more} minutes", "about 1{more}
+/// minute", and "less than a minute" for 0. The one place the wording lives, so the
+/// three texts that count minutes cannot drift apart.
+fn about_minutes(n: u32, more: &str) -> String {
+    match n {
+        0 => "less than a minute".to_owned(),
+        1 => format!("about 1{more} minute"),
+        n => format!("about {n}{more} minutes"),
     }
 }
 
@@ -537,6 +609,52 @@ mod tests {
             "Your MatrixMedia balance is 5.00 EUR. The restrictions on your account have been \
              lifted."
         );
+    }
+
+    #[test]
+    fn minute_counts_of_one_and_zero_read_naturally() {
+        let s = settings();
+        let low = |position: i64| notice_text(&NoticeKind::LowTime, &quote(position, 1200), &s, 15);
+        let allowance = |position: i64, burn: i64| {
+            notice_text(&NoticeKind::AllowanceTime, &quote(position, burn), &s, 15)
+        };
+        let ended =
+            |grace: u32| notice_text(&NoticeKind::AllowanceEnded, &quote(-200, 1200), &s, grace);
+        // At 1200 an hour, 20 minor units is a minute; the floor is 200 below zero.
+        let cases = [
+            (low(300), "lasts about 15 more minutes."),
+            (low(20), "lasts about 1 more minute."),
+            (low(10), "lasts less than a minute."),
+            (
+                allowance(-50, 600),
+                "in about 15 minutes delivery through relay servers stops",
+            ),
+            (
+                allowance(-180, 1200),
+                "in about 1 minute delivery through relay servers stops",
+            ),
+            (
+                allowance(-190, 1200),
+                "in less than a minute delivery through relay servers stops",
+            ),
+            (
+                ended(15),
+                "Delivery through relay servers stops in about 15 minutes;",
+            ),
+            (
+                ended(1),
+                "Delivery through relay servers stops in about 1 minute;",
+            ),
+            (
+                ended(0),
+                "Delivery through relay servers stops within a minute;",
+            ),
+        ];
+        for (text, phrase) in &cases {
+            assert!(text.contains(phrase), "{phrase:?} not in {text:?}");
+            assert!(!text.contains("1 minutes"), "{text}");
+            assert!(!text.contains(" 0 minute"), "{text}");
+        }
     }
 
     #[test]

@@ -406,23 +406,98 @@ fn request_id_reused() -> AccountsApiError {
     }
 }
 
+/// The audit action for an entry kind.
+fn audit_action(kind: OperatorEntry) -> &'static str {
+    match kind {
+        OperatorEntry::Deposit => "account.deposit",
+        OperatorEntry::Adjustment => "account.adjustment",
+    }
+}
+
+/// One entry's audit row, written only if none exists yet for its request id.
+///
+/// The first attempt writes it after the money is recorded; if that insert failed, the
+/// operator's retry (a replay) writes it here, and a normal replay finds it and writes
+/// nothing. A transaction-scoped advisory lock on the request id serialises the check and
+/// the insert, so a first attempt and a concurrent retry still make exactly one row.
+#[allow(clippy::too_many_arguments)]
+async fn audit_entry_once(
+    pool: &PgPool,
+    actor: &str,
+    action: &str,
+    user_id: &str,
+    amount: i64,
+    note: &str,
+    request_id: Uuid,
+) -> sqlx::Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(format!("mm-admin-entry:{request_id}"))
+        .execute(&mut *tx)
+        .await?;
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM mm_fleet_ops_audit
+                        WHERE action = $1 AND target = $2 AND detail->>'request_id' = $3)",
+    )
+    .bind(action)
+    .bind(user_id)
+    .bind(request_id.to_string())
+    .fetch_one(&mut *tx)
+    .await?;
+    if !exists {
+        pdb::append_audit(
+            &mut *tx,
+            &pdb::AuditEntry {
+                actor,
+                action,
+                target: user_id,
+                reason: None,
+                detail: json!({
+                    "amount_minor": amount,
+                    "note": note,
+                    "request_id": request_id,
+                }),
+            },
+        )
+        .await?;
+    }
+    tx.commit().await
+}
+
 /// The answer to a request whose key is already in the ledger: 201 with the current view
-/// when it is the same entry, 409 when the id was used for a different one. Writes nothing.
+/// when it is the same entry, 409 when the id was used for a different one. The only
+/// write is the entry's audit row, and only when it is missing (see [`audit_entry_once`]):
+/// recorded as the stored entry's actor and note, which are what the ledger holds.
 async fn answer_replay(
     st: &AccountsState,
     stored: Option<(String, LedgerEntry)>,
     user_id: &str,
-    kind: &str,
+    kind: OperatorEntry,
     amount: i64,
+    request_id: Uuid,
 ) -> R<(StatusCode, Json<AccountView>)> {
     let Some((stored_user, entry)) = stored else {
         return Err(AccountsApiError::Db(
             "the ledger reported a replay but holds no row for its key".into(),
         ));
     };
-    if !same_entry(&stored_user, &entry, user_id, kind, amount) {
+    let kind_word = match kind {
+        OperatorEntry::Deposit => "deposit",
+        OperatorEntry::Adjustment => "adjustment",
+    };
+    if !same_entry(&stored_user, &entry, user_id, kind_word, amount) {
         return Err(request_id_reused());
     }
+    audit_entry_once(
+        &st.pool,
+        entry.actor.as_deref().unwrap_or("unknown"),
+        audit_action(kind),
+        user_id,
+        amount,
+        entry.note.as_deref().unwrap_or(""),
+        request_id,
+    )
+    .await?;
     Ok((StatusCode::CREATED, Json(existing_view(st, user_id).await?)))
 }
 
@@ -440,9 +515,9 @@ async fn post_entry(
     )?;
 
     // Everything is checked here, before any database call.
-    let (kind, kind_word) = match b.kind.as_str() {
-        "deposit" => (OperatorEntry::Deposit, "deposit"),
-        "adjustment" => (OperatorEntry::Adjustment, "adjustment"),
+    let kind = match b.kind.as_str() {
+        "deposit" => OperatorEntry::Deposit,
+        "adjustment" => OperatorEntry::Adjustment,
         _ => return Err(bad("kind must be \"deposit\" or \"adjustment\"")),
     };
     let amount = b.amount_minor;
@@ -471,7 +546,7 @@ async fn post_entry(
     // A key already in the ledger: a replay, or an id reused for something else. Answered
     // before anything is written, so a reused id cannot open an account for another user.
     if let Some(stored) = wallet.entry_by_key(&key).await? {
-        return answer_replay(&st, Some(stored), &user_id, kind_word, amount).await;
+        return answer_replay(&st, Some(stored), &user_id, kind, amount, b.request_id).await;
     }
 
     // The wallet layer opens the account before it writes the entry, and an account is what
@@ -488,32 +563,24 @@ async fn post_entry(
     if outcome == ChargeOutcome::AlreadyApplied {
         // The same key landed between the check above and the write (a concurrent retry).
         let stored = wallet.entry_by_key(&key).await?;
-        return answer_replay(&st, stored, &user_id, kind_word, amount).await;
+        return answer_replay(&st, stored, &user_id, kind, amount, b.request_id).await;
     }
 
     // The money is recorded. The ledger row itself carries who, why, how much and the key;
     // the audit row is the operator log's copy of it.
-    pdb::append_audit(
+    audit_entry_once(
         &st.pool,
-        &pdb::AuditEntry {
-            actor: &actor,
-            action: match kind {
-                OperatorEntry::Deposit => "account.deposit",
-                OperatorEntry::Adjustment => "account.adjustment",
-            },
-            target: &user_id,
-            reason: None,
-            detail: json!({
-                "amount_minor": amount,
-                "note": note,
-                "request_id": b.request_id,
-            }),
-        },
+        &actor,
+        audit_action(kind),
+        &user_id,
+        amount,
+        note,
+        b.request_id,
     )
     .await
     .map_err(|e| {
-        // The entry stands (a retry is a replay and writes nothing), so say which ledger
-        // row has no audit copy: its key is `admin:{request_id}`.
+        // The entry stands; the operator's retry is a replay, which writes the missing
+        // audit row. Until then, say which ledger row has no audit copy.
         tracing::error!(
             user_id = %user_id,
             request_id = %b.request_id,

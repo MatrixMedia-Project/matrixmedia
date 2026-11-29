@@ -251,6 +251,54 @@ async fn the_same_request_twice_is_one_deposit() {
 }
 
 #[tokio::test]
+async fn a_retry_repairs_a_missing_audit_row() {
+    let Some((pool, _g)) = fresh().await else {
+        eprintln!("MM_DATABASE_URL not set — skipping a_retry_repairs_a_missing_audit_row");
+        return;
+    };
+    let app = app(pool.clone());
+    let request_id = Uuid::new_v4();
+    let body = entry("deposit", 1250, "bank transfer", request_id);
+    let (status, v) = post_entry(&app, ALICE, body.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{v}");
+    // As if the audit insert had failed after the money was recorded.
+    sqlx::query("DELETE FROM mm_fleet_ops_audit WHERE action = 'account.deposit'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(audit_rows(&pool, "account.deposit").await.is_empty());
+
+    let (status, v) = post_entry(&app, ALICE, body.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{v}");
+    assert_eq!(v["balance_minor"], 1250);
+    assert_eq!(ledger(&pool, ALICE).await.len(), 1, "still one ledger row");
+    assert_eq!(
+        audit_rows(&pool, "account.deposit").await,
+        vec![(ALICE.to_string(), "admin-token".to_string())],
+        "the retry wrote the missing audit row"
+    );
+    let detail: Value = sqlx::query_scalar(
+        "SELECT detail FROM mm_fleet_ops_audit WHERE action = 'account.deposit'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        detail,
+        json!({"amount_minor": 1250, "note": "bank transfer", "request_id": request_id})
+    );
+
+    let (status, _) = post_entry(&app, ALICE, body).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        audit_rows(&pool, "account.deposit").await.len(),
+        1,
+        "a third send writes nothing"
+    );
+    assert_eq!(all_audit_rows(&pool).await, 1);
+}
+
+#[tokio::test]
 async fn a_deposit_without_a_note_is_refused() {
     let Some((pool, _g)) = fresh().await else {
         eprintln!("MM_DATABASE_URL not set — skipping a_deposit_without_a_note_is_refused");

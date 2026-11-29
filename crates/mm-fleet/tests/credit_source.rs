@@ -538,6 +538,9 @@ pg_test!(unpaid_usage_of_a_unit_the_card_does_not_know_is_an_error, pool, {
 // A row of quantity 0 owes nothing, so an unpriced unit there is not in use.
 pg_test!(an_empty_row_of_an_unpriced_unit_is_not_an_error, pool, {
     let now = now_s();
+    // Charging is recorded, so the row is counted and reaches the price check. Without
+    // this the quote counts no usage at all and the test would pass whatever that check does.
+    charging_recorded(&pool).await;
     stream(&pool, "s-alice", ALICE, 3_600).await;
     wallet(&pool, ALICE, "eur", 1_000).await;
     price(&pool, "egress_gb", 100).await;

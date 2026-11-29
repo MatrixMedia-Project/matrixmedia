@@ -1116,9 +1116,11 @@ mod tests {
             "The restrictions on this stream have been lifted. Your balance is -200 and your \
              streams currently cost about 0 an hour (in minor currency units)."
         );
+        // A recovery is a lift at a position above zero, so it lands on `Healthy` and
+        // keeps that rung's own statement.
         assert_eq!(
-            lift_statement_for(DemotionStep::StopProvisioning, LiftCause::Recovery, -50, 0),
-            statement_for(DemotionStep::StopProvisioning, -50, 0)
+            lift_statement_for(DemotionStep::Healthy, LiftCause::Recovery, 300, 0),
+            statement_for(DemotionStep::Healthy, 300, 0)
         );
     }
 

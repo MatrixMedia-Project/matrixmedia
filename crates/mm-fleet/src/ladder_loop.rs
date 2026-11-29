@@ -18,8 +18,13 @@
 //!   notice lead time has passed since. Until then the stream waits
 //!   ([`LadderReport::waiting_for_notice`]).
 //! - With billing off nobody is judged, and whatever was applied earlier is lifted.
-//! - A host with no account is left alone, silently. An account that cannot be priced
-//!   is skipped, never demoted.
+//! - A host with no account, or an account that cannot be priced, is never demoted and
+//!   never warned: its streams with nothing in force are skipped, and anything in force
+//!   is lifted after the usual dwell.
+//! - The stop marker never outlives its reason: whenever relay delivery is stopped for
+//!   a stream and nothing calls for the drain, `resume_relays` runs, whatever the
+//!   recorded rung (a drain can mark the stream and still fail).
+//! - What to apply is decided in one pure function, [`decide`].
 //!
 //! ## What each rung does
 //!
@@ -36,7 +41,7 @@
 //! notice is sent, nothing is refused or moved, and anything applied earlier is
 //! lifted.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use mm_core::fleet::credit::{relays_may_stop, standing, CreditSettings};
@@ -50,6 +55,7 @@ use sqlx::PgPool;
 
 use crate::credit_notices::{notice_pass, CreditNotifier};
 use crate::credit_source::{AccountQuote, CreditSource};
+use crate::relay_stop::stopped_streams;
 
 /// The side effects a rung can have. Behind a trait so this crate does not depend on
 /// the API layer, and so a test can assert what was asked for without a switch, an
@@ -152,9 +158,11 @@ pub struct LadderReport {
     /// Broadcasts targeted for a rung the mode will not apply, with the target.
     /// Reported every tick they remain so, not only when they arrive.
     pub withheld: Vec<(String, DemotionStep)>,
-    /// Broadcasts skipped because their host's account could not be priced, with why.
+    /// Broadcasts whose host's account could not be priced, with why. Nothing new is
+    /// imposed on them; anything in force is lifted after the dwell.
     pub unpriceable: Vec<(String, String)>,
-    /// Live broadcasts whose host has no account: left alone.
+    /// Live broadcasts whose host has no account. Nothing is imposed on them; anything
+    /// in force is lifted after the dwell.
     pub not_on_credits: usize,
     /// Credit notices sent, as `(user, kind key)`.
     pub notices_sent: Vec<(String, String)>,
@@ -169,19 +177,24 @@ pub struct LadderReport {
     pub actuation_failures: Vec<(String, String)>,
 }
 
+/// The sentence every statement ends with: the figures it turns on.
+fn balance_sentence(balance_minor: i64, burn_minor_per_hour: i64) -> String {
+    format!(
+        "Your balance is {balance_minor} and your streams currently cost about \
+         {burn_minor_per_hour} an hour (in minor currency units)."
+    )
+}
+
 /// The statement of reasons for a transition, addressed to the broadcaster.
 ///
 /// Written here rather than at the point of each actuation so that every rung
 /// produces one — CR-604 has no exceptions, and a `match` with a missing arm is how
-/// an exception gets created by accident.
+/// an exception gets created by accident. A lift that is not the account's recovery
+/// has its own text: see [`lift_statement_for`].
 ///
 /// `balance_minor` is the account's position, `burn_minor_per_hour` what its streams
 /// cost per hour at the current rate.
 pub fn statement_for(step: DemotionStep, balance_minor: i64, burn_minor_per_hour: i64) -> String {
-    let money = format!(
-        "Your balance is {balance_minor} and your streams currently cost about \
-         {burn_minor_per_hour} an hour (in minor currency units)."
-    );
     let action = match step {
         DemotionStep::Healthy => {
             "Your balance covers your streams again, and the restrictions on this stream \
@@ -212,14 +225,95 @@ pub fn statement_for(step: DemotionStep, balance_minor: i64, burn_minor_per_hour
              service is affected; the amount remains payable."
         }
     };
-    format!("{action} {money}")
+    format!("{action} {}", balance_sentence(balance_minor, burn_minor_per_hour))
+}
+
+/// Why a restriction is being lifted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiftCause {
+    /// The account's own quote now calls for the milder rung.
+    Recovery,
+    /// Anything else: billing off, mode observe, no account, or an account that cannot
+    /// be priced. The balance has not been judged to cover anything.
+    Release,
+}
+
+/// The statement for a lift to `to`. A recovery says what the rung it lands on means;
+/// any other lift says only that the restrictions are lifted.
+pub fn lift_statement_for(
+    to: DemotionStep,
+    cause: LiftCause,
+    balance_minor: i64,
+    burn_minor_per_hour: i64,
+) -> String {
+    match cause {
+        LiftCause::Recovery => statement_for(to, balance_minor, burn_minor_per_hour),
+        LiftCause::Release => format!(
+            "The restrictions on this stream have been lifted. {}",
+            balance_sentence(balance_minor, burn_minor_per_hour)
+        ),
+    }
+}
+
+/// What one evaluation decides for one stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Decision {
+    /// The rung the loop tries to have applied after this tick.
+    pub want: DemotionStep,
+    /// The notice gate held a drain back: the stream waits for its notice.
+    pub waiting_for_notice: bool,
+    /// Relay delivery must be resumed: it is (or may be) stopped and `want` does not
+    /// drain.
+    pub resume_relays: bool,
+}
+
+/// The one place the loop decides what to apply. Pure, so every combination can be
+/// enumerated without a database.
+///
+/// - `target`: the rung after hysteresis; `computed`: what this evaluation's standing
+///   calls for; `applied`: what is recorded as in force.
+/// - `may_stop`: a delivered notice announced the stop at least the lead ago.
+/// - `marker_set`: relay delivery is stopped for the stream (its marker is set) or is
+///   recorded as stopped.
+///
+/// In order:
+/// 1. `want` starts at the mode's cap of `target`.
+/// 2. When that imposes more than is applied, it is capped by the mode's cap of
+///    `computed` (never below `applied`): the dwell holds a restriction already in
+///    force while a recovery proves itself, it never puts a new one in place.
+/// 3. The notice gate: a drain not yet applied is held back to `StopProvisioning`
+///    unless `may_stop`; the stream is then waiting for its notice.
+/// 4. Relay delivery is resumed whenever it is stopped and `want` does not drain,
+///    whatever the recorded rung: the marker never outlives its reason.
+pub fn decide(
+    target: DemotionStep,
+    computed: DemotionStep,
+    applied: DemotionStep,
+    mode: LadderMode,
+    may_stop: bool,
+    marker_set: bool,
+) -> Decision {
+    let mut want = mode.cap(target);
+    if want > applied {
+        want = want.min(mode.cap(computed)).max(applied);
+    }
+    let mut waiting_for_notice = false;
+    if want.drains_fanout() && !applied.drains_fanout() && !may_stop {
+        want = want.min(DemotionStep::StopProvisioning);
+        waiting_for_notice = true;
+    }
+    Decision {
+        want,
+        waiting_for_notice,
+        resume_relays: marker_set && !want.drains_fanout(),
+    }
 }
 
 /// What one tick knows about a host, settled the first time the host is met.
 enum HostVerdict {
-    /// No account: left alone.
+    /// No account: nothing new is imposed.
     NotOnCredits,
-    /// The account could not be priced: its streams are skipped.
+    /// The account could not be priced: nothing new is imposed.
     Unpriceable(String),
     Priced(PricedHost),
 }
@@ -232,6 +326,31 @@ struct PricedHost {
     /// The notice pass reports a delivered open notice and no failure, so a
     /// restriction applied now has had its statement of reasons delivered first.
     notice_delivered: bool,
+}
+
+/// What a stream is evaluated on.
+enum Basis<'a> {
+    /// The host's quote of this tick.
+    Quoted(&'a PricedHost),
+    /// The host has no account or cannot be priced. Its streams with nothing applied
+    /// and relays not stopped are skipped; the rest are evaluated as if healthy,
+    /// through the dwell, so what is in force is lifted and nothing new is imposed.
+    Unjudged,
+}
+
+/// The live streams whose relay delivery is stopped, read once per tick. A failed
+/// read is reported and treated as "none": the next tick reads again.
+async fn read_stopped(ctx: &LadderContext<'_>, report: &mut LadderReport) -> HashSet<String> {
+    match stopped_streams(ctx.notices).await {
+        Ok(set) => set,
+        Err(e) => {
+            report.actuation_failures.push((
+                "(relay markers)".to_owned(),
+                format!("reading the streams whose relays are stopped failed: {e}"),
+            ));
+            HashSet::new()
+        }
+    }
 }
 
 /// Evaluate every live broadcast and act according to `rules`.
@@ -249,8 +368,9 @@ pub async fn ladder_tick(
     now: DateTime<Utc>,
 ) -> Result<LadderReport, String> {
     let mut report = LadderReport::default();
+    let stopped = read_stopped(ctx, &mut report).await;
     if !rules.billing_enabled {
-        lift_everything(ctx, rules.page_size, &mut report, now).await?;
+        lift_everything(ctx, rules.page_size, &stopped, &mut report, now).await?;
         return Ok(report);
     }
 
@@ -271,15 +391,19 @@ pub async fn ladder_tick(
                 let verdict = assess_host(ctx, rules, &bc.user_id, now, &mut report).await;
                 hosts.insert(bc.user_id.clone(), verdict);
             }
-            match &hosts[&bc.user_id] {
-                HostVerdict::NotOnCredits => report.not_on_credits += 1,
+            let marker = stopped.contains(&bc.broadcast_id);
+            let basis = match &hosts[&bc.user_id] {
+                HostVerdict::NotOnCredits => {
+                    report.not_on_credits += 1;
+                    Basis::Unjudged
+                }
                 HostVerdict::Unpriceable(why) => {
                     report.unpriceable.push((bc.broadcast_id.clone(), why.clone()));
+                    Basis::Unjudged
                 }
-                HostVerdict::Priced(host) => {
-                    evaluate_one(ctx, rules, host, &bc, now, &mut report).await;
-                }
-            }
+                HostVerdict::Priced(host) => Basis::Quoted(host),
+            };
+            evaluate_one(ctx, rules, basis, marker, &bc, now, &mut report).await;
         }
     }
 
@@ -294,7 +418,7 @@ async fn assess_host(
     now: DateTime<Utc>,
     report: &mut LadderReport,
 ) -> HostVerdict {
-    // 🔴 An account we cannot price is SKIPPED, never demoted.
+    // 🔴 An account we cannot price is never demoted: nothing new is imposed on it.
     //
     // The planner's version of this decision goes the other way — a quote it cannot
     // get blocks provisioning (FR-308b) — and that asymmetry is deliberate. There,
@@ -348,14 +472,13 @@ async fn assess_host(
 async fn evaluate_one(
     ctx: &LadderContext<'_>,
     rules: &LadderRules,
-    host: &PricedHost,
+    basis: Basis<'_>,
+    marker: bool,
     bc: &LiveBroadcast,
     now: DateTime<Utc>,
     report: &mut LadderReport,
 ) {
     let id = bc.broadcast_id.clone();
-    let position = host.quote.account.position_minor;
-    let burn = host.quote.burn_minor_per_hour;
 
     // One read: the rungs and the streak are one row and must come from the same one.
     let persisted = match ctx.db.state(&id).await {
@@ -381,41 +504,58 @@ async fn evaluate_one(
         .map(|s| s.milder_streak.max(0) as u32)
         .unwrap_or(0);
 
-    let computed = step_for(standing(&host.quote.account, &rules.settings));
+    // What the stream is judged on. An unjudged host's stream with nothing in force is
+    // left alone; otherwise it is evaluated as healthy on the figures last recorded
+    // (0 with no row), with nothing announced.
+    let (computed, position, burn, may_stop, notice_delivered, cause) = match basis {
+        Basis::Quoted(host) => (
+            step_for(standing(&host.quote.account, &rules.settings)),
+            host.quote.account.position_minor,
+            host.quote.burn_minor_per_hour,
+            relays_may_stop(
+                host.secs_since_the_stop_was_announced,
+                rules.settings.notify_before_minutes,
+            ),
+            host.notice_delivered,
+            if rules.mode == LadderMode::Observe {
+                LiftCause::Release
+            } else {
+                LiftCause::Recovery
+            },
+        ),
+        Basis::Unjudged => {
+            if applied_before == DemotionStep::Healthy && !marker {
+                return;
+            }
+            let (balance, burn) = persisted
+                .as_ref()
+                .map(|s| (s.balance_minor, s.projected_cost_minor))
+                .unwrap_or((0, 0));
+            (DemotionStep::Healthy, balance, burn, false, false, LiftCause::Release)
+        }
+    };
+
     // Every broadcast on this list is live by the query's own predicate, so no
     // programme here has ended, whatever a row from the earlier rule says.
     let transition = next_step(target_before, computed, streak, false, &rules.policy);
     let target = transition.step;
 
-    // ── What may be applied now ─────────────────────────────────────────────────
-    //
     // Worked out every tick, not only when the target moves: that is what makes a mode
-    // switch take effect and what retries a failed actuation.
-    let mut want = rules.mode.cap(target);
-    if want > applied_before {
-        // Nothing is imposed beyond what THIS evaluation computes. The dwell holds a
-        // restriction already in force while a recovery proves itself; it never puts a
-        // new one in place on a standing the account has already left.
-        want = want.min(rules.mode.cap(computed)).max(applied_before);
-    }
-    if want.drains_fanout()
-        && !applied_before.drains_fanout()
-        && !relays_may_stop(
-            host.secs_since_the_stop_was_announced,
-            rules.settings.notify_before_minutes,
-        )
-    {
-        // The streamer has not yet been told, or not long enough ago. Ask again next
-        // tick.
-        want = want.min(DemotionStep::StopProvisioning);
+    // switch take effect and what retries a failed actuation. Relay delivery counts as
+    // stopped when the marker is set or the recorded rung drained.
+    let d = decide(
+        target,
+        computed,
+        applied_before,
+        rules.mode,
+        may_stop,
+        marker || applied_before.drains_fanout(),
+    );
+    let want = d.want;
+    if d.waiting_for_notice {
         report.waiting_for_notice.push(id.clone());
     }
 
-    // Imposing a restriction: the credit notice delivered first is its statement of
-    // reasons, so the event counts as delivered only when this tick's notice pass
-    // reports a delivered notice and no failure. Lifting one needs no prior notice and
-    // is always stamped delivered (see below).
-    let imposed_delivered_at = host.notice_delivered.then_some(now);
     let mut applied = applied_before;
     let mut events = Vec::new();
 
@@ -424,7 +564,11 @@ async fn evaluate_one(
             kind: EventKind::Decision,
             from_step: target_before.as_str().to_string(),
             to_step: target.as_str().to_string(),
-            statement: statement_for(target, position, burn),
+            statement: if target < target_before {
+                lift_statement_for(target, cause, position, burn)
+            } else {
+                statement_for(target, position, burn)
+            },
             delivered_at: None,
         });
         report.moved.push((id.clone(), target_before, target));
@@ -434,8 +578,8 @@ async fn evaluate_one(
         // ORDER: act, then record. Recording first would leave a row claiming a
         // restriction that then failed to apply. Acting first means a crash between
         // the two leaves the effect applied and unrecorded — and the next tick sees
-        // the same gap and applies it again, which is harmless because every effect
-        // is idempotent.
+        // the same gap (or the marker) and acts again, which is harmless because every
+        // effect is idempotent.
         let statement = statement_for(want, position, burn);
         let (reached, failure) = actuate(ctx.actuator, applied_before, want, &id, &statement).await;
         if reached > applied_before {
@@ -451,39 +595,42 @@ async fn evaluate_one(
                 } else {
                     statement_for(reached, position, burn)
                 },
-                delivered_at: imposed_delivered_at,
+                // Imposing: the credit notice delivered first is its statement of
+                // reasons, so it counts as delivered only when this tick's notice pass
+                // reports a delivered notice and no failure.
+                delivered_at: notice_delivered.then_some(now),
             });
         }
         if let Some(e) = failure {
             report.actuation_failures.push((id.clone(), e));
         }
-    } else if want < applied_before {
-        // Lifting: a top-up after the dwell, or a mode that no longer applies it. The
-        // applied rung never stays above what is wanted. Relay delivery comes back
-        // through `resume_relays`; every other restriction lifts by the ladder ceasing
-        // to impose it.
-        let resumed = if applied_before.drains_fanout() && !want.drains_fanout() {
-            ctx.actuator.resume_relays(&id).await
-        } else {
-            Ok(())
-        };
-        match resumed {
-            Ok(()) => {
-                applied = want;
-                events.push(DemotionEvent {
-                    kind: EventKind::Applied,
-                    from_step: applied_before.as_str().to_string(),
-                    to_step: want.as_str().to_string(),
-                    statement: statement_for(want, position, burn),
-                    // A lift needs no notice before it: the undelivered-statements gauge
-                    // is for restrictions imposed without one.
-                    delivered_at: Some(now),
-                });
-            }
-            Err(e) => report
-                .actuation_failures
-                .push((id.clone(), format!("resuming relay delivery failed: {e}"))),
-        }
+    }
+
+    // The marker never outlives its reason: resumed whenever relay delivery is stopped
+    // and nothing calls for the drain, whatever the recorded rung. A failure is retried
+    // next tick by the same rule, the marker still being set.
+    let mut resumed = true;
+    if d.resume_relays
+        && let Err(e) = ctx.actuator.resume_relays(&id).await
+    {
+        resumed = false;
+        report
+            .actuation_failures
+            .push((id.clone(), format!("resuming relay delivery failed: {e}")));
+    }
+
+    if want < applied_before && resumed {
+        // Lifting: a top-up after the dwell, a mode that no longer applies it, or a
+        // host no longer judged. The applied rung never stays above what is wanted.
+        // Never stamped delivered: the loop sends nothing for a lift.
+        applied = want;
+        events.push(DemotionEvent {
+            kind: EventKind::Applied,
+            from_step: applied_before.as_str().to_string(),
+            to_step: want.as_str().to_string(),
+            statement: lift_statement_for(want, cause, position, burn),
+            delivered_at: None,
+        });
     }
 
     if applied != applied_before {
@@ -514,13 +661,15 @@ async fn evaluate_one(
 
 /// Billing off: nobody is judged, and whatever was applied earlier is lifted.
 ///
-/// For each live broadcast whose applied rung is above `Healthy`: relay delivery is
-/// resumed if that rung drained, and target and applied are recorded as `Healthy` with
-/// one applied event. Nothing is quoted, so the figures are the ones last recorded.
-/// Broadcasts with nothing applied are not touched.
+/// For each live broadcast: relay delivery is resumed if its marker is set or its
+/// applied rung drained; if its applied rung is above `Healthy`, target and applied are
+/// recorded as `Healthy` with one applied event. Nothing is quoted, so the figures are
+/// the ones last recorded. Broadcasts with nothing applied and relays not stopped are
+/// not touched.
 async fn lift_everything(
     ctx: &LadderContext<'_>,
     page_size: i64,
+    stopped: &HashSet<String>,
     report: &mut LadderReport,
     now: DateTime<Utc>,
 ) -> Result<(), String> {
@@ -536,22 +685,22 @@ async fn lift_everything(
 
         for bc in page {
             let id = bc.broadcast_id;
+            let marker = stopped.contains(&id);
             let state = match ctx.db.state(&id).await {
-                Ok(Some(s)) => s,
-                Ok(None) => continue,
+                Ok(s) => s,
                 Err(e) => {
                     report
                         .actuation_failures
-                        .push((id, format!("reading the rung failed: {e}")));
-                    continue;
+                        .push((id.clone(), format!("reading the rung failed: {e}")));
+                    None
                 }
             };
-            let applied_before =
-                DemotionStep::parse(&state.applied_step).unwrap_or(DemotionStep::Healthy);
-            if applied_before == DemotionStep::Healthy {
-                continue;
-            }
-            if applied_before.drains_fanout()
+            let applied_before = state
+                .as_ref()
+                .and_then(|s| DemotionStep::parse(&s.applied_step))
+                .unwrap_or(DemotionStep::Healthy);
+            let healthy = DemotionStep::Healthy;
+            if (marker || applied_before.drains_fanout())
                 && let Err(e) = ctx.actuator.resume_relays(&id).await
             {
                 report
@@ -559,9 +708,12 @@ async fn lift_everything(
                     .push((id, format!("resuming relay delivery failed: {e}")));
                 continue;
             }
+            let Some(state) = state else { continue };
+            if applied_before == healthy {
+                continue;
+            }
             let target_before =
                 DemotionStep::parse(&state.target_step).unwrap_or(DemotionStep::Healthy);
-            let healthy = DemotionStep::Healthy;
             let evaluation = Evaluation {
                 broadcast_id: id.clone(),
                 user_id: bc.user_id,
@@ -576,13 +728,14 @@ async fn lift_everything(
                     from_step: applied_before.as_str().to_string(),
                     to_step: healthy.as_str().to_string(),
                     // `projected_cost_minor` holds the burn per hour last recorded.
-                    statement: statement_for(
+                    statement: lift_statement_for(
                         healthy,
+                        LiftCause::Release,
                         state.balance_minor,
                         state.projected_cost_minor,
                     ),
-                    // A lift: always stamped delivered, as in `evaluate_one`.
-                    delivered_at: Some(now),
+                    // A lift: never stamped delivered.
+                    delivered_at: None,
                 }],
             };
             match ctx.db.record(&evaluation, now).await {
@@ -702,7 +855,7 @@ pub fn log_tick(report: &LadderReport, mode: LadderMode) {
     if !report.unpriceable.is_empty() {
         // Not an error per broadcast — it is the correct, cautious outcome — but if it
         // is EVERY broadcast the ladder is doing nothing, which looks identical to a
-        // healthy platform. Hosts with no account are not here: they are left alone.
+        // healthy platform. Hosts with no account are not here (`not_on_credits`).
         tracing::warn!(
             count = report.unpriceable.len(),
             evaluated = report.evaluated,
@@ -791,6 +944,133 @@ mod tests {
                  their playback for a moment. The stream is not ended. Adding credits \
                  restores normal service. {money}"
             )
+        );
+    }
+
+    /// Every combination the loop can meet, and the properties each decision must have.
+    #[test]
+    fn every_decision_keeps_the_rules() {
+        use DemotionStep::{DrainToOrigin, EndWithSlate, Healthy, StopProvisioning};
+        let mut rows = 0;
+        for target in [Healthy, StopProvisioning, DrainToOrigin, EndWithSlate] {
+            for computed in [Healthy, StopProvisioning, DrainToOrigin] {
+                for applied in [Healthy, StopProvisioning, DrainToOrigin] {
+                    for may_stop in [false, true] {
+                        for marker_set in [false, true] {
+                            let degrade = decide(
+                                target, computed, applied, LadderMode::Degrade, may_stop,
+                                marker_set,
+                            );
+                            for mode in [LadderMode::Observe, LadderMode::Degrade, LadderMode::Full] {
+                                rows += 1;
+                                let d = decide(target, computed, applied, mode, may_stop, marker_set);
+                                let row = format!(
+                                    "target {target}, computed {computed}, applied {applied}, \
+                                     {mode}, may_stop {may_stop}, marker {marker_set}: {d:?}"
+                                );
+                                // (1) Never beyond the drain: no stream is ended.
+                                assert!(d.want <= DrainToOrigin, "{row}");
+                                // (2) Observe applies nothing.
+                                if mode == LadderMode::Observe {
+                                    assert_eq!(d.want, Healthy, "{row}");
+                                }
+                                // (3) A drain is newly applied only at the end of the
+                                // allowance, announced long enough ago, in a mode that acts.
+                                if d.want.drains_fanout() && !applied.drains_fanout() {
+                                    assert!(
+                                        may_stop
+                                            && computed.drains_fanout()
+                                            && mode != LadderMode::Observe,
+                                        "{row}"
+                                    );
+                                }
+                                // Nothing is imposed beyond what this evaluation computes.
+                                if d.want > applied {
+                                    assert!(d.want <= mode.cap(computed), "{row}");
+                                }
+                                // (4) The notice gate holds a drain back to exactly
+                                // StopProvisioning, and fires exactly when a drain not yet
+                                // applied is called for by the target AND this evaluation,
+                                // in a mode that acts, without a notice old enough.
+                                if d.waiting_for_notice {
+                                    assert_eq!(d.want, StopProvisioning, "{row}");
+                                }
+                                assert_eq!(
+                                    d.waiting_for_notice,
+                                    !may_stop
+                                        && !applied.drains_fanout()
+                                        && computed == DrainToOrigin
+                                        && target >= DrainToOrigin
+                                        && mode != LadderMode::Observe,
+                                    "{row}"
+                                );
+                                // (5) The marker never outlives its reason.
+                                assert_eq!(
+                                    d.resume_relays,
+                                    marker_set && !d.want.drains_fanout(),
+                                    "{row}"
+                                );
+                                // (6) Full is Degrade.
+                                if mode == LadderMode::Full {
+                                    assert_eq!(d, degrade, "{row}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(rows, 4 * 3 * 3 * 3 * 2 * 2);
+    }
+
+    /// The scenarios of the review, by name.
+    #[test]
+    fn the_reviewed_scenarios_decide_as_intended() {
+        use DemotionStep::{DrainToOrigin, Healthy, StopProvisioning};
+        let degrade = LadderMode::Degrade;
+
+        // A drain that marked the stream and failed (applied stop_provisioning), then a
+        // top-up: the dwell holds the target, nothing is imposed, the relays come back.
+        let d = decide(DrainToOrigin, Healthy, StopProvisioning, degrade, true, true);
+        assert_eq!((d.want, d.waiting_for_notice, d.resume_relays), (StopProvisioning, false, true));
+
+        // The same stream, the mode switched to observe.
+        let d = decide(DrainToOrigin, DrainToOrigin, StopProvisioning, LadderMode::Observe, false, true);
+        assert_eq!((d.want, d.resume_relays), (Healthy, true));
+
+        // The same stream, still at the end of its allowance: the drain is retried and
+        // the relays stay stopped.
+        let d = decide(DrainToOrigin, DrainToOrigin, StopProvisioning, degrade, true, true);
+        assert_eq!((d.want, d.resume_relays), (DrainToOrigin, false));
+
+        // An applied drain during the dwell (a top-up, or a host no longer judged and so
+        // evaluated as healthy): held, relays still stopped.
+        let d = decide(DrainToOrigin, Healthy, DrainToOrigin, degrade, false, true);
+        assert_eq!((d.want, d.resume_relays), (DrainToOrigin, false));
+
+        // After the dwell: lifted, relays back.
+        let d = decide(Healthy, Healthy, DrainToOrigin, degrade, false, true);
+        assert_eq!((d.want, d.resume_relays), (Healthy, true));
+
+        // A marker left by a crash on a healthy stream with no rung recorded.
+        let d = decide(Healthy, Healthy, Healthy, degrade, false, true);
+        assert_eq!((d.want, d.resume_relays), (Healthy, true));
+
+        // The first tick at the end of the allowance: waits for the notice.
+        let d = decide(DrainToOrigin, DrainToOrigin, Healthy, degrade, false, false);
+        assert_eq!((d.want, d.waiting_for_notice, d.resume_relays), (StopProvisioning, true, false));
+    }
+
+    #[test]
+    fn a_lift_that_is_not_a_recovery_says_only_that_it_lifts() {
+        assert_eq!(
+            lift_statement_for(DemotionStep::Healthy, LiftCause::Release, -200, 0),
+            "The restrictions on this stream have been lifted. Your balance is -200 and your \
+             streams currently cost about 0 an hour (in minor currency units)."
+        );
+        assert_eq!(
+            lift_statement_for(DemotionStep::StopProvisioning, LiftCause::Recovery, -50, 0),
+            statement_for(DemotionStep::StopProvisioning, -50, 0)
         );
     }
 

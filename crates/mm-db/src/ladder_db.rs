@@ -60,8 +60,8 @@ pub struct DemotionEvent {
     pub to_step: String,
     pub statement: String,
     /// When the statement reached the broadcaster, if it already has. For a restriction
-    /// imposed, the credit notice delivered before it is that statement; a restriction
-    /// lifted needs no notice first and is stamped when written.
+    /// imposed, the credit notice delivered before it is that statement. A lift is
+    /// never stamped: the loop sends nothing for it.
     pub delivered_at: Option<DateTime<Utc>>,
 }
 
@@ -232,16 +232,25 @@ impl PgLadderDb {
         .map_err(db)
     }
 
-    /// Statements of reasons nobody has delivered yet (CR-604).
+    /// Restrictions imposed without their statement of reasons delivered (CR-604).
     ///
-    /// Only `applied` rows: a decision is internal and is never sent. A restriction
-    /// counts as delivered when the credit notice announcing it was delivered first,
-    /// and a lift always does; what is left is a restriction imposed without a notice,
-    /// kept a **number** rather than an assumption.
+    /// Only `applied` rows that IMPOSE a restriction — `to_step` harsher than
+    /// `from_step` in the rung order — with `delivered_at` NULL. A restriction counts as
+    /// delivered when the credit notice announcing it was delivered first. A decision
+    /// is internal and never sent, and a lift needs no notice, so neither counts; an
+    /// unrecognised rung string does not count either.
     pub async fn undelivered_statements(&self) -> Result<i64, LadderDbError> {
         sqlx::query_scalar(
             "SELECT count(*) FROM mm_demotion_events
-              WHERE delivered_at IS NULL AND kind = 'applied'",
+              WHERE delivered_at IS NULL AND kind = 'applied'
+                AND array_position(
+                        ARRAY['healthy', 'stop_provisioning', 'reduce_quality',
+                              'drain_to_origin', 'end_with_slate', 'overrun']::TEXT[],
+                        to_step)
+                  > array_position(
+                        ARRAY['healthy', 'stop_provisioning', 'reduce_quality',
+                              'drain_to_origin', 'end_with_slate', 'overrun']::TEXT[],
+                        from_step)",
         )
         .fetch_one(&self.pool)
         .await

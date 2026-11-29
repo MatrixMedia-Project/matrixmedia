@@ -226,6 +226,93 @@ impl LadderActuator for FlakyDrain {
     }
 }
 
+/// The lift statement for anything that is not the account's recovery, with the figures
+/// `seed_rung` stores.
+const RELEASED: &str = "The restrictions on this stream have been lifted. Your balance is \
+                        -200 and your streams currently cost about 0 an hour (in minor \
+                        currency units).";
+
+/// Behaves like the real actuator: the drain marks the stream (the flag and the real
+/// `mm_streams.relays_stopped_at` column) FIRST, then fails while a relay still feeds
+/// it; resuming clears both.
+struct RealisticActuator {
+    pool: PgPool,
+    calls: Mutex<Vec<String>>,
+    marked: Mutex<std::collections::HashSet<String>>,
+    still_feeding: std::sync::atomic::AtomicBool,
+}
+
+impl RealisticActuator {
+    fn new(pool: &PgPool) -> Self {
+        Self {
+            pool: pool.clone(),
+            calls: Mutex::default(),
+            marked: Mutex::default(),
+            still_feeding: std::sync::atomic::AtomicBool::new(true),
+        }
+    }
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl LadderActuator for RealisticActuator {
+    async fn stop_recording(&self, b: &str) -> Result<(), String> {
+        self.calls.lock().unwrap().push(format!("stop_recording:{b}"));
+        Ok(())
+    }
+    async fn drain_to_origin(&self, b: &str) -> Result<(), String> {
+        self.calls.lock().unwrap().push(format!("drain_to_origin:{b}"));
+        self.marked.lock().unwrap().insert(b.to_owned());
+        mm_fleet::relay_stop::stop_relays(&self.pool, b, Utc::now())
+            .await
+            .map_err(|e| e.to_string())?;
+        if self.still_feeding.load(Ordering::SeqCst) {
+            Err("1 relay(s) still carry this stream".into())
+        } else {
+            Ok(())
+        }
+    }
+    async fn resume_relays(&self, b: &str) -> Result<(), String> {
+        self.calls.lock().unwrap().push(format!("resume_relays:{b}"));
+        self.marked.lock().unwrap().remove(b);
+        mm_fleet::relay_stop::allow_relays(&self.pool, b)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    async fn end_with_slate(&self, b: &str, _: &str) -> Result<(), String> {
+        self.calls.lock().unwrap().push(format!("end_with_slate:{b}"));
+        Ok(())
+    }
+}
+
+/// Is `mm_streams.relays_stopped_at` set for this stream?
+async fn marker_set(pool: &PgPool, broadcast: &str) -> bool {
+    let at: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT relays_stopped_at FROM mm_streams WHERE id = $1")
+            .bind(broadcast)
+            .fetch_one(pool)
+            .await
+            .expect("marker");
+    at.is_some()
+}
+
+/// The common start of the stuck-drain tests: Alice at the end of her allowance with
+/// the stop long announced; the drain marks the stream and fails (a relay still feeds
+/// it), so the stream is recorded at `stop_provisioning` with the marker set.
+async fn a_drain_that_never_completed(pool: &PgPool, h: &Harness, a: &RealisticActuator, t0: DateTime<Utc>) {
+    live_broadcast(pool, "b1", ALICE).await;
+    seed_notice(pool, ALICE, "allowance_ended", t0 - minutes(60)).await;
+    h.credits.set(ALICE, -200, 0);
+    let r = h.tick_with(a, &degrade(), t0).await;
+    assert_eq!(r.actuation_failures.len(), 1, "{:?}", r.actuation_failures);
+    assert_eq!(a.calls(), vec!["drain_to_origin:b1".to_string()]);
+    assert_eq!(applied_rung(pool, "b1").await, "stop_provisioning");
+    assert!(marker_set(pool, "b1").await, "the drain marked the stream before failing");
+}
+
 struct Harness {
     pool: PgPool,
     db: PgLadderDb,
@@ -400,8 +487,8 @@ pg_test!(with_billing_off_nothing_is_evaluated_and_an_applied_stop_is_lifted, po
     let st = statements(&pool, "b1").await;
     assert_eq!(st.len(), 1);
     assert_eq!((st[0].1.as_str(), st[0].2.as_str()), ("drain_to_origin", "healthy"));
-    assert!(st[0].3.contains("have been lifted"), "{}", st[0].3);
-    assert!(st[0].4.is_some(), "a lift is stamped delivered");
+    assert_eq!(st[0].3, RELEASED, "billing off is not a recovery");
+    assert_eq!(st[0].4, None, "the loop never stamps a lift delivered");
 });
 
 // ── Who is judged ────────────────────────────────────────────────────────────
@@ -616,6 +703,14 @@ pg_test!(switching_to_observe_lifts_an_applied_stop, pool, {
     assert_eq!(h.calls(), vec!["resume_relays:b1".to_string()]);
     assert_eq!(applied_rung(&pool, "b1").await, "healthy");
     assert!(h.messages().is_empty(), "{:?}", h.messages());
+    let lift = statements(&pool, "b1").await.pop().expect("the lift's statement");
+    assert_eq!(
+        lift.3,
+        "The restrictions on this stream have been lifted. Your balance is -200 and your \
+         streams currently cost about 1200 an hour (in minor currency units).",
+        "observe is not a recovery"
+    );
+    assert_eq!(lift.4, None, "the loop never stamps a lift delivered");
 });
 
 pg_test!(full_never_ends_a_stream, pool, {
@@ -684,10 +779,13 @@ pg_test!(a_top_up_lifts_the_stop_after_the_dwell_and_says_so_once, pool, {
     let lift = statements(&pool, "b1").await.pop().expect("the lift's statement");
     assert_eq!((lift.1.as_str(), lift.2.as_str()), ("drain_to_origin", "healthy"));
     assert_eq!(
-        lift.4,
-        Some(t0 + minutes(3)),
-        "a lift needs no notice first and is stamped delivered, even with every notice closed"
+        lift.3,
+        "Your balance covers your streams again, and the restrictions on this stream have \
+         been lifted. Your balance is 500 and your streams currently cost about 0 an hour \
+         (in minor currency units).",
+        "a recovery keeps the recovery text"
     );
+    assert_eq!(lift.4, None, "the loop never stamps a lift delivered");
     assert_eq!(h.messages_containing("have been lifted"), 1, "{:?}", h.messages());
     assert_eq!(h.messages().len(), 1, "{:?}", h.messages());
 });
@@ -904,4 +1002,170 @@ pg_test!(the_rung_gauge_counts_only_live_broadcasts, pool, {
         ],
         "only b2 is live: observe leaves it applied-healthy with a stop_provisioning forecast"
     );
+});
+
+// ── Fix round 1: the marker never outlives its reason ─────────────────────────
+
+pg_test!(a_top_up_after_a_drain_that_never_completed_still_resumes_relays, pool, {
+    let h = Harness::new(&pool);
+    let a = RealisticActuator::new(&pool);
+    let t0 = now_s();
+    a_drain_that_never_completed(&pool, &h, &a, t0).await;
+
+    h.credits.set(ALICE, 500, 0);
+    for i in 1..=4 {
+        h.tick_with(&a, &degrade(), t0 + minutes(i)).await;
+    }
+
+    assert!(a.calls().contains(&"resume_relays:b1".to_string()), "{:?}", a.calls());
+    assert!(!marker_set(&pool, "b1").await, "the marker outlived the stop");
+    assert_eq!(applied_rung(&pool, "b1").await, "healthy");
+});
+
+pg_test!(switching_billing_off_resumes_relays_even_when_the_drain_never_completed, pool, {
+    let h = Harness::new(&pool);
+    let a = RealisticActuator::new(&pool);
+    let t0 = now_s();
+    a_drain_that_never_completed(&pool, &h, &a, t0).await;
+
+    h.tick_with(&a, &LadderRules { billing_enabled: false, ..degrade() }, t0 + minutes(1))
+        .await;
+
+    assert!(a.calls().contains(&"resume_relays:b1".to_string()), "{:?}", a.calls());
+    assert!(!marker_set(&pool, "b1").await, "the marker outlived billing");
+    assert_eq!(applied_rung(&pool, "b1").await, "healthy");
+});
+
+pg_test!(switching_to_observe_resumes_relays_even_when_the_drain_never_completed, pool, {
+    let h = Harness::new(&pool);
+    let a = RealisticActuator::new(&pool);
+    let t0 = now_s();
+    a_drain_that_never_completed(&pool, &h, &a, t0).await;
+
+    h.tick_with(&a, &rules(LadderMode::Observe), t0 + minutes(1)).await;
+
+    assert!(a.calls().contains(&"resume_relays:b1".to_string()), "{:?}", a.calls());
+    assert!(!marker_set(&pool, "b1").await, "the marker outlived the mode");
+    assert_eq!(applied_rung(&pool, "b1").await, "healthy");
+});
+
+pg_test!(a_marker_left_by_a_crash_is_cleared_when_nothing_calls_for_it, pool, {
+    live_broadcast(&pool, "b1", ALICE).await;
+    mm_fleet::relay_stop::stop_relays(&pool, "b1", now_s()).await.expect("mark by hand");
+    assert!(rung(&pool, "b1").await.is_none(), "no demotion row at all");
+    let h = Harness::new(&pool);
+    let a = RealisticActuator::new(&pool);
+    h.credits.set(ALICE, 500, 0);
+
+    h.tick_with(&a, &degrade(), now_s()).await;
+
+    assert_eq!(a.calls(), vec!["resume_relays:b1".to_string()]);
+    assert!(!marker_set(&pool, "b1").await);
+});
+
+/// Shared by the two "the host is no longer judged" tests.
+async fn an_applied_stop_is_lifted_once_the_host_is_not_judged(
+    pool: &PgPool,
+    h: &Harness,
+    check: impl Fn(&LadderReport),
+) {
+    live_broadcast(pool, "b1", ALICE).await;
+    seed_rung(pool, "b1", "drain_to_origin", "drain_to_origin").await;
+    mm_fleet::relay_stop::stop_relays(pool, "b1", now_s()).await.expect("mark");
+    let a = RealisticActuator::new(pool);
+    let t0 = now_s();
+
+    for i in 0..3 {
+        let r = h.tick_with(&a, &degrade(), t0 + minutes(i)).await;
+        check(&r);
+        assert!(a.calls().is_empty(), "lifted before the dwell, tick {}: {:?}", i + 1, a.calls());
+        assert_eq!(applied_rung(pool, "b1").await, "drain_to_origin");
+    }
+    let r = h.tick_with(&a, &degrade(), t0 + minutes(3)).await;
+    check(&r);
+    assert_eq!(a.calls(), vec!["resume_relays:b1".to_string()]);
+    assert!(!marker_set(pool, "b1").await);
+    assert_eq!(applied_rung(pool, "b1").await, "healthy");
+    let lift = statements(pool, "b1").await.pop().expect("the lift's statement");
+    assert_eq!((lift.1.as_str(), lift.2.as_str()), ("drain_to_origin", "healthy"));
+    assert_eq!(lift.3, RELEASED);
+    assert_eq!(lift.4, None);
+    assert!(h.messages().is_empty(), "{:?}", h.messages());
+}
+
+pg_test!(an_applied_stop_is_lifted_when_the_account_can_no_longer_be_priced, pool, {
+    let h = Harness::new(&pool);
+    h.credits.fail(ALICE, "rate card 3 has no relay_hour price, and relays are serving her");
+    an_applied_stop_is_lifted_once_the_host_is_not_judged(&pool, &h, |r| {
+        assert_eq!(r.unpriceable.len(), 1, "{:?}", r.unpriceable);
+        assert_eq!(r.unpriceable[0].0, "b1");
+    })
+    .await;
+});
+
+pg_test!(an_applied_stop_is_lifted_when_the_host_has_no_account, pool, {
+    let h = Harness::new(&pool);
+    h.credits.no_account(ALICE);
+    an_applied_stop_is_lifted_once_the_host_is_not_judged(&pool, &h, |r| {
+        assert_eq!(r.not_on_credits, 1);
+        assert!(r.unpriceable.is_empty(), "{:?}", r.unpriceable);
+    })
+    .await;
+});
+
+pg_test!(one_failed_quote_does_not_lift_a_stop, pool, {
+    live_broadcast(&pool, "b1", ALICE).await;
+    seed_rung(&pool, "b1", "drain_to_origin", "drain_to_origin").await;
+    mm_fleet::relay_stop::stop_relays(&pool, "b1", now_s()).await.expect("mark");
+    let t0 = now_s();
+    seed_notice(&pool, ALICE, "allowance_ended", t0 - minutes(60)).await;
+    let h = Harness::new(&pool);
+    let a = RealisticActuator::new(&pool);
+    a.still_feeding.store(false, Ordering::SeqCst);
+
+    h.credits.fail(ALICE, "reading the wallet failed: connection reset");
+    h.tick_with(&a, &degrade(), t0).await;
+    h.credits.set(ALICE, -200, 0);
+    for i in 1..=3 {
+        h.tick_with(&a, &degrade(), t0 + minutes(i)).await;
+    }
+
+    assert!(!a.calls().iter().any(|c| c.starts_with("resume_relays")), "{:?}", a.calls());
+    assert!(marker_set(&pool, "b1").await);
+    assert_eq!(applied_rung(&pool, "b1").await, "drain_to_origin");
+});
+
+// The gauge counts restrictions imposed without a delivered notice, never lifts.
+pg_test!(the_undelivered_gauge_counts_only_imposed_restrictions, pool, {
+    use mm_db::ladder_db::{DemotionEvent, Evaluation, EventKind};
+    live_broadcast(&pool, "b1", ALICE).await;
+    let db = PgLadderDb::new(pool.clone());
+    let event = |from: &str, to: &str| DemotionEvent {
+        kind: EventKind::Applied,
+        from_step: from.into(),
+        to_step: to.into(),
+        statement: "a statement about the balance".into(),
+        delivered_at: None,
+    };
+    db.record(
+        &Evaluation {
+            broadcast_id: "b1".into(),
+            user_id: ALICE.into(),
+            target_step: "healthy".into(),
+            applied_step: "healthy".into(),
+            target_changed: false,
+            milder_streak: 0,
+            balance_minor: 0,
+            projected_cost_minor: 0,
+            events: vec![
+                event("healthy", "drain_to_origin"),
+                event("drain_to_origin", "healthy"),
+            ],
+        },
+        now_s(),
+    )
+    .await
+    .expect("record");
+
+    assert_eq!(db.undelivered_statements().await.expect("count"), 1);
 });

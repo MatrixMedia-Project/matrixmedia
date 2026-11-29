@@ -409,9 +409,9 @@ pub static BROADCAST_DEMOTION: LazyLock<IntGaugeVec> = LazyLock::new(|| {
 /// Statements of reasons that were issued for an applied restriction and never
 /// delivered to the broadcaster (CR-604).
 ///
-/// A compliance debt, not a performance metric: a restriction imposed without the
-/// credit notice that announces it having been delivered first. Lifts are always
-/// delivered, so they never count here.
+/// A compliance debt, not a performance metric: restrictions imposed (the applied rung
+/// went up) without the credit notice that announces them having been delivered first.
+/// Lifts are never counted.
 pub static DEMOTION_STATEMENTS_UNDELIVERED: LazyLock<prometheus::IntGauge> =
     LazyLock::new(|| {
         prometheus::IntGauge::new(

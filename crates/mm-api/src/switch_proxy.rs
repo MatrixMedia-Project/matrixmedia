@@ -299,13 +299,25 @@ async fn offer_to_node(
 /// takes a relay that carries the stream ([`SwitchPool::assign_fanout_node`]) or falls
 /// back to the origin; `Core` is the origin. So under state `core` relays are never used
 /// for placement, even with `fleet.proxy_viewers` on and relays leased.
+///
+/// `relays_stopped` (the stream's `relays_stopped_at` is set, [`mm_fleet::relay_stop`]):
+/// the viewer's binding is forgotten and the answer is the origin, before the sticky check.
+/// This is the one deliberate exception to "nobody already watching is moved": the owner's
+/// rule is that a streamer at the end of their allowance loses rented delivery for that
+/// stream, and the stream continues from the core. The pool sync removes the stream's
+/// source on its relays, the relays hang up on its viewers, and their re-offers land here.
 pub async fn place_viewer(
     pool: &SwitchPool,
     cfg: &mm_core::config::Config,
     stream: &StreamId,
     stream_path: MediaPath,
+    relays_stopped: bool,
     viewer: &mm_core::fleet::ViewerId,
 ) -> (Option<NodeId>, Arc<SwitchClient>) {
+    if relays_stopped {
+        pool.unbind_viewer(viewer).await;
+        return (None, pool.origin());
+    }
     if let Some(node) = pool.node_of_viewer(viewer).await {
         if pool.carried_by(&node).await.contains(&stream.0)
             && let Some(client) = pool.client_for_node(Some(&node)).await
@@ -766,8 +778,19 @@ async fn proxy_viewer_offer(
     // mechanism, not a side effect of re-offering.
     //
     // A viewer with no node is placed by the stream's stored media path state.
+    //
+    // The exception: a stream whose relays are stopped is served from the core, and that
+    // moves even a viewer bound to a relay (see `place_viewer`).
     let stream_path = MediaPath::parse(&stream.media_path).unwrap_or(MediaPath::Core);
-    let (node_id, client) = place_viewer(&pool, &cfg, &stream_id, stream_path, &viewer).await;
+    let (node_id, client) = place_viewer(
+        &pool,
+        &cfg,
+        &stream_id,
+        stream_path,
+        stream.relays_stopped_at.is_some(),
+        &viewer,
+    )
+    .await;
 
     // FR-347b: a per-request VIEWER-role token whose sub is the derived id. Not
     // the server token — that one is exempt from the binding.
@@ -1155,6 +1178,7 @@ mod tests {
             cfg,
             &StreamId(stream.into()),
             path,
+            false,
             &mm_core::fleet::ViewerId::new(viewer),
         )
         .await
@@ -1273,6 +1297,60 @@ mod tests {
                 .as_deref(),
             Some("r1")
         );
+    }
+
+    /// The owner's rule: a stream whose relays are stopped continues from the core, and
+    /// that moves even a viewer already watching on a relay. Their binding goes, so the
+    /// reconnect after the relay hangs up lands on the core too.
+    #[tokio::test]
+    async fn a_stopped_stream_sends_even_a_bound_viewer_to_the_core() {
+        let pool = SwitchPool::new(Arc::new(SwitchClient::new("http://origin.invalid:7890")));
+        pool.upsert(&relay("a"), Arc::new(SwitchClient::new("http://a.invalid:7890")))
+            .await;
+        pool.set_carried(
+            &NodeId::new("a"),
+            std::collections::HashSet::from(["s1".to_string()]),
+        )
+        .await;
+        pool.set_stream_viewers(std::collections::HashMap::from([("s1".to_string(), 500)]))
+            .await;
+        let viewer = mm_core::fleet::ViewerId::new("v");
+        let stream = StreamId("s1".into());
+        let path = MediaPath::RelayAfterThreshold;
+        let cfg = fleet_on(50);
+
+        pool.bind_viewer(viewer.clone(), NodeId::new("a")).await;
+        let (node, client) = place_viewer(&pool, &cfg, &stream, path, true, &viewer).await;
+        assert_eq!(node, None, "a stopped stream is served from the core");
+        assert_eq!(client.base_url(), "http://origin.invalid:7890");
+        assert!(Arc::ptr_eq(&client, &pool.origin()));
+        assert_eq!(pool.node_of_viewer(&viewer).await, None, "the binding is gone");
+
+        // Not stopped, the same call keeps the viewer on its relay.
+        pool.bind_viewer(viewer.clone(), NodeId::new("a")).await;
+        let (node, client) = place_viewer(&pool, &cfg, &stream, path, false, &viewer).await;
+        assert_eq!(node, Some(NodeId::new("a")));
+        assert_eq!(client.base_url(), "http://a.invalid:7890");
+        assert_eq!(pool.node_of_viewer(&viewer).await, Some(NodeId::new("a")));
+    }
+
+    /// A NEW viewer of a stopped stream past its threshold, with a relay carrying it, is
+    /// placed on the core as well.
+    #[tokio::test]
+    async fn a_new_viewer_of_a_stopped_stream_gets_the_core() {
+        let pool = pool_with_a_carrier().await;
+        let viewer = mm_core::fleet::ViewerId::new("v2");
+        let (node, _) = place_viewer(
+            &pool,
+            &fleet_on(50),
+            &StreamId("s1".into()),
+            MediaPath::RelayAfterThreshold,
+            true,
+            &viewer,
+        )
+        .await;
+        assert_eq!(node, None);
+        assert_eq!(pool.node_of_viewer(&viewer).await, None);
     }
 
     // ── The proxy per stream, and a failing relay ──────────────────────────
@@ -1437,6 +1515,7 @@ mod tests {
             &fleet_on(50),
             &StreamId("s1".into()),
             MediaPath::Core,
+            false,
             &viewer,
         )
         .await;

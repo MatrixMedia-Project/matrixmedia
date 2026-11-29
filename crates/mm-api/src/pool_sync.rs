@@ -218,7 +218,8 @@ pub struct FeedRow {
 ///
 /// A removal of a cascade source ends the programme for everyone on that relay
 /// (mm-switch treats every `stream-…` id as a programme), so only `remove` ever calls
-/// the switch's removal, and only for a row nobody can be watching through.
+/// the switch's removal, and only for a row nobody can be watching through, or for a row
+/// of a stream whose relays are stopped (see [`plan_feeds`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FeedPlan {
     /// New rows: seeded against their feeder, written only if the seed created the
@@ -234,8 +235,8 @@ pub struct FeedPlan {
     /// row is written only if that seed created or re-created the source.
     pub fallback: Vec<FeedRow>,
     /// (stream id, node id) dropped for good on a relay: the stream is not live, or it
-    /// is not wanted and not held there. The source is removed, then the row. Deepest
-    /// rows of each stream first.
+    /// is not wanted and not held there, or its relays are stopped. The source is
+    /// removed, then the row. Deepest rows of each stream first.
     pub remove: Vec<(String, NodeId)>,
     /// (stream id, node id) whose node is no longer a relay: only the row goes. There is
     /// nothing to call, and a draining node serves whoever is still on it.
@@ -261,7 +262,19 @@ enum Standing {
 ///   fleet `on`, [`relay_wanted`]).
 /// * `held`: (stream, node) pairs where people may be watching the stream through the
 ///   node (see [`held_pairs`]).
+/// * `stopped`: streams whose relays are stopped ([`mm_fleet::relay_stop`]).
 /// * `existing`: the stored rows.
+///
+/// A STOPPED stream loses every row it has: each on a relay is removed (deepest first),
+/// each on a node that is no longer a relay is forgotten, whatever `held` says (people
+/// connected, an ad break, a census that went unanswered), whatever feeds what, and
+/// whether or not it is wanted; it gets no add and no fallback, and it is offered as a
+/// carrier to nobody. This overrides, on purpose, the rule that a removal is sent only
+/// where nobody can be watching: the owner's rule is that a streamer at the end of their
+/// allowance loses rented delivery for that stream and the stream continues from the core.
+/// The removal makes each relay's switch hang up on that stream's viewers, whose apps
+/// re-check the stream, find it live and reconnect through the core. Only that stream's
+/// rows are touched; the other streams on the same relays are planned as usual.
 ///
 /// Wanted only decides who JOINS; it never cuts anyone off. A stored row stays while its
 /// node is still a relay and its stream is wanted or the pair is held, or while a row
@@ -285,6 +298,7 @@ pub fn plan_feeds(
     relays: &[RelayPlace],
     wanted_streams: &[String],
     held: &HashSet<(String, NodeId)>,
+    stopped: &HashSet<String>,
     existing: &[FeedRow],
     turn: u64,
 ) -> FeedPlan {
@@ -303,6 +317,19 @@ pub fn plan_feeds(
         let is_wanted = wanted.contains(stream);
         let mut rows: Vec<&FeedRow> = existing.iter().filter(|r| r.stream_id == stream).collect();
         rows.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+
+        // Relays stopped for this stream: every row goes, nothing joins (see above).
+        if stopped.contains(stream) {
+            let (mut remove, forget): (Vec<&FeedRow>, Vec<&FeedRow>) = rows
+                .iter()
+                .partition(|r| relay_by_id.contains_key(&r.node_id));
+            remove.sort_by(|a, b| b.depth.cmp(&a.depth).then_with(|| a.node_id.cmp(&b.node_id)));
+            plan.remove
+                .extend(remove.into_iter().map(|r| (stream.to_string(), r.node_id.clone())));
+            plan.forget
+                .extend(forget.into_iter().map(|r| (stream.to_string(), r.node_id.clone())));
+            continue;
+        }
 
         // A row stays when its node is still a relay and the stream is wanted or the
         // pair is held, or when a row that stays pulls from it: a feeder is held by its
@@ -1125,7 +1152,8 @@ pub async fn sync_once(pool: &Arc<SwitchPool>, db: &PgPool, ctx: &PoolSyncContex
 
 /// The relay tree's step of a tick: read the stored rows and the streams' states, plan,
 /// and apply the plan to the relays. Any read failing skips the step for this tick, so
-/// nothing is dropped on a guess.
+/// nothing is dropped on a guess; the one exception is the set of streams whose relays are
+/// stopped, read as empty when it cannot be read (which drops nothing either).
 async fn feed_relays(
     pool: &Arc<SwitchPool>,
     db: &PgPool,
@@ -1164,8 +1192,30 @@ async fn feed_relays(
         Vec::new()
     };
 
+    // Unlike the reads above, a failure here does not skip the step: the set is read as
+    // empty for this tick. That only delays a stop by a tick (the stream already reads as
+    // `core` through `paths`, so nothing joins it); reading it wrongly the other way would
+    // drop feeds people are watching.
+    let stopped = match mm_fleet::relay_stop::stopped_streams(db).await {
+        Ok(stopped) => stopped,
+        Err(e) => {
+            tracing::error!(
+                "pool sync: reading the streams whose relays are stopped failed, none is \
+                 treated as stopped this tick: {e}"
+            );
+            HashSet::new()
+        }
+    };
+
     let held = held_pairs(pass, &existing);
-    let plan = plan_feeds(relays, &wanted, &held, &existing, ctx.turn(SystemTime::now()));
+    let plan = plan_feeds(
+        relays,
+        &wanted,
+        &held,
+        &stopped,
+        &existing,
+        ctx.turn(SystemTime::now()),
+    );
 
     let place_of: HashMap<&NodeId, &RelayPlace> = relays.iter().map(|r| (&r.id, r)).collect();
     let origin_of = |feeder: &Option<NodeId>| match feeder {
@@ -1240,10 +1290,17 @@ async fn feed_relays(
 
     // Which streams each relay now has the picture of. A relay the census could not reach
     // keeps what it had: one timeout does not take it away from viewer placement (one silent
-    // past the limit was already left carrying nothing, in `sync_once`).
+    // past the limit was already left carrying nothing, in `sync_once`). A stream whose
+    // relays are stopped is carried by nobody, that relay included: it is never ensured, so
+    // `carried_after` leaves it out everywhere else.
     let seeded = std::mem::take(&mut *seeded.lock().unwrap_or_else(|e| e.into_inner()));
     for relay in relays {
+        let before = pool.carried_by(&relay.id).await;
         if pass.unanswered.contains(&relay.id) {
+            if before.iter().any(|s| stopped.contains(s)) {
+                pool.set_carried(&relay.id, before.difference(&stopped).cloned().collect())
+                    .await;
+            }
             continue;
         }
         let to_ensure = ensured
@@ -1251,7 +1308,6 @@ async fn feed_relays(
             .map(Vec::as_slice)
             .unwrap_or_default();
         let reported = seeded.get(&relay.id).cloned().unwrap_or_default();
-        let before = pool.carried_by(&relay.id).await;
         pool.set_carried(&relay.id, carried_after(to_ensure, &reported, &before))
             .await;
     }
@@ -1308,7 +1364,8 @@ impl NodeFeedWork {
     ) {
         let relay_base_url = client.base_url().to_string();
 
-        // Only rows nobody can be watching through reach this list (see `FeedPlan`).
+        // Only rows nobody can be watching through, and rows of a stream whose relays are
+        // stopped, reach this list (see `FeedPlan`).
         for stream in self.remove {
             let source_id = switch_source_id(&stream);
             match client.remove_source(&source_id).await {
@@ -1772,6 +1829,15 @@ mod tests {
             .collect()
     }
 
+    /// No stream has its relays stopped.
+    fn none_stopped() -> HashSet<String> {
+        HashSet::new()
+    }
+
+    fn stopped(streams: &[&str]) -> HashSet<String> {
+        streams.iter().map(|s| s.to_string()).collect()
+    }
+
     fn nodes(pairs: &[(String, NodeId)]) -> Vec<&str> {
         let mut out: Vec<&str> = pairs.iter().map(|(_, n)| n.as_str()).collect();
         out.sort();
@@ -1829,7 +1895,7 @@ mod tests {
 
     #[test]
     fn the_first_relay_is_fed_by_the_entry() {
-        let plan = plan_feeds(&[relay("r1", "ams", 0)], &wanted(), &held(&[]), &[], 0);
+        let plan = plan_feeds(&[relay("r1", "ams", 0)], &wanted(), &held(&[]), &none_stopped(), &[], 0);
         assert_eq!(
             plan,
             FeedPlan {
@@ -1843,7 +1909,7 @@ mod tests {
     fn a_second_relay_is_fed_by_the_closest_relay_not_the_entry() {
         let relays = [relay("r1", "ams", 0), relay("r2", "ams", 0)];
         let existing = [feed("r1", None, 1)];
-        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &existing, 0);
+        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &none_stopped(), &existing, 0);
         assert_eq!(
             plan,
             FeedPlan {
@@ -1859,7 +1925,7 @@ mod tests {
     fn a_relay_whose_feeder_left_keeps_its_row() {
         let relays = [relay("r2", "ams", 0)];
         let existing = [feed("r1", None, 1), feed("r2", Some("r1"), 2)];
-        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &existing, 0);
+        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &none_stopped(), &existing, 0);
         assert!(plan.keep.is_empty(), "r2 is not kept as a normal row: {:?}", plan.keep);
         assert_eq!(
             plan.fallback,
@@ -1886,7 +1952,7 @@ mod tests {
             feed("r2", Some("r1"), 2),
             feed("r3", Some("r2"), 3),
         ];
-        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &existing, 0);
+        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &none_stopped(), &existing, 0);
         assert_eq!(plan.fallback, vec![feed("r2", None, 1)]);
         assert_eq!(plan.keep, vec![feed("r3", Some("r2"), 3)]);
         assert!(plan.remove.is_empty() && plan.add.is_empty());
@@ -1896,7 +1962,7 @@ mod tests {
         // depth (3) stays an upper bound of where it really is (2).
         let after = apply(&existing, &plan, &["r2"]);
         assert_eq!(after, vec![feed("r2", None, 1), feed("r3", Some("r2"), 3)]);
-        let next = plan_feeds(&relays, &wanted(), &held(&[]), &after, 0);
+        let next = plan_feeds(&relays, &wanted(), &held(&[]), &none_stopped(), &after, 0);
         assert!(next.fallback.is_empty() && next.remove.is_empty() && next.forget.is_empty());
         assert_eq!(kept(&next), vec!["r2", "r3"]);
     }
@@ -1910,7 +1976,7 @@ mod tests {
             feed("a", Some("x"), 2),
             feed("b", Some("a"), 3),
         ];
-        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &existing, 0);
+        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &none_stopped(), &existing, 0);
         assert_eq!(plan.fallback, vec![feed("a", None, 1)], "never b: b pulls from a");
         assert_eq!(plan.keep, vec![feed("b", Some("a"), 3)]);
         assert!(plan.remove.is_empty() && plan.add.is_empty());
@@ -1931,7 +1997,7 @@ mod tests {
             feed("x", None, 1),
             feed("o", Some("x"), 2),
         ];
-        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &existing, 0);
+        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &none_stopped(), &existing, 0);
         assert_eq!(plan.fallback, vec![feed("o", Some("c1"), 2)]);
         assert!(plan.fallback.iter().all(|f| f.depth <= 2));
     }
@@ -1948,7 +2014,7 @@ mod tests {
             feed("a", Some("x"), 2),
             feed("b", Some("a"), 3),
         ];
-        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &existing, 0);
+        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &none_stopped(), &existing, 0);
         assert_eq!(plan.add, vec![feed("n", None, 1)], "neither a nor b may feed n");
     }
 
@@ -1969,7 +2035,7 @@ mod tests {
 
         // 1. X starts draining: A has lost its feeder, but its source still pulls from X.
         let relays = all(&["A", "B", "C", "Y"]);
-        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &rows, 0);
+        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &none_stopped(), &rows, 0);
         assert_eq!(plan.fallback.len(), 1, "{plan:?}");
         assert_eq!(plan.fallback[0].node_id, NodeId::new("A"));
         assert_ne!(plan.fallback[0].feeder, Some(NodeId::new("B")));
@@ -1979,20 +2045,20 @@ mod tests {
 
         // 2. Y leaves too. Nothing has been re-created: rows only lose Y.
         let relays = all(&["A", "B", "C"]);
-        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &rows, 0);
+        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &none_stopped(), &rows, 0);
         assert_ne!(plan.fallback[0].feeder, Some(NodeId::new("B")));
         rows = apply(&rows, &plan, &[]);
         assert_tree(&rows, "Y leaves");
 
         // 3. X is destroyed: A's source dies and is re-created from its fallback.
-        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &rows, 0);
+        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &none_stopped(), &rows, 0);
         let fallback = plan.fallback[0].clone();
         assert_ne!(fallback.feeder, Some(NodeId::new("B")), "B pulls from A");
         rows = apply(&rows, &plan, &["A"]);
         assert_tree(&rows, "A re-created");
 
         // 4. The tree is whole again, with every recorded depth an upper bound.
-        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &rows, 0);
+        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &none_stopped(), &rows, 0);
         assert!(plan.fallback.is_empty() && plan.remove.is_empty(), "{plan:?}");
         rows = apply(&rows, &plan, &[]);
         assert_tree(&rows, "settled");
@@ -2013,7 +2079,7 @@ mod tests {
         let mut rows: Vec<FeedRow> = Vec::new();
         let mut added = Vec::new();
         for n in 1..=all.len() {
-            let plan = plan_feeds(&all[..n], &wanted(), &held(&[]), &rows, 0);
+            let plan = plan_feeds(&all[..n], &wanted(), &held(&[]), &none_stopped(), &rows, 0);
             assert!(plan.fallback.is_empty() && plan.remove.is_empty() && plan.forget.is_empty());
             added.extend(plan.add.iter().cloned());
             rows = apply(&rows, &plan, &[]);
@@ -2047,10 +2113,10 @@ mod tests {
     #[test]
     fn relays_that_join_together_take_one_copy_from_the_entry() {
         let relays = [relay("a", "ams", 0), relay("b", "ams", 0), relay("c", "ams", 0)];
-        let first = plan_feeds(&relays, &wanted(), &held(&[]), &[], 0);
+        let first = plan_feeds(&relays, &wanted(), &held(&[]), &none_stopped(), &[], 0);
         assert_eq!(first.add, vec![feed("a", None, 1)], "only the lowest id, from the entry");
         let rows = apply(&[], &first, &[]);
-        let second = plan_feeds(&relays, &wanted(), &held(&[]), &rows, 0);
+        let second = plan_feeds(&relays, &wanted(), &held(&[]), &none_stopped(), &rows, 0);
         assert_eq!(second.add, vec![feed("b", Some("a"), 2), feed("c", Some("a"), 2)]);
         let from_entry = first
             .add
@@ -2067,7 +2133,7 @@ mod tests {
         // which one moves with the turn.
         let relays = [relay("a", "ams", 0), relay("b", "ams", 0), relay("c", "ams", 0)];
         for (turn, first) in [(0, "a"), (1, "b"), (2, "c"), (3, "a")] {
-            let plan = plan_feeds(&relays, &wanted(), &held(&[]), &[], turn);
+            let plan = plan_feeds(&relays, &wanted(), &held(&[]), &none_stopped(), &[], turn);
             assert_eq!(plan.add, vec![feed(first, None, 1)], "turn {turn}");
         }
     }
@@ -2092,15 +2158,15 @@ mod tests {
     fn a_relay_that_cannot_be_seeded_does_not_hold_the_entry() {
         let relays = [relay("a", "ams", 0), relay("b", "ams", 0), relay("c", "ams", 0)];
         // Tick 0: a takes the entry; its seed fails, so no row is written.
-        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &[], 0);
+        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &none_stopped(), &[], 0);
         assert_eq!(plan.add, vec![feed("a", None, 1)]);
         let rows: Vec<FeedRow> = Vec::new();
         // Tick 1: the slot has moved on: b takes the entry, is seeded, and is stored.
-        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &rows, 1);
+        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &none_stopped(), &rows, 1);
         assert_eq!(plan.add, vec![feed("b", None, 1)], "exactly one relay, and not a");
         let rows = apply(&rows, &plan, &[]);
         // Tick 2: a stored carrier exists: the rest pull from b, whatever the turn.
-        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &rows, 2);
+        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &none_stopped(), &rows, 2);
         assert_eq!(plan.add, vec![feed("a", Some("b"), 2), feed("c", Some("b"), 2)]);
     }
 
@@ -2110,7 +2176,7 @@ mod tests {
         // is not confirmed yet.
         let relays = [relay("a", "ams", 0), relay("b", "ams", 0), relay("c", "ams", 50)];
         let existing = [feed("c", None, 1)];
-        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &existing, 0);
+        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &none_stopped(), &existing, 0);
         assert_eq!(plan.add, vec![feed("a", Some("c"), 2), feed("b", Some("c"), 2)]);
     }
 
@@ -2128,7 +2194,7 @@ mod tests {
             relay("Y", "ams", 0),
         ];
         let stored = vec![feed("P1", None, 1), feed("P2", None, 1), feed("Q", Some("P1"), 2)];
-        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &stored, 0);
+        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &none_stopped(), &stored, 0);
         let x = NodeId::new("X");
         assert!(
             plan.add.iter().all(|r| r.feeder.as_ref() != Some(&x)),
@@ -2145,7 +2211,7 @@ mod tests {
         assert_tree(&rows, "after the tick");
         // From now on X feeds nobody.
         let more = [&relays[..], &[relay("Z", "ams", 0)]].concat();
-        let plan = plan_feeds(&more, &wanted(), &held(&[]), &rows, 0);
+        let plan = plan_feeds(&more, &wanted(), &held(&[]), &none_stopped(), &rows, 0);
         assert!(plan.add.iter().all(|r| r.feeder.as_ref() != Some(&x)), "{:?}", plan.add);
         assert!(plan.fallback.iter().all(|r| r.feeder.as_ref() != Some(&x)));
     }
@@ -2154,7 +2220,7 @@ mod tests {
     fn a_stream_no_longer_wanted_loses_all_its_feeds() {
         let relays = [relay("r1", "ams", 0), relay("r2", "ams", 0)];
         let existing = [feed("r1", None, 1), feed("r2", Some("r1"), 2)];
-        let plan = plan_feeds(&relays, &[], &held(&[]), &existing, 0);
+        let plan = plan_feeds(&relays, &[], &held(&[]), &none_stopped(), &existing, 0);
         assert_eq!(nodes(&plan.remove), vec!["r1", "r2"], "nobody is connected: removed");
         assert_eq!(plan.remove[0].1.as_str(), "r2", "the deepest goes first");
         assert!(plan.add.is_empty() && plan.keep.is_empty() && plan.fallback.is_empty());
@@ -2165,7 +2231,7 @@ mod tests {
     fn a_stream_under_the_line_keeps_the_relays_people_are_on() {
         let relays = [relay("r1", "ams", 3), relay("r2", "ams", 0)];
         let existing = [feed("r1", None, 1), feed("r2", Some("r1"), 2)];
-        let plan = plan_feeds(&relays, &[], &held(&["r1"]), &existing, 0);
+        let plan = plan_feeds(&relays, &[], &held(&["r1"]), &none_stopped(), &existing, 0);
         assert_eq!(nodes(&plan.remove), vec!["r2"]);
         assert_eq!(kept(&plan), vec!["r1"]);
         assert!(plan.add.is_empty() && plan.fallback.is_empty() && plan.forget.is_empty());
@@ -2175,7 +2241,7 @@ mod tests {
     fn a_feeder_is_kept_while_its_downstream_is_held() {
         let relays = [relay("r1", "ams", 1), relay("r2", "ams", 4)];
         let existing = [feed("r1", None, 1), feed("r2", Some("r1"), 2)];
-        let plan = plan_feeds(&relays, &[], &held(&["r1", "r2"]), &existing, 0);
+        let plan = plan_feeds(&relays, &[], &held(&["r1", "r2"]), &none_stopped(), &existing, 0);
         assert_eq!(
             plan,
             FeedPlan {
@@ -2189,7 +2255,7 @@ mod tests {
     fn no_relay_joins_a_stream_that_is_not_wanted() {
         let relays = [relay("r1", "ams", 2), relay("r2", "ams", 0)];
         let existing = [feed("r1", None, 1)];
-        let plan = plan_feeds(&relays, &[], &held(&["r1"]), &existing, 0);
+        let plan = plan_feeds(&relays, &[], &held(&["r1"]), &none_stopped(), &existing, 0);
         assert_eq!(
             plan,
             FeedPlan {
@@ -2203,7 +2269,7 @@ mod tests {
     fn a_held_relay_that_lost_its_feeder_is_fed_again() {
         let relays = [relay("r2", "ams", 5)];
         let existing = [feed("r1", None, 1), feed("r2", Some("r1"), 2)];
-        let plan = plan_feeds(&relays, &[], &held(&["r2"]), &existing, 0);
+        let plan = plan_feeds(&relays, &[], &held(&["r2"]), &none_stopped(), &existing, 0);
         assert_eq!(plan.fallback, vec![feed("r2", None, 1)]);
         assert!(plan.remove.is_empty(), "people are on r2: no removal");
         assert_eq!(nodes(&plan.forget), vec!["r1"]);
@@ -2217,7 +2283,7 @@ mod tests {
         // A's list at this census. A is still held by B's row.
         let relays = [relay("a", "ams", 0), relay("b", "ams", 2)];
         let existing = [feed("a", None, 1), feed("b", Some("a"), 2)];
-        let plan = plan_feeds(&relays, &[], &held(&["b"]), &existing, 0);
+        let plan = plan_feeds(&relays, &[], &held(&["b"]), &none_stopped(), &existing, 0);
         assert!(plan.remove.is_empty(), "{:?}", plan.remove);
         assert_eq!(kept(&plan), vec!["a", "b"]);
         assert!(plan.fallback.is_empty() && plan.add.is_empty() && plan.forget.is_empty());
@@ -2227,7 +2293,7 @@ mod tests {
     fn when_the_last_row_below_a_feeder_goes_the_feeder_is_judged_on_its_own() {
         let relays = [relay("a", "ams", 0), relay("b", "ams", 0)];
         let existing = [feed("a", None, 1), feed("b", Some("a"), 2)];
-        let plan = plan_feeds(&relays, &[], &held(&[]), &existing, 0);
+        let plan = plan_feeds(&relays, &[], &held(&[]), &none_stopped(), &existing, 0);
         assert_eq!(nodes(&plan.remove), vec!["a", "b"]);
         assert!(plan.keep.is_empty() && plan.fallback.is_empty());
     }
@@ -2244,7 +2310,7 @@ mod tests {
         ];
 
         // 1. Under the line, only B held: A is not removed while B's row pulls from it.
-        let plan = plan_feeds(&relays, &[], &held(&["B"]), &rows, 0);
+        let plan = plan_feeds(&relays, &[], &held(&["B"]), &none_stopped(), &rows, 0);
         assert!(
             !plan.remove.iter().any(|(_, n)| n.as_str() == "A"),
             "A feeds a kept row: {:?}",
@@ -2262,7 +2328,7 @@ mod tests {
             relay("C1", "ams", 0),
             relay("N", "ams", 0),
         ];
-        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &rows, 0);
+        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &none_stopped(), &rows, 0);
         let add_a = plan.add.iter().find(|r| r.node_id.as_str() == "A").expect("A added");
         assert!(add_a.depth <= 1, "B (recorded 2) pulls from A: {add_a:?}");
         rows = apply(&rows, &plan, &[]);
@@ -2271,7 +2337,7 @@ mod tests {
         // 3. Settle: physical depth is the recorded one here (every seed created its
         // source), and nothing sits deeper than 3, N included.
         for _ in 0..3 {
-            let plan = plan_feeds(&relays, &wanted(), &held(&[]), &rows, 0);
+            let plan = plan_feeds(&relays, &wanted(), &held(&[]), &none_stopped(), &rows, 0);
             rows = apply(&rows, &plan, &[]);
             assert_tree(&rows, "settle");
         }
@@ -2294,7 +2360,7 @@ mod tests {
         // A at depth 2 and B at 3 behind a recorded 2.
         let relays = [relay("a", "ams", 0), relay("b", "ams", 0), relay("c", "ams", 0)];
         let existing = [feed("b", Some("a"), 2), feed("c", None, 1)];
-        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &existing, 0);
+        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &none_stopped(), &existing, 0);
         assert_eq!(plan.add, vec![feed("a", None, 1)], "the entry, not c");
     }
 
@@ -2340,7 +2406,7 @@ mod tests {
         // a new relay n.
         let relays = [relay("m", "ams", 0), relay("n", "ams", 0), relay("x", "ams", 0)];
         let existing = [leaf.clone(), feed("m", Some("y"), 3)];
-        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &existing, 0);
+        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &none_stopped(), &existing, 0);
         assert_eq!(plan.fallback, vec![feed("m", None, 1)]);
         assert_eq!(plan.add, vec![feed("n", None, 1)]);
         assert_eq!(plan.keep, vec![leaf.clone()]);
@@ -2357,10 +2423,97 @@ mod tests {
         // an upper bound, so c is treated as an orphan, and nothing joins under it.
         let relays = [relay("c", "ams", 0), relay("n", "ams", 0), relay("x", "ams", 0)];
         let existing = [feed("c", Some("x"), 2), feed("x", None, MAX_RELAY_DEPTH)];
-        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &existing, 0);
+        let plan = plan_feeds(&relays, &wanted(), &held(&[]), &none_stopped(), &existing, 0);
         assert_eq!(plan.fallback, vec![feed("c", None, 1)]);
         assert_eq!(plan.add, vec![feed("n", None, 1)], "neither c nor x feeds n");
         assert!(plan.remove.is_empty());
+    }
+
+    // ── A stream whose relays are stopped ───────────────────────────────────
+
+    /// The owner's rule: a streamer at the end of their allowance loses rented delivery
+    /// for that stream, which continues from the core. Every row goes, though people are
+    /// connected through both relays and the stream is wanted; nobody joins.
+    #[test]
+    fn a_stopped_stream_loses_every_feed_even_with_viewers_connected() {
+        // r3 has no row and would join a wanted stream.
+        let relays = [relay("r1", "ams", 4), relay("r2", "ams", 7), relay("r3", "ams", 0)];
+        let existing = [feed("r1", None, 1), feed("r2", Some("r1"), 2)];
+        let plan = plan_feeds(&relays, &wanted(), &held(&["r1", "r2"]), &stopped(&[S]), &existing, 0);
+        assert_eq!(nodes(&plan.remove), vec!["r1", "r2"]);
+        assert_eq!(
+            plan.remove,
+            vec![
+                (S.to_string(), NodeId::new("r2")),
+                (S.to_string(), NodeId::new("r1")),
+            ],
+            "the deepest goes first"
+        );
+        assert_eq!(plan.add, Vec::<FeedRow>::new());
+        assert!(plan.keep.is_empty() && plan.fallback.is_empty() && plan.forget.is_empty());
+        // Applied, nothing of the stream is left.
+        assert_eq!(apply(&existing, &plan, &[]), Vec::<FeedRow>::new());
+    }
+
+    /// Only the stopped stream is touched: another stream on the same relays keeps its row,
+    /// and still grows on a relay the stopped stream is leaving.
+    #[test]
+    fn a_stopped_stream_leaves_another_stream_on_the_same_relay_alone() {
+        let relays = [relay("r1", "ams", 4), relay("r2", "ams", 7)];
+        let other = |node: &str, feeder: Option<&str>, depth: u8| FeedRow {
+            stream_id: "s2".to_string(),
+            ..feed(node, feeder, depth)
+        };
+        let existing = [
+            feed("r1", None, 1),
+            feed("r2", Some("r1"), 2),
+            other("r1", None, 1),
+        ];
+        let both = vec![S.to_string(), "s2".to_string()];
+        let mut held_both = held(&["r1", "r2"]);
+        held_both.insert(("s2".to_string(), NodeId::new("r1")));
+        let plan = plan_feeds(&relays, &both, &held_both, &stopped(&[S]), &existing, 0);
+        assert_eq!(
+            plan.remove,
+            vec![
+                (S.to_string(), NodeId::new("r2")),
+                (S.to_string(), NodeId::new("r1")),
+            ]
+        );
+        assert_eq!(plan.keep, vec![other("r1", None, 1)]);
+        assert_eq!(plan.add, vec![other("r2", Some("r1"), 2)]);
+        assert!(plan.fallback.is_empty() && plan.forget.is_empty());
+    }
+
+    /// A stopped stream's row on a node that is no longer a relay is forgotten, as any such
+    /// row; its orphan below gets no fallback but is removed.
+    #[test]
+    fn a_stopped_streams_orphan_is_removed_not_fed_again() {
+        let relays = [relay("r2", "ams", 5)];
+        let existing = [feed("r1", None, 1), feed("r2", Some("r1"), 2)];
+        let plan = plan_feeds(&relays, &wanted(), &held(&["r2"]), &stopped(&[S]), &existing, 0);
+        assert_eq!(plan.remove, vec![(S.to_string(), NodeId::new("r2"))]);
+        assert_eq!(plan.forget, vec![(S.to_string(), NodeId::new("r1"))]);
+        assert!(plan.add.is_empty() && plan.keep.is_empty() && plan.fallback.is_empty());
+    }
+
+    /// Allowed again (the marker cleared), the stream is wanted like any other: a relay
+    /// joins it on the next plan.
+    #[test]
+    fn a_stream_allowed_again_gets_feeds_again() {
+        let relays = [relay("r1", "ams", 0)];
+        let existing = [feed("r1", None, 1)];
+        let stop = plan_feeds(&relays, &wanted(), &held(&["r1"]), &stopped(&[S]), &existing, 0);
+        let after = apply(&existing, &stop, &[]);
+        assert_eq!(after, Vec::<FeedRow>::new());
+        let again = plan_feeds(&relays, &wanted(), &held(&[]), &none_stopped(), &after, 0);
+        assert_eq!(
+            again,
+            FeedPlan {
+                add: vec![feed("r1", None, 1)],
+                ..FeedPlan::default()
+            }
+        );
     }
 
     // ── Who holds a relay (held_pairs) ──────────────────────────────────────

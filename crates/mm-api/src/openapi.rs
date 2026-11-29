@@ -135,6 +135,11 @@ mod tests {
             .get("/_mm/client/v1/recordings/{id}/captions/rerun")
             .expect("captions rerun route missing from the spec");
         assert!(rerun.post.is_some());
+        // The in-app credits banner: the caller's own account, read-only.
+        let credits = paths
+            .get("/_mm/client/v1/credits")
+            .expect("credits route missing from the spec");
+        assert!(credits.get.is_some() && credits.post.is_none());
         // The S1 proxy. This is the exact URL a shipped SDK builds by appending
         // `/api/viewers/offer` to the `switch_url` it was handed, so the mounted
         // prefix and the annotated path have to agree — and getting that wrong is
@@ -148,6 +153,8 @@ mod tests {
         let components = doc.components.as_ref().expect("components");
         assert!(components.schemas.contains_key("StreamResponse"));
         assert!(components.schemas.contains_key("ErrorResponse"));
+        assert!(components.schemas.contains_key("CreditsResponse"));
+        assert!(components.schemas.contains_key("CreditNotice"));
         // Security schemes ported from the hand-written header.
         assert!(components.security_schemes.contains_key("mm_jwt"));
     }

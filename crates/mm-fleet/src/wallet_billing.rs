@@ -55,6 +55,8 @@ pub struct RateCard {
     pub node_minute_minor: i64,
     pub gpu_minute_minor: i64,
     pub egress_gb_minor: i64,
+    /// One relay-hour (the relay-hour meter's unit); 0 when the card has no such row.
+    pub relay_hour_minor: i64,
 }
 
 pub struct WalletBillingSource {
@@ -123,10 +125,10 @@ impl WalletBillingSource {
 ///
 /// Split out because the two callers need different rules. The planner must refuse a
 /// card with no `node_minute` price: it projects fan-out nodes, and a zero projection
-/// authorises an empty wallet to provision. The ladder must not: on the origin-only
-/// fleet (`frozen`, the default) a broadcast runs no nodes, and an egress-only card
-/// prices everything it actually uses. The ladder's own rule — every unit IN USE must
-/// have a price — lives in [`project_run_cost_minor`].
+/// authorises an empty wallet to provision. The account quote must not: on the
+/// origin-only fleet (`frozen`, the default) a broadcast runs no nodes, and an
+/// egress-only card prices everything it actually uses. The account quote's own rule — every unit IN USE
+/// must have a price — lives in [`crate::credit_source`].
 pub async fn read_rate_card(pool: &PgPool, currency: &str) -> Result<RateCard, String> {
     let rows: Vec<(i32, String, i64)> = sqlx::query_as(
         "SELECT version, unit, price_minor
@@ -157,6 +159,7 @@ pub async fn read_rate_card(pool: &PgPool, currency: &str) -> Result<RateCard, S
             "node_minute" => card.node_minute_minor = *price,
             "gpu_minute" => card.gpu_minute_minor = *price,
             "egress_gb" => card.egress_gb_minor = *price,
+            "relay_hour" => card.relay_hour_minor = *price,
             // storage_gb_month is a recurring charge on the recording, not part
             // of a live broadcast's burn rate (§17.2).
             _ => {}
@@ -304,6 +307,7 @@ mod tests {
             node_minute_minor: 1,
             gpu_minute_minor: 4,
             egress_gb_minor: 9,
+            relay_hour_minor: 0,
         }
     }
 

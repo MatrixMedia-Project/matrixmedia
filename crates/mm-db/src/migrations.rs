@@ -223,6 +223,12 @@ pub const V066_MEDIA_PATH: &str = r#"
 ALTER TABLE mm_streams ADD COLUMN media_path TEXT NOT NULL DEFAULT 'core';
 "#;
 
+/// When a stream's relays were stopped (V067 parity for SQLite). Only the
+/// column: the wallet, notice and account-room tables are Postgres-only.
+pub const V067_STREAMER_CREDITS: &str = r#"
+ALTER TABLE mm_streams ADD COLUMN relays_stopped_at TEXT;
+"#;
+
 pub fn all_migrations() -> Vec<(&'static str, &'static str)> {
     vec![
         ("V001_initial", V001_INITIAL),
@@ -237,5 +243,6 @@ pub fn all_migrations() -> Vec<(&'static str, &'static str)> {
         ("V063_event_namespaces", V063_EVENT_NAMESPACES),
         ("V064_room_marker", V064_ROOM_MARKER),
         ("V066_media_path", V066_MEDIA_PATH),
+        ("V067_streamer_credits", V067_STREAMER_CREDITS),
     ]
 }

@@ -551,3 +551,406 @@ pg_test!(creating_a_wallet_twice_is_idempotent, pool, {
     assert_eq!(w.balance_minor, 5_000, "a repeated create must not touch the money");
     assert_eq!(w.credit_limit_minor, 0, "nor silently change the credit limit");
 });
+
+// ── Operator entries, the keep-active flag and the allowance (V067) ──────────
+
+use mm_db::wallet_db::OperatorEntry;
+
+async fn ledger_rows(pool: &PgPool, user: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM mm_wallet_transactions WHERE user_id = $1")
+        .bind(user)
+        .fetch_one(pool)
+        .await
+        .expect("count ledger rows")
+}
+
+// An operator's deposit opens the account if there is none, and the ledger says
+// who put the money in and why. Replaying the same key is a success that moves
+// nothing, exactly like a replayed charge.
+pg_test!(an_operator_deposit_records_who_and_why, pool, {
+    let db = PgWalletDb::new(pool.clone());
+    assert!(db.get("@alice:example.org").await.expect("get").is_none(), "no account yet");
+
+    let first = db
+        .operator_entry(
+            "@alice:example.org",
+            "eur",
+            OperatorEntry::Deposit,
+            500,
+            "k1",
+            "@op:example.org",
+            "bank transfer",
+        )
+        .await
+        .expect("first deposit");
+    assert_eq!(first, ChargeOutcome::Applied);
+    assert_eq!(balance(&pool, "@alice:example.org").await, 500);
+
+    let rows = db.entries("@alice:example.org", 10).await.expect("entries");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].kind, "deposit");
+    assert_eq!(rows[0].amount_minor, 500);
+    assert_eq!(rows[0].actor.as_deref(), Some("@op:example.org"));
+    assert_eq!(rows[0].note.as_deref(), Some("bank transfer"));
+    assert_eq!(rows[0].broadcast_id, None);
+
+    let again = db
+        .operator_entry(
+            "@alice:example.org",
+            "eur",
+            OperatorEntry::Deposit,
+            500,
+            "k1",
+            "@op:example.org",
+            "bank transfer",
+        )
+        .await
+        .expect("a replay is success");
+    assert_eq!(again, ChargeOutcome::AlreadyApplied);
+    assert_eq!(balance(&pool, "@alice:example.org").await, 500, "the replay moved nothing");
+    assert_eq!(ledger_rows(&pool, "@alice:example.org").await, 1, "and wrote no second row");
+});
+
+// A correction downwards may not take the ledger below zero: the existing
+// overdraft CHECK refuses it, and the caller hears "insufficient funds".
+pg_test!(a_negative_adjustment_cannot_take_the_ledger_below_zero, pool, {
+    let db = PgWalletDb::new(pool.clone());
+    db.operator_entry(
+        "@bob:example.org",
+        "eur",
+        OperatorEntry::Deposit,
+        100,
+        "dep-bob",
+        "@op:example.org",
+        "opening balance",
+    )
+    .await
+    .expect("deposit");
+    assert_eq!(balance(&pool, "@bob:example.org").await, 100);
+
+    let err = db
+        .operator_entry(
+            "@bob:example.org",
+            "eur",
+            OperatorEntry::Adjustment,
+            -150,
+            "adj-bob",
+            "@op:example.org",
+            "correction",
+        )
+        .await
+        .expect_err("past zero must be refused");
+    assert!(
+        matches!(err, WalletError::InsufficientFunds { requested_minor: -150, .. }),
+        "got {err}"
+    );
+    assert_eq!(balance(&pool, "@bob:example.org").await, 100, "the balance is untouched");
+    assert_eq!(ledger_rows(&pool, "@bob:example.org").await, 1, "and no row was written");
+});
+
+// Both are operator decisions per account: a new account has the flag off and the
+// allowance unset (NULL = the server-wide setting) until someone sets them.
+pg_test!(the_flag_is_off_and_the_allowance_unset_until_an_operator_sets_them, pool, {
+    let db = PgWalletDb::new(pool.clone());
+    db.create_wallet("@carol:example.org", "eur", 0).await.expect("wallet");
+    let w = db.get("@carol:example.org").await.expect("get").expect("wallet");
+    assert!(!w.keep_active);
+    assert_eq!(w.minus_allowance_minor, None);
+
+    assert!(db.set_keep_active("@carol:example.org", true).await.expect("set flag"));
+    let w = db.get("@carol:example.org").await.expect("get").expect("wallet");
+    assert!(w.keep_active);
+
+    assert!(db
+        .set_minus_allowance("@carol:example.org", Some(300))
+        .await
+        .expect("set allowance"));
+    let w = db.get("@carol:example.org").await.expect("get").expect("wallet");
+    assert_eq!(w.minus_allowance_minor, Some(300));
+
+    assert!(db
+        .set_minus_allowance("@carol:example.org", None)
+        .await
+        .expect("unset allowance"));
+    let w = db.get("@carol:example.org").await.expect("get").expect("wallet");
+    assert_eq!(w.minus_allowance_minor, None);
+
+    assert!(
+        db.set_minus_allowance("@carol:example.org", Some(-1)).await.is_err(),
+        "a negative allowance is refused by the schema"
+    );
+    let w = db.get("@carol:example.org").await.expect("get").expect("wallet");
+    assert_eq!(w.minus_allowance_minor, None, "and the refused value was not stored");
+
+    assert!(
+        !db.set_keep_active("@nobody:example.org", true).await.expect("no error"),
+        "no account means false, not an error"
+    );
+    assert!(
+        !db.set_minus_allowance("@nobody:example.org", Some(1)).await.expect("no error"),
+        "no account means false, not an error"
+    );
+});
+
+// A deposit that is not positive and an adjustment of zero are caller bugs,
+// refused before the database is touched: not even the account is created.
+pg_test!(a_meaningless_operator_entry_is_refused_before_the_database, pool, {
+    let db = PgWalletDb::new(pool.clone());
+    for (kind, amount) in [
+        (OperatorEntry::Deposit, 0),
+        (OperatorEntry::Deposit, -5),
+        (OperatorEntry::Adjustment, 0),
+    ] {
+        assert!(
+            db.operator_entry(
+                "@dave:example.org",
+                "eur",
+                kind,
+                amount,
+                "bad",
+                "@op:example.org",
+                "x",
+            )
+            .await
+            .is_err(),
+            "{kind:?} of {amount} must be refused"
+        );
+    }
+    assert!(
+        db.get("@dave:example.org").await.expect("get").is_none(),
+        "a refused entry must not have opened an account"
+    );
+});
+
+// `list` is ordered by user id; `entries` is newest first.
+pg_test!(accounts_list_by_user_and_entries_newest_first, pool, {
+    let db = PgWalletDb::new(pool.clone());
+    for user in ["@zed:example.org", "@amy:example.org", "@mia:example.org"] {
+        db.create_wallet(user, "eur", 0).await.expect("wallet");
+    }
+    let users: Vec<String> = db
+        .list(10)
+        .await
+        .expect("list")
+        .into_iter()
+        .map(|w| w.user_id)
+        .collect();
+    assert_eq!(
+        users,
+        ["@amy:example.org", "@mia:example.org", "@zed:example.org"]
+    );
+    assert_eq!(db.list(2).await.expect("list").len(), 2, "the limit is honoured");
+
+    let op = |kind, amount, key, note| {
+        db.operator_entry("@amy:example.org", "eur", kind, amount, key, "@op:example.org", note)
+    };
+    op(OperatorEntry::Deposit, 100, "e1", "first").await.expect("e1");
+    op(OperatorEntry::Adjustment, -40, "e2", "second").await.expect("e2");
+    db.charge("@amy:example.org", "eur", 10, "e3", Some("b1"))
+        .await
+        .expect("e3");
+
+    let rows = db.entries("@amy:example.org", 10).await.expect("entries");
+    let kinds: Vec<(&str, i64)> = rows
+        .iter()
+        .map(|r| (r.kind.as_str(), r.amount_minor))
+        .collect();
+    assert_eq!(
+        kinds,
+        [("charge", -10), ("adjustment", -40), ("deposit", 100)]
+    );
+    assert_eq!(rows[0].actor, None, "a charge has no operator");
+    assert_eq!(rows[0].broadcast_id.as_deref(), Some("b1"));
+    let newest = db.entries("@amy:example.org", 1).await.expect("entries");
+    assert_eq!(newest.len(), 1, "the limit is honoured");
+    assert_eq!(newest[0].kind, "charge");
+    assert_eq!(balance(&pool, "@amy:example.org").await, 50);
+});
+
+// The row stored under an idempotency key, with the account it belongs to: how a
+// caller tells its own replay from a key reused for a different entry, since the
+// key is unique across all accounts.
+pg_test!(the_entry_stored_under_a_key_can_be_read_back, pool, {
+    let db = PgWalletDb::new(pool.clone());
+    assert!(
+        db.entry_by_key("admin:nothing-here").await.expect("read").is_none(),
+        "an unused key has no entry"
+    );
+    db.operator_entry(
+        "@erin:example.org",
+        "eur",
+        OperatorEntry::Deposit,
+        700,
+        "admin:k-erin",
+        "@op:example.org",
+        "bank transfer",
+    )
+    .await
+    .expect("deposit");
+    db.charge("@erin:example.org", "eur", 20, "charge:k-erin", Some("b9"))
+        .await
+        .expect("charge");
+
+    let (user, entry) = db
+        .entry_by_key("admin:k-erin")
+        .await
+        .expect("read")
+        .expect("the deposit is found by its key");
+    assert_eq!(user, "@erin:example.org");
+    assert_eq!(entry.kind, "deposit");
+    assert_eq!(entry.amount_minor, 700);
+    assert_eq!(entry.note.as_deref(), Some("bank transfer"));
+    assert_eq!(entry.actor.as_deref(), Some("@op:example.org"));
+    assert_eq!(entry.broadcast_id, None);
+
+    let (_, charge) = db
+        .entry_by_key("charge:k-erin")
+        .await
+        .expect("read")
+        .expect("the charge is found by its key");
+    assert_eq!(charge.kind, "charge");
+    assert_eq!(charge.amount_minor, -20);
+    assert_eq!(charge.broadcast_id.as_deref(), Some("b9"));
+});
+
+// The account is opened and the entry written in one transaction: an entry the
+// schema refuses takes the account it would have opened with it, because an
+// account row is what makes a streamer's usage billable.
+pg_test!(a_refused_first_entry_leaves_no_account, pool, {
+    let db = PgWalletDb::new(pool.clone());
+    let err = db
+        .operator_entry(
+            "@fay:example.org",
+            "eur",
+            OperatorEntry::Adjustment,
+            -150,
+            "admin:k-fay",
+            "@op:example.org",
+            "correction",
+        )
+        .await
+        .expect_err("a first entry below zero must be refused");
+    assert!(
+        matches!(err, WalletError::InsufficientFunds { requested_minor: -150, .. }),
+        "got {err}"
+    );
+    assert!(
+        db.get("@fay:example.org").await.expect("get").is_none(),
+        "the refused entry left no account behind"
+    );
+    assert_eq!(ledger_rows(&pool, "@fay:example.org").await, 0);
+});
+
+// A replay inside the transaction is still a success that moves nothing, and the
+// account the first entry opened stays.
+pg_test!(a_replayed_entry_is_still_a_success_inside_the_transaction, pool, {
+    let db = PgWalletDb::new(pool.clone());
+    let entry = || {
+        db.operator_entry(
+            "@gus:example.org",
+            "eur",
+            OperatorEntry::Deposit,
+            400,
+            "admin:k-gus",
+            "@op:example.org",
+            "bank transfer",
+        )
+    };
+    assert_eq!(entry().await.expect("first"), ChargeOutcome::Applied);
+    assert_eq!(entry().await.expect("replay"), ChargeOutcome::AlreadyApplied);
+    assert_eq!(balance(&pool, "@gus:example.org").await, 400, "the money moved once");
+    assert_eq!(ledger_rows(&pool, "@gus:example.org").await, 1);
+    let w = db.get("@gus:example.org").await.expect("get").expect("the account exists");
+    assert_eq!(w.currency, "eur");
+});
+
+// An entry in a currency the account does not hold is refused, and the account
+// is exactly as it was.
+pg_test!(an_entry_in_another_currency_leaves_the_account_as_it_was, pool, {
+    let db = PgWalletDb::new(pool.clone());
+    new_wallet(&pool, "@hal:example.org", "usd", 0).await;
+    tx(&pool, "@hal:example.org", "usd", "deposit", 900, "hal-d1")
+        .await
+        .expect("deposit");
+    let err = db
+        .operator_entry(
+            "@hal:example.org",
+            "eur",
+            OperatorEntry::Deposit,
+            100,
+            "admin:k-hal",
+            "@op:example.org",
+            "bank transfer",
+        )
+        .await
+        .expect_err("an eur entry on a usd account must be refused");
+    assert!(
+        matches!(
+            &err,
+            WalletError::CurrencyMismatch { wallet, attempted, .. } if wallet == "usd" && attempted == "eur"
+        ),
+        "got {err}"
+    );
+    let w = db.get("@hal:example.org").await.expect("get").expect("wallet");
+    assert_eq!(w.currency, "usd");
+    assert_eq!(w.balance_minor, 900);
+    assert_eq!(ledger_rows(&pool, "@hal:example.org").await, 1);
+});
+
+// The transaction-capable forms a caller uses to change an account's controls
+// together with rows of its own (an audit row): rolled back, nothing stays,
+// not even the account they opened; committed, all of it does.
+pg_test!(the_account_controls_change_inside_a_callers_transaction, pool, {
+    use mm_db::wallet_db::{lock_account, open_account, update_keep_active, update_minus_allowance};
+    let db = PgWalletDb::new(pool.clone());
+
+    let mut tx = pool.begin().await.expect("begin");
+    assert!(lock_account(&mut *tx, "@ivy:example.org").await.expect("lock").is_none());
+    open_account(&mut *tx, "@ivy:example.org", "eur").await.expect("open");
+    let w = lock_account(&mut *tx, "@ivy:example.org")
+        .await
+        .expect("lock")
+        .expect("the account is visible inside the transaction");
+    assert_eq!((w.currency.as_str(), w.balance_minor, w.keep_active), ("eur", 0, false));
+    assert!(update_keep_active(&mut *tx, "@ivy:example.org", true).await.expect("flag"));
+    assert!(update_minus_allowance(&mut *tx, "@ivy:example.org", Some(300)).await.expect("allowance"));
+    tx.rollback().await.expect("rollback");
+    assert!(db.get("@ivy:example.org").await.expect("get").is_none(), "nothing stayed");
+
+    let mut tx = pool.begin().await.expect("begin");
+    open_account(&mut *tx, "@ivy:example.org", "eur").await.expect("open");
+    assert!(update_keep_active(&mut *tx, "@ivy:example.org", true).await.expect("flag"));
+    assert!(update_minus_allowance(&mut *tx, "@ivy:example.org", Some(300)).await.expect("allowance"));
+    tx.commit().await.expect("commit");
+    let w = db.get("@ivy:example.org").await.expect("get").expect("wallet");
+    assert!(w.keep_active);
+    assert_eq!(w.minus_allowance_minor, Some(300));
+
+    assert!(
+        !update_keep_active(&pool, "@nobody:example.org", true).await.expect("no error"),
+        "no account means false, not an error"
+    );
+
+    // Each change moves `updated_at`, which the admin view shows.
+    let backdate = || {
+        sqlx::query(
+            "UPDATE mm_broadcaster_wallet SET updated_at = now() - interval '1 day'
+              WHERE user_id = '@ivy:example.org'",
+        )
+        .execute(&pool)
+    };
+    let fresh = || {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT updated_at > now() - interval '1 hour' FROM mm_broadcaster_wallet
+              WHERE user_id = '@ivy:example.org'",
+        )
+        .fetch_one(&pool)
+    };
+    backdate().await.expect("backdate");
+    assert!(update_keep_active(&pool, "@ivy:example.org", false).await.expect("flag"));
+    let flag_moved = fresh().await.expect("read");
+    backdate().await.expect("backdate");
+    assert!(update_minus_allowance(&pool, "@ivy:example.org", None).await.expect("allowance"));
+    let allowance_moved = fresh().await.expect("read");
+    assert_eq!((flag_moved, allowance_moved), (true, true), "updated_at moves with each control");
+});

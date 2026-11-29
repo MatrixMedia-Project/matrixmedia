@@ -16,6 +16,7 @@
 //! reading the migration file and asserting agreement.
 
 pub mod billing;
+pub mod credit;
 pub mod funding;
 pub mod ladder;
 pub mod media_path;

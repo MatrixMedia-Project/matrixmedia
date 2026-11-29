@@ -9,9 +9,13 @@
 //! The loop applies an effect and *then* records that it did. A crash between the two
 //! leaves the effect applied and unrecorded, and the next pass re-derives the same
 //! rung and applies it again. That is the safe order only because re-applying is
-//! harmless: finalising a finalised recording is a no-op on 404, the drain changes
-//! nothing (it succeeds only when there is nothing to move), and ending an ended
-//! stream is caught before anything is written.
+//! harmless: the drain only sets a marker that is kept once set, and resuming only
+//! clears it.
+//!
+//! The loop never stops a recording or ends a stream for balance reasons, so it never
+//! calls `stop_recording` or `end_with_slate`. Both stay implemented (and idempotent:
+//! finalising a finalised recording is a no-op on 404, and ending an ended stream is
+//! caught before anything is written) until the rungs that used them are removed.
 
 use async_trait::async_trait;
 use mm_core::types::StreamId;
@@ -32,8 +36,8 @@ impl StateLadderActuator {
 
 #[async_trait]
 impl LadderActuator for StateLadderActuator {
-    /// Stop recording, which is the first thing to go on the way down: §17.2's one
-    /// charge that keeps accruing after the broadcast ends.
+    /// Stop recording. Not called by the ladder loop: a recording is never stopped for
+    /// balance reasons.
     async fn stop_recording(&self, broadcast_id: &str) -> Result<(), String> {
         // `true`: a LiveKit recording egress has to be stopped at the SFU, or the row
         // says `ready` while the egress keeps recording and uploading.
@@ -49,27 +53,29 @@ impl LadderActuator for StateLadderActuator {
         Ok(())
     }
 
-    /// Move this broadcast's viewers off its fan-out nodes and back to the origin.
+    /// Move this broadcast's viewers off relays and back to the core (the owner's rule for
+    /// a streamer at the end of their allowance: delivery through rented nodes stops for
+    /// THIS stream, which continues from the core; it is not ended).
     ///
-    /// ⚠️ **Not implemented when there is anything to drain, and it says so.**
+    /// It marks the stream (`mm_streams.relays_stopped_at`, [`drain_relays`]); from then on
+    /// the pool sync drops every feed row of the stream, even with viewers connected, which
+    /// removes its source on each relay; the relay's switch hangs up on its viewers, and
+    /// their re-offers are placed on the core (`switch_proxy::place_viewer`). A reconnect,
+    /// not FR-502's make-before-break.
     ///
-    /// Nothing in the system can tell a connected viewer to move. FR-502's
-    /// make-before-break migration is client work, gated on Android, iOS and web all
-    /// shipping it (FR-509). The first version of this method called
-    /// `SwitchPool::evict` and reported success — but `evict` was written for a node
-    /// that is already DEAD: it forgets the node and its viewer bindings and leaves
-    /// re-placing them to the caller. On a live node that moves nobody. The viewers
-    /// keep watching from it, it drops out of the egress meter's poll list (so its
-    /// delivery goes unbilled), and ad affinity starts reporting them as unplaced.
+    /// Done only when no relay carries the stream any more (no feed row left) and no
+    /// per-broadcast `bc-{id}-` fan-out node serves it ([`drain_verdict`]: nothing moves a
+    /// viewer off one of those). Until then it fails, the ladder records the rung as not
+    /// applied and retries on its next tick, by when the pool sync has normally released
+    /// the relays. Idempotent: the marker keeps the time of the first stop.
     ///
-    /// So: with no fan-out nodes for this broadcast — every broadcast on the default,
-    /// origin-only fleet — every viewer is already on the origin and this succeeds.
-    /// With fan-out nodes it **fails**, the ladder records the rung as not applied and
-    /// retries every tick, and the failure is logged. A visible gap, instead of a
-    /// false success that costs money.
-    ///
-    /// It never destroys anything either way (§17.4 invariant 1).
+    /// With no Postgres pool there is no marker and no relay tree: only the per-broadcast
+    /// check runs, as before. It never destroys anything either way (§17.4 invariant 1),
+    /// and never removes the stream's source on the core.
     async fn drain_to_origin(&self, broadcast_id: &str) -> Result<(), String> {
+        if let Some(pg) = self.state.pg_pool.as_ref() {
+            drain_relays(pg, broadcast_id, chrono::Utc::now()).await?;
+        }
         let Some(pool) = self.state.switch_pool.as_ref() else {
             return Ok(());
         };
@@ -85,7 +91,17 @@ impl LadderActuator for StateLadderActuator {
         drain_verdict(serving)
     }
 
-    /// End the broadcast, telling viewers why.
+    /// Clear the marker [`Self::drain_to_origin`] set: the stream may use relays again, in
+    /// the state it started in. With no Postgres pool there is nothing to clear.
+    async fn resume_relays(&self, broadcast_id: &str) -> Result<(), String> {
+        match self.state.pg_pool.as_ref() {
+            Some(pg) => resume_relays_of(pg, broadcast_id).await,
+            None => Ok(()),
+        }
+    }
+
+    /// End the broadcast, telling viewers why. **Never called by the ladder loop**: a
+    /// live stream is never ended for balance reasons. Kept until the rung is removed.
     ///
     /// The statement rides on the terminal state event as `reason`, which clients
     /// that understand it can render instead of a black screen — the difference
@@ -166,19 +182,12 @@ balance does not cover the projected cost of the rest of it. Adding funds lifts 
 /// May a recording start on this broadcast right now? `None` if it may, otherwise
 /// the message to refuse it with.
 ///
-/// Reads the **applied** rung, not the target. Applied is what is in force, which is
-/// what makes the gate follow the ladder's mode for free: in `observe` nothing is ever
-/// applied, so nothing is ever refused.
-///
-/// Without this, stopping a recording on `reduce_quality` lasted until the host
-/// pressed record again — a single tap, and the charge the rung exists to stop was
-/// back.
+/// Reads the **applied** rung, not the target. A recording is never refused for
+/// balance reasons, so no rung at which the programme continues refuses one; in
+/// practice this refuses nothing.
 ///
 /// **Fails open.** If the rung cannot be read, the recording is allowed and the
-/// failure logged. Refusing on a database hiccup would block every recording on the
-/// platform to protect against a cost measured in cents per gigabyte-month — and the
-/// ladder's per-tick enforcement stops any recording that gets through while a
-/// broadcast is demoted, so an open door here is closed again within a tick.
+/// failure logged.
 pub async fn recording_refusal(pool: Option<&sqlx::PgPool>, broadcast_id: &str) -> Option<String> {
     let pool = pool?;
     match mm_db::ladder_db::PgLadderDb::new(pool.clone()).state(broadcast_id).await {
@@ -203,6 +212,45 @@ pub fn recording_blocked_at(applied: Option<DemotionStep>) -> bool {
     applied.is_some_and(|step| !step.allows_recording())
 }
 
+/// The database half of [`StateLadderActuator::drain_to_origin`]: mark the stream's relays
+/// as stopped (kept if already set), then succeed only when no relay carries it any more.
+/// Separate so it is testable without a full `SharedState`.
+pub async fn drain_relays(
+    pool: &sqlx::PgPool,
+    stream_id: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), String> {
+    let marked = mm_fleet::relay_stop::stop_relays(pool, stream_id, now)
+        .await
+        .map_err(|e| format!("marking the stream's relays as stopped failed: {e}"))?;
+    if marked {
+        tracing::warn!(
+            broadcast_id = %stream_id,
+            "ladder: relay delivery stopped for this broadcast; it continues from the core"
+        );
+    }
+    let feeding = mm_fleet::relay_stop::relays_feeding(pool, stream_id)
+        .await
+        .map_err(|e| format!("counting the relays that carry the stream failed: {e}"))?;
+    if feeding > 0 {
+        return Err(format!(
+            "{feeding} relay(s) still carry this stream; they are released on the next pool sync"
+        ));
+    }
+    Ok(())
+}
+
+/// The database half of [`StateLadderActuator::resume_relays`]: clear the marker.
+pub async fn resume_relays_of(pool: &sqlx::PgPool, stream_id: &str) -> Result<(), String> {
+    let cleared = mm_fleet::relay_stop::allow_relays(pool, stream_id)
+        .await
+        .map_err(|e| format!("allowing the stream's relays again failed: {e}"))?;
+    if cleared {
+        tracing::info!(broadcast_id = %stream_id, "ladder: relay delivery allowed again");
+    }
+    Ok(())
+}
+
 /// Whether a drain can succeed, given how many fan-out nodes serve the broadcast.
 ///
 /// Separate from `drain_to_origin` so the rule is testable without a running system.
@@ -223,20 +271,18 @@ pub fn drain_verdict(fanout_nodes_serving: usize) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// Exactly the rungs whose effect is "recording stops" refuse a new one — no
-    /// milder rung, and nothing when no rung is recorded.
+    /// A recording is never refused for balance reasons: no rung at which the
+    /// programme continues refuses one, and nothing is refused with no rung recorded.
     #[test]
-    fn recording_is_refused_exactly_where_the_ladder_stops_it() {
+    fn no_live_rung_refuses_a_recording() {
         assert!(!recording_blocked_at(None), "no rung recorded: allowed");
         for step in DemotionStep::ALL {
-            assert_eq!(
-                recording_blocked_at(Some(step)),
-                !step.allows_recording(),
-                "{step}"
-            );
+            if step.programme_continues() {
+                assert!(!recording_blocked_at(Some(step)), "{step} refuses a recording");
+            }
         }
-        assert!(!recording_blocked_at(Some(DemotionStep::StopProvisioning)));
-        assert!(recording_blocked_at(Some(DemotionStep::ReduceQuality)));
+        assert!(!recording_blocked_at(Some(DemotionStep::ReduceQuality)));
+        assert!(!recording_blocked_at(Some(DemotionStep::DrainToOrigin)));
     }
 
     #[test]

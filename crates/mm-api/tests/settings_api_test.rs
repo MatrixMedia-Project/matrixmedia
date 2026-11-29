@@ -523,6 +523,7 @@ fn different(key: &str, kind: ValueKind, current: &Value) -> Value {
     match (key, kind) {
         ("server.cors_origins", _) => json!(["https://s.example"]),
         ("turn.urls", _) => json!(["turn:s.example:3478"]),
+        ("fleet.credit_notify_at", _) => json!(["500"]),
         (_, ValueKind::List) => json!(["s.example"]),
         (_, ValueKind::Bool) => json!(!current.as_bool().unwrap()),
         (_, ValueKind::Int { min, max }) => json!(if current.as_i64() == Some(min) { max } else { min }),
@@ -867,4 +868,42 @@ async fn a_relay_media_path_is_refused_without_its_prerequisites() {
         .patch(json!({"fleet.media_path": "core"}), json!({}))
         .await;
     assert_eq!(s, StatusCode::OK, "back to core is always allowed: {body}");
+}
+
+#[tokio::test]
+async fn credit_notice_balances_must_be_whole_minor_amounts() {
+    let _g = lock().lock().await;
+    let Some(pool) = fresh_pool().await else {
+        return;
+    };
+    let api = start(&pool, base(), None).await;
+
+    let (s, body) = api
+        .patch(json!({"fleet.credit_notify_at": ["5.00"]}), json!({}))
+        .await;
+    assert_eq!(
+        (s, body["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("MM_INVALID_REQUEST")),
+        "{body}"
+    );
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .contains("whole amounts in minor units"),
+        "{body}"
+    );
+    assert!(
+        api.svc.handle().load().fleet.credit_notify_at.is_empty(),
+        "a refused save changes nothing"
+    );
+
+    let (s, body) = api
+        .patch(json!({"fleet.credit_notify_at": ["500", "2000"]}), json!({}))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(
+        api.svc.handle().load().fleet.credit_notify_at,
+        vec!["500".to_string(), "2000".to_string()]
+    );
 }

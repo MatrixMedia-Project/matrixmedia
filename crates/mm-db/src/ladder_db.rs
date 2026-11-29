@@ -7,6 +7,7 @@
 //! reasons CR-604 requires.
 
 use chrono::{DateTime, Utc};
+use mm_core::fleet::ladder::DemotionStep;
 use sqlx::PgPool;
 
 /// A broadcast's persisted ladder state.
@@ -19,6 +20,11 @@ pub struct DemotionState {
     pub applied_step: String,
     pub entered_at: DateTime<Utc>,
     pub milder_streak: i32,
+    /// The figures of the last evaluation: the account's position and its burn per
+    /// hour. Kept so a tick that does not price anyone (billing off) can still write
+    /// a statement and a row with true numbers.
+    pub balance_minor: i64,
+    pub projected_cost_minor: i64,
 }
 
 /// A live broadcast the ladder should evaluate.
@@ -54,6 +60,10 @@ pub struct DemotionEvent {
     pub from_step: String,
     pub to_step: String,
     pub statement: String,
+    /// When the statement reached the broadcaster, if it already has. For a restriction
+    /// imposed, the credit notice delivered before it is that statement. A lift is
+    /// never stamped: the loop sends nothing for it.
+    pub delivered_at: Option<DateTime<Utc>>,
 }
 
 /// Everything one evaluation of one broadcast writes.
@@ -119,7 +129,8 @@ impl PgLadderDb {
 
     pub async fn state(&self, broadcast_id: &str) -> Result<Option<DemotionState>, LadderDbError> {
         sqlx::query_as::<_, DemotionState>(
-            "SELECT broadcast_id, target_step, applied_step, entered_at, milder_streak
+            "SELECT broadcast_id, target_step, applied_step, entered_at, milder_streak,
+                    balance_minor, projected_cost_minor
                FROM mm_broadcast_demotion
               WHERE broadcast_id = $1",
         )
@@ -172,8 +183,8 @@ impl PgLadderDb {
             sqlx::query(
                 "INSERT INTO mm_demotion_events
                      (broadcast_id, user_id, from_step, to_step, balance_minor,
-                      projected_cost_minor, statement, kind, occurred_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                      projected_cost_minor, statement, kind, occurred_at, delivered_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
             )
             .bind(&e.broadcast_id)
             .bind(&e.user_id)
@@ -184,6 +195,7 @@ impl PgLadderDb {
             .bind(&ev.statement)
             .bind(ev.kind.as_str())
             .bind(now)
+            .bind(ev.delivered_at)
             .execute(&mut *tx)
             .await
             .map_err(db)?;
@@ -221,16 +233,24 @@ impl PgLadderDb {
         .map_err(db)
     }
 
-    /// Statements of reasons nobody has delivered yet (CR-604).
+    /// Restrictions imposed without their statement of reasons delivered (CR-604).
     ///
-    /// Only `applied` rows: a decision is internal and is never sent. The delivery
-    /// channel is not built; this exists so that gap is a **number** rather than an
-    /// assumption.
+    /// Only `applied` rows that IMPOSE a restriction — `to_step` harsher than
+    /// `from_step` in the rung order — with `delivered_at` NULL. A restriction counts as
+    /// delivered when the credit notice announcing it was delivered first. A decision
+    /// is internal and never sent, and a lift needs no notice, so neither counts; an
+    /// unrecognised rung string does not count either.
+    ///
+    /// The rung order is [`DemotionStep::ALL`]'s, bound as an array, so the two cannot
+    /// drift apart.
     pub async fn undelivered_statements(&self) -> Result<i64, LadderDbError> {
+        let order: Vec<&str> = DemotionStep::ALL.iter().map(|s| s.as_str()).collect();
         sqlx::query_scalar(
             "SELECT count(*) FROM mm_demotion_events
-              WHERE delivered_at IS NULL AND kind = 'applied'",
+              WHERE delivered_at IS NULL AND kind = 'applied'
+                AND array_position($1::TEXT[], to_step) > array_position($1::TEXT[], from_step)",
         )
+        .bind(&order)
         .fetch_one(&self.pool)
         .await
         .map_err(db)

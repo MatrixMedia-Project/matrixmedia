@@ -115,6 +115,18 @@ pub struct PendingUsage {
     pub currency: String,
 }
 
+/// What [`PgMeteringDb::sync_charging`] changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChargingChange {
+    /// Charging was already in the state the setting asks for.
+    Unchanged,
+    /// Charging was switched on; this many usage events, metered while it was off,
+    /// were written off rather than charged.
+    Started { waived_events: i64 },
+    /// Charging was switched off.
+    Stopped,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum MeteringDbError {
     #[error("database error: {0}")]
@@ -276,7 +288,8 @@ impl PgMeteringDb {
 
     /// Count unrated usage events.
     ///
-    /// The size of the bill that enabling billing would send. Cheap enough to run
+    /// While billing is off, the usage that enabling billing would write off; while
+    /// it is on, the usage rating has not charged yet. Cheap enough to run
     /// every tick: V035's partial index on `rated_at IS NULL` is exactly this
     /// predicate, so it is an index-only count of the queue, not a table scan.
     pub async fn unrated_count(&self) -> Result<i64, MeteringDbError> {
@@ -284,6 +297,111 @@ impl PgMeteringDb {
             .fetch_one(&self.pool)
             .await
             .map_err(db)
+    }
+
+    /// Record whether charging is on, and write off what was metered while it was off.
+    ///
+    /// Usage metered while billing is off is never charged (owner ruling). The single
+    /// `mm_billing_state` row holds `charging_since` (NULL = billing is off) and
+    /// `stopped_at` (the last switch-off; NULL = never switched off).
+    ///
+    /// - Enabled, `charging_since` NULL (`Started`): set `charging_since = now` and
+    ///   write off the unrated `wallet` usage events with `occurred_at <= now` and,
+    ///   if billing was switched off before, `occurred_at > stopped_at`: marked rated
+    ///   at `now` with the newest card version (0 if there is none), no transaction,
+    ///   and `waived_reason = 'billing_off'` (V035's "rated without a charge" shape).
+    ///   No ledger row is written and no balance moves. So the first switch-on ever
+    ///   writes off the whole old backlog, and a later off-and-on writes off only what
+    ///   was metered after the stop. Usage from a billing-on period that could not be
+    ///   charged (an empty wallet, no price, past the batch) stays unrated and owed.
+    /// - Disabled, `charging_since` set (`Stopped`): clear it and set `stopped_at = now`.
+    /// - Otherwise `Unchanged`.
+    ///
+    /// An event that already has a ledger charge under the rater's key is never
+    /// written off: the rater charges first and marks the event afterwards, so an
+    /// interrupted pass leaves the event unrated with its money moved. It stays
+    /// unrated and the next rating pass recovers it as already applied.
+    ///
+    /// An install that was already running with billing on before this existed has
+    /// no state row, so its first tick is a first switch-on and writes off everything
+    /// unrated. That is intended: before this, nothing could put money into a wallet,
+    /// so that usage could never have been paid.
+    ///
+    /// Known limit: the cut is by when a row is WRITTEN (`occurred_at` is the tick
+    /// that wrote it). A relay period that began while billing was off and is written
+    /// after the switch-on is charged in full: at most one provider billing period per
+    /// node. The egress delta of a node that was unreachable has no such bound: written
+    /// when the node answers again, after the switch-on, it can cover the whole time
+    /// billing was off, and it is charged in full.
+    ///
+    /// One transaction, the single state row inserted if absent and then locked
+    /// before it is read: when two instances tick at once, only the one that flips
+    /// `charging_since` from NULL waives and answers `Started`; the other waits for
+    /// the lock, sees it set, and answers `Unchanged`.
+    pub async fn sync_charging(
+        &self,
+        billing_enabled: bool,
+        now: DateTime<Utc>,
+    ) -> Result<ChargingChange, MeteringDbError> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        sqlx::query("INSERT INTO mm_billing_state (id) VALUES (true) ON CONFLICT DO NOTHING")
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        let (charging_since, stopped_at): (Option<DateTime<Utc>>, Option<DateTime<Utc>>) =
+            sqlx::query_as(
+                "SELECT charging_since, stopped_at FROM mm_billing_state WHERE id FOR UPDATE",
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db)?;
+
+        let change = match (billing_enabled, charging_since) {
+            (true, None) => {
+                sqlx::query("UPDATE mm_billing_state SET charging_since = $1 WHERE id")
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db)?;
+                // `'rate:' || idempotency_key` MUST agree with
+                // `mm_fleet::rating::charge_idempotency_key`, the key the rater charges
+                // under; a mismatch would let the write-off mark a charged event as
+                // given away.
+                let waived = sqlx::query(
+                    "UPDATE mm_usage_events
+                        SET rated_at = $1,
+                            rate_card_version = COALESCE((SELECT MAX(version) FROM mm_rate_card), 0),
+                            waived_reason = 'billing_off'
+                      WHERE rated_at IS NULL AND payer = 'wallet' AND occurred_at <= $1
+                        AND ($2::timestamptz IS NULL OR occurred_at > $2)
+                        AND NOT EXISTS (
+                            SELECT 1 FROM mm_wallet_transactions t
+                             WHERE t.idempotency_key = 'rate:' || mm_usage_events.idempotency_key)",
+                )
+                .bind(now)
+                .bind(stopped_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?
+                .rows_affected();
+                ChargingChange::Started {
+                    waived_events: i64::try_from(waived).unwrap_or(i64::MAX),
+                }
+            }
+            (false, Some(_)) => {
+                sqlx::query(
+                    "UPDATE mm_billing_state SET charging_since = NULL, stopped_at = $1 WHERE id",
+                )
+                .bind(now)
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+                ChargingChange::Stopped
+            }
+            _ => ChargingChange::Unchanged,
+        };
+        tx.commit().await.map_err(db)?;
+        Ok(change)
     }
 
     /// Whose broadcast this is, and the currency of their wallet if they have one.

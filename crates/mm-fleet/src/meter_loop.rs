@@ -12,11 +12,15 @@
 //! from "a rate card row exists" — a row can arrive from a seed file or a deployment
 //! template, and money moving should require someone to say so.
 //!
-//! The consequence is a backlog: the rating queue is every unrated event ever
-//! metered, so the tick that enables billing charges all of it at once. That is why
-//! the tick counts the queue even when billing is off, logs it, and publishes
-//! `mm_billing_unrated_events` — the size of that first bill should be a number on a
-//! dashboard before it is a charge on someone's wallet.
+//! Usage metered while billing is off is never charged (owner ruling). It waits on
+//! the rating queue, and the tick that enables billing writes all of it off
+//! (`PgMeteringDb::sync_charging`: rated without a charge, `waived_reason =
+//! 'billing_off'`, no ledger row) before its rating pass, the usage that tick
+//! recorded included; only usage metered after that tick is charged. The same
+//! happens each time billing is switched on again: the gap is written off. The tick
+//! still counts the queue while billing is off, logs it, and publishes
+//! `mm_billing_unrated_events`, so the usage being given away is a number on a
+//! dashboard.
 //!
 //! ## What this does NOT do
 //!
@@ -27,7 +31,7 @@
 //! of one node's egress, which is why this is a known gap and not a blocker.
 
 use chrono::{DateTime, Utc};
-use mm_db::metering_db::PgMeteringDb;
+use mm_db::metering_db::{ChargingChange, PgMeteringDb};
 use mm_db::wallet_db::PgWalletDb;
 
 use crate::metering::{sweep_egress, MeteredNode, MeteringSweep};
@@ -41,6 +45,9 @@ pub struct MeterTick {
     pub gpu: crate::gpu_meter::GpuSweep,
     /// Relay-hours metered per fan-out node, viewer-share apportioned (§8.2 R4).
     pub relay: crate::lease_meter::RelaySweep,
+    /// Whether this tick switched charging on or off, or `None` if recording it
+    /// failed (the error is in `errors`, and rating was skipped).
+    pub charging: Option<ChargingChange>,
     /// `None` when billing is disabled — which is not the same as a pass that
     /// charged nothing, and the log says which.
     pub rating: Option<RatingReport>,
@@ -76,7 +83,18 @@ pub async fn meter_tick(
     // metered, same as GPU-minutes above.
     tick.relay = crate::lease_meter::sweep_relay_hours(meter.pool(), meter, now).await;
 
-    if billing_enabled {
+    // Every tick, billing off included (that is how `Stopped` is recorded), and
+    // after the sweeps: the tick that switches billing on writes off its own usage
+    // too, because that usage was metered while billing was still off.
+    match meter.sync_charging(billing_enabled, now).await {
+        Ok(change) => tick.charging = Some(change),
+        Err(e) => tick.errors.push(format!("recording the billing switch failed: {e}")),
+    }
+
+    // No rating on a tick whose switch was not recorded: on the tick that enables
+    // billing, the backlog metered while it was off would otherwise be charged
+    // instead of written off. The usage stays on the queue for the next tick.
+    if billing_enabled && tick.charging.is_some() {
         match rate_pending(meter, wallet, rating_batch, now).await {
             Ok(report) => tick.rating = Some(report),
             // Rating failing must not lose the sweep's result: the usage is already
@@ -104,8 +122,8 @@ pub fn publish(tick: &MeterTick, billing_enabled: bool) {
         let g = &mm_core::metrics_global::BILLING_UNRATED_EVENTS;
         g.reset();
         // Exactly one of the two carries the count. They are separate labels because
-        // they want separate alerts: rising while disabled is an unsent bill growing,
-        // rising while enabled is rating stalled.
+        // they want separate alerts: rising while disabled is usage that will be
+        // written off when billing is enabled, rising while enabled is rating stalled.
         let reason = if billing_enabled {
             "billing_enabled"
         } else {
@@ -145,7 +163,7 @@ pub fn node_kind(mm_node_id: &str) -> &'static str {
 /// Log a tick at the right volume.
 ///
 /// A meter on a one-minute timer logs 1,440 times a day, so a tick that found
-/// nothing says nothing. The "billing is off and a bill is accumulating" warning is
+/// nothing says nothing. The "billing is off and usage is accumulating" warning is
 /// rate-limited by [`backlog_warning_due`] — see there for why "on change" was wrong.
 ///
 /// `last_warned` is the backlog at the last warning; the return value is the one to
@@ -200,6 +218,22 @@ pub fn log_tick(tick: &MeterTick, billing_enabled: bool, last_warned: Option<i64
         );
     }
 
+    if let Some(ChargingChange::Started { waived_events }) = tick.charging {
+        tracing::warn!(
+            waived_events,
+            "billing switched on: {waived_events} usage events metered while it was off \
+             were written off, not charged"
+        );
+    }
+    if let Some(ChargingChange::Stopped) = tick.charging {
+        // Logged like `Started`, so instances that disagree about the setting show
+        // as a pair of warnings every tick instead of flipping silently.
+        tracing::warn!(
+            "billing switched off: usage metered from now on is recorded and will be \
+             written off, not charged, when billing is enabled again"
+        );
+    }
+
     match (&tick.rating, billing_enabled) {
         (Some(r), _) => {
             if r.rated > 0 || r.recovered > 0 {
@@ -235,9 +269,8 @@ pub fn log_tick(tick: &MeterTick, billing_enabled: bool, last_warned: Option<i64
                 if backlog_warning_due(backlog, last_warned) {
                     tracing::warn!(
                         unrated_events = backlog,
-                        "billing is DISABLED and metered usage is accumulating — \
-                         enabling MM_BILLING_ENABLED will charge this entire backlog \
-                         in one pass"
+                        "billing is DISABLED: metered usage is recorded and will be \
+                         written off, not charged, when billing is enabled"
                     );
                     last_warned = Some(backlog);
                 } else if backlog == 0 {
@@ -247,13 +280,14 @@ pub fn log_tick(tick: &MeterTick, billing_enabled: bool, last_warned: Option<i64
                 }
             }
         }
-        // Billing on but no report: rating errored, already logged above.
+        // Billing on but no report: rating errored, or was skipped because the
+        // billing switch could not be recorded; either is already logged above.
         (None, true) => {}
     }
     last_warned
 }
 
-/// Should the "billing is off and a bill is accumulating" warning fire?
+/// Should the "billing is off and usage is accumulating" warning fire?
 ///
 /// **On doubling, not on change.** The first version fired whenever the backlog
 /// differed from last tick's, which was described as "not per tick" — but the backlog

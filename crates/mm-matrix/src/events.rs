@@ -295,8 +295,8 @@ pub struct StreamEndedEventContent {
     /// Marker generation (strictly greater than the active marker's).
     #[serde(default = "default_marker_generation")]
     pub marker_generation: u32,
-    /// Why the stream ended, when it ended for a reason a viewer should be told —
-    /// a demotion-ladder slate (design §17.4) or a moderation action.
+    /// Why the stream ended, when it ended for a reason a viewer should be told,
+    /// such as a moderation action. (The low-balance ladder never ends a stream.)
     ///
     /// Optional and **omitted entirely** when absent, so every client already in the
     /// stores sees byte-for-byte the payload it parses today. A client that
@@ -1574,8 +1574,8 @@ mod tests {
         assert_eq!(json, serde_json::json!({}));
     }
 
-    /// The demotion ladder's slate rides on `reason`. A client that understands it
-    /// can show the text; the key must be present exactly when there is one.
+    /// A reason for the ending rides on `reason`. A client that understands it can
+    /// show the text; the key must be present exactly when there is one.
     #[test]
     fn a_stream_ended_with_a_reason_carries_it() {
         let content = StreamEndedEventContent::new("stream-001", 2)

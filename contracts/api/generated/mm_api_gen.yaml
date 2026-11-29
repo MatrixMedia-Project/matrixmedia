@@ -87,6 +87,32 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /_mm/client/v1/credits:
+    get:
+      tags:
+      - streams
+      summary: GET /credits -- the caller's own credit standing, for an in-app banner.
+      description: |-
+        Read-only, and only about the authenticated caller: no parameter names another
+        user. Always 200. Only `{"enforced": false}` while the credit rules are not in
+        force for the caller: billing off, the server only observing, no account, or an
+        account that cannot be read. The logic is `credit_gate::credits_for`.
+      operationId: get_credits
+      responses:
+        '200':
+          description: 'The caller''s own credit standing; only `enforced: false` while the credit rules are not in force'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreditsResponse'
+        '401':
+          description: Missing/invalid MM JWT
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+      security:
+      - mm_jwt: []
   /_mm/client/v1/recordings/{id}/captions/rerun:
     post:
       tags:
@@ -699,6 +725,12 @@ paths:
                 $ref: '#/components/schemas/CreateStreamResponse'
         '401':
           description: Missing/invalid MM JWT
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '402':
+          description: The account balance is below zero (MM_BALANCE_TOO_LOW)
           content:
             application/json:
               schema:
@@ -2152,6 +2184,76 @@ components:
             media directly to mm-switch via `POST {switch_url}/api/publish/offer`
             with `id = switch_source_id`. LiveKit is still connected for recording
             but viewers consume from mm-switch.
+    CreditNotice:
+      type: object
+      description: A credit notice the bot delivered to the caller.
+      required:
+      - kind
+      - message
+      - sent_at
+      properties:
+        kind:
+          type: string
+          description: The notice's kind, for example `below_zero` or `at_balance:500`.
+        message:
+          type: string
+          description: The text the bot sent.
+        sent_at:
+          type: string
+          description: RFC 3339 time the notice was delivered.
+    CreditsResponse:
+      type: object
+      description: |-
+        Response body for `GET /credits`: the caller's own account, for an in-app banner.
+
+        While the credit rules are not in force for the caller (billing off, the ladder
+        only observing, no account, or an account that cannot be read) only
+        `enforced: false` is sent; every other field is absent, never null.
+      required:
+      - enforced
+      properties:
+        balance_minor:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: |-
+            The account's position in minor currency units: the ledger balance, less usage
+            not yet charged, less the account's share of relay billing periods still open.
+            Below zero is credit extended.
+        can_go_live:
+          type:
+          - boolean
+          - 'null'
+          description: Whether the caller may start a new stream now.
+        currency:
+          type:
+          - string
+          - 'null'
+          description: The account's currency, lower-case (for example `eur`).
+        enforced:
+          type: boolean
+          description: Whether the credit rules are in force for the caller.
+        minutes_left:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: |-
+            Whole minutes until zero for a positive balance, until the end of the allowance
+            at or below zero. Absent when nothing is burning, when there is no limit, or
+            when the allowance has already ended.
+          minimum: 0
+        notice:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/CreditNotice'
+            description: The newest notice delivered to the caller that is still open.
+        standing:
+          type:
+          - string
+          - 'null'
+          description: '`served`, `in_allowance` or `allowance_ended`.'
     E2eeStreamInfo:
       type: object
       required:

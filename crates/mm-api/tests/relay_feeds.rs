@@ -479,6 +479,206 @@ async fn an_ad_break_holds_the_relay_it_is_on() {
     cleanup(&db, &b1, &[&node], &provider).await;
 }
 
+/// The owner's rule: a stream whose relays are stopped continues from the core. Its source
+/// is removed from the relay, and its row with it, though a person watches it there; the
+/// other stream on the same relay keeps its source, its row and its place in the carried
+/// set. Allowed again, the stream is fed again.
+#[tokio::test]
+async fn a_stopped_stream_loses_its_relay_source_and_the_other_stream_keeps_its_own() {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = try_pool().await else {
+        eprintln!("MM_DATABASE_URL not set — skipping");
+        return;
+    };
+    mm_db::run_pg_migrations(&db)
+        .await
+        .expect("migrations should apply cleanly");
+
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let node = format!("0-feeds-{tag}-stop");
+    let provider = format!("feeds-{tag}");
+    let zone = "ams-1";
+
+    let stopped = seed_active_stream(&db).await;
+    let kept = seed_active_stream(&db).await;
+    for s in [&stopped, &kept] {
+        sqlx::query("UPDATE mm_streams SET media_path = 'relay_after_threshold' WHERE id = $1")
+            .bind(s)
+            .execute(&db)
+            .await
+            .expect("set media_path");
+    }
+    let (src_stopped, src_kept) = (switch_source_id(&stopped), switch_source_id(&kept));
+    // Both live on the entry, each with a person watching there (past the threshold of 1).
+    let origin_url = fake_origin(
+        json!([
+            { "id": src_stopped, "type": "webrtc", "active": true },
+            { "id": src_kept, "type": "webrtc", "active": true }
+        ]),
+        json!([
+            { "id": switch_viewer_id(&stopped, "@alice:example.org"), "current_source": src_stopped, "connected": true },
+            { "id": switch_viewer_id(&kept, "@alice:example.org"), "current_source": src_kept, "connected": true }
+        ]),
+    )
+    .await;
+    // On the relay, one person watches each stream.
+    let (url, calls) = fake_relay(json!([
+        { "id": switch_viewer_id(&stopped, "@bob:example.org"), "current_source": src_stopped, "connected": true },
+        { "id": switch_viewer_id(&kept, "@bob:example.org"), "current_source": src_kept, "connected": true }
+    ]))
+    .await;
+    calls.lock().await.held.extend([src_stopped.clone(), src_kept.clone()]);
+
+    seed_provider_zone(&db, &provider, zone).await;
+    seed_relay(&db, &node, "192.0.2.9", &provider, zone).await;
+    for s in [&stopped, &kept] {
+        sqlx::query(
+            "INSERT INTO mm_fleet_relay_feeds (stream_id, node_id, feeder_node_id, depth) VALUES ($1, $2, NULL, 1)",
+        )
+        .bind(s)
+        .bind(&node)
+        .execute(&db)
+        .await
+        .expect("insert feed");
+    }
+
+    let ctx = context(HashMap::from([("192.0.2.9".to_string(), url)]));
+    let pool = Arc::new(mm_api::switch_pool::SwitchPool::new(Arc::new(
+        SwitchClient::new(&origin_url),
+    )));
+    let id = NodeId::new(&node);
+
+    // Not stopped yet: both are carried, nothing removed.
+    mm_api::pool_sync::sync_once(&pool, &db, &ctx).await;
+    assert_eq!(
+        pool.carried_by(&id).await,
+        HashSet::from([stopped.clone(), kept.clone()])
+    );
+    assert_eq!(removals_of(&calls, &src_stopped).await, 0);
+
+    // Stopped: its source and row go though bob watches it there; the other stream stays.
+    assert!(
+        mm_fleet::relay_stop::stop_relays(&db, &stopped, chrono::Utc::now())
+            .await
+            .expect("stop")
+    );
+    mm_api::pool_sync::sync_once(&pool, &db, &ctx).await;
+    assert_eq!(removals_of(&calls, &src_stopped).await, 1);
+    assert_eq!(removals_of(&calls, &src_kept).await, 0);
+    assert_eq!(feeds(&db, &stopped).await, vec![]);
+    assert_eq!(feeds(&db, &kept).await, vec![(node.clone(), None, 1)]);
+    assert_eq!(
+        pool.carried_by(&id).await,
+        HashSet::from([kept.clone()]),
+        "nobody carries the stopped stream"
+    );
+    assert!(pool.assign_fanout_node(&StreamId(stopped.clone())).await.is_none());
+    assert_eq!(
+        mm_fleet::relay_stop::relays_feeding(&db, &stopped).await.expect("feeding"),
+        0
+    );
+
+    // Still stopped: nothing joins it again.
+    mm_api::pool_sync::sync_once(&pool, &db, &ctx).await;
+    assert_eq!(feeds(&db, &stopped).await, vec![]);
+    assert_eq!(
+        seeded_from(&calls, &src_stopped).await.len(),
+        1,
+        "seeded only on the pass before the stop"
+    );
+
+    // Allowed again: the relay is seeded with the stream again.
+    assert!(
+        mm_fleet::relay_stop::allow_relays(&db, &stopped)
+            .await
+            .expect("allow")
+    );
+    mm_api::pool_sync::sync_once(&pool, &db, &ctx).await;
+    assert_eq!(seeded_from(&calls, &src_stopped).await, vec![json!(origin_url), json!(origin_url)]);
+    assert_eq!(feeds(&db, &stopped).await, vec![(node.clone(), None, 1)]);
+
+    cleanup(&db, &stopped, &[&node], &provider).await;
+    PgDatabase::from_pool(db.clone())
+        .update_stream_status(&StreamId(kept.clone()), StreamStatus::Ended)
+        .await
+        .expect("end stream");
+}
+
+/// A relay that does not answer the census keeps what it carried, except a stream whose
+/// relays are stopped: that one is carried by nobody, and its removal is still sent.
+#[tokio::test]
+async fn a_relay_that_does_not_answer_stops_carrying_a_stopped_stream() {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = try_pool().await else {
+        eprintln!("MM_DATABASE_URL not set — skipping");
+        return;
+    };
+    mm_db::run_pg_migrations(&db)
+        .await
+        .expect("migrations should apply cleanly");
+
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let node = format!("0-feeds-{tag}-mute");
+    let provider = format!("feeds-{tag}");
+    let zone = "ams-1";
+
+    let b1 = seed_active_stream(&db).await;
+    sqlx::query("UPDATE mm_streams SET media_path = 'relay_after_threshold' WHERE id = $1")
+        .bind(&b1)
+        .execute(&db)
+        .await
+        .expect("set media_path");
+    let source = switch_source_id(&b1);
+    let origin_url = fake_origin(
+        json!([{ "id": source, "type": "webrtc", "active": true }]),
+        json!([{ "id": switch_viewer_id(&b1, "@alice:example.org"), "current_source": source, "connected": true }]),
+    )
+    .await;
+    let (url, calls) = fake_relay(json!([
+        { "id": switch_viewer_id(&b1, "@bob:example.org"), "current_source": source, "connected": true }
+    ]))
+    .await;
+    calls.lock().await.held.insert(source.clone());
+
+    seed_provider_zone(&db, &provider, zone).await;
+    seed_relay(&db, &node, "192.0.2.10", &provider, zone).await;
+    sqlx::query(
+        "INSERT INTO mm_fleet_relay_feeds (stream_id, node_id, feeder_node_id, depth) VALUES ($1, $2, NULL, 1)",
+    )
+    .bind(&b1)
+    .bind(&node)
+    .execute(&db)
+    .await
+    .expect("insert feed");
+
+    let ctx = context(HashMap::from([("192.0.2.10".to_string(), url)]));
+    let pool = Arc::new(mm_api::switch_pool::SwitchPool::new(Arc::new(
+        SwitchClient::new(&origin_url),
+    )));
+    let id = NodeId::new(&node);
+
+    mm_api::pool_sync::sync_once(&pool, &db, &ctx).await;
+    assert_eq!(pool.carried_by(&id).await, HashSet::from([b1.clone()]));
+
+    // The relay stops answering the census, and the stream's relays are stopped.
+    calls.lock().await.silent = true;
+    assert!(
+        mm_fleet::relay_stop::stop_relays(&db, &b1, chrono::Utc::now())
+            .await
+            .expect("stop")
+    );
+    mm_api::pool_sync::sync_once(&pool, &db, &ctx).await;
+    assert_eq!(
+        pool.carried_by(&id).await,
+        HashSet::new(),
+        "a stopped stream is carried by nobody, a silent relay included"
+    );
+    assert_eq!(removals_of(&calls, &source).await, 1, "the removal is sent anyway");
+    assert_eq!(feeds(&db, &b1).await, vec![]);
+
+    cleanup(&db, &b1, &[&node], &provider).await;
+}
+
 /// A relay that already holds a stream's source no row describes (a seed that was cut
 /// off before its row was written) is adopted as a leaf of unknown origin: (None, 3). It
 /// can then be removed like any row when the stream ends.

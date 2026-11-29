@@ -95,6 +95,10 @@ pub struct Stream {
     /// Legacy rows read back as `"core"`.
     #[serde(default = "default_media_path")]
     pub media_path: String,
+    /// When this stream's relays were stopped (V067). `None` while they run, and
+    /// for rows from a database without the column.
+    #[serde(default)]
+    pub relays_stopped_at: Option<DateTime<Utc>>,
 }
 
 fn default_media_path() -> String {
@@ -141,6 +145,11 @@ impl Stream {
                 .try_get("media_path")
                 .unwrap_or(None)
                 .unwrap_or_else(default_media_path),
+            relays_stopped_at: row
+                .try_get::<Option<String>, _>("relays_stopped_at")
+                .unwrap_or(None)
+                .as_deref()
+                .map(parse_datetime),
         })
     }
 
@@ -177,6 +186,7 @@ impl Stream {
                 .try_get("media_path")
                 .unwrap_or(None)
                 .unwrap_or_else(default_media_path),
+            relays_stopped_at: row.try_get("relays_stopped_at").unwrap_or(None),
         })
     }
 }

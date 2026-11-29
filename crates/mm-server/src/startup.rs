@@ -844,11 +844,11 @@ pub async fn run(
             let batch = config.fleet.rating_batch;
             if billing {
                 info!(
-                    "Egress meter ENABLED (tick {meter_secs}s) and BILLING IS ON —                      wallets will be charged, batch {batch}"
+                    "Egress meter ENABLED (tick {meter_secs}s) and BILLING IS ON — wallets will be charged, batch {batch}"
                 );
             } else {
                 info!(
-                    "Egress meter enabled (tick {meter_secs}s); billing is OFF, so                      usage accumulates unrated (MM_BILLING_ENABLED=true to charge)"
+                    "Egress meter enabled (tick {meter_secs}s); billing is OFF, so usage is recorded and will be written off, not charged, when billing is enabled (MM_BILLING_ENABLED=true)"
                 );
             }
             let meter_pool = pool.clone();
@@ -917,50 +917,64 @@ pub async fn run(
         ),
     }
 
-    // The demotion ladder (design §17.4). Evaluates every live broadcast against its
-    // wallet and — depending on the mode — degrades or ends it.
-    //
-    // The default mode changes nothing, and that is load-bearing rather than
-    // cautious: with no rate card and no funded wallets, every broadcast computes a
-    // zero balance, which is the ladder's `end_with_slate`. Shipping this switched on
-    // would end every live broadcast on the platform. `observe` still runs, because a
-    // record of what the ladder WOULD have done to real broadcasts is how the
-    // placeholder watermarks get set.
+    // The low-balance ladder (design §17.4, media path module 2). Evaluates every live
+    // stream against its host's prepaid account under the credit rules: warns the
+    // streamer once per threshold, stops provisioning below zero, and stops relay
+    // delivery for a stream at the end of its allowance once that was announced and the
+    // notice lead time has passed. A live stream is never ended and a recording never
+    // stopped for balance reasons. The credit settings are read live every tick;
+    // billing, the mode, the interval and the batch as read at start.
     let ladder_secs = config.fleet.ladder_interval_secs;
     match (ladder_secs > 0, shared_state.pg_pool.as_ref()) {
         (true, Some(pg)) => {
             let mode = config.fleet.ladder_mode;
+            let billing_enabled = config.fleet.billing_enabled;
             match mode {
                 mm_fleet::ladder_loop::LadderMode::Observe => info!(
-                    "Demotion ladder: OBSERVE (tick {ladder_secs}s) — rungs are                      recorded and nothing is applied"
+                    "Low-balance ladder: OBSERVE (tick {ladder_secs}s) — accounts are charged \
+                     if billing is on, and the ladder's decisions are recorded, but nobody is \
+                     notified, refused or moved. A stream is never ended for balance reasons."
                 ),
                 mm_fleet::ladder_loop::LadderMode::Degrade => tracing::warn!(
-                    "Demotion ladder: DEGRADE (tick {ladder_secs}s) — low-balance                      broadcasts WILL have recording stopped and viewers drained.                      Broadcasts are never ended in this mode."
+                    "Low-balance ladder: DEGRADE (tick {ladder_secs}s) — the credit rules are \
+                     in force: streamers are notified, new streams are refused below zero, and \
+                     relay delivery stops for a stream at the end of its allowance once that \
+                     was announced. A stream is never ended for balance reasons."
                 ),
                 mm_fleet::ladder_loop::LadderMode::Full => tracing::warn!(
-                    "Demotion ladder: FULL (tick {ladder_secs}s) — low-balance                      broadcasts WILL BE ENDED. Check mm_billing_unrated_events and                      mm_broadcast_demotion before leaving this on."
+                    "Low-balance ladder: FULL (tick {ladder_secs}s) — the same as degrade: the \
+                     credit rules are in force: streamers are notified, new streams are refused \
+                     below zero, and relay delivery stops for a stream at the end of its \
+                     allowance once that was announced. A stream is never ended for balance \
+                     reasons."
                 ),
             }
 
             let ladder_db = mm_db::ladder_db::PgLadderDb::new(pg.clone());
-            // The ladder's own quote, not the planner's. The planner asks "can this
-            // wallet afford one more node?"; the ladder asks "can it afford what is
-            // running?" — actual nodes, measured egress, and usage already owed.
-            let ladder_billing: Arc<dyn mm_fleet::runner::BillingSource> =
-                Arc::new(mm_fleet::ladder_billing::LadderBillingSource::new(
+            let ladder_notices = pg.clone();
+            let ladder_credits: Arc<dyn mm_fleet::credit_source::CreditSource> =
+                Arc::new(mm_fleet::credit_source::PgCreditSource::new(
                     pg.clone(),
                     config.fleet.wallet_currency.clone(),
+                ));
+            let ladder_notifier: Arc<dyn mm_fleet::credit_notices::CreditNotifier> =
+                Arc::new(mm_api::account_notices::BotNotifier::new(
+                    pg.clone(),
+                    shared_state.hs_client.clone(),
                 ));
             let ladder_actuator: Arc<dyn mm_fleet::ladder_loop::LadderActuator> = Arc::new(
                 mm_api::ladder_actuator::StateLadderActuator::new(shared_state.clone()),
             );
             let ladder_batch = config.fleet.ladder_batch;
-            let ladder_policy = mm_core::fleet::ladder::LadderPolicy::placeholder();
+            let ladder_live = shared_state.config_handle.clone();
             let ladder_cancel = cancel.clone();
             supervise("demotion_ladder", cancel.clone(), move || {
                 let ladder_db = ladder_db.clone();
-                let ladder_billing = ladder_billing.clone();
+                let ladder_notices = ladder_notices.clone();
+                let ladder_credits = ladder_credits.clone();
+                let ladder_notifier = ladder_notifier.clone();
                 let ladder_actuator = ladder_actuator.clone();
+                let ladder_live = ladder_live.clone();
                 let ladder_cancel = ladder_cancel.clone();
                 async move {
                     let mut ticker = tokio::time::interval(Duration::from_secs(ladder_secs));
@@ -969,13 +983,24 @@ pub async fn run(
                         tokio::select! {
                             _ = ladder_cancel.cancelled() => break,
                             _ = ticker.tick() => {
-                                match mm_fleet::ladder_loop::ladder_tick(
-                                    &ladder_db,
-                                    ladder_billing.as_ref(),
-                                    ladder_actuator.as_ref(),
+                                let ctx = mm_fleet::ladder_loop::LadderContext {
+                                    db: &ladder_db,
+                                    notices: &ladder_notices,
+                                    credits: ladder_credits.as_ref(),
+                                    actuator: ladder_actuator.as_ref(),
+                                    notifier: ladder_notifier.as_ref(),
+                                };
+                                // Built every tick so the credit settings are the live ones.
+                                let rules = mm_fleet::ladder_loop::LadderRules {
+                                    billing_enabled,
                                     mode,
-                                    &ladder_policy,
-                                    ladder_batch,
+                                    settings: ladder_live.load().fleet.credit_settings(),
+                                    policy: mm_core::fleet::ladder::LadderPolicy::default(),
+                                    page_size: ladder_batch,
+                                };
+                                match mm_fleet::ladder_loop::ladder_tick(
+                                    &ctx,
+                                    &rules,
                                     chrono::Utc::now(),
                                 )
                                 .await
@@ -995,8 +1020,9 @@ pub async fn run(
         }
         (false, _) => info!("Demotion ladder disabled (fleet.ladder_interval_secs = 0)"),
         (true, None) => tracing::warn!(
-            "Demotion ladder disabled: it needs Postgres (wallets and ladder state are \
-             Postgres-only). A broadcast whose balance runs out will NOT be degraded."
+            "Low-balance ladder disabled: it needs Postgres (accounts, notices and ladder \
+             state are Postgres-only). Streamers are NOT warned about their balance and \
+             no restriction is applied."
         ),
     }
 

@@ -359,6 +359,10 @@ async fn run_pg_migrations_locked(
             "V066_media_path",
             include_str!("../migrations/V066__media_path.sql"),
         ),
+        (
+            "V067_streamer_credits",
+            include_str!("../migrations/V067__streamer_credits.sql"),
+        ),
     ];
 
     // ── Apply-once bookkeeping ───────────────────────────────────────────────
@@ -411,16 +415,16 @@ async fn run_pg_migrations_locked(
         // DDL), each is recorded as it goes, and the database heals itself — which is what
         // the old always-rerun runner did well and this must not lose.
         //
-        // UPDATE THIS PROBE when adding a migration past V066. (V066's LAST
-        // statement creates the mm_fleet_relay_feeds table; the table did not
-        // exist before V066, so its presence alone proves the migration ran to
+        // UPDATE THIS PROBE when adding a migration past V067. (V067's LAST
+        // statement creates the mm_account_rooms table; the table did not
+        // exist before V067, so its presence alone proves the migration ran to
         // completion.)
         //
         let fully_migrated: Option<String> = sqlx::query_scalar(
             "SELECT tablename::text
                FROM pg_tables
               WHERE schemaname = 'public'
-                AND tablename  = 'mm_fleet_relay_feeds'",
+                AND tablename  = 'mm_account_rooms'",
         )
         .fetch_optional(pool)
         .await

@@ -1828,10 +1828,10 @@ impl Config {
         }
 
         // An unrecognised ladder mode holds `observe`, the position that changes
-        // nothing — the same shape as MM_FLEET_MODE falling back to `frozen`. The
-        // failure directions here are wildly asymmetric: observing when you meant to
-        // degrade costs nothing you cannot recover, and ending broadcasts because a
-        // typo parsed as `full` is unrecoverable for everyone watching.
+        // nothing — the same shape as MM_FLEET_MODE falling back to `frozen`. Observing
+        // when you meant to degrade costs nothing you cannot recover; a typo must not
+        // switch on notices, refused streams and stopped relay delivery. (No position
+        // ends a stream for balance reasons.)
         if let Ok(v) = std::env::var("MM_LADDER_MODE") {
             match crate::fleet::ladder::LadderMode::parse(&v) {
                 Some(mode) => {
@@ -1930,6 +1930,21 @@ impl Config {
             }
             info!("Config override: MM_BILLING_ENABLED={on}");
             self.fleet.billing_enabled = on;
+        }
+
+        // Outside the setting's range (0 to 1440) is refused like a typo.
+        if let Ok(v) = std::env::var("MM_CREDIT_NOTIFY_BEFORE_MINUTES") {
+            match v.trim().parse::<u32>() {
+                Ok(minutes) if minutes <= 1440 => {
+                    info!("Config override: MM_CREDIT_NOTIFY_BEFORE_MINUTES={minutes}");
+                    self.fleet.credit_notify_before_minutes = minutes;
+                }
+                _ => tracing::error!(
+                    value = %v,
+                    "MM_CREDIT_NOTIFY_BEFORE_MINUTES is not a number of minutes from 0 to 1440 \
+                     — keeping the configured notice time"
+                ),
+            }
         }
 
         // --- Fleet kill-switch (FR-341) ---
@@ -2049,11 +2064,12 @@ pub struct FleetConfig {
     /// row in a table, and a row can arrive from a seed file, a fixture or a
     /// one-click template; money moving must require someone to say so.
     ///
-    /// ⚠️ **Enabling this charges the whole backlog.** The rating queue is every
-    /// unrated event ever metered, so flipping this after three weeks of metering
-    /// bills three weeks in one tick. The meter logs the pending count while
-    /// billing is off, and `mm_billing_unrated_events` reports it, precisely so an
-    /// operator can see what they are about to charge first.
+    /// **Usage metered while this is off is never charged.** The tick that enables
+    /// it writes off every usage event metered while it was off (rated without a
+    /// charge, `waived_reason = 'billing_off'`), and only usage metered from then on
+    /// is charged; switching it off and on again writes off the gap. The meter logs
+    /// the pending count while billing is off, and `mm_billing_unrated_events`
+    /// reports it, so an operator can see how much usage is being given away.
     #[serde(default)]
     pub billing_enabled: bool,
 
@@ -2062,17 +2078,16 @@ pub struct FleetConfig {
     #[serde(default = "default_rating_batch")]
     pub rating_batch: i64,
 
-    /// How much of the demotion ladder may act: `observe`, `degrade` or `full`.
+    /// How far the low-balance ladder acts on the credit rules: `observe`, `degrade`
+    /// or `full`.
     ///
-    /// **Default `observe`**, which evaluates and records and changes nothing. That
-    /// is not timidity: with no rate card and no funded wallets every broadcast
-    /// computes a zero balance, which is the ladder's `end_with_slate` — so an
-    /// actuator switched on by a deploy would end every live broadcast on the
-    /// platform. Observe-only is also how the placeholder watermarks (§17.7) get set
-    /// from real broadcasts instead of from first principles.
-    ///
-    /// `degrade` and `full` are separate positions because degrading a broadcast and
-    /// ending one are not the same decision.
+    /// **Default `observe`**: accounts are charged if billing is on and the ladder's
+    /// decisions are recorded, but nobody is notified, refused or moved, and anything
+    /// applied earlier is lifted. `degrade` puts the credit rules in force: notices,
+    /// no new stream below zero, and relay delivery stopped for a stream at the end of
+    /// its allowance once that was announced. `full` is the same as `degrade`, kept so
+    /// a stored value still loads. No position ends a stream or stops a recording for
+    /// balance reasons.
     #[serde(default)]
     pub ladder_mode: crate::fleet::ladder::LadderMode,
 
@@ -2180,12 +2195,57 @@ pub struct FleetConfig {
     /// rents nothing until an operator also raises this ceiling.
     #[serde(default)]
     pub max_relay_nodes: u32,
+
+    /// How many minutes ahead of running out a streamer is warned. Default 15.
+    /// Does nothing while billing is off.
+    #[serde(default = "default_credit_notify_before_minutes")]
+    pub credit_notify_before_minutes: u32,
+
+    /// Balances, in whole minor units of `wallet_currency`, that each get a
+    /// one-off notice when an account drops below them. Default empty. Read
+    /// through [`Self::credit_settings`], which drops entries that are not
+    /// positive whole numbers.
+    #[serde(default)]
+    pub credit_notify_at: Vec<String>,
+
+    /// How far below zero an ordinary account may go, in minor units. Default 0.
+    #[serde(default)]
+    pub credit_minus_allowance_minor: i64,
+
+    /// How far below zero a keep-active account may go, in minor units.
+    /// **Default 0 — no limit.**
+    #[serde(default)]
+    pub credit_keep_active_threshold_minor: i64,
 }
 
 impl FleetConfig {
     /// [`Self::orphan_min_age_secs`] as a duration.
     pub fn orphan_min_age(&self) -> chrono::Duration {
         chrono::Duration::seconds(i64::try_from(self.orphan_min_age_secs).unwrap_or(i64::MAX))
+    }
+
+    /// The credit settings as the credit rules read them.
+    ///
+    /// The one place that guarantees what [`crate::fleet::credit`] trusts: a value
+    /// from the environment or a config file never passes the registry's ranges.
+    /// Notice balances that are not positive whole numbers are dropped, the rest
+    /// sorted descending without duplicates; a negative allowance is 0; a
+    /// keep-active threshold of 0 or below is no limit.
+    pub fn credit_settings(&self) -> crate::fleet::credit::CreditSettings {
+        let mut notify_at_minor: Vec<i64> = self
+            .credit_notify_at
+            .iter()
+            .filter_map(|s| s.trim().parse::<i64>().ok().filter(|n| *n > 0))
+            .collect();
+        notify_at_minor.sort_unstable_by(|a, b| b.cmp(a));
+        notify_at_minor.dedup();
+        crate::fleet::credit::CreditSettings {
+            notify_before_minutes: self.credit_notify_before_minutes,
+            notify_at_minor,
+            minus_allowance_minor: self.credit_minus_allowance_minor.max(0),
+            keep_active_threshold_minor: Some(self.credit_keep_active_threshold_minor)
+                .filter(|t| *t > 0),
+        }
     }
 }
 
@@ -2219,6 +2279,10 @@ fn default_capacity_cooldown_secs() -> u64 {
 
 fn default_relay_viewer_threshold() -> u32 {
     50
+}
+
+fn default_credit_notify_before_minutes() -> u32 {
+    15
 }
 
 fn default_wallet_currency() -> String {
@@ -2274,6 +2338,11 @@ impl Default for FleetConfig {
             relay_viewer_threshold: default_relay_viewer_threshold(),
             // 0 = no relay nodes, see the field doc.
             max_relay_nodes: 0,
+            credit_notify_before_minutes: default_credit_notify_before_minutes(),
+            credit_notify_at: Vec::new(),
+            credit_minus_allowance_minor: 0,
+            // 0 = no limit, see the field doc.
+            credit_keep_active_threshold_minor: 0,
         }
     }
 }
@@ -2457,7 +2526,7 @@ mod tests {
             assert!(
                 !fleet.billing_enabled,
                 "{how}: billing defaulted ON — deploying this release would start \
-                 charging wallets, including the entire accumulated backlog"
+                 charging wallets"
             );
             assert!(fleet.rating_batch > 0, "{how}: a batch of 0 rates nothing, forever");
         }
@@ -2568,6 +2637,57 @@ mod tests {
             assert_eq!(fleet.relay_viewer_threshold, 50, "{how}");
             assert_eq!(fleet.max_relay_nodes, 0, "{how}");
         }
+    }
+
+    #[test]
+    fn the_credit_settings_default_to_the_owners_numbers() {
+        let parsed: Config = toml::from_str("[server]\nclient_bind = \"0.0.0.0:8080\"\n")
+            .expect("parse");
+        let in_code = FleetConfig::default();
+        for (how, fleet) in [("parsed from toml", &parsed.fleet), ("::default()", &in_code)] {
+            let c = fleet.credit_settings();
+            assert_eq!(
+                (c.notify_before_minutes, c.minus_allowance_minor, c.keep_active_threshold_minor),
+                (15, 0, None),
+                "{how}"
+            );
+            assert!(c.notify_at_minor.is_empty(), "{how}");
+        }
+    }
+
+    /// `credit_settings` is the one place that guarantees what the credit rules trust:
+    /// a value from the environment or a config file never passes the registry's ranges.
+    #[test]
+    fn listed_balances_are_parsed_sorted_and_cleaned() {
+        let mut fleet = FleetConfig {
+            credit_notify_at: ["500", "2000", "x", "0", "500"].map(String::from).to_vec(),
+            credit_keep_active_threshold_minor: 1000,
+            ..FleetConfig::default()
+        };
+        let c = fleet.credit_settings();
+        assert_eq!(c.notify_at_minor, vec![2000, 500]);
+        assert_eq!(c.keep_active_threshold_minor, Some(1000));
+
+        fleet.credit_notify_at = ["-300", "5.00", " 700 ", ""].map(String::from).to_vec();
+        assert_eq!(fleet.credit_settings().notify_at_minor, vec![700]);
+
+        fleet.credit_minus_allowance_minor = 250;
+        assert_eq!(fleet.credit_settings().minus_allowance_minor, 250);
+        fleet.credit_minus_allowance_minor = -250;
+        assert_eq!(
+            fleet.credit_settings().minus_allowance_minor,
+            0,
+            "a negative allowance is clamped to 0"
+        );
+
+        fleet.credit_keep_active_threshold_minor = 0;
+        assert_eq!(fleet.credit_settings().keep_active_threshold_minor, None);
+        fleet.credit_keep_active_threshold_minor = -1000;
+        assert_eq!(
+            fleet.credit_settings().keep_active_threshold_minor,
+            None,
+            "a negative keep-active threshold means no limit, as 0 does"
+        );
     }
 
     #[test]

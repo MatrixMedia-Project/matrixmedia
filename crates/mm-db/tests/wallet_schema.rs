@@ -766,3 +766,49 @@ pg_test!(accounts_list_by_user_and_entries_newest_first, pool, {
     assert_eq!(newest[0].kind, "charge");
     assert_eq!(balance(&pool, "@amy:example.org").await, 50);
 });
+
+// The row stored under an idempotency key, with the account it belongs to: how a
+// caller tells its own replay from a key reused for a different entry, since the
+// key is unique across all accounts.
+pg_test!(the_entry_stored_under_a_key_can_be_read_back, pool, {
+    let db = PgWalletDb::new(pool.clone());
+    assert!(
+        db.entry_by_key("admin:nothing-here").await.expect("read").is_none(),
+        "an unused key has no entry"
+    );
+    db.operator_entry(
+        "@erin:example.org",
+        "eur",
+        OperatorEntry::Deposit,
+        700,
+        "admin:k-erin",
+        "@op:example.org",
+        "bank transfer",
+    )
+    .await
+    .expect("deposit");
+    db.charge("@erin:example.org", "eur", 20, "charge:k-erin", Some("b9"))
+        .await
+        .expect("charge");
+
+    let (user, entry) = db
+        .entry_by_key("admin:k-erin")
+        .await
+        .expect("read")
+        .expect("the deposit is found by its key");
+    assert_eq!(user, "@erin:example.org");
+    assert_eq!(entry.kind, "deposit");
+    assert_eq!(entry.amount_minor, 700);
+    assert_eq!(entry.note.as_deref(), Some("bank transfer"));
+    assert_eq!(entry.actor.as_deref(), Some("@op:example.org"));
+    assert_eq!(entry.broadcast_id, None);
+
+    let (_, charge) = db
+        .entry_by_key("charge:k-erin")
+        .await
+        .expect("read")
+        .expect("the charge is found by its key");
+    assert_eq!(charge.kind, "charge");
+    assert_eq!(charge.amount_minor, -20);
+    assert_eq!(charge.broadcast_id.as_deref(), Some("b9"));
+});

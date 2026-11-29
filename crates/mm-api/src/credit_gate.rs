@@ -125,7 +125,7 @@ fn not_enforced() -> CreditsResponse {
 }
 
 /// The wire name of a standing.
-fn standing_name(s: Standing) -> &'static str {
+pub(crate) fn standing_name(s: Standing) -> &'static str {
     match s {
         Standing::Served => "served",
         Standing::InAllowance => "in_allowance",
@@ -135,8 +135,12 @@ fn standing_name(s: Standing) -> &'static str {
 
 /// Minutes until zero for a positive position, until the floor at or below zero.
 /// `None` when nothing is burning, when there is no floor to reach below zero, or when
-/// the allowance has already ended.
-fn minutes_left(a: &Account, s: &CreditSettings, burn_minor_per_hour: i64) -> Option<u32> {
+/// the allowance has already ended. The admin account view reports the same figure.
+pub(crate) fn minutes_left(
+    a: &Account,
+    s: &CreditSettings,
+    burn_minor_per_hour: i64,
+) -> Option<u32> {
     if standing(a, s) == Standing::AllowanceEnded {
         return None;
     }

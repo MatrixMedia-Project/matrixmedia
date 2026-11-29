@@ -237,6 +237,51 @@ impl PgWalletDb {
             .collect())
     }
 
+    /// The ledger row stored under `idempotency_key`, with the account it belongs
+    /// to. The key is unique across all accounts, so this is how a caller tells its
+    /// own replay from a key reused for a different entry.
+    pub async fn entry_by_key(
+        &self,
+        idempotency_key: &str,
+    ) -> Result<Option<(String, LedgerEntry)>, WalletError> {
+        #[allow(clippy::type_complexity)]
+        let row: Option<(
+            String,
+            i64,
+            String,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            DateTime<Utc>,
+        )> = sqlx::query_as(
+            "SELECT user_id, id, kind, amount_minor, note, actor, broadcast_id, created_at
+               FROM mm_wallet_transactions
+              WHERE idempotency_key = $1",
+        )
+        .bind(idempotency_key)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| WalletError::Db(e.to_string()))?;
+
+        Ok(row.map(
+            |(user_id, id, kind, amount_minor, note, actor, broadcast_id, created_at)| {
+                (
+                    user_id,
+                    LedgerEntry {
+                        id,
+                        kind,
+                        amount_minor,
+                        note,
+                        actor,
+                        broadcast_id,
+                        created_at,
+                    },
+                )
+            },
+        ))
+    }
+
     /// Set the account's keep-active flag. `Ok(false)` = there is no account.
     pub async fn set_keep_active(&self, user_id: &str, on: bool) -> Result<bool, WalletError> {
         let res =

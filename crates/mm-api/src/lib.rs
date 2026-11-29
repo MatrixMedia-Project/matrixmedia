@@ -1,6 +1,7 @@
 pub mod account_notices;
 pub mod ad_affinity;
 pub mod admin;
+pub mod admin_accounts;
 pub mod admin_settings;
 pub mod admin_broadcast_servers;
 pub mod admin_fleet_leases;
@@ -168,6 +169,15 @@ pub fn admin_router(state: SharedState) -> Router {
         .nest(
             "/_mm/admin/v1",
             admin_fleet_leases::routes(state.signup_pool.clone()),
+        )
+        // Streamers' prepaid accounts (admin port only), same pool as the fleet routes above.
+        .nest(
+            "/_mm/admin/v1",
+            admin_accounts::routes(
+                state.signup_pool.clone(),
+                state.config_handle.clone(),
+                Some(state.hs_client.clone()),
+            ),
         )
 }
 

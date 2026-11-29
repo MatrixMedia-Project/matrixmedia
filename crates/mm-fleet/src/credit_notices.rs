@@ -491,8 +491,8 @@ pub fn notice_text(
             format!(
                 "Your MatrixMedia balance ({bal}) has reached the end of its allowance. \
                  Delivery through relay servers stops {when}; your stream continues from the \
-                 main server and is not ended. You cannot start a new stream until the \
-                 balance is back to zero or above."
+                 main server and is not ended. While the balance is below zero you cannot \
+                 start a new stream."
             )
         }
     }
@@ -510,9 +510,13 @@ fn about_minutes(n: u32, more: &str) -> String {
 }
 
 /// The message sent once when a top-up lifts the restrictions.
+///
+/// Sent on the first pass the balance is positive, a few minutes before the
+/// low-balance loop's dwell gives relays back, so it says relays return shortly.
 pub fn restored_text(quote: &AccountQuote) -> String {
     format!(
-        "Your MatrixMedia balance is {}. The restrictions on your account have been lifted.",
+        "Your MatrixMedia balance is {}. The restrictions on your account have been lifted. \
+         If your stream was moved off relay servers, they are used again within a few minutes.",
         money(quote.account.position_minor, &quote.currency)
     )
 }
@@ -576,8 +580,8 @@ mod tests {
             now,
             "Your MatrixMedia balance (-2.00 EUR) has reached the end of its allowance. \
              Delivery through relay servers stops within a minute; your stream continues \
-             from the main server and is not ended. You cannot start a new stream until \
-             the balance is back to zero or above."
+             from the main server and is not ended. While the balance is below zero you \
+             cannot start a new stream."
         );
     }
 
@@ -624,7 +628,8 @@ mod tests {
         assert_eq!(
             restored_text(&quote(500, 0)),
             "Your MatrixMedia balance is 5.00 EUR. The restrictions on your account have been \
-             lifted."
+             lifted. If your stream was moved off relay servers, they are used again within a \
+             few minutes."
         );
     }
 

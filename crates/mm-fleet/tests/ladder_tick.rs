@@ -1214,3 +1214,25 @@ pg_test!(an_old_announcement_does_not_count_after_billing_was_off, pool, {
     an_old_announcement_is_closed_by(&pool, LadderRules { billing_enabled: false, ..degrade() })
         .await;
 });
+
+// Final fix wave S8. A lift whose account is not above zero is not a recovery: a
+// keep-active flag set on an account in debt lifts the stop, but the balance does not
+// "cover your streams again".
+pg_test!(a_lift_for_an_account_in_debt_says_only_that_it_lifts, pool, {
+    live_broadcast(&pool, "b1", ALICE).await;
+    seed_rung(&pool, "b1", "drain_to_origin", "drain_to_origin").await;
+    let h = Harness::new(&pool);
+    h.credits.keep_active(ALICE, -200);
+    let t0 = now_s();
+
+    for i in 0..3 {
+        h.tick(&degrade(), t0 + minutes(i)).await;
+        assert_eq!(applied_rung(&pool, "b1").await, "drain_to_origin", "tick {}", i + 1);
+    }
+    h.tick(&degrade(), t0 + minutes(3)).await;
+
+    assert_eq!(applied_rung(&pool, "b1").await, "healthy");
+    let lift = statements(&pool, "b1").await.pop().expect("the lift's statement");
+    assert_eq!((lift.1.as_str(), lift.2.as_str()), ("drain_to_origin", "healthy"));
+    assert_eq!(lift.3, RELEASED, "a position of -200 is not a recovery");
+});

@@ -235,10 +235,12 @@ pub fn statement_for(step: DemotionStep, balance_minor: i64, burn_minor_per_hour
 /// Why a restriction is being lifted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiftCause {
-    /// The account's own quote now calls for the milder rung.
+    /// The account's own quote now calls for the milder rung, and its position is
+    /// above zero.
     Recovery,
-    /// Anything else: billing off, mode observe, no account, or an account that cannot
-    /// be priced. The balance has not been judged to cover anything.
+    /// Anything else: billing off, mode observe, no account, an account that cannot be
+    /// priced, or a quote whose position is not above zero (a keep-active flag set on
+    /// an account in debt, say). The balance has not been judged to cover anything.
     Release,
 }
 
@@ -543,10 +545,12 @@ async fn evaluate_one(
                 rules.settings.notify_before_minutes,
             ),
             host.notice_delivered,
-            if rules.mode == LadderMode::Observe {
-                LiftCause::Release
-            } else {
+            // A recovery only when the balance is above zero: a lift for an account in
+            // debt (a keep-active flag set on it, say) does not cover anything.
+            if rules.mode != LadderMode::Observe && host.quote.account.position_minor > 0 {
                 LiftCause::Recovery
+            } else {
+                LiftCause::Release
             },
         ),
         Basis::Unjudged => {
@@ -861,6 +865,9 @@ pub fn log_tick(report: &LadderReport, mode: LadderMode) {
             "demotion ladder: these broadcasts are targeted for a rung no mode applies \
              (written under the earlier rule); they settle as the dwell runs out"
         );
+    }
+    for (user, kind) in &report.notices_sent {
+        tracing::info!(user = %user, kind = %kind, "demotion ladder: credit notice sent");
     }
     for (user, why) in &report.notice_failures {
         tracing::error!(user = %user, error = %why,

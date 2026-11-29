@@ -40,6 +40,13 @@ pub enum StartDecision {
     Refuse,
 }
 
+/// Are the credit rules in force: billing on, and a ladder mode that acts (not
+/// `Observe`)? The one place this is decided, for the go-live gate, the credits route
+/// and the admin account view.
+pub(crate) fn rules_in_force(billing_enabled: bool, mode: LadderMode) -> bool {
+    billing_enabled && mode != LadderMode::Observe
+}
+
 /// The gate's rule, from the account's quote.
 ///
 /// Billing off, or the ladder only observing: every stream starts as today. An account
@@ -52,7 +59,7 @@ pub fn decide_start(
     quote: &Result<Option<AccountQuote>, String>,
     settings: &CreditSettings,
 ) -> StartDecision {
-    if !billing_enabled || mode == LadderMode::Observe {
+    if !rules_in_force(billing_enabled, mode) {
         return StartDecision::Go { relays: true };
     }
     match quote {
@@ -190,7 +197,7 @@ pub async fn credits_for(
     let Some(pool) = pool else {
         return not_enforced();
     };
-    if !cfg.fleet.billing_enabled || cfg.fleet.ladder_mode == LadderMode::Observe {
+    if !rules_in_force(cfg.fleet.billing_enabled, cfg.fleet.ladder_mode) {
         return not_enforced();
     }
     let quote = match PgCreditSource::new(pool.clone(), cfg.fleet.wallet_currency.clone())
@@ -313,6 +320,20 @@ mod tests {
             decide_start(true, LadderMode::Degrade, &Ok(None), &s),
             Go { relays: false }
         );
+    }
+
+    #[test]
+    fn the_rules_are_in_force_only_with_billing_on_and_a_mode_that_acts() {
+        for (billing, mode, want) in [
+            (false, LadderMode::Observe, false),
+            (false, LadderMode::Degrade, false),
+            (false, LadderMode::Full, false),
+            (true, LadderMode::Observe, false),
+            (true, LadderMode::Degrade, true),
+            (true, LadderMode::Full, true),
+        ] {
+            assert_eq!(rules_in_force(billing, mode), want, "billing {billing}, {mode}");
+        }
     }
 
     #[tokio::test]

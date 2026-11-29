@@ -36,7 +36,7 @@ use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::credit_gate::{minutes_left, standing_name};
+use crate::credit_gate::{minutes_left, rules_in_force, standing_name};
 use crate::error::ApiError;
 use crate::middleware::AdminAuth;
 
@@ -192,6 +192,10 @@ pub struct AccountView {
     /// be priced.
     pub standing: String,
     pub can_go_live: bool,
+    /// Whether the credit rules are in force (billing on, ladder mode not `observe`).
+    /// When false, `standing` and `can_go_live` say what the rules would decide; the
+    /// go-live gate lets every stream start.
+    pub enforced: bool,
     pub live_streams: i64,
     pub updated_at: String,
 }
@@ -236,6 +240,7 @@ fn account_view(
     w: &Wallet,
     quote: Option<&AccountQuote>,
     settings: &CreditSettings,
+    enforced: bool,
     live_streams: i64,
 ) -> AccountView {
     let base = |account: &Account| AccountView {
@@ -252,6 +257,7 @@ fn account_view(
         effective_allowance_minor: floor_minor(account, settings),
         standing: "unknown".into(),
         can_go_live: true,
+        enforced,
         live_streams,
         updated_at: w.updated_at.to_rfc3339(),
     };
@@ -324,6 +330,7 @@ async fn current_view(st: &AccountsState, user_id: &str) -> R<Option<AccountView
         &w,
         quote.as_ref(),
         &cfg.fleet.credit_settings(),
+        rules_in_force(cfg.fleet.billing_enabled, cfg.fleet.ladder_mode),
         live,
     )))
 }
@@ -337,6 +344,7 @@ async fn current_view(st: &AccountsState, user_id: &str) -> R<Option<AccountView
 async fn view_after_entry(st: &AccountsState, user_id: &str) -> AccountView {
     let cfg = st.config.load();
     let settings = cfg.fleet.credit_settings();
+    let enforced = rules_in_force(cfg.fleet.billing_enabled, cfg.fleet.ladder_mode);
     let w = match PgWalletDb::new(st.pool.clone()).get(user_id).await {
         Ok(Some(w)) => w,
         other => {
@@ -358,7 +366,7 @@ async fn view_after_entry(st: &AccountsState, user_id: &str) -> AccountView {
                 keep_active: false,
                 minus_allowance_minor: None,
             };
-            return account_view(&unread, None, &settings, 0);
+            return account_view(&unread, None, &settings, enforced, 0);
         }
     };
     let source = PgCreditSource::new(st.pool.clone(), cfg.fleet.wallet_currency.clone());
@@ -366,7 +374,7 @@ async fn view_after_entry(st: &AccountsState, user_id: &str) -> AccountView {
     match live_streams(&st.pool, std::slice::from_ref(&w.user_id)).await {
         Ok(live) => {
             let n = live.get(&w.user_id).copied().unwrap_or(0);
-            account_view(&w, quote.as_ref(), &settings, n)
+            account_view(&w, quote.as_ref(), &settings, enforced, n)
         }
         Err(e) => {
             tracing::warn!(
@@ -374,7 +382,7 @@ async fn view_after_entry(st: &AccountsState, user_id: &str) -> AccountView {
                 error = %e,
                 "streamer accounts: the entry is recorded, but its live streams could not be counted"
             );
-            account_view(&w, None, &settings, 0)
+            account_view(&w, None, &settings, enforced, 0)
         }
     }
 }
@@ -396,6 +404,7 @@ async fn list_accounts(
     let wallets = PgWalletDb::new(st.pool.clone()).list(LIST_LIMIT).await?;
     let cfg = st.config.load();
     let settings = cfg.fleet.credit_settings();
+    let enforced = rules_in_force(cfg.fleet.billing_enabled, cfg.fleet.ladder_mode);
     let source = PgCreditSource::new(st.pool.clone(), cfg.fleet.wallet_currency.clone());
     let ids: Vec<String> = wallets.iter().map(|w| w.user_id.clone()).collect();
     let live = live_streams(&st.pool, &ids).await?;
@@ -403,7 +412,7 @@ async fn list_accounts(
     for w in &wallets {
         let quote = quote_of(&source, &w.user_id).await;
         let n = live.get(&w.user_id).copied().unwrap_or(0);
-        views.push(account_view(w, quote.as_ref(), &settings, n));
+        views.push(account_view(w, quote.as_ref(), &settings, enforced, n));
     }
     Ok(Json(views))
 }
@@ -842,7 +851,7 @@ mod tests {
             burn_minor_per_hour: 0,
             relay_hour_price_minor: None,
         };
-        let v = account_view(&wallet(1000), Some(&quote), &settings(), 0);
+        let v = account_view(&wallet(1000), Some(&quote), &settings(), false, 0);
         assert_eq!(v.ledger_minor, 1000);
         assert_eq!(v.balance_minor, 700);
         assert_eq!(v.unbilled_minor, 300);

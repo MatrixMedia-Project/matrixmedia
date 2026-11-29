@@ -35,6 +35,10 @@ fn config() -> Config {
 }
 
 fn app(pool: PgPool) -> axum::Router {
+    app_with(pool, config())
+}
+
+fn app_with(pool: PgPool, cfg: Config) -> axum::Router {
     let auth = AuthConfig {
         jwt_signing_key: JWT_KEY.into(),
         admin_token: ADMIN_TOKEN.into(),
@@ -44,7 +48,7 @@ fn app(pool: PgPool) -> axum::Router {
     axum::Router::new()
         .nest(
             "/_mm/admin/v1",
-            admin_accounts::routes(pool, ConfigHandle::new(config()), None),
+            admin_accounts::routes(pool, ConfigHandle::new(cfg), None),
         )
         .layer(axum::Extension(auth))
 }
@@ -957,6 +961,36 @@ async fn the_list_shows_the_balance_the_rules_use() {
         chrono::DateTime::parse_from_rfc3339(row["updated_at"].as_str().unwrap()).is_ok(),
         "{row}"
     );
+}
+
+// Final fix wave F4. The view says whether the rules are in force, so that
+// `can_go_live: false` with billing off or in observe does not read as "refused".
+#[tokio::test]
+async fn the_list_says_whether_the_rules_are_in_force() {
+    let Some((pool, _g)) = fresh().await else {
+        eprintln!("MM_DATABASE_URL not set — skipping the_list_says_whether_the_rules_are_in_force");
+        return;
+    };
+    let app = app(pool.clone());
+    let (status, _) = post_entry(
+        &app,
+        ALICE,
+        entry("deposit", 500, "bank transfer", Uuid::new_v4()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // The test's default config: billing off.
+    let (status, v) = call(&app, "GET", BASE, ADMIN_TOKEN, None).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v[0]["enforced"], false, "{v}");
+
+    let mut on = config();
+    on.fleet.billing_enabled = true;
+    on.fleet.ladder_mode = mm_core::fleet::ladder::LadderMode::Degrade;
+    let (status, v) = call(&app_with(pool.clone(), on), "GET", BASE, ADMIN_TOKEN, None).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v[0]["enforced"], true, "{v}");
 }
 
 #[tokio::test]

@@ -720,6 +720,19 @@ pub(crate) async fn create_stream_record(
     // Per-room stream-host permission check (no-op when room is in 'open' mode).
     crate::rooms::check_can_host(state, matrix_room_id, &host_user_id.0).await?;
 
+    // The go-live gate, before anything with a side effect: an account below zero may
+    // not start a new stream, and one without a relay-hour of credit starts on the core.
+    let relays = match crate::credit_gate::start_decision(state, &cfg, &host_user_id.0).await {
+        crate::credit_gate::StartDecision::Refuse => {
+            return Err(MMError::api(
+                ErrorCode::BalanceTooLow,
+                crate::credit_gate::GO_LIVE_REFUSED,
+            )
+            .into());
+        }
+        crate::credit_gate::StartDecision::Go { relays } => relays,
+    };
+
     // Ensure @mmbot is a room member before any Matrix work below.
     if let Err(e) =
         crate::rooms::ensure_bot_in_room(state, &host_user_id.0, matrix_room_id).await
@@ -806,7 +819,13 @@ pub(crate) async fn create_stream_record(
         .map_err(|e| MMError::Sfu(format!("{e}")))?;
 
     // The media path state is fixed here, from the live settings at this moment; a later
-    // change of `fleet.media_path` (or `fleet.mode`) applies to new streams only.
+    // change of `fleet.media_path` (or `fleet.mode`) applies to new streams only. A
+    // stream the gate kept off relays is fixed in `core`.
+    let media_path = if relays {
+        starting_media_path(&cfg)
+    } else {
+        mm_core::config::MediaPath::Core
+    };
     let stream = state
         .db
         .create_stream(
@@ -816,7 +835,7 @@ pub(crate) async fn create_stream_record(
             media_type,
             Some(&sfu_room.name),
             min_tier_level,
-            starting_media_path(&cfg).as_str(),
+            media_path.as_str(),
         )
         .await?;
 

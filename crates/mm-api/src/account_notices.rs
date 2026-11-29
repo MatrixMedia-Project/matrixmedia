@@ -1,0 +1,116 @@
+//! The bot's private room with each streamer, where credit notices are delivered
+//! (media path module 2).
+//!
+//! One room per streamer, created by the bot the first time something has to be said
+//! and remembered in `mm_account_rooms` (Postgres only). [`BotNotifier`] is the real
+//! [`CreditNotifier`]: it finds or creates that room and posts the text into it as an
+//! ordinary `m.text` message. Not `m.notice`: Matrix's default push rules suppress
+//! notices, and these must reach a phone.
+//!
+//! The shape follows [`crate::follow_rooms::ensure_follow_room`]: a stored room is
+//! re-invited to and returned; otherwise the room is created, stored and returned.
+
+use async_trait::async_trait;
+use mm_core::error::MMError;
+use mm_fleet::credit_notices::CreditNotifier;
+use mm_matrix::client::HomeserverClient;
+use sqlx::PgPool;
+
+/// The createRoom body for a streamer's account room: a direct chat with the bot, the
+/// streamer invited, and history visible from the invite on, so a streamer who accepts
+/// later still reads what was sent before.
+pub fn account_room_body(user_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "preset": "private_chat",
+        "is_direct": true,
+        "invite": [user_id],
+        "name": "MatrixMedia account",
+        "topic": "Notices about your streaming credits",
+        "initial_state": [
+            {
+                "type": "m.room.history_visibility",
+                "state_key": "",
+                "content": { "history_visibility": "invited" }
+            }
+        ]
+    })
+}
+
+async fn stored_room(pool: &PgPool, user_id: &str) -> Result<Option<String>, MMError> {
+    sqlx::query_scalar("SELECT room_id FROM mm_account_rooms WHERE user_id = $1")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| MMError::Database(format!("account room lookup failed: {e}")))
+}
+
+/// The streamer's account room, created on first use. Returns its room id.
+///
+/// A stored room is re-invited to and returned; a re-invite the homeserver refuses (the
+/// streamer is already joined, or has left) is not an error. A room that cannot be
+/// created is.
+///
+/// Two calls racing for the same user may both create a room. The insert keeps the
+/// first and both calls return the STORED id, so every later message goes to one room;
+/// the loser's room is left behind, unused.
+pub async fn ensure_account_room(
+    pool: &PgPool,
+    hs: &HomeserverClient,
+    user_id: &str,
+) -> Result<String, MMError> {
+    if let Some(room_id) = stored_room(pool, user_id).await? {
+        if let Err(e) = hs.invite_user(&room_id, user_id).await {
+            tracing::debug!(
+                user_id = %user_id,
+                room_id = %room_id,
+                error = %e,
+                "account room re-invite refused (already joined or left); using the stored room"
+            );
+        }
+        return Ok(room_id);
+    }
+
+    let created = hs.create_room(&account_room_body(user_id)).await?;
+    sqlx::query(
+        "INSERT INTO mm_account_rooms (user_id, room_id) VALUES ($1, $2)
+         ON CONFLICT (user_id) DO NOTHING",
+    )
+    .bind(user_id)
+    .bind(&created)
+    .execute(pool)
+    .await
+    .map_err(|e| MMError::Database(format!("account room insert failed: {e}")))?;
+
+    stored_room(pool, user_id).await?.ok_or_else(|| {
+        MMError::Database("account room missing right after it was stored".to_owned())
+    })
+}
+
+/// Delivers credit notices into each streamer's account room, as the bot.
+#[derive(Clone)]
+pub struct BotNotifier {
+    pool: PgPool,
+    hs: HomeserverClient,
+}
+
+impl BotNotifier {
+    pub fn new(pool: PgPool, hs: HomeserverClient) -> Self {
+        Self { pool, hs }
+    }
+}
+
+#[async_trait]
+impl CreditNotifier for BotNotifier {
+    /// `Ok` only once the homeserver accepted the message; any failure to find or create
+    /// the room, or to send, is `Err` with the homeserver's (or database's) message.
+    async fn send(&self, user_id: &str, text: &str) -> Result<(), String> {
+        let room_id = ensure_account_room(&self.pool, &self.hs, user_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.hs
+            .send_message(&room_id, "m.text", text)
+            .await
+            .map(|_event_id| ())
+            .map_err(|e| e.to_string())
+    }
+}

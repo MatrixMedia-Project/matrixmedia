@@ -2,7 +2,7 @@
 //!
 //! It answers the calls mm-core makes on the start, resume and end paths
 //! (state PUTs, timeline sends, the bot-invite sequence, power levels,
-//! account data) and records every request with its path, query and body, plus
+//! account data, room creation) and records every request with its path, query and body, plus
 //! the event id it handed back, so a test can tell which write a stored id
 //! belongs to.
 
@@ -63,6 +63,9 @@ impl Recorded {
 pub struct StubHomeserver {
     records: Mutex<Vec<Recorded>>,
     counter: AtomicUsize,
+    /// Numbers the room ids `createRoom` answers with (kept apart from `counter`,
+    /// so event ids number the same as before rooms could be created).
+    rooms_created: AtomicUsize,
     /// Paths containing any of these substrings answer 500 (`fail_always`) …
     fail_always: Mutex<Vec<String>>,
     /// … or 500 the first `n` times (`fail_times`).
@@ -160,7 +163,11 @@ async fn handle(State(stub): State<Arc<StubHomeserver>>, req: Request<Body>) -> 
         event_id: None,
     };
 
-    let response = if method == "PUT" && stub.should_fail(&path) {
+    // Failures apply to every PUT, and to the two POSTs a test needs refused
+    // (room creation and invites); other POSTs always succeed.
+    let can_fail = method == "PUT"
+        || (method == "POST" && (path.ends_with("/createRoom") || path.ends_with("/invite")));
+    let response = if can_fail && stub.should_fail(&path) {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             axum::Json(json!({ "errcode": "M_UNKNOWN", "error": "stub failure" })),
@@ -171,6 +178,9 @@ async fn handle(State(stub): State<Arc<StubHomeserver>>, req: Request<Body>) -> 
         && path.ends_with("/login")
     {
         axum::Json(json!({ "access_token": "syn_user_tok" })).into_response()
+    } else if method == "POST" && path.ends_with("/createRoom") {
+        let n = stub.rooms_created.fetch_add(1, Ordering::SeqCst);
+        axum::Json(json!({ "room_id": format!("!room-{n}:stub.example.org") })).into_response()
     } else if method == "POST" && path.ends_with("/invite") {
         axum::Json(json!({})).into_response()
     } else if method == "POST" && path.contains("/join") {

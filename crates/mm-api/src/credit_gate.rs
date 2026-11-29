@@ -5,6 +5,10 @@
 //! [`PgCreditSource`]. This module only joins the two at the one place a stream is
 //! created (`client::create_stream_record`). A stream that is already live never comes
 //! through here, so it is never refused or ended for balance reasons.
+//!
+//! In `create_stream_record` the gate runs after the active-stream check, so a room
+//! that is already live still answers 409 `MM_STREAM_ACTIVE` naming its stream (the
+//! answer apps resume by), and before the E2EE checks and the SFU room creation.
 
 use chrono::{DateTime, Utc};
 use mm_core::config::Config;

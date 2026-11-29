@@ -720,19 +720,6 @@ pub(crate) async fn create_stream_record(
     // Per-room stream-host permission check (no-op when room is in 'open' mode).
     crate::rooms::check_can_host(state, matrix_room_id, &host_user_id.0).await?;
 
-    // The go-live gate, before anything with a side effect: an account below zero may
-    // not start a new stream, and one without a relay-hour of credit starts on the core.
-    let relays = match crate::credit_gate::start_decision(state, &cfg, &host_user_id.0).await {
-        crate::credit_gate::StartDecision::Refuse => {
-            return Err(MMError::api(
-                ErrorCode::BalanceTooLow,
-                crate::credit_gate::GO_LIVE_REFUSED,
-            )
-            .into());
-        }
-        crate::credit_gate::StartDecision::Go { relays } => relays,
-    };
-
     // Ensure @mmbot is a room member before any Matrix work below.
     if let Err(e) =
         crate::rooms::ensure_bot_in_room(state, &host_user_id.0, matrix_room_id).await
@@ -761,6 +748,20 @@ pub(crate) async fn create_stream_record(
         )
         .into());
     }
+
+    // The go-live gate: an account below zero may not start a new stream, and one
+    // without a relay-hour of credit starts on the core. It runs after the 409 above,
+    // so a host whose stream is already live here still gets the answer apps resume by.
+    let relays = match crate::credit_gate::start_decision(state, &cfg, &host_user_id.0).await {
+        crate::credit_gate::StartDecision::Refuse => {
+            return Err(MMError::api(
+                ErrorCode::BalanceTooLow,
+                crate::credit_gate::GO_LIVE_REFUSED,
+            )
+            .into());
+        }
+        crate::credit_gate::StartDecision::Go { relays } => relays,
+    };
 
     // E2EE feature-flag gating.
     let e2ee_cfg = &cfg.e2ee;

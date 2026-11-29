@@ -896,3 +896,38 @@ pg_test!(an_entry_in_another_currency_leaves_the_account_as_it_was, pool, {
     assert_eq!(w.balance_minor, 900);
     assert_eq!(ledger_rows(&pool, "@hal:example.org").await, 1);
 });
+
+// The transaction-capable forms a caller uses to change an account's controls
+// together with rows of its own (an audit row): rolled back, nothing stays,
+// not even the account they opened; committed, all of it does.
+pg_test!(the_account_controls_change_inside_a_callers_transaction, pool, {
+    use mm_db::wallet_db::{lock_account, open_account, update_keep_active, update_minus_allowance};
+    let db = PgWalletDb::new(pool.clone());
+
+    let mut tx = pool.begin().await.expect("begin");
+    assert!(lock_account(&mut *tx, "@ivy:example.org").await.expect("lock").is_none());
+    open_account(&mut *tx, "@ivy:example.org", "eur").await.expect("open");
+    let w = lock_account(&mut *tx, "@ivy:example.org")
+        .await
+        .expect("lock")
+        .expect("the account is visible inside the transaction");
+    assert_eq!((w.currency.as_str(), w.balance_minor, w.keep_active), ("eur", 0, false));
+    assert!(update_keep_active(&mut *tx, "@ivy:example.org", true).await.expect("flag"));
+    assert!(update_minus_allowance(&mut *tx, "@ivy:example.org", Some(300)).await.expect("allowance"));
+    tx.rollback().await.expect("rollback");
+    assert!(db.get("@ivy:example.org").await.expect("get").is_none(), "nothing stayed");
+
+    let mut tx = pool.begin().await.expect("begin");
+    open_account(&mut *tx, "@ivy:example.org", "eur").await.expect("open");
+    assert!(update_keep_active(&mut *tx, "@ivy:example.org", true).await.expect("flag"));
+    assert!(update_minus_allowance(&mut *tx, "@ivy:example.org", Some(300)).await.expect("allowance"));
+    tx.commit().await.expect("commit");
+    let w = db.get("@ivy:example.org").await.expect("get").expect("wallet");
+    assert!(w.keep_active);
+    assert_eq!(w.minus_allowance_minor, Some(300));
+
+    assert!(
+        !update_keep_active(&pool, "@nobody:example.org", true).await.expect("no error"),
+        "no account means false, not an error"
+    );
+});

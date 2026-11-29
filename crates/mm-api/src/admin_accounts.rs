@@ -25,7 +25,8 @@ use chrono::Utc;
 use mm_core::config_handle::ConfigHandle;
 use mm_core::fleet::credit::{Account, CreditSettings, floor_minor, may_start_stream, standing};
 use mm_db::wallet_db::{
-    ChargeOutcome, LedgerEntry, OperatorEntry, PgWalletDb, Wallet, WalletError,
+    ChargeOutcome, LedgerEntry, OperatorEntry, PgWalletDb, Wallet, WalletError, lock_account,
+    open_account, update_keep_active, update_minus_allowance,
 };
 use mm_fleet::credit_source::{AccountQuote, CreditSource, PgCreditSource};
 use mm_fleet::providers_db as pdb;
@@ -258,7 +259,6 @@ fn account_view(
         Some(q) => {
             let a = &q.account;
             AccountView {
-                ledger_minor: q.ledger_minor,
                 unbilled_minor: q.owed_minor,
                 accruing_minor: q.accruing_minor,
                 burn_minor_per_hour: q.burn_minor_per_hour,
@@ -326,6 +326,57 @@ async fn current_view(st: &AccountsState, user_id: &str) -> R<Option<AccountView
         &cfg.fleet.credit_settings(),
         live,
     )))
+}
+
+/// The view answered after an applied entry, which never turns into an error: the money
+/// is recorded, and a 500 would read as a failed entry. A part that cannot be read is
+/// logged, and the answer is the same fallback a failed quote gets (the ledger figure,
+/// zeros, `standing: "unknown"`). If even the wallet row cannot be read, every amount is
+/// 0 and the standing `"unknown"`: the status says the entry is recorded, the standing
+/// says these figures are not known.
+async fn view_after_entry(st: &AccountsState, user_id: &str) -> AccountView {
+    let cfg = st.config.load();
+    let settings = cfg.fleet.credit_settings();
+    let w = match PgWalletDb::new(st.pool.clone()).get(user_id).await {
+        Ok(Some(w)) => w,
+        other => {
+            let error = match other {
+                Err(e) => e.to_string(),
+                _ => "no account row".to_string(),
+            };
+            tracing::warn!(
+                user_id = %user_id,
+                error = %error,
+                "streamer accounts: the entry is recorded, but the account could not be read for the answer"
+            );
+            let unread = Wallet {
+                user_id: user_id.to_string(),
+                currency: cfg.fleet.wallet_currency.clone(),
+                balance_minor: 0,
+                credit_limit_minor: 0,
+                updated_at: Utc::now(),
+                keep_active: false,
+                minus_allowance_minor: None,
+            };
+            return account_view(&unread, None, &settings, 0);
+        }
+    };
+    let source = PgCreditSource::new(st.pool.clone(), cfg.fleet.wallet_currency.clone());
+    let quote = quote_of(&source, user_id).await;
+    match live_streams(&st.pool, std::slice::from_ref(&w.user_id)).await {
+        Ok(live) => {
+            let n = live.get(&w.user_id).copied().unwrap_or(0);
+            account_view(&w, quote.as_ref(), &settings, n)
+        }
+        Err(e) => {
+            tracing::warn!(
+                user_id = %user_id,
+                error = %e,
+                "streamer accounts: the entry is recorded, but its live streams could not be counted"
+            );
+            account_view(&w, None, &settings, 0)
+        }
+    }
 }
 
 /// The view of an account that must exist (it was just written to).
@@ -498,9 +549,19 @@ async fn answer_replay(
         request_id,
     )
     .await?;
-    Ok((StatusCode::CREATED, Json(existing_view(st, user_id).await?)))
+    Ok((
+        StatusCode::CREATED,
+        Json(view_after_entry(st, user_id).await),
+    ))
 }
 
+/// `POST /streamer-accounts/{user_id}/entries`.
+///
+/// The contract the dashboard relies on: a retry of the same submission MUST reuse its
+/// `request_id`. The id is the entry's idempotency key (`admin:{request_id}`), so the same
+/// id again is the same entry (201, nothing moved twice; a missing audit row is written),
+/// the same id for a different entry is 409, and a NEW id is a new entry. A 201 means the
+/// money is recorded, even when the figures in the answer could not all be read.
 async fn post_entry(
     auth: AdminAuth,
     State(st): State<AccountsState>,
@@ -538,6 +599,12 @@ async fn post_entry(
     let note = b.note.trim();
     if !(3..=500).contains(&note.chars().count()) {
         return Err(bad("a note saying why is required (3 to 500 characters)"));
+    }
+    if note
+        .chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
+        return Err(bad("the note contains characters that cannot be stored"));
     }
 
     let wallet = PgWalletDb::new(st.pool.clone());
@@ -602,7 +669,7 @@ async fn post_entry(
 
     Ok((
         StatusCode::CREATED,
-        Json(existing_view(&st, &user_id).await?),
+        Json(view_after_entry(&st, &user_id).await),
     ))
 }
 
@@ -625,6 +692,33 @@ pub struct AccountPatch {
     pub minus_allowance_minor: Option<Option<i64>>,
 }
 
+/// What a patch changes on an account as it stands now: a field equal to its current
+/// value is not a change. A new account has the flag off and no allowance of its own.
+struct PatchPlan {
+    flag_now: bool,
+    allowance_now: Option<i64>,
+    flag_to: Option<bool>,
+    allowance_to: Option<Option<i64>>,
+}
+
+impl PatchPlan {
+    fn of(p: &AccountPatch, current: Option<&Wallet>) -> Self {
+        let (flag_now, allowance_now) = current
+            .map(|w| (w.keep_active, w.minus_allowance_minor))
+            .unwrap_or((false, None));
+        PatchPlan {
+            flag_now,
+            allowance_now,
+            flag_to: p.keep_active.filter(|v| *v != flag_now),
+            allowance_to: p.minus_allowance_minor.filter(|v| *v != allowance_now),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.flag_to.is_none() && self.allowance_to.is_none()
+    }
+}
+
 async fn patch_account(
     auth: AdminAuth,
     State(st): State<AccountsState>,
@@ -642,60 +736,116 @@ async fn patch_account(
         )));
     }
 
-    let wallet = PgWalletDb::new(st.pool.clone());
-    let existing = wallet.get(&user_id).await?;
-    // A new account has the flag off and no allowance of its own.
-    let (flag_now, allowance_now) = existing
-        .as_ref()
-        .map(|w| (w.keep_active, w.minus_allowance_minor))
-        .unwrap_or((false, None));
-    let flag_to = p.keep_active.filter(|v| *v != flag_now);
-    let allowance_to = p.minus_allowance_minor.filter(|v| *v != allowance_now);
-
-    if flag_to.is_none() && allowance_to.is_none() {
+    // One transaction: the account (if this opens it), each change and each change's audit
+    // row commit together or not at all. The row lock makes two operators patching the same
+    // account take turns, so each audit row's "from" is the value that was really there.
+    let mut tx = st.pool.begin().await?;
+    let mut current = lock_account(&mut *tx, &user_id).await?;
+    let mut plan = PatchPlan::of(&p, current.as_ref());
+    if plan.is_empty() {
         // Nothing changes, so nothing is written: not even an account for a new user.
-        return match existing {
+        tx.rollback().await?;
+        return match current {
             Some(_) => Ok(Json(existing_view(&st, &user_id).await?)),
             None => Err(AccountsApiError::NotFound(NO_ACCOUNT)),
         };
     }
+    if current.is_none() {
+        let currency = st.config.load().fleet.wallet_currency.clone();
+        open_account(&mut *tx, &user_id, &currency).await?;
+        // Ours, or one a concurrent request opened first: plan against what is there.
+        current = lock_account(&mut *tx, &user_id).await?;
+        if current.is_none() {
+            return Err(AccountsApiError::Db(format!(
+                "the account for {user_id} was opened but cannot be read"
+            )));
+        }
+        plan = PatchPlan::of(&p, current.as_ref());
+    }
 
     let actor = auth.actor();
-    if existing.is_none() {
-        let currency = st.config.load().fleet.wallet_currency.clone();
-        wallet.create_wallet(&user_id, &currency, 0).await?;
-    }
-    if let Some(to) = flag_to {
-        if !wallet.set_keep_active(&user_id, to).await? {
+    if let Some(to) = plan.flag_to {
+        if !update_keep_active(&mut *tx, &user_id, to).await? {
             return Err(AccountsApiError::NotFound(NO_ACCOUNT));
         }
         pdb::append_audit(
-            &st.pool,
+            &mut *tx,
             &pdb::AuditEntry {
                 actor: &actor,
                 action: "account.keep_active",
                 target: &user_id,
                 reason: None,
-                detail: json!({ "from": flag_now, "to": to }),
+                detail: json!({ "from": plan.flag_now, "to": to }),
             },
         )
         .await?;
     }
-    if let Some(to) = allowance_to {
-        if !wallet.set_minus_allowance(&user_id, to).await? {
+    if let Some(to) = plan.allowance_to {
+        if !update_minus_allowance(&mut *tx, &user_id, to).await? {
             return Err(AccountsApiError::NotFound(NO_ACCOUNT));
         }
         pdb::append_audit(
-            &st.pool,
+            &mut *tx,
             &pdb::AuditEntry {
                 actor: &actor,
                 action: "account.allowance",
                 target: &user_id,
                 reason: None,
-                detail: json!({ "from": allowance_now, "to": to }),
+                detail: json!({ "from": plan.allowance_now, "to": to }),
             },
         )
         .await?;
     }
+    tx.commit().await?;
     Ok(Json(existing_view(&st, &user_id).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings() -> CreditSettings {
+        CreditSettings {
+            notify_before_minutes: 15,
+            notify_at_minor: vec![],
+            minus_allowance_minor: 0,
+            keep_active_threshold_minor: None,
+        }
+    }
+
+    fn wallet(balance_minor: i64) -> Wallet {
+        Wallet {
+            user_id: "@alice:example.org".into(),
+            currency: "eur".into(),
+            balance_minor,
+            credit_limit_minor: 0,
+            updated_at: Utc::now(),
+            keep_active: false,
+            minus_allowance_minor: None,
+        }
+    }
+
+    #[test]
+    fn the_ledger_figure_is_the_wallet_rows_balance() {
+        // A quote read a moment apart from the wallet row: the view's ledger figure is the
+        // row's, the position is the quote's.
+        let quote = AccountQuote {
+            account: Account {
+                position_minor: 700,
+                keep_active: false,
+                allowance_minor: None,
+            },
+            currency: "eur".into(),
+            ledger_minor: 1100,
+            owed_minor: 300,
+            accruing_minor: 0,
+            burn_minor_per_hour: 0,
+            relay_hour_price_minor: None,
+        };
+        let v = account_view(&wallet(1000), Some(&quote), &settings(), 0);
+        assert_eq!(v.ledger_minor, 1000);
+        assert_eq!(v.balance_minor, 700);
+        assert_eq!(v.unbilled_minor, 300);
+        assert_eq!(v.standing, "served");
+    }
 }

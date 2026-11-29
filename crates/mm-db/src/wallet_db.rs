@@ -275,14 +275,7 @@ impl PgWalletDb {
 
     /// Set the account's keep-active flag. `Ok(false)` = there is no account.
     pub async fn set_keep_active(&self, user_id: &str, on: bool) -> Result<bool, WalletError> {
-        let res =
-            sqlx::query("UPDATE mm_broadcaster_wallet SET keep_active = $2 WHERE user_id = $1")
-                .bind(user_id)
-                .bind(on)
-                .execute(&self.pool)
-                .await
-                .map_err(|e| WalletError::Db(e.to_string()))?;
-        Ok(res.rows_affected() > 0)
+        update_keep_active(&self.pool, user_id, on).await
     }
 
     /// Set the account's own minus allowance; `None` returns it to the
@@ -293,15 +286,7 @@ impl PgWalletDb {
         user_id: &str,
         minor: Option<i64>,
     ) -> Result<bool, WalletError> {
-        let res = sqlx::query(
-            "UPDATE mm_broadcaster_wallet SET minus_allowance_minor = $2 WHERE user_id = $1",
-        )
-        .bind(user_id)
-        .bind(minor)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| WalletError::Db(e.to_string()))?;
-        Ok(res.rows_affected() > 0)
+        update_minus_allowance(&self.pool, user_id, minor).await
     }
 
     /// A deposit or adjustment made by an operator, recording who (`actor`) and
@@ -530,6 +515,71 @@ impl PgWalletDb {
             _ => WalletError::Db(e.to_string()),
         }
     }
+}
+
+// ── Transaction-capable forms ────────────────────────────────────────────────
+//
+// For a caller that changes an account's controls together with rows of its own
+// (an audit row) in one transaction. Each takes any executor: the pool, or
+// `&mut *tx`.
+
+/// Read the account and lock its row until the caller's transaction ends, so two
+/// writers of the same account take turns. `None` = there is no account.
+pub async fn lock_account(
+    exec: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+) -> Result<Option<Wallet>, WalletError> {
+    let row: Option<WalletRow> = sqlx::query_as(&format!(
+        "SELECT {WALLET_COLUMNS} FROM mm_broadcaster_wallet WHERE user_id = $1 FOR UPDATE"
+    ))
+    .bind(user_id)
+    .fetch_optional(exec)
+    .await
+    .map_err(|e| WalletError::Db(e.to_string()))?;
+    Ok(row.map(wallet_from_row))
+}
+
+/// Open an account in `currency` with no credit limit, if there is none.
+pub async fn open_account(
+    exec: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    currency: &str,
+) -> Result<(), WalletError> {
+    insert_wallet(exec, user_id, currency, 0)
+        .await
+        .map_err(|e| WalletError::Db(e.to_string()))
+}
+
+/// Set the keep-active flag. `Ok(false)` = there is no account.
+pub async fn update_keep_active(
+    exec: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    on: bool,
+) -> Result<bool, WalletError> {
+    let res = sqlx::query("UPDATE mm_broadcaster_wallet SET keep_active = $2 WHERE user_id = $1")
+        .bind(user_id)
+        .bind(on)
+        .execute(exec)
+        .await
+        .map_err(|e| WalletError::Db(e.to_string()))?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// Set the account's own minus allowance (`None` = the server-wide setting). A
+/// negative value is refused by the schema. `Ok(false)` = there is no account.
+pub async fn update_minus_allowance(
+    exec: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    minor: Option<i64>,
+) -> Result<bool, WalletError> {
+    let res =
+        sqlx::query("UPDATE mm_broadcaster_wallet SET minus_allowance_minor = $2 WHERE user_id = $1")
+            .bind(user_id)
+            .bind(minor)
+            .execute(exec)
+            .await
+            .map_err(|e| WalletError::Db(e.to_string()))?;
+    Ok(res.rows_affected() > 0)
 }
 
 /// Open an account if there is none; an existing one is left exactly as it is.

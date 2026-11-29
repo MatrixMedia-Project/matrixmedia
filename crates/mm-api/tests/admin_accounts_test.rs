@@ -95,6 +95,7 @@ async fn fresh() -> Option<(PgPool, MutexGuard<'static, ()>)> {
     let guard = lock().lock().await;
     let pool = try_pool().await?;
     mm_db::run_pg_migrations(&pool).await.unwrap();
+    drop_failing_audit(&pool).await;
     let mut tx = pool.begin().await.unwrap();
     sqlx::query("SET LOCAL mm.ledger_maintenance = 'on'")
         .execute(&mut *tx)
@@ -146,6 +147,63 @@ async fn ledger(pool: &PgPool, user: &str) -> Vec<(String, i64, Option<String>)>
     .fetch_all(pool)
     .await
     .unwrap()
+}
+
+/// Makes every audit insert whose action is in `actions` fail, inside whatever
+/// transaction it runs in, until [`drop_failing_audit`].
+async fn fail_audit_for(pool: &PgPool, actions: &[&str]) {
+    drop_failing_audit(pool).await;
+    sqlx::query(
+        "CREATE FUNCTION mm_test_fail_account_audit() RETURNS trigger AS $$
+         BEGIN RAISE EXCEPTION 'test: the audit insert fails'; END $$ LANGUAGE plpgsql",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let list = actions
+        .iter()
+        .map(|a| format!("'{a}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    sqlx::query(&format!(
+        "CREATE TRIGGER mm_test_fail_account_audit BEFORE INSERT ON mm_fleet_ops_audit
+         FOR EACH ROW WHEN (NEW.action IN ({list}))
+         EXECUTE FUNCTION mm_test_fail_account_audit()"
+    ))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn drop_failing_audit(pool: &PgPool) {
+    sqlx::query("DROP TRIGGER IF EXISTS mm_test_fail_account_audit ON mm_fleet_ops_audit")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DROP FUNCTION IF EXISTS mm_test_fail_account_audit()")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// `(keep_active, minus_allowance_minor)` of `user`'s wallet row.
+async fn controls(pool: &PgPool, user: &str) -> (bool, Option<i64>) {
+    sqlx::query_as(
+        "SELECT keep_active, minus_allowance_minor FROM mm_broadcaster_wallet WHERE user_id = $1",
+    )
+    .bind(user)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// The detail of every audit row with `action`, oldest first.
+async fn audit_details(pool: &PgPool, action: &str) -> Vec<Value> {
+    sqlx::query_scalar("SELECT detail FROM mm_fleet_ops_audit WHERE action = $1 ORDER BY id")
+        .bind(action)
+        .fetch_all(pool)
+        .await
+        .unwrap()
 }
 
 async fn has_wallet(pool: &PgPool, user: &str) -> bool {
@@ -323,6 +381,66 @@ async fn a_deposit_without_a_note_is_refused() {
         "a refused entry opens no account"
     );
     assert_eq!(all_audit_rows(&pool).await, 0);
+}
+
+#[tokio::test]
+async fn a_note_with_control_characters_is_refused() {
+    let Some((pool, _g)) = fresh().await else {
+        eprintln!("MM_DATABASE_URL not set — skipping a_note_with_control_characters_is_refused");
+        return;
+    };
+    let app = app(pool.clone());
+    for note in [
+        "bank\u{0000}transfer",
+        "bank\u{001b}[2Jtransfer",
+        "bank\rtransfer",
+    ] {
+        let (status, v) =
+            post_entry(&app, ALICE, entry("deposit", 1250, note, Uuid::new_v4())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "note {note:?}: {v}");
+        assert_eq!(
+            v["message"],
+            "the note contains characters that cannot be stored"
+        );
+    }
+    assert!(
+        !has_wallet(&pool, ALICE).await,
+        "nothing reached the database"
+    );
+
+    // Newlines and tabs are fine.
+    let (status, v) = post_entry(
+        &app,
+        ALICE,
+        entry("deposit", 1250, "bank transfer\n\tref 42", Uuid::new_v4()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{v}");
+}
+
+#[tokio::test]
+async fn an_applied_entry_is_answered_201_even_when_its_view_cannot_be_priced() {
+    let Some((pool, _g)) = fresh().await else {
+        eprintln!(
+            "MM_DATABASE_URL not set — skipping an_applied_entry_is_answered_201_even_when_its_view_cannot_be_priced"
+        );
+        return;
+    };
+    let app = app(pool.clone());
+    // Metered GPU minutes and no GPU price on the card: the quote fails after the entry.
+    unrated_usage(&pool, ALICE, "gpu_minute", 2000).await;
+    let (status, v) = post_entry(
+        &app,
+        ALICE,
+        entry("deposit", 800, "bank transfer", Uuid::new_v4()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{v}");
+    assert_eq!(v["standing"], "unknown");
+    assert_eq!(v["balance_minor"], 800, "the ledger figure");
+    assert_eq!(v["ledger_minor"], 800);
+    assert_eq!(v["unbilled_minor"], 0);
+    assert_eq!(ledger(&pool, ALICE).await.len(), 1);
 }
 
 #[tokio::test]
@@ -650,6 +768,121 @@ async fn the_flag_and_the_allowance_are_set_and_cleared() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{v}");
     assert!(!has_wallet(&pool, BOB).await);
+}
+
+#[tokio::test]
+async fn a_patch_whose_audit_fails_changes_nothing() {
+    let Some((pool, _g)) = fresh().await else {
+        eprintln!("MM_DATABASE_URL not set — skipping a_patch_whose_audit_fails_changes_nothing");
+        return;
+    };
+    let app = app(pool.clone());
+    let (status, _) = post_entry(
+        &app,
+        ALICE,
+        entry("deposit", 100, "opening balance", Uuid::new_v4()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // Every control's audit row fails: the flag is not left set, and no account is opened.
+    fail_audit_for(&pool, &["account.keep_active", "account.allowance"]).await;
+    let (status_alice, v_alice) = call(
+        &app,
+        "PATCH",
+        &format!("{BASE}/{ALICE}"),
+        ADMIN_TOKEN,
+        Some(json!({"keep_active": true})),
+    )
+    .await;
+    let (status_bob, v_bob) = call(
+        &app,
+        "PATCH",
+        &format!("{BASE}/{BOB}"),
+        ADMIN_TOKEN,
+        Some(json!({"keep_active": true})),
+    )
+    .await;
+    // Only the allowance's audit row fails: the flag, updated and audited earlier in the
+    // same request, is rolled back with it.
+    fail_audit_for(&pool, &["account.allowance"]).await;
+    let (status_both, v_both) = call(
+        &app,
+        "PATCH",
+        &format!("{BASE}/{ALICE}"),
+        ADMIN_TOKEN,
+        Some(json!({"keep_active": true, "minus_allowance_minor": 300})),
+    )
+    .await;
+    drop_failing_audit(&pool).await;
+
+    assert_eq!(status_alice, StatusCode::INTERNAL_SERVER_ERROR, "{v_alice}");
+    assert_eq!(status_bob, StatusCode::INTERNAL_SERVER_ERROR, "{v_bob}");
+    assert_eq!(status_both, StatusCode::INTERNAL_SERVER_ERROR, "{v_both}");
+    assert_eq!(
+        controls(&pool, ALICE).await,
+        (false, None),
+        "nothing changed"
+    );
+    assert!(
+        !has_wallet(&pool, BOB).await,
+        "no account was opened for bob"
+    );
+    assert!(audit_rows(&pool, "account.keep_active").await.is_empty());
+    assert!(audit_rows(&pool, "account.allowance").await.is_empty());
+
+    // With the audit working again, the same request goes through.
+    let (status, v) = call(
+        &app,
+        "PATCH",
+        &format!("{BASE}/{ALICE}"),
+        ADMIN_TOKEN,
+        Some(json!({"keep_active": true, "minus_allowance_minor": 300})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(controls(&pool, ALICE).await, (true, Some(300)));
+}
+
+#[tokio::test]
+async fn a_patch_records_what_it_changed_from_and_to() {
+    let Some((pool, _g)) = fresh().await else {
+        eprintln!("MM_DATABASE_URL not set — skipping a_patch_records_what_it_changed_from_and_to");
+        return;
+    };
+    let app = app(pool.clone());
+    let path = format!("{BASE}/{ALICE}");
+    let (status, v) = call(
+        &app,
+        "PATCH",
+        &path,
+        ADMIN_TOKEN,
+        Some(json!({"keep_active": true, "minus_allowance_minor": 300})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let (status, v) = call(
+        &app,
+        "PATCH",
+        &path,
+        ADMIN_TOKEN,
+        Some(json!({"keep_active": true, "minus_allowance_minor": 500})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+
+    assert_eq!(
+        audit_details(&pool, "account.keep_active").await,
+        vec![json!({"from": false, "to": true})],
+        "no row for the unchanged flag"
+    );
+    assert_eq!(
+        audit_details(&pool, "account.allowance").await,
+        vec![
+            json!({"from": null, "to": 300}),
+            json!({"from": 300, "to": 500})
+        ]
+    );
 }
 
 // ---- reads --------------------------------------------------------------------------------

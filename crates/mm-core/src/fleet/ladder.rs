@@ -140,10 +140,9 @@ impl std::fmt::Display for DemotionStep {
 
 /// How much of the ladder is allowed to act.
 ///
-/// Three positions rather than a boolean, because "degrade this broadcast" and "end
-/// this broadcast" are not the same decision and should not share a switch — the
-/// same reasoning that separates `fleet.mode` from `proxy_viewers`, and metering from
-/// billing.
+/// `Observe` records and applies nothing; `Degrade` applies the credit rules. `Full`
+/// once also ended broadcasts; it is now the same as `Degrade` and stays only so a
+/// stored value still parses. No mode ends a stream for balance reasons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LadderMode {
@@ -184,11 +183,10 @@ impl LadderMode {
     /// The harshest rung this mode lets the ladder **apply** when it has decided on
     /// `target`.
     ///
-    /// A cap, not a veto. The first version was a yes/no "may this rung be applied",
-    /// so in degrade mode a broadcast at zero balance — targeted for
-    /// `end_with_slate`, which degrade may not do — had NOTHING applied: not the
-    /// recording stop, not the drain, both of which degrade exists to allow. Capping
-    /// applies everything up to the mode's limit and withholds only what is beyond it.
+    /// A cap, not a veto: a target beyond the mode's limit still has everything up to
+    /// the limit applied, and only what is beyond it is withheld. (The first version
+    /// was a yes/no "may this rung be applied", which applied nothing at all to a
+    /// target beyond the limit.)
     ///
     /// The cap is a severity bound, so any rung later added harsher than
     /// `DrainToOrigin` is refused by construction rather than by someone remembering

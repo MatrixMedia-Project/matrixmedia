@@ -1828,10 +1828,10 @@ impl Config {
         }
 
         // An unrecognised ladder mode holds `observe`, the position that changes
-        // nothing — the same shape as MM_FLEET_MODE falling back to `frozen`. The
-        // failure directions here are wildly asymmetric: observing when you meant to
-        // degrade costs nothing you cannot recover, and ending broadcasts because a
-        // typo parsed as `full` is unrecoverable for everyone watching.
+        // nothing — the same shape as MM_FLEET_MODE falling back to `frozen`. Observing
+        // when you meant to degrade costs nothing you cannot recover; a typo must not
+        // switch on notices, refused streams and stopped relay delivery. (No position
+        // ends a stream for balance reasons.)
         if let Ok(v) = std::env::var("MM_LADDER_MODE") {
             match crate::fleet::ladder::LadderMode::parse(&v) {
                 Some(mode) => {
@@ -2078,17 +2078,16 @@ pub struct FleetConfig {
     #[serde(default = "default_rating_batch")]
     pub rating_batch: i64,
 
-    /// How much of the demotion ladder may act: `observe`, `degrade` or `full`.
+    /// How far the low-balance ladder acts on the credit rules: `observe`, `degrade`
+    /// or `full`.
     ///
-    /// **Default `observe`**, which evaluates and records and changes nothing. That
-    /// is not timidity: with no rate card and no funded wallets every broadcast
-    /// computes a zero balance, which is the ladder's `end_with_slate` — so an
-    /// actuator switched on by a deploy would end every live broadcast on the
-    /// platform. Observe-only is also how the placeholder watermarks (§17.7) get set
-    /// from real broadcasts instead of from first principles.
-    ///
-    /// `degrade` and `full` are separate positions because degrading a broadcast and
-    /// ending one are not the same decision.
+    /// **Default `observe`**: accounts are charged if billing is on and the ladder's
+    /// decisions are recorded, but nobody is notified, refused or moved, and anything
+    /// applied earlier is lifted. `degrade` puts the credit rules in force: notices,
+    /// no new stream below zero, and relay delivery stopped for a stream at the end of
+    /// its allowance once that was announced. `full` is the same as `degrade`, kept so
+    /// a stored value still loads. No position ends a stream or stops a recording for
+    /// balance reasons.
     #[serde(default)]
     pub ladder_mode: crate::fleet::ladder::LadderMode,
 

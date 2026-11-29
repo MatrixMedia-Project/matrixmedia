@@ -394,9 +394,7 @@ pub static EGRESS_METERED_BYTES: LazyLock<IntCounterVec> = LazyLock::new(|| {
 ///
 /// `which="target"` is what the ladder decided; `which="applied"` is what was done.
 /// In the default observe-only mode every applied count is `healthy` and the target
-/// counts are a **forecast** — what the ladder would have done. That is the point —
-/// the watermarks are placeholders pending an owner decision (§17.7), and this gauge
-/// against real broadcasts is the evidence for setting them.
+/// counts are a **forecast** — what the credit rules would have done.
 pub static BROADCAST_DEMOTION: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     IntGaugeVec::new(
         opts!(
@@ -411,9 +409,9 @@ pub static BROADCAST_DEMOTION: LazyLock<IntGaugeVec> = LazyLock::new(|| {
 /// Statements of reasons that were issued for an applied restriction and never
 /// delivered to the broadcaster (CR-604).
 ///
-/// A compliance debt, not a performance metric. The delivery channel is not built, so
-/// this number only goes up once anything is actuated — which is exactly why it is
-/// counted rather than assumed away.
+/// A compliance debt, not a performance metric: a restriction imposed without the
+/// credit notice that announces it having been delivered first. Lifts are always
+/// delivered, so they never count here.
 pub static DEMOTION_STATEMENTS_UNDELIVERED: LazyLock<prometheus::IntGauge> =
     LazyLock::new(|| {
         prometheus::IntGauge::new(

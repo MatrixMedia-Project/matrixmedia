@@ -59,8 +59,9 @@ pub struct DemotionEvent {
     pub from_step: String,
     pub to_step: String,
     pub statement: String,
-    /// When the statement reached the broadcaster, if it already has: for an applied
-    /// change, the credit notice delivered before the restriction is that statement.
+    /// When the statement reached the broadcaster, if it already has. For a restriction
+    /// imposed, the credit notice delivered before it is that statement; a restriction
+    /// lifted needs no notice first and is stamped when written.
     pub delivered_at: Option<DateTime<Utc>>,
 }
 
@@ -233,9 +234,10 @@ impl PgLadderDb {
 
     /// Statements of reasons nobody has delivered yet (CR-604).
     ///
-    /// Only `applied` rows: a decision is internal and is never sent. An applied row
-    /// counts as delivered when the credit notice announcing it was delivered first;
-    /// this keeps the rest a **number** rather than an assumption.
+    /// Only `applied` rows: a decision is internal and is never sent. A restriction
+    /// counts as delivered when the credit notice announcing it was delivered first,
+    /// and a lift always does; what is left is a restriction imposed without a notice,
+    /// kept a **number** rather than an assumption.
     pub async fn undelivered_statements(&self) -> Result<i64, LadderDbError> {
         sqlx::query_scalar(
             "SELECT count(*) FROM mm_demotion_events

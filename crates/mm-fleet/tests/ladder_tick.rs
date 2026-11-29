@@ -401,6 +401,7 @@ pg_test!(with_billing_off_nothing_is_evaluated_and_an_applied_stop_is_lifted, po
     assert_eq!(st.len(), 1);
     assert_eq!((st[0].1.as_str(), st[0].2.as_str()), ("drain_to_origin", "healthy"));
     assert!(st[0].3.contains("have been lifted"), "{}", st[0].3);
+    assert!(st[0].4.is_some(), "a lift is stamped delivered");
 });
 
 // ── Who is judged ────────────────────────────────────────────────────────────
@@ -537,6 +538,10 @@ pg_test!(a_message_that_cannot_be_delivered_stops_nothing, pool, {
         assert_eq!(r.waiting_for_notice, vec!["b1".to_string()]);
     }
     assert!(h.messages().is_empty());
+    let imposed = statements(&pool, "b1").await;
+    assert_eq!(imposed.len(), 1);
+    assert_eq!(imposed[0].2, "stop_provisioning");
+    assert_eq!(imposed[0].4, None, "imposed while its notice was undelivered: not delivered");
 
     h.notifier.failing.store(false, Ordering::SeqCst);
     let t1 = t0 + minutes(30);
@@ -676,6 +681,13 @@ pg_test!(a_top_up_lifts_the_stop_after_the_dwell_and_says_so_once, pool, {
     h.tick(&degrade(), t0 + minutes(3)).await;
     assert!(h.calls().contains(&"resume_relays:b1".to_string()), "{:?}", h.calls());
     assert_eq!(applied_rung(&pool, "b1").await, "healthy");
+    let lift = statements(&pool, "b1").await.pop().expect("the lift's statement");
+    assert_eq!((lift.1.as_str(), lift.2.as_str()), ("drain_to_origin", "healthy"));
+    assert_eq!(
+        lift.4,
+        Some(t0 + minutes(3)),
+        "a lift needs no notice first and is stamped delivered, even with every notice closed"
+    );
     assert_eq!(h.messages_containing("have been lifted"), 1, "{:?}", h.messages());
     assert_eq!(h.messages().len(), 1, "{:?}", h.messages());
 });

@@ -9,9 +9,13 @@
 //! The loop applies an effect and *then* records that it did. A crash between the two
 //! leaves the effect applied and unrecorded, and the next pass re-derives the same
 //! rung and applies it again. That is the safe order only because re-applying is
-//! harmless: finalising a finalised recording is a no-op on 404, the drain only sets
-//! a marker that is kept once set (and resuming only clears it), and ending an ended
-//! stream is caught before anything is written.
+//! harmless: the drain only sets a marker that is kept once set, and resuming only
+//! clears it.
+//!
+//! The loop never stops a recording or ends a stream for balance reasons, so it never
+//! calls `stop_recording` or `end_with_slate`. Both stay implemented (and idempotent:
+//! finalising a finalised recording is a no-op on 404, and ending an ended stream is
+//! caught before anything is written) until the rungs that used them are removed.
 
 use async_trait::async_trait;
 use mm_core::types::StreamId;
@@ -96,7 +100,8 @@ impl LadderActuator for StateLadderActuator {
         }
     }
 
-    /// End the broadcast, telling viewers why.
+    /// End the broadcast, telling viewers why. **Never called by the ladder loop**: a
+    /// live stream is never ended for balance reasons. Kept until the rung is removed.
     ///
     /// The statement rides on the terminal state event as `reason`, which clients
     /// that understand it can render instead of a black screen — the difference

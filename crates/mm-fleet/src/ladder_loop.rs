@@ -175,11 +175,12 @@ pub struct LadderReport {
 /// produces one — CR-604 has no exceptions, and a `match` with a missing arm is how
 /// an exception gets created by accident.
 ///
-/// `balance_minor` is the account's position, `projected_minor` its burn per hour.
-pub fn statement_for(step: DemotionStep, balance_minor: i64, projected_minor: i64) -> String {
+/// `balance_minor` is the account's position, `burn_minor_per_hour` what its streams
+/// cost per hour at the current rate.
+pub fn statement_for(step: DemotionStep, balance_minor: i64, burn_minor_per_hour: i64) -> String {
     let money = format!(
-        "Your balance is {balance_minor} and the cost projected for the rest of this \
-         broadcast is {projected_minor} (in minor currency units)."
+        "Your balance is {balance_minor} and your streams currently cost about \
+         {burn_minor_per_hour} an hour (in minor currency units)."
     );
     let action = match step {
         DemotionStep::Healthy => {
@@ -410,9 +411,11 @@ async fn evaluate_one(
         report.waiting_for_notice.push(id.clone());
     }
 
-    // The credit notice delivered first is the statement of reasons for what is
-    // applied now.
-    let delivered_at = host.notice_delivered.then_some(now);
+    // Imposing a restriction: the credit notice delivered first is its statement of
+    // reasons, so the event counts as delivered only when this tick's notice pass
+    // reports a delivered notice and no failure. Lifting one needs no prior notice and
+    // is always stamped delivered (see below).
+    let imposed_delivered_at = host.notice_delivered.then_some(now);
     let mut applied = applied_before;
     let mut events = Vec::new();
 
@@ -448,7 +451,7 @@ async fn evaluate_one(
                 } else {
                     statement_for(reached, position, burn)
                 },
-                delivered_at,
+                delivered_at: imposed_delivered_at,
             });
         }
         if let Some(e) = failure {
@@ -472,7 +475,9 @@ async fn evaluate_one(
                     from_step: applied_before.as_str().to_string(),
                     to_step: want.as_str().to_string(),
                     statement: statement_for(want, position, burn),
-                    delivered_at,
+                    // A lift needs no notice before it: the undelivered-statements gauge
+                    // is for restrictions imposed without one.
+                    delivered_at: Some(now),
                 });
             }
             Err(e) => report
@@ -496,6 +501,7 @@ async fn evaluate_one(
         target_changed: transition.moved,
         milder_streak: transition.milder_streak as i32,
         balance_minor: position,
+        // The column keeps its V037 name; it now holds the account's burn per hour.
         projected_cost_minor: burn,
         events,
     };
@@ -569,12 +575,14 @@ async fn lift_everything(
                     kind: EventKind::Applied,
                     from_step: applied_before.as_str().to_string(),
                     to_step: healthy.as_str().to_string(),
+                    // `projected_cost_minor` holds the burn per hour last recorded.
                     statement: statement_for(
                         healthy,
                         state.balance_minor,
                         state.projected_cost_minor,
                     ),
-                    delivered_at: None,
+                    // A lift: always stamped delivered, as in `evaluate_one`.
+                    delivered_at: Some(now),
                 }],
             };
             match ctx.db.record(&evaluation, now).await {
@@ -757,8 +765,8 @@ mod tests {
     /// balance sentence.
     #[test]
     fn the_live_rungs_say_the_agreed_texts() {
-        let money = "Your balance is -200 and the cost projected for the rest of this \
-                     broadcast is 1200 (in minor currency units).";
+        let money = "Your balance is -200 and your streams currently cost about 1200 an \
+                     hour (in minor currency units).";
         assert_eq!(
             statement_for(DemotionStep::Healthy, -200, 1200),
             format!(

@@ -52,6 +52,10 @@ pub trait LadderActuator: Send + Sync {
     /// A reconnect today, not FR-502's make-before-break — see the module docs.
     async fn drain_to_origin(&self, broadcast_id: &str) -> Result<(), String>;
 
+    /// Undo [`Self::drain_to_origin`]: the broadcast may use relays again, in the media
+    /// path state it started in.
+    async fn resume_relays(&self, broadcast_id: &str) -> Result<(), String>;
+
     /// End the broadcast, showing viewers the statement rather than a black screen.
     async fn end_with_slate(&self, broadcast_id: &str, statement: &str) -> Result<(), String>;
 }
@@ -80,6 +84,13 @@ impl LadderActuator for RecordingActuator {
             .lock()
             .unwrap()
             .push(format!("drain_to_origin:{broadcast_id}"));
+        Ok(())
+    }
+    async fn resume_relays(&self, broadcast_id: &str) -> Result<(), String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("resume_relays:{broadcast_id}"));
         Ok(())
     }
     async fn end_with_slate(&self, broadcast_id: &str, _statement: &str) -> Result<(), String> {
@@ -577,6 +588,10 @@ mod tests {
         }
         async fn drain_to_origin(&self, _: &str) -> Result<(), String> {
             Err("not implemented".into())
+        }
+        async fn resume_relays(&self, b: &str) -> Result<(), String> {
+            self.0.lock().unwrap().push(format!("resume_relays:{b}"));
+            Ok(())
         }
         async fn end_with_slate(&self, b: &str, _: &str) -> Result<(), String> {
             self.0.lock().unwrap().push(format!("end_with_slate:{b}"));

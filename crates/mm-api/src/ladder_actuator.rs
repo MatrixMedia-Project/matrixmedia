@@ -9,8 +9,8 @@
 //! The loop applies an effect and *then* records that it did. A crash between the two
 //! leaves the effect applied and unrecorded, and the next pass re-derives the same
 //! rung and applies it again. That is the safe order only because re-applying is
-//! harmless: finalising a finalised recording is a no-op on 404, the drain changes
-//! nothing (it succeeds only when there is nothing to move), and ending an ended
+//! harmless: finalising a finalised recording is a no-op on 404, the drain only sets
+//! a marker that is kept once set (and resuming only clears it), and ending an ended
 //! stream is caught before anything is written.
 
 use async_trait::async_trait;
@@ -49,27 +49,29 @@ impl LadderActuator for StateLadderActuator {
         Ok(())
     }
 
-    /// Move this broadcast's viewers off its fan-out nodes and back to the origin.
+    /// Move this broadcast's viewers off relays and back to the core (the owner's rule for
+    /// a streamer at the end of their allowance: delivery through rented nodes stops for
+    /// THIS stream, which continues from the core; it is not ended).
     ///
-    /// ⚠️ **Not implemented when there is anything to drain, and it says so.**
+    /// It marks the stream (`mm_streams.relays_stopped_at`, [`drain_relays`]); from then on
+    /// the pool sync drops every feed row of the stream, even with viewers connected, which
+    /// removes its source on each relay; the relay's switch hangs up on its viewers, and
+    /// their re-offers are placed on the core (`switch_proxy::place_viewer`). A reconnect,
+    /// not FR-502's make-before-break.
     ///
-    /// Nothing in the system can tell a connected viewer to move. FR-502's
-    /// make-before-break migration is client work, gated on Android, iOS and web all
-    /// shipping it (FR-509). The first version of this method called
-    /// `SwitchPool::evict` and reported success — but `evict` was written for a node
-    /// that is already DEAD: it forgets the node and its viewer bindings and leaves
-    /// re-placing them to the caller. On a live node that moves nobody. The viewers
-    /// keep watching from it, it drops out of the egress meter's poll list (so its
-    /// delivery goes unbilled), and ad affinity starts reporting them as unplaced.
+    /// Done only when no relay carries the stream any more (no feed row left) and no
+    /// per-broadcast `bc-{id}-` fan-out node serves it ([`drain_verdict`]: nothing moves a
+    /// viewer off one of those). Until then it fails, the ladder records the rung as not
+    /// applied and retries on its next tick, by when the pool sync has normally released
+    /// the relays. Idempotent: the marker keeps the time of the first stop.
     ///
-    /// So: with no fan-out nodes for this broadcast — every broadcast on the default,
-    /// origin-only fleet — every viewer is already on the origin and this succeeds.
-    /// With fan-out nodes it **fails**, the ladder records the rung as not applied and
-    /// retries every tick, and the failure is logged. A visible gap, instead of a
-    /// false success that costs money.
-    ///
-    /// It never destroys anything either way (§17.4 invariant 1).
+    /// With no Postgres pool there is no marker and no relay tree: only the per-broadcast
+    /// check runs, as before. It never destroys anything either way (§17.4 invariant 1),
+    /// and never removes the stream's source on the core.
     async fn drain_to_origin(&self, broadcast_id: &str) -> Result<(), String> {
+        if let Some(pg) = self.state.pg_pool.as_ref() {
+            drain_relays(pg, broadcast_id, chrono::Utc::now()).await?;
+        }
         let Some(pool) = self.state.switch_pool.as_ref() else {
             return Ok(());
         };
@@ -83,6 +85,15 @@ impl LadderActuator for StateLadderActuator {
             .filter(|n| n.id.as_str().starts_with(&prefix))
             .count();
         drain_verdict(serving)
+    }
+
+    /// Clear the marker [`Self::drain_to_origin`] set: the stream may use relays again, in
+    /// the state it started in. With no Postgres pool there is nothing to clear.
+    async fn resume_relays(&self, broadcast_id: &str) -> Result<(), String> {
+        match self.state.pg_pool.as_ref() {
+            Some(pg) => resume_relays_of(pg, broadcast_id).await,
+            None => Ok(()),
+        }
     }
 
     /// End the broadcast, telling viewers why.
@@ -201,6 +212,45 @@ pub async fn recording_refusal(pool: Option<&sqlx::PgPool>, broadcast_id: &str) 
 /// allowed (the mild direction — the ladder re-derives the true rung each tick).
 pub fn recording_blocked_at(applied: Option<DemotionStep>) -> bool {
     applied.is_some_and(|step| !step.allows_recording())
+}
+
+/// The database half of [`StateLadderActuator::drain_to_origin`]: mark the stream's relays
+/// as stopped (kept if already set), then succeed only when no relay carries it any more.
+/// Separate so it is testable without a full `SharedState`.
+pub async fn drain_relays(
+    pool: &sqlx::PgPool,
+    stream_id: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), String> {
+    let marked = mm_fleet::relay_stop::stop_relays(pool, stream_id, now)
+        .await
+        .map_err(|e| format!("marking the stream's relays as stopped failed: {e}"))?;
+    if marked {
+        tracing::warn!(
+            broadcast_id = %stream_id,
+            "ladder: relay delivery stopped for this broadcast; it continues from the core"
+        );
+    }
+    let feeding = mm_fleet::relay_stop::relays_feeding(pool, stream_id)
+        .await
+        .map_err(|e| format!("counting the relays that carry the stream failed: {e}"))?;
+    if feeding > 0 {
+        return Err(format!(
+            "{feeding} relay(s) still carry this stream; they are released on the next pool sync"
+        ));
+    }
+    Ok(())
+}
+
+/// The database half of [`StateLadderActuator::resume_relays`]: clear the marker.
+pub async fn resume_relays_of(pool: &sqlx::PgPool, stream_id: &str) -> Result<(), String> {
+    let cleared = mm_fleet::relay_stop::allow_relays(pool, stream_id)
+        .await
+        .map_err(|e| format!("allowing the stream's relays again failed: {e}"))?;
+    if cleared {
+        tracing::info!(broadcast_id = %stream_id, "ladder: relay delivery allowed again");
+    }
+    Ok(())
 }
 
 /// Whether a drain can succeed, given how many fan-out nodes serve the broadcast.

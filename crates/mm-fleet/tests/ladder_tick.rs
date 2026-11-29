@@ -134,6 +134,9 @@ impl LadderActuator for BrokenActuator {
     async fn drain_to_origin(&self, _: &str) -> Result<(), String> {
         Err("the switch is unreachable".into())
     }
+    async fn resume_relays(&self, _: &str) -> Result<(), String> {
+        Err("the database is unreachable".into())
+    }
     async fn end_with_slate(&self, _: &str, _: &str) -> Result<(), String> {
         Err("the homeserver is unreachable".into())
     }
@@ -750,6 +753,10 @@ impl LadderActuator for DrainNotImplemented {
     async fn drain_to_origin(&self, b: &str) -> Result<(), String> {
         self.0.lock().unwrap().push(format!("drain_to_origin:{b}"));
         Err("draining live viewers is not implemented".into())
+    }
+    async fn resume_relays(&self, b: &str) -> Result<(), String> {
+        self.0.lock().unwrap().push(format!("resume_relays:{b}"));
+        Ok(())
     }
     async fn end_with_slate(&self, b: &str, _: &str) -> Result<(), String> {
         self.0.lock().unwrap().push(format!("end_with_slate:{b}"));

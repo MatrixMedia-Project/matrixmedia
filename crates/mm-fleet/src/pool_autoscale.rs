@@ -107,7 +107,7 @@ pub async fn tick(
 
 /// The viewer counts the pool is sized from: those of the live broadcasts whose stored media
 /// path state is `relay_after_threshold` (a stored `relay_entry` is served as that, see
-/// [`effective`]). A stream that started under `core` never sends a viewer to a relay, so it
+/// [`effective`]; a stream whose relays are stopped reads as `core` in `stored`). A stream that started under `core` never sends a viewer to a relay, so it
 /// must not order one; a live broadcast with no stored state (no stream row) counts for
 /// nothing either. Pure: `stored` is [`live_media_paths`]'s answer.
 pub fn relay_stream_viewers(
@@ -124,15 +124,27 @@ pub fn relay_stream_viewers(
         .collect()
 }
 
-/// The stored media path state of every active stream. An unreadable value reads as `core`.
+/// The media path state every active stream is served in: its stored state, except that a
+/// stream whose relays are stopped ([`crate::relay_stop`]) reads as `core`. That alone takes
+/// it out of the pool's demand ([`relay_stream_viewers`]) and out of the streams relays may
+/// join. The stored value is not changed. An unreadable value reads as `core`.
 pub async fn live_media_paths(pool: &PgPool) -> Result<HashMap<String, MediaPath>, sqlx::Error> {
-    let rows: Vec<(String, String)> =
-        sqlx::query_as("SELECT id, media_path FROM mm_streams WHERE status = 'active'")
-            .fetch_all(pool)
-            .await?;
+    let rows: Vec<(String, String, bool)> = sqlx::query_as(
+        "SELECT id, media_path, relays_stopped_at IS NOT NULL
+           FROM mm_streams WHERE status = 'active'",
+    )
+    .fetch_all(pool)
+    .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, path)| (id, MediaPath::parse(&path).unwrap_or(MediaPath::Core)))
+        .map(|(id, path, relays_stopped)| {
+            let path = if relays_stopped {
+                MediaPath::Core
+            } else {
+                MediaPath::parse(&path).unwrap_or(MediaPath::Core)
+            };
+            (id, path)
+        })
         .collect())
 }
 

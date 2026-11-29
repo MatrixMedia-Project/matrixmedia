@@ -53,6 +53,7 @@ pub mod providers_db;
 pub mod rating;
 pub mod redact;
 pub mod relay_rank;
+pub mod relay_stop;
 pub mod rent;
 pub mod requests_db;
 pub mod roles;

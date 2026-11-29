@@ -479,6 +479,94 @@ async fn the_credits_route_answers_only_when_the_rules_are_in_force() {
     assert!(carol.notice.is_none(), "Carol has no notice, and never Alice's");
 }
 
+// Final fix wave F3. Notice passes run only for hosts with a live stream, so after a
+// top-up while not live the stored notice stays open; the route must not repeat it.
+#[tokio::test]
+async fn the_credits_route_leaves_out_a_notice_that_no_longer_applies() {
+    use mm_api::credit_gate::credits_for;
+    use mm_core::fleet::ladder::LadderMode;
+
+    let Some((pool, _guard)) = fresh_credits().await else {
+        return;
+    };
+    sqlx::query(
+        "INSERT INTO mm_rate_card (version, currency, unit, price_minor) VALUES (1, 'eur', 'egress_gb', 150)",
+    )
+    .execute(&pool)
+    .await
+    .expect("price");
+    // Alice owes 300 with nothing deposited: position -300, past the allowance of 0.
+    account(&pool, ALICE, 0, 2000).await;
+    notice_row(
+        &pool,
+        ALICE,
+        "allowance_ended",
+        "Your balance has reached the end of its allowance.",
+        Some("2026-11-28T10:00:00Z"),
+        None,
+    )
+    .await;
+    let degrade = credits_config(true, LadderMode::Degrade);
+    let now = chrono::Utc::now();
+
+    // Still at the end of the allowance: the notice is reported.
+    let before = credits_for(Some(&pool), &degrade, ALICE, now).await;
+    assert_eq!(before.standing.as_deref(), Some("allowance_ended"));
+    assert_eq!(
+        before.notice.as_ref().map(|n| n.kind.as_str()),
+        Some("allowance_ended"),
+        "{before:?}"
+    );
+
+    // A top-up of 1000 while she is not live: position 700, the row still open.
+    mm_db::wallet_db::PgWalletDb::new(pool.clone())
+        .deposit(ALICE, "eur", 1000, "top-up-alice")
+        .await
+        .expect("top-up");
+    let after = credits_for(Some(&pool), &degrade, ALICE, now).await;
+    assert_eq!(after.balance_minor, Some(700));
+    assert_eq!(after.can_go_live, Some(true));
+    assert!(after.notice.is_none(), "a notice that no longer applies: {after:?}");
+    assert!(serde_json::to_value(&after).unwrap().get("notice").is_none());
+}
+
+// A stored kind this version cannot parse is never reported.
+#[tokio::test]
+async fn the_credits_route_leaves_out_a_notice_of_an_unknown_kind() {
+    use mm_api::credit_gate::credits_for;
+    use mm_core::fleet::ladder::LadderMode;
+
+    let Some((pool, _guard)) = fresh_credits().await else {
+        return;
+    };
+    sqlx::query(
+        "INSERT INTO mm_rate_card (version, currency, unit, price_minor) VALUES (1, 'eur', 'egress_gb', 150)",
+    )
+    .execute(&pool)
+    .await
+    .expect("price");
+    account(&pool, ALICE, 0, 2000).await;
+    notice_row(
+        &pool,
+        ALICE,
+        "a_kind_from_the_future",
+        "Something this version does not know.",
+        Some("2026-11-28T10:00:00Z"),
+        None,
+    )
+    .await;
+
+    let a = credits_for(
+        Some(&pool),
+        &credits_config(true, LadderMode::Degrade),
+        ALICE,
+        chrono::Utc::now(),
+    )
+    .await;
+    assert!(a.enforced);
+    assert!(a.notice.is_none(), "{a:?}");
+}
+
 #[tokio::test]
 async fn a_homeserver_that_refuses_the_room_is_an_error_and_stores_nothing() {
     let Some(h) = fresh().await else { return };

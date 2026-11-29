@@ -16,8 +16,8 @@
 use chrono::{DateTime, Utc};
 use mm_core::config::Config;
 use mm_core::fleet::credit::{
-    floor_minor, may_start_stream, may_use_relays_at_start, minutes_until, standing, Account,
-    CreditSettings, Standing,
+    floor_minor, may_start_stream, may_use_relays_at_start, minutes_until, notice_clears,
+    standing, Account, CreditSettings, NoticeKind, Standing,
 };
 use mm_core::fleet::ladder::LadderMode;
 use mm_fleet::credit_source::{AccountQuote, CreditSource, PgCreditSource};
@@ -176,6 +176,11 @@ pub fn credits_answer(
 /// read or priced (logged once, without the balance). The same on/off rule as
 /// [`start_decision_with`], except that this route never reads anything in `Observe`.
 /// A notice that cannot be read is logged and left out; the numbers still answer.
+///
+/// The stored notice is left out too when it no longer applies to the current quote
+/// (its kind clears, as the notice pass would judge it) or its kind does not parse:
+/// notice passes run only for hosts with a live stream, so after a top-up while not
+/// live the row stays open until the next stream.
 pub async fn credits_for(
     pool: Option<&PgPool>,
     cfg: &Config,
@@ -203,8 +208,9 @@ pub async fn credits_for(
             return not_enforced();
         }
     };
+    let settings = cfg.fleet.credit_settings();
     let notice = match newest_delivered_notice(pool, user_id).await {
-        Ok(n) => n,
+        Ok(n) => n.filter(|n| notice_still_applies(&n.kind, &quote, &settings)),
         Err(e) => {
             tracing::warn!(
                 user_id = %user_id,
@@ -214,7 +220,15 @@ pub async fn credits_for(
             None
         }
     };
-    credits_answer(&quote, &cfg.fleet.credit_settings(), notice)
+    credits_answer(&quote, &settings, notice)
+}
+
+/// Does a stored notice of `kind` still hold for `quote`? No for a kind that clears
+/// now, and no for a kind this version does not know.
+fn notice_still_applies(kind: &str, quote: &AccountQuote, settings: &CreditSettings) -> bool {
+    NoticeKind::parse(kind).is_some_and(|k| {
+        !notice_clears(&k, &quote.account, settings, quote.burn_minor_per_hour)
+    })
 }
 
 #[cfg(test)]

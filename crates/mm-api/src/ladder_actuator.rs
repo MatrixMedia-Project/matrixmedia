@@ -32,8 +32,8 @@ impl StateLadderActuator {
 
 #[async_trait]
 impl LadderActuator for StateLadderActuator {
-    /// Stop recording, which is the first thing to go on the way down: §17.2's one
-    /// charge that keeps accruing after the broadcast ends.
+    /// Stop recording. Not called by the ladder loop: a recording is never stopped for
+    /// balance reasons.
     async fn stop_recording(&self, broadcast_id: &str) -> Result<(), String> {
         // `true`: a LiveKit recording egress has to be stopped at the SFU, or the row
         // says `ready` while the egress keeps recording and uploading.
@@ -177,19 +177,12 @@ balance does not cover the projected cost of the rest of it. Adding funds lifts 
 /// May a recording start on this broadcast right now? `None` if it may, otherwise
 /// the message to refuse it with.
 ///
-/// Reads the **applied** rung, not the target. Applied is what is in force, which is
-/// what makes the gate follow the ladder's mode for free: in `observe` nothing is ever
-/// applied, so nothing is ever refused.
-///
-/// Without this, stopping a recording on `reduce_quality` lasted until the host
-/// pressed record again — a single tap, and the charge the rung exists to stop was
-/// back.
+/// Reads the **applied** rung, not the target. A recording is never refused for
+/// balance reasons, so no rung at which the programme continues refuses one; in
+/// practice this refuses nothing.
 ///
 /// **Fails open.** If the rung cannot be read, the recording is allowed and the
-/// failure logged. Refusing on a database hiccup would block every recording on the
-/// platform to protect against a cost measured in cents per gigabyte-month — and the
-/// ladder's per-tick enforcement stops any recording that gets through while a
-/// broadcast is demoted, so an open door here is closed again within a tick.
+/// failure logged.
 pub async fn recording_refusal(pool: Option<&sqlx::PgPool>, broadcast_id: &str) -> Option<String> {
     let pool = pool?;
     match mm_db::ladder_db::PgLadderDb::new(pool.clone()).state(broadcast_id).await {
@@ -273,20 +266,18 @@ pub fn drain_verdict(fanout_nodes_serving: usize) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// Exactly the rungs whose effect is "recording stops" refuse a new one — no
-    /// milder rung, and nothing when no rung is recorded.
+    /// A recording is never refused for balance reasons: no rung at which the
+    /// programme continues refuses one, and nothing is refused with no rung recorded.
     #[test]
-    fn recording_is_refused_exactly_where_the_ladder_stops_it() {
+    fn no_live_rung_refuses_a_recording() {
         assert!(!recording_blocked_at(None), "no rung recorded: allowed");
         for step in DemotionStep::ALL {
-            assert_eq!(
-                recording_blocked_at(Some(step)),
-                !step.allows_recording(),
-                "{step}"
-            );
+            if step.programme_continues() {
+                assert!(!recording_blocked_at(Some(step)), "{step} refuses a recording");
+            }
         }
-        assert!(!recording_blocked_at(Some(DemotionStep::StopProvisioning)));
-        assert!(recording_blocked_at(Some(DemotionStep::ReduceQuality)));
+        assert!(!recording_blocked_at(Some(DemotionStep::ReduceQuality)));
+        assert!(!recording_blocked_at(Some(DemotionStep::DrainToOrigin)));
     }
 
     #[test]

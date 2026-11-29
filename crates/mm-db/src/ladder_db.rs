@@ -19,6 +19,11 @@ pub struct DemotionState {
     pub applied_step: String,
     pub entered_at: DateTime<Utc>,
     pub milder_streak: i32,
+    /// The figures of the last evaluation: the account's position and its burn per
+    /// hour. Kept so a tick that does not price anyone (billing off) can still write
+    /// a statement and a row with true numbers.
+    pub balance_minor: i64,
+    pub projected_cost_minor: i64,
 }
 
 /// A live broadcast the ladder should evaluate.
@@ -54,6 +59,9 @@ pub struct DemotionEvent {
     pub from_step: String,
     pub to_step: String,
     pub statement: String,
+    /// When the statement reached the broadcaster, if it already has: for an applied
+    /// change, the credit notice delivered before the restriction is that statement.
+    pub delivered_at: Option<DateTime<Utc>>,
 }
 
 /// Everything one evaluation of one broadcast writes.
@@ -119,7 +127,8 @@ impl PgLadderDb {
 
     pub async fn state(&self, broadcast_id: &str) -> Result<Option<DemotionState>, LadderDbError> {
         sqlx::query_as::<_, DemotionState>(
-            "SELECT broadcast_id, target_step, applied_step, entered_at, milder_streak
+            "SELECT broadcast_id, target_step, applied_step, entered_at, milder_streak,
+                    balance_minor, projected_cost_minor
                FROM mm_broadcast_demotion
               WHERE broadcast_id = $1",
         )
@@ -172,8 +181,8 @@ impl PgLadderDb {
             sqlx::query(
                 "INSERT INTO mm_demotion_events
                      (broadcast_id, user_id, from_step, to_step, balance_minor,
-                      projected_cost_minor, statement, kind, occurred_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                      projected_cost_minor, statement, kind, occurred_at, delivered_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
             )
             .bind(&e.broadcast_id)
             .bind(&e.user_id)
@@ -184,6 +193,7 @@ impl PgLadderDb {
             .bind(&ev.statement)
             .bind(ev.kind.as_str())
             .bind(now)
+            .bind(ev.delivered_at)
             .execute(&mut *tx)
             .await
             .map_err(db)?;
@@ -223,9 +233,9 @@ impl PgLadderDb {
 
     /// Statements of reasons nobody has delivered yet (CR-604).
     ///
-    /// Only `applied` rows: a decision is internal and is never sent. The delivery
-    /// channel is not built; this exists so that gap is a **number** rather than an
-    /// assumption.
+    /// Only `applied` rows: a decision is internal and is never sent. An applied row
+    /// counts as delivered when the credit notice announcing it was delivered first;
+    /// this keeps the rest a **number** rather than an assumption.
     pub async fn undelivered_statements(&self) -> Result<i64, LadderDbError> {
         sqlx::query_scalar(
             "SELECT count(*) FROM mm_demotion_events

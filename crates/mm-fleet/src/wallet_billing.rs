@@ -125,10 +125,10 @@ impl WalletBillingSource {
 ///
 /// Split out because the two callers need different rules. The planner must refuse a
 /// card with no `node_minute` price: it projects fan-out nodes, and a zero projection
-/// authorises an empty wallet to provision. The ladder must not: on the origin-only
-/// fleet (`frozen`, the default) a broadcast runs no nodes, and an egress-only card
-/// prices everything it actually uses. The ladder's own rule — every unit IN USE must
-/// have a price — lives in [`project_run_cost_minor`].
+/// authorises an empty wallet to provision. The account quote must not: on the
+/// origin-only fleet (`frozen`, the default) a broadcast runs no nodes, and an
+/// egress-only card prices everything it actually uses. The account quote's own rule — every unit IN USE
+/// must have a price — lives in [`crate::credit_source`].
 pub async fn read_rate_card(pool: &PgPool, currency: &str) -> Result<RateCard, String> {
     let rows: Vec<(i32, String, i64)> = sqlx::query_as(
         "SELECT version, unit, price_minor

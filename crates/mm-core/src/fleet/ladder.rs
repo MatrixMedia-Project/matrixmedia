@@ -18,14 +18,17 @@
 //! asserted here as a property of *every* variant, so a future step cannot quietly
 //! acquire the power.
 //!
-//! ## What is deliberately not decided here
+//! ## What picks the rung
 //!
-//! The watermarks are **placeholders**. Where "low" sits is a commercial judgement
-//! about how much warning a paying broadcaster is owed, not something to derive from
-//! first principles, and [`LadderPolicy::PLACEHOLDER_NOTE`] says so at the point
-//! someone would otherwise assume the numbers were researched.
+//! The credit rules ([`crate::fleet::credit`]): an account's [`Standing`] maps to one
+//! rung through [`step_for`]. A live stream is never ended and a recording is never
+//! stopped for balance reasons, so the rules only ever produce `Healthy`,
+//! `StopProvisioning` and `DrainToOrigin`. The other rungs stay in the enum (and in the
+//! database CHECK) so rows written under the earlier rule still parse.
 
 use serde::{Deserialize, Serialize};
+
+use crate::fleet::credit::Standing;
 
 /// Where a broadcast sits on the ladder. Ordered: `Healthy` is best.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -33,20 +36,20 @@ use serde::{Deserialize, Serialize};
 pub enum DemotionStep {
     /// Normal operation. No viewer impact.
     Healthy,
-    /// Below projected cost to scheduled end: warn the broadcaster and stop
-    /// provisioning new capacity. **No viewer impact** — this is the step that
-    /// buys time, and the one the planner's balance gate already implements.
+    /// The account is below zero, inside its allowance: no new stream and no new
+    /// capacity. **No viewer impact** — this stream carries on unchanged.
     StopProvisioning,
-    /// Drop the HLS ladder to a single rendition and stop recording. Quality only.
+    /// No longer entered, and has no effect: the earlier rule dropped quality and
+    /// stopped recording here. Kept so rows written under that rule parse.
     ReduceQuality,
-    /// Drain tier-2 nodes and migrate viewers back to the tier-1 origin. A brief
-    /// renegotiation each. **Drain, never destroy.**
+    /// Relay delivery stops for this stream and viewers move back to the core. A
+    /// brief reconnect each. **Drain, never destroy.**
     DrainToOrigin,
-    /// The programme ends, and viewers get a slate explaining why rather than a
-    /// black screen. A graceful stop.
+    /// The programme ends with a slate. Nothing produces it any more: a live stream
+    /// is never ended for balance reasons.
     EndWithSlate,
-    /// The broadcast has already ended and the balance carries a debit. Nothing to
-    /// demote; this is a collections state, not an operational one.
+    /// The broadcast has already ended and the balance carries a debit. Nothing
+    /// produces it any more either.
     Overrun,
 }
 
@@ -71,10 +74,10 @@ impl DemotionStep {
         matches!(self, DemotionStep::Healthy | DemotionStep::StopProvisioning)
     }
 
-    /// May a recording be written? Recording is the one charge that keeps accruing
-    /// after the broadcast ends (§17.2), so it stops early.
+    /// May a recording be written? Yes at every rung at which the programme
+    /// continues: a recording is never stopped or refused for balance reasons.
     pub fn allows_recording(self) -> bool {
-        matches!(self, DemotionStep::Healthy | DemotionStep::StopProvisioning)
+        self.programme_continues()
     }
 
     /// Must viewers on fan-out nodes be moved back to the origin?
@@ -146,15 +149,17 @@ impl std::fmt::Display for DemotionStep {
 pub enum LadderMode {
     /// **Default.** Evaluate, record, and change nothing.
     ///
-    /// Only *decision* rows are written, and the applied rung stays `healthy`, so the
-    /// history reads as "this is what would have happened" and never as a log of
-    /// restrictions that were applied.
+    /// Only *decision* rows are written for what the rules decide, and the applied
+    /// rung is brought back to `healthy` (lifting anything applied earlier), so the
+    /// history reads as "this is what would have happened". No notice is sent.
     #[default]
     Observe,
-    /// Apply everything up to and including draining viewers back to the origin.
-    /// Never ends a broadcast.
+    /// Apply the credit rules: stop provisioning, and stop relay delivery for a
+    /// stream at the end of its allowance once that was announced. Never ends a
+    /// broadcast.
     Degrade,
-    /// Also end a broadcast with a slate when the balance is gone.
+    /// The same as `Degrade`: a stream is never ended for balance reasons. Kept as a
+    /// position so existing configuration still parses.
     Full,
 }
 
@@ -185,14 +190,14 @@ impl LadderMode {
     /// recording stop, not the drain, both of which degrade exists to allow. Capping
     /// applies everything up to the mode's limit and withholds only what is beyond it.
     ///
-    /// Degrade's cap is a severity bound, so any rung later added harsher than
+    /// The cap is a severity bound, so any rung later added harsher than
     /// `DrainToOrigin` is refused by construction rather than by someone remembering
-    /// to add it to a list.
+    /// to add it to a list. `Full` has the same cap as `Degrade`: no mode ends a
+    /// stream for balance reasons.
     pub fn cap(self, target: DemotionStep) -> DemotionStep {
         match self {
             Self::Observe => DemotionStep::Healthy,
-            Self::Degrade => target.min(DemotionStep::DrainToOrigin),
-            Self::Full => target,
+            Self::Degrade | Self::Full => target.min(DemotionStep::DrainToOrigin),
         }
     }
 }
@@ -203,101 +208,41 @@ impl std::fmt::Display for LadderMode {
     }
 }
 
-/// Where the rungs sit, as fractions of the cost still to come.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// How the ladder moves between rungs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LadderPolicy {
-    /// Below this fraction of the remaining projected cost, quality drops.
-    pub reduce_quality_below: f64,
-    /// Below this fraction, viewers are drained back to the origin.
-    pub drain_below: f64,
     /// How many consecutive evaluations wanting a **milder** rung are *waited out*
     /// before the broadcast climbs back. The climb happens on the evaluation after
     /// them: with 3, the fourth agreeing evaluation moves.
     ///
-    /// Recovery is deliberately slower than demotion. Demoting late costs money that
-    /// is actively being spent; recovering early costs a viewer a rung that flips
-    /// back and forth, and FR-311's whole point is that one degradation beats an
-    /// oscillating one. `0` recovers immediately and is what a test uses to isolate
-    /// the rest of the logic.
+    /// Recovery is deliberately slower than demotion. Recovering early costs a viewer
+    /// a rung that flips back and forth, and FR-311's whole point is that one
+    /// degradation beats an oscillating one. `0` recovers immediately and is what a
+    /// test uses to isolate the rest of the logic.
     pub recover_after_evaluations: u32,
 }
 
-impl LadderPolicy {
-    /// ⚠️ The numbers below are **not** derived from anything. How much warning a
-    /// paying broadcaster is owed before their stream visibly degrades is a
-    /// commercial judgement, and the right answer probably differs by tier. Treat
-    /// them as a shape to argue with, not a result.
-    pub const PLACEHOLDER_NOTE: &'static str =
-        "watermarks are placeholders pending an owner decision (design §17.7)";
-
-    pub fn placeholder() -> Self {
+impl Default for LadderPolicy {
+    fn default() -> Self {
         Self {
-            reduce_quality_below: 0.5,
-            drain_below: 0.2,
-            // Three agreeing evaluations are waited out, and the FOURTH moves — so
-            // at the default one-minute cadence a broadcaster who tops up is back to
-            // full quality about four minutes later. (An earlier version of this
-            // comment said three, and the tests said four; the tests were right.)
+            // Three agreeing evaluations are waited out, and the FOURTH moves — so at
+            // the default one-minute cadence a streamer who tops up has the stop lifted
+            // about four minutes later.
             recover_after_evaluations: 3,
         }
     }
 }
 
-impl Default for LadderPolicy {
-    fn default() -> Self {
-        Self::placeholder()
-    }
-}
-
-/// What the ladder knows. Clock-free and I/O-free, like the planner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LadderObservation {
-    pub balance_minor: i64,
-    /// Cost still to come, to the scheduled end.
-    ///
-    /// §17.4 invariant 2: this must be recomputed **continuously**, not at start —
-    /// audience growth changes the burn rate mid-broadcast, so a figure computed
-    /// once is wrong by exactly the amount that matters.
-    pub projected_cost_remaining_minor: i64,
-    /// Is the programme still on air? Distinguishes "stop it gracefully" from
-    /// "it already stopped and the balance is negative".
-    pub programme_is_live: bool,
-}
-
-/// Which rung this broadcast is on.
+/// The rung an account's standing calls for.
 ///
-/// Reads top-down, and the order of the checks is the semantics:
-///
-/// 1. A **non-positive balance** ends the programme, or is an overrun if it already
-///    ended. Checked first because no coverage ratio can rescue it.
-/// 2. **Zero remaining cost** with money left is healthy — the broadcast is about to
-///    end anyway and there is nothing left to fail to afford. Checked before the
-///    division, which is also why there is no division by zero.
-/// 3. Otherwise the coverage ratio picks the rung.
-pub fn demotion_step(obs: &LadderObservation, policy: &LadderPolicy) -> DemotionStep {
-    if obs.balance_minor <= 0 {
-        return if obs.programme_is_live {
-            DemotionStep::EndWithSlate
-        } else {
-            DemotionStep::Overrun
-        };
-    }
-
-    // A broadcast with nothing left to spend on cannot be short of money for it.
-    if obs.projected_cost_remaining_minor <= 0 {
-        return DemotionStep::Healthy;
-    }
-
-    let coverage = obs.balance_minor as f64 / obs.projected_cost_remaining_minor as f64;
-
-    if coverage >= 1.0 {
-        DemotionStep::Healthy
-    } else if coverage >= policy.reduce_quality_below {
-        DemotionStep::StopProvisioning
-    } else if coverage >= policy.drain_below {
-        DemotionStep::ReduceQuality
-    } else {
-        DemotionStep::DrainToOrigin
+/// `InAllowance` stops provisioning and nothing else; `AllowanceEnded` stops relay
+/// delivery (once announced, which the loop checks). No standing ends a stream or
+/// stops a recording.
+pub fn step_for(standing: Standing) -> DemotionStep {
+    match standing {
+        Standing::Served => DemotionStep::Healthy,
+        Standing::InAllowance => DemotionStep::StopProvisioning,
+        Standing::AllowanceEnded => DemotionStep::DrainToOrigin,
     }
 }
 
@@ -394,14 +339,6 @@ pub fn next_step(
 mod tests {
     use super::*;
 
-    fn obs(balance: i64, projected: i64) -> LadderObservation {
-        LadderObservation {
-            balance_minor: balance,
-            projected_cost_remaining_minor: projected,
-            programme_is_live: true,
-        }
-    }
-
     // ── The invariant that outranks the others ───────────────────────────────
 
     /// Design §17.4 invariant 1: never destroy a node with viewers on it to save
@@ -420,132 +357,6 @@ mod tests {
         }
     }
 
-    /// The ladder must be monotonic: less money can never produce a *milder* step.
-    /// A non-monotonic ladder would oscillate — degrade, recover, degrade — which is
-    /// worse for a viewer than simply degrading once.
-    #[test]
-    fn a_smaller_balance_never_yields_a_milder_step() {
-        let policy = LadderPolicy::placeholder();
-        let mut previous = DemotionStep::Healthy;
-        for balance in (0..=2000).rev().step_by(10) {
-            let step = demotion_step(&obs(balance, 1000), &policy);
-            assert!(
-                step >= previous,
-                "balance {balance} gave {step}, milder than {previous} at a higher balance"
-            );
-            previous = step;
-        }
-    }
-
-    // ── The rungs ────────────────────────────────────────────────────────────
-
-    #[test]
-    fn full_coverage_is_healthy() {
-        let p = LadderPolicy::placeholder();
-        assert_eq!(demotion_step(&obs(1000, 1000), &p), DemotionStep::Healthy);
-        assert_eq!(demotion_step(&obs(5000, 1000), &p), DemotionStep::Healthy);
-    }
-
-    /// The step that buys time and costs the viewer nothing — and the one the
-    /// planner's balance gate already implements.
-    #[test]
-    fn just_short_of_full_coverage_only_stops_provisioning() {
-        let p = LadderPolicy::placeholder();
-        let step = demotion_step(&obs(999, 1000), &p);
-        assert_eq!(step, DemotionStep::StopProvisioning);
-        assert!(!step.allows_provisioning(), "that is the point of the step");
-        assert!(
-            step.allows_full_quality_ladder() && step.allows_recording(),
-            "no viewer-visible change yet: this rung exists to buy time"
-        );
-    }
-
-    #[test]
-    fn half_coverage_reduces_quality_and_stops_recording() {
-        let p = LadderPolicy::placeholder();
-        let step = demotion_step(&obs(499, 1000), &p);
-        assert_eq!(step, DemotionStep::ReduceQuality);
-        assert!(!step.allows_full_quality_ladder());
-        assert!(
-            !step.allows_recording(),
-            "recording is the one charge that keeps accruing after the broadcast \
-             ends, so it stops before anything a viewer suffers"
-        );
-        assert!(!step.drains_fanout(), "quality first, movement later");
-        assert!(step.programme_continues());
-    }
-
-    #[test]
-    fn very_low_coverage_drains_viewers_to_the_origin() {
-        let p = LadderPolicy::placeholder();
-        let step = demotion_step(&obs(199, 1000), &p);
-        assert_eq!(step, DemotionStep::DrainToOrigin);
-        assert!(step.drains_fanout());
-        assert!(step.programme_continues(), "draining is not ending");
-        assert!(!step.destroys_nodes());
-    }
-
-    /// Zero is a graceful stop with a slate, not a black screen (§7.1).
-    #[test]
-    fn a_zero_balance_ends_the_programme_with_a_slate() {
-        let p = LadderPolicy::placeholder();
-        let step = demotion_step(&obs(0, 1000), &p);
-        assert_eq!(step, DemotionStep::EndWithSlate);
-        assert!(!step.programme_continues());
-        assert!(
-            step.drains_fanout(),
-            "the viewers still have to come off the fan-out nodes, gracefully"
-        );
-    }
-
-    /// A negative balance on a broadcast that already ended is a collections state,
-    /// not an operational one — there is nothing left to demote.
-    #[test]
-    fn a_negative_balance_after_the_broadcast_ended_is_an_overrun() {
-        let p = LadderPolicy::placeholder();
-        let ended = LadderObservation {
-            balance_minor: -250,
-            projected_cost_remaining_minor: 0,
-            programme_is_live: false,
-        };
-        assert_eq!(demotion_step(&ended, &p), DemotionStep::Overrun);
-    }
-
-    /// The same negative balance while still on air must END the programme rather
-    /// than sit in a collections state, or a broadcast would keep spending against a
-    /// debit nobody authorised.
-    #[test]
-    fn a_negative_balance_while_live_ends_the_programme() {
-        let p = LadderPolicy::placeholder();
-        let live = LadderObservation {
-            balance_minor: -250,
-            projected_cost_remaining_minor: 500,
-            programme_is_live: true,
-        };
-        assert_eq!(demotion_step(&live, &p), DemotionStep::EndWithSlate);
-    }
-
-    // ── Edges ────────────────────────────────────────────────────────────────
-
-    /// Checked before the division, which is why there is no division by zero — and
-    /// it is also the right answer: a broadcast with nothing left to spend on cannot
-    /// be short of money for it.
-    #[test]
-    fn nothing_left_to_spend_is_healthy_not_a_division_by_zero() {
-        let p = LadderPolicy::placeholder();
-        assert_eq!(demotion_step(&obs(1, 0), &p), DemotionStep::Healthy);
-        assert_eq!(demotion_step(&obs(1, -5), &p), DemotionStep::Healthy);
-    }
-
-    /// A zero balance with nothing left to spend still ends the programme: the
-    /// non-positive check comes first, because no coverage ratio can rescue a wallet
-    /// with nothing in it.
-    #[test]
-    fn a_zero_balance_ends_even_with_no_projected_cost() {
-        let p = LadderPolicy::placeholder();
-        assert_eq!(demotion_step(&obs(0, 0), &p), DemotionStep::EndWithSlate);
-    }
-
     // ── Hysteresis ───────────────────────────────────────────────────────────
 
     /// Demotion is immediate. A rung of delay is a rung's worth of money, and unlike
@@ -553,7 +364,7 @@ mod tests {
     /// is falling, and it stops at the bottom.
     #[test]
     fn a_harsher_rung_is_entered_without_waiting() {
-        let p = LadderPolicy::placeholder();
+        let p = LadderPolicy::default();
         let t = next_step(
             DemotionStep::Healthy,
             DemotionStep::DrainToOrigin,
@@ -571,7 +382,7 @@ mod tests {
     /// which FR-311 identifies as worse than degrading once and staying degraded.
     #[test]
     fn a_milder_rung_waits_for_the_dwell_before_it_is_entered() {
-        let p = LadderPolicy::placeholder(); // recover_after_evaluations = 3
+        let p = LadderPolicy::default(); // recover_after_evaluations = 3
         let mut step = DemotionStep::ReduceQuality;
         let mut streak = 0;
 
@@ -599,7 +410,7 @@ mod tests {
     /// milder half alone and recovers on a balance that never actually held.
     #[test]
     fn a_harsher_evaluation_resets_a_part_built_recovery() {
-        let p = LadderPolicy::placeholder();
+        let p = LadderPolicy::default();
         let t = next_step(DemotionStep::ReduceQuality, DemotionStep::Healthy, 2, false, &p);
         assert_eq!(t.milder_streak, 3, "two agreeing evaluations, plus this one");
 
@@ -617,7 +428,7 @@ mod tests {
     /// recovery — it is the status quo — so it clears the count too.
     #[test]
     fn an_unchanged_rung_clears_the_recovery_count() {
-        let p = LadderPolicy::placeholder();
+        let p = LadderPolicy::default();
         let t = next_step(DemotionStep::ReduceQuality, DemotionStep::ReduceQuality, 2, false, &p);
         assert!(!t.moved);
         assert_eq!(t.milder_streak, 0);
@@ -630,7 +441,6 @@ mod tests {
     fn recovery_jumps_to_the_computed_rung_rather_than_climbing() {
         let p = LadderPolicy {
             recover_after_evaluations: 0,
-            ..LadderPolicy::placeholder()
         };
         let t = next_step(DemotionStep::DrainToOrigin, DemotionStep::Healthy, 0, false, &p);
         assert!(t.moved);
@@ -647,7 +457,6 @@ mod tests {
     fn a_terminal_rung_never_gets_milder_however_much_is_paid() {
         let p = LadderPolicy {
             recover_after_evaluations: 0,
-            ..LadderPolicy::placeholder()
         };
         for terminal in [DemotionStep::EndWithSlate, DemotionStep::Overrun] {
             for computed in [DemotionStep::Healthy, DemotionStep::ReduceQuality] {
@@ -665,7 +474,6 @@ mod tests {
     fn a_withheld_terminal_rung_recovers_when_the_programme_never_ended() {
         let p = LadderPolicy {
             recover_after_evaluations: 0,
-            ..LadderPolicy::placeholder()
         };
         let t = next_step(DemotionStep::EndWithSlate, DemotionStep::Healthy, 0, false, &p);
         assert!(t.moved);
@@ -678,9 +486,8 @@ mod tests {
             assert_eq!(
                 LadderMode::Observe.cap(step),
                 DemotionStep::Healthy,
-                "the DEFAULT mode would apply {step} — on a platform with no rate card \
-                 every broadcast computes a zero balance, so this would end every live \
-                 broadcast on its first tick"
+                "the DEFAULT mode would apply {step}; observe records decisions and \
+                 changes nothing"
             );
         }
     }
@@ -703,13 +510,6 @@ mod tests {
     }
 
     #[test]
-    fn full_applies_the_target_as_decided() {
-        for step in DemotionStep::ALL {
-            assert_eq!(LadderMode::Full.cap(step), step);
-        }
-    }
-
-    #[test]
     fn the_mode_parses_and_rejects_a_typo() {
         assert_eq!(LadderMode::parse("OBSERVE"), Some(LadderMode::Observe));
         assert_eq!(LadderMode::parse(" degrade "), Some(LadderMode::Degrade));
@@ -723,84 +523,41 @@ mod tests {
     /// that transition must be allowed or the collections state is never reached.
     #[test]
     fn end_with_slate_still_progresses_to_overrun() {
-        let p = LadderPolicy::placeholder();
+        let p = LadderPolicy::default();
         let t = next_step(DemotionStep::EndWithSlate, DemotionStep::Overrun, 0, true, &p);
         assert!(t.moved);
         assert_eq!(t.step, DemotionStep::Overrun);
     }
 
-    /// The planner has its own balance gate (FR-308) and the ladder has
-    /// `allows_provisioning()`. Two sources of truth for "may this broadcast grow?"
-    /// is how they drift, so this pins that they agree — by calling the **real**
-    /// planner over a range of inputs, not by restating its condition here, which
-    /// would just be a second copy to drift from.
-    ///
-    /// It has already earned its keep: it found that with a balance and a projection
-    /// both at zero the planner **authorised provisioning** for a payer with nothing
-    /// (FR-308b's zero-quote hazard, reachable through a rate card that omits
-    /// `node_minute`). The planner gained an explicit `<= 0` arm as a result.
     #[test]
-    fn the_ladder_and_the_planners_balance_gate_never_disagree() {
-        use crate::fleet::planner::{plan, FleetObservation, FleetPolicy};
-
-        let policy = LadderPolicy::placeholder();
-        let fleet_policy = FleetPolicy::conservative("eu-ams", "small");
-
-        for balance in [-100i64, 0, 1, 499, 500, 999, 1000, 1001, 5000] {
-            for projected in [0i64, 1, 500, 1000, 5000] {
-                let step = demotion_step(
-                    &LadderObservation {
-                        balance_minor: balance,
-                        projected_cost_remaining_minor: projected,
-                        programme_is_live: true,
-                    },
-                    &policy,
-                );
-
-                // Enough viewers that the planner WOULD provision if the gates let it,
-                // starting from no nodes — so anything it returns is new capacity.
-                let obs = FleetObservation {
-                    broadcast_id: "b1".into(),
-                    programme_is_live: true,
-                    transcode: crate::fleet::transcode::TranscodeOptIn::default(),
-                    viewers_projected: 5_000,
-                    available_balance_minor: balance,
-                    projected_cost_minor: projected,
-                    transcode_supply_ready: true,
-                    nodes: Vec::new(),
-                    // An unpriced GPU: no transcoder, so anything planned is fan-out
-                    // and only the balance gate decides.
-                    funding: crate::fleet::funding::FundingDecision::None(
-                        crate::fleet::funding::NotFunded::NoGpuPrice,
-                    ),
-                };
-                let planner_provisions = !plan(&obs, &fleet_policy).is_empty();
-
-                assert_eq!(
-                    step.allows_provisioning(),
-                    planner_provisions,
-                    "balance {balance} / projected {projected}: the ladder says \
-                     provisioning is {} but the planner {}",
-                    if step.allows_provisioning() { "allowed" } else { "denied" },
-                    if planner_provisions { "provisions" } else { "does not" }
-                );
-            }
+    fn full_is_degrade_a_stream_is_never_ended() {
+        assert_eq!(LadderMode::Full.cap(DemotionStep::EndWithSlate), DemotionStep::DrainToOrigin);
+        for step in DemotionStep::ALL {
+            assert_eq!(LadderMode::Full.cap(step), LadderMode::Degrade.cap(step), "{step}");
+            assert!(LadderMode::Full.cap(step).programme_continues(), "{step}");
         }
     }
 
-    /// The watermarks are placeholders and the type says so. This asserts the note
-    /// exists, because the numbers will otherwise be read as researched.
     #[test]
-    fn the_watermarks_are_labelled_as_placeholders() {
-        assert!(LadderPolicy::PLACEHOLDER_NOTE.contains("placeholder"));
-        assert!(
-            LadderPolicy::PLACEHOLDER_NOTE.contains("owner"),
-            "and it must say whose decision it is"
-        );
+    fn every_live_rung_allows_recording() {
+        for step in DemotionStep::ALL {
+            if step.programme_continues() {
+                assert!(step.allows_recording(), "{step} stops or refuses a recording");
+            }
+        }
+        assert!(DemotionStep::ReduceQuality.allows_recording());
+        assert!(DemotionStep::DrainToOrigin.allows_recording());
     }
 
-    /// Ordering is load-bearing — `a_smaller_balance_never_yields_a_milder_step`
-    /// compares variants directly — so the declaration order is the severity order.
+    #[test]
+    fn the_standing_picks_the_rung() {
+        assert_eq!(step_for(Standing::Served), DemotionStep::Healthy);
+        assert_eq!(step_for(Standing::InAllowance), DemotionStep::StopProvisioning);
+        assert_eq!(step_for(Standing::AllowanceEnded), DemotionStep::DrainToOrigin);
+    }
+
+    /// Ordering is load-bearing — `next_step`, `LadderMode::cap` and the loop compare
+    /// variants directly — so the declaration order is the severity order.
     #[test]
     fn the_variants_are_declared_in_severity_order() {
         let mut sorted = DemotionStep::ALL;
@@ -808,8 +565,8 @@ mod tests {
         assert_eq!(
             sorted,
             DemotionStep::ALL,
-            "the enum's declaration order IS its severity order, and the monotonicity \
-             test depends on it"
+            "the enum's declaration order IS its severity order, and the hysteresis and \
+             the mode cap depend on it"
         );
     }
 }

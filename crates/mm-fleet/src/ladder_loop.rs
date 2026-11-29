@@ -1,55 +1,68 @@
-//! Acting on the demotion ladder (WS-D, design §17.4).
+//! The low-balance ladder (WS-D, design §17.4; media path module 2).
 //!
-//! `mm-core::fleet::ladder` decides which rung a broadcast is on. Until now nothing
-//! read that decision. This evaluates every live broadcast on a timer, remembers the
-//! rung, writes the statement of reasons CR-604 requires, and — depending on the
-//! mode — actually does something about it.
+//! Once a tick this evaluates every live stream against its host's prepaid account,
+//! remembers the rung, writes the statement of reasons CR-604 requires, and —
+//! depending on the mode — applies it.
 //!
-//! ## 🔴 Why the default mode does nothing
+//! ## The policy
 //!
-//! Consider what this loop computes on the platform as it stands today: there is no
-//! rate card, no broadcaster has a funded wallet, and `available_balance` is
-//! therefore zero for everyone. A zero balance is the ladder's `EndWithSlate`. An
-//! actuator that shipped switched on would **terminate every live broadcast on the
-//! platform** on its first tick.
+//! - A live stream is **never ended** for balance reasons, and a recording is never
+//!   stopped or refused for balance reasons.
+//! - An account's standing comes from the credit rules ([`mm_core::fleet::credit`]),
+//!   fed by one quote per account per tick ([`CreditSource`]); the standing picks the
+//!   rung ([`step_for`]).
+//! - Warnings go out once per threshold through [`notice_pass`], once per account per
+//!   tick, before any of its streams is evaluated.
+//! - Relay delivery for a stream is stopped only when its host's account is at the end
+//!   of its allowance **and** a notice announcing the stop was delivered **and** the
+//!   notice lead time has passed since. Until then the stream waits
+//!   ([`LadderReport::waiting_for_notice`]).
+//! - With billing off nobody is judged, and whatever was applied earlier is lifted.
+//! - A host with no account is left alone, silently. An account that cannot be priced
+//!   is skipped, never demoted.
 //!
-//! So [`LadderMode`] has three positions, not two, and the default acts on nothing.
-//! Observe-only is not a placeholder either: the watermarks are explicitly
-//! placeholders pending an owner decision (§17.7), and a log of what the ladder
-//! *would* have done to real broadcasts is exactly the evidence needed to set them.
+//! ## What each rung does
 //!
-//! ## What is actually actuated, and what only pretends to be
-//!
-//! | Rung | Today |
+//! | Rung | Effect |
 //! |---|---|
-//! | `StopProvisioning` | Real, and already enforced — the planner's balance gate reaches the same verdict from the same numbers (there is a test in `mm-core` pinning that they never disagree) |
-//! | `ReduceQuality` | Recording stops: real. Dropping the HLS ladder to one rendition: **there is no transcode ladder yet** (WS-G), so there is nothing to drop |
-//! | `DrainToOrigin` | Real, but it is a **reconnect**, not make-before-break. FR-502's seamless migration is client work gated on all three platforms shipping it (FR-509). A reconnect is within NFR-807's budget and is vastly better than the alternative, which is ending the broadcast |
-//! | `EndWithSlate` | Real, and behind its own mode. This is the single most destructive action in the system |
-//! | `Overrun` | Nothing to do. A collections state, not an operational one |
+//! | `StopProvisioning` | No new stream, no added capacity: enforced at the go-live gate and by the planner's balance gate. This stream carries on unchanged |
+//! | `ReduceQuality` | None. No longer entered; kept so rows written under the earlier rule parse |
+//! | `DrainToOrigin` | Relay delivery stops for this stream (`drain_to_origin`) and it continues from the core; viewers on relays reconnect. Undone by `resume_relays` |
+//! | `EndWithSlate`, `Overrun` | Nothing reaches them: no standing maps to them and every mode caps at `DrainToOrigin` |
+//!
+//! ## Observe
+//!
+//! The default [`LadderMode`] records what the rules decide and applies nothing: no
+//! notice is sent, nothing is refused or moved, and anything applied earlier is
+//! lifted.
+
+use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
-use mm_core::fleet::ladder::{demotion_step, next_step, DemotionStep, LadderObservation, LadderPolicy};
+use mm_core::fleet::credit::{relays_may_stop, standing, CreditSettings};
+use mm_core::fleet::ladder::{next_step, step_for, DemotionStep, LadderPolicy};
 /// Defined in `mm-core` beside [`DemotionStep`] so configuration and this loop share
 /// one type. There used to be a mirror of it in `config.rs` with a comment claiming a
 /// test kept the two in step; no such test existed. One type needs no such test.
 pub use mm_core::fleet::ladder::LadderMode;
-use mm_db::ladder_db::{DemotionEvent, Evaluation, EventKind, PgLadderDb};
+use mm_db::ladder_db::{DemotionEvent, Evaluation, EventKind, LiveBroadcast, PgLadderDb};
+use sqlx::PgPool;
 
-use crate::runner::BillingSource;
+use crate::credit_notices::{notice_pass, CreditNotifier};
+use crate::credit_source::{AccountQuote, CreditSource};
 
 /// The side effects a rung can have. Behind a trait so this crate does not depend on
 /// the API layer, and so a test can assert what was asked for without a switch, an
 /// SFU or a Matrix homeserver.
 #[async_trait::async_trait]
 pub trait LadderActuator: Send + Sync {
-    /// Stop an in-progress recording. Recording is the one charge that keeps
-    /// accruing after the broadcast ends (§17.2), so it is the first thing to go.
+    /// Stop an in-progress recording. **Not called by the loop**: a recording is never
+    /// stopped for balance reasons.
     async fn stop_recording(&self, broadcast_id: &str) -> Result<(), String>;
 
-    /// Move this broadcast's viewers off fan-out nodes and back to the origin.
+    /// Stop relay delivery for this broadcast; it continues from the core.
     ///
-    /// A reconnect today, not FR-502's make-before-break — see the module docs.
+    /// A reconnect for viewers on relays, not FR-502's make-before-break.
     async fn drain_to_origin(&self, broadcast_id: &str) -> Result<(), String>;
 
     /// Undo [`Self::drain_to_origin`]: the broadcast may use relays again, in the media
@@ -57,14 +70,16 @@ pub trait LadderActuator: Send + Sync {
     async fn resume_relays(&self, broadcast_id: &str) -> Result<(), String>;
 
     /// End the broadcast, showing viewers the statement rather than a black screen.
+    /// Nothing in the loop reaches it: a live stream is never ended for balance
+    /// reasons.
     async fn end_with_slate(&self, broadcast_id: &str, statement: &str) -> Result<(), String>;
 }
 
 /// Records what it was asked to do and does none of it.
 ///
-/// Used for `LadderMode::Observe` and by tests. It is a real implementation rather
-/// than an `Option<&dyn LadderActuator>` so that "the mode forbade it" and "there is
-/// no actuator wired" cannot be confused at the call site.
+/// Used by tests. It is a real implementation rather than an
+/// `Option<&dyn LadderActuator>` so that "the mode forbade it" and "there is no
+/// actuator wired" cannot be confused at the call site.
 #[derive(Debug, Default)]
 pub struct RecordingActuator {
     pub calls: std::sync::Mutex<Vec<String>>,
@@ -102,9 +117,32 @@ impl LadderActuator for RecordingActuator {
     }
 }
 
+/// What a tick works with.
+pub struct LadderContext<'a> {
+    pub db: &'a PgLadderDb,
+    /// Where the credit notices are kept (`mm_credit_notices`).
+    pub notices: &'a PgPool,
+    pub credits: &'a dyn CreditSource,
+    pub actuator: &'a dyn LadderActuator,
+    pub notifier: &'a dyn CreditNotifier,
+}
+
+/// The settings a tick runs under. Built every tick, so the credit settings are the
+/// live ones.
+#[derive(Debug, Clone)]
+pub struct LadderRules {
+    pub billing_enabled: bool,
+    pub mode: LadderMode,
+    pub settings: CreditSettings,
+    pub policy: LadderPolicy,
+    /// Live broadcasts read per page.
+    pub page_size: i64,
+}
+
 /// What one pass of the ladder did.
 #[derive(Debug, Default)]
 pub struct LadderReport {
+    /// Live broadcasts met in a tick with billing on (whatever became of them).
     pub evaluated: usize,
     /// Broadcasts whose TARGET rung changed, as `(broadcast, from, to)`.
     pub moved: Vec<(String, DemotionStep, DemotionStep)>,
@@ -112,11 +150,20 @@ pub struct LadderReport {
     /// lifted — as `(broadcast, from, to)`.
     pub applied: Vec<(String, DemotionStep, DemotionStep)>,
     /// Broadcasts targeted for a rung the mode will not apply, with the target.
-    /// Reported every tick they remain so, not only when they arrive: a broadcast
-    /// running with no funds behind it is a standing condition, not an event.
+    /// Reported every tick they remain so, not only when they arrive.
     pub withheld: Vec<(String, DemotionStep)>,
-    /// Broadcasts skipped because they could not be priced, with why.
+    /// Broadcasts skipped because their host's account could not be priced, with why.
     pub unpriceable: Vec<(String, String)>,
+    /// Live broadcasts whose host has no account: left alone.
+    pub not_on_credits: usize,
+    /// Credit notices sent, as `(user, kind key)`.
+    pub notices_sent: Vec<(String, String)>,
+    /// Credit notices that could not be sent, or a notice pass that failed, as
+    /// `(user, why)`. Nothing such a notice would announce is applied meanwhile.
+    pub notice_failures: Vec<(String, String)>,
+    /// Broadcasts whose relay delivery is due to stop but waits for the notice
+    /// announcing it to be delivered and the lead to pass.
+    pub waiting_for_notice: Vec<String>,
     /// Actuations that were attempted and failed. The applied rung does not move,
     /// so the next tick tries again.
     pub actuation_failures: Vec<(String, String)>,
@@ -127,6 +174,8 @@ pub struct LadderReport {
 /// Written here rather than at the point of each actuation so that every rung
 /// produces one — CR-604 has no exceptions, and a `match` with a missing arm is how
 /// an exception gets created by accident.
+///
+/// `balance_minor` is the account's position, `projected_minor` its burn per hour.
 pub fn statement_for(step: DemotionStep, balance_minor: i64, projected_minor: i64) -> String {
     let money = format!(
         "Your balance is {balance_minor} and the cost projected for the rest of this \
@@ -134,24 +183,23 @@ pub fn statement_for(step: DemotionStep, balance_minor: i64, projected_minor: i6
     );
     let action = match step {
         DemotionStep::Healthy => {
-            "Your balance covers the projected cost, and the restrictions on this \
-             broadcast have been lifted. If recording was stopped, it does not restart \
-             on its own: start it again to resume recording."
+            "Your balance covers your streams again, and the restrictions on this stream \
+             have been lifted."
         }
         DemotionStep::StopProvisioning => {
-            "No additional streaming capacity will be added for this broadcast. \
-             Nothing changes for viewers who are already watching. Adding funds \
+            "Your balance is at or below zero. This stream carries on. You cannot start \
+             a new stream until the balance is back to zero or above. Adding credits \
              restores normal service."
         }
         DemotionStep::ReduceQuality => {
-            "Recording has been stopped and streaming quality has been reduced for \
-             this broadcast. Viewers can still watch. Adding funds restores normal \
-             service."
+            "This stream carries on unchanged, and no additional streaming capacity is \
+             added for it. Adding credits restores normal service."
         }
         DemotionStep::DrainToOrigin => {
-            "Viewers are being moved back to the main server, which may briefly \
-             interrupt their playback and may reduce capacity for large audiences. \
-             The broadcast continues. Adding funds restores normal service."
+            "Your balance has reached the end of its allowance. Delivery through relay \
+             servers has stopped for this stream and it continues from the main server; \
+             viewers on relay servers reconnect, which may interrupt their playback for \
+             a moment. The stream is not ended. Adding credits restores normal service."
         }
         DemotionStep::EndWithSlate => {
             "This broadcast has been ended because the balance available for it has \
@@ -166,31 +214,51 @@ pub fn statement_for(step: DemotionStep, balance_minor: i64, projected_minor: i6
     format!("{action} {money}")
 }
 
-/// Evaluate every live broadcast and act according to `mode`.
+/// What one tick knows about a host, settled the first time the host is met.
+enum HostVerdict {
+    /// No account: left alone.
+    NotOnCredits,
+    /// The account could not be priced: its streams are skipped.
+    Unpriceable(String),
+    Priced(PricedHost),
+}
+
+struct PricedHost {
+    quote: AccountQuote,
+    /// Seconds since the stop of relay delivery was announced in a delivered notice;
+    /// `None` when it was not (in observe mode, or when the notice pass failed, too).
+    secs_since_the_stop_was_announced: Option<u64>,
+    /// The notice pass reports a delivered open notice and no failure, so a
+    /// restriction applied now has had its statement of reasons delivered first.
+    notice_delivered: bool,
+}
+
+/// Evaluate every live broadcast and act according to `rules`.
 ///
 /// Every live broadcast, every tick: the list is walked in pages of `page_size`
-/// rather than truncated to one page, or broadcasts past the first page would never
-/// be evaluated at all.
+/// rather than truncated to one page. A host is quoted, and has its notice pass, once
+/// per tick however many live streams it has and on however many pages they fall.
 ///
 /// One broadcast's failure never stops the others: a quote that cannot be obtained,
 /// a database error on one row, or an actuator that refuses are all per-broadcast
-/// outcomes. Aborting the pass would let one broken broadcast freeze the ladder for
-/// every other, which on the way down is the expensive direction.
+/// outcomes.
 pub async fn ladder_tick(
-    db: &PgLadderDb,
-    billing: &dyn BillingSource,
-    actuator: &dyn LadderActuator,
-    mode: LadderMode,
-    policy: &LadderPolicy,
-    page_size: i64,
+    ctx: &LadderContext<'_>,
+    rules: &LadderRules,
     now: DateTime<Utc>,
 ) -> Result<LadderReport, String> {
     let mut report = LadderReport::default();
-    let mut after: Option<String> = None;
+    if !rules.billing_enabled {
+        lift_everything(ctx, rules.page_size, &mut report, now).await?;
+        return Ok(report);
+    }
 
+    let mut hosts: HashMap<String, HostVerdict> = HashMap::new();
+    let mut after: Option<String> = None;
     loop {
-        let page = db
-            .live_broadcasts_after(after.as_deref(), page_size.max(1))
+        let page = ctx
+            .db
+            .live_broadcasts_after(after.as_deref(), rules.page_size.max(1))
             .await
             .map_err(|e| format!("listing live broadcasts failed: {e}"))?;
         let Some(last) = page.last() else { break };
@@ -198,43 +266,98 @@ pub async fn ladder_tick(
 
         for bc in page {
             report.evaluated += 1;
-            evaluate_one(db, billing, actuator, mode, policy, &bc, now, &mut report).await;
+            if !hosts.contains_key(&bc.user_id) {
+                let verdict = assess_host(ctx, rules, &bc.user_id, now, &mut report).await;
+                hosts.insert(bc.user_id.clone(), verdict);
+            }
+            match &hosts[&bc.user_id] {
+                HostVerdict::NotOnCredits => report.not_on_credits += 1,
+                HostVerdict::Unpriceable(why) => {
+                    report.unpriceable.push((bc.broadcast_id.clone(), why.clone()));
+                }
+                HostVerdict::Priced(host) => {
+                    evaluate_one(ctx, rules, host, &bc, now, &mut report).await;
+                }
+            }
         }
     }
 
     Ok(report)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn evaluate_one(
-    db: &PgLadderDb,
-    billing: &dyn BillingSource,
-    actuator: &dyn LadderActuator,
-    mode: LadderMode,
-    policy: &LadderPolicy,
-    bc: &mm_db::ladder_db::LiveBroadcast,
+/// Quote the host and, unless in observe mode, run its notice pass.
+async fn assess_host(
+    ctx: &LadderContext<'_>,
+    rules: &LadderRules,
+    user_id: &str,
     now: DateTime<Utc>,
     report: &mut LadderReport,
-) {
-    let id = bc.broadcast_id.clone();
-
-    // 🔴 A broadcast we cannot price is SKIPPED, never demoted.
+) -> HostVerdict {
+    // 🔴 An account we cannot price is SKIPPED, never demoted.
     //
     // The planner's version of this decision goes the other way — a quote it cannot
     // get blocks provisioning (FR-308b) — and that asymmetry is deliberate. There,
     // the cautious answer is "do not spend". Here, it is "do not degrade someone's
-    // live broadcast because our rate card is missing". Both default to not acting;
-    // what "not acting" means is simply opposite in the two places.
-    let quote = match billing.quote(&id).await {
-        Ok(q) => q,
-        Err(e) => {
-            report.unpriceable.push((id, e));
-            return;
-        }
+    // live broadcast because our rate card is missing".
+    let quote = match ctx.credits.quote(user_id, now).await {
+        Ok(Some(q)) => q,
+        Ok(None) => return HostVerdict::NotOnCredits,
+        Err(e) => return HostVerdict::Unpriceable(e),
     };
 
+    if rules.mode == LadderMode::Observe {
+        return HostVerdict::Priced(PricedHost {
+            quote,
+            secs_since_the_stop_was_announced: None,
+            notice_delivered: false,
+        });
+    }
+
+    match notice_pass(ctx.notices, ctx.notifier, user_id, &quote, &rules.settings, now).await {
+        Ok(pass) => {
+            report
+                .notices_sent
+                .extend(pass.sent.iter().map(|kind| (user_id.to_owned(), kind.clone())));
+            let notice_delivered = pass.delivered_open && pass.failed.is_none();
+            if let Some(why) = pass.failed {
+                report.notice_failures.push((user_id.to_owned(), why));
+            }
+            let secs = pass
+                .stop_announced_at
+                .map(|at| u64::try_from((now - at).num_seconds().max(0)).unwrap_or(0));
+            HostVerdict::Priced(PricedHost {
+                quote,
+                secs_since_the_stop_was_announced: secs,
+                notice_delivered,
+            })
+        }
+        // A database error: treated like a delivery that failed. Nothing counts as
+        // announced, so nothing is stopped this tick.
+        Err(why) => {
+            report.notice_failures.push((user_id.to_owned(), why));
+            HostVerdict::Priced(PricedHost {
+                quote,
+                secs_since_the_stop_was_announced: None,
+                notice_delivered: false,
+            })
+        }
+    }
+}
+
+async fn evaluate_one(
+    ctx: &LadderContext<'_>,
+    rules: &LadderRules,
+    host: &PricedHost,
+    bc: &LiveBroadcast,
+    now: DateTime<Utc>,
+    report: &mut LadderReport,
+) {
+    let id = bc.broadcast_id.clone();
+    let position = host.quote.account.position_minor;
+    let burn = host.quote.burn_minor_per_hour;
+
     // One read: the rungs and the streak are one row and must come from the same one.
-    let persisted = match db.state(&id).await {
+    let persisted = match ctx.db.state(&id).await {
         Ok(s) => s,
         Err(e) => {
             report.unpriceable.push((id, format!("reading the rung failed: {e}")));
@@ -242,45 +365,54 @@ async fn evaluate_one(
         }
     };
     // An unrecognised rung string reads as Healthy — the mild direction. The next
-    // evaluation re-derives the true target from the balance and demotes at once if
-    // it should; reading it as severe would act on a broadcast because of a corrupt
-    // column.
+    // evaluation re-derives the true target and demotes at once if it should; reading
+    // it as severe would act on a broadcast because of a corrupt column.
     let target_before = persisted
         .as_ref()
-        .and_then(|s| parse_step(&s.target_step))
+        .and_then(|s| DemotionStep::parse(&s.target_step))
         .unwrap_or(DemotionStep::Healthy);
     let applied_before = persisted
         .as_ref()
-        .and_then(|s| parse_step(&s.applied_step))
+        .and_then(|s| DemotionStep::parse(&s.applied_step))
         .unwrap_or(DemotionStep::Healthy);
     let streak = persisted
         .as_ref()
         .map(|s| s.milder_streak.max(0) as u32)
         .unwrap_or(0);
 
-    let computed = demotion_step(
-        &LadderObservation {
-            balance_minor: quote.available_balance_minor,
-            projected_cost_remaining_minor: quote.projected_cost_minor,
-            // Every broadcast on this list is live by the query's own predicate. So
-            // the loop never classifies a broadcast as `Overrun` — that rung is for
-            // ended broadcasts with a debit, which this loop does not evaluate.
-            programme_is_live: true,
-        },
-        policy,
-    );
-
-    // Final only if the ending was actually APPLIED. A withheld ending recovers.
-    let programme_ended = applied_before.is_terminal();
-    let transition = next_step(target_before, computed, streak, programme_ended, policy);
+    let computed = step_for(standing(&host.quote.account, &rules.settings));
+    // Every broadcast on this list is live by the query's own predicate, so no
+    // programme here has ended, whatever a row from the earlier rule says.
+    let transition = next_step(target_before, computed, streak, false, &rules.policy);
     let target = transition.step;
 
-    // ── Reconcile the applied rung with the target ──────────────────────────────
+    // ── What may be applied now ─────────────────────────────────────────────────
     //
-    // Every tick, not only when the target moves. That is what makes a mode switch
-    // apply rungs already decided, and what retries a failed actuation: the gap
-    // between target and applied persists, so it keeps being worked on.
-    let want = mode.cap(target);
+    // Worked out every tick, not only when the target moves: that is what makes a mode
+    // switch take effect and what retries a failed actuation.
+    let mut want = rules.mode.cap(target);
+    if want > applied_before {
+        // Nothing is imposed beyond what THIS evaluation computes. The dwell holds a
+        // restriction already in force while a recovery proves itself; it never puts a
+        // new one in place on a standing the account has already left.
+        want = want.min(rules.mode.cap(computed)).max(applied_before);
+    }
+    if want.drains_fanout()
+        && !applied_before.drains_fanout()
+        && !relays_may_stop(
+            host.secs_since_the_stop_was_announced,
+            rules.settings.notify_before_minutes,
+        )
+    {
+        // The streamer has not yet been told, or not long enough ago. Ask again next
+        // tick.
+        want = want.min(DemotionStep::StopProvisioning);
+        report.waiting_for_notice.push(id.clone());
+    }
+
+    // The credit notice delivered first is the statement of reasons for what is
+    // applied now.
+    let delivered_at = host.notice_delivered.then_some(now);
     let mut applied = applied_before;
     let mut events = Vec::new();
 
@@ -289,7 +421,8 @@ async fn evaluate_one(
             kind: EventKind::Decision,
             from_step: target_before.as_str().to_string(),
             to_step: target.as_str().to_string(),
-            statement: statement_for(target, quote.available_balance_minor, quote.projected_cost_minor),
+            statement: statement_for(target, position, burn),
+            delivered_at: None,
         });
         report.moved.push((id.clone(), target_before, target));
     }
@@ -300,8 +433,8 @@ async fn evaluate_one(
         // the two leaves the effect applied and unrecorded — and the next tick sees
         // the same gap and applies it again, which is harmless because every effect
         // is idempotent.
-        let statement = statement_for(want, quote.available_balance_minor, quote.projected_cost_minor);
-        let (reached, failure) = actuate(actuator, applied_before, want, &id, &statement).await;
+        let statement = statement_for(want, position, burn);
+        let (reached, failure) = actuate(ctx.actuator, applied_before, want, &id, &statement).await;
         if reached > applied_before {
             applied = reached;
             events.push(DemotionEvent {
@@ -313,52 +446,45 @@ async fn evaluate_one(
                 statement: if reached == want {
                     statement
                 } else {
-                    statement_for(reached, quote.available_balance_minor, quote.projected_cost_minor)
+                    statement_for(reached, position, burn)
                 },
+                delivered_at,
             });
         }
-        // Whatever was not reached stays as a gap between target and applied, so it
-        // is retried next tick.
         if let Some(e) = failure {
             report.actuation_failures.push((id.clone(), e));
         }
-    } else if target < applied_before {
-        // Recovery. The restrictions are lifted by the ladder ceasing to impose them;
-        // nothing is un-done physically (a stopped recording stays stopped, and the
-        // Healthy statement says so).
-        applied = target;
-        events.push(DemotionEvent {
-            kind: EventKind::Applied,
-            from_step: applied_before.as_str().to_string(),
-            to_step: target.as_str().to_string(),
-            statement: statement_for(target, quote.available_balance_minor, quote.projected_cost_minor),
-        });
-    }
-
-    // Keep the recording stop IN FORCE, every tick the broadcast stays on a rung that
-    // forbids recording — not only on the tick it was first applied.
-    //
-    // `start_recording` refuses at the door, but it fails open when it cannot read the
-    // rung, and there is a window between this loop stopping a recording and recording
-    // that it did. Either lets a recording through; this closes it again within a
-    // tick. Idempotent: with nothing recording it stops nothing.
-    //
-    // Only when the rung was ALREADY in force (the tick that first applies it has just
-    // called stop_recording through `actuate`), and not once the programme has ended.
-    if !applied_before.allows_recording()
-        && !applied.allows_recording()
-        && applied.programme_continues()
-        && let Err(e) = actuator.stop_recording(&id).await
-    {
-        report
-            .actuation_failures
-            .push((id.clone(), format!("keeping the recording stopped failed: {e}")));
+    } else if want < applied_before {
+        // Lifting: a top-up after the dwell, or a mode that no longer applies it. The
+        // applied rung never stays above what is wanted. Relay delivery comes back
+        // through `resume_relays`; every other restriction lifts by the ladder ceasing
+        // to impose it.
+        let resumed = if applied_before.drains_fanout() && !want.drains_fanout() {
+            ctx.actuator.resume_relays(&id).await
+        } else {
+            Ok(())
+        };
+        match resumed {
+            Ok(()) => {
+                applied = want;
+                events.push(DemotionEvent {
+                    kind: EventKind::Applied,
+                    from_step: applied_before.as_str().to_string(),
+                    to_step: want.as_str().to_string(),
+                    statement: statement_for(want, position, burn),
+                    delivered_at,
+                });
+            }
+            Err(e) => report
+                .actuation_failures
+                .push((id.clone(), format!("resuming relay delivery failed: {e}"))),
+        }
     }
 
     if applied != applied_before {
         report.applied.push((id.clone(), applied_before, applied));
     }
-    if target > want && mode != LadderMode::Observe {
+    if rules.mode != LadderMode::Observe && rules.mode.cap(target) < target {
         report.withheld.push((id.clone(), target));
     }
 
@@ -369,31 +495,111 @@ async fn evaluate_one(
         applied_step: applied.as_str().to_string(),
         target_changed: transition.moved,
         milder_streak: transition.milder_streak as i32,
-        balance_minor: quote.available_balance_minor,
-        projected_cost_minor: quote.projected_cost_minor,
+        balance_minor: position,
+        projected_cost_minor: burn,
         events,
     };
-    if let Err(e) = db.record(&evaluation, now).await {
+    if let Err(e) = ctx.db.record(&evaluation, now).await {
         report
             .actuation_failures
             .push((id, format!("recording the evaluation failed: {e}")));
     }
 }
 
+/// Billing off: nobody is judged, and whatever was applied earlier is lifted.
+///
+/// For each live broadcast whose applied rung is above `Healthy`: relay delivery is
+/// resumed if that rung drained, and target and applied are recorded as `Healthy` with
+/// one applied event. Nothing is quoted, so the figures are the ones last recorded.
+/// Broadcasts with nothing applied are not touched.
+async fn lift_everything(
+    ctx: &LadderContext<'_>,
+    page_size: i64,
+    report: &mut LadderReport,
+    now: DateTime<Utc>,
+) -> Result<(), String> {
+    let mut after: Option<String> = None;
+    loop {
+        let page = ctx
+            .db
+            .live_broadcasts_after(after.as_deref(), page_size.max(1))
+            .await
+            .map_err(|e| format!("listing live broadcasts failed: {e}"))?;
+        let Some(last) = page.last() else { break };
+        after = Some(last.broadcast_id.clone());
+
+        for bc in page {
+            let id = bc.broadcast_id;
+            let state = match ctx.db.state(&id).await {
+                Ok(Some(s)) => s,
+                Ok(None) => continue,
+                Err(e) => {
+                    report
+                        .actuation_failures
+                        .push((id, format!("reading the rung failed: {e}")));
+                    continue;
+                }
+            };
+            let applied_before =
+                DemotionStep::parse(&state.applied_step).unwrap_or(DemotionStep::Healthy);
+            if applied_before == DemotionStep::Healthy {
+                continue;
+            }
+            if applied_before.drains_fanout()
+                && let Err(e) = ctx.actuator.resume_relays(&id).await
+            {
+                report
+                    .actuation_failures
+                    .push((id, format!("resuming relay delivery failed: {e}")));
+                continue;
+            }
+            let target_before =
+                DemotionStep::parse(&state.target_step).unwrap_or(DemotionStep::Healthy);
+            let healthy = DemotionStep::Healthy;
+            let evaluation = Evaluation {
+                broadcast_id: id.clone(),
+                user_id: bc.user_id,
+                target_step: healthy.as_str().to_string(),
+                applied_step: healthy.as_str().to_string(),
+                target_changed: target_before != healthy,
+                milder_streak: 0,
+                balance_minor: state.balance_minor,
+                projected_cost_minor: state.projected_cost_minor,
+                events: vec![DemotionEvent {
+                    kind: EventKind::Applied,
+                    from_step: applied_before.as_str().to_string(),
+                    to_step: healthy.as_str().to_string(),
+                    statement: statement_for(
+                        healthy,
+                        state.balance_minor,
+                        state.projected_cost_minor,
+                    ),
+                    delivered_at: None,
+                }],
+            };
+            match ctx.db.record(&evaluation, now).await {
+                Ok(()) => report.applied.push((id, applied_before, healthy)),
+                Err(e) => report
+                    .actuation_failures
+                    .push((id, format!("recording the evaluation failed: {e}"))),
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Apply the effects of every rung above `from` up to `to`, in severity order.
 ///
 /// Returns the harshest rung whose effects are **all** in place, and what stopped it
 /// short. Progressive rather than all-or-nothing: the first version used `?` across
-/// the whole chain, so a drain that failed after the recording had already stopped
-/// recorded NOTHING as applied — and, worse, a failing drain meant `end_with_slate`
-/// was never even attempted.
+/// the whole chain, so a failure part-way recorded NOTHING as applied.
 ///
-/// Cumulative on purpose: a broadcast that falls straight from `Healthy` to
-/// `DrainToOrigin` still has its recording stopped, or the charge for the rung the
-/// ladder skipped past keeps accruing.
+/// `ReduceQuality` has no effect any more, and a partial application never stops on
+/// it: a drain that fails leaves the broadcast on `StopProvisioning`, not on a rung
+/// the rules no longer produce.
 ///
-/// When the target is the ending, a lesser effect that fails does not block it:
-/// ending the programme supersedes draining its viewers or stopping its recording.
+/// When the target is the ending, a lesser effect that fails does not block it. (The
+/// loop never asks for the ending any more; the arm stays until the rung is removed.)
 async fn actuate(
     actuator: &dyn LadderActuator,
     from: DemotionStep,
@@ -406,12 +612,17 @@ async fn actuate(
     let mut blocked = false;
     let mut errors: Vec<String> = Vec::new();
 
-    for rung in DemotionStep::ALL.into_iter().filter(|r| *r > from && *r <= to) {
+    let rungs = DemotionStep::ALL.into_iter().filter(|r| {
+        *r > from && *r <= to && (*r != DemotionStep::ReduceQuality || *r == to)
+    });
+    for rung in rungs {
         let result = match rung {
-            // No side effect of its own: StopProvisioning is enforced by the planner's
-            // balance gate, which reaches the same verdict from the same numbers.
-            DemotionStep::Healthy | DemotionStep::StopProvisioning | DemotionStep::Overrun => Ok(()),
-            DemotionStep::ReduceQuality => actuator.stop_recording(broadcast_id).await,
+            // No side effect of its own: StopProvisioning is enforced at the go-live
+            // gate and by the planner's balance gate.
+            DemotionStep::Healthy
+            | DemotionStep::StopProvisioning
+            | DemotionStep::ReduceQuality
+            | DemotionStep::Overrun => Ok(()),
             DemotionStep::DrainToOrigin => actuator.drain_to_origin(broadcast_id).await,
             DemotionStep::EndWithSlate => actuator.end_with_slate(broadcast_id, statement).await,
         };
@@ -435,15 +646,11 @@ async fn actuate(
     (reached, (!errors.is_empty()).then(|| errors.join("; ")))
 }
 
-fn parse_step(raw: &str) -> Option<DemotionStep> {
-    DemotionStep::parse(raw)
-}
-
 /// Log a pass at the right volume.
 ///
 /// A tick where nothing changed says nothing: on a one-minute timer that would be
 /// 1,440 lines a day describing an unchanged fleet. Every rung change is logged,
-/// because a broadcast being degraded is exactly what an operator is later asked
+/// because a broadcast being restricted is exactly what an operator is later asked
 /// about.
 pub fn log_tick(report: &LadderReport, mode: LadderMode) {
     for (broadcast, from, to) in &report.moved {
@@ -464,8 +671,20 @@ pub fn log_tick(report: &LadderReport, mode: LadderMode) {
     if !report.withheld.is_empty() {
         tracing::warn!(
             broadcasts = ?report.withheld,
-            "demotion ladder: the balance calls for a rung the mode does not allow — \
-             these broadcasts keep running beyond what their funds cover"
+            "demotion ladder: these broadcasts are targeted for a rung no mode applies \
+             (written under the earlier rule); they settle as the dwell runs out"
+        );
+    }
+    for (user, why) in &report.notice_failures {
+        tracing::error!(user = %user, error = %why,
+            "demotion ladder: a credit notice could not be sent — nothing it would \
+             announce is applied until it is delivered");
+    }
+    if !report.waiting_for_notice.is_empty() {
+        tracing::info!(
+            broadcasts = ?report.waiting_for_notice,
+            "demotion ladder: relay delivery stops for these broadcasts once the notice \
+             announcing it has been delivered and the notice lead time has passed"
         );
     }
     for (broadcast, why) in &report.actuation_failures {
@@ -475,7 +694,7 @@ pub fn log_tick(report: &LadderReport, mode: LadderMode) {
     if !report.unpriceable.is_empty() {
         // Not an error per broadcast — it is the correct, cautious outcome — but if it
         // is EVERY broadcast the ladder is doing nothing, which looks identical to a
-        // healthy platform.
+        // healthy platform. Hosts with no account are not here: they are left alone.
         tracing::warn!(
             count = report.unpriceable.len(),
             evaluated = report.evaluated,
@@ -517,9 +736,8 @@ mod tests {
         }
     }
 
-    /// A statement is read by a broadcaster, not by us. It must not blame them in
-    /// terms they did not agree to, and it must say what to do — except at the rungs
-    /// where there is nothing to do.
+    /// A statement is read by a broadcaster, not by us. It must say what to do —
+    /// except at the rungs where there is nothing to do.
     #[test]
     fn a_recoverable_rung_tells_the_broadcaster_how_to_recover() {
         for step in [
@@ -529,54 +747,72 @@ mod tests {
         ] {
             let s = statement_for(step, 10, 100);
             assert!(
-                s.contains("Adding funds"),
+                s.contains("Adding credits"),
                 "{step} restricts service without saying how to lift the restriction"
             );
         }
     }
 
-    /// Cumulative, not per-rung. A broadcast that falls straight from `Healthy` to
-    /// `DrainToOrigin` in one evaluation — which a single large charge does — must
-    /// still have its recording stopped, or the charge the ladder skipped past keeps
-    /// accruing.
-    #[tokio::test]
-    async fn a_skipped_rung_still_has_its_effects_applied() {
-        let a = RecordingActuator::default();
-        let (reached, err) = actuate(&a, DemotionStep::Healthy, DemotionStep::DrainToOrigin, "b1", "why").await;
-        assert_eq!((reached, err), (DemotionStep::DrainToOrigin, None));
-        let calls = a.calls.lock().unwrap().clone();
-        assert_eq!(
-            calls,
-            vec!["stop_recording:b1".to_string(), "drain_to_origin:b1".to_string()],
-            "jumping to DrainToOrigin skipped ReduceQuality, whose effect must still apply"
-        );
-    }
-
-    #[tokio::test]
-    async fn ending_drains_and_stops_recording_too() {
-        let a = RecordingActuator::default();
-        let (reached, _) = actuate(&a, DemotionStep::Healthy, DemotionStep::EndWithSlate, "b1", "why").await;
-        assert_eq!(reached, DemotionStep::EndWithSlate);
-        let calls = a.calls.lock().unwrap().clone();
-        assert_eq!(
-            calls,
-            vec![
-                "stop_recording:b1".to_string(),
-                "drain_to_origin:b1".to_string(),
-                "end_with_slate:b1".to_string()
-            ]
-        );
-    }
-
-    /// A top-up after a stopped recording must not promise the recording is back.
+    /// The three rungs the credit rules produce, word for word, each followed by the
+    /// balance sentence.
     #[test]
-    fn the_recovery_statement_says_recording_does_not_restart_itself() {
-        let s = statement_for(DemotionStep::Healthy, 5_000, 1_000);
-        assert!(s.contains("does not restart"), "{s}");
+    fn the_live_rungs_say_the_agreed_texts() {
+        let money = "Your balance is -200 and the cost projected for the rest of this \
+                     broadcast is 1200 (in minor currency units).";
+        assert_eq!(
+            statement_for(DemotionStep::Healthy, -200, 1200),
+            format!(
+                "Your balance covers your streams again, and the restrictions on this \
+                 stream have been lifted. {money}"
+            )
+        );
+        assert_eq!(
+            statement_for(DemotionStep::StopProvisioning, -200, 1200),
+            format!(
+                "Your balance is at or below zero. This stream carries on. You cannot \
+                 start a new stream until the balance is back to zero or above. Adding \
+                 credits restores normal service. {money}"
+            )
+        );
+        assert_eq!(
+            statement_for(DemotionStep::DrainToOrigin, -200, 1200),
+            format!(
+                "Your balance has reached the end of its allowance. Delivery through \
+                 relay servers has stopped for this stream and it continues from the \
+                 main server; viewers on relay servers reconnect, which may interrupt \
+                 their playback for a moment. The stream is not ended. Adding credits \
+                 restores normal service. {money}"
+            )
+        );
     }
 
-    /// An actuator whose drain always fails — which is the real one whenever fan-out
-    /// nodes exist, because draining live viewers is not implemented.
+    /// Falling straight from `Healthy` to `DrainToOrigin` drains, and stops no
+    /// recording on the way: no rung does.
+    #[tokio::test]
+    async fn jumping_to_the_drain_drains_and_stops_no_recording() {
+        let a = RecordingActuator::default();
+        let (reached, err) =
+            actuate(&a, DemotionStep::Healthy, DemotionStep::DrainToOrigin, "b1", "why").await;
+        assert_eq!((reached, err), (DemotionStep::DrainToOrigin, None));
+        assert_eq!(*a.calls.lock().unwrap(), vec!["drain_to_origin:b1".to_string()]);
+    }
+
+    /// The ending arm is kept (nothing in the loop reaches it); it drains first and
+    /// stops no recording either.
+    #[tokio::test]
+    async fn ending_drains_and_stops_no_recording() {
+        let a = RecordingActuator::default();
+        let (reached, _) =
+            actuate(&a, DemotionStep::Healthy, DemotionStep::EndWithSlate, "b1", "why").await;
+        assert_eq!(reached, DemotionStep::EndWithSlate);
+        assert_eq!(
+            *a.calls.lock().unwrap(),
+            vec!["drain_to_origin:b1".to_string(), "end_with_slate:b1".to_string()]
+        );
+    }
+
+    /// An actuator whose drain always fails, as the real one does while a relay still
+    /// carries the stream.
     #[derive(Default)]
     struct DrainFails(std::sync::Mutex<Vec<String>>);
 
@@ -587,7 +823,7 @@ mod tests {
             Ok(())
         }
         async fn drain_to_origin(&self, _: &str) -> Result<(), String> {
-            Err("not implemented".into())
+            Err("1 relay(s) still carry this stream".into())
         }
         async fn resume_relays(&self, b: &str) -> Result<(), String> {
             self.0.lock().unwrap().push(format!("resume_relays:{b}"));
@@ -599,20 +835,20 @@ mod tests {
         }
     }
 
-    /// REGRESSION (review 2026-09-25). A failed drain after a successful recording
-    /// stop used to record NOTHING as applied. The recording did stop; that must be
-    /// what the ladder remembers.
+    /// A failed drain leaves the broadcast on `StopProvisioning`, which is in force,
+    /// and never on `ReduceQuality`, which the rules no longer produce.
     #[tokio::test]
-    async fn a_failed_drain_keeps_the_recording_stop_it_already_made() {
+    async fn a_failed_drain_leaves_stop_provisioning_applied() {
         let a = DrainFails::default();
         let (reached, err) =
             actuate(&a, DemotionStep::Healthy, DemotionStep::DrainToOrigin, "b1", "why").await;
-        assert_eq!(reached, DemotionStep::ReduceQuality);
+        assert_eq!(reached, DemotionStep::StopProvisioning);
         assert!(err.unwrap().contains("drain_to_origin"));
+        assert!(a.0.lock().unwrap().is_empty(), "{:?}", a.0.lock().unwrap());
     }
 
     /// REGRESSION. With `?` across the chain, a failing drain meant the ending was
-    /// never attempted — so full mode could not end a broadcast that had fan-out nodes.
+    /// never attempted.
     #[tokio::test]
     async fn a_failed_drain_does_not_block_the_ending() {
         let a = DrainFails::default();
@@ -620,10 +856,7 @@ mod tests {
             actuate(&a, DemotionStep::Healthy, DemotionStep::EndWithSlate, "b1", "why").await;
         assert_eq!(reached, DemotionStep::EndWithSlate);
         assert_eq!(err, None, "once the programme has ended, the failed drain is moot");
-        assert_eq!(
-            *a.0.lock().unwrap(),
-            vec!["stop_recording:b1".to_string(), "end_with_slate:b1".to_string()]
-        );
+        assert_eq!(*a.0.lock().unwrap(), vec!["end_with_slate:b1".to_string()]);
     }
 
     /// Only the rungs ABOVE what is already applied are acted on.
@@ -637,14 +870,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_two_mildest_rungs_touch_nothing() {
-        for step in [DemotionStep::Healthy, DemotionStep::StopProvisioning] {
+    async fn the_rungs_below_the_drain_touch_nothing() {
+        for step in [
+            DemotionStep::Healthy,
+            DemotionStep::StopProvisioning,
+            DemotionStep::ReduceQuality,
+        ] {
             let a = RecordingActuator::default();
-            let _ = actuate(&a, DemotionStep::Healthy, step, "b1", "why").await;
+            let (reached, err) = actuate(&a, DemotionStep::Healthy, step, "b1", "why").await;
+            assert_eq!((reached, err), (step, None));
             assert!(
                 a.calls.lock().unwrap().is_empty(),
-                "{step} is supposed to be invisible to a viewer, but it called \
-                 {:?}",
+                "{step} is supposed to be invisible to a viewer, but it called {:?}",
                 a.calls.lock().unwrap()
             );
         }

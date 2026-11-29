@@ -21,8 +21,8 @@
 //!
 //! **Burn** is what the account spends per hour at the current rate: its share of the
 //! relays it is on (from the last [`EGRESS_RATE_WINDOW_SECS`] of samples), the egress
-//! measured on its live streams exactly as the ladder's quote measures it, and an hour
-//! of every transcoder the wallet pays for.
+//! measured on its live streams over the same window, and an hour of every transcoder
+//! the wallet pays for.
 //!
 //! **Which way the estimate errs.** An open period counts elapsed time times the
 //! share so far. On a provider with an hourly billing clock the meter later charges
@@ -172,8 +172,8 @@ SELECT r.period_start,
  ORDER BY r.mm_node_id";
 
 /// Per live stream the user hosts: egress metered within the rate window and the
-/// window actually covered, clipped to the stream's age (floor one minute). The same
-/// measurement as `LadderBillingSource::quote`.
+/// window actually covered, clipped to the stream's age (floor one minute), so a young
+/// stream's rate is not diluted by the time before it started.
 const LIVE_EGRESS_SQL: &str = "SELECT s.id,
        COALESCE((SELECT SUM(e.quantity_milli)::BIGINT
                    FROM mm_usage_events e

@@ -24,7 +24,7 @@ pub struct DiscoveryItem {
 }
 
 /// Why a stream appeared in the discovery feed.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiscoveryReason {
     /// Stream is trending.
@@ -35,6 +35,8 @@ pub enum DiscoveryReason {
     ForYou,
     /// Related to a specific stream (same creator or category).
     Related,
+    /// Cold-start exploration slot for a new creator.
+    NewCreator,
 }
 
 /// Personalized discovery service that assembles "for-you" feeds.
@@ -51,84 +53,76 @@ impl DiscoveryService {
         Self { pg, trending }
     }
 
-    /// Build a personalized "for-you" feed.
-    ///
-    /// Composition: 80% from user's followed creators, 10% trending,
-    /// 10% random discovery. Falls back to trending if the user has
-    /// no follows or interaction history.
+    /// Build a personalized "for-you" feed via the `Ranker` trait
+    /// (R1+R3). Candidates come from Trending, which since R1 includes
+    /// every public live catalogue stream — followed creators are no
+    /// longer invisible just for having no recent interactions.
+    /// Personalisation opt-out (mm_user_discovery_prefs) degrades to
+    /// the plain trending strategy, identical to a fresh account's.
     pub async fn for_you(&self, user_id: &str, limit: usize) -> Vec<DiscoveryItem> {
-        let mut items = Vec::with_capacity(limit);
+        use crate::ranker::{Candidate, ForYouV1, Ranker, TrendingRanker};
 
-        // Get trending as a base.
-        let trending = self.trending.get_trending(limit).await;
+        let trending = self.trending.get_trending(limit * 3).await;
 
-        // Get followed creators.
         let db = PgMonetizationDb::new(self.pg.clone());
         let follows: Vec<CreatorFollow> =
             db.get_followed_creators(user_id).await.unwrap_or_default();
-
         let followed_ids: std::collections::HashSet<&str> =
             follows.iter().map(|f| f.creator_user_id.as_str()).collect();
+        let subscribed_ids: std::collections::HashSet<String> = db
+            .get_user_subscriptions(user_id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.status == "active")
+            .map(|s| s.creator_user_id)
+            .collect();
 
-        // Split trending into followed vs non-followed.
-        let mut from_followed = Vec::new();
-        let mut from_trending = Vec::new();
+        let personalised: bool = sqlx::query_scalar(
+            "SELECT personalisation FROM mm_user_discovery_prefs WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pg)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(true);
 
-        for ts in &trending {
-            let item = DiscoveryItem {
+        let candidates: Vec<Candidate> = trending
+            .iter()
+            .map(|ts| Candidate {
                 stream_id: ts.stream_id.clone(),
                 title: ts.title.clone(),
                 host_user_id: ts.host_user_id.clone(),
+                category_slug: None,
                 viewer_count: ts.viewer_count,
-                score: ts.trending_score,
-                reason: if followed_ids.contains(ts.host_user_id.as_str()) {
-                    DiscoveryReason::Following
-                } else {
-                    DiscoveryReason::Trending
-                },
-            };
+                trending_score: ts.trending_score,
+                followed: followed_ids.contains(ts.host_user_id.as_str()),
+                subscribed: subscribed_ids.contains(&ts.host_user_id),
+                new_creator: ts.trending_score == 0.0 && ts.viewer_count <= 5,
+            })
+            .collect();
 
-            if followed_ids.contains(ts.host_user_id.as_str()) {
-                from_followed.push(item);
-            } else {
-                from_trending.push(item);
-            }
-        }
+        let ranked: Vec<(Candidate, DiscoveryReason)> = if personalised {
+            ForYouV1.rank(candidates, limit)
+        } else {
+            TrendingRanker.rank(candidates, limit)
+        };
 
-        // Fill 80% from followed creators.
-        let follow_budget = (limit * 80) / 100;
-        items.extend(from_followed.into_iter().take(follow_budget));
-
-        // Fill remaining with trending.
-        let remaining = limit.saturating_sub(items.len());
-        items.extend(from_trending.into_iter().take(remaining));
-
-        // If we still have room, pad with general trending.
-        if items.len() < limit {
-            let remaining = limit - items.len();
-            let extra_trending = self.trending.get_trending(remaining + items.len()).await;
-            let seen: std::collections::HashSet<String> =
-                items.iter().map(|i| i.stream_id.clone()).collect();
-
-            for ts in &extra_trending {
-                if items.len() >= limit {
-                    break;
+        ranked
+            .into_iter()
+            .map(|(c, reason)| {
+                let score = crate::ranker::for_you_score(&c);
+                DiscoveryItem {
+                    stream_id: c.stream_id,
+                    title: c.title,
+                    host_user_id: c.host_user_id,
+                    viewer_count: c.viewer_count,
+                    score,
+                    reason,
                 }
-                if seen.contains(&ts.stream_id) {
-                    continue;
-                }
-                items.push(DiscoveryItem {
-                    stream_id: ts.stream_id.clone(),
-                    title: ts.title.clone(),
-                    host_user_id: ts.host_user_id.clone(),
-                    viewer_count: ts.viewer_count,
-                    score: ts.trending_score,
-                    reason: DiscoveryReason::ForYou,
-                });
-            }
-        }
-
-        items
+            })
+            .collect()
     }
 
     /// Get streams related to a specific stream.

@@ -127,6 +127,23 @@ pub async fn get_for_you(
 
     let items = discovery.for_you(auth.user_id.0.as_str(), limit).await;
 
+    // Impression logging (R2): first-party only, spawned best-effort.
+    {
+        let pool = pool.clone();
+        let user = auth.user_id.0.clone();
+        let ids: Vec<String> = items.iter().map(|i| i.stream_id.clone()).collect();
+        tokio::spawn(async move {
+            let _ = mm_db::catalog_db::record_impressions(
+                &pool,
+                &user,
+                "for_you",
+                "for_you_v1",
+                &ids,
+            )
+            .await;
+        });
+    }
+
     let response_items = items
         .into_iter()
         .map(|item| DiscoveryItemResponse {
@@ -495,6 +512,41 @@ pub async fn search_catalogue(
         results,
         next_cursor: if has_more { Some(offset + limit) } else { None },
     }))
+}
+
+// ---------------------------------------------------------------------------
+// GET|PUT /discover/prefs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DiscoveryPrefsRequest {
+    pub personalisation: bool,
+}
+
+/// Read my discovery personalisation preference (R3 opt-out).
+pub async fn get_discovery_prefs(
+    auth: AuthUser,
+    State(state): State<SharedState>,
+) -> Result<Json<DiscoveryPrefsRequest>, ApiError> {
+    require_monetization(&state)?;
+    let pool = pg_pool(&state)?;
+    let personalisation =
+        mm_db::catalog_db::get_personalisation(pool, auth.user_id.0.as_str()).await?;
+    Ok(Json(DiscoveryPrefsRequest { personalisation }))
+}
+
+/// Set my discovery personalisation preference. Off = plain trending /
+/// chronological ranking, no affinity use of my history.
+pub async fn set_discovery_prefs(
+    auth: AuthUser,
+    State(state): State<SharedState>,
+    Json(body): Json<DiscoveryPrefsRequest>,
+) -> Result<Json<DiscoveryPrefsRequest>, ApiError> {
+    require_monetization(&state)?;
+    let pool = pg_pool(&state)?;
+    mm_db::catalog_db::set_personalisation(pool, auth.user_id.0.as_str(), body.personalisation)
+        .await?;
+    Ok(Json(body))
 }
 
 // ---------------------------------------------------------------------------
@@ -914,6 +966,8 @@ pub fn routes(state: SharedState) -> axum::Router {
         .route("/discover/categories", get(list_categories))
         .route("/discover/categories/{slug}", get(get_category_page))
         .route("/discover/search", get(search_catalogue))
+        .route("/discover/prefs", get(get_discovery_prefs))
+        .route("/discover/prefs", axum::routing::put(set_discovery_prefs))
         // Signal collection
         .route("/discover/interactions", post(record_interaction))
         .route("/streams/{id}/interactions", get(get_interactions))

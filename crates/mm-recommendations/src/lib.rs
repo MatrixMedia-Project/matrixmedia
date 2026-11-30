@@ -16,6 +16,7 @@
 //! ```
 
 pub mod discovery;
+pub mod ranker;
 pub mod signals;
 pub mod trending;
 

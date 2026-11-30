@@ -198,6 +198,93 @@ pub async fn search(
     .map_err(db_err)
 }
 
+/// Record feed impressions (R2). First-party only; never leaves the
+/// homeserver. `ranker_id` stamps which strategy produced the page.
+pub async fn record_impressions(
+    pool: &PgPool,
+    user_id: &str,
+    surface: &str,
+    ranker_id: &str,
+    resource_ids: &[String],
+) -> Result<(), MMError> {
+    for (pos, id) in resource_ids.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO mm_feed_impressions (user_id, catalogue_id, surface, rank_position, ranker_id)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(user_id)
+        .bind(id)
+        .bind(surface)
+        .bind(pos as i32)
+        .bind(ranker_id)
+        .execute(pool)
+        .await
+        .map_err(db_err)?;
+    }
+    Ok(())
+}
+
+/// CTR per surface over the last `days` (R2 metric): clicks recorded
+/// as interactions against shown resources is approximated in v1 by
+/// impression counts; watch-time joins mm_user_interactions views.
+pub async fn impression_counts(
+    pool: &PgPool,
+    days: i64,
+) -> Result<Vec<(String, i64)>, MMError> {
+    sqlx::query_as::<_, (String, i64)>(
+        "SELECT surface, COUNT(*) FROM mm_feed_impressions
+         WHERE shown_at > now() - make_interval(days => $1)
+         GROUP BY surface ORDER BY surface",
+    )
+    .bind(days as f64)
+    .fetch_all(pool)
+    .await
+    .map_err(db_err)
+}
+
+/// Prune raw impressions older than `days` (retention, R-D3).
+pub async fn prune_impressions(pool: &PgPool, days: i64) -> Result<u64, MMError> {
+    let res = sqlx::query(
+        "DELETE FROM mm_feed_impressions WHERE shown_at < now() - make_interval(days => $1)",
+    )
+    .bind(days as f64)
+    .execute(pool)
+    .await
+    .map_err(db_err)?;
+    Ok(res.rows_affected())
+}
+
+/// Per-user personalisation preference (R3 opt-out). Default on.
+pub async fn get_personalisation(pool: &PgPool, user_id: &str) -> Result<bool, MMError> {
+    let row: Option<(bool,)> = sqlx::query_as(
+        "SELECT personalisation FROM mm_user_discovery_prefs WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(db_err)?;
+    Ok(row.map(|r| r.0).unwrap_or(true))
+}
+
+pub async fn set_personalisation(
+    pool: &PgPool,
+    user_id: &str,
+    personalisation: bool,
+) -> Result<(), MMError> {
+    sqlx::query(
+        "INSERT INTO mm_user_discovery_prefs (user_id, personalisation)
+         VALUES ($1, $2)
+         ON CONFLICT (user_id) DO UPDATE
+         SET personalisation = EXCLUDED.personalisation, updated_at = now()",
+    )
+    .bind(user_id)
+    .bind(personalisation)
+    .execute(pool)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
 /// Drop live entries whose heartbeat is older than `ttl_secs`
 /// (a vanished origin's live streams time out on their own).
 pub async fn expire_live(pool: &PgPool, ttl_secs: i64) -> Result<u64, MMError> {

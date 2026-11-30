@@ -108,6 +108,35 @@ impl TrendingEngine {
 
         results.sort_by(by_score_desc);
 
+        // Candidate fix (R1): every public live catalogue stream is a
+        // candidate, even with zero interactions in the window —
+        // otherwise a quiet server's live streams are invisible
+        // everywhere. They sort below interacted streams (score 0).
+        let catalogue_live: Vec<(String, Option<String>, Option<String>, i32)> =
+            sqlx::query_as(
+                "SELECT resource_id, title, host_user_id, viewer_count
+                 FROM mm_public_catalogue
+                 WHERE kind = 'live' AND status = 'live'",
+            )
+            .fetch_all(&self.pg)
+            .await
+            .unwrap_or_default();
+        {
+            let seen: std::collections::HashSet<String> =
+                results.iter().map(|r| r.stream_id.clone()).collect();
+            for (id, title, host, viewers) in catalogue_live {
+                if !seen.contains(id.as_str()) {
+                    results.push(TrendingStream {
+                        stream_id: id,
+                        title,
+                        host_user_id: host.unwrap_or_default(),
+                        viewer_count: viewers,
+                        trending_score: 0.0,
+                    });
+                }
+            }
+        }
+
         // Persist to cache table so other services can read.
         let db = PgMonetizationDb::new(self.pg.clone());
         let entries: Vec<TrendingEntry> = results

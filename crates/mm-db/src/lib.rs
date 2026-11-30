@@ -380,6 +380,10 @@ async fn run_pg_migrations_locked(
             "V072_feed_impressions",
             include_str!("../migrations/V072__feed_impressions.sql"),
         ),
+        (
+            "V073_catalogue_sync",
+            include_str!("../migrations/V073__catalogue_sync.sql"),
+        ),
     ];
 
     // ── Apply-once bookkeeping ───────────────────────────────────────────────
@@ -432,16 +436,16 @@ async fn run_pg_migrations_locked(
         // DDL), each is recorded as it goes, and the database heals itself — which is what
         // the old always-rerun runner did well and this must not lose.
         //
-        // UPDATE THIS PROBE when adding a migration past V072. (V072's LAST
-        // statement creates the mm_feed_impressions_migrated marker table;
-        // the table did not exist before V072, so its presence alone proves
+        // UPDATE THIS PROBE when adding a migration past V073. (V073's LAST
+        // statement creates the mm_catalogue_sync_migrated marker table;
+        // the table did not exist before V073, so its presence alone proves
         // the migration ran to completion.)
         //
         let fully_migrated: Option<String> = sqlx::query_scalar(
             "SELECT tablename::text
                FROM pg_tables
               WHERE schemaname = 'public'
-                AND tablename  = 'mm_feed_impressions_migrated'",
+                AND tablename  = 'mm_catalogue_sync_migrated'",
         )
         .fetch_optional(pool)
         .await

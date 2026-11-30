@@ -90,7 +90,8 @@ pub async fn upsert_entry(pool: &PgPool, entry: &CatalogueEntry) -> Result<(), M
     Ok(())
 }
 
-/// Remove an entry (stream ended, hidden, suspended, unlisted).
+/// Remove an entry (stream ended, hidden, suspended, unlisted) and
+/// record a tombstone so catalogue-sync peers learn of the deletion.
 pub async fn tombstone(
     pool: &PgPool,
     origin_server: &str,
@@ -104,6 +105,67 @@ pub async fn tombstone(
     .bind(origin_server)
     .bind(kind)
     .bind(resource_id)
+    .execute(pool)
+    .await
+    .map_err(db_err)?;
+    sqlx::query(
+        "INSERT INTO mm_catalogue_tombstones (origin_server, kind, resource_id)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (origin_server, kind, resource_id)
+         DO UPDATE SET deleted_at = now()",
+    )
+    .bind(origin_server)
+    .bind(kind)
+    .bind(resource_id)
+    .execute(pool)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
+/// Tombstones since a timestamp (catalogue delta, F3).
+pub async fn list_tombstones_since(
+    pool: &PgPool,
+    since: DateTime<Utc>,
+    limit: i64,
+) -> Result<Vec<(String, String, String)>, MMError> {
+    sqlx::query_as::<_, (String, String, String)>(
+        "SELECT origin_server, kind, resource_id FROM mm_catalogue_tombstones
+         WHERE deleted_at > $1 ORDER BY deleted_at ASC LIMIT $2",
+    )
+    .bind(since)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .map_err(db_err)
+}
+
+/// A peer's persisted pull cursor (epoch when never pulled).
+pub async fn peer_cursor(pool: &PgPool, origin_server: &str) -> Result<DateTime<Utc>, MMError> {
+    let row: Option<(DateTime<Utc>,)> =
+        sqlx::query_as("SELECT last_seen_at FROM mm_catalogue_peers WHERE origin_server = $1")
+            .bind(origin_server)
+            .fetch_optional(pool)
+            .await
+            .map_err(db_err)?;
+    Ok(row
+        .map(|r| r.0)
+        .unwrap_or_else(|| DateTime::<Utc>::from_timestamp(0, 0).expect("epoch")))
+}
+
+pub async fn set_peer_cursor(
+    pool: &PgPool,
+    origin_server: &str,
+    seen_at: DateTime<Utc>,
+) -> Result<(), MMError> {
+    sqlx::query(
+        "INSERT INTO mm_catalogue_peers (origin_server, last_seen_at)
+         VALUES ($1, $2)
+         ON CONFLICT (origin_server) DO UPDATE
+         SET last_seen_at = EXCLUDED.last_seen_at, updated_at = now()",
+    )
+    .bind(origin_server)
+    .bind(seen_at)
     .execute(pool)
     .await
     .map_err(db_err)?;

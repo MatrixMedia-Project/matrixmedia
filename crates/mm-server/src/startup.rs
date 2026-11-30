@@ -483,6 +483,39 @@ pub async fn run(
         trending_engine,
     });
 
+    // Federated catalogue puller (F3): every 5 minutes, pull each
+    // allow-listed peer's catalogue delta into our index. No peers
+    // configured = the task idles. Failures are logged, never fatal.
+    {
+        let state = shared_state.clone();
+        let peers: Vec<String> = config
+            .federation
+            .allow_list
+            .iter()
+            .filter(|p| !config.federation.deny_list.contains(p))
+            .cloned()
+            .collect();
+        if config.federation.enabled && !peers.is_empty() {
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
+                loop {
+                    tick.tick().await;
+                    for peer in &peers {
+                        match mm_api::federation_catalog::pull_peer(&state, peer).await {
+                            Ok(n) if n > 0 => {
+                                tracing::info!(peer, applied = n, "catalogue pull applied")
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                tracing::warn!(peer, error = %e, "catalogue pull failed")
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
     // Re-attach MP4 transcode pollers to rows orphaned by a restart
     // (one-shot sweep; see mm_api::mp4_tracker).
     // Recordings live on the origin, so the tracker polls the origin.

@@ -10,9 +10,9 @@ import (
 // It manages sources (inputs) and viewers (outputs).
 // Any viewer can be switched to any source independently.
 type MediaSwitch struct {
-	// replaceMu serialises ReplaceProgramme, so two re-publishes racing under one id
-	// cannot interleave their moves and leave viewers on the source that lost. Taken
-	// before mu, never under it.
+	// replaceMu serialises ReplaceProgramme and HoldProgramme, so two re-publishes racing
+	// under one id cannot interleave their moves, and a hold cannot land its side effects
+	// on what a replace has just moved. Taken before mu, never under it.
 	replaceMu sync.Mutex
 
 	mu        sync.RWMutex

@@ -45,6 +45,14 @@ func (ms *MediaSwitch) watchPublisher(id string, src *WebRTCSource) {
 // The first reason wins and the side effects happen once; a repeat call returns the
 // reason already in force.
 func (ms *MediaSwitch) HoldProgramme(id string, want Source, reason holdReason) (holdReason, error) {
+	// replaceMu spans the compare AND the side effects below: otherwise a replace could
+	// run between them, and the hold would pause the recorder it just moved (stuck
+	// paused under a live programme) and send "paused" after "resumed". Never called
+	// under ms.mu or replaceMu: the callers are the pause route and pion's state handler,
+	// which pion runs on its own goroutine (so Stop() inside a replace cannot re-enter).
+	ms.replaceMu.Lock()
+	defer ms.replaceMu.Unlock()
+
 	// Under ms.mu so the lookup, the compare and the hold are atomic with respect to a
 	// source being replaced or removed (both take ms.mu for writing).
 	ms.mu.RLock()
@@ -74,6 +82,9 @@ func (ms *MediaSwitch) HoldProgramme(id string, want Source, reason holdReason) 
 		}
 	}
 	ms.mu.RUnlock()
+	if holdCompared != nil {
+		holdCompared()
+	}
 
 	// Outside ms.mu: these take recorder, caption-tap and viewer locks of their own.
 	programmeHoldsTotal.WithLabelValues(string(reason)).Inc()
@@ -88,6 +99,10 @@ func (ms *MediaSwitch) HoldProgramme(id string, want Source, reason holdReason) 
 	}
 	return reason, nil
 }
+
+// holdCompared, when set, runs inside HoldProgramme between the compare and the side
+// effects. Tests only: it lets one interleave a replace there. Always nil in production.
+var holdCompared func()
 
 // pausedMessage is the mm-control announcement of a hold.
 func pausedMessage(id string, reason holdReason) string {

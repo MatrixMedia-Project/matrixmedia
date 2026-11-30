@@ -329,3 +329,47 @@ func TestAViewerThatWentToAnAdMeanwhileIsNotMoved(t *testing.T) {
 		t.Fatalf("viewer moved to %q (pending %v), want it left on its ad", current, pending)
 	}
 }
+
+// A hold that passed its compare just before a replace must not land its side effects on
+// the recorder the replace has moved: the recording would stay paused under a live
+// programme. The hook runs between the hold's compare and its side effects and starts the
+// replace there; the replace must wait for the hold to finish, then resume the recording.
+func TestAHoldStraddlingAReplaceDoesNotLeaveTheRecordingPaused(t *testing.T) {
+	ms := NewMediaSwitch()
+	old := newTestWebRTCSource("stream-a")
+	ms.AddSource("stream-a", old)
+	rec := newTestRecorder(t, old, "rec-straddle")
+	defer rec.Finalise()
+	ms.RegisterRecorder("stream-a", rec)
+	fresh := newTestWebRTCSource("stream-a")
+
+	replaced := make(chan struct{})
+	holdCompared = func() {
+		go func() {
+			ms.ReplaceProgramme("stream-a", fresh)
+			close(replaced)
+		}()
+		// Long enough for an unserialised replace to finish before the hold's side effects.
+		time.Sleep(100 * time.Millisecond)
+	}
+	defer func() { holdCompared = nil }()
+
+	if _, err := ms.HoldProgramme("stream-a", old, holdPublisherGone); err != nil {
+		t.Fatalf("HoldProgramme: %v", err)
+	}
+	select {
+	case <-replaced:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the replace never finished")
+	}
+
+	if s := rec.State(); s != RecordingActive {
+		t.Fatalf("recorder state = %s after hold+replace, want %s", s, RecordingActive)
+	}
+	if r := fresh.heldFor(); r != "" {
+		t.Fatalf("the new source is held (%q)", r)
+	}
+	if !subscribed(fresh, "recorder-rec-straddle") {
+		t.Fatal("the recorder did not move to the new source")
+	}
+}

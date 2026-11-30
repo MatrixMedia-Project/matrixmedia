@@ -2014,6 +2014,7 @@ components:
       - host_user_id
       - participant_count
       - started_at
+      - paused
       properties:
         host_user_id:
           type: string
@@ -2021,6 +2022,16 @@ components:
           type: integer
           format: int32
           minimum: 0
+        pause_reason:
+          type:
+          - string
+          - 'null'
+        paused:
+          type: boolean
+        paused_since:
+          type:
+          - string
+          - 'null'
         room_id:
           type: string
         started_at:
@@ -3088,6 +3099,7 @@ components:
       - started_at
       - tags
       - content_rating
+      - paused
       properties:
         category_id:
           type:
@@ -3125,6 +3137,19 @@ components:
         participant_count:
           type: integer
           format: int32
+        pause_reason:
+          type:
+          - string
+          - 'null'
+          description: 'Why it is paused: `host` or `publisher_gone`. `None` while not paused.'
+        paused:
+          type: boolean
+          description: Whether the broadcast is paused (the stream stays `active`; no media flows).
+        paused_since:
+          type:
+          - string
+          - 'null'
+          description: When the pause began (RFC 3339). `None` while not paused.
         paywall_price_sats:
           type:
           - integer

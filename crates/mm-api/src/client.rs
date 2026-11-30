@@ -183,6 +183,12 @@ pub struct StreamResponse {
     pub language: Option<String>,
     /// Content rating (V069): `"general"` or `"mature"`.
     pub content_rating: String,
+    /// Whether the broadcast is paused (the stream stays `active`; no media flows).
+    pub paused: bool,
+    /// When the pause began (RFC 3339). `None` while not paused.
+    pub paused_since: Option<String>,
+    /// Why it is paused: `host` or `publisher_gone`. `None` while not paused.
+    pub pause_reason: Option<String>,
 }
 
 /// Response for `POST /streams/{id}/join`.
@@ -2232,6 +2238,9 @@ fn stream_response(stream: mm_db::models::Stream) -> StreamResponse {
         tags: stream.tags,
         language: stream.language,
         content_rating: stream.content_rating,
+        paused: stream.paused_since.is_some(),
+        paused_since: stream.paused_since.map(|t| t.to_rfc3339()),
+        pause_reason: stream.pause_reason,
     }
 }
 
@@ -5650,6 +5659,9 @@ struct ActiveStreamEntry {
     host_user_id: String,
     participant_count: u32,
     started_at: String,
+    paused: bool,
+    paused_since: Option<String>,
+    pause_reason: Option<String>,
 }
 
 /// Most entries `GET /streams/active-mine` returns. The cap applies after the
@@ -5703,6 +5715,9 @@ async fn list_active_mine(
             host_user_id: s.host_user_id,
             participant_count: s.participant_count.max(0) as u32,
             started_at: s.started_at.to_rfc3339(),
+            paused: s.paused_since.is_some(),
+            paused_since: s.paused_since.map(|t| t.to_rfc3339()),
+            pause_reason: s.pause_reason,
         })
         .collect();
     Ok(Json(ActiveStreamsResponse { active_streams: entries }))

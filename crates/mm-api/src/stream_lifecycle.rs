@@ -1208,7 +1208,9 @@ impl StreamSweeper {
             // no in-memory clock, and never ended while its source is live again.
             if let Some(paused_since) = stream.paused_since {
                 self.empty_since.remove(&stream.id);
-                if switch_live == Some(true) {
+                // Live or unknown (switch list unreadable) both skip: a round that cannot
+                // read the list changes nothing.
+                if switch_live != Some(false) {
                     continue;
                 }
                 let paused_for = chrono::Utc::now()

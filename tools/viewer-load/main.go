@@ -126,7 +126,7 @@ func main() {
 	log.Printf("final: connected=%d packets=%d join_errors=%d", connected.Load(), packets.Load(), joinErrors.Load())
 }
 
-func runViewer(ctx context.Context, base, streamID, grantID string, _ int) error {
+func runViewer(ctx context.Context, base, streamID, grantID string, idx int) error {
 	join, err := publicJoin(ctx, base, streamID, grantID)
 	if err != nil {
 		return err
@@ -163,10 +163,14 @@ func runViewer(ctx context.Context, base, streamID, grantID string, _ int) error
 
 	// Control channel BEFORE the offer — mm-switch parses the first
 	// data-channel m-line as control.
-	if _, err = pc.CreateDataChannel("mm-control", nil); err != nil {
+	dc, err := pc.CreateDataChannel("mm-control", nil)
+	if err != nil {
 		//nolint:wrapcheck
 		return err
 	}
+	dc.OnMessage(func(m webrtc.DataChannelMessage) {
+		log.Print(formatControl(idx, time.Now(), m.Data))
+	})
 	// Pinned m-line order: audio, then video.
 	if _, err = pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly}); err != nil {
 		//nolint:wrapcheck
@@ -276,4 +280,27 @@ func postOffer(ctx context.Context, join *joinResponse, grantID string, offer of
 		return zero, fmt.Errorf("switch offer: decode: %w", err)
 	}
 	return resp.Answer, nil
+}
+
+// formatControl renders one mm-control message as a single log line:
+// UTC millisecond timestamp, viewer index, then type/source/reason (the
+// last two only when present). Non-JSON payloads are logged raw.
+func formatControl(idx int, at time.Time, raw []byte) string {
+	ts := at.UTC().Format("2006-01-02T15:04:05.000Z")
+	var m struct {
+		Type   string `json:"type"`
+		Source string `json:"source"`
+		Reason string `json:"reason"`
+	}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return fmt.Sprintf("%s viewer=%d control raw=%s", ts, idx, raw)
+	}
+	out := fmt.Sprintf("%s viewer=%d control type=%s", ts, idx, m.Type)
+	if m.Source != "" {
+		out += " source=" + m.Source
+	}
+	if m.Reason != "" {
+		out += " reason=" + m.Reason
+	}
+	return out
 }

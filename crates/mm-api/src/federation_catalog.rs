@@ -225,8 +225,45 @@ pub async fn pull_public_rooms(state: &SharedState, peer: &str) -> Result<usize,
     Ok(applied)
 }
 
+#[derive(Debug, Deserialize)]
+pub struct FederationSearchQuery {
+    pub q: String,
+    pub limit: Option<i64>,
+}
+
+/// Provider search (S5): the same catalogue search our own clients
+/// use, exposed to allow-listed peers / external index providers.
+async fn get_federation_search(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Query(query): Query<FederationSearchQuery>,
+) -> Result<Json<Vec<mm_db::models::CatalogueEntry>>, ApiError> {
+    let origin = headers
+        .get("x-mm-origin-server")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    if !origin_allowed(&state, origin) {
+        return Err(MMError::api(
+            ErrorCode::Forbidden,
+            "federation search is allow-list only",
+        )
+        .into());
+    }
+    let pool = state
+        .pg_pool
+        .as_ref()
+        .ok_or_else(|| MMError::Internal("PG pool not initialized".to_string()))?;
+    let entries = mm_db::catalog_db::search(
+        pool, &query.q, None, None, None, None, origin, false,
+        query.limit.unwrap_or(50).clamp(1, 200), 0,
+    )
+    .await?;
+    Ok(Json(entries))
+}
+
 pub fn routes(state: SharedState) -> Router {
     Router::new()
         .route("/catalog", get(get_catalog))
+        .route("/search", get(get_federation_search))
         .with_state(state)
 }

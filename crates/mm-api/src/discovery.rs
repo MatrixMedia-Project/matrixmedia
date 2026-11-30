@@ -515,6 +515,121 @@ pub async fn search_catalogue(
 }
 
 // ---------------------------------------------------------------------------
+// GET /discover/skeleton  (R6 provider contract, reference serving)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+pub struct SkeletonItem {
+    pub id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SkeletonResponse {
+    pub ranker: String,
+    pub items: Vec<SkeletonItem>,
+}
+
+/// The external-ranker contract (R6): an ordered list of catalogue
+/// ids + reasons, nothing else. A consuming server hydrates these ids
+/// from its own catalogue and re-applies every safety gate before
+/// serving. This server also serves its own skeleton as the reference
+/// provider.
+pub async fn get_skeleton(
+    auth: AuthUser,
+    State(state): State<SharedState>,
+    Query(query): Query<ForYouQuery>,
+) -> Result<Json<SkeletonResponse>, ApiError> {
+    require_monetization(&state)?;
+    let pool = pg_pool(&state)?;
+    let limit = query.limit.unwrap_or(20).clamp(1, 100);
+    let engine = trending_engine(&state)?;
+    let discovery = DiscoveryService::new(pool.clone(), engine);
+    let items = discovery.for_you(auth.user_id.0.as_str(), limit).await;
+    Ok(Json(SkeletonResponse {
+        ranker: "for_you_v1".to_string(),
+        items: items
+            .into_iter()
+            .map(|i| SkeletonItem {
+                id: i.stream_id,
+                reason: format!("{:?}", i.reason).to_lowercase(),
+            })
+            .collect(),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// GET /discover/continue-watching
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+pub struct ContinueWatchingItem {
+    pub recording_id: String,
+    pub stream_id: String,
+    pub host_user_id: String,
+    pub title: Option<String>,
+    pub watched_secs: i32,
+    pub duration_ms: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ContinueWatchingResponse {
+    pub items: Vec<ContinueWatchingItem>,
+}
+
+/// Recordings the user started but did not finish (latest view per
+/// recording, watched less than the recording's duration). Local data
+/// only — nothing here leaves the homeserver.
+pub async fn continue_watching(
+    auth: AuthUser,
+    State(state): State<SharedState>,
+    Query(query): Query<ForYouQuery>,
+) -> Result<Json<ContinueWatchingResponse>, ApiError> {
+    require_monetization(&state)?;
+    let pool = pg_pool(&state)?;
+    let limit = query.limit.unwrap_or(20).clamp(1, 100) as i64;
+
+    let rows: Vec<(String, String, String, Option<String>, Option<i32>, Option<i64>)> =
+        sqlx::query_as(
+            "SELECT r.id, r.stream_id, r.host_user_id, r.title,
+                    v.duration_secs, r.duration_ms
+             FROM mm_recordings r
+             JOIN (
+                 SELECT stream_id, MAX(created_at) AS last_view,
+                        MAX(duration_secs) AS duration_secs
+                 FROM mm_user_interactions
+                 WHERE user_id = $1 AND action_type = 'view'
+                 GROUP BY stream_id
+             ) v ON v.stream_id = r.stream_id
+             WHERE (r.duration_ms IS NULL
+                    OR COALESCE(v.duration_secs, 0) * 1000 < r.duration_ms)
+             ORDER BY v.last_view DESC
+             LIMIT $2",
+        )
+        .bind(auth.user_id.0.as_str())
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| MMError::Internal(format!("continue-watching query failed: {e}")))?;
+
+    Ok(Json(ContinueWatchingResponse {
+        items: rows
+            .into_iter()
+            .map(|(recording_id, stream_id, host, title, watched, duration_ms)| {
+                ContinueWatchingItem {
+                    recording_id,
+                    stream_id,
+                    host_user_id: host,
+                    title,
+                    watched_secs: watched.unwrap_or(0),
+                    duration_ms,
+                }
+            })
+            .collect(),
+    }))
+}
+
+// ---------------------------------------------------------------------------
 // GET|PUT /discover/prefs
 // ---------------------------------------------------------------------------
 
@@ -967,6 +1082,8 @@ pub fn routes(state: SharedState) -> axum::Router {
         .route("/discover/categories/{slug}", get(get_category_page))
         .route("/discover/search", get(search_catalogue))
         .route("/discover/prefs", get(get_discovery_prefs))
+        .route("/discover/continue-watching", get(continue_watching))
+        .route("/discover/skeleton", get(get_skeleton))
         .route("/discover/prefs", axum::routing::put(set_discovery_prefs))
         // Signal collection
         .route("/discover/interactions", post(record_interaction))

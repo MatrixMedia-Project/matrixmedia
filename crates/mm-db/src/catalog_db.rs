@@ -236,6 +236,15 @@ pub async fn search(
                OR host_user_id ILIKE '%' || $1 || '%'
                OR similarity(coalesce(title, ''), $1) > 0.15
                OR similarity(coalesce(host_user_id, ''), $1) > 0.2
+               -- Transcript/summary search inside VOD (S5 v1: the
+               -- in-row caption summaries; full transcript files are
+               -- a storage read and stay out of the index query).
+               OR (kind = 'vod' AND EXISTS (
+                   SELECT 1 FROM mm_recording_captions cap
+                   WHERE cap.recording_id = resource_id
+                     AND cap.status = 'ready'
+                     AND cap.summary_text ILIKE '%' || $1 || '%'
+               ))
            )
          ORDER BY
            (host_user_id = $1) DESC,

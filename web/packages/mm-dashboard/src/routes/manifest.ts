@@ -95,6 +95,8 @@ export const ROUTES: readonly RouteDef[] = [
     nav: { group: null, label: 'Earnings', icon: '$', order: 20 }, legacyPaths: [] },
   { id: 'creator-analytics', path: '/creator/analytics', mode: 'creator', demo: false, title: 'My Analytics',
     nav: { group: null, label: 'Analytics', icon: '↗', order: 30 }, legacyPaths: [] },
+  { id: 'discover', path: '/creator/discover', mode: 'creator', demo: false, title: 'Discover',
+    nav: { group: null, label: 'Discover', icon: '⌕', order: 35 }, legacyPaths: [] },
   { id: 'creator-tiers', path: '/creator/tiers', mode: 'creator', demo: false, title: 'My Tiers',
     nav: { group: null, label: 'Tiers', icon: '✱', order: 40 }, legacyPaths: [] },
   { id: 'creator-subscribers', path: '/creator/subscribers', mode: 'creator', demo: false, title: 'My Subscribers',

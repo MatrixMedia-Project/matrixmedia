@@ -496,3 +496,42 @@ export function getRoomTopDonors(
     `/analytics/rooms/${encodeURIComponent(roomId)}/top-donors?limit=${limit}`,
   );
 }
+
+// ---- Discovery search (S3) ----
+
+export interface SearchResult {
+  kind: string;
+  id: string;
+  origin_server: string;
+  room_id: string | null;
+  host_user_id: string | null;
+  title: string | null;
+  category: string | null;
+  tags: string[];
+  language: string | null;
+  content_rating: string;
+  live: boolean;
+  locked: boolean;
+  thumbnail_hint: string | null;
+}
+
+export interface SearchResponse {
+  results: SearchResult[];
+  next_cursor: number | null;
+}
+
+/** Search the public catalogue (live, VOD, rooms, creators, categories). */
+export async function searchDiscovery(q: string): Promise<SearchResponse> {
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    ...dashboardClientHeaders(),
+  };
+  const token = getToken();
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+  const res = await fetch(
+    `/_mm/client/v1/discover/search?q=${encodeURIComponent(q)}&limit=30`,
+    { headers },
+  );
+  if (!res.ok) throw await errorFrom(res);
+  return (await res.json()) as SearchResponse;
+}

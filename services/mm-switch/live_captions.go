@@ -1052,7 +1052,11 @@ func (t *captionTap) startFFmpeg(payloadType uint8) error {
 		_ = os.Remove(sdp.Name())
 		return err
 	}
-	cmd.Stderr = log.Writer()
+	// The process's stderr file itself, as it always was in a running switch. Not
+	// log.Writer(): that is the share grant redactor now (log_redact.go), which is
+	// not a file, so os/exec would open a pipe for it, and nothing here calls Wait
+	// to close one. ffmpeg prints no viewer or source ids.
+	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
 		udp.Close()
 		_ = os.Remove(sdp.Name())

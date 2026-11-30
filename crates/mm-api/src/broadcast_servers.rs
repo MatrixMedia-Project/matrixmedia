@@ -859,6 +859,8 @@ pub(crate) mod fixtures {
             id: id.into(),
             source_type: "webrtc".into(),
             active,
+            paused: false,
+            pause_reason: None,
         }
     }
 

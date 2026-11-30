@@ -80,6 +80,8 @@ fn populated() -> Arc<SnapshotCell> {
                 id: switch_source_id(STREAM_ID),
                 source_type: "webrtc".into(),
                 active: true,
+                paused: false,
+                pause_reason: None,
             }]),
             viewers: Ok(vec![SwitchViewer {
                 id: switch_viewer_id(STREAM_ID, VIEWER),

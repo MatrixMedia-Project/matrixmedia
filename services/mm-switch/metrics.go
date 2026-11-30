@@ -173,11 +173,13 @@ var resendRequestsTotal = promauto.NewCounterVec(
 
 // Programmes held by the switch (see HoldProgramme), by reason: "publisher_gone" when the
 // host's PeerConnection failed or closed, "host" when the host paused. Counted once per
-// hold, on the first reason.
+// hold, on the first reason. An upper bound on pauses and drops: a normal end where the
+// host's app hangs up before mm-core's end call lands is also counted ("publisher_gone",
+// with a "paused" just before "ended").
 var programmeHoldsTotal = promauto.NewCounterVec(
 	prometheus.CounterOpts{
 		Name: "mm_switch_programme_holds_total",
-		Help: "Programmes held (viewers told paused), by reason.",
+		Help: "Programmes held (viewers told paused), by reason. Upper bound: also counts normal ends where the host app hangs up before mm-core's end call lands.",
 	},
 	[]string{"reason"},
 )

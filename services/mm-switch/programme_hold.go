@@ -66,7 +66,9 @@ func (ms *MediaSwitch) HoldProgramme(id string, want Source, reason holdReason) 
 		return "", nil
 	}
 	wsrc, isWebRTC := src.(*WebRTCSource)
-	if !isWebRTC || !isProgrammeSourceID(id) {
+	// A WHIP source is never held (plan rule Q9): a WHIP re-publish is refused (409), so
+	// nothing would ever lift the hold.
+	if !isWebRTC || !isProgrammeSourceID(id) || wsrc.whip {
 		ms.mu.RUnlock()
 		return "", errNotProgramme
 	}
@@ -115,11 +117,18 @@ func pausedMessage(id string, reason holdReason) string {
 // and those put (back) onto a held programme, e.g. at the end of an ad break. Repeats
 // are harmless; the app treats "paused" as a state, not an event.
 //
-// Takes ms.mu and v.mu briefly; the caller must hold neither.
+// Under replaceMu, like HoldProgramme and ReplaceProgramme: otherwise a whole replace
+// could run between the lookup and the send, and a stale "paused" would follow its
+// "resumed". Takes replaceMu, then ms.mu and v.mu briefly; the caller must hold none of
+// them. The callers are SwitchViewer (after it releases ms.mu; only the HTTP handlers
+// call it, never under replaceMu) and the control channel's OnOpen, which pion runs on
+// its own goroutine.
 func (v *Viewer) tellHoldIfHeld() {
 	if v.sw == nil {
 		return
 	}
+	v.sw.replaceMu.Lock()
+	defer v.sw.replaceMu.Unlock()
 	id := v.ProgrammeSourceID()
 	if id == "" {
 		return
@@ -127,12 +136,34 @@ func (v *Viewer) tellHoldIfHeld() {
 	v.sw.mu.RLock()
 	src := v.sw.sources[id]
 	v.sw.mu.RUnlock()
+	if tellHoldLookedUp != nil {
+		tellHoldLookedUp()
+	}
 	wsrc, ok := src.(*WebRTCSource)
 	if !ok {
 		return
 	}
 	if reason := wsrc.heldFor(); reason != "" {
 		v.sendControlText("paused", pausedMessage(id, reason))
+	}
+}
+
+// tellHoldLookedUp, when set, runs inside tellHoldIfHeld between the source lookup and the
+// hold check. Tests only: it lets one interleave a replace there. Always nil in production.
+var tellHoldLookedUp func()
+
+// registerRecorderOn registers rec, a new recording built on wsrc, under id. A re-publish
+// may have replaced wsrc while the recorder was being built: that replace found no
+// recorder to move, so this moves it to the source now under id. Under replaceMu, so a
+// replace either finished before (and the move happens here) or starts after (and moves
+// the registered recorder itself), never both.
+func (ms *MediaSwitch) registerRecorderOn(id string, rec *WebMRecorder, wsrc *WebRTCSource) {
+	ms.replaceMu.Lock()
+	defer ms.replaceMu.Unlock()
+	ms.RegisterRecorder(id, rec)
+	// Outside ms.mu: moveTo takes the recorder and source locks.
+	if cur, ok := ms.GetSource(id).(*WebRTCSource); ok && cur != wsrc {
+		rec.moveTo(cur)
 	}
 }
 
@@ -145,6 +176,8 @@ func (v *Viewer) tellHoldIfHeld() {
 //   - the recorder, rebased onto src's RTP timeline and resumed if a hold paused it (a
 //     recording the host paused stays paused);
 //   - the caption tap.
+//
+// An old WHIP source's session is ended without telling mm-core the broadcast ended.
 //
 // When there was an old source, every viewer whose programme it is, ad breaks included,
 // is told {"type":"resumed"}. Returns the old source (nil on a first publish).
@@ -183,6 +216,12 @@ func (ms *MediaSwitch) ReplaceProgramme(id string, src *WebRTCSource) (old Sourc
 	ms.attachCaptionIfOptedIn(id)
 	if old == nil {
 		return nil
+	}
+	// The app took over a WHIP (OBS) broadcast: the broadcast goes on, so stopping the
+	// WHIP source must not tell mm-core it ended. Detached before Stop, so no gone
+	// callback can run with the end notification still attached.
+	if w, ok := old.(*WebRTCSource); ok && w.whip {
+		whipReg.detachSource(w)
 	}
 	old.Stop()
 	msg := resumedMessage(id)

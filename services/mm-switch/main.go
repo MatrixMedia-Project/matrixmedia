@@ -796,7 +796,8 @@ func handleStartOrResumeRecording(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	mediaSwitch.RegisterRecorder(sourceID, rec)
+	// Moves the recorder on if a re-publish replaced wsrc since GetSource above.
+	mediaSwitch.registerRecorderOn(sourceID, rec, wsrc)
 	// Consent rides the record-start call so the tap decision needs no
 	// extra round trip (see SetCaptionFlag). Binding an already-running
 	// live tap opens the recording window at the current tap clock, so

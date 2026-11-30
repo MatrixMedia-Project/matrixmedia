@@ -231,6 +231,30 @@ func (reg *whipRegistry) publisherGone(sess *whipSession) {
 	reg.notifyStreamEnd(sess)
 }
 
+// detachSource ends the WHIP session whose publisher is src WITHOUT telling mm-core the
+// broadcast ended: the host's app re-published under the same id and took the programme
+// over (see MediaSwitch.ReplaceProgramme), so the broadcast is still live. The gone
+// callback is cleared first, then the session is claimed, so neither a late PC-gone nor
+// the encoder's DELETE (now a 404) can end the stream. Takes src.mu, then reg.mu, one at
+// a time; the caller holds no ms.mu.
+func (reg *whipRegistry) detachSource(src *WebRTCSource) {
+	src.mu.Lock()
+	src.onPublisherGone = nil
+	src.mu.Unlock()
+	reg.mu.Lock()
+	var id string
+	for sid, sess := range reg.sessions {
+		if sess.src == src {
+			id = sid
+			break
+		}
+	}
+	reg.mu.Unlock()
+	if id != "" && reg.claimSession(id) != nil {
+		log.Printf("[whip] session %s taken over by a re-publish of %s; broadcast still live, not ending it", id, src.id)
+	}
+}
+
 var whipReg = newWHIPRegistry(newHTTPWHIPKeyResolver())
 
 func newSessionID() string {
@@ -303,6 +327,7 @@ func whipCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	src := NewWebRTCSource(sourceID, pc)
+	src.whip = true
 	negotiated := false
 	defer func() {
 		if !negotiated {

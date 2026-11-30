@@ -59,6 +59,12 @@ type WebRTCSource struct {
 	// reaches Failed/Closed. WHIP sessions use it to tell mm-core the
 	// broadcast ended; app publishers leave it nil.
 	onPublisherGone func()
+
+	// whip marks a WHIP ingest source (OBS and other encoders, see whip.go). Set before
+	// the source is registered and never changed. A WHIP source is never held (a WHIP
+	// re-publish is refused, so nothing would lift the hold), and a re-publish from the
+	// app that takes its programme over detaches its WHIP session first.
+	whip bool
 }
 
 // keyframeRequestInterval is the minimum gap between two PLIs to one publisher, whoever

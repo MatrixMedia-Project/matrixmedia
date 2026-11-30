@@ -134,6 +134,17 @@ impl AppserviceHandler {
         self
     }
 
+    /// Set the federation origin allow/deny lists for the catalogue
+    /// mirror (`federation.allow_list` / `federation.deny_list`).
+    pub fn with_federation_lists(mut self, allow: Vec<String>, deny: Vec<String>) -> Self {
+        if let Some(indexer) = self.feed_indexer.take() {
+            let mut indexer = (*indexer).clone();
+            indexer.set_federation_lists(allow, deny);
+            self.feed_indexer = Some(Arc::new(indexer));
+        }
+        self
+    }
+
     /// Set the feed indexer's sender check (`matrix.feed_sender_check`).
     pub fn with_feed_sender_check(mut self, mode: crate::feed_indexer::SenderCheck) -> Self {
         if let Some(indexer) = self.feed_indexer.take() {

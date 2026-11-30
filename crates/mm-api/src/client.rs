@@ -946,6 +946,7 @@ pub(crate) async fn publish_stream_started(
     // Go-live follow fan-out (V065): best-effort, spawned so stream
     // creation never waits on followers' rooms.
     crate::follow_rooms::spawn_notify_go_live(state, stream, title.map(str::to_string));
+    crate::directory_announce::announce_started(state, stream, title.map(str::to_string));
     // Public catalogue (V070, C1): live entry for discoverable streams.
     // Spawned/best-effort like the fan-out above.
     if let Some(pool) = state.pg_pool.clone() {
@@ -4418,6 +4419,14 @@ async fn end_stream(
         crate::stream_lifecycle::RecordingRelease::Publish,
     )
     .await?;
+
+    // Directory announce (F1): peers drop the live entry on this, or
+    // via catalogue TTL if we never send it.
+    let duration_ms = chrono::Utc::now()
+        .signed_duration_since(stream.started_at)
+        .num_milliseconds()
+        .max(0);
+    crate::directory_announce::announce_ended(&state, &stream, duration_ms);
 
     Ok(Json(OkResponse { ok: true }))
 }

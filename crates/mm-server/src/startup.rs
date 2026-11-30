@@ -199,7 +199,11 @@ pub async fn run(
     .with_read_namespaces(written_namespaces)
     .with_feed_sender_check(mm_matrix::feed_indexer::SenderCheck::from_setting(
         &config.matrix.feed_sender_check,
-    ));
+    ))
+    .with_federation_lists(
+        config.federation.allow_list.clone(),
+        config.federation.deny_list.clone(),
+    );
 
     // ---------------------------------------------------------------
     // 7. Prometheus metrics

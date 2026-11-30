@@ -734,6 +734,12 @@ pub struct FederationConfig {
     #[serde(default)]
     pub allow_list: Vec<String>,
 
+    /// Directory rooms (Matrix room ids) this server announces public
+    /// stream starts/ends into and reads announcements from (federated
+    /// discovery, F1). Empty = no directory participation.
+    #[serde(default)]
+    pub directory_rooms: Vec<String>,
+
     /// Denylist: servers listed here are blocked even if allowlist is empty.
     #[serde(default)]
     pub deny_list: Vec<String>,
@@ -763,6 +769,7 @@ impl Default for FederationConfig {
             enabled: false,
             allow_list: vec![],
             deny_list: vec![],
+            directory_rooms: vec![],
             validation_timeout_secs: 10,
             validation_cache_ttl_secs: 300,
         }
@@ -1640,6 +1647,14 @@ impl Config {
         if let Ok(v) = std::env::var("MM_FEDERATION_ALLOW_LIST") {
             info!("Config override: MM_FEDERATION_ALLOW_LIST");
             self.federation.allow_list = v
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Ok(v) = std::env::var("MM_FEDERATION_DIRECTORY_ROOMS") {
+            info!("Config override: MM_FEDERATION_DIRECTORY_ROOMS");
+            self.federation.directory_rooms = v
                 .split(',')
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())

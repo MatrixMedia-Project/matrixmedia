@@ -854,11 +854,14 @@ func (ms *MediaSwitch) attachCaptionIfOptedIn(id string) {
 	ms.mu.RLock()
 	tap, hasTap := ms.captionTaps[id]
 	src, hasSrc := ms.sources[id]
+	rec := ms.recorders[id]
+	ms.mu.RUnlock()
+	// Only an active recording opens a caption recording window: one the host paused
+	// stays paused across a re-publish. State() is read outside ms.mu (recorder lock).
 	var recordingID string
-	if rec := ms.recorders[id]; rec != nil {
+	if rec != nil && rec.State() == RecordingActive {
 		recordingID = rec.ID()
 	}
-	ms.mu.RUnlock()
 	wsrc, ok := src.(*WebRTCSource)
 	if !ok || !hasSrc {
 		return
@@ -897,13 +900,14 @@ func (ms *MediaSwitch) emitCaptionBatch(sourceID, msg string) {
 		if v.CurrentSourceID() != sourceID {
 			continue
 		}
-		v.sendCaptionText(msg)
+		v.sendControlText("caption", msg)
 	}
 }
 
-// sendCaptionText is the caption analogue of the codec signal: best effort,
-// never blocks media.
-func (v *Viewer) sendCaptionText(msg string) {
+// sendControlText sends msg on the viewer's mm-control channel, the analogue of the codec
+// signal: best effort, silent on a missing or closed channel, never blocks media. what
+// names the message in the log line.
+func (v *Viewer) sendControlText(what, msg string) {
 	v.mu.RLock()
 	dc := v.control
 	v.mu.RUnlock()
@@ -911,7 +915,7 @@ func (v *Viewer) sendCaptionText(msg string) {
 		return
 	}
 	if err := dc.SendText(msg); err != nil {
-		log.Printf("[viewer:%s] could not send caption: %v", v.id, err)
+		log.Printf("[viewer:%s] could not send %s: %v", v.id, what, err)
 	}
 }
 

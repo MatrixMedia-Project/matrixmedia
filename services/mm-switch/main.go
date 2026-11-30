@@ -164,6 +164,9 @@ func main() {
 	mux.Handle("POST /api/sources/{id}/captions", wrapAuth(authSecret, serverOnly, handleSourceCaptions))
 	mux.Handle("DELETE /api/sources/{id}/record", wrapAuth(authSecret, serverOnly, handlePauseRecording))
 	mux.Handle("POST /api/sources/{id}/record/finalise", wrapAuth(authSecret, serverOnly, handleFinaliseRecording))
+	// Hold the programme (host pause). Server only: mm-core decides who may pause; there
+	// is no un-pause route, a re-publish lifts the hold.
+	mux.Handle("POST /api/sources/{id}/pause", wrapAuth(authSecret, serverOnly, handlePauseSource))
 	mux.Handle("GET /api/recordings/{id}/mp4", wrapAuth(authSecret, serverOnly, handleMP4Status))
 
 	// Relay management — auth: server only
@@ -444,6 +447,9 @@ func handlePublishOffer(w http.ResponseWriter, r *http.Request) {
 	// pc.OnTrack, and tracks arrive with the remote description. But it is NOT published
 	// to the switch until the offer actually succeeds. See below.
 	src := NewWebRTCSource(req.ID, pc)
+	// A publisher that hangs up or drops holds its programme (viewers told "paused")
+	// instead of leaving them on a frozen picture.
+	mediaSwitch.watchPublisher(req.ID, src)
 
 	// A failed offer must leave NOTHING behind:
 	//
@@ -493,8 +499,14 @@ func handlePublishOffer(w http.ResponseWriter, r *http.Request) {
 	}
 	<-gatherComplete
 
-	// Negotiation succeeded — only now does this source become visible to viewers.
-	mediaSwitch.AddSource(req.ID, src)
+	// Negotiation succeeded — only now does this source become visible to viewers. A
+	// programme re-published under the same id replaces the old one, taking over its
+	// viewers, recorder and caption tap.
+	if isProgrammeSourceID(req.ID) {
+		mediaSwitch.ReplaceProgramme(req.ID, src)
+	} else {
+		mediaSwitch.AddSource(req.ID, src)
+	}
 	registered = true
 
 	negotiated = true
@@ -784,7 +796,8 @@ func handleStartOrResumeRecording(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	mediaSwitch.RegisterRecorder(sourceID, rec)
+	// Moves the recorder on if a re-publish replaced wsrc since GetSource above.
+	mediaSwitch.registerRecorderOn(sourceID, rec, wsrc)
 	// Consent rides the record-start call so the tap decision needs no
 	// extra round trip (see SetCaptionFlag). Binding an already-running
 	// live tap opens the recording window at the current tap clock, so
@@ -849,6 +862,26 @@ func handlePauseRecording(w http.ResponseWriter, r *http.Request) {
 		"id":    sourceID,
 		"state": string(rec.State()),
 	})
+}
+
+// POST /api/sources/{id}/pause — hold the programme for the host. 200 with the reason in
+// force (a repeat, or a programme already held because its publisher is gone, keeps the
+// first reason); 404 for an unknown source; 400 for a source that is not a programme.
+func handlePauseSource(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	reason, err := switchRef().HoldProgramme(id, nil, holdByHost)
+	switch {
+	case errors.Is(err, errNoSource):
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	case errors.Is(err, errNotProgramme):
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	case err != nil:
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	jsonReply(w, map[string]any{"id": id, "paused": true, "reason": reason})
 }
 
 // POST /api/sources/{id}/record/finalise — close the recording and

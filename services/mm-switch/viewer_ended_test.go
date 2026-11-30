@@ -32,6 +32,13 @@ type viewerApp struct {
 // whether the app opens the mm-control channel (new apps do, old builds don't).
 func connectViewerApp(t *testing.T, ms *MediaSwitch, id string, withControl bool) *viewerApp {
 	t.Helper()
+	return connectViewerAppAfter(t, ms, id, withControl, nil)
+}
+
+// connectViewerAppAfter is connectViewerApp with a hook that runs once the viewer is
+// registered but before anything is negotiated (so before its control channel opens).
+func connectViewerAppAfter(t *testing.T, ms *MediaSwitch, id string, withControl bool, beforeConnect func(*Viewer)) *viewerApp {
+	t.Helper()
 	appPC := mustPC(t, rigSettings(5*time.Second))
 	srvPC := mustPC(t, rigSettings(5*time.Second))
 	v, err := NewViewer(id, srvPC, ms)
@@ -39,6 +46,9 @@ func connectViewerApp(t *testing.T, ms *MediaSwitch, id string, withControl bool
 		t.Fatalf("NewViewer: %v", err)
 	}
 	ms.AddViewer(id, v)
+	if beforeConnect != nil {
+		beforeConnect(v)
+	}
 
 	app := &viewerApp{v: v, pc: appPC, messages: make(chan string, 8), ctlClose: make(chan struct{})}
 	for _, kind := range []webrtc.RTPCodecType{webrtc.RTPCodecTypeVideo, webrtc.RTPCodecTypeAudio} {
@@ -251,4 +261,25 @@ func TestOnlyTheEndedProgrammesViewersAreEnded(t *testing.T) {
 	if !viewerRegistered(ms, "viewer-b--erin") {
 		t.Fatal("ending stream-a removed a viewer of stream-b")
 	}
+}
+
+// End after a re-publish: the viewers the replace moved are the new source's, and ending
+// the programme still tells them "ended" and hangs up.
+func TestEndingAReplacedProgrammeEndsItsMovedViewers(t *testing.T) {
+	useShortEndedGrace(t)
+	ms := NewMediaSwitch()
+	ms.AddSource("stream-a", &fakeSource{typ: "webrtc"})
+	app := connectViewerApp(t, ms, "viewer-a--alice", true)
+	watch(t, ms, app, "stream-a")
+	fresh := newTestWebRTCSource("stream-a")
+	ms.ReplaceProgramme("stream-a", fresh)
+	expectResumed(t, app, "stream-a")
+	waitSubscribedTo(t, app.v, fresh)
+
+	ms.RemoveSource("stream-a")
+
+	expectEnded(t, app, "stream-a")
+	waitUntil(t, 3*time.Second, "viewer removed from the switch", func() bool {
+		return !viewerRegistered(ms, "viewer-a--alice")
+	})
 }

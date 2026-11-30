@@ -10,6 +10,11 @@ import (
 // It manages sources (inputs) and viewers (outputs).
 // Any viewer can be switched to any source independently.
 type MediaSwitch struct {
+	// replaceMu serialises ReplaceProgramme and HoldProgramme, so two re-publishes racing
+	// under one id cannot interleave their moves, and a hold cannot land its side effects
+	// on what a replace has just moved. Taken before mu, never under it.
+	replaceMu sync.Mutex
+
 	mu        sync.RWMutex
 	sources   map[string]Source        // sourceID -> Source
 	viewers   map[string]*Viewer       // viewerID -> Viewer
@@ -269,20 +274,27 @@ func (ms *MediaSwitch) removeViewer(id string, want *Viewer) {
 // This is the core operation: seamless source switching per viewer.
 func (ms *MediaSwitch) SwitchViewer(viewerID, sourceID string) error {
 	ms.mu.RLock()
-	defer ms.mu.RUnlock()
-
 	v, ok := ms.viewers[viewerID]
 	if !ok {
+		ms.mu.RUnlock()
 		return fmt.Errorf("viewer %s not found", viewerID)
 	}
 
 	src, ok := ms.sources[sourceID]
 	if !ok {
+		ms.mu.RUnlock()
 		return fmt.Errorf("source %s not found", sourceID)
 	}
 
 	v.SwitchTo(sourceID, src)
+	ms.mu.RUnlock()
 	log.Printf("[switch] viewer %s -> source %s", viewerID, sourceID)
+
+	// Onto a held programme (back from an ad, or a channel that opened before the
+	// switch): tell the viewer now. Outside ms.mu: it sends on the data channel.
+	if isProgrammeSourceID(sourceID) {
+		v.tellHoldIfHeld()
+	}
 	return nil
 }
 
@@ -293,10 +305,17 @@ func (ms *MediaSwitch) ListSources() []SourceInfo {
 
 	var result []SourceInfo
 	for id, src := range ms.sources {
+		var held holdReason
+		if w, ok := src.(*WebRTCSource); ok {
+			held = w.heldFor()
+		}
 		result = append(result, SourceInfo{
-			ID:     id,
-			Type:   src.Type(),
-			Active: src.IsActive(),
+			ID:   id,
+			Type: src.Type(),
+			// A held programme is not live, whatever its PeerConnection says.
+			Active:      src.IsActive() && held == "",
+			Paused:      held != "",
+			PauseReason: string(held),
 		})
 	}
 	return result
@@ -338,6 +357,10 @@ type SourceInfo struct {
 	ID     string `json:"id"`
 	Type   string `json:"type"`
 	Active bool   `json:"active"`
+	// Paused is true while the programme is held (see HoldProgramme); PauseReason is the
+	// holdReason. Read by mm-core's switch reader.
+	Paused      bool   `json:"paused"`
+	PauseReason string `json:"pause_reason,omitempty"`
 }
 
 type ViewerInfo struct {

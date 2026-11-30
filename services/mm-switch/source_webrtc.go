@@ -26,6 +26,11 @@ type WebRTCSource struct {
 	// and a new source (no ICE restart / renegotiation), so stickiness costs nothing.
 	// Guarded by mu, like active.
 	gone bool
+	// held is why the programme is held ("" when it is not): set once by hold, the first
+	// reason winning. A held source forwards nothing. It is separate from gone/active: a
+	// hold is the switch's decision about the programme, gone is the PeerConnection's.
+	// Guarded by mu.
+	held holdReason
 
 	mu          sync.RWMutex
 	subscribers map[string]PacketHandler
@@ -54,6 +59,12 @@ type WebRTCSource struct {
 	// reaches Failed/Closed. WHIP sessions use it to tell mm-core the
 	// broadcast ended; app publishers leave it nil.
 	onPublisherGone func()
+
+	// whip marks a WHIP ingest source (OBS and other encoders, see whip.go). Set before
+	// the source is registered and never changed. A WHIP source is never held (a WHIP
+	// re-publish is refused, so nothing would lift the hold), and a re-publish from the
+	// app that takes its programme over detaches its WHIP session first.
+	whip bool
 }
 
 // keyframeRequestInterval is the minimum gap between two PLIs to one publisher, whoever
@@ -232,6 +243,11 @@ func (s *WebRTCSource) ingest(win *seqWindow, kind string, pkt *rtp.Packet) bool
 // instead of killing the process (ADR-04 Phase 1).
 func (s *WebRTCSource) fanout(kind string, pkt *rtp.Packet) {
 	s.mu.RLock()
+	if s.held != "" {
+		// A held programme forwards nothing until it is replaced.
+		s.mu.RUnlock()
+		return
+	}
 	panicked := dispatchAll(s.id, s.subscribers, kind, pkt)
 	s.mu.RUnlock()
 	quarantineSubscribers(s.id, &s.mu, s.subscribers, panicked)
@@ -278,6 +294,25 @@ func (s *WebRTCSource) claimKeyframeRequest() bool {
 	}
 	s.lastPLI = now
 	return true
+}
+
+// hold marks the programme held for reason. It reports whether this call held it: the
+// first reason wins, and later calls change nothing.
+func (s *WebRTCSource) hold(reason holdReason) (first bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.held != "" {
+		return false
+	}
+	s.held = reason
+	return true
+}
+
+// heldFor is why the programme is held, "" when it is not.
+func (s *WebRTCSource) heldFor() holdReason {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.held
 }
 
 func (s *WebRTCSource) Type() string   { return "webrtc" }
@@ -334,7 +369,10 @@ func (s *WebRTCSource) Stop() {
 	default:
 		close(s.stopCh)
 	}
-	s.pc.Close()
+	// Tests build sources without a PeerConnection.
+	if s.pc != nil {
+		s.pc.Close()
+	}
 }
 
 var _ Source = (*WebRTCSource)(nil)

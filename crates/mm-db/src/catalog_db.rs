@@ -132,6 +132,72 @@ pub async fn list_since(
     .map_err(db_err)
 }
 
+/// One grouped search over the catalogue (S1). Ordering: exact host
+/// hits first, then live before VOD, then text rank + trigram
+/// similarity, then recency. `requester` applies block gates in SQL:
+/// creators who blocked the requester, and creators the requester (as
+/// a creator) blocked, never appear. Mature rows are excluded unless
+/// `include_mature`.
+#[allow(clippy::too_many_arguments)]
+pub async fn search(
+    pool: &PgPool,
+    query: &str,
+    kind: Option<&str>,
+    category_slug: Option<&str>,
+    tag: Option<&str>,
+    language: Option<&str>,
+    requester_user_id: &str,
+    include_mature: bool,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<CatalogueEntry>, MMError> {
+    sqlx::query_as::<_, CatalogueEntry>(
+        "SELECT origin_server, kind, resource_id, room_id, host_user_id, title,
+                category_slug, tags, language, content_rating, min_tier_level,
+                status, thumbnail_hint, viewer_count, provenance, updated_at
+         FROM mm_public_catalogue
+         WHERE ($2::text IS NULL OR kind = $2)
+           AND ($3::text IS NULL OR category_slug = $3)
+           AND ($4::text IS NULL OR $4 = ANY(tags))
+           AND ($5::text IS NULL OR language = $5)
+           AND ($7::bool OR content_rating <> 'mature')
+           AND NOT EXISTS (
+               SELECT 1 FROM mm_creator_blocks b
+               WHERE (b.creator_user_id = host_user_id AND b.blocked_user_id = $6)
+                  OR (b.creator_user_id = $6 AND b.blocked_user_id = host_user_id)
+           )
+           AND (
+               host_user_id = $1
+               OR room_id = $1
+               OR search_tsv @@ websearch_to_tsquery('simple', $1)
+               OR title ILIKE '%' || $1 || '%'
+               OR host_user_id ILIKE '%' || $1 || '%'
+               OR similarity(coalesce(title, ''), $1) > 0.15
+               OR similarity(coalesce(host_user_id, ''), $1) > 0.2
+           )
+         ORDER BY
+           (host_user_id = $1) DESC,
+           (kind = 'live') DESC,
+           ts_rank(search_tsv, websearch_to_tsquery('simple', $1)) DESC,
+           GREATEST(similarity(coalesce(title, ''), $1),
+                    similarity(coalesce(host_user_id, ''), $1)) DESC,
+           updated_at DESC
+         LIMIT $8 OFFSET $9",
+    )
+    .bind(query)
+    .bind(kind)
+    .bind(category_slug)
+    .bind(tag)
+    .bind(language)
+    .bind(requester_user_id)
+    .bind(include_mature)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await
+    .map_err(db_err)
+}
+
 /// Drop live entries whose heartbeat is older than `ttl_secs`
 /// (a vanished origin's live streams time out on their own).
 pub async fn expire_live(pool: &PgPool, ttl_secs: i64) -> Result<u64, MMError> {

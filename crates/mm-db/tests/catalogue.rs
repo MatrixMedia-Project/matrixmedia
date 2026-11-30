@@ -111,3 +111,65 @@ async fn catalogue_upsert_tombstone_expire() {
     assert_eq!(mine.len(), 1);
     assert_eq!(mine[0].kind, "vod");
 }
+
+#[tokio::test]
+async fn search_finds_by_title_host_and_typo() {
+    let _g = lock().lock().await;
+    let Some(pool) = try_pool().await else { return };
+    ensure_migrations(&pool).await;
+    let origin = format!("search-{}.test", uuid::Uuid::new_v4().simple());
+
+    let mut live = entry(&origin, "s1", "live");
+    live.title = Some("Morning Piano Practice".to_string());
+    live.host_user_id = Some(format!("@pianist:{origin}"));
+    catalog_db::upsert_entry(&pool, &live).await.expect("live");
+    let mut mature = entry(&origin, "r9", "vod");
+    mature.title = Some("Late Night Piano".to_string());
+    mature.host_user_id = Some(format!("@pianist:{origin}"));
+    mature.content_rating = "mature".to_string();
+    catalog_db::upsert_entry(&pool, &mature).await.expect("vod");
+
+    // Exact-ish text finds the live entry first.
+    let hits = catalog_db::search(
+        &pool, "piano", None, None, None, None, "@viewer:test", false, 10, 0,
+    )
+    .await
+    .expect("search piano");
+    assert_eq!(hits.len(), 1, "mature hidden by default: {hits:?}");
+    assert_eq!(hits[0].resource_id, "s1");
+
+    // Mature appears only with explicit opt-in.
+    let hits = catalog_db::search(
+        &pool, "piano", None, None, None, None, "@viewer:test", true, 10, 0,
+    )
+    .await
+    .expect("search piano mature");
+    assert_eq!(hits.len(), 2);
+
+    // Two-character typo still finds the creator (trigram path).
+    let hits = catalog_db::search(
+        &pool, "pianost", None, None, None, None, "@viewer:test", false, 10, 0,
+    )
+    .await
+    .expect("search typo");
+    assert!(
+        hits.iter().any(|h| h.resource_id == "s1"),
+        "typo search missed: {hits:?}"
+    );
+
+    // A blocked creator disappears for the blocked requester.
+    sqlx::query(
+        "INSERT INTO mm_creator_blocks (creator_user_id, blocked_user_id) VALUES ($1, $2)",
+    )
+    .bind(format!("@pianist:{origin}"))
+    .bind("@viewer:test")
+    .execute(&pool)
+    .await
+    .expect("block");
+    let hits = catalog_db::search(
+        &pool, "piano", None, None, None, None, "@viewer:test", true, 10, 0,
+    )
+    .await
+    .expect("search blocked");
+    assert!(hits.is_empty(), "blocked creator leaked: {hits:?}");
+}

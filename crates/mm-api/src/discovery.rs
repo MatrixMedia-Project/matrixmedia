@@ -383,6 +383,121 @@ pub async fn get_category_page(
 }
 
 // ---------------------------------------------------------------------------
+// GET /discover/search
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct SearchQuery {
+    pub q: String,
+    #[serde(rename = "type")]
+    pub kind: Option<String>,
+    pub category: Option<String>,
+    pub tag: Option<String>,
+    pub lang: Option<String>,
+    /// Explicit per-request opt-in to mature-labelled results.
+    pub mature: Option<bool>,
+    pub limit: Option<i64>,
+    pub cursor: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SearchResultResponse {
+    pub kind: String,
+    pub id: String,
+    pub origin_server: String,
+    pub room_id: Option<String>,
+    pub host_user_id: Option<String>,
+    pub title: Option<String>,
+    pub category: Option<String>,
+    pub tags: Vec<String>,
+    pub language: Option<String>,
+    pub content_rating: String,
+    pub live: bool,
+    pub locked: bool,
+    pub thumbnail_hint: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SearchResponse {
+    pub results: Vec<SearchResultResponse>,
+    pub next_cursor: Option<i64>,
+}
+
+/// Search the public catalogue (S1+S2): live broadcasts, VOD, rooms,
+/// creators, categories. Safety gates run in the query (blocks, mature
+/// filter); tier-gated entries return `locked` with no playable URL.
+pub async fn search_catalogue(
+    auth: AuthUser,
+    State(state): State<SharedState>,
+    Query(query): Query<SearchQuery>,
+) -> Result<Json<SearchResponse>, ApiError> {
+    require_monetization(&state)?;
+    let pool = pg_pool(&state)?;
+    let q = query.q.trim().to_string();
+    if q.is_empty() {
+        return Ok(Json(SearchResponse {
+            results: Vec::new(),
+            next_cursor: None,
+        }));
+    }
+    let limit = query.limit.unwrap_or(20).clamp(1, 50);
+    let offset = query.cursor.unwrap_or(0).max(0);
+
+    let entries = mm_db::catalog_db::search(
+        pool,
+        &q,
+        query.kind.as_deref(),
+        query.category.as_deref(),
+        query.tag.as_deref().map(|t| t.trim().to_lowercase()).as_deref(),
+        query.lang.as_deref(),
+        auth.user_id.0.as_str(),
+        query.mature.unwrap_or(false),
+        limit + 1,
+        offset,
+    )
+    .await?;
+
+    let has_more = entries.len() as i64 > limit;
+    let mut results = Vec::new();
+    for entry in entries.into_iter().take(limit as usize) {
+        // Locked = tier gate above the requester's tier for that creator.
+        let locked = match (entry.min_tier_level, &entry.host_user_id) {
+            (Some(gate), Some(host)) if gate > 0 => {
+                let tier = crate::follow_rooms::follower_tier_level(
+                    state.db.as_ref(),
+                    auth.user_id.0.as_str(),
+                    host,
+                )
+                .await
+                .unwrap_or(0);
+                tier < gate
+            }
+            _ => false,
+        };
+        results.push(SearchResultResponse {
+            kind: entry.kind.clone(),
+            id: entry.resource_id,
+            origin_server: entry.origin_server,
+            room_id: if locked { None } else { entry.room_id },
+            host_user_id: entry.host_user_id,
+            title: entry.title,
+            category: entry.category_slug,
+            tags: entry.tags,
+            language: entry.language,
+            content_rating: entry.content_rating,
+            live: entry.kind == "live",
+            locked,
+            thumbnail_hint: entry.thumbnail_hint,
+        });
+    }
+
+    Ok(Json(SearchResponse {
+        results,
+        next_cursor: if has_more { Some(offset + limit) } else { None },
+    }))
+}
+
+// ---------------------------------------------------------------------------
 // GET /streams/{id}/related
 // ---------------------------------------------------------------------------
 
@@ -798,6 +913,7 @@ pub fn routes(state: SharedState) -> axum::Router {
         .route("/discover/creators", get(list_creators))
         .route("/discover/categories", get(list_categories))
         .route("/discover/categories/{slug}", get(get_category_page))
+        .route("/discover/search", get(search_catalogue))
         // Signal collection
         .route("/discover/interactions", post(record_interaction))
         .route("/streams/{id}/interactions", get(get_interactions))

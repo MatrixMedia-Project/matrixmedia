@@ -166,6 +166,10 @@ type WebMRecorder struct {
 	lastSeenAudioRTP uint32
 	pausedAtVideo    uint32 // last RTP we kept for video
 	pausedAtAudio    uint32 // last RTP we kept for audio
+
+	// pausedByHold: this pause was made by a programme hold (pauseForHold), not by the
+	// host, so lifting the hold may resume it. Guarded by mu.
+	pausedByHold bool
 }
 
 // NewWebMRecorder opens the output file, writes the WebM header (EBML
@@ -373,10 +377,30 @@ func (r *WebMRecorder) markFailed(reason string, fromWriter bool) {
 	log.Printf("[recorder:%s] FAILED (%s) — partial file kept at %s", r.id, reason, r.path)
 }
 
-// Pause stops accepting packets without closing the file. Idempotent.
+// Pause stops accepting packets without closing the file. Idempotent. A pause the host
+// asks for is the host's: it clears pausedByHold, so lifting the hold will not resume it.
 func (r *WebMRecorder) Pause() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.pausedByHold = false
+	r.pauseLocked()
+}
+
+// pauseForHold pauses the recording because its programme is held (see HoldProgramme).
+// Only an active recording is paused and marked pausedByHold; one the host already
+// paused stays the host's.
+func (r *WebMRecorder) pauseForHold() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.state != RecordingActive {
+		return
+	}
+	r.pausedByHold = true
+	r.pauseLocked()
+}
+
+// pauseLocked moves an active recording to paused. r.mu must be held.
+func (r *WebMRecorder) pauseLocked() {
 	if r.state != RecordingActive {
 		return
 	}
@@ -395,6 +419,7 @@ func (r *WebMRecorder) Resume() {
 	if r.state != RecordingPaused {
 		return
 	}
+	r.pausedByHold = false
 	// Bump shift by the gap between the last accepted frame and the
 	// most recent packet seen during pause. If no packets arrived
 	// during pause (nothing changed), shift is unchanged.

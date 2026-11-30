@@ -170,3 +170,14 @@ var resendRequestsTotal = promauto.NewCounterVec(
 	},
 	[]string{"result"},
 )
+
+// Programmes held by the switch (see HoldProgramme), by reason: "publisher_gone" when the
+// host's PeerConnection failed or closed, "host" when the host paused. Counted once per
+// hold, on the first reason.
+var programmeHoldsTotal = promauto.NewCounterVec(
+	prometheus.CounterOpts{
+		Name: "mm_switch_programme_holds_total",
+		Help: "Programmes held (viewers told paused), by reason.",
+	},
+	[]string{"reason"},
+)

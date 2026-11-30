@@ -897,13 +897,14 @@ func (ms *MediaSwitch) emitCaptionBatch(sourceID, msg string) {
 		if v.CurrentSourceID() != sourceID {
 			continue
 		}
-		v.sendCaptionText(msg)
+		v.sendControlText("caption", msg)
 	}
 }
 
-// sendCaptionText is the caption analogue of the codec signal: best effort,
-// never blocks media.
-func (v *Viewer) sendCaptionText(msg string) {
+// sendControlText sends msg on the viewer's mm-control channel, the analogue of the codec
+// signal: best effort, silent on a missing or closed channel, never blocks media. what
+// names the message in the log line.
+func (v *Viewer) sendControlText(what, msg string) {
 	v.mu.RLock()
 	dc := v.control
 	v.mu.RUnlock()
@@ -911,7 +912,7 @@ func (v *Viewer) sendCaptionText(msg string) {
 		return
 	}
 	if err := dc.SendText(msg); err != nil {
-		log.Printf("[viewer:%s] could not send caption: %v", v.id, err)
+		log.Printf("[viewer:%s] could not send %s: %v", v.id, what, err)
 	}
 }
 

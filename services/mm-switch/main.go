@@ -444,6 +444,9 @@ func handlePublishOffer(w http.ResponseWriter, r *http.Request) {
 	// pc.OnTrack, and tracks arrive with the remote description. But it is NOT published
 	// to the switch until the offer actually succeeds. See below.
 	src := NewWebRTCSource(req.ID, pc)
+	// A publisher that hangs up or drops holds its programme (viewers told "paused")
+	// instead of leaving them on a frozen picture.
+	mediaSwitch.watchPublisher(req.ID, src)
 
 	// A failed offer must leave NOTHING behind:
 	//

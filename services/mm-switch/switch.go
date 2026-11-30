@@ -293,10 +293,17 @@ func (ms *MediaSwitch) ListSources() []SourceInfo {
 
 	var result []SourceInfo
 	for id, src := range ms.sources {
+		var held holdReason
+		if w, ok := src.(*WebRTCSource); ok {
+			held = w.heldFor()
+		}
 		result = append(result, SourceInfo{
-			ID:     id,
-			Type:   src.Type(),
-			Active: src.IsActive(),
+			ID:   id,
+			Type: src.Type(),
+			// A held programme is not live, whatever its PeerConnection says.
+			Active:      src.IsActive() && held == "",
+			Paused:      held != "",
+			PauseReason: string(held),
 		})
 	}
 	return result
@@ -338,6 +345,10 @@ type SourceInfo struct {
 	ID     string `json:"id"`
 	Type   string `json:"type"`
 	Active bool   `json:"active"`
+	// Paused is true while the programme is held (see HoldProgramme); PauseReason is the
+	// holdReason. Read by mm-core's switch reader.
+	Paused      bool   `json:"paused"`
+	PauseReason string `json:"pause_reason,omitempty"`
 }
 
 type ViewerInfo struct {

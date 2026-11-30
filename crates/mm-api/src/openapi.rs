@@ -119,6 +119,7 @@ mod tests {
         let paths = &doc.paths.paths;
         assert!(paths.contains_key("/_mm/client/v1/streams"));
         assert!(paths.contains_key("/_mm/client/v1/streams/{id}/resume"));
+        assert!(paths.contains_key("/_mm/client/v1/streams/{id}/pause"));
         assert!(paths.contains_key("/_mm/client/v1/recordings/{recording_id}"));
         // FR-314a: the per-broadcast transcode opt-in, GET and PUT on one path.
         let transcode = paths

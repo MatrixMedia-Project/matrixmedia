@@ -5,7 +5,7 @@
 //! The homeserver is the recording stub and mm-switch is a stub that records every call.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::Router;
 use axum::extract::{Path, State};
@@ -14,6 +14,7 @@ use chrono::{DateTime, Utc};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -23,6 +24,8 @@ use mm_api::state::{AppState, SharedState};
 use mm_api::switch_pool::SwitchPool;
 use mm_core::cache::TokenCache;
 use mm_core::config::Config;
+use mm_core::fleet::ladder::LadderMode;
+use mm_core::metrics_global::STREAM_PAUSES_TOTAL;
 use mm_core::config_handle::ConfigHandle;
 use mm_core::metrics::Metrics;
 use mm_core::switch_client::SwitchClient;
@@ -55,6 +58,7 @@ struct Server {
     base: String,
     state: SharedState,
     pool: PgPool,
+    #[allow(dead_code)] // for the resume tests that extend this file
     stub_hs: Arc<StubHomeserver>,
     switch_calls: Calls,
 }
@@ -68,9 +72,11 @@ async fn stub_switch() -> (String, Calls) {
             post(
                 |State(calls): State<Calls>, Path(id): Path<String>| async move {
                     calls.lock().unwrap().push(id.clone());
-                    if id.starts_with(MISSING) {
+                    // The source id is `stream-{stream id}`: the tests name the stream.
+                    let name = id.strip_prefix("stream-").unwrap_or(&id);
+                    if name.starts_with(MISSING) {
                         Err((StatusCode::NOT_FOUND, format!("source {id} not found\n")))
-                    } else if id.starts_with(BROKEN) {
+                    } else if name.starts_with(BROKEN) {
                         Err((StatusCode::INTERNAL_SERVER_ERROR, "broken\n".to_string()))
                     } else {
                         Ok(axum::Json(json!({ "ok": true })))
@@ -83,6 +89,17 @@ async fn stub_switch() -> (String, Calls) {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     (format!("http://{addr}"), calls)
+}
+
+/// Serialises the tests of this file: the pause counter is process-global, so a test that
+/// reads it before and after must not overlap another that pauses.
+fn file_lock() -> &'static AsyncMutex<()> {
+    static LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| AsyncMutex::new(()))
+}
+
+async fn locked() -> MutexGuard<'static, ()> {
+    file_lock().lock().await
 }
 
 async fn start() -> Option<Server> {
@@ -237,6 +254,7 @@ fn assert_unmarked(body: &Value, what: &str) {
 
 #[tokio::test]
 async fn every_stream_answer_carries_the_pause_mark() {
+    let _guard = locked().await;
     let Some(server) = start().await else { return };
     let host = user("host");
     let (room, stream) = host_stream(&server, &host).await;
@@ -284,7 +302,183 @@ async fn every_stream_answer_carries_the_pause_mark() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["active"], true, "{body}");
     assert_marked(&body, t0, "GET /_mm/widget/v1/stream");
+}
 
-    // Keep the harness fields in use for the tasks that extend this file.
-    let _ = (&server.pool, &server.stub_hs, &server.switch_calls);
+/// POST `path` (under `/_mm/client/v1`) as `who`.
+async fn post_as(server: &Server, path: &str, who: &str) -> (StatusCode, Value) {
+    let resp = reqwest::Client::new()
+        .post(format!("{}/_mm/client/v1{path}", server.base))
+        .bearer_auth(bearer(who))
+        .send()
+        .await
+        .expect("request");
+    let status = resp.status();
+    (status, resp.json().await.unwrap_or(Value::Null))
+}
+
+fn pauses(reason: &str) -> u64 {
+    STREAM_PAUSES_TOTAL.with_label_values(&[reason]).get()
+}
+
+/// The stream, renamed so its mm-switch source id (`stream-{id}`) starts as `prefix` says.
+async fn host_named_stream(server: &Server, host: &str, prefix: &str) -> StreamId {
+    let (_, stream) = host_stream(server, host).await;
+    let name = format!("{prefix}{}", Uuid::new_v4().simple());
+    sqlx::query("UPDATE mm_streams SET id = $1 WHERE id = $2")
+        .bind(&name)
+        .bind(&stream.0)
+        .execute(&server.pool)
+        .await
+        .expect("rename stream");
+    StreamId(name)
+}
+
+fn calls_for(server: &Server, stream: &StreamId) -> usize {
+    let source = format!("stream-{}", stream.0);
+    server.switch_calls.lock().unwrap().iter().filter(|c| **c == source).count()
+}
+
+#[tokio::test]
+async fn the_host_pauses_and_a_repeat_changes_nothing() {
+    let _guard = locked().await;
+    let Some(server) = start().await else { return };
+    let host = user("host");
+    let (_, stream) = host_stream(&server, &host).await;
+    let path = format!("/streams/{}/pause", stream.0);
+    let before = pauses("host");
+
+    let (status, first) = post_as(&server, &path, &host).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["paused"], true, "{first}");
+    assert_eq!(first["pause_reason"], "host", "{first}");
+    assert_eq!(first["status"], "active", "{first}");
+    assert!(first["paused_since"].is_string(), "{first}");
+    assert_eq!(calls_for(&server, &stream), 1);
+
+    let (status, second) = post_as(&server, &path, &host).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["paused_since"], first["paused_since"], "a repeat keeps the mark");
+    assert_eq!(second["pause_reason"], "host", "{second}");
+    assert_eq!(calls_for(&server, &stream), 2, "the switch is told on every call");
+    assert_eq!(pauses("host"), before + 1, "only the first call counts");
+}
+
+#[tokio::test]
+async fn only_the_host_may_pause() {
+    let _guard = locked().await;
+    let Some(server) = start().await else { return };
+    let host = user("host");
+    let (_, stream) = host_stream(&server, &host).await;
+    let before = pauses("host");
+
+    let (status, body) =
+        post_as(&server, &format!("/streams/{}/pause", stream.0), &user("other")).await;
+    // `ErrorCode::Forbidden` answers 401 on this API (error.rs), as `resume` does.
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"], "MM_FORBIDDEN", "{body}");
+    let (_, now) = get(&server, &format!("/streams/{}", stream.0), &host).await;
+    assert_unmarked(&now, "the host's stream after a refused pause");
+    assert_eq!(calls_for(&server, &stream), 0);
+    assert_eq!(pauses("host"), before);
+}
+
+#[tokio::test]
+async fn pausing_an_unknown_stream_is_404() {
+    let _guard = locked().await;
+    let Some(server) = start().await else { return };
+    let (status, body) = post_as(&server, "/streams/no-such-stream/pause", &user("host")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+#[tokio::test]
+async fn pausing_an_ended_stream_is_410() {
+    let _guard = locked().await;
+    let Some(server) = start().await else { return };
+    let host = user("host");
+    let (_, stream) = host_stream(&server, &host).await;
+    sqlx::query("UPDATE mm_streams SET status = 'ended', ended_at = now() WHERE id = $1")
+        .bind(&stream.0)
+        .execute(&server.pool)
+        .await
+        .expect("end stream");
+    let before = pauses("host");
+
+    let (status, body) = post_as(&server, &format!("/streams/{}/pause", stream.0), &host).await;
+    assert_eq!(status, StatusCode::GONE, "{body}");
+    assert_eq!(pauses("host"), before);
+}
+
+#[tokio::test]
+async fn a_switch_failure_still_pauses() {
+    let _guard = locked().await;
+    let Some(server) = start().await else { return };
+    let host = user("host");
+    let stream = host_named_stream(&server, &host, BROKEN).await;
+
+    let (status, body) = post_as(&server, &format!("/streams/{}/pause", stream.0), &host).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["paused"], true, "{body}");
+    assert_eq!(body["pause_reason"], "host", "{body}");
+    assert_eq!(calls_for(&server, &stream), 1);
+}
+
+#[tokio::test]
+async fn pausing_a_source_the_switch_lacks_still_pauses() {
+    let _guard = locked().await;
+    let Some(server) = start().await else { return };
+    let host = user("host");
+    let stream = host_named_stream(&server, &host, MISSING).await;
+
+    let (status, body) = post_as(&server, &format!("/streams/{}/pause", stream.0), &host).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["paused"], true, "{body}");
+}
+
+#[tokio::test]
+async fn pause_skips_the_credit_check() {
+    let _guard = locked().await;
+    let Some(server) = start().await else { return };
+    let host = user("host");
+    let (_, stream) = host_stream(&server, &host).await;
+
+    // Billing on, the ladder refusing, and the host owing 500 against a deposit of 100.
+    let mut cfg = Config::default();
+    cfg.fleet.billing_enabled = true;
+    cfg.fleet.ladder_mode = LadderMode::Degrade;
+    cfg.fleet.wallet_currency = "eur".into();
+    cfg.fleet.credit_minus_allowance_minor = 0;
+    server.state.config_handle.store(cfg);
+    let mut tx = server.pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL mm.ledger_maintenance = 'on'").execute(&mut *tx).await.unwrap();
+    sqlx::query("DELETE FROM mm_rate_card").execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    sqlx::query(
+        "INSERT INTO mm_rate_card (version, currency, unit, price_minor) VALUES (1, 'eur', 'egress_gb', 500)",
+    )
+    .execute(&server.pool)
+    .await
+    .expect("price");
+    sqlx::query(
+        "INSERT INTO mm_billing_state (id, charging_since, stopped_at) VALUES (true, now(), NULL)
+         ON CONFLICT (id) DO UPDATE SET charging_since = EXCLUDED.charging_since, stopped_at = NULL",
+    )
+    .execute(&server.pool)
+    .await
+    .expect("charging on");
+    let w = mm_db::wallet_db::PgWalletDb::new(server.pool.clone());
+    w.create_wallet(&host, "eur", 0).await.expect("wallet");
+    w.deposit(&host, "eur", 100, &format!("dep-{host}")).await.expect("deposit");
+    sqlx::query(
+        "INSERT INTO mm_usage_events (user_id, broadcast_id, unit, quantity_milli, idempotency_key, occurred_at)
+         VALUES ($1, 'b-pause', 'egress_gb', 1000, $2, now() - interval '5 minutes')",
+    )
+    .bind(&host)
+    .bind(format!("pause-{host}"))
+    .execute(&server.pool)
+    .await
+    .expect("usage");
+
+    let (status, body) = post_as(&server, &format!("/streams/{}/pause", stream.0), &host).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["paused"], true, "{body}");
 }

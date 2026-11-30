@@ -1147,6 +1147,58 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
       security:
       - mm_jwt: []
+  /_mm/client/v1/streams/{id}/pause:
+    post:
+      tags:
+      - streams
+      summary: POST /streams/:id/pause -- The host pauses their own live broadcast.
+      description: |-
+        Marks the stream paused (reason `host`) and tells mm-switch to hold the
+        programme source. Idempotent: a repeat keeps the first `paused_since` and is not
+        counted again. No credit gate and no suspension check: pausing only stops a stream.
+        A switch failure is logged and does not fail the call: the mark stands, and the
+        switch learns of it from the next pause or the sweep.
+      operationId: pause_stream
+      parameters:
+      - name: id
+        in: path
+        description: Stream id
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: The stream, paused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StreamResponse'
+        '401':
+          description: Missing/invalid MM JWT
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Caller is not the host
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Stream not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '410':
+          description: Stream already ended
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+      security:
+      - mm_jwt: []
   /_mm/client/v1/streams/{id}/paywall:
     put:
       tags:

@@ -11,7 +11,7 @@ use mm_core::auth::{issue_session_token, refresh_session_token};
 use mm_core::cache::TokenCache;
 use mm_core::error::{ErrorCode, ErrorResponse, MMError};
 use mm_core::fleet::transcode::{TranscodeOptIn, TranscodeOverride};
-use mm_core::types::{ParticipantId, ParticipantRole, RoomId, StreamId};
+use mm_core::types::{ParticipantId, ParticipantRole, PauseReason, RoomId, StreamId};
 use mm_db::captions_db::{CaptionOverride, CaptionOverrideRefused, CaptionsOptIn};
 use mm_db::models::{Recording, RecordingStatus};
 use mm_db::transcode_db::OverrideRefused;
@@ -524,6 +524,7 @@ fn api_router() -> OpenApiRouter<SharedState> {
         .routes(routes!(leave_stream))
         .routes(routes!(end_stream))
         .routes(routes!(resume_stream))
+        .routes(routes!(pause_stream))
         .routes(routes!(rotate_stream_key))
         .routes(routes!(list_participants))
         .routes(routes!(get_stream_transcode, put_stream_transcode))
@@ -2595,6 +2596,80 @@ async fn resume_stream(
         switch_source_id,
         switch_publisher_token,
     }))
+}
+
+/// POST /streams/:id/pause -- The host pauses their own live broadcast.
+///
+/// Marks the stream paused (reason `host`) and tells mm-switch to hold the
+/// programme source. Idempotent: a repeat keeps the first `paused_since` and is not
+/// counted again. No credit gate and no suspension check: pausing only stops a stream.
+/// A switch failure is logged and does not fail the call: the mark stands, and the
+/// switch learns of it from the next pause or the sweep.
+#[utoipa::path(
+    post,
+    path = "/streams/{id}/pause",
+    tag = "streams",
+    params(("id" = String, Path, description = "Stream id")),
+    responses(
+        (status = 200, description = "The stream, paused", body = StreamResponse),
+        (status = 401, description = "Missing/invalid MM JWT", body = ErrorResponse),
+        (status = 403, description = "Caller is not the host", body = ErrorResponse),
+        (status = 404, description = "Stream not found", body = ErrorResponse),
+        (status = 410, description = "Stream already ended", body = ErrorResponse),
+    ),
+    security(("mm_jwt" = [])),
+)]
+async fn pause_stream(
+    auth: AuthUser,
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+) -> Result<Json<StreamResponse>, ApiError> {
+    let stream_id = StreamId(id);
+    let stream = state
+        .db
+        .get_stream(&stream_id)
+        .await?
+        .ok_or_else(|| MMError::api(ErrorCode::NotFound, "stream not found"))?;
+
+    if stream.host_user_id != auth.user_id.0 {
+        return Err(MMError::api(ErrorCode::Forbidden, "only the stream host can pause").into());
+    }
+    if stream.status == "ended" {
+        return Err(MMError::api(ErrorCode::StreamEnded, "stream has ended").into());
+    }
+
+    let reason = PauseReason::Host;
+    if state
+        .db
+        .mark_stream_paused(&stream_id, reason, chrono::Utc::now())
+        .await?
+    {
+        mm_core::metrics_global::STREAM_PAUSES_TOTAL
+            .with_label_values(&[reason.as_str()])
+            .inc();
+    }
+
+    if let Some(switch) = state.origin_switch_ref() {
+        let source = mm_core::switch_client::switch_source_id(&stream_id.0);
+        let timeout = std::time::Duration::from_secs(crate::stream_lifecycle::SWITCH_LIST_TIMEOUT_SECS);
+        match tokio::time::timeout(timeout, switch.pause_source(&source)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(stream_id = %stream_id.0, error = %e, "mm-switch pause failed");
+            }
+            Err(_) => {
+                tracing::warn!(stream_id = %stream_id.0, "mm-switch pause timed out");
+            }
+        }
+    }
+
+    // Re-read: a repeat must answer the stored mark, not this call's clock.
+    let stream = state
+        .db
+        .get_stream(&stream_id)
+        .await?
+        .ok_or_else(|| MMError::api(ErrorCode::NotFound, "stream not found"))?;
+    Ok(Json(stream_response(stream)))
 }
 
 /// Seat `user_id` as a viewer of an already-authorized stream and mint its

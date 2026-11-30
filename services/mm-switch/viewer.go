@@ -221,6 +221,8 @@ func NewViewer(id string, pc *webrtc.PeerConnection, sw *MediaSwitch) (*Viewer, 
 		v.mu.Lock()
 		v.control = dc
 		v.mu.Unlock()
+		// A viewer that joins a held programme hears about it as soon as it can listen.
+		dc.OnOpen(v.tellHoldIfHeld)
 	})
 
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {

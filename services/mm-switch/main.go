@@ -164,6 +164,9 @@ func main() {
 	mux.Handle("POST /api/sources/{id}/captions", wrapAuth(authSecret, serverOnly, handleSourceCaptions))
 	mux.Handle("DELETE /api/sources/{id}/record", wrapAuth(authSecret, serverOnly, handlePauseRecording))
 	mux.Handle("POST /api/sources/{id}/record/finalise", wrapAuth(authSecret, serverOnly, handleFinaliseRecording))
+	// Hold the programme (host pause). Server only: mm-core decides who may pause; there
+	// is no un-pause route, a re-publish lifts the hold.
+	mux.Handle("POST /api/sources/{id}/pause", wrapAuth(authSecret, serverOnly, handlePauseSource))
 	mux.Handle("GET /api/recordings/{id}/mp4", wrapAuth(authSecret, serverOnly, handleMP4Status))
 
 	// Relay management — auth: server only
@@ -852,6 +855,26 @@ func handlePauseRecording(w http.ResponseWriter, r *http.Request) {
 		"id":    sourceID,
 		"state": string(rec.State()),
 	})
+}
+
+// POST /api/sources/{id}/pause — hold the programme for the host. 200 with the reason in
+// force (a repeat, or a programme already held because its publisher is gone, keeps the
+// first reason); 404 for an unknown source; 400 for a source that is not a programme.
+func handlePauseSource(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	reason, err := switchRef().HoldProgramme(id, nil, holdByHost)
+	switch {
+	case errors.Is(err, errNoSource):
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	case errors.Is(err, errNotProgramme):
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	case err != nil:
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	jsonReply(w, map[string]any{"id": id, "paused": true, "reason": reason})
 }
 
 // POST /api/sources/{id}/record/finalise — close the recording and

@@ -8,6 +8,8 @@ package main
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -305,4 +307,150 @@ func TestARealHangUpHoldsTheProgramme(t *testing.T) {
 	if !viewerRegistered(ms, "viewer-test--dan") {
 		t.Fatal("a held programme dropped its viewer")
 	}
+}
+
+// pauseRoute serves POST /api/sources/{id}/pause the way main() registers it.
+func pauseRoute(secret string) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.Handle("POST /api/sources/{id}/pause", wrapAuth(secret, []string{roleServer}, handlePauseSource))
+	return mux
+}
+
+func postPause(t *testing.T, mux *http.ServeMux, id, token string) (int, map[string]any) {
+	t.Helper()
+	req := httptest.NewRequest("POST", "/api/sources/"+id+"/pause", nil)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	var body map[string]any
+	if rec.Code == http.StatusOK {
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("pause reply %q is not JSON: %v", rec.Body.String(), err)
+		}
+	}
+	return rec.Code, body
+}
+
+func TestPauseRouteHoldsWithReasonHost(t *testing.T) {
+	ms := NewMediaSwitch()
+	setSwitch(ms)
+	src := newTestWebRTCSource("stream-a")
+	src.trackArrived("video", nil, nil)
+	ms.AddSource("stream-a", src)
+	app := connectViewerApp(t, ms, "viewer-a--alice", true)
+	watch(t, ms, app, "stream-a")
+
+	code, body := postPause(t, pauseRoute(""), "stream-a", "")
+	if code != http.StatusOK || body["id"] != "stream-a" || body["paused"] != true || body["reason"] != "host" {
+		t.Fatalf("pause = %d %v, want 200 {id:stream-a paused:true reason:host}", code, body)
+	}
+	expectPaused(t, app, "stream-a", holdByHost)
+	if r := src.heldFor(); r != holdByHost {
+		t.Fatalf("source held for %q, want host", r)
+	}
+}
+
+func TestPauseRouteIsServerOnly(t *testing.T) {
+	ms := NewMediaSwitch()
+	setSwitch(ms)
+	src := newTestWebRTCSource("stream-a")
+	ms.AddSource("stream-a", src)
+	const secret = "pause-route-test"
+	mux := pauseRoute(secret)
+
+	for _, token := range []string{
+		"",
+		generateToken(secret, roleViewer, "viewer-a--alice", 60),
+		generateToken(secret, "publisher", "stream-a", 60),
+	} {
+		if code, _ := postPause(t, mux, "stream-a", token); code != http.StatusUnauthorized && code != http.StatusForbidden {
+			t.Fatalf("pause with token %q = %d, want 401 or 403", token, code)
+		}
+	}
+	if r := src.heldFor(); r != "" {
+		t.Fatalf("a refused pause held the source (%q)", r)
+	}
+	if code, body := postPause(t, mux, "stream-a", generateToken(secret, roleServer, "mm-core", 60)); code != http.StatusOK || body["reason"] != "host" {
+		t.Fatalf("server pause = %d %v, want 200 reason:host", code, body)
+	}
+}
+
+func TestPauseRouteRepeatsAndUnknownIs404(t *testing.T) {
+	ms := NewMediaSwitch()
+	setSwitch(ms)
+	src := newTestWebRTCSource("stream-a")
+	ms.AddSource("stream-a", src)
+	ms.AddSource("ad--x-1", &fakeSource{typ: "file"})
+	mux := pauseRoute("")
+
+	// Held by the publisher's loss first: a later host pause is still 200, with the
+	// reason already in force.
+	if _, err := ms.HoldProgramme("stream-a", nil, holdPublisherGone); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := postPause(t, mux, "stream-a", ""); code != http.StatusOK || body["paused"] != true || body["reason"] != "publisher_gone" {
+		t.Fatalf("repeat pause = %d %v, want 200 paused:true reason:publisher_gone", code, body)
+	}
+	if code, _ := postPause(t, mux, "stream-none", ""); code != http.StatusNotFound {
+		t.Fatalf("unknown source = %d, want 404", code)
+	}
+	if code, _ := postPause(t, mux, "ad--x-1", ""); code != http.StatusBadRequest {
+		t.Fatalf("non-programme source = %d, want 400", code)
+	}
+}
+
+// Held before the viewer arrived: the viewer hears it as soon as it can.
+func TestAViewerJoiningDuringAHoldIsToldOnOpen(t *testing.T) {
+	ms := NewMediaSwitch()
+	src := newTestWebRTCSource("stream-a")
+	ms.AddSource("stream-a", src)
+	if _, err := ms.HoldProgramme("stream-a", nil, holdByHost); err != nil {
+		t.Fatal(err)
+	}
+
+	app := connectViewerApp(t, ms, "viewer-a--dave", true)
+	watch(t, ms, app, "stream-a")
+
+	expectPaused(t, app, "stream-a", holdByHost)
+}
+
+// Put on the held programme before its control channel exists (mm-core's switch can beat
+// the app's channel): the channel's opening announces the hold.
+func TestAControlChannelOpeningOnAHeldProgrammeIsTold(t *testing.T) {
+	ms := NewMediaSwitch()
+	src := newTestWebRTCSource("stream-a")
+	ms.AddSource("stream-a", src)
+	if _, err := ms.HoldProgramme("stream-a", nil, holdByHost); err != nil {
+		t.Fatal(err)
+	}
+
+	app := connectViewerAppAfter(t, ms, "viewer-a--frank", true, func(v *Viewer) {
+		if err := ms.SwitchViewer(v.id, "stream-a"); err != nil {
+			t.Fatalf("SwitchViewer: %v", err)
+		}
+	})
+
+	expectPaused(t, app, "stream-a", holdByHost)
+}
+
+func TestReturningFromAnAdToAHeldProgrammeIsTold(t *testing.T) {
+	ms := NewMediaSwitch()
+	src := newTestWebRTCSource("stream-a")
+	ms.AddSource("stream-a", src)
+	ms.AddSource("ad--bob-1", &fakeSource{typ: "file"})
+	app := connectViewerApp(t, ms, "viewer-a--bob", true)
+	watch(t, ms, app, "stream-a")
+	watch(t, ms, app, "ad--bob-1")
+
+	if _, err := ms.HoldProgramme("stream-a", nil, holdByHost); err != nil {
+		t.Fatal(err)
+	}
+	expectPaused(t, app, "stream-a", holdByHost) // told on the ad break
+	watch(t, ms, app, "ad--bob-1")
+	expectNoMessage(t, app, 200*time.Millisecond) // another ad is not the programme
+
+	watch(t, ms, app, "stream-a")
+	expectPaused(t, app, "stream-a", holdByHost)
 }

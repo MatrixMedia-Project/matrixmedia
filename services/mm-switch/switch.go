@@ -269,20 +269,27 @@ func (ms *MediaSwitch) removeViewer(id string, want *Viewer) {
 // This is the core operation: seamless source switching per viewer.
 func (ms *MediaSwitch) SwitchViewer(viewerID, sourceID string) error {
 	ms.mu.RLock()
-	defer ms.mu.RUnlock()
-
 	v, ok := ms.viewers[viewerID]
 	if !ok {
+		ms.mu.RUnlock()
 		return fmt.Errorf("viewer %s not found", viewerID)
 	}
 
 	src, ok := ms.sources[sourceID]
 	if !ok {
+		ms.mu.RUnlock()
 		return fmt.Errorf("source %s not found", sourceID)
 	}
 
 	v.SwitchTo(sourceID, src)
+	ms.mu.RUnlock()
 	log.Printf("[switch] viewer %s -> source %s", viewerID, sourceID)
+
+	// Onto a held programme (back from an ad, or a channel that opened before the
+	// switch): tell the viewer now. Outside ms.mu: it sends on the data channel.
+	if isProgrammeSourceID(sourceID) {
+		v.tellHoldIfHeld()
+	}
 	return nil
 }
 

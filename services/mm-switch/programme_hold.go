@@ -82,9 +82,41 @@ func (ms *MediaSwitch) HoldProgramme(id string, want Source, reason holdReason) 
 		rec.pauseForHold()
 	}
 	ms.PauseCaptionRecording(id)
-	msg, _ := json.Marshal(map[string]string{"type": "paused", "source": id, "reason": string(reason)})
+	msg := pausedMessage(id, reason)
 	for _, v := range viewers {
-		v.sendControlText("paused", string(msg))
+		v.sendControlText("paused", msg)
 	}
 	return reason, nil
+}
+
+// pausedMessage is the mm-control announcement of a hold.
+func pausedMessage(id string, reason holdReason) string {
+	msg, _ := json.Marshal(map[string]string{"type": "paused", "source": id, "reason": string(reason)})
+	return string(msg)
+}
+
+// tellHoldIfHeld sends {"type":"paused"} when the viewer's programme is held. It reaches
+// the viewers HoldProgramme could not: those whose control channel opens during a hold,
+// and those put (back) onto a held programme, e.g. at the end of an ad break. Repeats
+// are harmless; the app treats "paused" as a state, not an event.
+//
+// Takes ms.mu and v.mu briefly; the caller must hold neither.
+func (v *Viewer) tellHoldIfHeld() {
+	if v.sw == nil {
+		return
+	}
+	id := v.ProgrammeSourceID()
+	if id == "" {
+		return
+	}
+	v.sw.mu.RLock()
+	src := v.sw.sources[id]
+	v.sw.mu.RUnlock()
+	wsrc, ok := src.(*WebRTCSource)
+	if !ok {
+		return
+	}
+	if reason := wsrc.heldFor(); reason != "" {
+		v.sendControlText("paused", pausedMessage(id, reason))
+	}
 }

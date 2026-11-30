@@ -32,6 +32,13 @@ type viewerApp struct {
 // whether the app opens the mm-control channel (new apps do, old builds don't).
 func connectViewerApp(t *testing.T, ms *MediaSwitch, id string, withControl bool) *viewerApp {
 	t.Helper()
+	return connectViewerAppAfter(t, ms, id, withControl, nil)
+}
+
+// connectViewerAppAfter is connectViewerApp with a hook that runs once the viewer is
+// registered but before anything is negotiated (so before its control channel opens).
+func connectViewerAppAfter(t *testing.T, ms *MediaSwitch, id string, withControl bool, beforeConnect func(*Viewer)) *viewerApp {
+	t.Helper()
 	appPC := mustPC(t, rigSettings(5*time.Second))
 	srvPC := mustPC(t, rigSettings(5*time.Second))
 	v, err := NewViewer(id, srvPC, ms)
@@ -39,6 +46,9 @@ func connectViewerApp(t *testing.T, ms *MediaSwitch, id string, withControl bool
 		t.Fatalf("NewViewer: %v", err)
 	}
 	ms.AddViewer(id, v)
+	if beforeConnect != nil {
+		beforeConnect(v)
+	}
 
 	app := &viewerApp{v: v, pc: appPC, messages: make(chan string, 8), ctlClose: make(chan struct{})}
 	for _, kind := range []webrtc.RTPCodecType{webrtc.RTPCodecTypeVideo, webrtc.RTPCodecTypeAudio} {

@@ -1,0 +1,171 @@
+//! Federation catalogue sync (task F3 / TWITCH-52).
+//!
+//! `GET /_mm/federation/v1/catalog?since=<rfc3339>&limit=` returns the
+//! local public catalogue delta (upserts + tombstones) to allow-listed
+//! peer servers. Trust model for v1: the caller must send
+//! `x-mm-origin-server: <server_name>` and that server must be on
+//! `federation.allow_list` (deny always wins); with an empty allow
+//! list the endpoint is closed. Peer base URLs are discovered via the
+//! peer's own well-known (see `pull_peer`).
+//!
+//! The puller (`pull_peer`) is invoked on a timer from mm-server
+//! startup for every allow-listed, non-denied peer.
+
+use axum::{
+    Json, Router,
+    extract::{Query, State},
+    http::HeaderMap,
+    routing::get,
+};
+use serde::{Deserialize, Serialize};
+
+use mm_core::error::{ErrorCode, MMError};
+
+use crate::error::ApiError;
+use crate::state::SharedState;
+
+#[derive(Debug, Deserialize)]
+pub struct CatalogQuery {
+    pub since: Option<String>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TombstoneResponse {
+    pub origin_server: String,
+    pub kind: String,
+    pub resource_id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CatalogResponse {
+    pub entries: Vec<mm_db::models::CatalogueEntry>,
+    pub tombstones: Vec<TombstoneResponse>,
+    pub next_since: String,
+}
+
+/// Is `origin` allowed to pull our catalogue? Deny wins; an empty
+/// allow list closes the endpoint entirely.
+pub fn origin_allowed(state: &SharedState, origin: &str) -> bool {
+    let fed = &state.config().federation;
+    if fed.deny_list.iter().any(|d| d == origin) {
+        return false;
+    }
+    fed.allow_list.iter().any(|a| a == origin)
+}
+
+async fn get_catalog(
+    State(state): State<SharedState>,
+    headers: HeaderMap,
+    Query(query): Query<CatalogQuery>,
+) -> Result<Json<CatalogResponse>, ApiError> {
+    let origin = headers
+        .get("x-mm-origin-server")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    if !origin_allowed(&state, origin) {
+        return Err(MMError::api(
+            ErrorCode::Forbidden,
+            "catalogue pulls are allow-list only",
+        )
+        .into());
+    }
+    let pool = state
+        .pg_pool
+        .as_ref()
+        .ok_or_else(|| MMError::Internal("PG pool not initialized".to_string()))?;
+    let since = query
+        .since
+        .as_deref()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&chrono::Utc))
+        .unwrap_or_else(|| chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).expect("epoch"));
+    let limit = query.limit.unwrap_or(200).clamp(1, 1000);
+
+    let entries = mm_db::catalog_db::list_since(pool, since, limit).await?;
+    let tombstones = mm_db::catalog_db::list_tombstones_since(pool, since, limit)
+        .await?
+        .into_iter()
+        .map(|(origin_server, kind, resource_id)| TombstoneResponse {
+            origin_server,
+            kind,
+            resource_id,
+        })
+        .collect();
+    let next_since = entries
+        .last()
+        .map(|e| e.updated_at)
+        .unwrap_or_else(chrono::Utc::now);
+
+    Ok(Json(CatalogResponse {
+        entries,
+        tombstones,
+        next_since: next_since.to_rfc3339(),
+    }))
+}
+
+/// Pull one peer's delta into our catalogue. Entries are written with
+/// their own origin (never rewritten to us); tombstones delete.
+pub async fn pull_peer(state: &SharedState, peer: &str) -> Result<usize, MMError> {
+    let pool = state
+        .pg_pool
+        .as_ref()
+        .ok_or_else(|| MMError::Internal("PG pool not initialized".to_string()))?;
+    if !origin_allowed(state, peer) {
+        return Ok(0);
+    }
+    let local = state.config().matrix.server_name.clone();
+    let wk: serde_json::Value = mm_core::http::shared()
+        .get(format!("https://matrix.{peer}/.well-known/matrix/matrixmedia"))
+        .send()
+        .await
+        .map_err(|e| MMError::Internal(format!("well-known fetch failed: {e}")))?
+        .json()
+        .await
+        .map_err(|e| MMError::Internal(format!("well-known parse failed: {e}")))?;
+    let base = wk
+        .pointer("/mm_server/base_url")
+        .and_then(|b| b.as_str())
+        .ok_or_else(|| MMError::Internal("peer well-known has no base_url".to_string()))?;
+
+    let since = mm_db::catalog_db::peer_cursor(pool, peer).await?;
+    let resp: CatalogResponse = mm_core::http::shared()
+        .get(format!(
+            "{base}/_mm/federation/v1/catalog?since={}&limit=500",
+            urlencoding::encode(&since.to_rfc3339())
+        ))
+        .header("x-mm-origin-server", &local)
+        .send()
+        .await
+        .map_err(|e| MMError::Internal(format!("catalog pull failed: {e}")))?
+        .json()
+        .await
+        .map_err(|e| MMError::Internal(format!("catalog parse failed: {e}")))?;
+
+    let mut applied = 0usize;
+    for entry in &resp.entries {
+        if entry.origin_server != peer {
+            continue; // a peer may only speak for itself
+        }
+        mm_db::catalog_db::upsert_entry(pool, entry).await?;
+        applied += 1;
+    }
+    for t in &resp.tombstones {
+        if t.origin_server != peer {
+            continue;
+        }
+        mm_db::catalog_db::tombstone(pool, &t.origin_server, &t.kind, &t.resource_id).await?;
+        applied += 1;
+    }
+    let next = chrono::DateTime::parse_from_rfc3339(&resp.next_since)
+        .map(|d| d.with_timezone(&chrono::Utc))
+        .unwrap_or(since);
+    mm_db::catalog_db::set_peer_cursor(pool, peer, next).await?;
+    Ok(applied)
+}
+
+pub fn routes(state: SharedState) -> Router {
+    Router::new()
+        .route("/catalog", get(get_catalog))
+        .with_state(state)
+}

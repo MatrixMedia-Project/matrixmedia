@@ -822,6 +822,55 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
       security:
       - mm_jwt: []
+    patch:
+      tags:
+      - streams
+      summary: |-
+        PATCH /streams/{id} -- Edit title/category/tags/language/rating
+        before or during a broadcast. Host, or a room manager (power level
+        >= 50 in the stream's room). Republishes the stream marker with a
+        bumped generation so viewers see the change without reconnecting.
+      operationId: update_stream_info
+      parameters:
+      - name: id
+        in: path
+        description: Stream id
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateStreamInfoRequest'
+        required: true
+      responses:
+        '200':
+          description: Updated stream info
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StreamResponse'
+        '401':
+          description: Missing/invalid MM JWT
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Caller is neither the host nor a room manager, or the rating is moderator-forced
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Stream not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+      security:
+      - mm_jwt: []
   /_mm/client/v1/streams/{id}/captions:
     get:
       tags:
@@ -2110,9 +2159,27 @@ components:
       - room_id
       - media_type
       properties:
+        category_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+          description: Discovery category (V069). `None` keeps the creator default.
+        content_rating:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Content rating (V069): `"general"` or `"mature"`. `None` keeps
+            the creator default. Cannot override a moderator-forced rating.
         e2ee:
           type: boolean
           description: Enable E2EE for this stream.
+        language:
+          type:
+          - string
+          - 'null'
+          description: BCP-47 language tag (V069).
         media_type:
           type: string
           description: 'Media type: "audio", "video", or "screen".'
@@ -2137,6 +2204,11 @@ components:
         room_id:
           type: string
           description: Matrix room ID where the stream is hosted.
+        tags:
+          type: array
+          items:
+            type: string
+          description: Discovery tags (V069), normalised server-side, at most 5.
         title:
           type:
           - string
@@ -3014,7 +3086,18 @@ components:
       - status
       - participant_count
       - started_at
+      - tags
+      - content_rating
       properties:
+        category_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+          description: Discovery category (V069).
+        content_rating:
+          type: string
+          description: 'Content rating (V069): `"general"` or `"mature"`.'
         ended_at:
           type:
           - string
@@ -3023,6 +3106,11 @@ components:
           type: string
         id:
           type: string
+        language:
+          type:
+          - string
+          - 'null'
+          description: BCP-47 language tag (V069).
         media_type:
           type: string
         min_tier_level:
@@ -3063,6 +3151,11 @@ components:
             None for legacy streams.
         status:
           type: string
+        tags:
+          type: array
+          items:
+            type: string
+          description: Discovery tags (V069).
         title:
           type:
           - string
@@ -3141,6 +3234,35 @@ components:
         username:
           type: string
           description: 'coturn REST username: `"<unix_expiry>[:<mxid>]"`.'
+    UpdateStreamInfoRequest:
+      type: object
+      description: |-
+        Request body for `PATCH /streams/{id}` (stream-info editing, A3).
+        Every field is optional; a present field replaces the current value.
+      properties:
+        category_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        content_rating:
+          type:
+          - string
+          - 'null'
+        language:
+          type:
+          - string
+          - 'null'
+        tags:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
+        title:
+          type:
+          - string
+          - 'null'
     ViewerCountResponse:
       type: object
       required:

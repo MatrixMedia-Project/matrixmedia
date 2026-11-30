@@ -41,7 +41,7 @@ pub fn tier_allows(follower_tier: i32, min_tier: i32) -> bool {
 /// The follower's highest active subscription tier level for a creator
 /// (0 = no active subscription). Creator-scoped tiers count, and so do
 /// platform-default tiers (`creator_user_id = None` on the tier).
-async fn follower_tier_level(
+pub(crate) async fn follower_tier_level(
     db: &dyn Database,
     follower_user_id: &str,
     creator_user_id: &str,

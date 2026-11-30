@@ -864,7 +864,7 @@ impl MonetizationDb for PgMonetizationDb {
 
     async fn get_categories(&self) -> Result<Vec<ContentCategory>, MMError> {
         sqlx::query_as::<_, ContentCategory>(
-            "SELECT id, name, description, icon_url, display_order
+            "SELECT id, name, description, icon_url, display_order, slug, external_id
              FROM mm_content_categories
              ORDER BY display_order ASC",
         )

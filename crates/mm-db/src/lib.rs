@@ -363,6 +363,10 @@ async fn run_pg_migrations_locked(
             "V067_streamer_credits",
             include_str!("../migrations/V067__streamer_credits.sql"),
         ),
+        (
+            "V069_stream_metadata",
+            include_str!("../migrations/V069__stream_metadata.sql"),
+        ),
     ];
 
     // ── Apply-once bookkeeping ───────────────────────────────────────────────
@@ -415,16 +419,16 @@ async fn run_pg_migrations_locked(
         // DDL), each is recorded as it goes, and the database heals itself — which is what
         // the old always-rerun runner did well and this must not lose.
         //
-        // UPDATE THIS PROBE when adding a migration past V067. (V067's LAST
-        // statement creates the mm_account_rooms table; the table did not
-        // exist before V067, so its presence alone proves the migration ran to
-        // completion.)
+        // UPDATE THIS PROBE when adding a migration past V069. (V069's LAST
+        // statement creates the mm_stream_metadata_migrated marker table;
+        // the table did not exist before V069, so its presence alone proves
+        // the migration ran to completion.)
         //
         let fully_migrated: Option<String> = sqlx::query_scalar(
             "SELECT tablename::text
                FROM pg_tables
               WHERE schemaname = 'public'
-                AND tablename  = 'mm_account_rooms'",
+                AND tablename  = 'mm_stream_metadata_migrated'",
         )
         .fetch_optional(pool)
         .await
@@ -746,6 +750,34 @@ pub trait Database: Send + Sync + 'static {
         &self,
         stream_id: &StreamId,
         status: StreamStatus,
+    ) -> Result<(), MMError>;
+
+    /// Set discovery metadata (V069): category, tags (normalised by the
+    /// caller), language, and — unless a moderator forced the rating —
+    /// content rating. A forced rating makes a rating change an error;
+    /// other fields still update.
+    async fn update_stream_metadata(
+        &self,
+        stream_id: &StreamId,
+        category_id: Option<uuid::Uuid>,
+        tags: Vec<String>,
+        language: Option<String>,
+        content_rating: Option<String>,
+    ) -> Result<(), MMError>;
+
+    /// Force a stream's content rating as a moderator (V069): sets
+    /// `rating_forced`, after which the creator cannot change it.
+    async fn force_stream_rating(
+        &self,
+        stream_id: &StreamId,
+        content_rating: &str,
+    ) -> Result<(), MMError>;
+
+    /// Update a stream's title (stream-info editing, A3).
+    async fn update_stream_title(
+        &self,
+        stream_id: &StreamId,
+        title: Option<&str>,
     ) -> Result<(), MMError>;
 
     /// Mark a stream ended (status + `ended_at`) only if it is still active, in one

@@ -453,6 +453,10 @@ async fn resume_republishes_the_legacy_active_marker() {
         updated_at_ms: 0,
         marker_generation: 1,
         source: None,
+        category_id: None,
+        tags: Vec::new(),
+        language: None,
+        content_rating: None,
     };
     let (event_id, generation) = republish_active_marker(&h.ctx(), &stream, &h.room_id, content)
         .await

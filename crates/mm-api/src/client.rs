@@ -110,6 +110,19 @@ pub struct CreateStreamRequest {
     /// active subscription at level >= n. Enforcement lands in a later
     /// stage; for now this value is persisted and echoed back on read.
     pub min_tier_level: Option<i32>,
+    /// Discovery category (V069). `None` keeps the creator default.
+    #[serde(default)]
+    pub category_id: Option<uuid::Uuid>,
+    /// Discovery tags (V069), normalised server-side, at most 5.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// BCP-47 language tag (V069).
+    #[serde(default)]
+    pub language: Option<String>,
+    /// Content rating (V069): `"general"` or `"mature"`. `None` keeps
+    /// the creator default. Cannot override a moderator-forced rating.
+    #[serde(default)]
+    pub content_rating: Option<String>,
 }
 
 /// Response for `POST /streams`.
@@ -162,6 +175,14 @@ pub struct StreamResponse {
     /// n-sat invoice before `public-join` admits them. Member viewers
     /// are unaffected. Clients show the paywall sheet from this.
     pub paywall_price_sats: Option<i64>,
+    /// Discovery category (V069).
+    pub category_id: Option<uuid::Uuid>,
+    /// Discovery tags (V069).
+    pub tags: Vec<String>,
+    /// BCP-47 language tag (V069).
+    pub language: Option<String>,
+    /// Content rating (V069): `"general"` or `"mature"`.
+    pub content_rating: String,
 }
 
 /// Response for `POST /streams/{id}/join`.
@@ -477,7 +498,7 @@ fn api_router() -> OpenApiRouter<SharedState> {
         .routes(routes!(auth_token))
         .routes(routes!(auth_refresh))
         .routes(routes!(create_stream))
-        .routes(routes!(get_stream))
+        .routes(routes!(get_stream, update_stream_info))
         .routes(routes!(join_stream))
         .routes(routes!(create_share_grant))
         .routes(routes!(delete_share_grant))
@@ -991,6 +1012,14 @@ pub async fn publish_stream_started_with(
         updated_at_ms: chrono::Utc::now().timestamp_millis(),
         marker_generation: 1,
         source: source.map(str::to_string),
+        category_id: stream.category_id.map(|u| u.to_string()),
+        tags: stream.tags.clone(),
+        language: stream.language.clone(),
+        content_rating: if stream.content_rating == "general" {
+            None
+        } else {
+            Some(stream.content_rating.clone())
+        },
     };
 
     // ADR-0011: the stream marker goes out under the legacy name first (while
@@ -1106,10 +1135,73 @@ async fn create_stream(
         body.min_tier_level,
     )
     .await?;
-    let stream = record.stream;
+    let mut stream = record.stream;
     let sfu_room = record.sfu_room;
     let has_video = record.has_video;
     let e2ee_cfg = &cfg.e2ee;
+
+    // Discovery metadata (V069): explicit request fields win, then the
+    // creator's defaults. Applied before the marker publish below so the
+    // marker and the row agree from the first publish.
+    {
+        let rating_ok = matches!(
+            body.content_rating.as_deref(),
+            None | Some("general") | Some("mature")
+        );
+        if !rating_ok {
+            return Err(MMError::api(
+                ErrorCode::InvalidRequest,
+                "content_rating must be \"general\" or \"mature\"",
+            )
+            .into());
+        }
+        let mut default_category: Option<uuid::Uuid> = None;
+        let mut default_language: Option<String> = None;
+        let mut default_rating: Option<String> = None;
+        if let Some(pool) = state.pg_pool.as_ref() {
+            let row: Option<(Option<uuid::Uuid>, Option<String>, Option<String>)> =
+                sqlx::query_as(
+                    "SELECT default_category_id, default_language, default_content_rating \
+                     FROM mm_creator_defaults WHERE creator_user_id = $1",
+                )
+                .bind(auth.user_id.0.as_str())
+                .fetch_optional(pool)
+                .await
+                .ok()
+                .flatten();
+            if let Some((c, l, r)) = row {
+                default_category = c;
+                default_language = l;
+                default_rating = r;
+            }
+        }
+        let category_id = body.category_id.or(default_category);
+        let language = body.language.clone().or(default_language);
+        let content_rating = body.content_rating.clone().or(default_rating);
+        let wants_metadata = category_id.is_some()
+            || !body.tags.is_empty()
+            || language.is_some()
+            || content_rating.is_some();
+        if wants_metadata {
+            let tags = mm_db::models::normalise_tags(&body.tags);
+            state
+                .db
+                .update_stream_metadata(
+                    &StreamId(stream.id.clone()),
+                    category_id,
+                    tags.clone(),
+                    language.clone(),
+                    content_rating.clone(),
+                )
+                .await?;
+            stream.category_id = category_id;
+            stream.tags = tags;
+            stream.language = language;
+            if let Some(rating) = content_rating {
+                stream.content_rating = rating;
+            }
+        }
+    }
 
     // Generate initial E2EE key (if requested) and persist to DB.
     let e2ee_info: Option<E2eeStreamInfo> = if body.e2ee {
@@ -2111,7 +2203,166 @@ fn stream_response(stream: mm_db::models::Stream) -> StreamResponse {
         state_event_id: stream.state_event_id,
         min_tier_level: stream.min_tier_level,
         paywall_price_sats: stream.paywall_price_sats,
+        category_id: stream.category_id,
+        tags: stream.tags,
+        language: stream.language,
+        content_rating: stream.content_rating,
     }
+}
+
+/// Request body for `PATCH /streams/{id}` (stream-info editing, A3).
+/// Every field is optional; a present field replaces the current value.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+pub struct UpdateStreamInfoRequest {
+    pub title: Option<String>,
+    pub category_id: Option<uuid::Uuid>,
+    pub tags: Option<Vec<String>>,
+    pub language: Option<String>,
+    pub content_rating: Option<String>,
+}
+
+/// PATCH /streams/{id} -- Edit title/category/tags/language/rating
+/// before or during a broadcast. Host, or a room manager (power level
+/// >= 50 in the stream's room). Republishes the stream marker with a
+/// bumped generation so viewers see the change without reconnecting.
+#[utoipa::path(
+    patch,
+    path = "/streams/{id}",
+    tag = "streams",
+    params(("id" = String, Path, description = "Stream id")),
+    request_body = UpdateStreamInfoRequest,
+    responses(
+        (status = 200, description = "Updated stream info", body = StreamResponse),
+        (status = 401, description = "Missing/invalid MM JWT", body = ErrorResponse),
+        (status = 403, description = "Caller is neither the host nor a room manager, or the rating is moderator-forced", body = ErrorResponse),
+        (status = 404, description = "Stream not found", body = ErrorResponse),
+    ),
+    security(("mm_jwt" = [])),
+)]
+async fn update_stream_info(
+    auth: AuthUser,
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateStreamInfoRequest>,
+) -> Result<Json<StreamResponse>, ApiError> {
+    let cfg = state.config();
+    let stream_id = StreamId(id.clone());
+    let mut stream = state
+        .db
+        .get_stream(&stream_id)
+        .await?
+        .ok_or_else(|| MMError::api(ErrorCode::NotFound, "stream not found"))?;
+
+    // Host, or room manager (PL >= 50 in the stream's Matrix room).
+    let room = state.db.get_room(stream.room_id).await?;
+    let matrix_room_id = room.as_ref().map(|r| r.matrix_room_id.clone());
+    let is_manager = match &matrix_room_id {
+        Some(room_id) => state
+            .hs_client
+            .get_power_levels(room_id)
+            .await
+            .map(|pl| pl.users.get(auth.user_id.0.as_str()).copied().unwrap_or(0) >= 50)
+            .unwrap_or(false),
+        None => false,
+    };
+    if stream.host_user_id != auth.user_id.0 && !is_manager {
+        return Err(MMError::api(
+            ErrorCode::Forbidden,
+            "only the stream host or a room manager can edit stream info",
+        )
+        .into());
+    }
+    if let Some(rating) = body.content_rating.as_deref()
+        && rating != "general"
+        && rating != "mature"
+    {
+        return Err(MMError::api(
+            ErrorCode::InvalidRequest,
+            "content_rating must be \"general\" or \"mature\"",
+        )
+        .into());
+    }
+
+    if let Some(title) = &body.title {
+        state.db.update_stream_title(&stream_id, Some(title)).await?;
+        stream.title = Some(title.clone());
+    }
+    let tags = body
+        .tags
+        .as_ref()
+        .map(|t| mm_db::models::normalise_tags(t));
+    if body.category_id.is_some() || tags.is_some() || body.language.is_some() || body.content_rating.is_some() {
+        state
+            .db
+            .update_stream_metadata(
+                &stream_id,
+                body.category_id.or(stream.category_id),
+                tags.clone().unwrap_or_else(|| stream.tags.clone()),
+                body.language.clone().or_else(|| stream.language.clone()),
+                body.content_rating.clone(),
+            )
+            .await?;
+        if let Some(c) = body.category_id {
+            stream.category_id = Some(c);
+        }
+        if let Some(t) = tags {
+            stream.tags = t;
+        }
+        if let Some(l) = body.language {
+            stream.language = Some(l);
+        }
+        if let Some(r) = body.content_rating {
+            stream.content_rating = r;
+        }
+    }
+
+    // Republish the marker (bumped generation) for live streams so the
+    // change reaches viewers without a reconnect.
+    if stream.status == "active"
+        && let Some(room_id) = &matrix_room_id
+    {
+        let content = StreamEventContent {
+            stream_id: stream.id.clone(),
+            status: "active".to_string(),
+            host_user_id: stream.host_user_id.clone(),
+            title: stream.title.clone(),
+            media_type: stream.media_type.clone(),
+            video_config: None,
+            viewer_url: cfg
+                .server
+                .public_url
+                .as_ref()
+                .map(|u| format!("{u}/view/{}", stream.id)),
+            mm_server_url: cfg.server.public_url.clone(),
+            mm_matrix_server: if cfg.matrix.server_name.is_empty() {
+                None
+            } else {
+                Some(cfg.matrix.server_name.clone())
+            },
+            federation_enabled: Some(cfg.federation.enabled),
+            participant_count: stream.participant_count.max(0) as u32,
+            e2ee_enabled: if stream.e2ee_enabled { Some(true) } else { None },
+            e2ee_algorithm: stream.e2ee_algorithm.clone(),
+            e2ee_key_id: stream.e2ee_key_id.clone(),
+            e2ee_key_generation: stream.e2ee_key_generation,
+            started_at_ms: 0,
+            updated_at_ms: 0,
+            marker_generation: 1,
+            source: None,
+            category_id: stream.category_id.map(|u| u.to_string()),
+            tags: stream.tags.clone(),
+            language: stream.language.clone(),
+            content_rating: if stream.content_rating == "general" {
+                None
+            } else {
+                Some(stream.content_rating.clone())
+            },
+        };
+        let ctx = crate::stream_lifecycle::MarkerContext::from_state(&state, &cfg);
+        crate::stream_lifecycle::republish_active_marker(&ctx, &stream, room_id, content).await;
+    }
+
+    Ok(Json(stream_response(stream)))
 }
 
 /// POST /streams/:id/resume -- Re-mint HOST publish credentials for an
@@ -2272,6 +2523,14 @@ async fn resume_stream(
             updated_at_ms: 0,
             marker_generation: 1,
             source: None,
+            category_id: stream.category_id.map(|u| u.to_string()),
+            tags: stream.tags.clone(),
+            language: stream.language.clone(),
+            content_rating: if stream.content_rating == "general" {
+                None
+            } else {
+                Some(stream.content_rating.clone())
+            },
         };
         republished_event_id = crate::stream_lifecycle::republish_active_marker(
             &crate::stream_lifecycle::MarkerContext::from_state(&state, &cfg),
@@ -3362,7 +3621,7 @@ async fn set_paywall_price(
     if let Some(price) = paywall_price_sats {
         if price <= 0 {
             return Err(MMError::api(
-                ErrorCode::InvalidAmount,
+                ErrorCode::InvalidRequest,
                 "paywall_price_sats must be positive (or null to clear the paywall)",
             )
             .into());
@@ -4674,7 +4933,7 @@ async fn start_recording(
     }
 
     if stream.status != "active" {
-        return Err(MMError::api(ErrorCode::InvalidAmount, "stream is not active").into());
+        return Err(MMError::api(ErrorCode::InvalidRequest, "stream is not active").into());
     }
 
     // The demotion ladder's gate (§17.4). This handler is the only way a recording

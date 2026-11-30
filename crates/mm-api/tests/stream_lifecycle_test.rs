@@ -881,6 +881,10 @@ async fn sweep_respects_resume_grace_window() {
         updated_at_ms: 0,
         marker_generation: 1,
         source: None,
+        category_id: None,
+        tags: Vec::new(),
+        language: None,
+        content_rating: None,
     };
     let (event_id, generation) =
         republish_active_marker(&ctx, &stream, &matrix_room_id, base_content)

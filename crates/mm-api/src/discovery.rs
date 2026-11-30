@@ -211,6 +211,7 @@ pub struct CategoryResponse {
     pub description: Option<String>,
     pub icon_url: Option<String>,
     pub display_order: i32,
+    pub slug: Option<String>,
 }
 
 /// List content categories for browsing.
@@ -229,11 +230,155 @@ pub async fn list_categories(
             description: c.description,
             icon_url: c.icon_url,
             display_order: c.display_order,
+            slug: c.slug,
         })
         .collect();
 
     Ok(Json(CategoriesResponse {
         categories: response,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// GET /discover/categories/{slug}
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct CategoryPageQuery {
+    pub tag: Option<String>,
+    pub lang: Option<String>,
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CategoryItemResponse {
+    pub kind: String,
+    pub id: String,
+    pub stream_id: Option<String>,
+    pub host_user_id: String,
+    pub title: Option<String>,
+    pub tags: Vec<String>,
+    pub language: Option<String>,
+    pub content_rating: String,
+    pub live: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CategoryPageResponse {
+    pub category: CategoryResponse,
+    pub items: Vec<CategoryItemResponse>,
+}
+
+/// One category page: live streams first, then recordings, optionally
+/// narrowed by tag and/or language (A4). Only public discovery metadata
+/// is read here; suspended hosts are excluded.
+pub async fn get_category_page(
+    State(state): State<SharedState>,
+    Path(slug): Path<String>,
+    Query(query): Query<CategoryPageQuery>,
+) -> Result<Json<CategoryPageResponse>, ApiError> {
+    require_monetization(&state)?;
+    let pool = pg_pool(&state)?;
+    let limit = query.limit.unwrap_or(20).clamp(1, 100);
+
+    let categories = state.db.get_categories().await?;
+    let category = categories
+        .into_iter()
+        .find(|c| c.slug.as_deref() == Some(slug.as_str()))
+        .ok_or_else(|| MMError::api(ErrorCode::NotFound, "category not found"))?;
+
+    let live_rows: Vec<(
+        String,
+        String,
+        Option<String>,
+        Vec<String>,
+        Option<String>,
+        String,
+    )> = sqlx::query_as(
+        "SELECT id, host_user_id, title, tags, language, content_rating
+             FROM mm_streams
+             WHERE category_id = $1 AND status = 'active'
+               AND ($2::text IS NULL OR $2 = ANY(tags))
+               AND ($3::text IS NULL OR language = $3)
+             ORDER BY started_at DESC
+             LIMIT $4",
+    )
+    .bind(category.id)
+    .bind(query.tag.as_deref().map(|t| t.trim().to_lowercase()))
+    .bind(query.lang.as_deref())
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| MMError::Internal(format!("category live query failed: {e}")))?;
+
+    let mut items: Vec<CategoryItemResponse> = live_rows
+        .into_iter()
+        .map(
+            |(id, host, title, tags, language, rating)| CategoryItemResponse {
+                kind: "live".to_string(),
+                id: id.clone(),
+                stream_id: Some(id),
+                host_user_id: host,
+                title,
+                tags,
+                language,
+                content_rating: rating,
+                live: true,
+            },
+        )
+        .collect();
+
+    let remaining = limit - items.len() as i64;
+    if remaining > 0 {
+        let vod_rows: Vec<(
+            String,
+            String,
+            String,
+            Option<String>,
+            Vec<String>,
+            Option<String>,
+            String,
+        )> = sqlx::query_as(
+            "SELECT id, stream_id, host_user_id, title, tags, language, content_rating
+                 FROM mm_recordings
+                 WHERE category_id = $1
+                   AND ($2::text IS NULL OR $2 = ANY(tags))
+                   AND ($3::text IS NULL OR language = $3)
+                 ORDER BY created_at DESC
+                 LIMIT $4",
+        )
+        .bind(category.id)
+        .bind(query.tag.as_deref().map(|t| t.trim().to_lowercase()))
+        .bind(query.lang.as_deref())
+        .bind(remaining)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| MMError::Internal(format!("category vod query failed: {e}")))?;
+        items.extend(vod_rows.into_iter().map(
+            |(id, stream_id, host, title, tags, language, rating)| CategoryItemResponse {
+                kind: "vod".to_string(),
+                id,
+                stream_id: Some(stream_id),
+                host_user_id: host,
+                title,
+                tags,
+                language,
+                content_rating: rating,
+                live: false,
+            },
+        ));
+    }
+
+    Ok(Json(CategoryPageResponse {
+        category: CategoryResponse {
+            id: category.id,
+            name: category.name,
+            description: category.description,
+            icon_url: category.icon_url,
+            display_order: category.display_order,
+            slug: category.slug,
+        },
+        items,
     }))
 }
 
@@ -515,7 +660,10 @@ pub async fn block_user(
 ) -> Result<axum::http::StatusCode, ApiError> {
     require_monetization(&state)?;
 
-    state.db.block_user(auth.user_id.0.as_str(), &user_id).await?;
+    state
+        .db
+        .block_user(auth.user_id.0.as_str(), &user_id)
+        .await?;
     state
         .db
         .unfollow_creator(&user_id, auth.user_id.0.as_str())
@@ -551,7 +699,11 @@ pub async fn unblock_user(
         .await?;
 
     // Lift the room ban too, so a re-follow can be invited back in.
-    if let Ok(Some(room)) = state.db.get_follow_room(&user_id, auth.user_id.0.as_str()).await {
+    if let Ok(Some(room)) = state
+        .db
+        .get_follow_room(&user_id, auth.user_id.0.as_str())
+        .await
+    {
         let state2 = state.clone();
         tokio::spawn(async move {
             let _ = state2.hs_client.unban_user(&room.room_id, &user_id).await;
@@ -645,6 +797,7 @@ pub fn routes(state: SharedState) -> axum::Router {
         .route("/discover/for-you", get(get_for_you))
         .route("/discover/creators", get(list_creators))
         .route("/discover/categories", get(list_categories))
+        .route("/discover/categories/{slug}", get(get_category_page))
         // Signal collection
         .route("/discover/interactions", post(record_interaction))
         .route("/streams/{id}/interactions", get(get_interactions))

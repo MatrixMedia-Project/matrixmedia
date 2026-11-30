@@ -23,6 +23,9 @@ pub struct Candidate {
     pub new_creator: bool,
     /// Entry comes from a remote origin server (R5 trust caps apply).
     pub remote: bool,
+    /// Personal affinity 0..=1 from the user's own history (R4):
+    /// watched/liked this creator or category before.
+    pub affinity: f64,
 }
 
 /// A ranking strategy. Implementations must be pure: same input, same
@@ -43,7 +46,7 @@ pub fn for_you_score(c: &Candidate) -> f64 {
     } else if c.subscribed {
         0.7
     } else {
-        0.0
+        c.affinity.clamp(0.0, 1.0)
     };
     let trending = (1.0 + c.trending_score.max(0.0)).ln() / 5.0;
     let trending = trending.clamp(0.0, 1.0);
@@ -180,6 +183,7 @@ mod tests {
             subscribed: false,
             new_creator: false,
             remote: false,
+            affinity: 0.0,
         }
     }
 

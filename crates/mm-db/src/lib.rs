@@ -1,5 +1,6 @@
 pub mod announcements;
 pub mod captions_db;
+pub mod catalog_db;
 pub mod feed_db;
 pub mod migrations;
 pub mod models;
@@ -367,6 +368,10 @@ async fn run_pg_migrations_locked(
             "V069_stream_metadata",
             include_str!("../migrations/V069__stream_metadata.sql"),
         ),
+        (
+            "V070_public_catalogue",
+            include_str!("../migrations/V070__public_catalogue.sql"),
+        ),
     ];
 
     // ── Apply-once bookkeeping ───────────────────────────────────────────────
@@ -419,16 +424,16 @@ async fn run_pg_migrations_locked(
         // DDL), each is recorded as it goes, and the database heals itself — which is what
         // the old always-rerun runner did well and this must not lose.
         //
-        // UPDATE THIS PROBE when adding a migration past V069. (V069's LAST
-        // statement creates the mm_stream_metadata_migrated marker table;
-        // the table did not exist before V069, so its presence alone proves
+        // UPDATE THIS PROBE when adding a migration past V070. (V070's LAST
+        // statement creates the mm_public_catalogue_migrated marker table;
+        // the table did not exist before V070, so its presence alone proves
         // the migration ran to completion.)
         //
         let fully_migrated: Option<String> = sqlx::query_scalar(
             "SELECT tablename::text
                FROM pg_tables
               WHERE schemaname = 'public'
-                AND tablename  = 'mm_stream_metadata_migrated'",
+                AND tablename  = 'mm_public_catalogue_migrated'",
         )
         .fetch_optional(pool)
         .await

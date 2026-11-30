@@ -946,6 +946,30 @@ pub(crate) async fn publish_stream_started(
     // Go-live follow fan-out (V065): best-effort, spawned so stream
     // creation never waits on followers' rooms.
     crate::follow_rooms::spawn_notify_go_live(state, stream, title.map(str::to_string));
+    // Public catalogue (V070, C1): live entry for discoverable streams.
+    // Spawned/best-effort like the fan-out above.
+    if let Some(pool) = state.pg_pool.clone() {
+        let stream = stream.clone();
+        let matrix_room_id = matrix_room_id.to_string();
+        let origin = cfg.matrix.server_name.clone();
+        let state = state.clone();
+        tokio::spawn(async move {
+            let category_slug = match stream.category_id {
+                Some(cid) => crate::catalogue::category_slug(&state, cid).await,
+                None => None,
+            };
+            if let Some(entry) = mm_db::catalog_db::live_entry_for_stream(
+                &origin,
+                &stream,
+                &matrix_room_id,
+                category_slug,
+            ) {
+                if let Err(e) = mm_db::catalog_db::upsert_entry(&pool, &entry).await {
+                    tracing::warn!(stream_id = %stream.id, error = %e, "catalogue live upsert failed");
+                }
+            }
+        });
+    }
     state_event_id
 }
 

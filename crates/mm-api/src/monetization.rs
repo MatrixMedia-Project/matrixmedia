@@ -96,6 +96,31 @@ pub async fn creator_onboard(
         )
         .await?;
 
+    // Public catalogue (V070, C1): creator entry. Best-effort.
+    if let Some(pool) = state.pg_pool.as_ref() {
+        let entry = mm_db::models::CatalogueEntry {
+            origin_server: cfg.matrix.server_name.clone(),
+            kind: "creator".to_string(),
+            resource_id: user_id.to_string(),
+            room_id: None,
+            host_user_id: Some(user_id.to_string()),
+            title: Some(req.display_name.clone()),
+            category_slug: None,
+            tags: Vec::new(),
+            language: None,
+            content_rating: "general".to_string(),
+            min_tier_level: None,
+            status: "available".to_string(),
+            thumbnail_hint: None,
+            viewer_count: 0,
+            provenance: "local".to_string(),
+            updated_at: chrono::Utc::now(),
+        };
+        if let Err(e) = mm_db::catalog_db::upsert_entry(pool, &entry).await {
+            tracing::warn!(user_id, error = %e, "catalogue creator upsert failed");
+        }
+    }
+
     // Create Stripe Express connected account via payment registry.
     let base_url = cfg
         .server

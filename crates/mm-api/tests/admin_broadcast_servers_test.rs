@@ -59,6 +59,7 @@ fn stream() -> Stream {
         language: None,
         content_rating: "general".into(),
         rating_forced: false,
+        discoverable: true,
     }
 }
 

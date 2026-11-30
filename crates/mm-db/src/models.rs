@@ -114,6 +114,39 @@ pub struct Stream {
     /// A moderator forced the rating (V069); the creator cannot change it.
     #[serde(default)]
     pub rating_forced: bool,
+    /// Owner discoverability switch (V070): false = unlisted, never
+    /// written to the public catalogue / announced.
+    #[serde(default = "default_discoverable")]
+    pub discoverable: bool,
+}
+
+fn default_discoverable() -> bool {
+    true
+}
+
+/// One row of the public discovery catalogue (V070). Only public,
+/// discoverable resources ever get a row; see `catalog_db`.
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct CatalogueEntry {
+    pub origin_server: String,
+    /// `live` | `vod` | `room` | `creator` | `category`
+    pub kind: String,
+    pub resource_id: String,
+    pub room_id: Option<String>,
+    pub host_user_id: Option<String>,
+    pub title: Option<String>,
+    pub category_slug: Option<String>,
+    pub tags: Vec<String>,
+    pub language: Option<String>,
+    pub content_rating: String,
+    pub min_tier_level: Option<i32>,
+    /// `live` | `available` | `stale`
+    pub status: String,
+    pub thumbnail_hint: Option<String>,
+    pub viewer_count: i32,
+    /// `local` | `feed` | `directory` | `catalog` | `publicrooms`
+    pub provenance: String,
+    pub updated_at: DateTime<Utc>,
 }
 
 fn default_content_rating() -> String {
@@ -200,6 +233,7 @@ impl Stream {
                 .unwrap_or(None)
                 .unwrap_or_else(default_content_rating),
             rating_forced: row.try_get::<i64, _>("rating_forced").unwrap_or(0) != 0,
+            discoverable: row.try_get::<i64, _>("discoverable").unwrap_or(1) != 0,
         })
     }
 
@@ -245,6 +279,7 @@ impl Stream {
                 .unwrap_or(None)
                 .unwrap_or_else(default_content_rating),
             rating_forced: row.try_get("rating_forced").unwrap_or(false),
+            discoverable: row.try_get("discoverable").unwrap_or(true),
         })
     }
 }

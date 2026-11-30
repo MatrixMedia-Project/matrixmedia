@@ -199,7 +199,11 @@ pub async fn run(
     .with_read_namespaces(written_namespaces)
     .with_feed_sender_check(mm_matrix::feed_indexer::SenderCheck::from_setting(
         &config.matrix.feed_sender_check,
-    ));
+    ))
+    .with_federation_lists(
+        config.federation.allow_list.clone(),
+        config.federation.deny_list.clone(),
+    );
 
     // ---------------------------------------------------------------
     // 7. Prometheus metrics
@@ -478,6 +482,39 @@ pub async fn run(
         permissions_cache: Arc::new(mm_api::middleware::tier_gate::new_permissions_cache()),
         trending_engine,
     });
+
+    // Federated catalogue puller (F3): every 5 minutes, pull each
+    // allow-listed peer's catalogue delta into our index. No peers
+    // configured = the task idles. Failures are logged, never fatal.
+    {
+        let state = shared_state.clone();
+        let peers: Vec<String> = config
+            .federation
+            .allow_list
+            .iter()
+            .filter(|p| !config.federation.deny_list.contains(p))
+            .cloned()
+            .collect();
+        if config.federation.enabled && !peers.is_empty() {
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
+                loop {
+                    tick.tick().await;
+                    for peer in &peers {
+                        match mm_api::federation_catalog::pull_peer(&state, peer).await {
+                            Ok(n) if n > 0 => {
+                                tracing::info!(peer, applied = n, "catalogue pull applied")
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                tracing::warn!(peer, error = %e, "catalogue pull failed")
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
 
     // Re-attach MP4 transcode pollers to rows orphaned by a restart
     // (one-shot sweep; see mm_api::mp4_tracker).

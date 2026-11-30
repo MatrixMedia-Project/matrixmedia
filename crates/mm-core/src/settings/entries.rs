@@ -385,6 +385,8 @@ pub(super) fn all() -> Vec<SettingDef> {
             "Only these homeservers (empty = any not denied)."),
         setting!(federation.deny_list; Federation, List, LIVE, secret: false, env: Some("MM_FEDERATION_DENY_LIST"),
             "Never these homeservers."),
+        setting!(federation.directory_rooms; Federation, List, RESTART, secret: false, env: Some("MM_FEDERATION_DIRECTORY_ROOMS"),
+            "Directory rooms (Matrix room ids) for federated discovery announcements."),
         setting!(federation.validation_timeout_secs; Federation, int(1, 60), LIVE, secret: false, env: Some("MM_FEDERATION_VALIDATION_TIMEOUT_SECS"),
             "Timeout for validating a remote user's token, seconds."),
         setting!(federation.validation_cache_ttl_secs; Federation, int(0, 86_400), RESTART, secret: false, env: Some("MM_FEDERATION_VALIDATION_CACHE_TTL_SECS"),

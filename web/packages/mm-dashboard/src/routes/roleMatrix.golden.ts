@@ -47,6 +47,7 @@ export const ROLE_MATRIX_GOLDEN: readonly GoldenRow[] = [
   { url: '/creator', target: '/creator', admin: false, adminCreator: true, demo: false, demoCreator: true },
   { url: '/creator/earnings', target: '/creator/earnings', admin: false, adminCreator: true, demo: false, demoCreator: true },
   { url: '/creator/analytics', target: '/creator/analytics', admin: false, adminCreator: true, demo: false, demoCreator: true },
+  { url: '/creator/discover', target: '/creator/discover', admin: false, adminCreator: true, demo: false, demoCreator: true },
   { url: '/creator/tiers', target: '/creator/tiers', admin: false, adminCreator: true, demo: false, demoCreator: true },
   { url: '/creator/subscribers', target: '/creator/subscribers', admin: false, adminCreator: true, demo: false, demoCreator: true },
   { url: '/creator/profile', target: '/creator/profile', admin: false, adminCreator: true, demo: false, demoCreator: true },

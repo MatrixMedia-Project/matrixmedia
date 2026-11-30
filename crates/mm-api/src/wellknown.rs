@@ -40,6 +40,15 @@ pub struct MMServerInfo {
     /// Other operators + clients read this to discover monetization rails
     /// before initiating tip / subscription flows.
     pub payment: PaymentManifest,
+    /// Federated catalogue sync capability (F3).
+    pub catalog: CatalogCapability,
+}
+
+/// Catalogue sync capability advertised to peers.
+#[derive(Debug, Clone, Serialize)]
+pub struct CatalogCapability {
+    pub enabled: bool,
+    pub version: u32,
 }
 
 /// E2EE capability descriptor for the `.well-known` response.
@@ -145,6 +154,10 @@ pub fn build_response(state: &SharedState) -> WellKnownResponse {
             },
             recording_enabled: cfg.recording.enabled,
             payment: build_payment_manifest(state),
+            catalog: CatalogCapability {
+                enabled: cfg.federation.enabled,
+                version: 1,
+            },
         },
         // Without the namespace history (a database read); the handler fills
         // in the full block.

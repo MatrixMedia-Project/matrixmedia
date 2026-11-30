@@ -88,18 +88,78 @@ impl DiscoveryService {
         .flatten()
         .unwrap_or(true);
 
+        // R4 affinity (local history only): per-host and per-category
+        // view/like counts, normalised. Plus each candidate's category
+        // from the catalogue.
+        let host_affinity: std::collections::HashMap<String, f64> =
+            sqlx::query_as::<_, (String, i64)>(
+                "SELECT s.host_user_id, COUNT(*)
+                 FROM mm_user_interactions i
+                 JOIN mm_streams s ON s.id = i.stream_id
+                 WHERE i.user_id = $1 AND i.action_type IN ('view', 'like')
+                 GROUP BY s.host_user_id",
+            )
+            .bind(user_id)
+            .fetch_all(&self.pg)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(h, n)| (h, (n as f64 / 5.0).clamp(0.0, 1.0)))
+            .collect();
+        let category_affinity: std::collections::HashMap<String, f64> =
+            sqlx::query_as::<_, (String, i64)>(
+                "SELECT c.category_slug, COUNT(*)
+                 FROM mm_user_interactions i
+                 JOIN mm_public_catalogue c ON c.resource_id = i.stream_id
+                 WHERE i.user_id = $1 AND i.action_type IN ('view', 'like')
+                   AND c.category_slug IS NOT NULL
+                 GROUP BY c.category_slug",
+            )
+            .bind(user_id)
+            .fetch_all(&self.pg)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(c, n)| (c, (n as f64 / 5.0).clamp(0.0, 1.0)))
+            .collect();
+        let category_by_stream: std::collections::HashMap<String, String> =
+            sqlx::query_as::<_, (String, String)>(
+                "SELECT resource_id, category_slug FROM mm_public_catalogue
+                 WHERE category_slug IS NOT NULL",
+            )
+            .fetch_all(&self.pg)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+
         let candidates: Vec<Candidate> = trending
             .iter()
-            .map(|ts| Candidate {
-                stream_id: ts.stream_id.clone(),
-                title: ts.title.clone(),
-                host_user_id: ts.host_user_id.clone(),
-                category_slug: None,
-                viewer_count: ts.viewer_count,
-                trending_score: ts.trending_score,
-                followed: followed_ids.contains(ts.host_user_id.as_str()),
-                subscribed: subscribed_ids.contains(&ts.host_user_id),
-                new_creator: ts.trending_score == 0.0 && ts.viewer_count <= 5,
+            .map(|ts| {
+                let category_slug = category_by_stream.get(&ts.stream_id).cloned();
+                let affinity = host_affinity
+                    .get(&ts.host_user_id)
+                    .copied()
+                    .unwrap_or(0.0)
+                    .max(
+                        category_slug
+                            .as_ref()
+                            .and_then(|s| category_affinity.get(s).copied())
+                            .unwrap_or(0.0),
+                    );
+                Candidate {
+                    stream_id: ts.stream_id.clone(),
+                    title: ts.title.clone(),
+                    host_user_id: ts.host_user_id.clone(),
+                    category_slug,
+                    viewer_count: ts.viewer_count,
+                    trending_score: ts.trending_score,
+                    followed: followed_ids.contains(ts.host_user_id.as_str()),
+                    subscribed: subscribed_ids.contains(&ts.host_user_id),
+                    new_creator: ts.trending_score == 0.0 && ts.viewer_count <= 5,
+                    remote: ts.origin_server.is_some(),
+                    affinity,
+                }
             })
             .collect();
 
@@ -142,6 +202,7 @@ impl DiscoveryService {
         .ok()
         .flatten();
 
+        let has_meta = stream_meta.is_some();
         if let Some(meta) = stream_meta {
             // Get other streams by same creator.
             let same_creator = sqlx::query_as::<_, StreamLookup>(
@@ -162,6 +223,43 @@ impl DiscoveryService {
                     stream_id: s.id.clone(),
                     title: s.title,
                     host_user_id: s.host_user_id,
+                    viewer_count: 0,
+                    score: 0.0,
+                    reason: DiscoveryReason::Related,
+                });
+            }
+        }
+
+        // Same category/tags from the catalogue (Related v2, R4).
+        if items.len() < limit && has_meta {
+            let same_category = sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
+                "SELECT resource_id, title, host_user_id
+                 FROM mm_public_catalogue
+                 WHERE category_slug IS NOT NULL
+                   AND category_slug = (
+                       SELECT category_slug FROM mm_public_catalogue
+                       WHERE resource_id = $1 AND category_slug IS NOT NULL
+                       LIMIT 1
+                   )
+                   AND resource_id != $1
+                 ORDER BY (kind = 'live') DESC, updated_at DESC
+                 LIMIT $2",
+            )
+            .bind(stream_id)
+            .bind((limit - items.len()) as i64)
+            .fetch_all(&self.pg)
+            .await
+            .unwrap_or_default();
+            let seen: std::collections::HashSet<String> =
+                items.iter().map(|i| i.stream_id.clone()).collect();
+            for (id, title, host) in same_category {
+                if items.len() >= limit || seen.contains(&id) {
+                    break;
+                }
+                items.push(DiscoveryItem {
+                    stream_id: id,
+                    title,
+                    host_user_id: host.unwrap_or_default(),
                     viewer_count: 0,
                     score: 0.0,
                     reason: DiscoveryReason::Related,

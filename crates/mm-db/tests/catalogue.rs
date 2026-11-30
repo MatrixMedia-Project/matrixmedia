@@ -157,6 +157,36 @@ async fn search_finds_by_title_host_and_typo() {
         "typo search missed: {hits:?}"
     );
 
+    // S4 (test-level): a remote-origin row is searchable here, and its
+    // tombstone removes it again — the two-server acceptance shape.
+    let remote = format!("remote-{}.test", uuid::Uuid::new_v4().simple());
+    let mut r = entry(&remote, "rs1", "live");
+    r.title = Some("Remote Piano Night".to_string());
+    r.host_user_id = Some(format!("@pianist:{remote}"));
+    r.provenance = "feed".to_string();
+    catalog_db::upsert_entry(&pool, &r).await.expect("remote upsert");
+    let hits = catalog_db::search(
+        &pool, "piano", None, None, None, None, "@someone-else:test", false, 10, 0,
+    )
+    .await
+    .expect("search remote");
+    assert!(
+        hits.iter().any(|h| h.origin_server == remote),
+        "remote row not searchable: {hits:?}"
+    );
+    catalog_db::tombstone(&pool, &remote, "live", "rs1")
+        .await
+        .expect("remote tombstone");
+    let hits = catalog_db::search(
+        &pool, "Remote Piano", None, None, None, None, "@someone-else:test", false, 10, 0,
+    )
+    .await
+    .expect("search after tombstone");
+    assert!(
+        !hits.iter().any(|h| h.origin_server == remote),
+        "tombstoned remote row leaked: {hits:?}"
+    );
+
     // A blocked creator disappears for the blocked requester.
     sqlx::query(
         "INSERT INTO mm_creator_blocks (creator_user_id, blocked_user_id) VALUES ($1, $2)",

@@ -21,6 +21,8 @@ pub mod discovery;
 pub mod error;
 pub mod event_namespaces;
 pub mod catalogue;
+pub mod directory_announce;
+pub mod federation_catalog;
 pub mod feed;
 pub mod follow_rooms;
 pub mod fleet_boot_report;
@@ -123,6 +125,8 @@ pub fn client_router(state: SharedState) -> Router {
         .nest("/mm/v1", announcements::routes(state.clone()))
         // Phase 15: Newsfeed (authenticated; dark-launch gated)
         .nest("/_mm/client/v1", feed::routes(state.clone()))
+        // Federated catalogue sync (F3; allow-list gated inside)
+        .nest("/_mm/federation/v1", federation_catalog::routes(state.clone()))
         // E3: content moderation — reporter endpoint (authenticated client)
         .nest("/_mm/client/v1", moderation::client_routes(state.clone()))
         // Alertmanager and LiveKit webhook receivers. Not routed by the deploy

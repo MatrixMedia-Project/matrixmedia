@@ -42,5 +42,6 @@ export const PAGES: Record<string, PageComponent> = {
   'creator-subscribers': lazy(() => import('../pages/MySubscribers').then((m) => ({ default: m.MySubscribers }))),
   'creator-profile': lazy(() => import('../pages/MyProfile').then((m) => ({ default: m.MyProfile }))),
   'creator-defaults': lazy(() => import('../pages/MyDefaults').then((m) => ({ default: m.MyDefaults }))),
+  discover: lazy(() => import('../pages/Discover').then((m) => ({ default: m.Discover }))),
   'creator-rooms': lazy(() => import('../pages/MyRooms').then((m) => ({ default: m.MyRooms }))),
 };

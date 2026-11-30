@@ -841,6 +841,8 @@ pub(crate) mod fixtures {
             content_rating: "general".into(),
             rating_forced: false,
             discoverable: true,
+            paused_since: None,
+            pause_reason: None,
         }
     }
 
@@ -857,6 +859,8 @@ pub(crate) mod fixtures {
             id: id.into(),
             source_type: "webrtc".into(),
             active,
+            paused: false,
+            pause_reason: None,
         }
     }
 

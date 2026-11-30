@@ -11,7 +11,7 @@ use mm_core::auth::{issue_session_token, refresh_session_token};
 use mm_core::cache::TokenCache;
 use mm_core::error::{ErrorCode, ErrorResponse, MMError};
 use mm_core::fleet::transcode::{TranscodeOptIn, TranscodeOverride};
-use mm_core::types::{ParticipantId, ParticipantRole, RoomId, StreamId};
+use mm_core::types::{ParticipantId, ParticipantRole, PauseReason, RoomId, StreamId};
 use mm_db::captions_db::{CaptionOverride, CaptionOverrideRefused, CaptionsOptIn};
 use mm_db::models::{Recording, RecordingStatus};
 use mm_db::transcode_db::OverrideRefused;
@@ -183,6 +183,12 @@ pub struct StreamResponse {
     pub language: Option<String>,
     /// Content rating (V069): `"general"` or `"mature"`.
     pub content_rating: String,
+    /// Whether the broadcast is paused (the stream stays `active`; no media flows).
+    pub paused: bool,
+    /// When the pause began (RFC 3339). `None` while not paused.
+    pub paused_since: Option<String>,
+    /// Why it is paused: `host` or `publisher_gone`. `None` while not paused.
+    pub pause_reason: Option<String>,
 }
 
 /// Response for `POST /streams/{id}/join`.
@@ -518,6 +524,7 @@ fn api_router() -> OpenApiRouter<SharedState> {
         .routes(routes!(leave_stream))
         .routes(routes!(end_stream))
         .routes(routes!(resume_stream))
+        .routes(routes!(pause_stream))
         .routes(routes!(rotate_stream_key))
         .routes(routes!(list_participants))
         .routes(routes!(get_stream_transcode, put_stream_transcode))
@@ -2232,6 +2239,9 @@ fn stream_response(stream: mm_db::models::Stream) -> StreamResponse {
         tags: stream.tags,
         language: stream.language,
         content_rating: stream.content_rating,
+        paused: stream.paused_since.is_some(),
+        paused_since: stream.paused_since.map(|t| t.to_rfc3339()),
+        pause_reason: stream.pause_reason,
     }
 }
 
@@ -2398,6 +2408,11 @@ async fn update_stream_info(
 /// still be `active`. Reuses the existing SFU room, mm-switch source id, and
 /// Matrix state event -- a fresh SFU token + publisher token are issued for
 /// the SAME room, so viewers stay connected to the existing broadcast.
+///
+/// Resume writes no room event and leaves the pause mark alone: comments and
+/// reactions hang on the stream's `state_event_id`, which must not move. The
+/// "host is back" signal is the switch's `resumed` message; the pause watcher
+/// clears the mark once the switch shows media from the new source.
 #[utoipa::path(
     post,
     path = "/streams/{id}/resume",
@@ -2499,78 +2514,9 @@ async fn resume_stream(
         (None, None, None)
     };
 
-    // Republish the ACTIVE marker with a bumped marker_generation + fresh
-    // updated_at_ms so viewers' clients get an end-to-end push edge for
-    // "host is back" (Phase S5). Best-effort: a marker failure must not
-    // fail the resume itself.
-    let mut republished_event_id: Option<String> = None;
-    if let Some(room) = state.db.get_room(stream.room_id).await? {
-        let video_cfg = &cfg.video;
-        let has_video = stream.media_type == "video" || stream.media_type == "screen";
-        let viewer_url = cfg
-            .server
-            .public_url
-            .as_ref()
-            .map(|u| format!("{u}/view/{}", stream.id));
-        let base_content = StreamEventContent {
-            stream_id: stream.id.clone(),
-            status: "active".to_string(),
-            host_user_id: stream.host_user_id.clone(),
-            title: stream.title.clone(),
-            media_type: stream.media_type.clone(),
-            video_config: if has_video {
-                Some(StreamVideoConfig {
-                    max_bitrate: video_cfg.max_bitrate,
-                    max_width: video_cfg.max_resolution_width,
-                    max_height: video_cfg.max_resolution_height,
-                    max_frame_rate: video_cfg.max_frame_rate,
-                    simulcast_enabled: video_cfg.simulcast_enabled,
-                })
-            } else {
-                None
-            },
-            viewer_url,
-            mm_server_url: cfg.server.public_url.clone(),
-            mm_matrix_server: if cfg.matrix.server_name.is_empty() {
-                None
-            } else {
-                Some(cfg.matrix.server_name.clone())
-            },
-            federation_enabled: Some(cfg.federation.enabled),
-            participant_count: stream.participant_count.max(0) as u32,
-            e2ee_enabled: if stream.e2ee_enabled { Some(true) } else { None },
-            e2ee_algorithm: e2ee_info.as_ref().map(|i| i.algorithm.clone()),
-            e2ee_key_id: e2ee_info.as_ref().map(|i| i.key_id.clone()),
-            e2ee_key_generation: e2ee_info.as_ref().map(|i| i.key_generation),
-            // Stamped (with the bumped generation) inside the republish
-            // helper; values here are placeholders.
-            started_at_ms: 0,
-            updated_at_ms: 0,
-            marker_generation: 1,
-            source: None,
-            category_id: stream.category_id.map(|u| u.to_string()),
-            tags: stream.tags.clone(),
-            language: stream.language.clone(),
-            content_rating: if stream.content_rating == "general" {
-                None
-            } else {
-                Some(stream.content_rating.clone())
-            },
-        };
-        republished_event_id = crate::stream_lifecycle::republish_active_marker(
-            &crate::stream_lifecycle::MarkerContext::from_state(&state, &cfg),
-            &stream,
-            &room.matrix_room_id,
-            base_content,
-        )
-        .await
-        .map(|(event_id, _generation)| event_id);
-    }
-
     tracing::info!(
         stream_id = %stream.id,
         host = %auth.user_id.0,
-        marker_republished = republished_event_id.is_some(),
         "host resumed live stream"
     );
 
@@ -2578,14 +2524,94 @@ async fn resume_stream(
         stream_id: stream.id,
         sfu_url: sfu_token.url,
         sfu_token: sfu_token.token,
-        state_event_id: republished_event_id
-            .or(stream.state_event_id)
-            .unwrap_or_default(),
+        state_event_id: stream.state_event_id.unwrap_or_default(),
         e2ee: e2ee_info,
         switch_url,
         switch_source_id,
         switch_publisher_token,
     }))
+}
+
+/// POST /streams/:id/pause -- The host pauses their own live broadcast.
+///
+/// Marks the stream paused (reason `host`) and tells mm-switch to hold the
+/// programme source. Idempotent: a repeat keeps the first `paused_since` and is not
+/// counted again. No credit gate and no suspension check: pausing only stops a stream.
+/// A switch failure is logged and does not fail the call: the mark stays, and the pause
+/// watcher clears it within 5 s if the switch still lists the source live.
+#[utoipa::path(
+    post,
+    path = "/streams/{id}/pause",
+    tag = "streams",
+    params(("id" = String, Path, description = "Stream id")),
+    responses(
+        (status = 200, description = "The stream, paused", body = StreamResponse),
+        (status = 401, description = "Missing/invalid MM JWT", body = ErrorResponse),
+        (status = 403, description = "Caller is not the host", body = ErrorResponse),
+        (status = 404, description = "Stream not found", body = ErrorResponse),
+        (status = 410, description = "Stream already ended", body = ErrorResponse),
+    ),
+    security(("mm_jwt" = [])),
+)]
+async fn pause_stream(
+    auth: AuthUser,
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+) -> Result<Json<StreamResponse>, ApiError> {
+    let stream_id = StreamId(id);
+    let stream = state
+        .db
+        .get_stream(&stream_id)
+        .await?
+        .ok_or_else(|| MMError::api(ErrorCode::NotFound, "stream not found"))?;
+
+    if stream.host_user_id != auth.user_id.0 {
+        return Err(MMError::api(ErrorCode::Forbidden, "only the stream host can pause").into());
+    }
+    if stream.status == "ended" {
+        return Err(MMError::api(ErrorCode::StreamEnded, "stream has ended").into());
+    }
+
+    let reason = PauseReason::Host;
+    if state
+        .db
+        .mark_stream_paused(&stream_id, reason, chrono::Utc::now())
+        .await?
+    {
+        mm_core::metrics_global::STREAM_PAUSES_TOTAL
+            .with_label_values(&[reason.as_str()])
+            .inc();
+    }
+
+    if let Some(switch) = state.origin_switch_ref() {
+        let source = mm_core::switch_client::switch_source_id(&stream_id.0);
+        let timeout = std::time::Duration::from_secs(crate::stream_lifecycle::SWITCH_LIST_TIMEOUT_SECS);
+        match tokio::time::timeout(timeout, switch.pause_source(&source)).await {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => {
+                tracing::info!(
+                    stream_id = %stream_id.0,
+                    "mm-switch does not know the source (404); the mark stays"
+                );
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(stream_id = %stream_id.0, error = %e, "mm-switch pause failed");
+            }
+            Err(_) => {
+                tracing::warn!(stream_id = %stream_id.0, "mm-switch pause timed out");
+            }
+        }
+    } else {
+        tracing::debug!(stream_id = %stream_id.0, "no mm-switch configured; pause is a mark only");
+    }
+
+    // Re-read: a repeat must answer the stored mark, not this call's clock.
+    let stream = state
+        .db
+        .get_stream(&stream_id)
+        .await?
+        .ok_or_else(|| MMError::api(ErrorCode::NotFound, "stream not found"))?;
+    Ok(Json(stream_response(stream)))
 }
 
 /// Seat `user_id` as a viewer of an already-authorized stream and mint its
@@ -5650,6 +5676,9 @@ struct ActiveStreamEntry {
     host_user_id: String,
     participant_count: u32,
     started_at: String,
+    paused: bool,
+    paused_since: Option<String>,
+    pause_reason: Option<String>,
 }
 
 /// Most entries `GET /streams/active-mine` returns. The cap applies after the
@@ -5703,6 +5732,9 @@ async fn list_active_mine(
             host_user_id: s.host_user_id,
             participant_count: s.participant_count.max(0) as u32,
             started_at: s.started_at.to_rfc3339(),
+            paused: s.paused_since.is_some(),
+            paused_since: s.paused_since.map(|t| t.to_rfc3339()),
+            pause_reason: s.pause_reason,
         })
         .collect();
     Ok(Json(ActiveStreamsResponse { active_streams: entries }))

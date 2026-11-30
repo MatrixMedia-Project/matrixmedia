@@ -101,6 +101,9 @@ async fn get_stream_info(
             "title": s.title,
             "participant_count": s.participant_count,
             "started_at": s.started_at.to_rfc3339(),
+            "paused": s.paused_since.is_some(),
+            "paused_since": s.paused_since.map(|t| t.to_rfc3339()),
+            "pause_reason": s.pause_reason,
         }))),
         None => Ok(Json(serde_json::json!({
             "active": false,

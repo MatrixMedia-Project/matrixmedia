@@ -229,6 +229,13 @@ pub const V067_STREAMER_CREDITS: &str = r#"
 ALTER TABLE mm_streams ADD COLUMN relays_stopped_at TEXT;
 "#;
 
+/// The stream pause mark (V068 parity for SQLite). Only the columns: the
+/// marker table and the index are Postgres-only.
+pub const V068_STREAM_PAUSE: &str = r#"
+ALTER TABLE mm_streams ADD COLUMN paused_since TEXT;
+ALTER TABLE mm_streams ADD COLUMN pause_reason TEXT;
+"#;
+
 /// Discovery metadata (V069 parity for SQLite): category/tags/language/
 /// rating columns on streams and recordings. Tags are a JSON array in
 /// TEXT here; Postgres uses TEXT[].
@@ -266,6 +273,7 @@ pub fn all_migrations() -> Vec<(&'static str, &'static str)> {
         ("V064_room_marker", V064_ROOM_MARKER),
         ("V066_media_path", V066_MEDIA_PATH),
         ("V067_streamer_credits", V067_STREAMER_CREDITS),
+        ("V068_stream_pause", V068_STREAM_PAUSE),
         ("V069_stream_metadata", V069_STREAM_METADATA),
         ("V070_public_catalogue", V070_PUBLIC_CATALOGUE),
     ]

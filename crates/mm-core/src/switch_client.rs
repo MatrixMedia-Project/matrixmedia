@@ -117,6 +117,13 @@ pub struct SwitchSource {
     #[serde(rename = "type")]
     pub source_type: String,
     pub active: bool,
+    /// The programme is held: media from the source is not forwarded (its publisher is
+    /// gone or the host asked). Absent from an older mm-switch, hence the default.
+    #[serde(default)]
+    pub paused: bool,
+    /// Why it is paused (`host`, `publisher_gone`); mm-switch omits it when not paused.
+    #[serde(default)]
+    pub pause_reason: Option<String>,
 }
 
 /// One source's cumulative egress within one epoch.
@@ -448,6 +455,27 @@ impl SwitchClient {
             return Err(format!("switch remove_source error {status}: {text}"));
         }
         Ok(())
+    }
+
+    /// Pause a programme source. `Ok(false)` when the switch has no such source (404);
+    /// any other non-2xx — including 400 for a non-programme source — is an error.
+    pub async fn pause_source(&self, id: &str) -> Result<bool, String> {
+        let req = self
+            .http
+            .post(format!("{}/api/sources/{}/pause", self.base_url, id));
+        let resp = self.apply_auth(req)
+            .send_timed(crate::http::DEP_SWITCH)
+            .await
+            .map_err(|e| format!("switch pause request failed: {e}"))?;
+        let status = resp.status();
+        if status.as_u16() == 404 {
+            return Ok(false);
+        }
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!("switch pause_source error {status}: {text}"));
+        }
+        Ok(true)
     }
 
     /// Switch a viewer to a different source.

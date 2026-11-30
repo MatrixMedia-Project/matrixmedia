@@ -893,7 +893,8 @@ pub async fn finalize_stream_marker_with_reason(
     anchor_result
 }
 
-/// Republish the ACTIVE marker for a stream (host resume, S5).
+/// Republish the ACTIVE marker for a stream (stream-info edit, `PATCH /streams/{id}`).
+/// Host resume no longer calls this: it keeps the stored marker and its id.
 ///
 /// Bumps `marker_generation`, stamps `updated_at_ms`/`started_at_ms` onto
 /// the provided base content, publishes it, and persists the new state-event
@@ -994,9 +995,6 @@ pub fn sweep_considers_occupied(room: RoomLookup, switch_live: Option<bool>) -> 
     switch_live == Some(true) || matches!(room, RoomLookup::Participants(n) if n > 0)
 }
 
-/// mm-switch's `type` of a source fed by a host's WebRTC publish (`WebRTCSource.Type()`).
-const WEBRTC_SOURCE_TYPE: &str = "webrtc";
-
 /// Time limit of the sweep's one mm-switch source listing per tick.
 pub const SWITCH_LIST_TIMEOUT_SECS: u64 = 5;
 
@@ -1022,30 +1020,19 @@ pub async fn switch_live_sources_within(
     switch: Option<&SwitchClient>,
     limit: Duration,
 ) -> Option<HashSet<String>> {
-    let client = switch?;
-    match tokio::time::timeout(limit, client.list_sources()).await {
-        Ok(Ok(sources)) => Some(
-            sources
-                .into_iter()
-                .filter(|s| s.active && s.source_type == WEBRTC_SOURCE_TYPE)
-                .map(|s| s.id)
-                .collect(),
-        ),
-        Ok(Err(error)) => {
-            tracing::warn!(
-                error = %error,
-                "stream sweep: mm-switch source list unavailable; judging liveness by LiveKit alone this tick"
-            );
-            None
-        }
-        Err(_) => {
-            tracing::warn!(
-                limit_ms = limit.as_millis() as u64,
-                "stream sweep: mm-switch source list timed out; judging liveness by LiveKit alone this tick"
-            );
-            None
-        }
-    }
+    let states = crate::stream_pause::switch_source_states_within(
+        switch,
+        limit,
+        "the sweep judges unmarked streams by LiveKit alone and leaves paused streams as they are",
+    )
+    .await?;
+    Some(
+        states
+            .into_iter()
+            .filter(|(_, state)| state.active)
+            .map(|(id, _)| id)
+            .collect(),
+    )
 }
 
 /// Outcome of one liveness sweep tick.
@@ -1059,6 +1046,8 @@ pub struct SweepReport {
     pub marker_failures: usize,
     /// The subset of `ended` ended for running past `streaming.max_broadcast_secs`.
     pub over_max_duration: Vec<String>,
+    /// The subset of `ended` ended for being paused past `streaming.auto_end_grace_secs`.
+    pub ended_paused: Vec<String>,
 }
 
 /// The two rules one sweep tick enforces; `None` turns a rule off. They are independent:
@@ -1219,6 +1208,42 @@ impl StreamSweeper {
                 continue;
             };
             let switch_live = live_sources.map(|live| live.contains(&switch_source_id(&stream.id)));
+
+            // A marked (paused) stream is judged by its DB mark, which survives restarts:
+            // no in-memory clock, and never ended while its source is live again.
+            if let Some(paused_since) = stream.paused_since {
+                self.empty_since.remove(&stream.id);
+                // Live or unknown (switch list unreadable) both skip: a round that cannot
+                // read the list changes nothing.
+                if switch_live != Some(false) {
+                    continue;
+                }
+                let paused_for = chrono::Utc::now()
+                    .signed_duration_since(paused_since)
+                    .to_std()
+                    .unwrap_or(Duration::ZERO);
+                if paused_for < grace {
+                    continue;
+                }
+                tracing::info!(
+                    stream_id = %stream.id,
+                    host = %stream.host_user_id,
+                    paused_secs = paused_for.as_secs(),
+                    "stream sweep: auto-ending stream paused past the grace window"
+                );
+                if let Some(outcome) = self.auto_end_stream(ectx, stream).await
+                    && outcome.ended_now
+                {
+                    mm_core::metrics_global::STREAM_PAUSE_SECONDS.observe(paused_for.as_secs_f64());
+                    report.ended.push(stream.id.clone());
+                    report.ended_paused.push(stream.id.clone());
+                    if !outcome.marker_written {
+                        report.marker_failures += 1;
+                    }
+                }
+                continue;
+            }
+
             let occupied =
                 sweep_considers_occupied(lookup_room(ectx.sfu, stream).await, switch_live);
 
@@ -1318,7 +1343,12 @@ pub async fn sweep_tick(
 pub async fn run_stream_sweep(state: &SharedState, sweeper: &mut StreamSweeper) -> SweepReport {
     let cfg = state.config();
     let live_sources = if sweep_grace(&cfg).is_some() {
-        switch_live_sources(state.origin_switch_ref().map(|c| c.as_ref())).await
+        match state.origin_switch_ref() {
+            Some(switch) => switch_live_sources(Some(switch.as_ref())).await,
+            // No switch configured: nothing is live there, so a paused stream still ends at
+            // the limit. For an unmarked stream `None` and `Some(false)` judge the same.
+            None => Some(HashSet::new()),
+        }
     } else {
         None
     };

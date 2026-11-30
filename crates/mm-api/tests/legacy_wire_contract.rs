@@ -36,7 +36,6 @@ use serde_json::{Value, json};
 use json_schema::assert_valid;
 use mm_api::stream_lifecycle::{
     EndContext, MarkerContext, RecordingRelease, end_and_finalise_stream, finalize_stream_marker,
-    republish_active_marker,
 };
 use mm_core::config::Config;
 use mm_core::e2ee::E2eeStreamInfo;
@@ -46,7 +45,7 @@ use mm_db::Database;
 use mm_db::models::Stream;
 use mm_db::sqlite::SqliteDatabase;
 use mm_matrix::client::HomeserverClient;
-use mm_matrix::events::{self, DonationEventContent, E2eeKeyEvent, StreamEventContent};
+use mm_matrix::events::{self, DonationEventContent, E2eeKeyEvent};
 use mm_sfu::{
     CreateRoomRequest, EgressInfo, ParticipantInfo, ParticipantPermissions, RoomStats, SfuAdapter,
     SfuError, SfuRoom, SfuToken,
@@ -418,66 +417,6 @@ async fn the_e2ee_key_is_written_under_the_legacy_name_keyed_by_stream() {
         Some(id),
         legacy.event_id,
         "the legacy write's id is returned"
-    );
-    assert_sent_as_bot(&h.stub);
-}
-
-// ---------------------------------------------------------------------------
-// Host resume
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn resume_republishes_the_legacy_active_marker() {
-    let h = Harness::new().await;
-    let stream = h.seed_stream("audio").await;
-    h.start(&stream, &None, None).await;
-    let before = h.stub.state_puts(LEGACY_STREAM).len();
-
-    let content = StreamEventContent {
-        stream_id: stream.id.clone(),
-        status: "active".into(),
-        host_user_id: HOST.into(),
-        title: stream.title.clone(),
-        media_type: "audio".into(),
-        video_config: None,
-        viewer_url: Some(format!("{PUBLIC_URL}/view/{}", stream.id)),
-        mm_server_url: Some(PUBLIC_URL.into()),
-        mm_matrix_server: Some("example.org".into()),
-        federation_enabled: Some(false),
-        participant_count: 1,
-        e2ee_enabled: None,
-        e2ee_algorithm: None,
-        e2ee_key_id: None,
-        e2ee_key_generation: None,
-        started_at_ms: 0,
-        updated_at_ms: 0,
-        marker_generation: 1,
-        source: None,
-        category_id: None,
-        tags: Vec::new(),
-        language: None,
-        content_rating: None,
-    };
-    let (event_id, generation) = republish_active_marker(&h.ctx(), &stream, &h.room_id, content)
-        .await
-        .expect("republished");
-
-    let puts = h.stub.state_puts(LEGACY_STREAM);
-    let resumed = puts
-        .get(before)
-        .expect("a new legacy stream state write on resume");
-    assert_valid(LEGACY_STREAM, &resumed.body);
-    assert_eq!(resumed.body["status"], "active");
-    assert_eq!(resumed.body["marker_generation"], 2);
-    assert_eq!(generation, 2);
-    assert_eq!(
-        Some(event_id.clone()),
-        resumed.event_id,
-        "resume returns the legacy id"
-    );
-    assert_eq!(
-        h.stored(&stream).await.state_event_id.as_deref(),
-        Some(event_id.as_str())
     );
     assert_sent_as_bot(&h.stub);
 }

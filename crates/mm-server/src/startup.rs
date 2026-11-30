@@ -781,6 +781,7 @@ pub async fn run(
                             info!(
                                 ended = report.ended.len(),
                                 over_max_duration = report.over_max_duration.len(),
+                                ended_paused = report.ended_paused.len(),
                                 checked = report.checked,
                                 marker_failures = report.marker_failures,
                                 "stream sweep: auto-ended streams"
@@ -791,6 +792,40 @@ pub async fn run(
                 }
             }
         }
+        });
+    }
+
+    // Pause watcher: every 5 s read mm-switch's source list; a listed programme source that
+    // is inactive marks its stream paused (`publisher_gone`), a marked stream whose source is
+    // listed active again is cleared. An unreadable list changes nothing.
+    {
+        let pause_state = shared_state.clone();
+        let pause_cancel = cancel.clone();
+        supervise("stream_pause_watch", cancel.clone(), move || {
+            let pause_state = pause_state.clone();
+            let pause_cancel = pause_cancel.clone();
+            async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(
+                    mm_api::stream_pause::PAUSE_WATCH_INTERVAL_SECS,
+                ));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        _ = pause_cancel.cancelled() => break,
+                        _ = ticker.tick() => {
+                            let report = mm_api::stream_pause::run_pause_watch(&pause_state).await;
+                            if !report.marked.is_empty() || !report.cleared.is_empty() {
+                                info!(
+                                    marked = report.marked.len(),
+                                    cleared = report.cleared.len(),
+                                    "stream pause watch: pause marks changed"
+                                );
+                            }
+                            mm_core::metrics_global::heartbeat("stream_pause_watch");
+                        }
+                    }
+                }
+            }
         });
     }
 

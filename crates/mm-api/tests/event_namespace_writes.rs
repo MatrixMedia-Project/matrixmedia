@@ -21,7 +21,6 @@ use serde_json::json;
 use json_schema::assert_valid;
 use mm_api::stream_lifecycle::{
     EndContext, MarkerContext, RecordingRelease, end_and_finalise_stream, finalize_stream_marker,
-    republish_active_marker,
 };
 use mm_core::config::Config;
 use mm_core::e2ee::E2eeStreamInfo;
@@ -31,7 +30,7 @@ use mm_db::Database;
 use mm_db::models::Stream;
 use mm_db::sqlite::SqliteDatabase;
 use mm_matrix::client::HomeserverClient;
-use mm_matrix::events::{DonationEventContent, E2eeKeyEvent, StreamEventContent};
+use mm_matrix::events::{DonationEventContent, E2eeKeyEvent};
 use mm_sfu::{
     CreateRoomRequest, EgressInfo, ParticipantInfo, ParticipantPermissions, RoomStats, SfuAdapter,
     SfuError, SfuRoom, SfuToken,
@@ -290,50 +289,6 @@ async fn start_writes_the_stream_state_under_both_names_legacy_first() {
             "{ns} recorded: {history:?}"
         );
     }
-}
-
-#[tokio::test]
-async fn resume_writes_both_names_and_keeps_the_legacy_id() {
-    let h = Harness::new("active").await;
-    let stream = h.seed().await;
-    h.start(&stream, false).await;
-    let content = StreamEventContent {
-        stream_id: stream.id.clone(),
-        status: "active".into(),
-        host_user_id: HOST.into(),
-        title: None,
-        media_type: "video".into(),
-        video_config: None,
-        viewer_url: None,
-        mm_server_url: None,
-        mm_matrix_server: None,
-        federation_enabled: None,
-        participant_count: 1,
-        e2ee_enabled: None,
-        e2ee_algorithm: None,
-        e2ee_key_id: None,
-        e2ee_key_generation: None,
-        started_at_ms: 0,
-        updated_at_ms: 0,
-        marker_generation: 1,
-        source: None,
-        category_id: None,
-        tags: Vec::new(),
-        language: None,
-        content_rating: None,
-    };
-    let (id, generation) = republish_active_marker(&h.ctx(), &stream, &h.room_id, content)
-        .await
-        .unwrap();
-    let legacy = h.stub.state_puts(LEGACY_STREAM);
-    let dev = h.stub.state_puts(DEV_STREAM);
-    assert_eq!((legacy.len(), dev.len()), (2, 2));
-    assert_eq!(dev[1].body["marker_generation"], 2);
-    assert_eq!(generation, 2);
-    assert_eq!(Some(id), legacy[1].event_id);
-    let (row, cur_state, _) = h.row(&stream).await;
-    assert_eq!(row.state_event_id, legacy[1].event_id);
-    assert_eq!(cur_state, dev[1].event_id);
 }
 
 #[tokio::test]

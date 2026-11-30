@@ -4,7 +4,9 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use mm_core::error::MMError;
-use mm_core::types::{ParticipantId, ParticipantRole, RoomId, StreamId, StreamStatus, UserId};
+use mm_core::types::{
+    ParticipantId, ParticipantRole, PauseReason, RoomId, StreamId, StreamStatus, UserId,
+};
 
 use crate::Database;
 use crate::models::{
@@ -461,7 +463,8 @@ impl Database for PgDatabase {
         let status_text = status_str(status);
 
         if status == StreamStatus::Ended {
-            sqlx::query("UPDATE mm_streams SET status = $1, ended_at = now() WHERE id = $2")
+            sqlx::query("UPDATE mm_streams SET status = $1, ended_at = now(), \
+                 paused_since = NULL, pause_reason = NULL WHERE id = $2")
                 .bind(status_text)
                 .bind(&stream_id.0)
                 .execute(&self.pool)
@@ -583,7 +586,8 @@ impl Database for PgDatabase {
 
     async fn end_stream_if_active(&self, stream_id: &StreamId) -> Result<bool, MMError> {
         let result = sqlx::query(
-            "UPDATE mm_streams SET status = 'ended', ended_at = now() \
+            "UPDATE mm_streams SET status = 'ended', ended_at = now(), \
+             paused_since = NULL, pause_reason = NULL \
              WHERE id = $1 AND status = 'active'",
         )
         .bind(&stream_id.0)
@@ -591,6 +595,60 @@ impl Database for PgDatabase {
         .await
         .map_err(db_err)?;
         Ok(result.rows_affected() > 0)
+    }
+
+    async fn mark_stream_paused(
+        &self,
+        stream_id: &StreamId,
+        reason: PauseReason,
+        since: DateTime<Utc>,
+    ) -> Result<bool, MMError> {
+        let result = sqlx::query(
+            "UPDATE mm_streams SET paused_since = $2, pause_reason = $3 \
+             WHERE id = $1 AND status = 'active' AND paused_since IS NULL",
+        )
+        .bind(&stream_id.0)
+        .bind(since)
+        .bind(reason.as_str())
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn clear_stream_pause(
+        &self,
+        stream_id: &StreamId,
+    ) -> Result<Option<DateTime<Utc>>, MMError> {
+        // The CTE locks the row and reads the old value; RETURNING of the UPDATE alone
+        // would only show the new (NULL) one.
+        let row: Option<(Option<DateTime<Utc>>,)> = sqlx::query_as(
+            "WITH old AS (SELECT id, paused_since FROM mm_streams \
+                           WHERE id = $1 AND paused_since IS NOT NULL FOR UPDATE) \
+             UPDATE mm_streams s SET paused_since = NULL, pause_reason = NULL \
+               FROM old WHERE s.id = old.id \
+             RETURNING old.paused_since",
+        )
+        .bind(&stream_id.0)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row.and_then(|(t,)| t))
+    }
+
+    async fn list_paused_streams(&self, limit: u32) -> Result<Vec<Stream>, MMError> {
+        let rows = sqlx::query(
+            "SELECT * FROM mm_streams WHERE status = 'active' AND paused_since IS NOT NULL \
+             ORDER BY paused_since ASC LIMIT $1",
+        )
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        rows.iter()
+            .map(|r| Stream::from_pg_row(r).map_err(db_err))
+            .collect()
     }
 
     async fn list_all_active_streams(&self, limit: u32) -> Result<Vec<Stream>, MMError> {

@@ -18,6 +18,7 @@ POST /_mm/client/v1/streams/{id}/join
 POST /_mm/client/v1/streams/{id}/leave
 POST /_mm/client/v1/streams/{id}/end
 POST /_mm/client/v1/streams/{id}/resume
+POST /_mm/client/v1/streams/{id}/pause
 POST /_mm/client/v1/streams/{id}/rotate-key
 GET /_mm/client/v1/streams/{id}/participants
 POST /_mm/client/v1/streams/{id}/record

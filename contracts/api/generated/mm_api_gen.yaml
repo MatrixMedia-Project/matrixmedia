@@ -1147,6 +1147,58 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
       security:
       - mm_jwt: []
+  /_mm/client/v1/streams/{id}/pause:
+    post:
+      tags:
+      - streams
+      summary: POST /streams/:id/pause -- The host pauses their own live broadcast.
+      description: |-
+        Marks the stream paused (reason `host`) and tells mm-switch to hold the
+        programme source. Idempotent: a repeat keeps the first `paused_since` and is not
+        counted again. No credit gate and no suspension check: pausing only stops a stream.
+        A switch failure is logged and does not fail the call: the mark stays, and the pause
+        watcher clears it within 5 s if the switch still lists the source live.
+      operationId: pause_stream
+      parameters:
+      - name: id
+        in: path
+        description: Stream id
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: The stream, paused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StreamResponse'
+        '401':
+          description: Missing/invalid MM JWT
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Caller is not the host
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Stream not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '410':
+          description: Stream already ended
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+      security:
+      - mm_jwt: []
   /_mm/client/v1/streams/{id}/paywall:
     put:
       tags:
@@ -1542,6 +1594,11 @@ paths:
         still be `active`. Reuses the existing SFU room, mm-switch source id, and
         Matrix state event -- a fresh SFU token + publisher token are issued for
         the SAME room, so viewers stay connected to the existing broadcast.
+
+        Resume writes no room event and leaves the pause mark alone: comments and
+        reactions hang on the stream's `state_event_id`, which must not move. The
+        "host is back" signal is the switch's `resumed` message; the pause watcher
+        clears the mark once the switch shows media from the new source.
       operationId: resume_stream
       parameters:
       - name: id
@@ -2014,6 +2071,7 @@ components:
       - host_user_id
       - participant_count
       - started_at
+      - paused
       properties:
         host_user_id:
           type: string
@@ -2021,6 +2079,16 @@ components:
           type: integer
           format: int32
           minimum: 0
+        pause_reason:
+          type:
+          - string
+          - 'null'
+        paused:
+          type: boolean
+        paused_since:
+          type:
+          - string
+          - 'null'
         room_id:
           type: string
         started_at:
@@ -3088,6 +3156,7 @@ components:
       - started_at
       - tags
       - content_rating
+      - paused
       properties:
         category_id:
           type:
@@ -3125,6 +3194,19 @@ components:
         participant_count:
           type: integer
           format: int32
+        pause_reason:
+          type:
+          - string
+          - 'null'
+          description: 'Why it is paused: `host` or `publisher_gone`. `None` while not paused.'
+        paused:
+          type: boolean
+          description: Whether the broadcast is paused (the stream stays `active`; no media flows).
+        paused_since:
+          type:
+          - string
+          - 'null'
+          description: When the pause began (RFC 3339). `None` while not paused.
         paywall_price_sats:
           type:
           - integer

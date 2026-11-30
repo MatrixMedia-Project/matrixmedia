@@ -50,6 +50,7 @@ pub mod state;
 pub mod ladder_actuator;
 pub mod matrix_writes;
 pub mod stream_lifecycle;
+pub mod stream_pause;
 pub mod switch_pool;
 pub mod switch_proxy;
 pub mod wellknown;

@@ -995,9 +995,6 @@ pub fn sweep_considers_occupied(room: RoomLookup, switch_live: Option<bool>) -> 
     switch_live == Some(true) || matches!(room, RoomLookup::Participants(n) if n > 0)
 }
 
-/// mm-switch's `type` of a source fed by a host's WebRTC publish (`WebRTCSource.Type()`).
-const WEBRTC_SOURCE_TYPE: &str = "webrtc";
-
 /// Time limit of the sweep's one mm-switch source listing per tick.
 pub const SWITCH_LIST_TIMEOUT_SECS: u64 = 5;
 
@@ -1023,30 +1020,14 @@ pub async fn switch_live_sources_within(
     switch: Option<&SwitchClient>,
     limit: Duration,
 ) -> Option<HashSet<String>> {
-    let client = switch?;
-    match tokio::time::timeout(limit, client.list_sources()).await {
-        Ok(Ok(sources)) => Some(
-            sources
-                .into_iter()
-                .filter(|s| s.active && s.source_type == WEBRTC_SOURCE_TYPE)
-                .map(|s| s.id)
-                .collect(),
-        ),
-        Ok(Err(error)) => {
-            tracing::warn!(
-                error = %error,
-                "stream sweep: mm-switch source list unavailable; judging liveness by LiveKit alone this tick"
-            );
-            None
-        }
-        Err(_) => {
-            tracing::warn!(
-                limit_ms = limit.as_millis() as u64,
-                "stream sweep: mm-switch source list timed out; judging liveness by LiveKit alone this tick"
-            );
-            None
-        }
-    }
+    let states = crate::stream_pause::switch_source_states_within(switch, limit).await?;
+    Some(
+        states
+            .into_iter()
+            .filter(|(_, active)| *active)
+            .map(|(id, _)| id)
+            .collect(),
+    )
 }
 
 /// Outcome of one liveness sweep tick.

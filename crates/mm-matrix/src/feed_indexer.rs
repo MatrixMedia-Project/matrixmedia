@@ -390,6 +390,10 @@ impl FeedIndexer {
             .collect();
         let user_ids: Vec<String> = local_members.iter().map(|m| (*m).clone()).collect();
 
+        // Public catalogue mirror (V070, C2): the same event, one row
+        // per resource (not per member). Best-effort like the fan-out.
+        self.mirror_catalogue(suffix, &room_id, &content).await;
+
         match mm_db::feed_db::insert_feed_items_batch(
             &self.pool,
             &ids,
@@ -416,6 +420,93 @@ impl FeedIndexer {
                 // transaction, or Synapse will replay the whole batch.
                 Ok(false)
             }
+        }
+    }
+
+    /// Mirror one feed event into the public catalogue (V070, C2).
+    /// Origin is the host MXID's server; anything unparseable is skipped.
+    /// `broadcast.ended` tombstones the live row. Failures are logged
+    /// only — the per-member fan-out above is the load-bearing write.
+    async fn mirror_catalogue(
+        &self,
+        suffix: EventSuffix,
+        room_id: &str,
+        content: &serde_json::Value,
+    ) {
+        let host = content.get("host").and_then(|h| h.as_str()).unwrap_or_default();
+        let Some(origin) = host.rsplit_once(':').map(|(_, s)| s.to_string()) else {
+            return;
+        };
+        let result = match suffix {
+            EventSuffix::FeedBroadcastStarted => {
+                let Some(stream_id) = content.get("stream_id").and_then(|s| s.as_str()) else {
+                    return;
+                };
+                let entry = mm_db::models::CatalogueEntry {
+                    origin_server: origin,
+                    kind: "live".to_string(),
+                    resource_id: stream_id.to_string(),
+                    room_id: Some(room_id.to_string()),
+                    host_user_id: Some(host.to_string()),
+                    title: content
+                        .get("title")
+                        .and_then(|t| t.as_str())
+                        .map(str::to_string),
+                    category_slug: None,
+                    tags: Vec::new(),
+                    language: None,
+                    content_rating: "general".to_string(),
+                    min_tier_level: None,
+                    status: "live".to_string(),
+                    thumbnail_hint: None,
+                    viewer_count: 0,
+                    provenance: "feed".to_string(),
+                    updated_at: chrono::Utc::now(),
+                };
+                mm_db::catalog_db::upsert_entry(&self.pool, &entry).await
+            }
+            EventSuffix::FeedBroadcastEnded => {
+                let Some(stream_id) = content.get("stream_id").and_then(|s| s.as_str()) else {
+                    return;
+                };
+                mm_db::catalog_db::tombstone(&self.pool, &origin, "live", stream_id).await
+            }
+            EventSuffix::FeedRecordingAvailable => {
+                let Some(recording_id) =
+                    content.get("recording_id").and_then(|s| s.as_str())
+                else {
+                    return;
+                };
+                let entry = mm_db::models::CatalogueEntry {
+                    origin_server: origin,
+                    kind: "vod".to_string(),
+                    resource_id: recording_id.to_string(),
+                    room_id: Some(room_id.to_string()),
+                    host_user_id: Some(host.to_string()),
+                    title: content
+                        .get("title")
+                        .and_then(|t| t.as_str())
+                        .map(str::to_string),
+                    category_slug: None,
+                    tags: Vec::new(),
+                    language: None,
+                    content_rating: "general".to_string(),
+                    min_tier_level: None,
+                    status: "available".to_string(),
+                    thumbnail_hint: content
+                        .get("thumbnail_url_hint")
+                        .and_then(|t| t.as_str())
+                        .map(str::to_string),
+                    viewer_count: 0,
+                    provenance: "feed".to_string(),
+                    updated_at: chrono::Utc::now(),
+                };
+                mm_db::catalog_db::upsert_entry(&self.pool, &entry).await
+            }
+            _ => return,
+        };
+        if let Err(e) = result {
+            warn!(room_id, error = %e, "catalogue mirror failed");
         }
     }
 

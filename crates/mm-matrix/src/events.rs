@@ -244,19 +244,6 @@ pub struct StreamEventContent {
     /// consumers see byte-for-byte the payload they already parse.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    /// Discovery category id (V069). Additive; omitted when unset.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub category_id: Option<String>,
-    /// Discovery tags (V069), normalised, at most 5. Additive; omitted when empty.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tags: Vec<String>,
-    /// BCP-47 language tag (V069). Additive; omitted when unset.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub language: Option<String>,
-    /// Content rating (V069): `"general"` or `"mature"`. Additive;
-    /// omitted when `"general"`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content_rating: Option<String>,
 }
 
 fn default_marker_generation() -> u32 {
@@ -1507,10 +1494,6 @@ mod tests {
             updated_at_ms: 0,
             marker_generation: 1,
             source: None,
-            category_id: None,
-            tags: Vec::new(),
-            language: None,
-            content_rating: None,
         };
 
         let json = serde_json::to_value(&content).unwrap();
@@ -1553,10 +1536,6 @@ mod tests {
             updated_at_ms: 0,
             marker_generation: 1,
             source: None,
-            category_id: None,
-            tags: Vec::new(),
-            language: None,
-            content_rating: None,
         };
 
         let json = serde_json::to_value(&content).unwrap();
@@ -1833,10 +1812,6 @@ mod tests {
             updated_at_ms: 0,
             marker_generation: 1,
             source: None,
-            category_id: None,
-            tags: Vec::new(),
-            language: None,
-            content_rating: None,
         };
 
         let json = serde_json::to_value(&content).unwrap();
@@ -1871,10 +1846,6 @@ mod tests {
             updated_at_ms: 0,
             marker_generation: 1,
             source: None,
-            category_id: None,
-            tags: Vec::new(),
-            language: None,
-            content_rating: None,
         };
 
         let json = serde_json::to_value(&content).unwrap();
@@ -1910,10 +1881,6 @@ mod tests {
             updated_at_ms: 0,
             marker_generation: 1,
             source: None,
-            category_id: None,
-            tags: Vec::new(),
-            language: None,
-            content_rating: None,
         };
 
         let json = serde_json::to_value(&content).unwrap();

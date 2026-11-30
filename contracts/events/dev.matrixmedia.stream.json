@@ -146,30 +146,6 @@
             "whip"
           ],
           "description": "How the broadcast is published: absent for app-published streams, \"whip\" for streams started by an encoder through an ingest key. Omitted when absent."
-        },
-        "category_id": {
-          "type": "string",
-          "format": "uuid",
-          "description": "Discovery category (V069). Omitted when uncategorised."
-        },
-        "tags": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "maxItems": 5,
-          "description": "Discovery tags, normalised lowercase (V069). Omitted when empty."
-        },
-        "language": {
-          "type": "string",
-          "description": "BCP-47 language tag (V069). Omitted when unset."
-        },
-        "content_rating": {
-          "type": "string",
-          "enum": [
-            "mature"
-          ],
-          "description": "Content rating (V069). Only 'mature' is emitted; absence means 'general'."
         }
       },
       "additionalProperties": false

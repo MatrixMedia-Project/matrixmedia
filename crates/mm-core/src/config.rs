@@ -1652,6 +1652,14 @@ impl Config {
                 .filter(|s| !s.is_empty())
                 .collect();
         }
+        if let Ok(v) = std::env::var("MM_FEDERATION_DIRECTORY_ROOMS") {
+            info!("Config override: MM_FEDERATION_DIRECTORY_ROOMS");
+            self.federation.directory_rooms = v
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
         if let Ok(v) = std::env::var("MM_FEDERATION_DENY_LIST") {
             info!("Config override: MM_FEDERATION_DENY_LIST");
             self.federation.deny_list = v

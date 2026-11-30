@@ -1,8 +1,9 @@
-import { Fragment, useCallback, useEffect, useId, useState } from 'react';
+import { Fragment, useCallback, useEffect, useId, useRef, useState } from 'react';
 import { getStreamerAccounts } from '../../api/AdminApiClient';
 import type { StreamerAccount } from '../../types';
 import { PageHeader } from '../../components/PageHeader';
 import { DataTable } from '../../components/studio/DataTable';
+import { newRequestId } from '../broadcast-servers/leases/model';
 import { AccountEntries } from './AccountEntries';
 import { AccountEntryDialog } from './AccountEntryDialog';
 import { AccountSettingsDialog } from './AccountSettingsDialog';
@@ -19,6 +20,9 @@ const UNPRICED = 'This account could not be priced just now; the balance shown i
 interface EntryTarget {
   userId: string;
   account: StreamerAccount | null;
+  requestId: string;
+  /** `requestId` is kept from an earlier try the server did not confirm. */
+  unconfirmed: boolean;
 }
 
 export function StreamerAccountsPage() {
@@ -33,13 +37,22 @@ export function StreamerAccountsPage() {
   const [adding, setAdding] = useState(false);
   const [newId, setNewId] = useState('');
   const [newIdProblem, setNewIdProblem] = useState<string | null>(null);
+  // A request id lives until the server gives a definite answer: an unconfirmed try's id, by user id, is reused by
+  // the next entry dialog for that account, so the same entry is recorded at most once.
+  const [keptIds, setKeptIds] = useState<Readonly<Record<string, string>>>({});
+  // Only the newest list request may set the list: a slow older answer must not undo a newer one.
+  const loadSeq = useRef(0);
   const uid = useId();
 
   const load = useCallback(async () => {
+    const seq = ++loadSeq.current;
     try {
-      setAccounts(await getStreamerAccounts());
+      const list = await getStreamerAccounts();
+      if (seq !== loadSeq.current) return;
+      setAccounts(list);
       setError(null);
     } catch (e) {
+      if (seq !== loadSeq.current) return;
       setError(e instanceof Error ? e.message : 'load failed');
     }
   }, []);
@@ -51,6 +64,22 @@ export function StreamerAccountsPage() {
     void load();
   }
 
+  function openEntry(userId: string, account: StreamerAccount | null) {
+    const kept = keptIds[userId];
+    setEntryFor({ userId, account, requestId: kept ?? newRequestId(), unconfirmed: kept !== undefined });
+  }
+
+  function keepId(userId: string, requestId: string) {
+    setKeptIds((prev) => ({ ...prev, [userId]: requestId }));
+  }
+
+  function dropId(userId: string) {
+    setKeptIds((prev) => {
+      const { [userId]: _dropped, ...rest } = prev;
+      return rest;
+    });
+  }
+
   function addAccount() {
     const userId = newId.trim();
     if (!isMatrixUserId(userId)) {
@@ -60,7 +89,7 @@ export function StreamerAccountsPage() {
     setNewIdProblem(null);
     setAdding(false);
     setNewId('');
-    setEntryFor({ userId, account: accounts?.find((a) => a.user_id === userId) ?? null });
+    openEntry(userId, accounts?.find((a) => a.user_id === userId) ?? null);
   }
 
   const notEnforced = accounts !== null && accounts.some((a) => !a.enforced);
@@ -107,6 +136,8 @@ export function StreamerAccountsPage() {
                 {accounts.map((a) => {
                   const open = openRow === a.user_id;
                   const balance = formatMinor(a.balance_minor, a.currency);
+                  // Not priced: the balance is the ledger figure, and what is owed is not known.
+                  const unpriced = a.standing === 'unknown';
                   return (
                     <Fragment key={a.user_id}>
                       <tr>
@@ -117,9 +148,9 @@ export function StreamerAccountsPage() {
                         </td>
                         <td>
                           {a.balance_minor < 0 ? <span className="badge badge-warning">{balance}</span> : <span>{balance}</span>}
-                          {a.minutes_left !== null && <div className="muted">about {a.minutes_left} min left</div>}
+                          {unpriced ? ' (ledger only)' : a.minutes_left !== null && <div className="muted">about {a.minutes_left} min left</div>}
                         </td>
-                        <td>{formatMinor(a.unbilled_minor + a.accruing_minor, a.currency)}</td>
+                        <td>{unpriced ? 'unknown' : formatMinor(a.unbilled_minor + a.accruing_minor, a.currency)}</td>
                         <td>{a.effective_allowance_minor === null ? 'no limit' : formatMinor(a.effective_allowance_minor, a.currency)}</td>
                         <td>{a.keep_active ? 'yes' : 'no'}</td>
                         <td>
@@ -130,7 +161,7 @@ export function StreamerAccountsPage() {
                         <td>{a.live_streams}</td>
                         <td>
                           <span className="leases-actions">
-                            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setEntryFor({ userId: a.user_id, account: a })}>Deposit or adjust</button>
+                            <button type="button" className="btn btn-ghost btn-sm" onClick={() => openEntry(a.user_id, a)}>Deposit or adjust</button>
                             <button type="button" className="btn btn-ghost btn-sm" onClick={() => setSettingsFor(a)}>Settings</button>
                           </span>
                         </td>
@@ -155,13 +186,23 @@ export function StreamerAccountsPage() {
           userId={entryFor.userId}
           account={entryFor.account}
           currency={entryCurrency}
-          onClose={() => setEntryFor(null)}
+          requestId={entryFor.requestId}
+          unconfirmed={entryFor.unconfirmed}
+          onClose={(earlierRecorded) => {
+            if (earlierRecorded) dropId(entryFor.userId);
+            setEntryFor(null);
+          }}
           onRecorded={(figuresUnread) => {
+            dropId(entryFor.userId);
             setEntryFor(null);
             setNotice(figuresUnread ? FIGURES_UNREAD : null);
             changed();
           }}
           onMaybeRecorded={changed}
+          onUnconfirmed={() => {
+            keepId(entryFor.userId, entryFor.requestId);
+            changed();
+          }}
         />
       )}
       {settingsFor && (

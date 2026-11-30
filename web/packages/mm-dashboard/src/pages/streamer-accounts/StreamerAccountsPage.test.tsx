@@ -43,6 +43,19 @@ const account = (o: Partial<StreamerAccount> = {}): StreamerAccount => ({
 
 const NOT_IN_FORCE = /The credit rules are not in force on this server/;
 const FIGURES_UNREAD = "The entry is recorded. The account's figures could not be read just now; reload to see them.";
+const MAY_BE_RECORDED = /^The server did not confirm the entry, so it may be recorded\. Submit again from this dialog: the same entry is recorded at most once\. Do not start a new entry for it\./;
+const NOT_CONFIRMED = 'An earlier try for this account was not confirmed. Submit the same kind and amount to finish it safely.';
+const timeout = () => new api.AdminApiError(0, { error: 'TIMEOUT', message: 'Request to /streamer-accounts/x/entries timed out', retry_after_ms: null });
+
+function requestIdOf(call: number): string {
+  const [, body] = m.postAccountEntry.mock.calls[call] as [string, AccountEntryBody];
+  return body.request_id;
+}
+
+async function submitEntry(dialog: HTMLElement, calls: number) {
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Submit' }));
+  await vi.waitFor(() => expect(m.postAccountEntry).toHaveBeenCalledTimes(calls));
+}
 
 function rowOf(userId: string): HTMLElement {
   const row = screen.getByRole('button', { name: userId }).closest('tr');
@@ -104,8 +117,8 @@ describe('StreamerAccountsPage', () => {
     render(<StreamerAccountsPage />);
     const ended = await screen.findByText('relays stopped');
     expect(ended.className).toContain('badge-warning');
-    const unknown = screen.getByText('unknown');
-    expect(unknown.getAttribute('title')).toMatch(/could not be priced.*ledger/);
+    const unknown = screen.getAllByText('unknown').find((el) => el.hasAttribute('title'));
+    expect(unknown?.getAttribute('title')).toMatch(/could not be priced.*ledger/);
   });
 
   it('shows an account\'s entries when its row is opened', async () => {
@@ -173,7 +186,7 @@ describe('StreamerAccountsPage', () => {
     const dialog = await openEntryDialog();
     fillEntry(dialog, '12.50', 'bank transfer');
     fireEvent.click(within(dialog).getByRole('button', { name: 'Submit' }));
-    expect(await within(dialog).findByText('network down')).toBeDefined();
+    expect(await within(dialog).findByText(/network down/)).toBeDefined();
 
     fireEvent.click(within(dialog).getByRole('button', { name: 'Submit' }));
     await vi.waitFor(() => expect(m.postAccountEntry).toHaveBeenCalledTimes(2));
@@ -388,6 +401,137 @@ describe('StreamerAccountsPage', () => {
     fillEntry(dialog, '10', 'bank transfer');
     expect(within(dialog).queryByText('€25.00')).toBeNull();
     expect(within(dialog).getByText('unknown: reload to see it')).toBeDefined();
+  });
+
+  it('keeps the request id of an unconfirmed try for the next dialog of that account', async () => {
+    m.getStreamerAccounts.mockResolvedValue([account()]);
+    m.postAccountEntry.mockRejectedValueOnce(timeout()).mockResolvedValueOnce(account());
+    render(<StreamerAccountsPage />);
+    let dialog = await openEntryDialog();
+    expect(within(dialog).queryByText(NOT_CONFIRMED)).toBeNull();
+    fillEntry(dialog, '12.50', 'bank transfer');
+    await submitEntry(dialog, 1);
+    expect((await within(dialog).findByRole('alert')).textContent).toMatch(/\(Request to \S+ timed out\)$/);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+
+    dialog = await openEntryDialog();
+    expect(within(dialog).getByText(NOT_CONFIRMED)).toBeDefined();
+    fillEntry(dialog, '12.50', 'bank transfer');
+    await submitEntry(dialog, 2);
+    expect(requestIdOf(1)).toBe(requestIdOf(0));
+  });
+
+  it('says a server error may have recorded the entry, stays open and reads the list again', async () => {
+    m.getStreamerAccounts.mockResolvedValue([account()]);
+    m.postAccountEntry.mockRejectedValue(new api.AdminApiError(502, null));
+    render(<StreamerAccountsPage />);
+    const dialog = await openEntryDialog();
+    fillEntry(dialog, '12.50', 'bank transfer');
+    await submitEntry(dialog, 1);
+
+    const alert = await within(dialog).findByRole('alert');
+    expect(alert.textContent).toMatch(MAY_BE_RECORDED);
+    expect(alert.textContent).toMatch(/HTTP 502/);
+    await vi.waitFor(() => expect(m.getStreamerAccounts).toHaveBeenCalledTimes(2));
+    expect(screen.getByRole('dialog', { name: 'Deposit or adjust' })).toBeDefined();
+  });
+
+  it('drops the kept request id once the entry is confirmed', async () => {
+    m.getStreamerAccounts.mockResolvedValue([account()]);
+    m.postAccountEntry.mockRejectedValueOnce(timeout()).mockResolvedValue(account());
+    render(<StreamerAccountsPage />);
+    let dialog = await openEntryDialog();
+    fillEntry(dialog, '12.50', 'bank transfer');
+    await submitEntry(dialog, 1);
+    await within(dialog).findByRole('alert');
+    await submitEntry(dialog, 2); // 201: confirmed
+    await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    dialog = await openEntryDialog();
+    expect(within(dialog).queryByText(NOT_CONFIRMED)).toBeNull();
+    fillEntry(dialog, '5', 'second deposit');
+    await submitEntry(dialog, 3);
+    expect(requestIdOf(1)).toBe(requestIdOf(0));
+    expect(requestIdOf(2)).not.toBe(requestIdOf(0));
+  });
+
+  it('keeps the request id after a refusal that follows an unconfirmed try', async () => {
+    m.getStreamerAccounts.mockResolvedValue([account()]);
+    m.postAccountEntry
+      .mockRejectedValueOnce(timeout())
+      .mockRejectedValueOnce(new api.AdminApiError(400, { error: 'MM_INVALID_REQUEST', message: 'a deposit must be above 0', retry_after_ms: null }))
+      .mockResolvedValueOnce(account());
+    render(<StreamerAccountsPage />);
+    let dialog = await openEntryDialog();
+    fillEntry(dialog, '12.50', 'bank transfer');
+    await submitEntry(dialog, 1);
+    await within(dialog).findByRole('alert');
+    await submitEntry(dialog, 2);
+    expect(await within(dialog).findByText('a deposit must be above 0')).toBeDefined();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+
+    dialog = await openEntryDialog();
+    expect(within(dialog).getByText(NOT_CONFIRMED)).toBeDefined();
+    fillEntry(dialog, '12.50', 'bank transfer');
+    await submitEntry(dialog, 3);
+    expect(requestIdOf(2)).toBe(requestIdOf(0));
+  });
+
+  it('drops the kept request id when the dialog that said it was recorded closes', async () => {
+    m.getStreamerAccounts.mockResolvedValue([account()]);
+    m.postAccountEntry
+      .mockRejectedValueOnce(timeout())
+      .mockRejectedValueOnce(new api.AdminApiError(409, { error: 'MM_REQUEST_ID_REUSED', message: 'x', retry_after_ms: null }))
+      .mockResolvedValueOnce(account());
+    render(<StreamerAccountsPage />);
+    let dialog = await openEntryDialog();
+    fillEntry(dialog, '12.50', 'bank transfer');
+    await submitEntry(dialog, 1);
+    await within(dialog).findByRole('alert');
+    fillEntry(dialog, '13.50', 'bank transfer');
+    await submitEntry(dialog, 2);
+    expect(await within(dialog).findByText(/An earlier try from this dialog was recorded/)).toBeDefined();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    dialog = await openEntryDialog();
+    expect(within(dialog).queryByText(NOT_CONFIRMED)).toBeNull();
+    fillEntry(dialog, '5', 'another deposit');
+    await submitEntry(dialog, 3);
+    expect(requestIdOf(2)).not.toBe(requestIdOf(0));
+  });
+
+  it('never lets a slow older list answer overwrite a newer one', async () => {
+    let slow: (list: StreamerAccount[]) => void = () => {};
+    m.getStreamerAccounts
+      .mockResolvedValueOnce([account()])
+      .mockReturnValueOnce(new Promise((resolve) => { slow = resolve; }))
+      .mockResolvedValueOnce([account({ balance_minor: 2500 })]);
+    m.postAccountEntry.mockResolvedValue(account());
+    render(<StreamerAccountsPage />);
+    await screen.findByRole('button', { name: ALICE });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Reload' })); // the slow one
+    const dialog = await openEntryDialog();
+    fillEntry(dialog, '12.50', 'bank transfer');
+    await submitEntry(dialog, 1);
+    expect(await within(rowOf(ALICE)).findByText('€25.00')).toBeDefined();
+
+    await act(async () => slow([account({ balance_minor: 1250 })]));
+    expect(within(rowOf(ALICE)).getByText('€25.00')).toBeDefined();
+    expect(within(rowOf(ALICE)).queryByText('€12.50')).toBeNull();
+  });
+
+  it('marks the figures of an account that could not be priced', async () => {
+    m.getStreamerAccounts.mockResolvedValue([
+      account({ standing: 'unknown', balance_minor: 1500, unbilled_minor: 0, accruing_minor: 0, minutes_left: 90 }),
+    ]);
+    render(<StreamerAccountsPage />);
+    await screen.findByRole('button', { name: ALICE });
+    const row = rowOf(ALICE) as HTMLTableRowElement;
+    expect(row.cells[1]?.textContent).toBe('€15.00 (ledger only)');
+    expect(row.cells[2]?.textContent).toBe('unknown');
+    expect(within(row).queryByText(/min left/)).toBeNull();
   });
 
   it('shows the load error', async () => {

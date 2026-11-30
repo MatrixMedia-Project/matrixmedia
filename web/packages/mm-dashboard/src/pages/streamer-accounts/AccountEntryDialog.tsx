@@ -1,7 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { AdminApiError, postAccountEntry } from '../../api/AdminApiClient';
 import type { AccountEntryBody, StreamerAccount } from '../../types';
-import { newRequestId } from '../broadcast-servers/leases/model';
 import { formatMinor, parseAmount } from './model';
 
 type Kind = AccountEntryBody['kind'];
@@ -11,11 +10,18 @@ interface Props {
   /** The listed account, or null for a streamer who has none yet. */
   account: StreamerAccount | null;
   currency: string;
-  onClose: () => void;
+  /** Sent with every submit from this dialog. The page keeps it until the server gives a definite answer. */
+  requestId: string;
+  /** The id is one an earlier, unconfirmed try already sent. */
+  unconfirmed: boolean;
+  /** `earlierRecorded`: this dialog told the operator an earlier try was recorded, so its id is done with. */
+  onClose: (earlierRecorded: boolean) => void;
   /** The entry is recorded; `figuresUnread` when the server could not price the account just after. */
   onRecorded: (figuresUnread: boolean) => void;
-  /** An earlier try from this dialog may have landed: the page reads the list (and open entries) again. */
+  /** An earlier try may have landed: the page reads the list (and open entries) again. */
   onMaybeRecorded: () => void;
+  /** The server did not confirm this try: the page keeps the id for this account and reads the list again. */
+  onUnconfirmed: () => void;
 }
 
 /** What stops the entry before any request, in words, or null. The same rules the server applies. */
@@ -35,18 +41,33 @@ function problemOf(kind: Kind, amount: number | null, note: string): string | nu
 const EARLIER_TRY_RECORDED = 'An earlier try from this dialog was recorded, with different figures. '
   + "Check the account's entries before making another entry.";
 
-/** Why the server said no, in words the operator can act on. */
-function refusalText(e: unknown): string {
-  if (e instanceof AdminApiError) return e.code === 'MM_REQUEST_ID_REUSED' ? EARLIER_TRY_RECORDED : e.message;
-  return e instanceof Error ? e.message : 'the entry failed';
+const MAY_BE_RECORDED = 'The server did not confirm the entry, so it may be recorded. '
+  + 'Submit again from this dialog: the same entry is recorded at most once. Do not start a new entry for it.';
+const NOT_CONFIRMED = 'An earlier try for this account was not confirmed. Submit the same kind and amount to finish it safely.';
+
+/**
+ * A failure that says nothing about whether the money moved: a timeout (status 0), a server or gateway error (5xx,
+ * possibly after the entry was written), or a network failure (`fetch` throws, not an `AdminApiError`). A 4xx is a
+ * definite refusal of this try.
+ */
+function outcomeUnknown(e: unknown): boolean {
+  return !(e instanceof AdminApiError) || e.status === 0 || e.status >= 500;
+}
+
+/** Why the try failed, in words the operator can act on. */
+function failureText(e: unknown): string {
+  const detail = e instanceof Error ? e.message : '';
+  if (outcomeUnknown(e)) return detail ? `${MAY_BE_RECORDED} (${detail})` : MAY_BE_RECORDED;
+  return e instanceof AdminApiError && e.code === 'MM_REQUEST_ID_REUSED' ? EARLIER_TRY_RECORDED : detail;
 }
 
 /** Shown instead of a projection when the account could not be priced: its balance is the ledger figure, or 0. */
 const BALANCE_UNKNOWN = 'unknown: reload to see it';
 
-export function AccountEntryDialog({ userId, account, currency, onClose, onRecorded, onMaybeRecorded }: Props) {
-  // One id per dialog open: a retry after a lost answer records the entry once.
-  const [requestId] = useState(() => newRequestId());
+export function AccountEntryDialog({
+  userId, account, currency, requestId, unconfirmed, onClose, onRecorded, onMaybeRecorded, onUnconfirmed,
+}: Props) {
+  const [earlierRecorded, setEarlierRecorded] = useState(false);
   const [kind, setKind] = useState<Kind>('deposit');
   const [amountText, setAmountText] = useState('');
   const [note, setNote] = useState('');
@@ -59,10 +80,10 @@ export function AccountEntryDialog({ userId, account, currency, onClose, onRecor
   // A request in flight cannot be taken back, so the dialog stays until the server has answered.
   useEffect(() => {
     if (busy) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(earlierRecorded); };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [busy, onClose]);
+  }, [busy, earlierRecorded, onClose]);
 
   const amount = parseAmount(amountText);
   const balanceAfter = account?.standing === 'unknown'
@@ -83,8 +104,13 @@ export function AccountEntryDialog({ userId, account, currency, onClose, onRecor
       const answer = await postAccountEntry(userId, { kind, amount_minor: amount, note: note.trim(), request_id: requestId });
       onRecorded(answer.standing === 'unknown');
     } catch (e) {
-      setError(refusalText(e));
-      if (e instanceof AdminApiError && e.code === 'MM_REQUEST_ID_REUSED') onMaybeRecorded();
+      setError(failureText(e));
+      if (outcomeUnknown(e)) {
+        onUnconfirmed();
+      } else if (e instanceof AdminApiError && e.code === 'MM_REQUEST_ID_REUSED') {
+        setEarlierRecorded(true);
+        onMaybeRecorded();
+      }
     } finally {
       inFlight.current = false;
       setBusy(false);
@@ -97,6 +123,7 @@ export function AccountEntryDialog({ userId, account, currency, onClose, onRecor
         <h2 id={`${uid}-title`}>Deposit or adjust</h2>
         <p className="mono">{userId}</p>
         {account === null && <p>No account yet: a deposit opens one.</p>}
+        {unconfirmed && <div className="banner banner-warning">{NOT_CONFIRMED}</div>}
         <label className="pf-dialog-label" htmlFor={`${uid}-kind`}>Kind</label>
         <select id={`${uid}-kind`} className="input" value={kind} disabled={busy} onChange={(e) => setKind(e.target.value as Kind)}>
           <option value="deposit">Deposit (money received)</option>
@@ -109,7 +136,7 @@ export function AccountEntryDialog({ userId, account, currency, onClose, onRecor
         <p>Balance after: <strong>{balanceAfter}</strong></p>
         {error && <div className="banner banner-danger" role="alert">{error}</div>}
         <div className="dialog-actions">
-          <button type="button" className="btn btn-ghost" onClick={onClose} disabled={busy}>Cancel</button>
+          <button type="button" className="btn btn-ghost" onClick={() => onClose(earlierRecorded)} disabled={busy}>Cancel</button>
           <button type="button" className="btn btn-primary" onClick={() => void submit()} disabled={busy}>Submit</button>
         </div>
       </div>

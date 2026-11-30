@@ -245,6 +245,12 @@ ALTER TABLE mm_recordings ADD COLUMN content_rating TEXT NOT NULL DEFAULT 'gener
 ALTER TABLE mm_recordings ADD COLUMN rating_forced INTEGER NOT NULL DEFAULT 0;
 "#;
 
+/// Discoverability switch (V070 parity for SQLite). The catalogue table
+/// itself is Postgres-only, like follow rooms.
+pub const V070_PUBLIC_CATALOGUE: &str = r#"
+ALTER TABLE mm_streams ADD COLUMN discoverable INTEGER NOT NULL DEFAULT 1;
+"#;
+
 pub fn all_migrations() -> Vec<(&'static str, &'static str)> {
     vec![
         ("V001_initial", V001_INITIAL),
@@ -261,5 +267,6 @@ pub fn all_migrations() -> Vec<(&'static str, &'static str)> {
         ("V066_media_path", V066_MEDIA_PATH),
         ("V067_streamer_credits", V067_STREAMER_CREDITS),
         ("V069_stream_metadata", V069_STREAM_METADATA),
+        ("V070_public_catalogue", V070_PUBLIC_CATALOGUE),
     ]
 }

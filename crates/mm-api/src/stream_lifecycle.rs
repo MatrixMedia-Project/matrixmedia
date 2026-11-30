@@ -360,6 +360,19 @@ pub async fn end_and_finalise_stream_with_reason(
         announce_ready_recordings(ctx, pool, stream, &room.matrix_room_id, duration_ms).await;
     }
 
+    // Public catalogue (V070, C1): the live entry dies with the stream.
+    if let Some(pool) = ctx.pg_pool
+        && let Err(e) = mm_db::catalog_db::tombstone(
+            pool,
+            &mctx.matrix.server_name,
+            "live",
+            &stream.id,
+        )
+        .await
+    {
+        tracing::warn!(stream_id = %stream.id, error = %e, "catalogue live tombstone failed");
+    }
+
     Ok(EndOutcome { ended_now: true, marker_written: terminal.is_some(), withheld_recordings })
 }
 
@@ -550,6 +563,45 @@ async fn announce_ready_recordings(
         // New-video follow fan-out (V065): same content into qualifying
         // followers' personal rooms. Best-effort like the emit above.
         crate::follow_rooms::notify_new_video(&ctx.marker, stream, &content).await;
+        // Public catalogue (V070, C1): VOD entry for this recording.
+        if let Some(pool) = ctx.pg_pool
+            && stream.discoverable
+            && !stream.e2ee_enabled
+        {
+            let entry = mm_db::models::CatalogueEntry {
+                origin_server: ctx.marker.matrix.server_name.clone(),
+                kind: "vod".to_string(),
+                resource_id: rec_id.clone(),
+                room_id: Some(matrix_room_id.to_string()),
+                host_user_id: Some(stream.host_user_id.clone()),
+                title: title.clone().or_else(|| stream.title.clone()),
+                category_slug: match stream.category_id {
+                    Some(cid) => ctx
+                        .marker
+                        .db
+                        .get_categories()
+                        .await
+                        .ok()
+                        .and_then(|cats| {
+                            cats.into_iter().find(|c| c.id == cid).and_then(|c| c.slug)
+                        }),
+                    None => None,
+                },
+                tags: stream.tags.clone(),
+                language: stream.language.clone(),
+                content_rating: stream.content_rating.clone(),
+                min_tier_level: stream.min_tier_level,
+                status: "available".to_string(),
+                thumbnail_hint: content.thumbnail_url_hint.clone(),
+                viewer_count: 0,
+                provenance: "local".to_string(),
+                updated_at: chrono::Utc::now(),
+            };
+            if let Err(e) = mm_db::catalog_db::upsert_entry(pool, &entry).await {
+                tracing::warn!(stream_id = %stream.id, recording_id = %rec_id, error = %e,
+                    "catalogue vod upsert failed");
+            }
+        }
     }
 }
 

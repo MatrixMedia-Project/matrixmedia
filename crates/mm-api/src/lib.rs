@@ -20,6 +20,7 @@ pub mod credit_gate;
 pub mod discovery;
 pub mod error;
 pub mod event_namespaces;
+pub mod catalogue;
 pub mod feed;
 pub mod follow_rooms;
 pub mod fleet_boot_report;

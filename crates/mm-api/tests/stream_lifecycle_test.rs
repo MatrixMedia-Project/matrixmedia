@@ -1844,3 +1844,132 @@ async fn a_stream_keeps_the_state_it_started_in() {
             .expect("end stream");
     }
 }
+
+/// Mark a stream paused `secs` ago, as the pause watcher does (the mark is in the DB, so a
+/// fresh sweeper after a restart sees it).
+async fn mark_paused(pool: &PgPool, stream: &Stream, secs: i64) {
+    sqlx::query(
+        "UPDATE mm_streams SET paused_since = now() - make_interval(secs => $2), \
+         pause_reason = 'publisher_gone' WHERE id = $1",
+    )
+    .bind(&stream.id)
+    .bind(secs as f64)
+    .execute(pool)
+    .await
+    .expect("mark stream paused");
+}
+
+/// A marked stream past the grace is ended in ONE tick by a fresh sweeper (no in-memory clock
+/// needed); the pause length is observed.
+#[tokio::test]
+async fn a_stream_paused_past_the_limit_is_ended_in_one_tick() {
+    let Some(pool) = try_pool().await else {
+        eprintln!("MM_DATABASE_URL not set — skipping");
+        return;
+    };
+    ensure_migrations(&pool).await;
+    let _guard = lifecycle_lock().lock().await;
+    quiesce_active_streams(&pool).await;
+
+    let (_stub, base_url) = spawn_stub(StatePutMode::AlwaysOk).await;
+    let db = PgDatabase::from_pool(pool.clone());
+    let (_room, stream) = seed_stream(&db, "paused-past").await;
+    mark_paused(&pool, &stream, 601).await;
+
+    let client = hs_client(&base_url);
+    let matrix_cfg = test_matrix_config(&base_url);
+    let metrics = Metrics::new();
+    let ctx = MarkerContext { hs_client: &client, db: &db, matrix: &matrix_cfg, metrics: &metrics };
+    let sfu = StubSfu::empty();
+    let mut sweeper = StreamSweeper::new();
+    let empty: HashSet<String> = HashSet::new();
+
+    let observed = mm_core::metrics_global::STREAM_PAUSE_SECONDS.get_sample_count();
+    let report = sweeper
+        .run_once(&end_ctx(ctx, &sfu, None, Some(&pool)), Some(&empty), liveness(Duration::from_secs(600)))
+        .await;
+
+    assert_eq!(report.ended_paused, vec![stream.id.clone()], "{report:?}");
+    assert!(report.ended.contains(&stream.id));
+    assert_eq!(sweeper.tracked(), 0);
+    let row = db.get_stream(&StreamId(stream.id.clone())).await.unwrap().unwrap();
+    assert_eq!(row.status, "ended");
+    assert!(row.paused_since.is_none(), "ending clears the mark");
+    assert!(mm_core::metrics_global::STREAM_PAUSE_SECONDS.get_sample_count() > observed);
+}
+
+/// A marked stream inside the limit is left alone and keeps no in-memory clock.
+#[tokio::test]
+async fn a_stream_paused_inside_the_limit_keeps_no_clock() {
+    let Some(pool) = try_pool().await else {
+        eprintln!("MM_DATABASE_URL not set — skipping");
+        return;
+    };
+    ensure_migrations(&pool).await;
+    let _guard = lifecycle_lock().lock().await;
+    quiesce_active_streams(&pool).await;
+
+    let (_stub, base_url) = spawn_stub(StatePutMode::AlwaysOk).await;
+    let db = PgDatabase::from_pool(pool.clone());
+    let (_room, stream) = seed_stream(&db, "paused-inside").await;
+    mark_paused(&pool, &stream, 30).await;
+
+    let client = hs_client(&base_url);
+    let matrix_cfg = test_matrix_config(&base_url);
+    let metrics = Metrics::new();
+    let ctx = MarkerContext { hs_client: &client, db: &db, matrix: &matrix_cfg, metrics: &metrics };
+    let sfu = StubSfu::empty();
+    let mut sweeper = StreamSweeper::new();
+    let empty: HashSet<String> = HashSet::new();
+
+    let report = sweeper
+        .run_once(&end_ctx(ctx, &sfu, None, Some(&pool)), Some(&empty), liveness(Duration::from_secs(600)))
+        .await;
+
+    assert!(report.ended_paused.is_empty() && !report.ended.contains(&stream.id), "{report:?}");
+    assert_eq!(sweeper.tracked(), 0, "a marked stream keeps no in-memory clock");
+    let row = db.get_stream(&StreamId(stream.id.clone())).await.unwrap().unwrap();
+    assert_eq!(row.status, "active");
+
+    db.update_stream_status(&StreamId(stream.id.clone()), StreamStatus::Ended)
+        .await
+        .expect("cleanup");
+}
+
+/// A marked stream whose source is live again is never ended, however old the mark.
+#[tokio::test]
+async fn a_paused_stream_whose_source_is_live_again_is_not_ended() {
+    let Some(pool) = try_pool().await else {
+        eprintln!("MM_DATABASE_URL not set — skipping");
+        return;
+    };
+    ensure_migrations(&pool).await;
+    let _guard = lifecycle_lock().lock().await;
+    quiesce_active_streams(&pool).await;
+
+    let (_stub, base_url) = spawn_stub(StatePutMode::AlwaysOk).await;
+    let db = PgDatabase::from_pool(pool.clone());
+    let (_room, stream) = seed_stream(&db, "paused-live").await;
+    mark_paused(&pool, &stream, 3600).await;
+
+    let client = hs_client(&base_url);
+    let matrix_cfg = test_matrix_config(&base_url);
+    let metrics = Metrics::new();
+    let ctx = MarkerContext { hs_client: &client, db: &db, matrix: &matrix_cfg, metrics: &metrics };
+    let sfu = StubSfu::empty();
+    let mut sweeper = StreamSweeper::new();
+    let live: HashSet<String> = HashSet::from([switch_source_id(&stream.id)]);
+
+    let report = sweeper
+        .run_once(&end_ctx(ctx, &sfu, None, Some(&pool)), Some(&live), liveness(Duration::from_secs(600)))
+        .await;
+
+    assert!(report.ended_paused.is_empty() && !report.ended.contains(&stream.id), "{report:?}");
+    assert_eq!(sweeper.tracked(), 0);
+    let row = db.get_stream(&StreamId(stream.id.clone())).await.unwrap().unwrap();
+    assert_eq!(row.status, "active");
+
+    db.update_stream_status(&StreamId(stream.id.clone()), StreamStatus::Ended)
+        .await
+        .expect("cleanup");
+}

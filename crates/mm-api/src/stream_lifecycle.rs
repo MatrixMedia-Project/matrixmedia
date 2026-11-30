@@ -1041,6 +1041,8 @@ pub struct SweepReport {
     pub marker_failures: usize,
     /// The subset of `ended` ended for running past `streaming.max_broadcast_secs`.
     pub over_max_duration: Vec<String>,
+    /// The subset of `ended` ended for being paused past `streaming.auto_end_grace_secs`.
+    pub ended_paused: Vec<String>,
 }
 
 /// The two rules one sweep tick enforces; `None` turns a rule off. They are independent:
@@ -1201,6 +1203,40 @@ impl StreamSweeper {
                 continue;
             };
             let switch_live = live_sources.map(|live| live.contains(&switch_source_id(&stream.id)));
+
+            // A marked (paused) stream is judged by its DB mark, which survives restarts:
+            // no in-memory clock, and never ended while its source is live again.
+            if let Some(paused_since) = stream.paused_since {
+                self.empty_since.remove(&stream.id);
+                if switch_live == Some(true) {
+                    continue;
+                }
+                let paused_for = chrono::Utc::now()
+                    .signed_duration_since(paused_since)
+                    .to_std()
+                    .unwrap_or(Duration::ZERO);
+                if paused_for < grace {
+                    continue;
+                }
+                tracing::info!(
+                    stream_id = %stream.id,
+                    host = %stream.host_user_id,
+                    paused_secs = paused_for.as_secs(),
+                    "stream sweep: auto-ending stream paused past the grace window"
+                );
+                if let Some(outcome) = self.auto_end_stream(ectx, stream).await
+                    && outcome.ended_now
+                {
+                    mm_core::metrics_global::STREAM_PAUSE_SECONDS.observe(paused_for.as_secs_f64());
+                    report.ended.push(stream.id.clone());
+                    report.ended_paused.push(stream.id.clone());
+                    if !outcome.marker_written {
+                        report.marker_failures += 1;
+                    }
+                }
+                continue;
+            }
+
             let occupied =
                 sweep_considers_occupied(lookup_room(ectx.sfu, stream).await, switch_live);
 

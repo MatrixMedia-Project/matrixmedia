@@ -120,3 +120,65 @@ func (v *Viewer) tellHoldIfHeld() {
 		v.sendControlText("paused", pausedMessage(id, reason))
 	}
 }
+
+// ReplaceProgramme registers src as the programme under id, replacing whatever source
+// was there: the host re-published (reconnected after a drop, or resumed a pause). The old
+// source is stopped, and what was subscribed to it moves to src:
+//
+//   - viewers whose CURRENT source is id (a viewer on an ad break stays on its ad and
+//     comes back to src when the break ends);
+//   - the recorder, rebased onto src's RTP timeline and resumed if a hold paused it (a
+//     recording the host paused stays paused);
+//   - the caption tap.
+//
+// When there was an old source, every viewer whose programme it is, ad breaks included,
+// is told {"type":"resumed"}. Returns the old source (nil on a first publish).
+//
+// The entry is swapped under ms.mu before the old source is stopped: its Closed callback
+// (watchPublisher) then finds another object under id and does nothing.
+func (ms *MediaSwitch) ReplaceProgramme(id string, src *WebRTCSource) (old Source) {
+	ms.replaceMu.Lock()
+	defer ms.replaceMu.Unlock()
+
+	ms.mu.Lock()
+	old = ms.sources[id]
+	ms.sources[id] = src
+	rec := ms.recorders[id]
+	var move, tell []*Viewer
+	for _, v := range ms.viewers {
+		if v.CurrentSourceID() == id {
+			move = append(move, v)
+		}
+		if v.ProgrammeSourceID() == id {
+			tell = append(tell, v)
+		}
+	}
+	ms.mu.Unlock()
+	log.Printf("[switch] programme %s replaced (re-publish); moving %d viewer(s)", id, len(move))
+
+	// Outside ms.mu: each of these takes viewer, recorder, caption-tap and source locks.
+	for _, v := range move {
+		// The ad-return path: the subscription's keyframe burst starts the picture.
+		v.switchToIfOn(id, src)
+	}
+	if rec != nil {
+		rec.moveTo(src)
+		rec.resumeAfterHold()
+	}
+	ms.attachCaptionIfOptedIn(id)
+	if old == nil {
+		return nil
+	}
+	old.Stop()
+	msg := resumedMessage(id)
+	for _, v := range tell {
+		v.sendControlText("resumed", msg)
+	}
+	return old
+}
+
+// resumedMessage is the mm-control announcement that a programme is live again.
+func resumedMessage(id string) string {
+	msg, _ := json.Marshal(map[string]string{"type": "resumed", "source": id})
+	return string(msg)
+}

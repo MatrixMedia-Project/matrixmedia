@@ -258,8 +258,19 @@ func NewViewer(id string, pc *webrtc.PeerConnection, sw *MediaSwitch) (*Viewer, 
 
 // SwitchTo changes the source.
 func (v *Viewer) SwitchTo(sourceID string, src Source) {
+	v.switchTo(sourceID, src, false)
+}
+
+// switchToIfOn is SwitchTo for a source replaced under the same id: it moves the viewer
+// only if its current source is still sourceID. A viewer that went on to an ad since the
+// caller looked stays on its ad.
+func (v *Viewer) switchToIfOn(sourceID string, src Source) {
+	v.switchTo(sourceID, src, true)
+}
+
+func (v *Viewer) switchTo(sourceID string, src Source, onlyIfOn bool) {
 	v.mu.Lock()
-	if v.closed {
+	if v.closed || (onlyIfOn && v.currentSource != sourceID) {
 		v.mu.Unlock()
 		return
 	}

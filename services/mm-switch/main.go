@@ -499,8 +499,14 @@ func handlePublishOffer(w http.ResponseWriter, r *http.Request) {
 	}
 	<-gatherComplete
 
-	// Negotiation succeeded — only now does this source become visible to viewers.
-	mediaSwitch.AddSource(req.ID, src)
+	// Negotiation succeeded — only now does this source become visible to viewers. A
+	// programme re-published under the same id replaces the old one, taking over its
+	// viewers, recorder and caption tap.
+	if isProgrammeSourceID(req.ID) {
+		mediaSwitch.ReplaceProgramme(req.ID, src)
+	} else {
+		mediaSwitch.AddSource(req.ID, src)
+	}
 	registered = true
 
 	negotiated = true

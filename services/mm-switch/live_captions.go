@@ -854,11 +854,14 @@ func (ms *MediaSwitch) attachCaptionIfOptedIn(id string) {
 	ms.mu.RLock()
 	tap, hasTap := ms.captionTaps[id]
 	src, hasSrc := ms.sources[id]
+	rec := ms.recorders[id]
+	ms.mu.RUnlock()
+	// Only an active recording opens a caption recording window: one the host paused
+	// stays paused across a re-publish. State() is read outside ms.mu (recorder lock).
 	var recordingID string
-	if rec := ms.recorders[id]; rec != nil {
+	if rec != nil && rec.State() == RecordingActive {
 		recordingID = rec.ID()
 	}
-	ms.mu.RUnlock()
 	wsrc, ok := src.(*WebRTCSource)
 	if !ok || !hasSrc {
 		return

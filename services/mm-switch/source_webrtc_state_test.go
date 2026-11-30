@@ -303,6 +303,32 @@ func TestGoneSourceCannotBeReactivatedByALateTrack(t *testing.T) {
 	}
 }
 
+// A re-publish under the same id brings a new object: the old one stays gone (a late
+// track cannot revive it), the new one activates and is what the switch lists.
+func TestAGoneSourceStaysGoneAfterItsIdIsRepublished(t *testing.T) {
+	ms := NewMediaSwitch()
+	old := newTestWebRTCSource("stream-a")
+	old.trackArrived("video", nil, nil)
+	ms.AddSource("stream-a", old)
+	ms.watchPublisher("stream-a", old)
+	old.connectionStateChanged(webrtc.PeerConnectionStateClosed)
+
+	fresh := newTestWebRTCSource("stream-a")
+	ms.watchPublisher("stream-a", fresh)
+	ms.ReplaceProgramme("stream-a", fresh)
+
+	if old.trackArrived("video", nil, nil) || old.IsActive() {
+		t.Fatal("the replaced, gone source became active again")
+	}
+	if !fresh.trackArrived("video", nil, nil) || !fresh.IsActive() {
+		t.Fatal("the new source did not activate")
+	}
+	info := sourceInfo(t, ms, "stream-a")
+	if !info.Active || info.Paused {
+		t.Fatalf("ListSources = %+v after the re-publish, want Active:true Paused:false", info)
+	}
+}
+
 // The ordinary order, and the transient state: neither may make the source sticky-gone.
 func TestSourceActivatesAndDeactivatesInTheOrdinaryOrder(t *testing.T) {
 	s := &WebRTCSource{id: "stream-ordinary"}

@@ -262,3 +262,24 @@ func TestOnlyTheEndedProgrammesViewersAreEnded(t *testing.T) {
 		t.Fatal("ending stream-a removed a viewer of stream-b")
 	}
 }
+
+// End after a re-publish: the viewers the replace moved are the new source's, and ending
+// the programme still tells them "ended" and hangs up.
+func TestEndingAReplacedProgrammeEndsItsMovedViewers(t *testing.T) {
+	useShortEndedGrace(t)
+	ms := NewMediaSwitch()
+	ms.AddSource("stream-a", &fakeSource{typ: "webrtc"})
+	app := connectViewerApp(t, ms, "viewer-a--alice", true)
+	watch(t, ms, app, "stream-a")
+	fresh := newTestWebRTCSource("stream-a")
+	ms.ReplaceProgramme("stream-a", fresh)
+	expectResumed(t, app, "stream-a")
+	waitSubscribedTo(t, app.v, fresh)
+
+	ms.RemoveSource("stream-a")
+
+	expectEnded(t, app, "stream-a")
+	waitUntil(t, 3*time.Second, "viewer removed from the switch", func() bool {
+		return !viewerRegistered(ms, "viewer-a--alice")
+	})
+}

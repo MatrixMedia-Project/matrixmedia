@@ -82,6 +82,16 @@ http:
     # ── mm-core client (/_mm/client, /_mm/webhooks) ───────────────────────────
     # /_mm/internal (the Alertmanager webhook) is deliberately not routed: it is
     # reached over the docker network only.
+    mm-federation-api:
+      rule: "Host(`matrix.${MM_DOMAIN}`) && PathPrefix(`/_mm/federation/v1`)"
+      entryPoints:
+      - websecure
+      service: mm-client
+      middlewares:
+      - security-headers
+      tls:
+        certResolver: production
+      priority: 200
     mm-client:
       rule: "Host(`matrix.${MM_DOMAIN}`) && PathPrefix(`/_mm/client`)"
       entryPoints:

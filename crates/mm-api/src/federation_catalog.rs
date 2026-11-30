@@ -161,6 +161,67 @@ pub async fn pull_peer(state: &SharedState, peer: &str) -> Result<usize, MMError
         .map(|d| d.with_timezone(&chrono::Utc))
         .unwrap_or(since);
     mm_db::catalog_db::set_peer_cursor(pool, peer, next).await?;
+
+    // F4 interop: also mirror the peer's Matrix public rooms as
+    // kind=room catalogue rows. Best-effort — many homeservers refuse
+    // unauthenticated directory reads, and that must not fail the pull.
+    match pull_public_rooms(state, peer).await {
+        Ok(n) if n > 0 => tracing::info!(peer, rooms = n, "public rooms mirrored"),
+        Ok(_) => {}
+        Err(e) => tracing::debug!(peer, error = %e, "public rooms mirror skipped"),
+    }
+    Ok(applied)
+}
+
+/// Fetch a peer homeserver's public room directory (client-server
+/// `POST /_matrix/client/v3/publicRooms`) and mirror rooms into the
+/// catalogue with `provenance = "publicrooms"`.
+pub async fn pull_public_rooms(state: &SharedState, peer: &str) -> Result<usize, MMError> {
+    let pool = state
+        .pg_pool
+        .as_ref()
+        .ok_or_else(|| MMError::Internal("PG pool not initialized".to_string()))?;
+    let resp: serde_json::Value = mm_core::http::shared()
+        .post(format!("https://matrix.{peer}/_matrix/client/v3/publicRooms"))
+        .json(&serde_json::json!({ "limit": 100, "server": peer }))
+        .send()
+        .await
+        .map_err(|e| MMError::Internal(format!("publicRooms fetch failed: {e}")))?
+        .json()
+        .await
+        .map_err(|e| MMError::Internal(format!("publicRooms parse failed: {e}")))?;
+    let Some(chunk) = resp.get("chunk").and_then(|c| c.as_array()) else {
+        return Ok(0);
+    };
+    let mut applied = 0usize;
+    for room in chunk {
+        let Some(room_id) = room.get("room_id").and_then(|r| r.as_str()) else {
+            continue;
+        };
+        let entry = mm_db::models::CatalogueEntry {
+            origin_server: peer.to_string(),
+            kind: "room".to_string(),
+            resource_id: room_id.to_string(),
+            room_id: Some(room_id.to_string()),
+            host_user_id: None,
+            title: room
+                .get("name")
+                .and_then(|n| n.as_str())
+                .map(str::to_string),
+            category_slug: None,
+            tags: Vec::new(),
+            language: None,
+            content_rating: "general".to_string(),
+            min_tier_level: None,
+            status: "available".to_string(),
+            thumbnail_hint: None,
+            viewer_count: 0,
+            provenance: "publicrooms".to_string(),
+            updated_at: chrono::Utc::now(),
+        };
+        mm_db::catalog_db::upsert_entry(pool, &entry).await?;
+        applied += 1;
+    }
     Ok(applied)
 }
 

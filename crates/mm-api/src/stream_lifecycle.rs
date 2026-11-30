@@ -893,7 +893,8 @@ pub async fn finalize_stream_marker_with_reason(
     anchor_result
 }
 
-/// Republish the ACTIVE marker for a stream (host resume, S5).
+/// Republish the ACTIVE marker for a stream (stream-info edit, `PATCH /streams/{id}`).
+/// Host resume no longer calls this: it keeps the stored marker and its id.
 ///
 /// Bumps `marker_generation`, stamps `updated_at_ms`/`started_at_ms` onto
 /// the provided base content, publishes it, and persists the new state-event

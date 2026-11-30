@@ -58,7 +58,6 @@ struct Server {
     base: String,
     state: SharedState,
     pool: PgPool,
-    #[allow(dead_code)] // for the resume tests that extend this file
     stub_hs: Arc<StubHomeserver>,
     switch_calls: Calls,
 }
@@ -481,4 +480,53 @@ async fn pause_skips_the_credit_check() {
     let (status, body) = post_as(&server, &format!("/streams/{}/pause", stream.0), &host).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["paused"], true, "{body}");
+}
+
+#[tokio::test]
+async fn resume_writes_no_room_event_and_keeps_the_mark() {
+    let _guard = locked().await;
+    let Some(server) = start().await else { return };
+    let host = user("host");
+    let (_, stream) = host_stream(&server, &host).await;
+    sqlx::query("UPDATE mm_streams SET state_event_id = '$started', sfu_room_id = $2 WHERE id = $1")
+        .bind(&stream.0)
+        .bind(format!("sfu-{}", stream.0))
+        .execute(&server.pool)
+        .await
+        .expect("state event id and sfu room");
+
+    let (status, body) = post_as(&server, &format!("/streams/{}/pause", stream.0), &host).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = post_as(&server, &format!("/streams/{}/resume", stream.0), &host).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state_event_id"], "$started", "{body}");
+    assert!(server.stub_hs.state_puts("com.matrixmedia.stream").is_empty());
+    assert!(server.stub_hs.state_puts("dev.matrixmedia.stream").is_empty());
+
+    let (status, now) = get(&server, &format!("/streams/{}", stream.0), &host).await;
+    assert_eq!(status, StatusCode::OK, "{now}");
+    assert_eq!(now["paused"], true, "resume keeps the pause mark: {now}");
+    assert_eq!(now["pause_reason"], "host", "{now}");
+    let generation: i32 = sqlx::query_scalar("SELECT marker_generation FROM mm_streams WHERE id = $1")
+        .bind(&stream.0)
+        .fetch_one(&server.pool)
+        .await
+        .expect("generation");
+    assert_eq!(generation, 1, "resume does not bump the marker generation");
+}
+
+#[tokio::test]
+async fn resume_of_an_ended_stream_is_410() {
+    let _guard = locked().await;
+    let Some(server) = start().await else { return };
+    let host = user("host");
+    let (_, stream) = host_stream(&server, &host).await;
+    sqlx::query("UPDATE mm_streams SET status = 'ended', ended_at = now() WHERE id = $1")
+        .bind(&stream.0)
+        .execute(&server.pool)
+        .await
+        .expect("end stream");
+
+    let (status, body) = post_as(&server, &format!("/streams/{}/resume", stream.0), &host).await;
+    assert_eq!(status, StatusCode::GONE, "{body}");
 }

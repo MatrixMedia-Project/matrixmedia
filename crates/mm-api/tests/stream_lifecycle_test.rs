@@ -29,7 +29,7 @@ use tokio::sync::Mutex;
 use mm_api::stream_lifecycle::{
     EndContext, MarkerContext, RecordingRelease, StreamSweeper, SweepPolicy,
     end_and_finalise_stream, end_and_finalise_stream_with_reason, finalize_stream_marker,
-    republish_active_marker, sweep_tick,
+    sweep_tick,
 };
 use mm_core::config::{Config, MatrixConfig};
 use mm_core::metrics::Metrics;
@@ -38,7 +38,6 @@ use mm_core::types::{RoomId, StreamId, StreamStatus, UserId};
 use mm_db::models::Stream;
 use mm_db::{Database, PgDatabase};
 use mm_matrix::client::HomeserverClient;
-use mm_matrix::events::StreamEventContent;
 use mm_sfu::{
     CreateRoomRequest, EgressInfo, EgressStatus, ParticipantInfo, ParticipantPermissions,
     RoomStats, SfuAdapter, SfuError, SfuRoom, SfuToken,
@@ -819,8 +818,8 @@ async fn sweep_marks_stale_stream_ended_and_writes_marker() {
 }
 
 /// Flow: the sweep respects the resume grace window — a stream inside the
-/// window stays live with no Matrix write, an occupied SFU room clears the
-/// clock, and a host resume republishes the active marker at generation 2.
+/// window stays live with no Matrix write, and an occupied SFU room (the host
+/// reconnected) clears the clock so the sweep never kills the resumed stream.
 #[tokio::test]
 async fn sweep_respects_resume_grace_window() {
     let Some(pool) = try_pool().await else {
@@ -833,7 +832,7 @@ async fn sweep_respects_resume_grace_window() {
 
     let (stub, base_url) = spawn_stub(StatePutMode::AlwaysOk).await;
     let db = PgDatabase::from_pool(pool.clone());
-    let (matrix_room_id, stream) = seed_stream(&db, "sweep-grace").await;
+    let (_matrix_room_id, stream) = seed_stream(&db, "sweep-grace").await;
     let stream_id = StreamId(stream.id.clone());
 
     let client = hs_client(&base_url);
@@ -859,50 +858,6 @@ async fn sweep_respects_resume_grace_window() {
         stub.stream_state_puts().is_empty(),
         "no Matrix write inside the grace window"
     );
-
-    // Host resumes: republish bumps marker_generation to 2.
-    let base_content = StreamEventContent {
-        stream_id: stream.id.clone(),
-        status: "active".to_string(),
-        host_user_id: stream.host_user_id.clone(),
-        title: stream.title.clone(),
-        media_type: stream.media_type.clone(),
-        video_config: None,
-        viewer_url: None,
-        mm_server_url: None,
-        mm_matrix_server: Some("localhost".to_string()),
-        federation_enabled: Some(false),
-        participant_count: 0,
-        e2ee_enabled: None,
-        e2ee_algorithm: None,
-        e2ee_key_id: None,
-        e2ee_key_generation: None,
-        started_at_ms: 0,
-        updated_at_ms: 0,
-        marker_generation: 1,
-        source: None,
-        category_id: None,
-        tags: Vec::new(),
-        language: None,
-        content_rating: None,
-    };
-    let (event_id, generation) =
-        republish_active_marker(&ctx, &stream, &matrix_room_id, base_content)
-            .await
-            .expect("republish must succeed");
-    assert_eq!(generation, 2, "resume republish bumps the generation");
-
-    let puts = stub.stream_state_puts();
-    assert_eq!(puts.len(), 1);
-    assert_eq!(puts[0].body["status"], "active");
-    assert_eq!(puts[0].body["marker_generation"], 2);
-    assert!(puts[0].body["updated_at_ms"].as_i64().unwrap() > 0);
-    assert!(puts[0].body["started_at_ms"].as_i64().unwrap() > 0);
-
-    // New state-event id persisted (push edge for "host is back").
-    let row = db.get_stream(&stream_id).await.unwrap().unwrap();
-    assert_eq!(row.state_event_id.as_deref(), Some(event_id.as_str()));
-    assert_eq!(row.marker_generation, 2);
 
     // Host reconnected to the SFU: the sweep clears the emptiness clock and
     // never kills the resumed stream.

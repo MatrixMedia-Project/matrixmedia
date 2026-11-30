@@ -2408,6 +2408,11 @@ async fn update_stream_info(
 /// still be `active`. Reuses the existing SFU room, mm-switch source id, and
 /// Matrix state event -- a fresh SFU token + publisher token are issued for
 /// the SAME room, so viewers stay connected to the existing broadcast.
+///
+/// Resume writes no room event and leaves the pause mark alone: comments and
+/// reactions hang on the stream's `state_event_id`, which must not move. The
+/// "host is back" signal is the switch's `resumed` message; the pause watcher
+/// clears the mark once the switch shows media from the new source.
 #[utoipa::path(
     post,
     path = "/streams/{id}/resume",
@@ -2509,78 +2514,9 @@ async fn resume_stream(
         (None, None, None)
     };
 
-    // Republish the ACTIVE marker with a bumped marker_generation + fresh
-    // updated_at_ms so viewers' clients get an end-to-end push edge for
-    // "host is back" (Phase S5). Best-effort: a marker failure must not
-    // fail the resume itself.
-    let mut republished_event_id: Option<String> = None;
-    if let Some(room) = state.db.get_room(stream.room_id).await? {
-        let video_cfg = &cfg.video;
-        let has_video = stream.media_type == "video" || stream.media_type == "screen";
-        let viewer_url = cfg
-            .server
-            .public_url
-            .as_ref()
-            .map(|u| format!("{u}/view/{}", stream.id));
-        let base_content = StreamEventContent {
-            stream_id: stream.id.clone(),
-            status: "active".to_string(),
-            host_user_id: stream.host_user_id.clone(),
-            title: stream.title.clone(),
-            media_type: stream.media_type.clone(),
-            video_config: if has_video {
-                Some(StreamVideoConfig {
-                    max_bitrate: video_cfg.max_bitrate,
-                    max_width: video_cfg.max_resolution_width,
-                    max_height: video_cfg.max_resolution_height,
-                    max_frame_rate: video_cfg.max_frame_rate,
-                    simulcast_enabled: video_cfg.simulcast_enabled,
-                })
-            } else {
-                None
-            },
-            viewer_url,
-            mm_server_url: cfg.server.public_url.clone(),
-            mm_matrix_server: if cfg.matrix.server_name.is_empty() {
-                None
-            } else {
-                Some(cfg.matrix.server_name.clone())
-            },
-            federation_enabled: Some(cfg.federation.enabled),
-            participant_count: stream.participant_count.max(0) as u32,
-            e2ee_enabled: if stream.e2ee_enabled { Some(true) } else { None },
-            e2ee_algorithm: e2ee_info.as_ref().map(|i| i.algorithm.clone()),
-            e2ee_key_id: e2ee_info.as_ref().map(|i| i.key_id.clone()),
-            e2ee_key_generation: e2ee_info.as_ref().map(|i| i.key_generation),
-            // Stamped (with the bumped generation) inside the republish
-            // helper; values here are placeholders.
-            started_at_ms: 0,
-            updated_at_ms: 0,
-            marker_generation: 1,
-            source: None,
-            category_id: stream.category_id.map(|u| u.to_string()),
-            tags: stream.tags.clone(),
-            language: stream.language.clone(),
-            content_rating: if stream.content_rating == "general" {
-                None
-            } else {
-                Some(stream.content_rating.clone())
-            },
-        };
-        republished_event_id = crate::stream_lifecycle::republish_active_marker(
-            &crate::stream_lifecycle::MarkerContext::from_state(&state, &cfg),
-            &stream,
-            &room.matrix_room_id,
-            base_content,
-        )
-        .await
-        .map(|(event_id, _generation)| event_id);
-    }
-
     tracing::info!(
         stream_id = %stream.id,
         host = %auth.user_id.0,
-        marker_republished = republished_event_id.is_some(),
         "host resumed live stream"
     );
 
@@ -2588,9 +2524,7 @@ async fn resume_stream(
         stream_id: stream.id,
         sfu_url: sfu_token.url,
         sfu_token: sfu_token.token,
-        state_event_id: republished_event_id
-            .or(stream.state_event_id)
-            .unwrap_or_default(),
+        state_event_id: stream.state_event_id.unwrap_or_default(),
         e2ee: e2ee_info,
         switch_url,
         switch_source_id,

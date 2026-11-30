@@ -1594,6 +1594,11 @@ paths:
         still be `active`. Reuses the existing SFU room, mm-switch source id, and
         Matrix state event -- a fresh SFU token + publisher token are issued for
         the SAME room, so viewers stay connected to the existing broadcast.
+
+        Resume writes no room event and leaves the pause mark alone: comments and
+        reactions hang on the stream's `state_event_id`, which must not move. The
+        "host is back" signal is the switch's `resumed` message; the pause watcher
+        clears the mark once the switch shows media from the new source.
       operationId: resume_stream
       parameters:
       - name: id

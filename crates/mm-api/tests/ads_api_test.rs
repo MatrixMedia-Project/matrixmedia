@@ -2284,3 +2284,59 @@ async fn the_admin_reads_report_the_workers_heartbeat_age() {
     sqlx::query("DELETE FROM mm_media_worker_status").execute(&server.pool).await.unwrap();
     cleanup(&server.pool, &ad_id).await;
 }
+
+/// "An ad break starts during a pause" must never happen: a paused stream gets no ad
+/// decision, so no viewer is switched onto an ad.
+#[tokio::test]
+async fn a_paused_stream_gets_no_ad() {
+    let Some(server) = start().await else { return };
+    let host = user("host");
+    let viewer = user("viewer");
+    let room = server
+        .state
+        .db
+        .get_or_create_room(&mm_core::types::RoomId(format!(
+            "!pause-{}:example.org",
+            Uuid::new_v4().simple()
+        )))
+        .await
+        .expect("room");
+    let stream = server
+        .state
+        .db
+        .create_stream(
+            room.id,
+            &mm_core::types::UserId(host),
+            None,
+            "video",
+            None,
+            None,
+            "core",
+        )
+        .await
+        .expect("create stream");
+    let stream_id = mm_core::types::StreamId(stream.id.clone());
+    assert!(
+        server
+            .state
+            .db
+            .mark_stream_paused(&stream_id, mm_core::types::PauseReason::Host, chrono::Utc::now())
+            .await
+            .expect("pause"),
+        "the pause mark must be set"
+    );
+
+    let (status, body) = call(
+        &server,
+        reqwest::Method::GET,
+        &viewer,
+        &format!("/streams/{}/ad-decision?slot=pre_roll", stream.id),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "ad-decision was refused: {body}");
+    assert_eq!(body["type"], "no_ad", "a paused stream must get no ad: {body}");
+    assert_eq!(body["reason"], "stream_paused", "{body}");
+    let calls = server.switch_calls.lock().unwrap().clone();
+    assert!(calls.is_empty(), "a paused stream must not touch mm-switch: {calls:?}");
+}

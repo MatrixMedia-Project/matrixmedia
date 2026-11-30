@@ -395,6 +395,12 @@ async fn ad_decision(
     let stream = state.db.get_stream(&StreamId(stream_id.clone())).await?
         .ok_or_else(|| MMError::api(ErrorCode::NotFound, "stream not found"))?;
 
+    // A paused stream has no programme to cut away from: an ad break must never start
+    // during a pause.
+    if stream.paused_since.is_some() {
+        return Ok(Json(AdDecision::NoAd { reason: "stream_paused".into() }));
+    }
+
     // Creator opt-out: skip ads entirely if the host has disabled advertising.
     if let Some(pool) = state.pg_pool.as_ref() {
         let ads_enabled = sqlx::query_scalar::<_, bool>(

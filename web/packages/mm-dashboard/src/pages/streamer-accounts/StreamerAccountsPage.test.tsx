@@ -45,6 +45,8 @@ const NOT_IN_FORCE = /The credit rules are not in force on this server/;
 const FIGURES_UNREAD = "The entry is recorded. The account's figures could not be read just now; reload to see them.";
 const MAY_BE_RECORDED = /^The server did not confirm the entry, so it may be recorded\. Submit again from this dialog: the same entry is recorded at most once\. Do not start a new entry for it\./;
 const NOT_CONFIRMED = 'An earlier try for this account was not confirmed. Submit the same kind and amount to finish it safely.';
+const FINISHED_EARLIER = 'The entry is recorded once. This submit finished an earlier try that was not confirmed, '
+  + 'so it did not add a second entry. If you meant a second, separate entry, make it now.';
 const timeout = () => new api.AdminApiError(0, { error: 'TIMEOUT', message: 'Request to /streamer-accounts/x/entries timed out', retry_after_ms: null });
 
 function requestIdOf(call: number): string {
@@ -369,7 +371,8 @@ describe('StreamerAccountsPage', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Submit' }));
 
     const alert = await within(dialog).findByRole('alert');
-    expect(alert.textContent).toMatch(/An earlier try from this dialog was recorded, with different figures/);
+    expect(alert.textContent).toMatch(/^An earlier try for this account was recorded, with different figures\./);
+    expect(alert.textContent).not.toMatch(/from this dialog/);
     expect(alert.textContent).toMatch(/Check the account's entries before making another entry/);
     expect(alert.textContent).not.toMatch(/open it again/i);
     await vi.waitFor(() => expect(m.getStreamerAccounts).toHaveBeenCalledTimes(2));
@@ -490,7 +493,7 @@ describe('StreamerAccountsPage', () => {
     await within(dialog).findByRole('alert');
     fillEntry(dialog, '13.50', 'bank transfer');
     await submitEntry(dialog, 2);
-    expect(await within(dialog).findByText(/An earlier try from this dialog was recorded/)).toBeDefined();
+    expect(await within(dialog).findByText(/An earlier try for this account was recorded/)).toBeDefined();
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(screen.queryByRole('dialog')).toBeNull();
 
@@ -532,6 +535,56 @@ describe('StreamerAccountsPage', () => {
     expect(row.cells[1]?.textContent).toBe('€15.00 (ledger only)');
     expect(row.cells[2]?.textContent).toBe('unknown');
     expect(within(row).queryByText(/min left/)).toBeNull();
+  });
+
+  it('says a submit with a kept request id finished the earlier try, and says nothing for a fresh id', async () => {
+    m.getStreamerAccounts.mockResolvedValue([account()]);
+    m.postAccountEntry
+      .mockRejectedValueOnce(timeout())
+      .mockResolvedValueOnce(account({ standing: 'unknown', balance_minor: 0 }))
+      .mockResolvedValueOnce(account());
+    render(<StreamerAccountsPage />);
+    let dialog = await openEntryDialog();
+    fillEntry(dialog, '12.50', 'bank transfer');
+    await submitEntry(dialog, 1);
+    await within(dialog).findByRole('alert');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+
+    dialog = await openEntryDialog();
+    fillEntry(dialog, '12.50', 'bank transfer');
+    await submitEntry(dialog, 2);
+    await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(screen.getByText(FINISHED_EARLIER)).toBeDefined();
+    expect(screen.getByText(FIGURES_UNREAD)).toBeDefined();
+    const page = document.body.textContent ?? '';
+    expect(page.indexOf(FINISHED_EARLIER)).toBeLessThan(page.indexOf(FIGURES_UNREAD));
+
+    // The kept id is gone: the next dialog makes its own, and its 201 says nothing about an earlier try.
+    dialog = await openEntryDialog();
+    fillEntry(dialog, '5', 'second deposit');
+    await submitEntry(dialog, 3);
+    await vi.waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(requestIdOf(2)).not.toBe(requestIdOf(0));
+    expect(screen.queryByText(FINISHED_EARLIER)).toBeNull();
+    expect(screen.queryByText(FIGURES_UNREAD)).toBeNull();
+  });
+
+  it('does not project the balance in a dialog opened with a kept request id', async () => {
+    m.getStreamerAccounts.mockResolvedValue([account()]);
+    m.postAccountEntry.mockRejectedValueOnce(timeout());
+    render(<StreamerAccountsPage />);
+    let dialog = await openEntryDialog();
+    fillEntry(dialog, '12.50', 'bank transfer');
+    await submitEntry(dialog, 1);
+    await within(dialog).findByRole('alert');
+    // The dialog of the unknown outcome keeps projecting from its own snapshot.
+    expect(within(dialog).getByText('€25.00')).toBeDefined();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+
+    dialog = await openEntryDialog();
+    fillEntry(dialog, '12.50', 'bank transfer');
+    expect(within(dialog).getByText('unknown until the earlier try is settled')).toBeDefined();
+    expect(within(dialog).queryByText('€25.00')).toBeNull();
   });
 
   it('shows the load error', async () => {

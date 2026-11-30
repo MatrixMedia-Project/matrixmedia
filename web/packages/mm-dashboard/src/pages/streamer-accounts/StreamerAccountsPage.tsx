@@ -14,6 +14,9 @@ const COLUMNS = ['Streamer', 'Balance', 'Not yet charged', 'Allowance', 'Keep ac
 const NOT_IN_FORCE = 'The credit rules are not in force on this server (billing is off, or the ladder is in observe mode). '
   + 'The statuses show what the rules would decide; nobody is charged, notified, refused or stopped.';
 const FIGURES_UNREAD = "The entry is recorded. The account's figures could not be read just now; reload to see them.";
+// The server answers 201 for a first record and for a replay alike, so the page says what it knows.
+const FINISHED_EARLIER = 'The entry is recorded once. This submit finished an earlier try that was not confirmed, '
+  + 'so it did not add a second entry. If you meant a second, separate entry, make it now.';
 const UNPRICED = 'This account could not be priced just now; the balance shown is the ledger figure only.';
 
 /** The streamer whose entry dialog is open; `account` is null for one with no account yet. */
@@ -28,7 +31,7 @@ interface EntryTarget {
 export function StreamerAccountsPage() {
   const [accounts, setAccounts] = useState<StreamerAccount[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notices, setNotices] = useState<readonly string[]>([]);
   const [openRow, setOpenRow] = useState<string | null>(null);
   // Bumped after every change made here, so an open row reads its entries again.
   const [version, setVersion] = useState(0);
@@ -108,7 +111,7 @@ export function StreamerAccountsPage() {
             <button type="button" className="btn btn-primary btn-sm" disabled={accounts === null} onClick={() => { setAdding(true); setNewIdProblem(null); }}>
               Add account
             </button>
-            <button type="button" className="btn btn-ghost btn-sm" onClick={() => { setNotice(null); void load(); }}>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => { setNotices([]); void load(); }}>
               Reload
             </button>
           </span>
@@ -124,7 +127,7 @@ export function StreamerAccountsPage() {
             {newIdProblem && <p className="pf-hint--error" role="alert">{newIdProblem}</p>}
           </div>
         )}
-        {notice && <div className="banner banner-info" role="status">{notice}</div>}
+        {notices.map((n) => <div key={n} className="banner banner-info" role="status">{n}</div>)}
         {error && accounts === null ? (
           <div className="banner banner-danger" role="alert">Could not load the accounts: {error}</div>
         ) : (
@@ -195,7 +198,10 @@ export function StreamerAccountsPage() {
           onRecorded={(figuresUnread) => {
             dropId(entryFor.userId);
             setEntryFor(null);
-            setNotice(figuresUnread ? FIGURES_UNREAD : null);
+            setNotices([
+              ...(entryFor.unconfirmed ? [FINISHED_EARLIER] : []),
+              ...(figuresUnread ? [FIGURES_UNREAD] : []),
+            ]);
             changed();
           }}
           onMaybeRecorded={changed}
@@ -211,7 +217,7 @@ export function StreamerAccountsPage() {
           onClose={() => setSettingsFor(null)}
           onSaved={() => {
             setSettingsFor(null);
-            setNotice(null);
+            setNotices([]);
             changed();
           }}
         />

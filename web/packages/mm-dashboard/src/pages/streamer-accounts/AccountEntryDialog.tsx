@@ -35,10 +35,10 @@ function problemOf(kind: Kind, amount: number | null, note: string): string | nu
 
 /**
  * The server answers `MM_REQUEST_ID_REUSED` only when this dialog's request id is already in the ledger: an earlier
- * try landed (its answer was lost) and the figures were changed since. The money is recorded; another entry would
- * move it twice.
+ * try with it landed (its answer was lost), possibly from a previous dialog for this account, and the figures were
+ * changed since. The money is recorded; another entry would move it twice.
  */
-const EARLIER_TRY_RECORDED = 'An earlier try from this dialog was recorded, with different figures. '
+const EARLIER_TRY_RECORDED = 'An earlier try for this account was recorded, with different figures. '
   + "Check the account's entries before making another entry.";
 
 const MAY_BE_RECORDED = 'The server did not confirm the entry, so it may be recorded. '
@@ -63,6 +63,11 @@ function failureText(e: unknown): string {
 
 /** Shown instead of a projection when the account could not be priced: its balance is the ledger figure, or 0. */
 const BALANCE_UNKNOWN = 'unknown: reload to see it';
+/**
+ * Shown instead of a projection in a dialog opened with a kept id: if the earlier try landed, the re-read balance
+ * already holds the entry, and adding the amount again would overstate the result of the replay.
+ */
+const BALANCE_UNSETTLED = 'unknown until the earlier try is settled';
 
 export function AccountEntryDialog({
   userId, account, currency, requestId, unconfirmed, onClose, onRecorded, onMaybeRecorded, onUnconfirmed,
@@ -86,9 +91,11 @@ export function AccountEntryDialog({
   }, [busy, earlierRecorded, onClose]);
 
   const amount = parseAmount(amountText);
-  const balanceAfter = account?.standing === 'unknown'
-    ? BALANCE_UNKNOWN
-    : amount === null ? '—' : formatMinor((account?.balance_minor ?? 0) + amount, currency);
+  const balanceAfter = unconfirmed
+    ? BALANCE_UNSETTLED
+    : account?.standing === 'unknown'
+      ? BALANCE_UNKNOWN
+      : amount === null ? '—' : formatMinor((account?.balance_minor ?? 0) + amount, currency);
 
   async function submit() {
     if (inFlight.current) return;

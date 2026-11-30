@@ -23,7 +23,8 @@
 use std::sync::LazyLock;
 
 use prometheus::{
-    CounterVec, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Registry, opts,
+    CounterVec, Histogram, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec,
+    Registry, opts,
 };
 
 /// Buckets for inbound HTTP handler latency, in seconds.
@@ -442,6 +443,33 @@ pub static BROADCAST_VIEWERS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     .expect("mm_broadcast_viewers definition")
 });
 
+/// Broadcasts currently paused: the publisher is still attached (or its grace window
+/// is running) and viewers see the pause slate rather than the stream.
+pub static STREAMS_PAUSED: LazyLock<IntGauge> = LazyLock::new(|| {
+    IntGauge::with_opts(opts!("mm_streams_paused", "Broadcasts currently paused"))
+        .expect("mm_streams_paused definition")
+});
+
+/// Pauses begun, by cause. `reason` is `host` (the broadcaster asked) or
+/// `publisher_gone` (the feed dropped and the grace window turned it into a pause).
+pub static STREAM_PAUSES_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        opts!("mm_stream_pauses_total", "Broadcast pauses begun, by reason"),
+        &["reason"],
+    )
+    .expect("mm_stream_pauses_total definition")
+});
+
+/// How long a pause lasted, observed when it ends. Label-free on purpose: the reason
+/// already splits the counter, and a stream id would be unbounded.
+pub static STREAM_PAUSE_SECONDS: LazyLock<Histogram> = LazyLock::new(|| {
+    Histogram::with_opts(
+        HistogramOpts::new("mm_stream_pause_seconds", "Seconds a broadcast stayed paused")
+            .buckets(vec![5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0]),
+    )
+    .expect("mm_stream_pause_seconds definition")
+});
+
 /// GPU-minutes metered, by who pays (GPU funding design §8). A float counter because a
 /// sweep records thousandths of a minute.
 pub static GPU_FUNDED_MINUTES: LazyLock<CounterVec> = LazyLock::new(|| {
@@ -661,6 +689,9 @@ pub fn register_all(registry: &Registry) -> prometheus::Result<()> {
     registry.register(Box::new(BROADCAST_DEMOTION.clone()))?;
     registry.register(Box::new(DEMOTION_STATEMENTS_UNDELIVERED.clone()))?;
     registry.register(Box::new(BROADCAST_VIEWERS.clone()))?;
+    registry.register(Box::new(STREAMS_PAUSED.clone()))?;
+    registry.register(Box::new(STREAM_PAUSES_TOTAL.clone()))?;
+    registry.register(Box::new(STREAM_PAUSE_SECONDS.clone()))?;
     registry.register(Box::new(RELAY_VIEWER_CAPACITY.clone()))?;
     registry.register(Box::new(RELAY_VIEWERS_CURRENT.clone()))?;
     Ok(())
@@ -744,6 +775,22 @@ mod tests {
 
         assert!(!a.gather().is_empty());
         assert!(!b.gather().is_empty());
+    }
+
+    /// The three pause metrics reach the exposition. The counter is a vec, so it only
+    /// gathers once a series exists; touch one first.
+    #[test]
+    fn pause_metrics_are_registered() {
+        let r = Registry::new();
+        register_all(&r).expect("register");
+        STREAMS_PAUSED.set(0);
+        STREAM_PAUSES_TOTAL.with_label_values(&["host"]).inc();
+        STREAM_PAUSE_SECONDS.observe(1.0);
+
+        let names: Vec<String> = r.gather().iter().map(|f| f.get_name().to_string()).collect();
+        for want in ["mm_streams_paused", "mm_stream_pauses_total", "mm_stream_pause_seconds"] {
+            assert!(names.iter().any(|n| n == want), "{want} missing from {names:?}");
+        }
     }
 
     /// Registering twice into the *same* registry is an error — this is what would bite

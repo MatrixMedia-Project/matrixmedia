@@ -66,6 +66,8 @@ export const ROUTES: readonly RouteDef[] = [
     nav: { group: 'Monetization', label: 'Ads', icon: '■', order: 80 }, legacyPaths: [] },
   { id: 'payments-sandbox', path: '/payments-sandbox', mode: 'operator', demo: false, title: 'Payments Sandbox',
     nav: { group: 'Monetization', label: 'Payments Sandbox', icon: '◍', order: 85 }, legacyPaths: [] },
+  { id: 'streamer-accounts', path: '/streamer-accounts', mode: 'operator', demo: false, title: 'Streamer accounts',
+    nav: { group: 'Monetization', label: 'Streamer accounts', icon: '◈', order: 86 }, legacyPaths: [] },
   { id: 'users', path: '/users', mode: 'operator', demo: false, title: 'Users',
     nav: { group: 'People', label: 'Users', icon: '☺', order: 90 }, legacyPaths: [] },
   { id: 'creators', path: '/creators', mode: 'operator', demo: false, title: 'Creators',

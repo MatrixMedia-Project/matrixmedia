@@ -22,6 +22,9 @@ export const PAGES: Record<string, PageComponent> = {
   'payments-sandbox': lazy(() =>
     import('../pages/payments-sandbox/PaymentsSandbox').then((m) => ({ default: m.PaymentsSandbox })),
   ),
+  'streamer-accounts': lazy(() =>
+    import('../pages/streamer-accounts/StreamerAccountsPage').then((m) => ({ default: m.StreamerAccountsPage })),
+  ),
   users: lazy(() => import('../pages/Users').then((m) => ({ default: m.Users }))),
   creators: lazy(() => import('../pages/Creators').then((m) => ({ default: m.Creators }))),
   moderation: lazy(() => import('../pages/Moderation').then((m) => ({ default: m.Moderation }))),

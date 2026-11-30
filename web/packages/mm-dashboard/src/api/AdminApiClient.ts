@@ -59,6 +59,10 @@ import type {
   FleetProvidersResponse,
   FleetRequestView,
   FleetTestBootBody,
+  StreamerAccount,
+  StreamerAccountDetail,
+  AccountEntryBody,
+  AccountPatchBody,
 } from '../types';
 
 const ADMIN_BASE = '/_mm/admin/v1';
@@ -898,5 +902,40 @@ export async function createLease(body: CreateLeaseBody): Promise<{ nodeIds: str
 export async function releaseLease(nodeId: string, force: boolean): Promise<void> {
   await request<void>(`${LEASES}/${encodeURIComponent(nodeId)}${force ? '?force=true' : ''}`, {
     method: 'DELETE',
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Streamer accounts (prepaid credits)
+// ---------------------------------------------------------------------------
+
+const ACCOUNTS = '/streamer-accounts';
+
+/** Every streamer account, with the balance the server calculated. */
+export async function getStreamerAccounts(): Promise<StreamerAccount[]> {
+  return request<StreamerAccount[]>(ACCOUNTS);
+}
+
+/** One account and its newest 50 ledger entries, newest first. 404 when there is no account. */
+export async function getStreamerAccount(userId: string): Promise<StreamerAccountDetail> {
+  return request<StreamerAccountDetail>(`${ACCOUNTS}/${encodeURIComponent(userId)}`);
+}
+
+/**
+ * Records a deposit or an adjustment (201). The same `body.request_id` again for the same entry
+ * moves nothing twice; for a different entry it is 409 `MM_REQUEST_ID_REUSED`.
+ */
+export async function postAccountEntry(userId: string, body: AccountEntryBody): Promise<StreamerAccount> {
+  return request<StreamerAccount>(`${ACCOUNTS}/${encodeURIComponent(userId)}/entries`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+/** Changes the account's settings. Send only the fields that changed: unknown fields are refused. */
+export async function patchStreamerAccount(userId: string, body: AccountPatchBody): Promise<StreamerAccount> {
+  return request<StreamerAccount>(`${ACCOUNTS}/${encodeURIComponent(userId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(body),
   });
 }

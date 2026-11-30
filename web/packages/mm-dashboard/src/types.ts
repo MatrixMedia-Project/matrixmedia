@@ -974,3 +974,61 @@ export interface CreateLeaseBody {
 export interface CreateLeaseResponse {
   node_ids: string[];
 }
+
+/** Where a streamer's account stands; `unknown` = the account could not be priced. */
+export type AccountStanding = 'served' | 'in_allowance' | 'allowance_ended' | 'unknown';
+
+/** A streamer's prepaid account (`GET …/streamer-accounts`). Amounts are minor units. */
+export interface StreamerAccount {
+  user_id: string;
+  currency: string;
+  /** The position (ledger less what is owed and accruing): "the balance". The ledger figure, or 0, when `standing` is `unknown`. */
+  balance_minor: number;
+  ledger_minor: number;
+  unbilled_minor: number;
+  accruing_minor: number;
+  burn_minor_per_hour: number;
+  minutes_left: number | null;
+  keep_active: boolean;
+  /** This account's own allowance below zero; null = the server-wide setting. */
+  minus_allowance_minor: number | null;
+  /** How far below zero the account may go; null = no limit. */
+  effective_allowance_minor: number | null;
+  standing: AccountStanding;
+  can_go_live: boolean;
+  /** False: the credit rules are not in force; `standing` and `can_go_live` say what they would decide. */
+  enforced: boolean;
+  live_streams: number;
+  updated_at: string;
+}
+
+/** One ledger entry of a streamer account. */
+export interface AccountEntry {
+  id: number;
+  kind: string;
+  amount_minor: number;
+  note: string | null;
+  actor: string | null;
+  broadcast_id: string | null;
+  created_at: string;
+}
+
+/** `GET …/streamer-accounts/{user_id}`: the account and its newest 50 entries, newest first. */
+export interface StreamerAccountDetail {
+  account: StreamerAccount;
+  entries: AccountEntry[];
+}
+
+/** `POST …/streamer-accounts/{user_id}/entries`. The same `request_id` again moves nothing twice. */
+export interface AccountEntryBody {
+  kind: 'deposit' | 'adjustment';
+  amount_minor: number;
+  note: string;
+  request_id: string;
+}
+
+/** `PATCH …/streamer-accounts/{user_id}`: absent = keep, `null` = clear. Unknown fields are refused. */
+export interface AccountPatchBody {
+  keep_active?: boolean;
+  minus_allowance_minor?: number | null;
+}

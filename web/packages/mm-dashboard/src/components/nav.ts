@@ -15,6 +15,7 @@ export const CREATOR_NAV: readonly NavItem[] = [
   { to: '/creator',             label: 'Home',      icon: '▣' },
   { to: '/creator/earnings',    label: 'Earnings',  icon: '$' },
   { to: '/creator/analytics',   label: 'Analytics', icon: '↗' },
+  { to: '/creator/discover',    label: 'Discover',  icon: '⌕' },
   { to: '/creator/tiers',       label: 'Tiers',     icon: '✱' },
   { to: '/creator/subscribers', label: 'Audience',  icon: '♥' },
   { to: '/creator/profile',     label: 'Profile',   icon: '⚡' },

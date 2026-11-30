@@ -443,15 +443,15 @@ pub static BROADCAST_VIEWERS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     .expect("mm_broadcast_viewers definition")
 });
 
-/// Broadcasts currently paused: the publisher is still attached (or its grace window
-/// is running) and viewers see the pause slate rather than the stream.
+/// Broadcasts currently marked paused: the programme is held, so media from the source is
+/// not forwarded (the publisher is gone or the host asked).
 pub static STREAMS_PAUSED: LazyLock<IntGauge> = LazyLock::new(|| {
     IntGauge::with_opts(opts!("mm_streams_paused", "Broadcasts currently paused"))
         .expect("mm_streams_paused definition")
 });
 
 /// Pauses begun, by cause. `reason` is `host` (the broadcaster asked) or
-/// `publisher_gone` (the feed dropped and the grace window turned it into a pause).
+/// `publisher_gone` (the feed dropped).
 pub static STREAM_PAUSES_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     IntCounterVec::new(
         opts!("mm_stream_pauses_total", "Broadcast pauses begun, by reason"),
@@ -460,11 +460,13 @@ pub static STREAM_PAUSES_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     .expect("mm_stream_pauses_total definition")
 });
 
-/// How long a pause lasted, observed when it ends. Label-free on purpose: the reason
+/// How long a pause lasted, observed when it ends by a resume (the watcher clears the mark)
+/// or by the pause limit (the sweep ends the stream). Ends by the host or the duration cap
+/// are not observed. Label-free on purpose: the reason
 /// already splits the counter, and a stream id would be unbounded.
 pub static STREAM_PAUSE_SECONDS: LazyLock<Histogram> = LazyLock::new(|| {
     Histogram::with_opts(
-        HistogramOpts::new("mm_stream_pause_seconds", "Seconds a broadcast stayed paused")
+        HistogramOpts::new("mm_stream_pause_seconds", "Seconds a broadcast stayed paused, observed when a resume or the pause limit ends the pause")
             .buckets(vec![5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0]),
     )
     .expect("mm_stream_pause_seconds definition")

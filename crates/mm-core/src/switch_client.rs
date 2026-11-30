@@ -117,8 +117,8 @@ pub struct SwitchSource {
     #[serde(rename = "type")]
     pub source_type: String,
     pub active: bool,
-    /// The programme is paused (its publisher stays attached, viewers see the pause
-    /// slate). Absent from an older mm-switch, hence the default.
+    /// The programme is held: media from the source is not forwarded (its publisher is
+    /// gone or the host asked). Absent from an older mm-switch, hence the default.
     #[serde(default)]
     pub paused: bool,
     /// Why it is paused (`host`, `publisher_gone`); mm-switch omits it when not paused.

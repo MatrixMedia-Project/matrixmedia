@@ -1020,11 +1020,16 @@ pub async fn switch_live_sources_within(
     switch: Option<&SwitchClient>,
     limit: Duration,
 ) -> Option<HashSet<String>> {
-    let states = crate::stream_pause::switch_source_states_within(switch, limit).await?;
+    let states = crate::stream_pause::switch_source_states_within(
+        switch,
+        limit,
+        "the sweep judges unmarked streams by LiveKit alone and leaves paused streams as they are",
+    )
+    .await?;
     Some(
         states
             .into_iter()
-            .filter(|(_, active)| *active)
+            .filter(|(_, state)| state.active)
             .map(|(id, _)| id)
             .collect(),
     )
@@ -1338,7 +1343,12 @@ pub async fn sweep_tick(
 pub async fn run_stream_sweep(state: &SharedState, sweeper: &mut StreamSweeper) -> SweepReport {
     let cfg = state.config();
     let live_sources = if sweep_grace(&cfg).is_some() {
-        switch_live_sources(state.origin_switch_ref().map(|c| c.as_ref())).await
+        match state.origin_switch_ref() {
+            Some(switch) => switch_live_sources(Some(switch.as_ref())).await,
+            // No switch configured: nothing is live there, so a paused stream still ends at
+            // the limit. For an unmarked stream `None` and `Some(false)` judge the same.
+            None => Some(HashSet::new()),
+        }
     } else {
         None
     };

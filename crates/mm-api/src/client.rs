@@ -2537,8 +2537,8 @@ async fn resume_stream(
 /// Marks the stream paused (reason `host`) and tells mm-switch to hold the
 /// programme source. Idempotent: a repeat keeps the first `paused_since` and is not
 /// counted again. No credit gate and no suspension check: pausing only stops a stream.
-/// A switch failure is logged and does not fail the call: the mark stands, and the
-/// switch learns of it from the next pause or the sweep.
+/// A switch failure is logged and does not fail the call: the mark stays, and the pause
+/// watcher clears it within 5 s if the switch still lists the source live.
 #[utoipa::path(
     post,
     path = "/streams/{id}/pause",
@@ -2587,7 +2587,13 @@ async fn pause_stream(
         let source = mm_core::switch_client::switch_source_id(&stream_id.0);
         let timeout = std::time::Duration::from_secs(crate::stream_lifecycle::SWITCH_LIST_TIMEOUT_SECS);
         match tokio::time::timeout(timeout, switch.pause_source(&source)).await {
-            Ok(Ok(_)) => {}
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => {
+                tracing::info!(
+                    stream_id = %stream_id.0,
+                    "mm-switch does not know the source (404); the mark stays"
+                );
+            }
             Ok(Err(e)) => {
                 tracing::warn!(stream_id = %stream_id.0, error = %e, "mm-switch pause failed");
             }
@@ -2595,6 +2601,8 @@ async fn pause_stream(
                 tracing::warn!(stream_id = %stream_id.0, "mm-switch pause timed out");
             }
         }
+    } else {
+        tracing::debug!(stream_id = %stream_id.0, "no mm-switch configured; pause is a mark only");
     }
 
     // Re-read: a repeat must answer the stored mark, not this call's clock.

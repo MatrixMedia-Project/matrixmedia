@@ -102,6 +102,11 @@ async fn locked() -> MutexGuard<'static, ()> {
 }
 
 async fn start() -> Option<Server> {
+    start_with(true).await
+}
+
+/// `with_switch: false` builds the state with no mm-switch configured.
+async fn start_with(with_switch: bool) -> Option<Server> {
     let pool = require_or_try_pool().await?;
     mm_db::run_pg_migrations(&pool).await.expect("migrations");
     let database_url = std::env::var("MM_DATABASE_URL").expect("require_or_try_pool saw it");
@@ -149,9 +154,9 @@ async fn start() -> Option<Server> {
         entitlement_service: None,
         redis: None,
         ad_engine: None,
-        switch_pool: Some(Arc::new(SwitchPool::new(Arc::new(SwitchClient::new(
-            &switch_url,
-        ))))),
+        switch_pool: with_switch.then(|| {
+            Arc::new(SwitchPool::new(Arc::new(SwitchClient::new(&switch_url))))
+        }),
         broadcast_servers: Arc::new(mm_api::broadcast_servers::SnapshotCell::new()),
         ad_switches: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         signup_limiter: mm_api::rate_limit::LiveQuotaLimiter::new(5),
@@ -477,9 +482,44 @@ async fn pause_skips_the_credit_check() {
     .await
     .expect("usage");
 
+    // Control: this fixture really does make the go-live gate refuse, so the pause below
+    // passing proves it skips the credit check rather than the fixture being toothless.
+    let cfg = server.state.config();
+    assert_eq!(
+        mm_api::credit_gate::start_decision(&server.state, &cfg, &host).await,
+        mm_api::credit_gate::StartDecision::Refuse,
+        "the fixture must refuse a go-live"
+    );
+
     let (status, body) = post_as(&server, &format!("/streams/{}/pause", stream.0), &host).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["paused"], true, "{body}");
+}
+
+/// With no mm-switch configured the sweep still ends a stream paused past the limit.
+#[tokio::test]
+async fn the_sweep_ends_a_paused_stream_when_no_switch_is_configured() {
+    let _guard = locked().await;
+    let Some(server) = start_with(false).await else { return };
+    let host = user("host");
+    let (_, stream) = host_stream(&server, &host).await;
+    assert!(server.state.origin_switch_ref().is_none());
+
+    let mut cfg = (*server.state.config()).clone();
+    cfg.streaming.auto_end_grace_secs = 600;
+    server.state.config_handle.store(cfg);
+    sqlx::query(
+        "UPDATE mm_streams SET paused_since = now() - interval '601 seconds', \
+         pause_reason = 'publisher_gone' WHERE id = $1",
+    )
+    .bind(&stream.0)
+    .execute(&server.pool)
+    .await
+    .expect("mark paused");
+
+    let mut sweeper = mm_api::stream_lifecycle::StreamSweeper::new();
+    let report = mm_api::stream_lifecycle::run_stream_sweep(&server.state, &mut sweeper).await;
+    assert!(report.ended_paused.contains(&stream.0), "{report:?}");
 }
 
 #[tokio::test]

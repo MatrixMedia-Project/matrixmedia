@@ -1156,8 +1156,8 @@ paths:
         Marks the stream paused (reason `host`) and tells mm-switch to hold the
         programme source. Idempotent: a repeat keeps the first `paused_since` and is not
         counted again. No credit gate and no suspension check: pausing only stops a stream.
-        A switch failure is logged and does not fail the call: the mark stands, and the
-        switch learns of it from the next pause or the sweep.
+        A switch failure is logged and does not fail the call: the mark stays, and the pause
+        watcher clears it within 5 s if the switch still lists the source live.
       operationId: pause_stream
       parameters:
       - name: id

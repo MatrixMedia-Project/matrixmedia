@@ -15,7 +15,7 @@ use sqlx::PgPool;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use mm_api::stream_pause::{pause_watch_tick, switch_source_states_within};
+use mm_api::stream_pause::{SourceState, pause_watch_tick, switch_source_states_within};
 use mm_core::metrics_global::{STREAM_PAUSES_TOTAL, STREAM_PAUSE_SECONDS, STREAMS_PAUSED};
 use mm_core::switch_client::{SwitchClient, switch_source_id};
 use mm_core::types::{PauseReason, RoomId, StreamId, UserId};
@@ -57,19 +57,34 @@ async fn new_stream(db: &PgDatabase) -> StreamId {
     StreamId(stream.id)
 }
 
-fn states(entries: &[(&StreamId, bool)]) -> HashMap<String, bool> {
+/// `active` listed live; otherwise a HELD source (`paused: true`, reason `publisher_gone`).
+fn states(entries: &[(&StreamId, bool)]) -> HashMap<String, SourceState> {
     entries
         .iter()
-        .map(|(id, active)| (switch_source_id(&id.0), *active))
+        .map(|(id, active)| {
+            let state = if *active {
+                SourceState { active: true, paused: false, pause_reason: None }
+            } else {
+                held("publisher_gone")
+            };
+            (switch_source_id(&id.0), state)
+        })
         .collect()
 }
+
+fn held(reason: &str) -> SourceState {
+    SourceState { active: false, paused: true, pause_reason: Some(reason.to_string()) }
+}
+
+/// The `if_unreadable` text the reader is given.
+const NO_READ: &str = "test round";
 
 fn publisher_gone_total() -> u64 {
     STREAM_PAUSES_TOTAL.with_label_values(&["publisher_gone"]).get()
 }
 
 #[tokio::test]
-async fn an_inactive_listed_source_marks_publisher_gone() {
+async fn a_held_listed_source_marks_publisher_gone() {
     let Some(pool) = try_pool().await else { return };
     ensure_migrations(&pool).await;
     let _g = lock().lock().await;
@@ -110,6 +125,63 @@ async fn a_host_mark_keeps_its_reason_while_the_source_is_inactive() {
     assert_eq!(row.pause_reason.as_deref(), Some("host"));
     assert_eq!(row.paused_since.unwrap().timestamp_micros(), since.timestamp_micros());
     assert_eq!(publisher_gone_total(), before);
+}
+
+#[tokio::test]
+async fn a_connecting_source_is_not_marked() {
+    let Some(pool) = try_pool().await else { return };
+    ensure_migrations(&pool).await;
+    let _g = lock().lock().await;
+    let db = PgDatabase::from_pool(pool);
+    let id = new_stream(&db).await;
+    let before = publisher_gone_total();
+    let host_before = STREAM_PAUSES_TOTAL.with_label_values(&["host"]).get();
+
+    // Listed inactive and NOT held: a publisher still negotiating (or an older switch).
+    let connecting = HashMap::from([(
+        switch_source_id(&id.0),
+        SourceState { active: false, paused: false, pause_reason: None },
+    )]);
+    let report = pause_watch_tick(&db, Some(&connecting), Utc::now()).await;
+    assert!(report.marked.is_empty() && report.cleared.is_empty());
+    assert!(db.get_stream(&id).await.unwrap().unwrap().paused_since.is_none());
+    assert_eq!(publisher_gone_total(), before);
+    assert_eq!(STREAM_PAUSES_TOTAL.with_label_values(&["host"]).get(), host_before);
+}
+
+#[tokio::test]
+async fn a_source_held_for_the_host_marks_host() {
+    let Some(pool) = try_pool().await else { return };
+    ensure_migrations(&pool).await;
+    let _g = lock().lock().await;
+    let db = PgDatabase::from_pool(pool);
+    let id = new_stream(&db).await;
+    let host_before = STREAM_PAUSES_TOTAL.with_label_values(&["host"]).get();
+    let before = publisher_gone_total();
+
+    let listed = HashMap::from([(switch_source_id(&id.0), held("host"))]);
+    let report = pause_watch_tick(&db, Some(&listed), Utc::now()).await;
+    assert_eq!(report.marked, vec![id.0.clone()]);
+    let row = db.get_stream(&id).await.unwrap().unwrap();
+    assert_eq!(row.pause_reason.as_deref(), Some("host"));
+    assert_eq!(STREAM_PAUSES_TOTAL.with_label_values(&["host"]).get(), host_before + 1);
+    assert_eq!(publisher_gone_total(), before);
+}
+
+#[tokio::test]
+async fn a_held_source_without_a_reason_marks_publisher_gone() {
+    let Some(pool) = try_pool().await else { return };
+    ensure_migrations(&pool).await;
+    let _g = lock().lock().await;
+    let db = PgDatabase::from_pool(pool);
+    let id = new_stream(&db).await;
+    let listed = HashMap::from([(
+        switch_source_id(&id.0),
+        SourceState { active: false, paused: true, pause_reason: None },
+    )]);
+    pause_watch_tick(&db, Some(&listed), Utc::now()).await;
+    let row = db.get_stream(&id).await.unwrap().unwrap();
+    assert_eq!(row.pause_reason.as_deref(), Some("publisher_gone"));
 }
 
 #[tokio::test]
@@ -182,16 +254,25 @@ async fn a_non_webrtc_or_ad_source_is_ignored() {
             axum::Json(json!({"sources": [
                 {"id": "stream-a", "type": "webrtc", "active": false},
                 {"id": "stream-b", "type": "webrtc", "active": true},
+                {"id": "stream-e", "type": "webrtc", "active": false, "paused": true, "pause_reason": "host"},
                 {"id": "stream-c", "type": "livekit", "active": false},
                 {"id": "stream-d", "type": "file", "active": false},
             ]}))
         }),
     ))
     .await;
-    let map = switch_source_states_within(Some(&SwitchClient::new(&url)), Duration::from_secs(5))
+    let map = switch_source_states_within(Some(&SwitchClient::new(&url)), Duration::from_secs(5), NO_READ)
         .await
         .expect("readable");
-    assert_eq!(map, HashMap::from([("stream-a".to_string(), false), ("stream-b".to_string(), true)]));
+    let idle = |active| SourceState { active, paused: false, pause_reason: None };
+    assert_eq!(
+        map,
+        HashMap::from([
+            ("stream-a".to_string(), idle(false)),
+            ("stream-b".to_string(), idle(true)),
+            ("stream-e".to_string(), held("host")),
+        ])
+    );
 
     // An ad source (not `stream-{id}`) listed inactive marks nothing.
     let Some(pool) = try_pool().await else { return };
@@ -199,7 +280,7 @@ async fn a_non_webrtc_or_ad_source_is_ignored() {
     let _g = lock().lock().await;
     let db = PgDatabase::from_pool(pool);
     let before = publisher_gone_total();
-    let ad = HashMap::from([("ad-123".to_string(), false)]);
+    let ad = HashMap::from([("ad-123".to_string(), held("publisher_gone"))]);
     let report = pause_watch_tick(&db, Some(&ad), Utc::now()).await;
     assert!(report.marked.is_empty());
     assert_eq!(publisher_gone_total(), before);
@@ -213,7 +294,7 @@ async fn the_reader_returns_none_on_401_and_on_timeout() {
     ))
     .await;
     assert_eq!(
-        switch_source_states_within(Some(&SwitchClient::new(&url)), Duration::from_secs(5)).await,
+        switch_source_states_within(Some(&SwitchClient::new(&url)), Duration::from_secs(5), NO_READ).await,
         None
     );
 
@@ -226,7 +307,7 @@ async fn the_reader_returns_none_on_401_and_on_timeout() {
     ))
     .await;
     let started = Instant::now();
-    assert_eq!(switch_source_states_within(Some(&SwitchClient::new(&url)), SHORT).await, None);
+    assert_eq!(switch_source_states_within(Some(&SwitchClient::new(&url)), SHORT, NO_READ).await, None);
     assert!(started.elapsed() < Duration::from_secs(5));
-    assert_eq!(switch_source_states_within(None, SHORT).await, None);
+    assert_eq!(switch_source_states_within(None, SHORT, NO_READ).await, None);
 }

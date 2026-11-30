@@ -748,6 +748,7 @@ pub async fn run(
                             info!(
                                 ended = report.ended.len(),
                                 over_max_duration = report.over_max_duration.len(),
+                                ended_paused = report.ended_paused.len(),
                                 checked = report.checked,
                                 marker_failures = report.marker_failures,
                                 "stream sweep: auto-ended streams"

@@ -185,6 +185,11 @@ pub struct FeedIndexer {
     read_namespaces: Arc<Vec<String>>,
     /// Sender check for server-written feed events.
     sender_check: SenderCheck,
+    /// Federation origin deny list for the catalogue mirror (F2).
+    deny_list: Arc<Vec<String>>,
+    /// Federation origin allow list for the catalogue mirror (F2);
+    /// empty = allow all (subject to deny).
+    allow_list: Arc<Vec<String>>,
 }
 
 impl FeedIndexer {
@@ -208,7 +213,17 @@ impl FeedIndexer {
                 BUILTIN_READ_NAMESPACES.iter().map(|s| s.to_string()).collect(),
             ),
             sender_check: SenderCheck::Log,
+            deny_list: Arc::new(Vec::new()),
+            allow_list: Arc::new(Vec::new()),
         }
+    }
+
+    /// Set the federation origin allow/deny lists for the catalogue
+    /// mirror (F2). Deny always wins; a non-empty allow list means
+    /// only those origins are mirrored.
+    pub fn set_federation_lists(&mut self, allow: Vec<String>, deny: Vec<String>) {
+        self.allow_list = Arc::new(allow);
+        self.deny_list = Arc::new(deny);
     }
 
     /// Set the sender check mode (default [`SenderCheck::Log`]).
@@ -392,7 +407,13 @@ impl FeedIndexer {
 
         // Public catalogue mirror (V070, C2): the same event, one row
         // per resource (not per member). Best-effort like the fan-out.
-        self.mirror_catalogue(suffix, &room_id, &content).await;
+        let sender = event
+            .get("sender")
+            .and_then(|s| s.as_str())
+            .unwrap_or_default()
+            .to_string();
+        self.mirror_catalogue(suffix, &room_id, &content, &sender)
+            .await;
 
         match mm_db::feed_db::insert_feed_items_batch(
             &self.pool,
@@ -432,11 +453,31 @@ impl FeedIndexer {
         suffix: EventSuffix,
         room_id: &str,
         content: &serde_json::Value,
+        sender: &str,
     ) {
         let host = content.get("host").and_then(|h| h.as_str()).unwrap_or_default();
         let Some(origin) = host.rsplit_once(':').map(|(_, s)| s.to_string()) else {
             return;
         };
+        // Trust (F2): deny always wins; a non-empty allow list gates
+        // everything else. For server-written events the announcer must
+        // be from the origin server itself (its bot), never a third
+        // party claiming someone else's stream.
+        if self.deny_list.iter().any(|d| d == &origin) {
+            debug!(origin, "catalogue mirror skipped: origin deny-listed");
+            return;
+        }
+        if !self.allow_list.is_empty() && !self.allow_list.iter().any(|a| a == &origin) {
+            debug!(origin, "catalogue mirror skipped: origin not allow-listed");
+            return;
+        }
+        if suffix.server_written() {
+            let sender_domain = sender.rsplit_once(':').map(|(_, s)| s);
+            if sender_domain != Some(origin.as_str()) && sender != self.bot_user_id {
+                warn!(room_id, sender, origin, "catalogue mirror skipped: announcer is not the origin server");
+                return;
+            }
+        }
         let result = match suffix {
             EventSuffix::FeedBroadcastStarted => {
                 let Some(stream_id) = content.get("stream_id").and_then(|s| s.as_str()) else {

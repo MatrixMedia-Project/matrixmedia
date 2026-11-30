@@ -118,6 +118,13 @@ pub struct Stream {
     /// written to the public catalogue / announced.
     #[serde(default = "default_discoverable")]
     pub discoverable: bool,
+    /// Since when the stream is paused (V068). `None` while it is not. A paused stream
+    /// keeps `status = "active"`.
+    #[serde(default)]
+    pub paused_since: Option<DateTime<Utc>>,
+    /// Why it is paused: `"host"` or `"publisher_gone"`. `None` while not paused.
+    #[serde(default)]
+    pub pause_reason: Option<String>,
 }
 
 fn default_discoverable() -> bool {
@@ -234,6 +241,12 @@ impl Stream {
                 .unwrap_or_else(default_content_rating),
             rating_forced: row.try_get::<i64, _>("rating_forced").unwrap_or(0) != 0,
             discoverable: row.try_get::<i64, _>("discoverable").unwrap_or(1) != 0,
+            paused_since: row
+                .try_get::<Option<String>, _>("paused_since")
+                .unwrap_or(None)
+                .as_deref()
+                .map(parse_datetime),
+            pause_reason: row.try_get("pause_reason").unwrap_or(None),
         })
     }
 
@@ -280,6 +293,8 @@ impl Stream {
                 .unwrap_or_else(default_content_rating),
             rating_forced: row.try_get("rating_forced").unwrap_or(false),
             discoverable: row.try_get("discoverable").unwrap_or(true),
+            paused_since: row.try_get("paused_since").unwrap_or(None),
+            pause_reason: row.try_get("pause_reason").unwrap_or(None),
         })
     }
 }
@@ -1017,7 +1032,7 @@ mod tests {
 ///
 /// Supports RFC 3339 (`2026-04-03T12:00:00+00:00`) and SQLite's
 /// `datetime('now')` format (`2026-04-03 12:00:00`).
-fn parse_datetime(s: &str) -> DateTime<Utc> {
+pub(crate) fn parse_datetime(s: &str) -> DateTime<Utc> {
     // Try RFC 3339 first (our writes use this format).
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
         return dt.with_timezone(&Utc);

@@ -1,11 +1,13 @@
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use sqlx::Row;
 use tracing::{debug, info};
 use uuid::Uuid;
 
 use mm_core::error::MMError;
-use mm_core::types::{ParticipantId, ParticipantRole, RoomId, StreamId, StreamStatus, UserId};
+use mm_core::types::{
+    ParticipantId, ParticipantRole, PauseReason, RoomId, StreamId, StreamStatus, UserId,
+};
 
 use crate::Database;
 use crate::models::{
@@ -436,7 +438,8 @@ impl Database for SqliteDatabase {
 
         if status == StreamStatus::Ended {
             let now = Utc::now().to_rfc3339();
-            sqlx::query("UPDATE mm_streams SET status = ?1, ended_at = ?2 WHERE id = ?3")
+            sqlx::query("UPDATE mm_streams SET status = ?1, ended_at = ?2, \
+                 paused_since = NULL, pause_reason = NULL WHERE id = ?3")
                 .bind(status_text)
                 .bind(&now)
                 .bind(&stream_id.0)
@@ -546,7 +549,9 @@ impl Database for SqliteDatabase {
     async fn end_stream_if_active(&self, stream_id: &StreamId) -> Result<bool, MMError> {
         let now = Utc::now().to_rfc3339();
         let result = sqlx::query(
-            "UPDATE mm_streams SET status = 'ended', ended_at = ?1 WHERE id = ?2 AND status = 'active'",
+            "UPDATE mm_streams SET status = 'ended', ended_at = ?1, \
+             paused_since = NULL, pause_reason = NULL \
+             WHERE id = ?2 AND status = 'active'",
         )
         .bind(&now)
         .bind(&stream_id.0)
@@ -554,6 +559,65 @@ impl Database for SqliteDatabase {
         .await
         .map_err(db_err)?;
         Ok(result.rows_affected() > 0)
+    }
+
+    async fn mark_stream_paused(
+        &self,
+        stream_id: &StreamId,
+        reason: PauseReason,
+        since: DateTime<Utc>,
+    ) -> Result<bool, MMError> {
+        let result = sqlx::query(
+            "UPDATE mm_streams SET paused_since = ?2, pause_reason = ?3 \
+             WHERE id = ?1 AND status = 'active' AND paused_since IS NULL",
+        )
+        .bind(&stream_id.0)
+        .bind(since.to_rfc3339())
+        .bind(reason.as_str())
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn clear_stream_pause(
+        &self,
+        stream_id: &StreamId,
+    ) -> Result<Option<DateTime<Utc>>, MMError> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let old: Option<String> =
+            sqlx::query_scalar("SELECT paused_since FROM mm_streams WHERE id = ?1")
+                .bind(&stream_id.0)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?
+                .flatten();
+        if old.is_some() {
+            sqlx::query(
+                "UPDATE mm_streams SET paused_since = NULL, pause_reason = NULL WHERE id = ?1",
+            )
+            .bind(&stream_id.0)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(old.as_deref().map(crate::models::parse_datetime))
+    }
+
+    async fn list_paused_streams(&self, limit: u32) -> Result<Vec<Stream>, MMError> {
+        let rows = sqlx::query(
+            "SELECT * FROM mm_streams WHERE status = 'active' AND paused_since IS NOT NULL \
+             ORDER BY paused_since ASC LIMIT ?1",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        rows.iter()
+            .map(|r| Stream::from_row(r).map_err(db_err))
+            .collect()
     }
 
     async fn list_streams(&self, room_id: i64, limit: u32) -> Result<Vec<Stream>, MMError> {

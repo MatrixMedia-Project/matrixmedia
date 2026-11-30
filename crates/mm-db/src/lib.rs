@@ -25,7 +25,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 use mm_core::error::MMError;
-use mm_core::types::{ParticipantId, ParticipantRole, RoomId, StreamId, StreamStatus, UserId};
+use mm_core::types::{
+    ParticipantId, ParticipantRole, PauseReason, RoomId, StreamId, StreamStatus, UserId,
+};
 
 use models::{
     CaptionTrack, ContentCategory, ContentGate, CreatorBlock, CreatorFollow, CreatorProfile,
@@ -363,6 +365,10 @@ async fn run_pg_migrations_locked(
         (
             "V067_streamer_credits",
             include_str!("../migrations/V067__streamer_credits.sql"),
+        ),
+        (
+            "V068_stream_pause",
+            include_str!("../migrations/V068__stream_pause.sql"),
         ),
         (
             "V069_stream_metadata",
@@ -797,6 +803,26 @@ pub trait Database: Send + Sync + 'static {
     /// statement. `false` when it was not active — another end (the host, the sweep) got
     /// there first — so the caller can skip the once-only side effects of an end.
     async fn end_stream_if_active(&self, stream_id: &StreamId) -> Result<bool, MMError>;
+
+    /// Mark an active stream paused (V068), only where `status = 'active'` and no mark is
+    /// set yet. `true` when the mark was set by this call, `false` when the stream is not
+    /// active or is already paused (the first reason and time win).
+    async fn mark_stream_paused(
+        &self,
+        stream_id: &StreamId,
+        reason: PauseReason,
+        since: DateTime<Utc>,
+    ) -> Result<bool, MMError>;
+
+    /// Clear a stream's pause mark. Returns the `paused_since` that was cleared, or `None`
+    /// when the stream was not paused.
+    async fn clear_stream_pause(
+        &self,
+        stream_id: &StreamId,
+    ) -> Result<Option<DateTime<Utc>>, MMError>;
+
+    /// Active streams that carry a pause mark, oldest pause first.
+    async fn list_paused_streams(&self, limit: u32) -> Result<Vec<Stream>, MMError>;
 
     /// List streams in a room.
     async fn list_streams(&self, room_id: i64, limit: u32) -> Result<Vec<Stream>, MMError>;

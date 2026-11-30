@@ -60,6 +60,8 @@ fn stream() -> Stream {
         content_rating: "general".into(),
         rating_forced: false,
         discoverable: true,
+        paused_since: None,
+        pause_reason: None,
     }
 }
 

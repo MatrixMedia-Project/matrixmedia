@@ -81,6 +81,26 @@ pub enum StreamStatus {
     Ended,
 }
 
+/// Why a stream is paused (the `pause_reason` column, V068).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseReason {
+    /// The host paused it.
+    Host,
+    /// The publisher went away without ending the stream.
+    PublisherGone,
+}
+
+impl PauseReason {
+    /// The value stored in `mm_streams.pause_reason`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PauseReason::Host => "host",
+            PauseReason::PublisherGone => "publisher_gone",
+        }
+    }
+}
+
 /// The type of media in a stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

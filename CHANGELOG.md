@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Public discovery catalogue (V070).** One row per public, discoverable
+  stream/VOD/creator in `mm_public_catalogue`, written on stream publish,
+  recording-ready and creator onboarding, tombstoned on stream end; owners
+  unlist with the new `discoverable` stream switch. Foundation for search
+  and recommendation candidate generation.
 - **Matrix event namespace `dev.matrixmedia.*` (ADR-0011, phase A).** The
   custom event types move from `com.matrixmedia.*` / `com.steegler.matrixmedia.*`
   to `dev.matrixmedia.*` without breaking an app already in the stores:

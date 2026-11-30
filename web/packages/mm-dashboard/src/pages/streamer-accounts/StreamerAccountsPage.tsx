@@ -75,7 +75,8 @@ export function StreamerAccountsPage() {
       <div className="card">
         <div className="leases-head">
           <span className="leases-actions">
-            <button type="button" className="btn btn-primary btn-sm" onClick={() => { setAdding(true); setNewIdProblem(null); }}>
+            {/* Off until the list is known: a listed streamer must open with its own figures, never as a new account. */}
+            <button type="button" className="btn btn-primary btn-sm" disabled={accounts === null} onClick={() => { setAdding(true); setNewIdProblem(null); }}>
               Add account
             </button>
             <button type="button" className="btn btn-ghost btn-sm" onClick={() => { setNotice(null); void load(); }}>
@@ -160,6 +161,7 @@ export function StreamerAccountsPage() {
             setNotice(figuresUnread ? FIGURES_UNREAD : null);
             changed();
           }}
+          onMaybeRecorded={changed}
         />
       )}
       {settingsFor && (

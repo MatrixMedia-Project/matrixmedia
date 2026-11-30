@@ -14,6 +14,8 @@ interface Props {
   onClose: () => void;
   /** The entry is recorded; `figuresUnread` when the server could not price the account just after. */
   onRecorded: (figuresUnread: boolean) => void;
+  /** An earlier try from this dialog may have landed: the page reads the list (and open entries) again. */
+  onMaybeRecorded: () => void;
 }
 
 /** What stops the entry before any request, in words, or null. The same rules the server applies. */
@@ -25,16 +27,24 @@ function problemOf(kind: Kind, amount: number | null, note: string): string | nu
   return null;
 }
 
+/**
+ * The server answers `MM_REQUEST_ID_REUSED` only when this dialog's request id is already in the ledger: an earlier
+ * try landed (its answer was lost) and the figures were changed since. The money is recorded; another entry would
+ * move it twice.
+ */
+const EARLIER_TRY_RECORDED = 'An earlier try from this dialog was recorded, with different figures. '
+  + "Check the account's entries before making another entry.";
+
 /** Why the server said no, in words the operator can act on. */
 function refusalText(e: unknown): string {
-  if (e instanceof AdminApiError) {
-    if (e.code === 'MM_REQUEST_ID_REUSED') return `${e.message} Close this dialog and open it again to make a new entry.`;
-    return e.message;
-  }
+  if (e instanceof AdminApiError) return e.code === 'MM_REQUEST_ID_REUSED' ? EARLIER_TRY_RECORDED : e.message;
   return e instanceof Error ? e.message : 'the entry failed';
 }
 
-export function AccountEntryDialog({ userId, account, currency, onClose, onRecorded }: Props) {
+/** Shown instead of a projection when the account could not be priced: its balance is the ledger figure, or 0. */
+const BALANCE_UNKNOWN = 'unknown: reload to see it';
+
+export function AccountEntryDialog({ userId, account, currency, onClose, onRecorded, onMaybeRecorded }: Props) {
   // One id per dialog open: a retry after a lost answer records the entry once.
   const [requestId] = useState(() => newRequestId());
   const [kind, setKind] = useState<Kind>('deposit');
@@ -55,7 +65,9 @@ export function AccountEntryDialog({ userId, account, currency, onClose, onRecor
   }, [busy, onClose]);
 
   const amount = parseAmount(amountText);
-  const balanceAfter = amount === null ? '—' : formatMinor((account?.balance_minor ?? 0) + amount, currency);
+  const balanceAfter = account?.standing === 'unknown'
+    ? BALANCE_UNKNOWN
+    : amount === null ? '—' : formatMinor((account?.balance_minor ?? 0) + amount, currency);
 
   async function submit() {
     if (inFlight.current) return;
@@ -72,6 +84,7 @@ export function AccountEntryDialog({ userId, account, currency, onClose, onRecor
       onRecorded(answer.standing === 'unknown');
     } catch (e) {
       setError(refusalText(e));
+      if (e instanceof AdminApiError && e.code === 'MM_REQUEST_ID_REUSED') onMaybeRecorded();
     } finally {
       inFlight.current = false;
       setBusy(false);

@@ -345,6 +345,51 @@ describe('StreamerAccountsPage', () => {
     expect(m.postAccountEntry.mock.calls[0]?.[0]).toBe('@carol:example.org');
   });
 
+  it('says an earlier try was recorded when the request id was already used, and reads the list again', async () => {
+    m.getStreamerAccounts.mockResolvedValue([account()]);
+    m.postAccountEntry.mockRejectedValue(new api.AdminApiError(409, {
+      error: 'MM_REQUEST_ID_REUSED', message: 'this request id was already used for a different entry', retry_after_ms: null,
+    }));
+    render(<StreamerAccountsPage />);
+    const dialog = await openEntryDialog();
+    fillEntry(dialog, '12.50', 'bank transfer');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Submit' }));
+
+    const alert = await within(dialog).findByRole('alert');
+    expect(alert.textContent).toMatch(/An earlier try from this dialog was recorded, with different figures/);
+    expect(alert.textContent).toMatch(/Check the account's entries before making another entry/);
+    expect(alert.textContent).not.toMatch(/open it again/i);
+    await vi.waitFor(() => expect(m.getStreamerAccounts).toHaveBeenCalledTimes(2));
+    expect(screen.getByRole('dialog', { name: 'Deposit or adjust' })).toBeDefined();
+  });
+
+  it('keeps "Add account" off until the list has loaded', async () => {
+    m.getStreamerAccounts.mockReturnValue(new Promise(() => {}));
+    render(<StreamerAccountsPage />);
+    expect((screen.getByRole('button', { name: 'Add account' }) as HTMLButtonElement).disabled).toBe(true);
+    cleanup();
+
+    m.getStreamerAccounts.mockRejectedValue(new Error('HTTP 500'));
+    render(<StreamerAccountsPage />);
+    await screen.findByText('Could not load the accounts: HTTP 500');
+    expect((screen.getByRole('button', { name: 'Add account' }) as HTMLButtonElement).disabled).toBe(true);
+    cleanup();
+
+    m.getStreamerAccounts.mockResolvedValue([]);
+    render(<StreamerAccountsPage />);
+    await screen.findByText(/No streamer accounts yet/);
+    expect((screen.getByRole('button', { name: 'Add account' }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('shows no balance after for an account that could not be priced', async () => {
+    m.getStreamerAccounts.mockResolvedValue([account({ standing: 'unknown', balance_minor: 1500 })]);
+    render(<StreamerAccountsPage />);
+    const dialog = await openEntryDialog();
+    fillEntry(dialog, '10', 'bank transfer');
+    expect(within(dialog).queryByText('€25.00')).toBeNull();
+    expect(within(dialog).getByText('unknown: reload to see it')).toBeDefined();
+  });
+
   it('shows the load error', async () => {
     m.getStreamerAccounts.mockRejectedValue(new Error('HTTP 500'));
     render(<StreamerAccountsPage />);

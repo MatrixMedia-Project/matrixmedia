@@ -100,6 +100,7 @@ impl DiscoveryService {
                 followed: followed_ids.contains(ts.host_user_id.as_str()),
                 subscribed: subscribed_ids.contains(&ts.host_user_id),
                 new_creator: ts.trending_score == 0.0 && ts.viewer_count <= 5,
+                remote: ts.origin_server.is_some(),
             })
             .collect();
 

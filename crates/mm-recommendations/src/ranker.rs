@@ -21,6 +21,8 @@ pub struct Candidate {
     pub subscribed: bool,
     /// Creator is new (first streams / few followers): exploration-eligible.
     pub new_creator: bool,
+    /// Entry comes from a remote origin server (R5 trust caps apply).
+    pub remote: bool,
 }
 
 /// A ranking strategy. Implementations must be pure: same input, same
@@ -85,6 +87,8 @@ impl Ranker for ForYouV1 {
         let mut per_category: HashMap<String, usize> = HashMap::new();
         let category_cap = ((limit as f64) * 0.4).ceil() as usize;
         let mut deferred: Vec<Candidate> = Vec::new();
+        let remote_cap = limit.div_ceil(2);
+        let mut remote_n = 0usize;
 
         for (_, c) in scored {
             if out.len() >= limit {
@@ -99,6 +103,13 @@ impl Ranker for ForYouV1 {
             if creator_n >= 2 || category_n >= category_cap.max(1) {
                 deferred.push(c);
                 continue;
+            }
+            if c.remote && remote_n >= remote_cap {
+                deferred.push(c);
+                continue;
+            }
+            if c.remote {
+                remote_n += 1;
             }
             *per_creator.entry(c.host_user_id.clone()).or_insert(0) += 1;
             if let Some(s) = &c.category_slug {
@@ -168,6 +179,7 @@ mod tests {
             followed,
             subscribed: false,
             new_creator: false,
+            remote: false,
         }
     }
 

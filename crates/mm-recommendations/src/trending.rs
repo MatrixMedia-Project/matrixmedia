@@ -24,6 +24,10 @@ pub struct TrendingStream {
     pub host_user_id: String,
     pub viewer_count: i32,
     pub trending_score: f64,
+    /// Origin server for catalogue-sourced (remote) entries (R5);
+    /// `None` for local interaction-scored streams.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_server: Option<String>,
 }
 
 /// Rule-based trending engine with moka-backed caching.
@@ -103,6 +107,7 @@ impl TrendingEngine {
                 host_user_id: row.host_user_id.clone().unwrap_or_default(),
                 viewer_count: row.participant_count.unwrap_or(0),
                 trending_score: score,
+                origin_server: None,
             });
         }
 
@@ -112,9 +117,9 @@ impl TrendingEngine {
         // candidate, even with zero interactions in the window —
         // otherwise a quiet server's live streams are invisible
         // everywhere. They sort below interacted streams (score 0).
-        let catalogue_live: Vec<(String, Option<String>, Option<String>, i32)> =
+        let catalogue_live: Vec<(String, Option<String>, Option<String>, i32, String)> =
             sqlx::query_as(
-                "SELECT resource_id, title, host_user_id, viewer_count
+                "SELECT resource_id, title, host_user_id, viewer_count, origin_server
                  FROM mm_public_catalogue
                  WHERE kind = 'live' AND status = 'live'",
             )
@@ -124,14 +129,17 @@ impl TrendingEngine {
         {
             let seen: std::collections::HashSet<String> =
                 results.iter().map(|r| r.stream_id.clone()).collect();
-            for (id, title, host, viewers) in catalogue_live {
+            for (id, title, host, viewers, origin) in catalogue_live {
                 if !seen.contains(id.as_str()) {
                     results.push(TrendingStream {
                         stream_id: id,
                         title,
                         host_user_id: host.unwrap_or_default(),
-                        viewer_count: viewers,
+                        // Trust cap (R5): an origin cannot buy rank
+                        // with inflated self-reported viewer counts.
+                        viewer_count: viewers.min(100),
                         trending_score: 0.0,
+                        origin_server: Some(origin),
                     });
                 }
             }
@@ -261,6 +269,7 @@ mod tests {
             host_user_id: "@alice:example.com".to_string(),
             viewer_count: 42,
             trending_score: 85.5,
+            origin_server: None,
         };
         let json = serde_json::to_string(&ts).unwrap();
         assert!(json.contains("s_abc123"));
@@ -283,6 +292,7 @@ mod sort_tests {
             host_user_id: String::new(),
             viewer_count: 0,
             trending_score: score,
+            origin_server: None,
         }
     }
 

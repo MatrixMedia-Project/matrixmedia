@@ -229,6 +229,22 @@ pub const V067_STREAMER_CREDITS: &str = r#"
 ALTER TABLE mm_streams ADD COLUMN relays_stopped_at TEXT;
 "#;
 
+/// Discovery metadata (V069 parity for SQLite): category/tags/language/
+/// rating columns on streams and recordings. Tags are a JSON array in
+/// TEXT here; Postgres uses TEXT[].
+pub const V069_STREAM_METADATA: &str = r#"
+ALTER TABLE mm_streams ADD COLUMN category_id TEXT;
+ALTER TABLE mm_streams ADD COLUMN tags TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE mm_streams ADD COLUMN language TEXT;
+ALTER TABLE mm_streams ADD COLUMN content_rating TEXT NOT NULL DEFAULT 'general';
+ALTER TABLE mm_streams ADD COLUMN rating_forced INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE mm_recordings ADD COLUMN category_id TEXT;
+ALTER TABLE mm_recordings ADD COLUMN tags TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE mm_recordings ADD COLUMN language TEXT;
+ALTER TABLE mm_recordings ADD COLUMN content_rating TEXT NOT NULL DEFAULT 'general';
+ALTER TABLE mm_recordings ADD COLUMN rating_forced INTEGER NOT NULL DEFAULT 0;
+"#;
+
 pub fn all_migrations() -> Vec<(&'static str, &'static str)> {
     vec![
         ("V001_initial", V001_INITIAL),
@@ -244,5 +260,6 @@ pub fn all_migrations() -> Vec<(&'static str, &'static str)> {
         ("V064_room_marker", V064_ROOM_MARKER),
         ("V066_media_path", V066_MEDIA_PATH),
         ("V067_streamer_credits", V067_STREAMER_CREDITS),
+        ("V069_stream_metadata", V069_STREAM_METADATA),
     ]
 }

@@ -99,6 +99,41 @@ pub struct Stream {
     /// for rows from a database without the column.
     #[serde(default)]
     pub relays_stopped_at: Option<DateTime<Utc>>,
+    /// Discovery category (V069). `None` = uncategorised.
+    #[serde(default)]
+    pub category_id: Option<uuid::Uuid>,
+    /// Discovery tags (V069), normalised lowercase, at most 5.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// BCP-47 language tag (V069).
+    #[serde(default)]
+    pub language: Option<String>,
+    /// Content rating (V069): `"general"` or `"mature"`.
+    #[serde(default = "default_content_rating")]
+    pub content_rating: String,
+    /// A moderator forced the rating (V069); the creator cannot change it.
+    #[serde(default)]
+    pub rating_forced: bool,
+}
+
+fn default_content_rating() -> String {
+    "general".to_string()
+}
+
+/// Normalise discovery tags: trim, lowercase, drop empties and
+/// duplicates, cap at 5 (categories-tags spec).
+pub fn normalise_tags(tags: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for tag in tags {
+        let t = tag.trim().to_lowercase();
+        if !t.is_empty() && !out.contains(&t) {
+            out.push(t);
+        }
+        if out.len() >= 5 {
+            break;
+        }
+    }
+    out
 }
 
 fn default_media_path() -> String {
@@ -150,6 +185,21 @@ impl Stream {
                 .unwrap_or(None)
                 .as_deref()
                 .map(parse_datetime),
+            category_id: row
+                .try_get::<Option<String>, _>("category_id")
+                .unwrap_or(None)
+                .and_then(|s| uuid::Uuid::parse_str(&s).ok()),
+            tags: row
+                .try_get::<String, _>("tags")
+                .ok()
+                .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+                .unwrap_or_default(),
+            language: row.try_get("language").unwrap_or(None),
+            content_rating: row
+                .try_get("content_rating")
+                .unwrap_or(None)
+                .unwrap_or_else(default_content_rating),
+            rating_forced: row.try_get::<i64, _>("rating_forced").unwrap_or(0) != 0,
         })
     }
 
@@ -187,6 +237,14 @@ impl Stream {
                 .unwrap_or(None)
                 .unwrap_or_else(default_media_path),
             relays_stopped_at: row.try_get("relays_stopped_at").unwrap_or(None),
+            category_id: row.try_get("category_id").unwrap_or(None),
+            tags: row.try_get("tags").unwrap_or_default(),
+            language: row.try_get("language").unwrap_or(None),
+            content_rating: row
+                .try_get("content_rating")
+                .unwrap_or(None)
+                .unwrap_or_else(default_content_rating),
+            rating_forced: row.try_get("rating_forced").unwrap_or(false),
         })
     }
 }
@@ -808,6 +866,12 @@ pub struct ContentCategory {
     pub description: Option<String>,
     pub icon_url: Option<String>,
     pub display_order: i32,
+    /// Stable slug so servers can match categories (V069).
+    #[serde(default)]
+    pub slug: Option<String>,
+    /// Optional external taxonomy id (V069).
+    #[serde(default)]
+    pub external_id: Option<String>,
 }
 
 #[cfg(test)]

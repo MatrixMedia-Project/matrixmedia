@@ -104,16 +104,16 @@ async fn a_partially_migrated_database_is_not_adopted_and_heals() {
     all_files.sort();
     let newest_file = all_files.last().expect("at least one migration").clone();
     assert!(
-        newest_file.starts_with("V067__"),
-        "this test's probe below is hard-coded to V067's artifact \
-         (mm_account_rooms); the newest migration on disk is now \
+        newest_file.starts_with("V069__"),
+        "this test's probe below is hard-coded to V069's artifact \
+         (mm_stream_metadata_migrated); the newest migration on disk is now \
          {newest_file} — update the probe alongside it"
     );
 
     let newest: Option<String> =
-        sqlx::query_scalar("SELECT to_regclass('public.mm_account_rooms')::text")
+        sqlx::query_scalar("SELECT to_regclass('public.mm_stream_metadata_migrated')::text")
             .fetch_one(&pool)
             .await
             .expect("probe newest");
-    assert!(newest.is_some(), "V067 was skipped: {newest:?}");
+    assert!(newest.is_some(), "V069 was skipped: {newest:?}");
 }

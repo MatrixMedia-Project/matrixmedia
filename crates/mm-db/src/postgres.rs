@@ -479,6 +479,93 @@ impl Database for PgDatabase {
         Ok(())
     }
 
+    async fn update_stream_metadata(
+        &self,
+        stream_id: &StreamId,
+        category_id: Option<uuid::Uuid>,
+        tags: Vec<String>,
+        language: Option<String>,
+        content_rating: Option<String>,
+    ) -> Result<(), MMError> {
+        if let Some(rating) = &content_rating {
+            let updated = sqlx::query(
+                "UPDATE mm_streams
+                 SET category_id = $1, tags = $2, language = $3, content_rating = $4
+                 WHERE id = $5 AND rating_forced = FALSE",
+            )
+            .bind(category_id)
+            .bind(&tags)
+            .bind(&language)
+            .bind(rating)
+            .bind(&stream_id.0)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+            if updated.rows_affected() == 0 {
+                // Either the stream is missing, or its rating is forced.
+                let exists: Option<(bool,)> =
+                    sqlx::query_as("SELECT rating_forced FROM mm_streams WHERE id = $1")
+                        .bind(&stream_id.0)
+                        .fetch_optional(&self.pool)
+                        .await
+                        .map_err(db_err)?;
+                return match exists {
+                    Some((true,)) => Err(MMError::api(
+                        mm_core::error::ErrorCode::Forbidden,
+                        "content rating is forced by a moderator",
+                    )),
+                    Some((false,)) => Ok(()),
+                    None => Err(MMError::api(
+                        mm_core::error::ErrorCode::NotFound,
+                        "stream not found",
+                    )),
+                };
+            }
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE mm_streams SET category_id = $1, tags = $2, language = $3 WHERE id = $4",
+        )
+        .bind(category_id)
+        .bind(&tags)
+        .bind(&language)
+        .bind(&stream_id.0)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn force_stream_rating(
+        &self,
+        stream_id: &StreamId,
+        content_rating: &str,
+    ) -> Result<(), MMError> {
+        sqlx::query(
+            "UPDATE mm_streams SET content_rating = $1, rating_forced = TRUE WHERE id = $2",
+        )
+        .bind(content_rating)
+        .bind(&stream_id.0)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn update_stream_title(
+        &self,
+        stream_id: &StreamId,
+        title: Option<&str>,
+    ) -> Result<(), MMError> {
+        sqlx::query("UPDATE mm_streams SET title = $1 WHERE id = $2")
+            .bind(title)
+            .bind(&stream_id.0)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
+
     async fn list_streams(&self, room_id: i64, limit: u32) -> Result<Vec<Stream>, MMError> {
         let rows = sqlx::query(
             "SELECT * FROM mm_streams WHERE room_id = $1 ORDER BY started_at DESC LIMIT $2",
@@ -2148,7 +2235,7 @@ impl Database for PgDatabase {
 
     async fn get_categories(&self) -> Result<Vec<ContentCategory>, MMError> {
         sqlx::query_as::<_, ContentCategory>(
-            "SELECT id, name, description, icon_url, display_order
+            "SELECT id, name, description, icon_url, display_order, slug, external_id
              FROM mm_content_categories
              ORDER BY display_order ASC",
         )

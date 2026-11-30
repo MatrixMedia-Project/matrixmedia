@@ -455,6 +455,94 @@ impl Database for SqliteDatabase {
         Ok(())
     }
 
+    async fn update_stream_metadata(
+        &self,
+        stream_id: &StreamId,
+        category_id: Option<uuid::Uuid>,
+        tags: Vec<String>,
+        language: Option<String>,
+        content_rating: Option<String>,
+    ) -> Result<(), MMError> {
+        let tags_json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_string());
+        let category = category_id.map(|u| u.to_string());
+        if let Some(rating) = &content_rating {
+            let updated = sqlx::query(
+                "UPDATE mm_streams
+                 SET category_id = ?1, tags = ?2, language = ?3, content_rating = ?4
+                 WHERE id = ?5 AND rating_forced = 0",
+            )
+            .bind(&category)
+            .bind(&tags_json)
+            .bind(&language)
+            .bind(rating)
+            .bind(&stream_id.0)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+            if updated.rows_affected() == 0 {
+                let exists: Option<(i64,)> =
+                    sqlx::query_as("SELECT rating_forced FROM mm_streams WHERE id = ?1")
+                        .bind(&stream_id.0)
+                        .fetch_optional(&self.pool)
+                        .await
+                        .map_err(db_err)?;
+                return match exists {
+                    Some((1,)) => Err(MMError::api(
+                        mm_core::error::ErrorCode::Forbidden,
+                        "content rating is forced by a moderator",
+                    )),
+                    Some(_) => Ok(()),
+                    None => Err(MMError::api(
+                        mm_core::error::ErrorCode::NotFound,
+                        "stream not found",
+                    )),
+                };
+            }
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE mm_streams SET category_id = ?1, tags = ?2, language = ?3 WHERE id = ?4",
+        )
+        .bind(&category)
+        .bind(&tags_json)
+        .bind(&language)
+        .bind(&stream_id.0)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn force_stream_rating(
+        &self,
+        stream_id: &StreamId,
+        content_rating: &str,
+    ) -> Result<(), MMError> {
+        sqlx::query(
+            "UPDATE mm_streams SET content_rating = ?1, rating_forced = 1 WHERE id = ?2",
+        )
+        .bind(content_rating)
+        .bind(&stream_id.0)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn update_stream_title(
+        &self,
+        stream_id: &StreamId,
+        title: Option<&str>,
+    ) -> Result<(), MMError> {
+        sqlx::query("UPDATE mm_streams SET title = ?1 WHERE id = ?2")
+            .bind(title)
+            .bind(&stream_id.0)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
+
     async fn end_stream_if_active(&self, stream_id: &StreamId) -> Result<bool, MMError> {
         let now = Utc::now().to_rfc3339();
         let result = sqlx::query(

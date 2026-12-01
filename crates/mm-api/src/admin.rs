@@ -40,6 +40,10 @@ pub fn routes(state: SharedState) -> Router {
         .route("/donations/{id}/status", put(admin_update_donation_status))
         .route("/lightning-stats", get(admin_lightning_stats))
         .route("/subscriptions", get(admin_list_subscriptions))
+        .route(
+            "/subscription-reconcile",
+            get(admin_list_reconcile_runs).post(admin_run_reconcile),
+        )
         .route("/content-gates", get(admin_list_content_gates))
         .route("/content-gates/{id}", delete(admin_remove_content_gate))
         .route("/creators", get(admin_list_creators))
@@ -752,6 +756,24 @@ async fn admin_lightning_stats(
 pub struct SubscriptionListQuery {
     pub status: Option<String>,
     pub limit: Option<i64>,
+}
+
+async fn admin_list_reconcile_runs(
+    auth: AdminAuth,
+    State(state): State<SharedState>,
+    Query(q): Query<SubscriptionListQuery>,
+) -> Result<Json<Value>, ApiError> {
+    auth.require_admin()?;
+    crate::subs_reconcile::latest_runs(&state, q.limit.unwrap_or(14)).await.map(Json)
+}
+
+async fn admin_run_reconcile(
+    auth: AdminAuth,
+    State(state): State<SharedState>,
+) -> Result<Json<Value>, ApiError> {
+    auth.require_admin()?;
+    let run = crate::subs_reconcile::run_once(&state).await?;
+    Ok(Json(json!({ "run_id": run })))
 }
 
 async fn admin_list_subscriptions(

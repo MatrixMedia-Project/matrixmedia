@@ -1,0 +1,294 @@
+//! Subscription reconcile (Twitch P0 #4, TWITCH-72).
+//!
+//! Compares every Stripe-keyed local subscription against Stripe itself
+//! (status, period end, price) and records the run in
+//! `mm_subscription_reconcile_runs`. Runs daily from server startup and on
+//! demand from the admin API. Stripe stays the source of truth for money;
+//! this job only *reports* drift — the webhook handlers do the syncing.
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::error::ApiError;
+use crate::state::SharedState;
+use mm_core::error::{ErrorCode, MMError};
+
+const MAX_CHECKED_PER_RUN: i64 = 500;
+
+#[derive(Debug, PartialEq)]
+pub struct Mismatch {
+    pub subscription_id: Uuid,
+    pub stripe_subscription_id: String,
+    pub field: &'static str,
+    pub local: String,
+    pub stripe: String,
+}
+
+fn map_status(status: stripe::SubscriptionStatus) -> &'static str {
+    use stripe::SubscriptionStatus::*;
+    match status {
+        Active => "active",
+        PastDue => "past_due",
+        Canceled => "cancelled",
+        Incomplete | IncompleteExpired => "incomplete",
+        _ => "expired",
+    }
+}
+
+/// Pure comparison, unit-tested: local row vs the Stripe subscription.
+pub fn compare(
+    subscription_id: Uuid,
+    local_status: &str,
+    local_period_end: chrono::DateTime<chrono::Utc>,
+    local_price_id: Option<&str>,
+    stripe_sub: &stripe::Subscription,
+) -> Vec<Mismatch> {
+    let stripe_id = stripe_sub.id.as_str().to_owned();
+    let mut out = Vec::new();
+    let stripe_status = map_status(stripe_sub.status);
+    // A locally-cancelled row is the end state; Stripe agreeing or having
+    // moved on is not drift.
+    if local_status != "cancelled" && stripe_status != local_status {
+        out.push(Mismatch {
+            subscription_id,
+            stripe_subscription_id: stripe_id.clone(),
+            field: "status",
+            local: local_status.to_string(),
+            stripe: stripe_status.to_string(),
+        });
+    }
+    let stripe_end = stripe_sub.current_period_end;
+    if (local_period_end.timestamp() - stripe_end).abs() > 60 {
+        out.push(Mismatch {
+            subscription_id,
+            stripe_subscription_id: stripe_id.clone(),
+            field: "current_period_end",
+            local: local_period_end.to_rfc3339(),
+            stripe: chrono::DateTime::from_timestamp(stripe_end, 0)
+                .map(|d| d.to_rfc3339())
+                .unwrap_or_default(),
+        });
+    }
+    let stripe_price = stripe_sub
+        .items
+        .data
+        .first()
+        .and_then(|i| i.price.as_ref())
+        .map(|p| p.id.as_str().to_owned());
+    if let (Some(local), Some(stripe)) = (local_price_id, stripe_price.as_deref())
+        && local != stripe
+    {
+        out.push(Mismatch {
+            subscription_id,
+            stripe_subscription_id: stripe_id,
+            field: "price",
+            local: local.to_string(),
+            stripe: stripe.to_string(),
+        });
+    }
+    out
+}
+
+#[derive(sqlx::FromRow)]
+struct LocalSub {
+    id: Uuid,
+    status: String,
+    current_period_end: chrono::DateTime<chrono::Utc>,
+    stripe_subscription_id: String,
+    stripe_price_id: Option<String>,
+}
+
+/// One reconcile pass. Returns the run id. Without a Stripe client the
+/// run is recorded as skipped (checked=0, error set) so the dashboard
+/// shows why there is nothing to compare.
+pub async fn run_once(state: &SharedState) -> Result<Uuid, ApiError> {
+    let pool = crate::guards::pg_pool(state)?.clone();
+    let run_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO mm_subscription_reconcile_runs (id) VALUES ($1)")
+        .bind(run_id)
+        .execute(&pool)
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?;
+
+    let result = run_inner(state, &pool).await;
+    let (checked, mismatches, error) = match result {
+        Ok((checked, mismatches)) => (checked, mismatches, None),
+        Err(e) => (0, Vec::new(), Some(e.to_string())),
+    };
+    let mismatches_json: Vec<Value> = mismatches
+        .iter()
+        .map(|m| {
+            json!({
+                "subscription_id": m.subscription_id,
+                "stripe_subscription_id": m.stripe_subscription_id,
+                "field": m.field,
+                "local": m.local,
+                "stripe": m.stripe,
+            })
+        })
+        .collect();
+    sqlx::query(
+        "UPDATE mm_subscription_reconcile_runs
+         SET finished_at = now(), checked = $2, mismatches = $3, error = $4
+         WHERE id = $1",
+    )
+    .bind(run_id)
+    .bind(checked as i32)
+    .bind(serde_json::Value::Array(mismatches_json))
+    .bind(error.as_deref())
+    .execute(&pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
+    Ok(run_id)
+}
+
+async fn run_inner(
+    state: &SharedState,
+    pool: &PgPool,
+) -> Result<(usize, Vec<Mismatch>), MMError> {
+    let Some(client) = &state.stripe_client else {
+        return Err(MMError::api(
+            ErrorCode::MonetizationDisabled,
+            "no Stripe client configured; reconcile skipped",
+        ));
+    };
+    let rows = sqlx::query_as::<_, LocalSub>(
+        "SELECT s.id, s.status, s.current_period_end, s.stripe_subscription_id,
+                t.stripe_price_id
+         FROM mm_subscriptions s
+         JOIN mm_subscription_tiers t ON t.id = s.tier_id
+         WHERE s.stripe_subscription_id LIKE 'sub_%'
+           AND s.status IN ('active', 'past_due', 'incomplete')
+         ORDER BY s.updated_at
+         LIMIT $1",
+    )
+    .bind(MAX_CHECKED_PER_RUN)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
+
+    let mut mismatches = Vec::new();
+    for row in &rows {
+        let sid: stripe::SubscriptionId = row
+            .stripe_subscription_id
+            .parse()
+            .map_err(|_| MMError::Stripe("bad subscription id".into()))?;
+        match stripe::Subscription::retrieve(client, &sid, &[]).await {
+            Ok(stripe_sub) => mismatches.extend(compare(
+                row.id,
+                &row.status,
+                row.current_period_end,
+                row.stripe_price_id.as_deref(),
+                &stripe_sub,
+            )),
+            Err(e) => mismatches.push(Mismatch {
+                subscription_id: row.id,
+                stripe_subscription_id: row.stripe_subscription_id.clone(),
+                field: "retrieve",
+                local: row.status.clone(),
+                stripe: e.to_string(),
+            }),
+        }
+    }
+    Ok((rows.len(), mismatches))
+}
+
+/// Daily loop (first pass a minute after boot), spawned from startup.
+pub fn spawn(state: SharedState) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(24 * 3600));
+        tick.tick().await;
+        loop {
+            match run_once(&state).await {
+                Ok(run) => tracing::info!(run = %run, "subscription reconcile finished"),
+                Err(e) => tracing::warn!(error = %e.0, "subscription reconcile failed"),
+            }
+            tick.tick().await;
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stripe_sub(status: stripe::SubscriptionStatus, period_end: i64, price: &str) -> stripe::Subscription {
+        let item: stripe::SubscriptionItem = serde_json::from_value(serde_json::json!({
+            "id": "si_1",
+            "object": "subscription_item",
+            "created": 1700000000,
+            "current_period_start": 1700000000,
+            "current_period_end": period_end,
+            "price": { "id": price, "object": "price", "active": true, "currency": "usd", "livemode": false, "type": "recurring", "unit_amount": 500 },
+            "quantity": 1,
+            "subscription": "sub_1",
+            "tax_rates": []
+        }))
+        .expect("item fixture");
+        let mut sub: stripe::Subscription = serde_json::from_value(serde_json::json!({
+            "id": "sub_1",
+            "object": "subscription",
+            "automatic_tax": { "enabled": false, "liability": null, "status": null },
+            "billing_cycle_anchor": 1700000000,
+            "cancel_at_period_end": false,
+            "canceled_at": null,
+            "created": 1700000000,
+            "currency": "usd",
+            "current_period_start": 1700000000,
+            "current_period_end": period_end,
+            "customer": "cus_1",
+            "items": { "object": "list", "data": [], "has_more": false, "url": "/v1/subscription_items" },
+            "livemode": false,
+            "metadata": {},
+            "start_date": 1700000000,
+            "status": "active"
+        }))
+        .expect("sub fixture");
+        sub.status = status;
+        sub.current_period_end = period_end;
+        sub.items.data = vec![item];
+        sub
+    }
+
+    #[test]
+    fn compare_flags_status_period_and_price() {
+        let id = Uuid::new_v4();
+        let end = chrono::DateTime::from_timestamp(1700000000 + 86400, 0).unwrap();
+        let sub = stripe_sub(stripe::SubscriptionStatus::PastDue, 1700000000 + 90000, "price_new");
+        let out = compare(id, "active", end, Some("price_old"), &sub);
+        let fields: Vec<&str> = out.iter().map(|m| m.field).collect();
+        assert_eq!(fields, vec!["status", "current_period_end", "price"]);
+        let clean = compare(id, "past_due", chrono::DateTime::from_timestamp(1700000000 + 90000, 0).unwrap(), Some("price_new"), &sub);
+        assert!(clean.is_empty(), "matching rows produce no drift: {clean:?}");
+    }
+}
+
+pub async fn latest_runs(state: &SharedState, limit: i64) -> Result<Value, ApiError> {
+    let pool = crate::guards::pg_pool(state)?.clone();
+    let rows = sqlx::query(
+        "SELECT id, started_at, finished_at, checked, mismatches, error
+         FROM mm_subscription_reconcile_runs ORDER BY started_at DESC LIMIT $1",
+    )
+    .bind(limit.clamp(1, 100))
+    .fetch_all(&pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
+    use sqlx::Row;
+    let runs: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            json!({
+                "id": r.try_get::<Uuid, _>("id").map(|u| u.to_string()).unwrap_or_default(),
+                "started_at": r.try_get::<chrono::DateTime<chrono::Utc>, _>("started_at").map(|d| d.to_rfc3339()).unwrap_or_default(),
+                "finished_at": r.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("finished_at").ok().flatten().map(|d| d.to_rfc3339()),
+                "checked": r.try_get::<i32, _>("checked").unwrap_or(0),
+                "mismatches": r.try_get::<Value, _>("mismatches").unwrap_or(json!([])),
+                "error": r.try_get::<Option<String>, _>("error").ok().flatten(),
+            })
+        })
+        .collect();
+    Ok(json!({ "runs": runs }))
+}

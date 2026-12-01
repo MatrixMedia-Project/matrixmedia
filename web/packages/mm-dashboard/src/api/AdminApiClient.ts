@@ -296,6 +296,36 @@ export async function getSubscriptions(
 }
 
 // ---------------------------------------------------------------------------
+// Subscription reconcile (TWITCH-72)
+// ---------------------------------------------------------------------------
+
+export interface ReconcileMismatch {
+  subscription_id: string;
+  stripe_subscription_id: string;
+  field: string;
+  local: string;
+  stripe: string;
+}
+
+export interface ReconcileRun {
+  id: string;
+  started_at: string;
+  finished_at: string | null;
+  checked: number;
+  mismatches: ReconcileMismatch[];
+  error: string | null;
+}
+
+export async function getReconcileRuns(limit = 14): Promise<ReconcileRun[]> {
+  const data = await request<{ runs: ReconcileRun[] }>(`/subscription-reconcile?limit=${limit}`);
+  return data.runs;
+}
+
+export function runReconcile(): Promise<{ run_id: string }> {
+  return request('/subscription-reconcile', { method: 'POST' });
+}
+
+// ---------------------------------------------------------------------------
 // Content gate admin methods (Phase 7c)
 // ---------------------------------------------------------------------------
 

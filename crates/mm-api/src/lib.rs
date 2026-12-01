@@ -44,6 +44,7 @@ pub mod readyz;
 pub mod monetization;
 pub mod overlay;
 pub mod badges;
+pub mod subs_reconcile;
 pub mod caption_tracker;
 pub mod mp4_tracker;
 pub mod openapi;

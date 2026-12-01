@@ -404,6 +404,10 @@ async fn run_pg_migrations_locked(
             "V076_subscription_ga",
             include_str!("../migrations/V076__subscription_ga.sql"),
         ),
+        (
+            "V077_reconcile_runs",
+            include_str!("../migrations/V077__reconcile_runs.sql"),
+        ),
     ];
 
     // ── Apply-once bookkeeping ───────────────────────────────────────────────
@@ -456,16 +460,16 @@ async fn run_pg_migrations_locked(
         // DDL), each is recorded as it goes, and the database heals itself — which is what
         // the old always-rerun runner did well and this must not lose.
         //
-        // UPDATE THIS PROBE when adding a migration past V076. (V076's LAST
-        // statement creates the mm_subscriptions_ga_migrated marker table;
-        // the table did not exist before V076, so its presence alone proves
+        // UPDATE THIS PROBE when adding a migration past V077. (V077's LAST
+        // statement creates the mm_reconcile_migrated marker table;
+        // the table did not exist before V077, so its presence alone proves
         // the migration ran to completion.)
         //
         let fully_migrated: Option<String> = sqlx::query_scalar(
             "SELECT tablename::text
                FROM pg_tables
               WHERE schemaname = 'public'
-                AND tablename  = 'mm_subscriptions_ga_migrated'",
+                AND tablename  = 'mm_reconcile_migrated'",
         )
         .fetch_optional(pool)
         .await

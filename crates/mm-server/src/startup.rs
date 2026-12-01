@@ -516,6 +516,12 @@ pub async fn run(
         }
     }
 
+    // Subscription reconcile (TWITCH-72): daily Stripe-vs-DB comparison,
+    // recorded for the operator report. Runs only make sense with a pool.
+    if shared_state.pg_pool.is_some() {
+        mm_api::subs_reconcile::spawn(shared_state.clone());
+    }
+
     // Re-attach MP4 transcode pollers to rows orphaned by a restart
     // (one-shot sweep; see mm_api::mp4_tracker).
     // Recordings live on the origin, so the tracker polls the origin.

@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import type { SubscriptionInfo, SubscriptionStatus } from '../types';
-import { getSubscriptions } from '../api/AdminApiClient';
+import { getSubscriptions, getReconcileRuns, runReconcile, type ReconcileRun } from '../api/AdminApiClient';
 import { SandboxBadge } from '../components/SandboxBadge';
 import { PageHeader } from '../components/PageHeader';
 import { DataTable } from '../components/studio/DataTable';
@@ -37,6 +37,8 @@ export function Subscriptions() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [reconcileRuns, setReconcileRuns] = useState<ReconcileRun[]>([]);
+  const [reconciling, setReconciling] = useState(false);
 
   const fetchData = useCallback(async () => {
     try {
@@ -49,6 +51,30 @@ export function Subscriptions() {
       setLoading(false);
     }
   }, [statusFilter]);
+
+  const fetchReconcile = useCallback(async () => {
+    try {
+      setReconcileRuns(await getReconcileRuns());
+    } catch {
+      // The report is secondary to the table; a failure stays silent.
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchReconcile();
+  }, [fetchReconcile]);
+
+  async function onRunReconcile() {
+    setReconciling(true);
+    try {
+      await runReconcile();
+      await fetchReconcile();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Reconcile failed');
+    } finally {
+      setReconciling(false);
+    }
+  }
 
   // Pause auto-refresh when the tab is hidden (Page Visibility API)
   const visibleRef = useRef(true);
@@ -205,6 +231,33 @@ export function Subscriptions() {
           emptyTitle="No subscriptions"
         >
           {tableRows}
+        </DataTable>
+      )}
+
+      <h2>Stripe reconcile</h2>
+      <p className="cc-sub">
+        Daily comparison of local subscriptions against Stripe. A clean run checks
+        subscriptions and finds no drift.
+      </p>
+      <button className="btn btn-sm" onClick={() => void onRunReconcile()} disabled={reconciling}>
+        {reconciling ? 'Running…' : 'Run reconcile now'}
+      </button>
+      {reconcileRuns.length === 0 ? (
+        <p className="cc-sub">No reconcile runs yet.</p>
+      ) : (
+        <DataTable columns={['Started', 'Checked', 'Mismatches', 'Error']} emptyTitle="No reconcile runs">
+          {reconcileRuns.map((r) => (
+            <tr key={r.id}>
+              <td>{formatTimestamp(r.started_at)}</td>
+              <td>{r.checked}</td>
+              <td>
+                {r.mismatches.length === 0
+                  ? '—'
+                  : r.mismatches.map((m) => `${m.field}: local ${m.local} vs stripe ${m.stripe}`).join('; ')}
+              </td>
+              <td>{r.error ?? '—'}</td>
+            </tr>
+          ))}
         </DataTable>
       )}
     </div>

@@ -141,8 +141,9 @@ pub async fn resolve_with_pool(
 ) -> TierPermissions {
     // 1. Highest active subscription in this room (room-scoped first; fall back
     //    to the creator-wide ladder when the subscription is not room-scoped).
-    //    `current_period_end > now()` and `status = 'active'` mirror the
-    //    EntitlementService contract.
+    //    The status/period predicate mirrors the EntitlementService contract
+    //    exactly, including the past_due grace (TWITCH-70): keep the two in
+    //    lockstep or the gate and the entitlement check will disagree.
     let active: Option<serde_json::Value> = sqlx::query_scalar(
         "SELECT t.permissions
            FROM mm_subscriptions s
@@ -150,14 +151,16 @@ pub async fn resolve_with_pool(
           WHERE s.subscriber_user_id = $1
             AND s.creator_user_id = $2
             AND COALESCE(s.room_id, '') IN ($3, '')
-            AND s.status = 'active'
-            AND s.current_period_end > now()
+            AND ((s.status = 'active' AND s.current_period_end > now())
+              OR (s.status = 'past_due'
+                  AND s.current_period_end + ($4 || ' days')::interval > now()))
           ORDER BY (COALESCE(s.room_id, '') = $3) DESC, t.tier_level DESC
           LIMIT 1",
     )
     .bind(subscriber_user_id)
     .bind(creator_user_id)
     .bind(room_id)
+    .bind(mm_payment::entitlement::PAST_DUE_GRACE_DAYS.to_string())
     .fetch_optional(pool)
     .await
     .ok()

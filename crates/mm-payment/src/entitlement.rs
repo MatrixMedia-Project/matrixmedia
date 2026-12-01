@@ -182,8 +182,15 @@ impl EntitlementService {
 
 /// Raw PG query for entitlement lookup.
 ///
+/// The grace a failed renewal gets (TWITCH-70): a `past_due` subscription
+/// keeps access until its period end plus this many days, while Stripe
+/// retries the card. Fixed rather than a setting: it is part of the
+/// entitlement contract every consumer (gates, badges) must agree on.
+pub const PAST_DUE_GRACE_DAYS: i32 = 3;
+
 /// Joins `mm_subscriptions` with `mm_subscription_tiers` to find an active
-/// subscription that hasn't expired yet.
+/// subscription that hasn't expired yet. `past_due` counts until period
+/// end + [`PAST_DUE_GRACE_DAYS`]; every other non-active status is out.
 async fn query_entitlement(
     pg: &PgPool,
     user_id: &str,
@@ -195,13 +202,15 @@ async fn query_entitlement(
          JOIN mm_subscription_tiers t ON t.id = s.tier_id
          WHERE s.subscriber_user_id = $1
            AND s.creator_user_id = $2
-           AND s.status = 'active'
-           AND s.current_period_end > now()
+           AND ((s.status = 'active' AND s.current_period_end > now())
+             OR (s.status = 'past_due'
+                 AND s.current_period_end + ($3 || ' days')::interval > now()))
          ORDER BY t.tier_level DESC
          LIMIT 1",
     )
     .bind(user_id)
     .bind(creator_user_id)
+    .bind(PAST_DUE_GRACE_DAYS.to_string())
     .fetch_optional(pg)
     .await?;
 

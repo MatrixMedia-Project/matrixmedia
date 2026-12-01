@@ -944,6 +944,19 @@ pub async fn stripe_webhook(
         stripe::EventType::CustomerSubscriptionDeleted => {
             handle_subscription_deleted(&state, &event).await
         }
+        stripe::EventType::CustomerSubscriptionUpdated => {
+            handle_subscription_updated(&state, &event).await
+        }
+        stripe::EventType::InvoicePaymentFailed => {
+            handle_invoice_payment_failed(&state, &event).await
+        }
+        stripe::EventType::InvoicePaid => handle_invoice_paid(&state, &event).await,
+        stripe::EventType::ChargeDisputeCreated => {
+            handle_charge_revoked(&state, &event, "dispute").await
+        }
+        stripe::EventType::ChargeRefunded => {
+            handle_charge_revoked(&state, &event, "refund").await
+        }
         other => {
             tracing::info!(event_type = %other, "Unhandled Stripe event type");
             Ok(())
@@ -1193,6 +1206,254 @@ async fn handle_subscription_deleted(
     }
 
     Ok(())
+}
+
+/// GA lifecycle (TWITCH-70): a renewal invoice failed. The subscription
+/// goes `past_due`; access continues to period end + grace in the
+/// entitlement query while Stripe retries. The invoice is recorded as the
+/// newest receipt either way.
+async fn handle_invoice_payment_failed(
+    state: &SharedState,
+    event: &stripe::Event,
+) -> Result<(), MMError> {
+    let stripe::EventObject::Invoice(invoice) = &event.data.object else {
+        return Err(MMError::Internal("Expected Invoice in invoice.payment_failed".into()));
+    };
+    let Some(stripe_sub_id) = invoice_subscription_id(invoice) else {
+        return Ok(());
+    };
+    let pool = match pg_pool(state) {
+        Ok(p) => p,
+        Err(_) => return Ok(()),
+    };
+    let row = sqlx::query_as::<_, SubscriptionChangeRow>(
+        "UPDATE mm_subscriptions
+         SET status = 'past_due',
+             last_invoice_id = $2,
+             last_invoice_url = $3,
+             updated_at = now()
+         WHERE stripe_subscription_id = $1 AND status = 'active'
+         RETURNING id, subscriber_user_id, creator_user_id, room_id",
+    )
+    .bind(&stripe_sub_id)
+    .bind(invoice.id.as_str())
+    .bind(invoice.hosted_invoice_url.as_deref())
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
+    if let Some(row) = row {
+        tracing::info!(subscription_id = %row.id, "Subscription past_due via invoice.payment_failed");
+        subscription_changed(state, &row).await;
+    }
+    Ok(())
+}
+
+/// A paid invoice is the receipt (TWITCH-73) and revives a past_due
+/// subscription back to active with its new period end.
+async fn handle_invoice_paid(
+    state: &SharedState,
+    event: &stripe::Event,
+) -> Result<(), MMError> {
+    let stripe::EventObject::Invoice(invoice) = &event.data.object else {
+        return Err(MMError::Internal("Expected Invoice in invoice.paid".into()));
+    };
+    let Some(stripe_sub_id) = invoice_subscription_id(invoice) else {
+        return Ok(());
+    };
+    let pool = match pg_pool(state) {
+        Ok(p) => p,
+        Err(_) => return Ok(()),
+    };
+    let row = sqlx::query_as::<_, SubscriptionChangeRow>(
+        "UPDATE mm_subscriptions
+         SET status = 'active',
+             last_invoice_id = $2,
+             last_invoice_url = $3,
+             updated_at = now()
+         WHERE stripe_subscription_id = $1 AND status = 'past_due'
+         RETURNING id, subscriber_user_id, creator_user_id, room_id",
+    )
+    .bind(&stripe_sub_id)
+    .bind(invoice.id.as_str())
+    .bind(invoice.hosted_invoice_url.as_deref())
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
+    if let Some(row) = row {
+        tracing::info!(subscription_id = %row.id, "Subscription revived via invoice.paid");
+        subscription_changed(state, &row).await;
+    } else {
+        // Still record the receipt on an already-active row.
+        sqlx::query(
+            "UPDATE mm_subscriptions SET last_invoice_id = $2, last_invoice_url = $3, updated_at = now()
+             WHERE stripe_subscription_id = $1",
+        )
+        .bind(&stripe_sub_id)
+        .bind(invoice.id.as_str())
+        .bind(invoice.hosted_invoice_url.as_deref())
+        .execute(pool)
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// customer.subscription.updated: keep the local row in lockstep with
+/// Stripe — status, period end, pending-cancellation flag, and tier
+/// (matched by the tier's stripe_price_id; proration is Stripe's side).
+async fn handle_subscription_updated(
+    state: &SharedState,
+    event: &stripe::Event,
+) -> Result<(), MMError> {
+    let stripe::EventObject::Subscription(sub) = &event.data.object else {
+        return Err(MMError::Internal(
+            "Expected Subscription in customer.subscription.updated".into(),
+        ));
+    };
+    let pool = match pg_pool(state) {
+        Ok(p) => p,
+        Err(_) => return Ok(()),
+    };
+    let status = match sub.status {
+        stripe::SubscriptionStatus::Active => "active",
+        stripe::SubscriptionStatus::PastDue => "past_due",
+        stripe::SubscriptionStatus::Canceled => "cancelled",
+        stripe::SubscriptionStatus::Incomplete
+        | stripe::SubscriptionStatus::IncompleteExpired => "incomplete",
+        _ => "expired",
+    };
+    let period_end =
+        chrono::DateTime::from_timestamp(sub.current_period_end, 0).unwrap_or(chrono::Utc::now());
+    // Tier change: the first item's price names the new tier, if we sell it.
+    let price_id = sub
+        .items
+        .data
+        .first()
+        .and_then(|i| i.price.as_ref())
+        .map(|p| p.id.as_str().to_owned());
+    let new_tier: Option<Uuid> = match &price_id {
+        Some(pid) => sqlx::query_scalar(
+            "SELECT id FROM mm_subscription_tiers WHERE stripe_price_id = $1",
+        )
+        .bind(pid)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?,
+        None => None,
+    };
+    let row = sqlx::query_as::<_, SubscriptionChangeRow>(
+        "UPDATE mm_subscriptions
+         SET status = $2,
+             current_period_end = $3,
+             cancel_at_period_end = $4,
+             tier_id = COALESCE($5, tier_id),
+             cancelled_at = CASE WHEN $2 = 'cancelled' THEN now() ELSE cancelled_at END,
+             updated_at = now()
+         WHERE stripe_subscription_id = $1 AND status != 'cancelled'
+         RETURNING id, subscriber_user_id, creator_user_id, room_id",
+    )
+    .bind(sub.id.as_str())
+    .bind(status)
+    .bind(period_end)
+    .bind(sub.cancel_at_period_end)
+    .bind(new_tier)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
+    if let Some(row) = row {
+        tracing::info!(subscription_id = %row.id, status, "Subscription synced via customer.subscription.updated");
+        subscription_changed(state, &row).await;
+    }
+    Ok(())
+}
+
+/// A dispute or a refund on a subscription payment revokes access at once
+/// (acceptance: <60 s from the webhook — this handler *is* the webhook, and
+/// it invalidates both entitlement caches before returning).
+async fn handle_charge_revoked(
+    state: &SharedState,
+    event: &stripe::Event,
+    kind: &str,
+) -> Result<(), MMError> {
+    // Resolve charge -> invoice -> subscription. The payload's invoice is
+    // an id; with a Stripe client we can walk it, without one we can only
+    // log (the mock provider never emits charge events).
+    let invoice_id: Option<String> = match &event.data.object {
+        stripe::EventObject::Dispute(d) => d.charge.id().as_str().to_owned().into(),
+        stripe::EventObject::Charge(c) => c.invoice.as_ref().map(|i| i.id().as_str().to_owned()),
+        _ => None,
+    };
+    let stripe_sub_id = match (&invoice_id, &state.stripe_client) {
+        (Some(_), Some(client)) => {
+            // Dispute carries the charge id, refund carries the invoice id;
+            // both walks end at an invoice whose subscription we read.
+            let inv_id = invoice_id.clone().unwrap();
+            let invoice = if inv_id.starts_with("ch_") {
+                let charge = stripe::Charge::retrieve(client, &inv_id.parse().map_err(|_| MMError::Stripe("bad charge id".into()))?, &[])
+                    .await
+                    .map_err(|e| MMError::Stripe(e.to_string()))?;
+                match charge.invoice {
+                    Some(inv) => stripe::Invoice::retrieve(client, &inv.id().parse().map_err(|_| MMError::Stripe("bad invoice id".into()))?, &[])
+                        .await
+                        .map_err(|e| MMError::Stripe(e.to_string()))?,
+                    None => return Ok(()),
+                }
+            } else {
+                stripe::Invoice::retrieve(client, &inv_id.parse().map_err(|_| MMError::Stripe("bad invoice id".into()))?, &[])
+                    .await
+                    .map_err(|e| MMError::Stripe(e.to_string()))?
+            };
+            invoice_subscription_id(&invoice)
+        }
+        _ => None,
+    };
+    let pool = match pg_pool(state) {
+        Ok(p) => p,
+        Err(_) => return Ok(()),
+    };
+    // No-walk fallback: a refund's charge names its invoice, and invoice
+    // webhooks keep last_invoice_id current — match the subscription by it.
+    let stripe_sub_id = match stripe_sub_id {
+        Some(id) => Some(id),
+        None => match &invoice_id {
+            Some(inv) if inv.starts_with("in_") => sqlx::query_scalar(
+                "SELECT stripe_subscription_id FROM mm_subscriptions WHERE last_invoice_id = $1",
+            )
+            .bind(inv)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| MMError::Database(e.to_string()))?
+            .flatten(),
+            _ => None,
+        },
+    };
+    let Some(stripe_sub_id) = stripe_sub_id else {
+        tracing::warn!(kind, "charge event without a resolvable subscription; nothing revoked");
+        return Ok(());
+    };
+    let row = sqlx::query_as::<_, SubscriptionChangeRow>(
+        "UPDATE mm_subscriptions
+         SET status = 'cancelled', cancelled_at = now(), updated_at = now()
+         WHERE stripe_subscription_id = $1 AND status != 'cancelled'
+         RETURNING id, subscriber_user_id, creator_user_id, room_id",
+    )
+    .bind(&stripe_sub_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
+    if let Some(row) = row {
+        tracing::warn!(subscription_id = %row.id, kind, "Subscription revoked via charge event");
+        state.metrics.subscriptions_active.dec();
+        subscription_changed(state, &row).await;
+    }
+    Ok(())
+}
+
+fn invoice_subscription_id(invoice: &stripe::Invoice) -> Option<String> {
+    invoice
+        .subscription
+        .as_ref()
+        .map(|s| s.id().as_str().to_owned())
 }
 
 #[derive(Debug, sqlx::FromRow)]

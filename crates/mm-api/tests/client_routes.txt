@@ -68,6 +68,8 @@ POST /_mm/client/v1/subscriptions
 GET /_mm/client/v1/subscriptions
 GET /_mm/client/v1/subscriptions/check
 DELETE /_mm/client/v1/subscriptions/{id}
+POST /_mm/client/v1/subscriptions/{id}/resume
+POST /_mm/client/v1/subscriptions/{id}/change-tier
 # Creator self-service (dashboard)
 GET /_mm/client/v1/creator/me
 GET /_mm/client/v1/creator/me/defaults

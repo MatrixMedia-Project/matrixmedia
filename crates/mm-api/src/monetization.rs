@@ -1275,6 +1275,9 @@ pub struct CreateTierRequest {
     /// blob; for the auto-created Spectator tier the server seeds
     /// read+tip.
     pub permissions: Option<TierPermissions>,
+    /// Chat badge image URL for subscribers of this tier (V005 column;
+    /// surfaced by the badges endpoint and the tiers event).
+    pub badge_url: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1290,6 +1293,7 @@ pub struct TierResponse {
     pub price_cents: i64,
     pub currency: String,
     pub stripe_price_id: Option<String>,
+    pub badge_url: Option<String>,
     pub perks: Vec<String>,
     pub permissions: TierPermissions,
     pub active: bool,
@@ -1361,7 +1365,7 @@ pub async fn create_tier(
             req.price_cents,
             Some(&perks_value),
             req.description.as_deref(),
-            None,
+            req.badge_url.as_deref(),
         )
         .await?;
 
@@ -1461,6 +1465,7 @@ pub async fn create_tier(
         price_cents: tier.price_cents,
         currency: tier.currency,
         stripe_price_id: Some(stripe_price_id),
+        badge_url: tier.badge_url,
         perks: result_perks,
         permissions,
         active: tier.is_active,
@@ -1480,6 +1485,8 @@ pub struct UpdateTierRequest {
     /// Replace the tier's capability permissions (V027). Omitted = leave
     /// the existing blob untouched.
     pub permissions: Option<TierPermissions>,
+    /// Replace the chat badge image URL. Omitted = leave untouched.
+    pub badge_url: Option<String>,
 }
 
 /// Update a subscription tier's display fields (name, description, perks).
@@ -1498,7 +1505,7 @@ pub async fn update_tier(
     // Fetch existing tier and verify ownership.
     let tier = sqlx::query_as::<_, TierRow>(
         "SELECT id, creator_user_id, room_id, name, description, tier_level, price_cents, currency,
-                stripe_price_id, perks_json, is_active, created_at
+                stripe_price_id, perks_json, badge_url, is_active, created_at
          FROM mm_subscription_tiers
          WHERE id = $1",
     )
@@ -1538,7 +1545,8 @@ pub async fn update_tier(
     sqlx::query(
         "UPDATE mm_subscription_tiers
          SET name = $1, description = $2, perks_json = $3,
-             permissions = COALESCE($5, permissions), updated_at = now()
+             permissions = COALESCE($5, permissions),
+             badge_url = COALESCE($6, badge_url), updated_at = now()
          WHERE id = $4",
     )
     .bind(new_name)
@@ -1546,6 +1554,7 @@ pub async fn update_tier(
     .bind(&new_perks_json)
     .bind(tier_id)
     .bind(&new_permissions_json)
+    .bind(req.badge_url.as_deref())
     .execute(pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
@@ -1571,6 +1580,7 @@ pub async fn update_tier(
         price_cents: tier.price_cents,
         currency: tier.currency,
         stripe_price_id: tier.stripe_price_id,
+        badge_url: req.badge_url.clone().or(tier.badge_url),
         perks,
         permissions,
         active: tier.is_active,
@@ -1648,14 +1658,14 @@ pub async fn list_creator_tiers(
     let rows = sqlx::query_as::<_, TierRow>(
         "WITH own AS (
              SELECT id, creator_user_id, room_id, name, description, tier_level, price_cents,
-                    currency, stripe_price_id, perks_json, permissions, is_active, created_at
+                    currency, stripe_price_id, perks_json, permissions, badge_url, is_active, created_at
              FROM mm_subscription_tiers
              WHERE creator_user_id = $1 AND room_id IS NULL AND is_active = true
          )
          SELECT * FROM own
          UNION ALL
          SELECT id, creator_user_id, room_id, name, description, tier_level, price_cents,
-                currency, stripe_price_id, perks_json, permissions, is_active, created_at
+                currency, stripe_price_id, perks_json, permissions, badge_url, is_active, created_at
          FROM mm_subscription_tiers
          WHERE creator_user_id IS NULL AND room_id IS NULL AND is_active = true
            AND tier_level NOT IN (SELECT tier_level FROM own)
@@ -1686,6 +1696,7 @@ pub async fn list_creator_tiers(
                 price_cents: r.price_cents,
                 currency: r.currency,
                 stripe_price_id: r.stripe_price_id,
+                badge_url: r.badge_url,
                 perks,
                 permissions,
                 active: r.is_active,
@@ -2106,6 +2117,8 @@ struct TierRow {
     /// missing → JSON null → all-false TierPermissions downstream.
     #[sqlx(default)]
     permissions: Option<serde_json::Value>,
+    #[sqlx(default)]
+    badge_url: Option<String>,
     is_active: bool,
     created_at: chrono::DateTime<chrono::Utc>,
 }

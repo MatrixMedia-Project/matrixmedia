@@ -1053,6 +1053,26 @@ pub async fn sync_once(pool: &Arc<SwitchPool>, db: &PgPool, ctx: &PoolSyncContex
     let actions = sync_actions(&db_nodes, &pool_node_ids);
 
     for id in &actions.evictions {
+        // TWITCH-68: before the node leaves the pool, tell every viewer it
+        // carries to move — clients that understand the mm-control "move"
+        // rejoin at once on a healthy node; the rest rejoin via their poll
+        // when the node goes away. Best-effort: an unreachable node (the
+        // usual eviction reason) simply fails the call, and its viewers
+        // fall back to the hangup path when it dies.
+        if let Some(client) = pool.client_for_node(Some(id)).await {
+            for stream in pool.carried_by(id).await {
+                let source = switch_source_id(&stream);
+                match client.move_source(&source, "drain").await {
+                    Ok(0) => {}
+                    Ok(n) => {
+                        tracing::info!(node = %id, source = %source, moved = n, "pool sync: viewers moved off evicting node")
+                    }
+                    Err(e) => {
+                        tracing::warn!(node = %id, source = %source, error = %e, "pool sync: viewer move failed (node likely unreachable)")
+                    }
+                }
+            }
+        }
         pool.evict(id).await;
         tracing::info!(node = %id, "pool sync: evicted");
     }

@@ -1,0 +1,2 @@
+const a="This will immediately terminate the stream, disconnect all participants, and clear the Matrix state event. This action cannot be undone.";function n(t){var r;const e=(r=t.title)==null?void 0:r.trim();return e?`“${e}”`:`stream ${t.stream_id}`}function o(t){return`Force stop ${n(t)} by ${t.host}?`}function i(t){return`Could not stop the stream: ${t instanceof Error?t.message:"request failed"}. Try again.`}export{a as F,i as a,o as f};
+//# sourceMappingURL=forceStop-CEOaYNlo.js.map

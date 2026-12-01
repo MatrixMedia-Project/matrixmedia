@@ -3,7 +3,7 @@ import { CREATOR_NAV, OPERATOR_NAV, navForMode, navForRole } from './nav';
 import { DEMO_OPERATOR_ROUTES } from '../auth/roles';
 
 describe('nav definitions', () => {
-  it('creator nav is the 7 consolidated items', () => {
+  it('creator nav is the 8 consolidated items', () => {
     expect(CREATOR_NAV.map((i) => i.to)).toEqual([
       '/creator',
       '/creator/earnings',
@@ -11,6 +11,7 @@ describe('nav definitions', () => {
       '/creator/discover',
       '/creator/tiers',
       '/creator/subscribers',
+      '/creator/overlay',
       '/creator/profile',
     ]);
   });

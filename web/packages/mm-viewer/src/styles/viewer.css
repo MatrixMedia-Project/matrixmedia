@@ -1082,3 +1082,79 @@ body {
   font-size: 0.9rem;
   margin: 0 0 var(--mm-space-sm);
 }
+
+/* ── OBS overlay (TWITCH-60) ─────────────────────────────────────────── */
+html[data-overlay='true'],
+html[data-overlay='true'] body,
+html[data-overlay='true'] #root {
+  background: transparent !important;
+}
+
+.mm-overlay {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  font-family: system-ui, sans-serif;
+  padding: 24px;
+  box-sizing: border-box;
+}
+
+.mm-overlay-alert {
+  position: absolute;
+  top: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  min-width: 320px;
+  max-width: 560px;
+  padding: 16px 22px;
+  border-radius: 14px;
+  background: #1e88e5;
+  color: #fff;
+  text-align: center;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.45);
+  animation: mm-overlay-in 0.45s ease-out;
+}
+
+.mm-overlay-alert--gold { background: #c9a227; color: #1a1a2e; }
+.mm-overlay-alert--red { background: #e53935; }
+.mm-overlay-alert--magenta { background: #e91e63; }
+.mm-overlay-alert--orange { background: #fb8c00; }
+.mm-overlay-alert--yellow { background: #fdd835; color: #1a1a2e; }
+.mm-overlay-alert--green { background: #43a047; }
+
+.mm-overlay-alert__title { font-size: 22px; font-weight: 700; }
+.mm-overlay-alert__message { margin-top: 6px; font-size: 16px; opacity: 0.92; }
+
+@keyframes mm-overlay-in {
+  from { opacity: 0; transform: translateX(-50%) translateY(-16px) scale(0.96); }
+  to { opacity: 1; transform: translateX(-50%) translateY(0) scale(1); }
+}
+
+.mm-overlay-supporters {
+  position: absolute;
+  right: 24px;
+  bottom: 24px;
+  min-width: 220px;
+  padding: 12px 16px;
+  border-radius: 12px;
+  background: rgba(10, 10, 18, 0.72);
+  color: #fff;
+}
+
+.mm-overlay-supporters__title { font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em; opacity: 0.75; margin-bottom: 8px; }
+.mm-overlay-supporters__row { display: flex; justify-content: space-between; gap: 16px; font-size: 14px; padding: 2px 0; }
+
+.mm-overlay-goal {
+  position: absolute;
+  left: 24px;
+  bottom: 24px;
+  width: 300px;
+  padding: 12px 16px;
+  border-radius: 12px;
+  background: rgba(10, 10, 18, 0.72);
+  color: #fff;
+}
+
+.mm-overlay-goal__label { font-size: 13px; margin-bottom: 8px; }
+.mm-overlay-goal__bar { height: 12px; border-radius: 6px; background: rgba(255, 255, 255, 0.18); overflow: hidden; }
+.mm-overlay-goal__fill { height: 100%; background: #43a047; transition: width 0.6s ease; }

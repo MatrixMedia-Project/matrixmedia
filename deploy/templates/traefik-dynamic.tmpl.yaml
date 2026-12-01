@@ -183,6 +183,18 @@ http:
     # Same file-routing as element-call. Priority 200 keeps it ahead of the
     # Synapse catch-all (which excludes /lk-jwt explicitly — keep both in
     # lockstep), and lk-jwt-strip reproduces the old label middleware.
+    lk-jwt-health:
+      rule: "Host(`matrix.${MM_DOMAIN}`) && Path(`/lk-jwt/healthz`)"
+      priority: 300
+      entryPoints:
+      - websecure
+      service: lk-jwt-service
+      middlewares:
+      - lk-jwt-health-allow
+      - lk-jwt-strip
+      tls:
+        certResolver: production
+
     lk-jwt:
       rule: "Host(`matrix.${MM_DOMAIN}`) && PathPrefix(`/lk-jwt`)"
       priority: 200
@@ -191,6 +203,7 @@ http:
       service: lk-jwt-service
       middlewares:
       - security-headers
+      - lk-jwt-ratelimit
       - lk-jwt-strip
       tls:
         certResolver: production
@@ -255,6 +268,18 @@ http:
       stripPrefix:
         prefixes:
         - /livekit
+
+    # MM_VPN_CIDR comes from the host .env (ops-owned, never committed);
+    # render.sh defaults it to loopback-only when unset.
+    lk-jwt-health-allow:
+      ipAllowList:
+        sourceRange:
+        - ${MM_VPN_CIDR}
+
+    lk-jwt-ratelimit:
+      rateLimit:
+        average: 20
+        burst: 40
 
     lk-jwt-strip:
       stripPrefix:

@@ -167,6 +167,9 @@ func main() {
 	// Hold the programme (host pause). Server only: mm-core decides who may pause; there
 	// is no un-pause route, a re-publish lifts the hold.
 	mux.Handle("POST /api/sources/{id}/pause", wrapAuth(authSecret, serverOnly, handlePauseSource))
+	// Move every viewer of a programme off this node (relay drain/failure).
+	// Server only: mm-core decides when a node drains or has failed.
+	mux.Handle("POST /api/sources/{id}/move", wrapAuth(authSecret, serverOnly, handleMoveSource))
 	mux.Handle("GET /api/recordings/{id}/mp4", wrapAuth(authSecret, serverOnly, handleMP4Status))
 
 	// Relay management — auth: server only
@@ -882,6 +885,34 @@ func handlePauseSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	jsonReply(w, map[string]any{"id": id, "paused": true, "reason": reason})
+}
+
+// POST /api/sources/{id}/move — move every viewer of the programme off
+// this node (drain or failure). Viewers with the mm-control channel are
+// told {"type":"move"} first so they rejoin at once on a healthy node;
+// the rest are hung up on and rejoin through their normal poll. 200 with
+// the moved count; 404 for an unknown source; 400 for a non-programme.
+func handleMoveSource(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var body struct {
+		Reason string `json:"reason"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+	}
+	moved, err := switchRef().MoveProgramme(id, body.Reason)
+	switch {
+	case errors.Is(err, errNoSource):
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	case errors.Is(err, errNotProgramme):
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	case err != nil:
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	jsonReply(w, map[string]any{"id": id, "moved": moved, "reason": body.Reason})
 }
 
 // POST /api/sources/{id}/record/finalise — close the recording and

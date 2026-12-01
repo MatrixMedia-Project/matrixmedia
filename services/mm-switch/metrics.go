@@ -143,6 +143,16 @@ var viewerProgrammeEndedTotal = promauto.NewCounterVec(
 	[]string{"control"},
 )
 
+// Viewers moved off a draining or failed node (TWITCH-68), by whether their
+// app was told over the mm-control data channel ("yes") or only hung up on.
+var viewerProgrammeMovedTotal = promauto.NewCounterVec(
+	prometheus.CounterOpts{
+		Name: "mm_switch_viewer_programme_moved_total",
+		Help: "Viewers moved off this node by a programme move, by whether the app was told over the mm-control channel.",
+	},
+	[]string{"control"},
+)
+
 // WHIP ingest. Labels are result buckets only: never the key, its hash,
 // a creator, or a stream id (all unbounded or secret).
 var whipRequestsTotal = promauto.NewCounterVec(

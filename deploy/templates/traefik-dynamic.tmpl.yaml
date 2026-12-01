@@ -269,10 +269,12 @@ http:
         prefixes:
         - /livekit
 
+    # MM_VPN_CIDR comes from the host .env (ops-owned, never committed);
+    # render.sh defaults it to loopback-only when unset.
     lk-jwt-health-allow:
       ipAllowList:
         sourceRange:
-        - 10.77.0.0/24
+        - ${MM_VPN_CIDR}
 
     lk-jwt-ratelimit:
       rateLimit:

@@ -83,7 +83,8 @@ fn derive_badges(
                 roles,
                 tier_name: tier.map(|t| t.tier_name.clone()),
                 tier_level: tier.map(|t| t.tier_level),
-                badge_url: tier.and_then(|t| t.badge_url.clone()),
+                // An empty string is how the tier API clears the badge.
+                badge_url: tier.and_then(|t| t.badge_url.clone()).filter(|u| !u.is_empty()),
             },
         );
     }

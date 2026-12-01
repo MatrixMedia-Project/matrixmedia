@@ -341,7 +341,20 @@ export interface CreatorTier {
   price_cents: number;
   currency: string;
   perks: string[] | unknown;
+  /** Chat badge image for subscribers of this tier (TWITCH-65). */
+  badge_url: string | null;
   active: boolean;
+}
+
+/** Set (or clear, with null) a tier's chat badge image via the tier API. */
+export function updateMyTierBadge(
+  tierId: string,
+  badgeUrl: string | null,
+): Promise<unknown> {
+  return clientRequest(`/creator/tiers/${encodeURIComponent(tierId)}`, {
+    method: 'PUT',
+    body: JSON.stringify({ badge_url: badgeUrl }),
+  });
 }
 
 export async function listMyTiers(): Promise<CreatorTier[]> {

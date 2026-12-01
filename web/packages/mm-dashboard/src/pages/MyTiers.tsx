@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import {
   listMyTiers,
   adoptPlatformTier,
+  updateMyTierBadge,
   type CreatorTier,
 } from '../api/CreatorApiClient';
 import { PageHeader } from '../components/PageHeader';
@@ -19,6 +20,7 @@ export function MyTiers() {
   const [error, setError] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [message, setMessage] = useState('');
+  const [badgeDraft, setBadgeDraft] = useState<Record<string, string>>({});
 
   async function refresh() {
     try {
@@ -49,6 +51,21 @@ export function MyTiers() {
     }
   }
 
+  async function onSaveBadge(t: CreatorTier) {
+    setBusyId(t.id);
+    setMessage('');
+    try {
+      const url = (badgeDraft[t.id] ?? t.badge_url ?? '').trim();
+      await updateMyTierBadge(t.id, url === '' ? '' : url);
+      setMessage(url === '' ? 'Badge cleared.' : 'Badge saved.');
+      await refresh();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Badge save failed');
+    } finally {
+      setBusyId(null);
+    }
+  }
+
   if (loading) return <div className="card">Loading…</div>;
 
   return (
@@ -70,7 +87,7 @@ export function MyTiers() {
       )}
 
       <DataTable
-        columns={['Level', 'Name', 'Price', 'Source', 'Action']}
+        columns={['Level', 'Name', 'Price', 'Badge', 'Source', 'Action']}
         emptyTitle="No tiers"
       >
         {tiers.map((t) => (
@@ -85,6 +102,33 @@ export function MyTiers() {
               )}
             </td>
             <td>{formatPrice(t.price_cents, t.currency)}/mo</td>
+            <td>
+              {t.badge_url ? (
+                <img src={t.badge_url} alt={`${t.name} badge`} className="tier-badge-img" />
+              ) : (
+                <span className="cc-sub">—</span>
+              )}
+              {!t.is_platform_default && (
+                <div className="tier-badge-edit">
+                  <input
+                    aria-label={`Badge URL for ${t.name}`}
+                    placeholder="https://…/badge.png"
+                    value={badgeDraft[t.id] ?? t.badge_url ?? ''}
+                    onChange={(e) =>
+                      setBadgeDraft((d) => ({ ...d, [t.id]: e.target.value }))
+                    }
+                    className="tier-badge-input"
+                  />
+                  <button
+                    className="btn btn-sm"
+                    onClick={() => onSaveBadge(t)}
+                    disabled={busyId === t.id}
+                  >
+                    Save
+                  </button>
+                </div>
+              )}
+            </td>
             <td>
               {t.is_platform_default ? (
                 <StatusPill status="idle" label="Platform default" />

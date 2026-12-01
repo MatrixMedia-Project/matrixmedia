@@ -41,9 +41,13 @@ Live audio, video, and screen sharing in any Matrix room -- with VoD recordings,
 - `.well-known` discovery and configurable trust lists
 - Works across Synapse, Dendrite, and compatible homeservers
 
-**Monetization** (beta)
+**Monetization**
 - Stripe Connect donations with live overlay (creators keep 90-100%)
-- Tiered subscriptions with content gating
+- Tiered subscriptions with content gating: full lifecycle (failed-renewal
+  grace, proration, resume, refund/chargeback revocation), receipts and a
+  daily Stripe reconcile report. Purchases are web-checkout only, on every
+  platform. Terms: [creator](docs/legal/creator-terms.md) ·
+  [subscriber](docs/legal/subscriber-terms.md) (drafts, pending legal review)
 - Discovery feeds and trending
 
 **Platform**

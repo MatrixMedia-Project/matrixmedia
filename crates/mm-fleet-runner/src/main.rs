@@ -34,11 +34,13 @@ impl From<Command> for app::Command {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // The writer takes share grant ids out of every line (`mm_core::log_redact`), as
+    // mm-server's does: the runner reads viewer ids from the switches.
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
-        .with_writer(std::io::stderr)
+        .with_writer(mm_core::log_redact::stderr)
         .json()
         .init();
     let cli = Cli::parse();

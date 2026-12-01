@@ -1843,8 +1843,30 @@ async fn require_paywall_admission(
 /// Sharing one `guest:{grant}` id collapsed every browser into a single
 /// switch session — each new offer displacing the last, with the fleet
 /// census counting one viewer no matter how many were watching.
+///
+/// The grant id is written in its canonical spelling ([`canonical_grant_id`]),
+/// whatever the request sent.
 pub fn guest_seat_user_id(grant_id: &str) -> mm_core::types::UserId {
+    let grant_id = canonical_grant_id(grant_id);
     mm_core::types::UserId(format!("guest:{grant_id}:{}", uuid::Uuid::new_v4()))
+}
+
+/// The one spelling of a share grant id that goes into a seat's name: lower case
+/// with hyphens, as a share link carries it.
+///
+/// A join and an offer take the grant id from the request, and the lookup that
+/// admits them (`Uuid::parse_str` in `grant_by_id`) also reads upper case, braces,
+/// `urn:uuid:` and bare hex. A name built from what the client sent would carry that
+/// spelling into the switch viewer id and the ad source id, past the log's share
+/// grant redaction (`mm_core::log_redact`), which knows the canonical one.
+///
+/// Anything that is not a UUID is returned as it came: no such id gets past the
+/// lookup, so no seat is ever named after one.
+fn canonical_grant_id(grant_id: &str) -> std::borrow::Cow<'_, str> {
+    match uuid::Uuid::parse_str(grant_id) {
+        Ok(id) => std::borrow::Cow::Owned(id.hyphenated().to_string()),
+        Err(_) => std::borrow::Cow::Borrowed(grant_id),
+    }
 }
 
 /// Whether `user_id` is a seat on `grant_id`'s link: a fresh
@@ -1852,7 +1874,7 @@ pub fn guest_seat_user_id(grant_id: &str) -> mm_core::types::UserId {
 /// per-join identity existed. Grant ids are UUIDs (no colons), so the
 /// trailing colon keeps one link's prefix from matching another's.
 fn is_grant_seat(user_id: &str, grant_id: &str) -> bool {
-    let base = format!("guest:{grant_id}");
+    let base = format!("guest:{}", canonical_grant_id(grant_id));
     user_id == base || user_id.starts_with(&format!("{base}:"))
 }
 
@@ -6892,6 +6914,44 @@ mod guest_seat_tests {
         assert!(!is_grant_seat("guest:g-1-x:y", "g-1"));
         // A member is never a guest seat.
         assert!(!is_grant_seat("@alice:hs", "g-1"));
+    }
+
+    // The grant id of a join comes from the request body, and the lookup that admits
+    // it (`Uuid::parse_str`) reads more spellings than the one a share link carries.
+    // Made-up ids.
+    const CANONICAL: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    const OTHER_SPELLINGS: [&str; 4] = [
+        "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE",
+        "{aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee}",
+        "urn:uuid:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        "aaaaaaaabbbb4ccc8dddeeeeeeeeeeee",
+    ];
+
+    #[test]
+    fn a_seat_is_named_by_the_canonical_grant_id_whatever_the_request_spelled() {
+        // Every id derived from the name (switch viewer id, ad source id) and the
+        // log's share grant redaction count on this one spelling.
+        for spelling in OTHER_SPELLINGS {
+            let seat = guest_seat_user_id(spelling);
+            assert!(
+                seat.0.starts_with(&format!("guest:{CANONICAL}:")),
+                "{spelling} gave {}",
+                seat.0
+            );
+        }
+    }
+
+    #[test]
+    fn a_seat_is_found_under_any_spelling_of_its_grant_id() {
+        // The offer re-check gets the grant id from the request too.
+        let seat = guest_seat_user_id(CANONICAL);
+        for spelling in OTHER_SPELLINGS {
+            assert!(is_grant_seat(&seat.0, spelling), "{spelling}");
+        }
+        assert!(!is_grant_seat(
+            &seat.0,
+            "{0f0f0f0f-1111-4222-8333-444444444444}"
+        ));
     }
 
     #[test]

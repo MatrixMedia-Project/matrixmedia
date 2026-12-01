@@ -1296,6 +1296,46 @@ async fn legacy_bare_guest_seat_passes_the_offer() {
 }
 
 #[tokio::test]
+async fn a_browser_that_spells_the_grant_id_another_way_gets_the_canonical_seat() {
+    let pool =
+        pool_or_skip!("a_browser_that_spells_the_grant_id_another_way_gets_the_canonical_seat");
+    let f = fixture(&pool, "grant-spelling").await;
+    let stream = f.public_stream(None).await;
+    let grant_id = f.grant(&stream, chrono::Duration::hours(1)).await;
+    // The lookup that admits a join reads upper case and braces too.
+    let braced = format!("{{{}}}", grant_id.to_uppercase());
+    assert_ne!(braced, grant_id);
+
+    assert_eq!(
+        f.public_outcome(&stream, &braced).await,
+        Outcome::Admitted(stream.id.clone()),
+        "the gate reads the other spelling"
+    );
+
+    // The seat, and the switch viewer id made from it, carry the grant id the way
+    // the link has it: the log's share grant redaction knows that spelling only.
+    let (user_id, vid) = seat_browser(&f, &stream, &braced).await;
+    assert!(
+        user_id.starts_with(&format!("guest:{grant_id}:")),
+        "{user_id}"
+    );
+    assert!(
+        vid.starts_with(&format!("viewer-{}-guest-{grant_id}-", stream.id)),
+        "{vid}"
+    );
+
+    // The offer finds that seat whichever spelling it sends.
+    assert_eq!(
+        offer(&f, &stream, &braced, None, &viewer_token(&vid)).await,
+        Ok(vid.clone())
+    );
+    assert_eq!(
+        offer(&f, &stream, &grant_id, None, &viewer_token(&vid)).await,
+        Ok(vid)
+    );
+}
+
+#[tokio::test]
 async fn a_share_for_all_free_recording_link_never_charges() {
     let pool = pool_or_skip!("a_share_for_all_free_recording_link_never_charges");
     let f = fixture(&pool, "all-free-priced-recording").await;

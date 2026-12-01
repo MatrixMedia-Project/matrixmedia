@@ -8,6 +8,7 @@ pub mod event_namespace;
 pub mod federation;
 pub mod fleet;
 pub mod http;
+pub mod log_redact;
 pub mod media;
 pub mod metrics;
 /// Process-wide collectors for sites that cannot reach `AppState`.

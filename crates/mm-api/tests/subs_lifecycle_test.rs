@@ -401,3 +401,77 @@ async fn refund_revokes_access_at_once() {
     assert_unpaid(&perms(&s, &f, room).await, "right after refund");
     cleanup(&s.pool, &f).await;
 }
+
+#[tokio::test]
+async fn resume_clears_pending_cancellation_and_change_tier_swaps() {
+    let Some(s) = start().await else { return };
+    let f = fixture("ga_resume");
+    let tier = paid_tier(&s.pool, &f.creator, None).await;
+    let tier2 = sqlx::query_scalar::<_, Uuid>(
+        "INSERT INTO mm_subscription_tiers
+            (creator_user_id, room_id, tier_level, name, price_cents, currency,
+             perks_json, permissions, is_active)
+         VALUES ($1, NULL, 2, 'Fan', 900, 'usd', '[]'::jsonb, $2, true)
+         RETURNING id",
+    )
+    .bind(&f.creator)
+    .bind(serde_json::to_value(TierPermissions::full_size_user_default()).unwrap())
+    .fetch_one(&s.pool)
+    .await
+    .expect("second tier");
+    let stripe_sub = format!("sub_test_{}", Uuid::new_v4().simple());
+    let sub_id = subscription(&s.pool, &f, None, tier, "active", &stripe_sub).await;
+    sqlx::query("UPDATE mm_subscriptions SET cancel_at_period_end = true WHERE id = $1")
+        .bind(sub_id)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+
+    let (token, _) = mm_core::auth::issue_session_token(&f.subscriber, JWT_KEY).unwrap();
+    let client = reqwest::Client::new();
+
+    // Non-owner is refused.
+    let (other, _) = mm_core::auth::issue_session_token("@pc_other:s", JWT_KEY).unwrap();
+    let res = client
+        .post(format!("{}/_mm/client/v1/subscriptions/{sub_id}/resume", s.base))
+        .bearer_auth(other)
+        .send()
+        .await
+        .unwrap();
+    // The API maps MM_FORBIDDEN to 401 (see mm-api error.rs); either way
+    // the non-owner is refused before anything changes.
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    // Resume clears the pending cancellation.
+    let res = client
+        .post(format!("{}/_mm/client/v1/subscriptions/{sub_id}/resume", s.base))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK, "resume accepted");
+    let (_, cancel_at_end, _) = sub_row(&s.pool, &stripe_sub).await;
+    assert!(!cancel_at_end, "pending cancellation cleared");
+
+    // Change tier swaps the row's tier.
+    let res = client
+        .post(format!(
+            "{}/_mm/client/v1/subscriptions/{sub_id}/change-tier",
+            s.base
+        ))
+        .bearer_auth(&token)
+        .json(&json!({ "tier_id": tier2 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK, "change-tier accepted");
+    let now_tier: Uuid = sqlx::query_scalar(
+        "SELECT tier_id FROM mm_subscriptions WHERE id = $1",
+    )
+    .bind(sub_id)
+    .fetch_one(&s.pool)
+    .await
+    .unwrap();
+    assert_eq!(now_tier, tier2);
+    cleanup(&s.pool, &f).await;
+}

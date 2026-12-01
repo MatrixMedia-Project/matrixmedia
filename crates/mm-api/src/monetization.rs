@@ -8,6 +8,7 @@ use axum::{
     extract::{Path, Query, State},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::error::ApiError;
@@ -2248,6 +2249,234 @@ pub async fn cancel_subscription(
 }
 
 // ---------------------------------------------------------------------------
+// POST /subscriptions/{id}/resume -- Undo a pending cancel, or restart
+// POST /subscriptions/{id}/change-tier -- Switch tier (Stripe prorates)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, sqlx::FromRow)]
+struct OwnedSubRow {
+    subscriber_user_id: String,
+    creator_user_id: String,
+    room_id: Option<String>,
+    tier_id: Uuid,
+    status: String,
+    cancel_at_period_end: bool,
+    stripe_subscription_id: Option<String>,
+}
+
+async fn load_owned_sub(
+    pool: &sqlx::PgPool,
+    subscription_id: Uuid,
+    user_id: &str,
+) -> Result<OwnedSubRow, ApiError> {
+    let sub = sqlx::query_as::<_, OwnedSubRow>(
+        "SELECT subscriber_user_id, creator_user_id, room_id, tier_id, status,
+                cancel_at_period_end, stripe_subscription_id
+         FROM mm_subscriptions WHERE id = $1",
+    )
+    .bind(subscription_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?
+    .ok_or_else(|| MMError::api(ErrorCode::NotFound, "Subscription not found"))?;
+    if sub.subscriber_user_id != user_id {
+        return Err(MMError::api(ErrorCode::Forbidden, "Not your subscription").into());
+    }
+    Ok(sub)
+}
+
+#[derive(Debug, Serialize)]
+pub struct ResumeSubscriptionResponse {
+    pub subscription_id: Uuid,
+    /// Set when the subscription had already ended and a fresh web
+    /// checkout was created instead (web checkout only, TWITCH-71).
+    pub checkout_url: Option<String>,
+    pub resumed: bool,
+}
+
+/// Resume a subscription. With a pending cancellation (cancel_at_period_end)
+/// the flag simply clears — access never lapses. Already ended, it starts a
+/// fresh subscription to the same tier through the normal web checkout.
+pub async fn resume_subscription(
+    auth: AuthUser,
+    State(state): State<SharedState>,
+    Path(subscription_id): Path<Uuid>,
+) -> Result<Json<ResumeSubscriptionResponse>, ApiError> {
+    require_subscriptions(&state)?;
+    let pool = pg_pool(&state)?;
+    let user_id = auth.user_id.0.as_str();
+    let sub = load_owned_sub(pool, subscription_id, user_id).await?;
+
+    if matches!(sub.status.as_str(), "active" | "past_due") {
+        if !sub.cancel_at_period_end {
+            return Err(MMError::api(
+                ErrorCode::InvalidRequest,
+                "subscription is not pending cancellation",
+            )
+            .into());
+        }
+        // Clear the pending cancel at Stripe too, when we can reach it.
+        if let (Some(stripe_id), Some(client)) = (&sub.stripe_subscription_id, &state.stripe_client)
+            && stripe_id.starts_with("sub_")
+        {
+            let sid: stripe::SubscriptionId = stripe_id
+                .parse()
+                .map_err(|_| MMError::Stripe("Invalid subscription ID format".to_string()))?;
+            let mut params = stripe::UpdateSubscription::default();
+            params.cancel_at_period_end = Some(false);
+            stripe::Subscription::update(client, &sid, params)
+                .await
+                .map_err(|e| MMError::Stripe(e.to_string()))?;
+        }
+        let row = sqlx::query_as::<_, SubscriptionChangeRow>(
+            "UPDATE mm_subscriptions SET cancel_at_period_end = false, updated_at = now()
+             WHERE id = $1
+             RETURNING id, subscriber_user_id, creator_user_id, room_id",
+        )
+        .bind(subscription_id)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?;
+        subscription_changed(&state, &row).await;
+        return Ok(Json(ResumeSubscriptionResponse {
+            subscription_id,
+            checkout_url: None,
+            resumed: true,
+        }));
+    }
+
+    if !matches!(sub.status.as_str(), "cancelled" | "expired") {
+        return Err(MMError::api(
+            ErrorCode::InvalidRequest,
+            "subscription cannot be resumed in its current state",
+        )
+        .into());
+    }
+
+    // Ended: start again on the same tier via the standard create path —
+    // a new checkout, a new row (history stays on the old one).
+    let created = create_subscription(
+        auth,
+        State(state),
+        Json(CreateSubscriptionRequest {
+            tier_id: sub.tier_id,
+            room_id: sub.room_id,
+        }),
+    )
+    .await?;
+    Ok(Json(ResumeSubscriptionResponse {
+        subscription_id: created.0.subscription_id,
+        checkout_url: Some(created.0.checkout_url),
+        resumed: true,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ChangeTierRequest {
+    pub tier_id: Uuid,
+}
+
+/// Change tier. Stripe prorates the swap; locally the tier follows at once
+/// (the subscription.updated webhook re-syncs the same value). The new
+/// tier must be the same creator's and active.
+pub async fn change_subscription_tier(
+    auth: AuthUser,
+    State(state): State<SharedState>,
+    Path(subscription_id): Path<Uuid>,
+    Json(req): Json<ChangeTierRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require_subscriptions(&state)?;
+    let pool = pg_pool(&state)?;
+    let user_id = auth.user_id.0.as_str();
+    let sub = load_owned_sub(pool, subscription_id, user_id).await?;
+    if !matches!(sub.status.as_str(), "active" | "past_due") {
+        return Err(MMError::api(
+            ErrorCode::InvalidRequest,
+            "only an active subscription can change tier",
+        )
+        .into());
+    }
+    let tier = sqlx::query_as::<_, TierRow>(
+        "SELECT id, creator_user_id, room_id, name, description, tier_level, price_cents, currency,
+                stripe_price_id, perks_json, is_active, created_at
+         FROM mm_subscription_tiers
+         WHERE id = $1 AND is_active = true",
+    )
+    .bind(req.tier_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?
+    .ok_or_else(|| MMError::api(ErrorCode::NotFound, "Tier not found or inactive"))?;
+    if tier.creator_user_id.as_deref() != Some(sub.creator_user_id.as_str()) {
+        return Err(MMError::api(
+            ErrorCode::InvalidRequest,
+            "tier belongs to a different creator",
+        )
+        .into());
+    }
+    if tier.id == sub.tier_id {
+        return Err(MMError::api(
+            ErrorCode::InvalidRequest,
+            "already on that tier",
+        )
+        .into());
+    }
+
+    // Swap the price at Stripe (it prorates); skip when there is nothing
+    // real to talk to (mock/synthetic ids), the DB swap below still lands.
+    if let (Some(stripe_id), Some(client), Some(price_id)) = (
+        &sub.stripe_subscription_id,
+        &state.stripe_client,
+        &tier.stripe_price_id,
+    ) && stripe_id.starts_with("sub_")
+    {
+        let sid: stripe::SubscriptionId = stripe_id
+            .parse()
+            .map_err(|_| MMError::Stripe("Invalid subscription ID format".to_string()))?;
+        let current = stripe::Subscription::retrieve(client, &sid, &[])
+            .await
+            .map_err(|e| MMError::Stripe(e.to_string()))?;
+        let item_id = current
+            .items
+            .data
+            .first()
+            .map(|i| i.id.clone())
+            .ok_or_else(|| MMError::Stripe("subscription has no items".to_string()))?;
+        let mut params = stripe::UpdateSubscription::default();
+        params.items = Some(vec![stripe::UpdateSubscriptionItems {
+            id: Some(item_id.as_str().to_owned()),
+            price: Some(price_id.clone()),
+            ..Default::default()
+        }]);
+        // The params struct's proration enum is not the crate-root
+        // re-export; build it from its wire value so the type is inferred.
+        params.proration_behavior =
+            Some(serde_json::from_value(json!("create_prorations")).expect("proration enum"));
+        stripe::Subscription::update(client, &sid, params)
+            .await
+            .map_err(|e| MMError::Stripe(e.to_string()))?;
+    }
+
+    let row = sqlx::query_as::<_, SubscriptionChangeRow>(
+        "UPDATE mm_subscriptions SET tier_id = $2, updated_at = now()
+         WHERE id = $1
+         RETURNING id, subscriber_user_id, creator_user_id, room_id",
+    )
+    .bind(subscription_id)
+    .bind(tier.id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
+    subscription_changed(&state, &row).await;
+    Ok(Json(json!({
+        "subscription_id": subscription_id,
+        "tier_id": tier.id,
+        "tier_name": tier.name,
+        "tier_level": tier.tier_level,
+    })))
+}
+
+// ---------------------------------------------------------------------------
 // GET /subscriptions -- List own subscriptions
 // ---------------------------------------------------------------------------
 
@@ -2756,6 +2985,11 @@ pub fn routes(state: SharedState) -> axum::Router {
         .route("/subscriptions", get(list_subscriptions))
         .route("/subscriptions/check", get(check_entitlement))
         .route("/subscriptions/{id}", delete(cancel_subscription))
+        .route("/subscriptions/{id}/resume", post(resume_subscription))
+        .route(
+            "/subscriptions/{id}/change-tier",
+            post(change_subscription_tier),
+        )
         // Lightning payment status
         .route("/payments/lightning/{hash}", get(check_lightning_payment))
         // Content gates

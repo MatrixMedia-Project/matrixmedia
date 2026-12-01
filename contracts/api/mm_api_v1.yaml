@@ -3823,6 +3823,103 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
 
+  /_mm/client/v1/subscriptions/{subscription_id}/resume:
+    post:
+      operationId: resumeSubscription
+      tags: [monetization-viewer]
+      summary: Resume a subscription
+      description: |
+        With a pending cancellation (`cancel_at_period_end`), clears the
+        flag at Stripe and locally — access never lapses. When the
+        subscription already ended, starts a fresh one on the same tier
+        through the standard web checkout and returns its `checkout_url`
+        (purchases are web-checkout only; there is no store billing).
+      security:
+        - mm_jwt: []
+      parameters:
+        - name: subscription_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Resumed, or a fresh checkout to complete.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  subscription_id:
+                    type: string
+                    format: uuid
+                  checkout_url:
+                    type: string
+                    nullable: true
+                  resumed:
+                    type: boolean
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /_mm/client/v1/subscriptions/{subscription_id}/change-tier:
+    post:
+      operationId: changeSubscriptionTier
+      tags: [monetization-viewer]
+      summary: Change subscription tier
+      description: |
+        Swaps the subscription to another active tier of the same creator.
+        Stripe prorates the change; the local tier follows immediately and
+        the `customer.subscription.updated` webhook re-syncs it.
+      security:
+        - mm_jwt: []
+      parameters:
+        - name: subscription_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tier_id]
+              properties:
+                tier_id:
+                  type: string
+                  format: uuid
+      responses:
+        "200":
+          description: The subscription on its new tier.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  subscription_id:
+                    type: string
+                    format: uuid
+                  tier_id:
+                    type: string
+                    format: uuid
+                  tier_name:
+                    type: string
+                  tier_level:
+                    type: integer
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
   /_mm/client/v1/subscriptions/check:
     get:
       operationId: checkEntitlement

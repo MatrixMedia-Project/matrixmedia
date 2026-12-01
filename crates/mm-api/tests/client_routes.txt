@@ -92,6 +92,9 @@ POST /_mm/client/v1/creator/me/overlay-token/revoke
 PUT /_mm/client/v1/creator/me/overlay-token/config
 POST /_mm/client/v1/creator/me/overlay-token/test
 GET /_mm/client/v1/overlay/{token}/events
+GET /_mm/client/v1/rooms/{room_id}/badges
+GET /_mm/client/v1/me/badge-prefs
+PUT /_mm/client/v1/me/badge-prefs
 GET /_mm/client/v1/creator/me/analytics/rooms
 # Share links, discovery, moderation (store apps)
 POST /_mm/client/v1/streams/{id}/share-grants

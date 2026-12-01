@@ -433,6 +433,59 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/_mm/client/v1/rooms/{room_id}/badges": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Chat badges for a batch of room members
+         * @description Badges are derived on the content server, never read from message
+         *     content: `creator` for power level >= 100, `moderator` for >= 50,
+         *     plus the subscriber tier (name, level, badge_url) from the active
+         *     subscription to a room creator. Results are cached 60 s (the
+         *     entitlement TTL): a new subscription appears within a minute and a
+         *     cancelled one drops when its entitlement ends. Users who hid their
+         *     tier badge (PUT /me/badge-prefs) return null tier fields to every
+         *     requester; the opt-out is applied fresh, not cached. At most 100
+         *     user_ids per request.
+         */
+        get: operations["getRoomBadges"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/me/badge-prefs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read my tier-badge visibility */
+        get: operations["getBadgePrefs"];
+        /**
+         * Hide or show my tier badge everywhere
+         * @description The opt-out ships with chat badges: subscription status becomes
+         *     visible to a room, so a user may hide their tier badge from every
+         *     viewer. Creator/moderator role badges are room-public and are not
+         *     affected. Takes effect immediately (not subject to the 60 s badge
+         *     cache).
+         */
+        put: operations["putBadgePrefs"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/_mm/client/v1/creator/me/overlay-token": {
         parameters: {
             query?: never;
@@ -3160,6 +3213,94 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["NotFound"];
+        };
+    };
+    getRoomBadges: {
+        parameters: {
+            query: {
+                /** @description Comma-separated Matrix user ids. */
+                user_ids: string;
+            };
+            header?: never;
+            path: {
+                room_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Badges per requested user, in request order. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        room_id?: string;
+                        badges?: {
+                            user_id?: string;
+                            roles?: ("creator" | "moderator")[];
+                            tier_name?: string | null;
+                            tier_level?: number | null;
+                            badge_url?: string | null;
+                        }[];
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    getBadgePrefs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current preference. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        hide_tier_badge?: boolean;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    putBadgePrefs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    hide_tier_badge: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description Saved preference. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        hide_tier_badge?: boolean;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
         };
     };
     getOverlayToken: {

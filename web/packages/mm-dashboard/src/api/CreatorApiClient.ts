@@ -161,6 +161,87 @@ export function putMyIngestDefaultRoom(defaultRoomId: string | null): Promise<In
   });
 }
 
+// ---- OBS overlay token ----
+//
+// One token per creator for the OBS browser-source overlay. The full token
+// is returned exactly once, by create/rotate; every other response carries
+// only the masked form. Never persist the full token client-side.
+
+export interface OverlaySettings {
+  theme?: string;
+  sound?: boolean;
+  min_amount_cents?: number;
+  goal_label?: string;
+  goal_amount_cents?: number;
+  goal_current_cents?: number;
+}
+
+export interface OverlayTokenView {
+  has_token: boolean;
+  masked_token: string | null;
+  room_id: string | null;
+  kinds: string[];
+  settings: OverlaySettings;
+  created_at: string | null;
+  last_used_at: string | null;
+  revoked: boolean;
+}
+
+export interface OverlayTokenReveal extends OverlayTokenView {
+  /** The full token, shown once at create/rotate. Absent otherwise. */
+  token?: string;
+  /** Viewer-relative overlay path, e.g. /overlay/mm_overlay_… */
+  overlay_path?: string;
+}
+
+export function getMyOverlayToken(): Promise<OverlayTokenView> {
+  return request<OverlayTokenView>('/overlay-token');
+}
+
+export function createMyOverlayToken(roomId?: string): Promise<OverlayTokenReveal> {
+  return request<OverlayTokenReveal>('/overlay-token', {
+    method: 'POST',
+    body: JSON.stringify({ room_id: roomId ?? null }),
+  });
+}
+
+export function rotateMyOverlayToken(): Promise<OverlayTokenReveal> {
+  return request<OverlayTokenReveal>('/overlay-token/rotate', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export function revokeMyOverlayToken(): Promise<{ revoked: boolean }> {
+  return request<{ revoked: boolean }>('/overlay-token/revoke', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export function putMyOverlayConfig(body: {
+  kinds?: string[];
+  settings?: OverlaySettings;
+  room_id?: string | null;
+}): Promise<OverlayTokenView> {
+  return request<OverlayTokenView>('/overlay-token/config', {
+    method: 'PUT',
+    body: JSON.stringify(body),
+  });
+}
+
+export function sendMyOverlayTestAlert(): Promise<{ queued: boolean; event_id: number }> {
+  return request<{ queued: boolean; event_id: number }>('/overlay-token/test', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+/** Absolute OBS browser-source URL for a revealed overlay path. */
+export function overlayUrl(overlayPath: string): string {
+  return `${window.location.origin}/_mm/viewer${overlayPath}`;
+}
+
 // ---- GPU transcode opt-in (FR-314a/c) ----
 //
 // The broadcaster's default lives on its own endpoint, not on /defaults: PUT

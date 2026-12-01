@@ -110,6 +110,8 @@ export const ROUTES: readonly RouteDef[] = [
     nav: null, legacyPaths: [] },
   { id: 'creator-rooms', path: '/creator/rooms', mode: 'creator', demo: false, title: 'My Rooms',
     nav: null, legacyPaths: [] },
+  { id: 'creator-overlay', path: '/creator/overlay', mode: 'creator', demo: false, title: 'Overlay',
+    nav: { group: null, label: 'Overlay', icon: '✦', order: 55 }, legacyPaths: [] },
 ];
 
 /**

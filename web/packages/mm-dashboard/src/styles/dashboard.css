@@ -1132,3 +1132,17 @@ a.link:hover {
 .mm-empty-title { font-size: 0.9375rem; font-weight: 700; color: var(--mm-color-text); margin-bottom: var(--mm-space-xs); }
 .mm-empty-hint { font-size: 0.8125rem; }
 .mm-empty-hint code { font-family: ui-monospace, monospace; font-size: 0.78rem; }
+
+/* OBS overlay page (TWITCH-61). */
+.ov-card { display: grid; gap: 1rem; max-width: 640px; margin-bottom: var(--mm-space-md); }
+.ov-title { margin: 0; }
+.ov-note { margin: 0; }
+.ov-sub { margin: 0; color: var(--mm-color-text-secondary); }
+.ov-error { color: var(--mm-color-error); margin-bottom: var(--mm-space-md); }
+.ov-banner { margin-bottom: var(--mm-space-md); }
+.ov-url-row { display: flex; gap: 0.5rem; }
+.ov-url-input { flex: 1; }
+.ov-actions { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+.ov-field { display: block; width: 100%; }
+.ov-kinds-title { margin-bottom: 0.5rem; }
+.ov-kind { display: block; }

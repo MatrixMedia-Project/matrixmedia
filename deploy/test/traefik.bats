@@ -36,12 +36,13 @@ teardown() { teardown_tmp; }
 @test "rendered traefik-dynamic.yaml parses and every router's service + middlewares exist" {
   python3 -c "import yaml" 2>/dev/null || skip "pyyaml not installed"
   export MM_DOMAIN=example.com
-  # Render only the ${MM_DOMAIN} var the template uses (same allow-list idea as
+  # Render only the vars the template uses (same allow-list idea as
   # render.sh, without needing envsubst).
   python3 - "$DEPLOY_ROOT/templates/traefik-dynamic.tmpl.yaml" "$MM_ROOT/dynamic.yaml" <<'EOF'
 import sys
 src, dest = sys.argv[1], sys.argv[2]
 text = open(src).read().replace('${MM_DOMAIN}', 'example.com')
+text = text.replace('${MM_VPN_CIDR}', '192.0.2.0/24')
 assert '${' not in text, "unsubstituted vars remain"
 open(dest, 'w').write(text)
 EOF
@@ -58,6 +59,9 @@ for name, r in routers.items():
 assert services['element-call']['loadBalancer']['servers'][0]['url'] == 'http://element-call:8080'
 assert services['lk-jwt-service']['loadBalancer']['servers'][0]['url'] == 'http://lk-jwt-service:8080'
 assert routers['lk-jwt'].get('priority') == 200
+assert routers['lk-jwt-health'].get('priority') == 300
+assert middlewares['lk-jwt-health-allow']['ipAllowList']['sourceRange'] == ['192.0.2.0/24']
+assert 'lk-jwt-ratelimit' in routers['lk-jwt']['middlewares']
 EOF
 }
 

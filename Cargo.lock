@@ -3037,6 +3037,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
+ "futures",
  "governor",
  "hex",
  "hmac 0.12.1",

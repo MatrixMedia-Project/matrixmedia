@@ -1564,6 +1564,50 @@ components:
         revoked:
           type: boolean
 
+    OverlayTokenView:
+      type: object
+      description: |
+        The creator's overlay-token state, masked. The full token and its
+        hash never appear here. Mirrors mm-api's overlay token view (V074).
+      required: [has_token, revoked]
+      properties:
+        has_token:
+          type: boolean
+        masked_token:
+          type: string
+          nullable: true
+          example: "mm_overlay_0123abcd…"
+        room_id:
+          type: string
+          nullable: true
+        kinds:
+          type: array
+          items:
+            type: string
+        settings:
+          type: object
+        created_at:
+          type: string
+          nullable: true
+        last_used_at:
+          type: string
+          nullable: true
+        revoked:
+          type: boolean
+
+    OverlayTokenReveal:
+      allOf:
+        - $ref: "#/components/schemas/OverlayTokenView"
+        - type: object
+          description: Create/rotate response — the only place the plaintext token ever appears.
+          properties:
+            token:
+              type: string
+              example: "mm_overlay_0123abcd..."
+            overlay_path:
+              type: string
+              example: "/overlay/mm_overlay_0123abcd..."
+
     IngestResolveResponse:
       type: object
       description: |
@@ -2497,6 +2541,202 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+
+  /_mm/client/v1/creator/me/overlay-token:
+    get:
+      operationId: getOverlayToken
+      tags: [creator]
+      summary: Get the creator's OBS overlay token (masked)
+      description: |
+        Returns the overlay-token state with the token masked
+        (`mm_overlay_xxxxxxxx…`). The plaintext is shown once, by
+        create/rotate; only its SHA-256 hash is stored (V074).
+      security:
+        - mm_jwt: []
+      responses:
+        "200":
+          description: The overlay-token state (masked).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OverlayTokenView"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    post:
+      operationId: createOverlayToken
+      tags: [creator]
+      summary: Create the creator's OBS overlay token
+      description: |
+        Creates the token (or replaces a revoked one) and returns the full
+        token once in `token` plus the viewer-relative `overlay_path`.
+        When an active token already exists, answers 400 — rotate instead.
+      security:
+        - mm_jwt: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                room_id:
+                  type: string
+                  nullable: true
+      responses:
+        "201":
+          description: The new token, shown once.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OverlayTokenReveal"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /_mm/client/v1/creator/me/overlay-token/rotate:
+    post:
+      operationId: rotateOverlayToken
+      tags: [creator]
+      summary: Rotate the OBS overlay token
+      description: |
+        Atomically replaces the token; the old token stops resolving at
+        once and any connected overlay stream ends within one poll cycle.
+        Returns the new full token once. 404 when the creator has none.
+      security:
+        - mm_jwt: []
+      responses:
+        "200":
+          description: The new token, shown once.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OverlayTokenReveal"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /_mm/client/v1/creator/me/overlay-token/revoke:
+    post:
+      operationId: revokeOverlayToken
+      tags: [creator]
+      summary: Revoke the OBS overlay token
+      description: Connected overlay streams end within one poll cycle (1 s; budget 5 s). 404 when the creator has no token.
+      security:
+        - mm_jwt: []
+      responses:
+        "200":
+          description: Revoked.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  revoked:
+                    type: boolean
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /_mm/client/v1/creator/me/overlay-token/config:
+    put:
+      operationId: putOverlayTokenConfig
+      tags: [creator]
+      summary: Update overlay token kinds, settings, room scope
+      description: |
+        `kinds` entries outside tip/subscription/test are dropped.
+        `settings` carries overlay rendering config (theme,
+        min_amount_cents, goal label/amount, sound). `room_id: null`
+        clears the room scope. 404 when the creator has no token.
+      security:
+        - mm_jwt: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                kinds:
+                  type: array
+                  items:
+                    type: string
+                  nullable: true
+                settings:
+                  type: object
+                  nullable: true
+                room_id:
+                  type: string
+                  nullable: true
+      responses:
+        "200":
+          description: The overlay-token state (masked).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OverlayTokenView"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /_mm/client/v1/creator/me/overlay-token/test:
+    post:
+      operationId: sendOverlayTestAlert
+      tags: [creator]
+      summary: Queue a test overlay alert
+      description: Queues a synthetic `test` event through the same delivery path as a real tip, so the creator can check OBS placement. 404 with no token; 400 when revoked.
+      security:
+        - mm_jwt: []
+      responses:
+        "200":
+          description: Queued.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  queued:
+                    type: boolean
+                  event_id:
+                    type: integer
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /_mm/client/v1/overlay/{token}/events:
+    get:
+      operationId: overlayEventStream
+      tags: [creator]
+      summary: Overlay alert stream (SSE, token-authenticated)
+      description: |
+        Server-sent events for an OBS browser source. Authenticated by the
+        overlay token itself — no Matrix credentials. Emits queued tip,
+        subscription and test alerts (1 s poll; alert latency well under
+        3 s). The cursor starts at the newest event, so reconnects never
+        replay history. Revocation or rotation ends the stream within one
+        poll cycle. Payloads contain only overlay-safe fields.
+      security: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Event stream.
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        "401":
+          $ref: "#/components/responses/Unauthorized"
 
   /_mm/internal/v1/ingest/resolve:
     post:

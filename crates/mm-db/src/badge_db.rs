@@ -37,8 +37,9 @@ pub async fn active_tier_badges(
          JOIN mm_subscription_tiers t ON t.id = s.tier_id
          WHERE s.creator_user_id = $1
            AND s.subscriber_user_id = ANY($2)
-           AND s.status = 'active'
-           AND (s.current_period_end IS NULL OR s.current_period_end > now())
+           AND ((s.status = 'active' AND s.current_period_end > now())
+             OR (s.status = 'past_due'
+                 AND s.current_period_end + interval '3 days' > now()))
          ORDER BY s.subscriber_user_id, t.tier_level DESC",
     )
     .bind(creator_user_id)

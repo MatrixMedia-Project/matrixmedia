@@ -2490,6 +2490,13 @@ pub struct SubscriptionResponse {
     pub status: String,
     pub current_period_end: Option<String>,
     pub created_at: String,
+    // Self-service (TWITCH-73): price, pending-cancellation state, and the
+    // newest receipt link, so apps can render a manage page without Stripe.
+    pub price_cents: Option<i64>,
+    pub currency: Option<String>,
+    pub cancel_at_period_end: bool,
+    /// Hosted invoice URL of the newest paid/failed invoice, when any.
+    pub receipt_url: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2509,7 +2516,8 @@ pub async fn list_subscriptions(
     let rows = sqlx::query_as::<_, SubscriptionWithTierRow>(
         "SELECT s.id, s.creator_user_id, s.tier_id, s.status,
                 s.current_period_end, s.created_at,
-                t.name AS tier_name, t.tier_level
+                s.cancel_at_period_end, s.last_invoice_url,
+                t.name AS tier_name, t.tier_level, t.price_cents, t.currency
          FROM mm_subscriptions s
          LEFT JOIN mm_subscription_tiers t ON t.id = s.tier_id
          WHERE s.subscriber_user_id = $1
@@ -2531,6 +2539,10 @@ pub async fn list_subscriptions(
             status: r.status,
             current_period_end: r.current_period_end.map(|dt| dt.to_rfc3339()),
             created_at: r.created_at.to_rfc3339(),
+            price_cents: r.price_cents,
+            currency: r.currency,
+            cancel_at_period_end: r.cancel_at_period_end,
+            receipt_url: r.last_invoice_url,
         })
         .collect();
 
@@ -2630,6 +2642,14 @@ struct SubscriptionWithTierRow {
     created_at: chrono::DateTime<chrono::Utc>,
     tier_name: Option<String>,
     tier_level: Option<i32>,
+    #[sqlx(default)]
+    price_cents: Option<i64>,
+    #[sqlx(default)]
+    currency: Option<String>,
+    #[sqlx(default)]
+    cancel_at_period_end: bool,
+    #[sqlx(default)]
+    last_invoice_url: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

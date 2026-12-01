@@ -2119,6 +2119,16 @@ export interface components {
             tier: components["schemas"]["SubscriptionTier"];
             /** @enum {string} */
             status: "active" | "past_due" | "cancelled" | "expired";
+            /** Format: int64 */
+            price_cents?: number | null;
+            currency?: string | null;
+            /** @description Pending cancellation; access continues to current_period_end. Distinct from status cancelled. */
+            cancel_at_period_end?: boolean;
+            /**
+             * Format: uri
+             * @description Hosted invoice URL of the newest invoice (the receipt).
+             */
+            receipt_url?: string | null;
             /** Format: date-time */
             current_period_end: string;
             /** Format: date-time */

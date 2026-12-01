@@ -13,12 +13,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // structured output to stdout (e.g. `generate-registration`) stay
     // pipe-friendly. `serve`/`migrate` are unaffected — operators read
     // logs from journalctl/docker logs regardless of stream.
+    //
+    // The writer takes share grant ids out of every line (`mm_core::log_redact`):
+    // a share-link viewer's ids carry its link's access key, and they are fields
+    // of many log calls.
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
-        .with_writer(std::io::stderr)
+        .with_writer(mm_core::log_redact::stderr)
         .json()
         .init();
 

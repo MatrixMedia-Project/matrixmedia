@@ -42,6 +42,7 @@ pub mod middleware;
 pub mod moderation;
 pub mod readyz;
 pub mod monetization;
+pub mod overlay;
 pub mod caption_tracker;
 pub mod mp4_tracker;
 pub mod openapi;
@@ -126,6 +127,8 @@ pub fn client_router(state: SharedState) -> Router {
         .nest("/mm/v1", announcements::routes(state.clone()))
         // Phase 15: Newsfeed (authenticated; dark-launch gated)
         .nest("/_mm/client/v1", feed::routes(state.clone()))
+        // Twitch P0 #5: OBS overlay tokens + token-authed SSE stream.
+        .nest("/_mm/client/v1", overlay::routes(state.clone()))
         // Federated catalogue sync (F3; allow-list gated inside)
         .nest("/_mm/federation/v1", federation_catalog::routes(state.clone()))
         // E3: content moderation — reporter endpoint (authenticated client)

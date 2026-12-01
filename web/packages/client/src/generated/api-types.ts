@@ -433,6 +433,144 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/_mm/client/v1/creator/me/overlay-token": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get the creator's OBS overlay token (masked)
+         * @description Returns the overlay-token state with the token masked
+         *     (`mm_overlay_xxxxxxxx…`). The plaintext is shown once, by
+         *     create/rotate; only its SHA-256 hash is stored (V074).
+         */
+        get: operations["getOverlayToken"];
+        put?: never;
+        /**
+         * Create the creator's OBS overlay token
+         * @description Creates the token (or replaces a revoked one) and returns the full
+         *     token once in `token` plus the viewer-relative `overlay_path`.
+         *     When an active token already exists, answers 400 — rotate instead.
+         */
+        post: operations["createOverlayToken"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/creator/me/overlay-token/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rotate the OBS overlay token
+         * @description Atomically replaces the token; the old token stops resolving at
+         *     once and any connected overlay stream ends within one poll cycle.
+         *     Returns the new full token once. 404 when the creator has none.
+         */
+        post: operations["rotateOverlayToken"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/creator/me/overlay-token/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Revoke the OBS overlay token
+         * @description Connected overlay streams end within one poll cycle (1 s; budget 5 s). 404 when the creator has no token.
+         */
+        post: operations["revokeOverlayToken"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/creator/me/overlay-token/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Update overlay token kinds, settings, room scope
+         * @description `kinds` entries outside tip/subscription/test are dropped.
+         *     `settings` carries overlay rendering config (theme,
+         *     min_amount_cents, goal label/amount, sound). `room_id: null`
+         *     clears the room scope. 404 when the creator has no token.
+         */
+        put: operations["putOverlayTokenConfig"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/creator/me/overlay-token/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Queue a test overlay alert
+         * @description Queues a synthetic `test` event through the same delivery path as a real tip, so the creator can check OBS placement. 404 with no token; 400 when revoked.
+         */
+        post: operations["sendOverlayTestAlert"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/overlay/{token}/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Overlay alert stream (SSE, token-authenticated)
+         * @description Server-sent events for an OBS browser source. Authenticated by the
+         *     overlay token itself — no Matrix credentials. Emits queued tip,
+         *     subscription and test alerts (1 s poll; alert latency well under
+         *     3 s). The cursor starts at the newest event, so reconnects never
+         *     replay history. Revocation or rotation ends the stream within one
+         *     poll cycle. Payloads contain only overlay-safe fields.
+         */
+        get: operations["overlayEventStream"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/_mm/internal/v1/ingest/resolve": {
         parameters: {
             query?: never;
@@ -2096,6 +2234,27 @@ export interface components {
             revoked: boolean;
         };
         /**
+         * @description The creator's overlay-token state, masked. The full token and its
+         *     hash never appear here. Mirrors mm-api's overlay token view (V074).
+         */
+        OverlayTokenView: {
+            has_token: boolean;
+            /** @example mm_overlay_0123abcd… */
+            masked_token?: string | null;
+            room_id?: string | null;
+            kinds?: string[];
+            settings?: Record<string, never>;
+            created_at?: string | null;
+            last_used_at?: string | null;
+            revoked: boolean;
+        };
+        OverlayTokenReveal: components["schemas"]["OverlayTokenView"] & {
+            /** @example mm_overlay_0123abcd... */
+            token?: string;
+            /** @example /overlay/mm_overlay_0123abcd... */
+            overlay_path?: string;
+        };
+        /**
          * @description Internal ingest-key resolution (stream-key plan §3.4, the single
          *     pinned contract). A successful resolve ensures a live broadcast
          *     exists for the creator: `stream_id` is their live stream in the
@@ -3001,6 +3160,180 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["NotFound"];
+        };
+    };
+    getOverlayToken: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The overlay-token state (masked). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OverlayTokenView"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    createOverlayToken: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    room_id?: string | null;
+                };
+            };
+        };
+        responses: {
+            /** @description The new token, shown once. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OverlayTokenReveal"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    rotateOverlayToken: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The new token, shown once. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OverlayTokenReveal"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    revokeOverlayToken: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Revoked. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        revoked?: boolean;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    putOverlayTokenConfig: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    kinds?: string[] | null;
+                    settings?: Record<string, never> | null;
+                    room_id?: string | null;
+                };
+            };
+        };
+        responses: {
+            /** @description The overlay-token state (masked). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OverlayTokenView"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    sendOverlayTestAlert: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Queued. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        queued?: boolean;
+                        event_id?: number;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    overlayEventStream: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                token: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Event stream. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": string;
+                };
+            };
+            401: components["responses"]["Unauthorized"];
         };
     };
     resolveIngestKey: {

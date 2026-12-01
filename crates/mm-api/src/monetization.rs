@@ -785,6 +785,9 @@ pub async fn submit_lightning_proof(
         .donations_amount_cents_total
         .inc_by(updated.amount_cents as u64);
 
+    // OBS overlay: same tip alert as the card path.
+    crate::overlay::queue_tip_event(&state, &updated).await;
+
     tracing::info!(
         donation_id = %donation_id,
         amount_cents = updated.amount_cents,
@@ -1016,6 +1019,9 @@ async fn donation_succeeded_side_effects(state: &SharedState, donation: &Donatio
         .donations_amount_cents_total
         .inc_by(donation.amount_cents as u64);
 
+    // OBS overlay: queue the tip alert for the recipient's overlay stream.
+    crate::overlay::queue_tip_event(state, donation).await;
+
     // Emit Matrix donation event.
     // Look up the stream to find the room.
     if let Ok(Some(stream)) = state
@@ -1130,6 +1136,10 @@ async fn handle_subscription_checkout_completed(
 
         // The fresh subscription must be visible on the very next check.
         subscription_changed(state, &row).await;
+
+        // OBS overlay: queue the new-subscription alert.
+        crate::overlay::queue_subscription_event(state, &row.creator_user_id, &row.subscriber_user_id)
+            .await;
     } else {
         tracing::info!(
             session_id,

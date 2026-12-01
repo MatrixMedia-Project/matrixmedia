@@ -478,6 +478,34 @@ impl SwitchClient {
         Ok(true)
     }
 
+    /// Move every viewer of a programme off this switch (relay drain or
+    /// node failure, TWITCH-68). Returns how many viewers were moved;
+    /// `Ok(0)` also when the switch has no such source (404) — a node being
+    /// drained may legitimately not carry the programme.
+    pub async fn move_source(&self, id: &str, reason: &str) -> Result<usize, String> {
+        let req = self
+            .http
+            .post(format!("{}/api/sources/{}/move", self.base_url, id))
+            .json(&serde_json::json!({ "reason": reason }));
+        let resp = self.apply_auth(req)
+            .send_timed(crate::http::DEP_SWITCH)
+            .await
+            .map_err(|e| format!("switch move request failed: {e}"))?;
+        let status = resp.status();
+        if status.as_u16() == 404 {
+            return Ok(0);
+        }
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!("switch move_source error {status}: {text}"));
+        }
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("switch move reply not JSON: {e}"))?;
+        Ok(body.get("moved").and_then(|v| v.as_u64()).unwrap_or(0) as usize)
+    }
+
     /// Switch a viewer to a different source.
     pub async fn switch_viewer(
         &self,

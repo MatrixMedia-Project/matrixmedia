@@ -123,22 +123,39 @@ func main() {
 	close(done)
 	stop()
 	wg.Wait()
-	log.Printf("final: connected=%d packets=%d join_errors=%d", connected.Load(), packets.Load(), joinErrors.Load())
+	log.Printf("final: connected=%d packets=%d join_errors=%d moves=%d", connected.Load(), packets.Load(), joinErrors.Load(), moves.Load())
 }
 
+// moves counts viewers that were told to move and rejoined (TWITCH-68).
+var moves atomic.Int64
+
 func runViewer(ctx context.Context, base, streamID, grantID string, idx int) error {
+	// A "move" over mm-control (relay drain/failure) means: hang up and
+	// rejoin at once — placement lands the new session on a healthy node.
+	// Loop sessions until the context ends or a join fails.
+	for {
+		moved, err := runSession(ctx, base, streamID, grantID, idx)
+		if err != nil || !moved {
+			return err
+		}
+		moves.Add(1)
+		log.Printf("viewer %d: moved, rejoining", idx)
+	}
+}
+
+func runSession(ctx context.Context, base, streamID, grantID string, idx int) (bool, error) {
 	join, err := publicJoin(ctx, base, streamID, grantID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if join.SwitchURL == "" || join.SwitchViewerID == "" || join.SwitchSourceID == "" {
-		return fmt.Errorf("join response carries no switch credentials (switch_url=%q)", join.SwitchURL)
+		return false, fmt.Errorf("join response carries no switch credentials (switch_url=%q)", join.SwitchURL)
 	}
 
 	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{ICEServers: iceServers})
 	if err != nil {
 		//nolint:wrapcheck
-		return err
+		return false, err
 	}
 	defer pc.Close() //nolint:errcheck
 
@@ -166,35 +183,45 @@ func runViewer(ctx context.Context, base, streamID, grantID string, idx int) err
 	dc, err := pc.CreateDataChannel("mm-control", nil)
 	if err != nil {
 		//nolint:wrapcheck
-		return err
+		return false, err
 	}
+	moved := make(chan struct{}, 1)
 	dc.OnMessage(func(m webrtc.DataChannelMessage) {
 		log.Print(formatControl(idx, time.Now(), m.Data))
+		var ctl struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(m.Data, &ctl) == nil && ctl.Type == "move" {
+			select {
+			case moved <- struct{}{}:
+			default:
+			}
+		}
 	})
 	// Pinned m-line order: audio, then video.
 	if _, err = pc.AddTransceiverFromKind(webrtc.RTPCodecTypeAudio, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly}); err != nil {
 		//nolint:wrapcheck
-		return err
+		return false, err
 	}
 	if _, err = pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly}); err != nil {
 		//nolint:wrapcheck
-		return err
+		return false, err
 	}
 
 	offer, err := pc.CreateOffer(nil)
 	if err != nil {
 		//nolint:wrapcheck
-		return err
+		return false, err
 	}
 	gathered := webrtc.GatheringCompletePromise(pc)
 	if err = pc.SetLocalDescription(offer); err != nil {
 		//nolint:wrapcheck
-		return err
+		return false, err
 	}
 	<-gathered
 	local := pc.LocalDescription()
 	if local == nil {
-		return fmt.Errorf("local description vanished after gather")
+		return false, fmt.Errorf("local description vanished after gather")
 	}
 
 	// The fleet viewer proxy admits anonymous share-link viewers from the
@@ -208,11 +235,11 @@ func runViewer(ctx context.Context, base, streamID, grantID string, idx int) err
 		Offer:    *local,
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err = pc.SetRemoteDescription(answer); err != nil {
 		//nolint:wrapcheck
-		return err
+		return false, err
 	}
 
 	select {
@@ -220,13 +247,17 @@ func runViewer(ctx context.Context, base, streamID, grantID string, idx int) err
 		connected.Add(1)
 		defer connected.Add(-1)
 	case <-ctx.Done():
-		return nil
+		return false, nil
 	case <-time.After(20 * time.Second):
-		return fmt.Errorf("peer connection did not reach connected")
+		return false, fmt.Errorf("peer connection did not reach connected")
 	}
 
-	<-ctx.Done()
-	return nil
+	select {
+	case <-moved:
+		return true, nil
+	case <-ctx.Done():
+		return false, nil
+	}
 }
 
 func publicJoin(ctx context.Context, base, streamID, grantID string) (*joinResponse, error) {

@@ -1202,6 +1202,21 @@ components:
         status:
           type: string
           enum: [active, past_due, cancelled, expired]
+        price_cents:
+          type: integer
+          format: int64
+          nullable: true
+        currency:
+          type: string
+          nullable: true
+        cancel_at_period_end:
+          type: boolean
+          description: Pending cancellation; access continues to current_period_end. Distinct from status cancelled.
+        receipt_url:
+          type: string
+          format: uri
+          nullable: true
+          description: Hosted invoice URL of the newest invoice (the receipt).
         current_period_end:
           type: string
           format: date-time

@@ -475,3 +475,30 @@ async fn resume_clears_pending_cancellation_and_change_tier_swaps() {
     assert_eq!(now_tier, tier2);
     cleanup(&s.pool, &f).await;
 }
+
+#[tokio::test]
+async fn subscription_list_carries_receipt_and_self_service_fields() {
+    let Some(s) = start().await else { return };
+    let f = fixture("ga_receipt");
+    let tier = paid_tier(&s.pool, &f.creator, None).await;
+    let stripe_sub = format!("sub_test_{}", Uuid::new_v4().simple());
+    subscription(&s.pool, &f, None, tier, "active", &stripe_sub).await;
+    let inv = format!("in_test_{}", Uuid::new_v4().simple());
+    send_webhook(&s, "invoice.paid", invoice(&stripe_sub, &inv)).await;
+
+    let (token, _) = mm_core::auth::issue_session_token(&f.subscriber, JWT_KEY).unwrap();
+    let res = reqwest::Client::new()
+        .get(format!("{}/_mm/client/v1/subscriptions", s.base))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: Value = res.json().await.unwrap();
+    let sub = &body["subscriptions"][0];
+    assert_eq!(sub["receipt_url"], "https://invoice.stripe.com/i/test");
+    assert_eq!(sub["cancel_at_period_end"], false);
+    assert_eq!(sub["price_cents"], 500);
+    assert_eq!(sub["status"], "active");
+    cleanup(&s.pool, &f).await;
+}

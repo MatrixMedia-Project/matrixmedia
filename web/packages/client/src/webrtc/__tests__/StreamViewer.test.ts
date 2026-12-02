@@ -914,6 +914,59 @@ describe("StreamViewer follows an mm-switch move", () => {
     expect(v.mediaStream).toBe(net.connections[2].stream);
   });
 
+  it("a reconnecting listener that disconnects makes no join call", async () => {
+    vi.useFakeTimers();
+    const net = fakeNodes();
+    const rejoin = vi.fn().mockResolvedValue(JOIN_B);
+    const v = new StreamViewer({
+      switchPeerConnectionFactory: net.factory,
+      switchFetch: net.fetchFn,
+      rejoin,
+    });
+    await v.connect(JOIN_A);
+    const events = record(v);
+    v.on("reconnecting", () => void v.disconnect());
+
+    net.connections[0].move();
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    // A join takes a viewer seat on the server: none for a viewer that left.
+    expect(rejoin).not.toHaveBeenCalled();
+    expect(net.connections).toHaveLength(1);
+    expect(events).toEqual(["moved", "reconnecting", "disconnected"]);
+  });
+
+  it("a connect() from outside starts with a fresh budget", async () => {
+    vi.useFakeTimers();
+    const net = fakeNodes();
+    const rejoin = vi.fn().mockResolvedValue(JOIN_B);
+    const v = new StreamViewer({
+      switchPeerConnectionFactory: net.factory,
+      switchFetch: net.fetchFn,
+      rejoin,
+    });
+    await v.connect(JOIN_A);
+    // Spend every try: each node the viewer lands on moves it on at once.
+    for (let i = 0; i < MOVE_REJOIN_DELAYS_MS.length; i++) {
+      net.connections[i].move();
+      await vi.advanceTimersByTimeAsync(MOVE_REJOIN_DELAYS_MS[i]);
+    }
+    net.connections[net.connections.length - 1].move();
+    await settle();
+    expect(rejoin).toHaveBeenCalledTimes(MOVE_REJOIN_DELAYS_MS.length);
+    expect(v.mediaStream).toBeNull();
+
+    // The app connects again by itself, well inside the "stable" window,
+    // and that node is drained too.
+    await v.connect(JOIN_A);
+    const events = record(v);
+    net.connections[net.connections.length - 1].move();
+    await settle();
+
+    expect(rejoin).toHaveBeenCalledTimes(MOVE_REJOIN_DELAYS_MS.length + 1);
+    expect(events).toEqual(["moved", "reconnecting", "reconnected"]);
+  });
+
   it("a fresh join without switch credentials is a failed try, not a LiveKit connect", async () => {
     vi.useFakeTimers();
     const net = fakeNodes();

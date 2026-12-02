@@ -146,7 +146,7 @@ export class StreamViewer {
   private generation = 0;
   /** True from a move until its rejoin succeeded, gave up or was cancelled. */
   private followingMove = false;
-  /** Rejoin tries spent since the last stable connection. */
+  /** Rejoin tries spent since the last stable connection or connect(). */
   private moveTries = 0;
   /** When the last move rejoin connected (ms since epoch; 0 = never). */
   private lastRejoinAt = 0;
@@ -215,9 +215,11 @@ export class StreamViewer {
    * was anonymous so the fleet viewer proxy can admit the offer.
    */
   async connect(join: JoinStreamResponse, grant?: SwitchViewerGrant): Promise<void> {
-    // A connect from outside supersedes a move rejoin still in flight.
+    // A connect from outside supersedes a move rejoin still in flight, and
+    // is a new start: it gets the full set of rejoin tries.
     this.generation++;
     this.followingMove = false;
+    this.moveTries = 0;
     if (!join.e2ee?.enabled && canConnectViaSwitch(join)) {
       try {
         await this.connectViaSwitch(join, grant);
@@ -331,8 +333,11 @@ export class StreamViewer {
       const delay = MOVE_REJOIN_DELAYS_MS[this.moveTries++];
       if (delay > 0) {
         await new Promise<void>((resolve) => setTimeout(resolve, delay));
-        if (this.generation !== generation) return;
       }
+      // Checked before every join, the immediate first one too: a
+      // `reconnecting` listener may have disconnected, and a join takes a
+      // viewer seat on the server.
+      if (this.generation !== generation) return;
       try {
         const join = await rejoin();
         if (this.generation !== generation) return;

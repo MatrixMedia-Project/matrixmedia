@@ -13,10 +13,14 @@
  * gathering before the POST.
  *
  * The `mm-control` channel carries: `{"type":"caption","segments":[…]}` live
- * caption batches and `{"type":"ended","source":"stream-<id>"}` when the
- * source goes away. A control channel that opened and then closed likewise
- * means "the source is gone"; one that never opened means nothing (servers
- * without the channel never accept it).
+ * caption batches, `{"type":"ended","source":"stream-<id>"}` when the
+ * source goes away, and `{"type":"move","source":"stream-<id>","reason":…}`
+ * when this node lets the viewer go while the stream is still live (a relay
+ * is drained, or relay delivery stops) — the viewer should join again and
+ * is placed on a node that still has the stream. A control channel that
+ * opened and then closed likewise means "the source is gone", unless a
+ * "move" came first; one that never opened means nothing (servers without
+ * the channel never accept it).
  */
 import { Emitter, type Listener } from "./emitter";
 import type { JoinStreamResponse } from "../types";
@@ -40,6 +44,14 @@ export interface SwitchTrackEvent {
   mediaStream: MediaStream;
 }
 
+/** Payload for the `moved` event: this node is letting the viewer go. */
+export interface SwitchMoveEvent {
+  /** The programme source the move is for (`stream-<id>`); empty if omitted. */
+  source: string;
+  /** Why the node let the viewer go (e.g. "drain"); empty if omitted. */
+  reason: string;
+}
+
 /** Event map for {@link SwitchViewer}. */
 export interface SwitchViewerEvents {
   connected: void;
@@ -48,6 +60,12 @@ export interface SwitchViewerEvents {
   error: Error;
   /** mm-switch says the source is gone (host ended / publisher dropped). */
   ended: void;
+  /**
+   * mm-switch is hanging up on this node while the stream is still live:
+   * join again to be placed on a node that has it. Never followed by
+   * `ended` on this connection.
+   */
+  moved: SwitchMoveEvent;
   /** A live-caption batch off the control channel. */
   captions: SwitchCaptionSegment[];
 }
@@ -123,6 +141,24 @@ export function isSwitchEndedMessage(text: string): boolean {
   }
 }
 
+/** Decode mm-switch's "move" control message; null for any other payload. */
+export function parseSwitchMoveMessage(text: string): SwitchMoveEvent | null {
+  try {
+    const root = JSON.parse(text) as {
+      type?: unknown;
+      source?: unknown;
+      reason?: unknown;
+    };
+    if (root.type !== "move") return null;
+    return {
+      source: typeof root.source === "string" ? root.source : "",
+      reason: typeof root.reason === "string" ? root.reason : "",
+    };
+  } catch {
+    return null;
+  }
+}
+
 export interface SwitchViewerOptions {
   /** Override the default ICE server list (tests / other deployments). */
   iceServers?: ReadonlyArray<RTCIceServer>;
@@ -148,7 +184,8 @@ export interface SwitchViewerGrant {
  * Plain-WebRTC viewer against mm-switch. One instance, one connection:
  * connect() may be called once; disconnect() releases the PeerConnection.
  * There is no automatic reconnect on this transport (mm-switch has no
- * renegotiation) — consumers surface `disconnected`/`ended` and re-join.
+ * renegotiation) — consumers surface `disconnected`/`ended`/`moved` and
+ * re-join (at once on `moved`: the stream is still live).
  */
 export class SwitchViewer {
   private readonly emitter = new Emitter<SwitchViewerEvents>();
@@ -158,6 +195,8 @@ export class SwitchViewer {
   private pc: RTCPeerConnection | null = null;
   private disconnectedEmitted = false;
   private controlOpened = false;
+  /** A "move" arrived: the hangup that follows is not the stream ending. */
+  private moved = false;
   private _mediaStream: MediaStream | null = null;
 
   constructor(opts: SwitchViewerOptions = {}) {
@@ -361,12 +400,20 @@ export class SwitchViewer {
       }
       if (isSwitchEndedMessage(ev.data)) {
         this.emitter.emit("ended", undefined);
+        return;
+      }
+      const move = parseSwitchMoveMessage(ev.data);
+      if (move) {
+        this.moved = true;
+        this.emitter.emit("moved", move);
       }
     };
     channel.onclose = () => {
       // A channel that opened and then closed means the source is gone;
       // one that never opened means nothing (servers without the channel).
-      if (this.controlOpened) {
+      // After a "move" the close is this node hanging up, not the stream
+      // ending, so it must not read as `ended`.
+      if (this.controlOpened && !this.moved) {
         this.emitter.emit("ended", undefined);
       }
     };

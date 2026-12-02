@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { JoinStreamResponse } from "../../types";
 
 // ---------------------------------------------------------------------------
@@ -70,7 +70,11 @@ vi.mock("livekit-client", () => {
 });
 
 import * as LK from "livekit-client";
-import { StreamViewer } from "../StreamViewer";
+import {
+  StreamViewer,
+  MOVE_REJOIN_DELAYS_MS,
+  MOVE_REJOIN_STABLE_MS,
+} from "../StreamViewer";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const lk = LK as any;
@@ -342,5 +346,619 @@ describe("StreamViewer switch transport selection", () => {
     await v.connect({ ...JOIN_SWITCH, e2ee: JOIN_E2EE.e2ee });
     expect(pc.ontrack).toBeNull();
     expect(connectMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// mm-switch "move": a node lets its viewers go while the stream is still live
+// (a relay is drained, or relay delivery stops). The viewer must join again
+// by itself and land on the node the fresh join names — not end up
+// disconnected, and not treat the hangup as the broadcast ending.
+// ---------------------------------------------------------------------------
+
+describe("StreamViewer follows an mm-switch move", () => {
+  beforeEach(() => {
+    connectMock.mockClear();
+    disconnectMock.mockClear();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** The relay the viewer starts on. */
+  const JOIN_A: JoinStreamResponse = {
+    ...JOIN,
+    switchUrl: "https://relay-a.example",
+    switchSourceId: "stream-123",
+    switchViewerId: "viewer-a",
+    switchViewerToken: "token-a",
+  };
+  /** What a fresh join answers after the move: the node that has the stream. */
+  const JOIN_B: JoinStreamResponse = {
+    ...JOIN,
+    switchUrl: "https://origin.example",
+    switchSourceId: "stream-123",
+    switchViewerId: "viewer-b",
+    switchViewerToken: "token-b",
+  };
+
+  /** One viewer connection, with the node's side of the control channel. */
+  interface NodeConnection {
+    stream: MediaStream;
+    closed: boolean;
+    /** The node says "move", then hangs up (programme_move.go). */
+    move(): void;
+    /** The node says "ended", then hangs up (Viewer.EndProgramme). */
+    end(): void;
+    /** The node hangs up with no message at all. */
+    hangUp(): void;
+  }
+
+  interface Offer {
+    url: string;
+    authorization: string | undefined;
+    body: Record<string, unknown>;
+  }
+
+  /**
+   * Fake mm-switch nodes: every PeerConnection the viewer opens (in order)
+   * and every offer it POSTs. Each answered connection opens the control
+   * channel and serves one video track. `offerStatuses[n]` is the HTTP
+   * status of the n-th offer (default 200); a connection listed in
+   * `withoutMedia` is answered but never serves a track; `holdOffer(n)` may
+   * return a promise the n-th offer waits on before it is answered.
+   */
+  function fakeNodes(
+    offerStatuses: number[] = [],
+    opts: {
+      withoutMedia?: number[];
+      holdOffer?: (n: number) => Promise<void> | undefined;
+    } = {},
+  ) {
+    const connections: NodeConnection[] = [];
+    const offers: Offer[] = [];
+
+    const factory = (): RTCPeerConnection => {
+      const index = connections.length;
+      const stream = { id: `ms-${index}` } as unknown as MediaStream;
+      const channel: {
+        onopen: ((ev: Event) => void) | null;
+        onmessage: ((ev: MessageEvent) => void) | null;
+        onclose: ((ev: Event) => void) | null;
+      } = { onopen: null, onmessage: null, onclose: null };
+      const say = (msg: Record<string, string>) =>
+        channel.onmessage?.({ data: JSON.stringify(msg) } as MessageEvent);
+      const hangUp = () => channel.onclose?.(new Event("close"));
+      const connection: NodeConnection = {
+        stream,
+        closed: false,
+        move() {
+          say({ type: "move", source: "stream-123", reason: "drain" });
+          hangUp();
+        },
+        end() {
+          say({ type: "ended", source: "stream-123" });
+          hangUp();
+        },
+        hangUp,
+      };
+      const pc = {
+        iceGatheringState: "complete",
+        connectionState: "new",
+        localDescription: null as unknown,
+        ontrack: null as ((ev: unknown) => void) | null,
+        onconnectionstatechange: null as ((ev: unknown) => void) | null,
+        createDataChannel: () => channel,
+        addTransceiver: () => ({}),
+        createOffer: () => Promise.resolve({ type: "offer", sdp: "o" }),
+        setLocalDescription(d: unknown) {
+          pc.localDescription = d;
+          return Promise.resolve();
+        },
+        setRemoteDescription() {
+          pc.connectionState = "connected";
+          pc.onconnectionstatechange?.({});
+          channel.onopen?.(new Event("open"));
+          if (!opts.withoutMedia?.includes(index)) {
+            pc.ontrack?.({ track: { kind: "video" }, streams: [stream] });
+          }
+          return Promise.resolve();
+        },
+        addEventListener() {},
+        removeEventListener() {},
+        close() {
+          connection.closed = true;
+        },
+      };
+      connections.push(connection);
+      return pc as unknown as RTCPeerConnection;
+    };
+
+    const fetchFn = vi.fn(
+      async (url: string, init: { headers: Record<string, string>; body: string }) => {
+        offers.push({
+          url,
+          authorization: init.headers.Authorization,
+          body: JSON.parse(init.body) as Record<string, unknown>,
+        });
+        const status = offerStatuses[offers.length - 1] ?? 200;
+        await opts.holdOffer?.(offers.length - 1);
+        return {
+          ok: status === 200,
+          status,
+          json: async () => ({ answer: { type: "answer", sdp: "a" } }),
+        };
+      },
+    );
+
+    return {
+      connections,
+      offers,
+      factory,
+      fetchFn: fetchFn as unknown as typeof fetch,
+    };
+  }
+
+  /** Record, in order, the lifecycle events a consumer would see. */
+  function record(v: StreamViewer): string[] {
+    const events: string[] = [];
+    const names = ["moved", "reconnecting", "reconnected", "disconnected", "error"] as const;
+    for (const name of names) {
+      v.on(name, () => {
+        events.push(name);
+      });
+    }
+    return events;
+  }
+
+  /** Let every pending promise chain run; fires fake timers that are due now. */
+  const settle = () => vi.advanceTimersByTimeAsync(0);
+
+  it("rejoins exactly once on a move, on the node the fresh join names, with no disconnect", async () => {
+    const net = fakeNodes();
+    const rejoin = vi.fn().mockResolvedValue(JOIN_B);
+    const v = new StreamViewer({
+      switchPeerConnectionFactory: net.factory,
+      switchFetch: net.fetchFn,
+      rejoin,
+    });
+    await v.connect(JOIN_A);
+    const events = record(v);
+
+    net.connections[0].move();
+    await vi.waitFor(() => expect(events).toContain("reconnected"));
+
+    expect(rejoin).toHaveBeenCalledTimes(1);
+    expect(net.offers.map((o) => o.url)).toEqual([
+      "https://relay-a.example/api/viewers/offer",
+      "https://origin.example/api/viewers/offer",
+    ]);
+    // The second offer carries the FRESH join's credentials. (Derived from
+    // the fixture: a literal bearer string would trip secret redaction.)
+    expect(net.offers[1].authorization).toBe(`Bearer ${JOIN_B.switchViewerToken}`);
+    expect(net.offers[1].body).toEqual({
+      id: "viewer-b",
+      offer: { type: "offer", sdp: "o" },
+      source_id: "stream-123",
+    });
+    expect(events).toEqual(["moved", "reconnecting", "reconnected"]);
+    expect(net.connections[0].closed).toBe(true);
+    expect(v.mediaStream).toBe(net.connections[1].stream);
+    expect(connectMock).not.toHaveBeenCalled();
+  });
+
+  it("a share-link viewer's rejoin offers with the same grant and the fresh viewer token", async () => {
+    const net = fakeNodes();
+    const rejoin = vi.fn().mockResolvedValue(JOIN_B);
+    const v = new StreamViewer({
+      switchPeerConnectionFactory: net.factory,
+      switchFetch: net.fetchFn,
+      rejoin,
+    });
+    await v.connect(JOIN_A, { grantId: "grant-1", accessToken: "paywall-proof" });
+    const events = record(v);
+
+    net.connections[0].move();
+    await vi.waitFor(() => expect(events).toContain("reconnected"));
+
+    expect(rejoin).toHaveBeenCalledTimes(1);
+    expect(net.offers[1].body).toEqual({
+      id: "viewer-b",
+      offer: { type: "offer", sdp: "o" },
+      source_id: "stream-123",
+      grant_id: "grant-1",
+      viewer_token: JOIN_B.switchViewerToken,
+      access_token: "paywall-proof",
+    });
+  });
+
+  it.each([
+    ["an ended message", (c: NodeConnection) => c.end()],
+    ["a hangup with no message", (c: NodeConnection) => c.hangUp()],
+  ])("%s disconnects as before and is never rejoined", async (_name, endIt) => {
+    vi.useFakeTimers();
+    const net = fakeNodes();
+    const rejoin = vi.fn().mockResolvedValue(JOIN_B);
+    const v = new StreamViewer({
+      switchPeerConnectionFactory: net.factory,
+      switchFetch: net.fetchFn,
+      rejoin,
+    });
+    await v.connect(JOIN_A);
+    const events = record(v);
+
+    endIt(net.connections[0]);
+    // Long enough for every backoff a wrongly started rejoin would use.
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(events).toEqual(["disconnected"]);
+    expect(rejoin).not.toHaveBeenCalled();
+    expect(net.connections).toHaveLength(1);
+    expect(net.connections[0].closed).toBe(true);
+  });
+
+  it("after a move, the new connection ending is a real end: no second rejoin", async () => {
+    vi.useFakeTimers();
+    const net = fakeNodes();
+    const rejoin = vi.fn().mockResolvedValue(JOIN_B);
+    const v = new StreamViewer({
+      switchPeerConnectionFactory: net.factory,
+      switchFetch: net.fetchFn,
+      rejoin,
+    });
+    await v.connect(JOIN_A);
+    const events = record(v);
+    net.connections[0].move();
+    await settle();
+    expect(events).toEqual(["moved", "reconnecting", "reconnected"]);
+
+    net.connections[1].end();
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(events).toEqual(["moved", "reconnecting", "reconnected", "disconnected"]);
+    expect(rejoin).toHaveBeenCalledTimes(1);
+    expect(net.connections).toHaveLength(2);
+  });
+
+  it("with no rejoin callback a move is surfaced as moved, then disconnected", async () => {
+    const net = fakeNodes();
+    const v = new StreamViewer({
+      switchPeerConnectionFactory: net.factory,
+      switchFetch: net.fetchFn,
+    });
+    await v.connect(JOIN_A);
+    const events = record(v);
+
+    net.connections[0].move();
+    await vi.waitFor(() => expect(events).toContain("disconnected"));
+
+    expect(events).toEqual(["moved", "disconnected"]);
+    expect(net.connections).toHaveLength(1);
+    expect(net.connections[0].closed).toBe(true);
+  });
+
+  it("retries a failed fresh join after a backoff", async () => {
+    vi.useFakeTimers();
+    const net = fakeNodes();
+    const rejoin = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("join: HTTP 503"))
+      .mockResolvedValue(JOIN_B);
+    const v = new StreamViewer({
+      switchPeerConnectionFactory: net.factory,
+      switchFetch: net.fetchFn,
+      rejoin,
+    });
+    await v.connect(JOIN_A);
+    const events = record(v);
+
+    net.connections[0].move();
+    await settle();
+    // The first try is immediate and failed; the second waits its backoff.
+    expect(rejoin).toHaveBeenCalledTimes(1);
+    expect(events).toEqual(["moved", "reconnecting"]);
+    await vi.advanceTimersByTimeAsync(MOVE_REJOIN_DELAYS_MS[1] - 1);
+    expect(rejoin).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(rejoin).toHaveBeenCalledTimes(2);
+    expect(events).toEqual(["moved", "reconnecting", "reconnected"]);
+    expect(v.mediaStream).toBe(net.connections[1].stream);
+  });
+
+  it("retries on mm-switch when the node refuses the offer: no LiveKit fallback, no error surfaced", async () => {
+    vi.useFakeTimers();
+    // Offer 1 (first join) is fine; offer 2 hits a node that no longer has
+    // the stream; offer 3 is fine.
+    const net = fakeNodes([200, 404, 200]);
+    const rejoin = vi.fn().mockResolvedValue(JOIN_B);
+    const v = new StreamViewer({
+      switchPeerConnectionFactory: net.factory,
+      switchFetch: net.fetchFn,
+      rejoin,
+    });
+    await v.connect(JOIN_A);
+    const events = record(v);
+
+    net.connections[0].move();
+    await vi.advanceTimersByTimeAsync(MOVE_REJOIN_DELAYS_MS[1]);
+
+    expect(rejoin).toHaveBeenCalledTimes(2);
+    expect(net.offers).toHaveLength(3);
+    // On a switch-native server the LiveKit room is empty: falling back
+    // would "succeed" and strand the viewer without media.
+    expect(connectMock).not.toHaveBeenCalled();
+    expect(events).toEqual(["moved", "reconnecting", "reconnected"]);
+    expect(v.mediaStream).toBe(net.connections[2].stream);
+  });
+
+  it("follows a node that keeps moving it only a bounded number of times, then gives up", async () => {
+    vi.useFakeTimers();
+    const net = fakeNodes();
+    const rejoin = vi.fn().mockResolvedValue(JOIN_B);
+    const v = new StreamViewer({
+      switchPeerConnectionFactory: net.factory,
+      switchFetch: net.fetchFn,
+      rejoin,
+    });
+    await v.connect(JOIN_A);
+    const events = record(v);
+    const errors: Error[] = [];
+    v.on("error", (e) => errors.push(e));
+
+    // Every node the viewer lands on moves it again straight away.
+    for (let i = 0; i < MOVE_REJOIN_DELAYS_MS.length; i++) {
+      net.connections[i].move();
+      await vi.advanceTimersByTimeAsync(MOVE_REJOIN_DELAYS_MS[i]);
+      expect(net.connections).toHaveLength(i + 2);
+    }
+    net.connections[net.connections.length - 1].move();
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(rejoin).toHaveBeenCalledTimes(MOVE_REJOIN_DELAYS_MS.length);
+    expect(net.connections).toHaveLength(MOVE_REJOIN_DELAYS_MS.length + 1);
+    expect(events.slice(-4)).toEqual(["moved", "reconnecting", "disconnected", "error"]);
+    expect(errors).toHaveLength(1);
+    expect(errors[0].message).toMatch(/moved/i);
+    expect(v.mediaStream).toBeNull();
+  });
+
+  it("gives up with one error after every try failed", async () => {
+    vi.useFakeTimers();
+    const net = fakeNodes();
+    const rejoin = vi.fn().mockRejectedValue(new Error("join: HTTP 404"));
+    const v = new StreamViewer({
+      switchPeerConnectionFactory: net.factory,
+      switchFetch: net.fetchFn,
+      rejoin,
+    });
+    await v.connect(JOIN_A);
+    const events = record(v);
+    const errors: Error[] = [];
+    v.on("error", (e) => errors.push(e));
+
+    net.connections[0].move();
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(rejoin).toHaveBeenCalledTimes(MOVE_REJOIN_DELAYS_MS.length);
+    expect(events).toEqual(["moved", "reconnecting", "disconnected", "error"]);
+    expect(errors).toHaveLength(1);
+    expect(errors[0].message).toContain("join: HTTP 404");
+  });
+
+  it("a connection that stayed up starts the next move with a fresh budget", async () => {
+    vi.useFakeTimers();
+    const net = fakeNodes();
+    const rejoin = vi.fn().mockResolvedValue(JOIN_B);
+    const v = new StreamViewer({
+      switchPeerConnectionFactory: net.factory,
+      switchFetch: net.fetchFn,
+      rejoin,
+    });
+    await v.connect(JOIN_A);
+    net.connections[0].move();
+    await settle();
+    expect(net.connections).toHaveLength(2);
+
+    await vi.advanceTimersByTimeAsync(MOVE_REJOIN_STABLE_MS + 1);
+    net.connections[1].move();
+    await settle();
+
+    // Immediate again: no backoff carried over from the earlier move.
+    expect(rejoin).toHaveBeenCalledTimes(2);
+    expect(net.connections).toHaveLength(3);
+  });
+
+  it("disconnect() while a rejoin is pending cancels it and reports disconnected once", async () => {
+    vi.useFakeTimers();
+    const net = fakeNodes();
+    const rejoin = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("join: HTTP 503"))
+      .mockResolvedValue(JOIN_B);
+    const v = new StreamViewer({
+      switchPeerConnectionFactory: net.factory,
+      switchFetch: net.fetchFn,
+      rejoin,
+    });
+    await v.connect(JOIN_A);
+    const events = record(v);
+    net.connections[0].move();
+    await settle();
+    expect(events).toEqual(["moved", "reconnecting"]);
+
+    await v.disconnect();
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(rejoin).toHaveBeenCalledTimes(1);
+    expect(net.connections).toHaveLength(1);
+    expect(events).toEqual(["moved", "reconnecting", "disconnected"]);
+  });
+
+  it("disconnect() while the fresh join is still being fetched opens no new connection", async () => {
+    vi.useFakeTimers();
+    const net = fakeNodes();
+    let answerJoin: (join: JoinStreamResponse) => void = () => {};
+    const rejoin = vi.fn(
+      () =>
+        new Promise<JoinStreamResponse>((resolve) => {
+          answerJoin = resolve;
+        }),
+    );
+    const v = new StreamViewer({
+      switchPeerConnectionFactory: net.factory,
+      switchFetch: net.fetchFn,
+      rejoin,
+    });
+    await v.connect(JOIN_A);
+    const events = record(v);
+    net.connections[0].move();
+    await settle();
+    expect(rejoin).toHaveBeenCalledTimes(1);
+
+    await v.disconnect();
+    answerJoin(JOIN_B);
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(net.connections).toHaveLength(1);
+    expect(net.offers).toHaveLength(1);
+    expect(events).toEqual(["moved", "reconnecting", "disconnected"]);
+    expect(rejoin).toHaveBeenCalledTimes(1);
+  });
+
+  it("disconnect() while a rejoin is attaching tears the new connection down", async () => {
+    vi.useFakeTimers();
+    let answerSecondOffer: () => void = () => {};
+    const net = fakeNodes([], {
+      holdOffer: (n) =>
+        n === 1
+          ? new Promise<void>((resolve) => {
+              answerSecondOffer = resolve;
+            })
+          : undefined,
+    });
+    const rejoin = vi.fn().mockResolvedValue(JOIN_B);
+    const v = new StreamViewer({
+      switchPeerConnectionFactory: net.factory,
+      switchFetch: net.fetchFn,
+      rejoin,
+    });
+    await v.connect(JOIN_A);
+    const events = record(v);
+    net.connections[0].move();
+    await settle();
+    // The rejoin's offer is on the wire, not answered yet.
+    expect(net.offers).toHaveLength(2);
+
+    await v.disconnect();
+    answerSecondOffer();
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(net.connections[1].closed).toBe(true);
+    expect(events).toEqual(["moved", "reconnecting", "disconnected"]);
+    expect(rejoin).toHaveBeenCalledTimes(1);
+    expect(v.mediaStream).toBeNull();
+  });
+
+  it("the stream ending while the rejoin attaches stops the rejoin", async () => {
+    vi.useFakeTimers();
+    // The node the fresh join names answers, but the broadcast ends before
+    // it serves any media.
+    const net = fakeNodes([], { withoutMedia: [1] });
+    const rejoin = vi.fn().mockResolvedValue(JOIN_B);
+    const v = new StreamViewer({
+      switchPeerConnectionFactory: net.factory,
+      switchFetch: net.fetchFn,
+      rejoin,
+    });
+    await v.connect(JOIN_A);
+    const events = record(v);
+    net.connections[0].move();
+    await settle();
+    expect(net.connections).toHaveLength(2);
+
+    net.connections[1].end();
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(events).toEqual(["moved", "reconnecting", "disconnected"]);
+    expect(rejoin).toHaveBeenCalledTimes(1);
+    expect(net.connections).toHaveLength(2);
+    expect(connectMock).not.toHaveBeenCalled();
+  });
+
+  it("a move before the new node served media fails that try; the next try follows", async () => {
+    vi.useFakeTimers();
+    const net = fakeNodes([], { withoutMedia: [1] });
+    const rejoin = vi.fn().mockResolvedValue(JOIN_B);
+    const v = new StreamViewer({
+      switchPeerConnectionFactory: net.factory,
+      switchFetch: net.fetchFn,
+      rejoin,
+    });
+    await v.connect(JOIN_A);
+    const events = record(v);
+    net.connections[0].move();
+    await settle();
+    expect(net.connections).toHaveLength(2);
+
+    // The node picked first is itself being emptied.
+    net.connections[1].move();
+    await vi.advanceTimersByTimeAsync(MOVE_REJOIN_DELAYS_MS[1]);
+
+    // One follow, two tries — not a second follow stacked on the first.
+    expect(events).toEqual(["moved", "reconnecting", "reconnected"]);
+    expect(rejoin).toHaveBeenCalledTimes(2);
+    expect(net.connections).toHaveLength(3);
+    expect(net.connections[1].closed).toBe(true);
+    expect(v.mediaStream).toBe(net.connections[2].stream);
+  });
+
+  it("a fresh join without switch credentials is a failed try, not a LiveKit connect", async () => {
+    vi.useFakeTimers();
+    const net = fakeNodes();
+    // JOIN carries no mm-switch fields. The viewer was on mm-switch, where
+    // the LiveKit room is empty: connecting there would look like success.
+    const rejoin = vi.fn().mockResolvedValueOnce(JOIN).mockResolvedValue(JOIN_B);
+    const v = new StreamViewer({
+      switchPeerConnectionFactory: net.factory,
+      switchFetch: net.fetchFn,
+      rejoin,
+    });
+    await v.connect(JOIN_A);
+    const events = record(v);
+
+    net.connections[0].move();
+    await settle();
+    expect(connectMock).not.toHaveBeenCalled();
+    expect(events).toEqual(["moved", "reconnecting"]);
+    await vi.advanceTimersByTimeAsync(MOVE_REJOIN_DELAYS_MS[1]);
+
+    expect(rejoin).toHaveBeenCalledTimes(2);
+    expect(connectMock).not.toHaveBeenCalled();
+    expect(events).toEqual(["moved", "reconnecting", "reconnected"]);
+    expect(v.mediaStream).toBe(net.connections[1].stream);
+  });
+
+  it("a moved listener that disconnects stops the rejoin before it starts", async () => {
+    vi.useFakeTimers();
+    const net = fakeNodes();
+    const rejoin = vi.fn().mockResolvedValue(JOIN_B);
+    const v = new StreamViewer({
+      switchPeerConnectionFactory: net.factory,
+      switchFetch: net.fetchFn,
+      rejoin,
+    });
+    await v.connect(JOIN_A);
+    const events = record(v);
+    v.on("moved", () => void v.disconnect());
+
+    net.connections[0].move();
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(rejoin).not.toHaveBeenCalled();
+    expect(net.connections).toHaveLength(1);
+    expect(net.connections[0].closed).toBe(true);
+    expect(events).toEqual(["moved", "disconnected"]);
   });
 });

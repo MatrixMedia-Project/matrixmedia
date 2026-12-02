@@ -15,9 +15,25 @@ import {
   SwitchViewer,
   canConnectViaSwitch,
   type SwitchCaptionSegment,
+  type SwitchMoveEvent,
   type SwitchTrackEvent,
   type SwitchViewerGrant,
 } from "./SwitchViewer";
+
+/**
+ * Following an mm-switch "move": how long to wait before each rejoin try.
+ * The first try is immediate; the list's length bounds the tries, so a node
+ * that keeps moving the viewer (or a join that keeps failing) cannot loop.
+ */
+export const MOVE_REJOIN_DELAYS_MS: ReadonlyArray<number> = Object.freeze([
+  0, 1_000, 2_000, 4_000,
+]);
+
+/**
+ * A rejoined connection that has lasted this long is stable: the next move
+ * starts with the full set of tries again.
+ */
+export const MOVE_REJOIN_STABLE_MS = 30_000;
 
 /** Options for a {@link StreamViewer}. */
 export interface StreamViewerOptions {
@@ -47,6 +63,18 @@ export interface StreamViewerOptions {
   switchPeerConnectionFactory?: (config: RTCConfiguration) => RTCPeerConnection;
   /** Injectable fetch for the mm-switch offer POST (tests). */
   switchFetch?: typeof fetch;
+  /**
+   * Fetch a fresh join for the same stream (e.g.
+   * `() => client.joinStream(streamId)`). mm-switch moves viewers off a node
+   * while the stream is still live (a relay is drained, or relay delivery
+   * stops); with this callback the viewer then joins again by itself and
+   * lands on the node the fresh join names — `moved`, `reconnecting`, then
+   * `reconnected`. Tries are bounded ({@link MOVE_REJOIN_DELAYS_MS}); when
+   * they run out the viewer emits `disconnected` and `error`. Without the
+   * callback a move ends in `moved` then `disconnected`, and rejoining is
+   * up to the caller. Never called when the stream has ended.
+   */
+  rejoin?: () => Promise<JoinStreamResponse>;
 }
 
 /** Payload for the `track` event. */
@@ -66,6 +94,12 @@ export interface StreamViewerEvents {
   switchTrack: SwitchTrackEvent;
   /** A live-caption batch off the mm-switch control channel. */
   switchCaptions: SwitchCaptionSegment[];
+  /**
+   * mm-switch moved this viewer off its node; the stream is still live.
+   * Followed by `reconnecting` when a `rejoin` callback was given, else by
+   * `disconnected`.
+   */
+  moved: SwitchMoveEvent;
   disconnected: void;
   reconnecting: void;
   reconnected: void;
@@ -100,16 +134,29 @@ export class StreamViewer {
   private readonly e2eeWorkerOpt?: Worker | (() => Worker);
   private readonly switchPcFactory?: (config: RTCConfiguration) => RTCPeerConnection;
   private readonly switchFetch?: typeof fetch;
+  private readonly rejoin?: () => Promise<JoinStreamResponse>;
   private readonly emitter = new Emitter<StreamViewerEvents>();
   private _room: Room | null = null;
   private _mediaStream: MediaStream | null = null;
   private _switchViewer: SwitchViewer | null = null;
+  /**
+   * Bumped by every connect()/disconnect() call from outside, so a move
+   * rejoin that is still in flight sees it has been superseded and stops.
+   */
+  private generation = 0;
+  /** True from a move until its rejoin succeeded, gave up or was cancelled. */
+  private followingMove = false;
+  /** Rejoin tries spent since the last stable connection. */
+  private moveTries = 0;
+  /** When the last move rejoin connected (ms since epoch; 0 = never). */
+  private lastRejoinAt = 0;
 
   constructor(opts: StreamViewerOptions = {}) {
     this.autoReconnect = opts.autoReconnect ?? true;
     this.e2eeWorkerOpt = opts.e2eeWorker;
     this.switchPcFactory = opts.switchPeerConnectionFactory;
     this.switchFetch = opts.switchFetch;
+    this.rejoin = opts.rejoin;
   }
 
   /**
@@ -168,6 +215,9 @@ export class StreamViewer {
    * was anonymous so the fleet viewer proxy can admit the offer.
    */
   async connect(join: JoinStreamResponse, grant?: SwitchViewerGrant): Promise<void> {
+    // A connect from outside supersedes a move rejoin still in flight.
+    this.generation++;
+    this.followingMove = false;
     if (!join.e2ee?.enabled && canConnectViaSwitch(join)) {
       try {
         await this.connectViaSwitch(join, grant);
@@ -189,34 +239,133 @@ export class StreamViewer {
   }
 
   private async connectViaSwitch(join: JoinStreamResponse, grant?: SwitchViewerGrant): Promise<void> {
-    await this.disconnect();
+    await this.release();
+    await this.attachSwitch(join, grant);
+  }
+
+  /**
+   * Open the mm-switch connection. Nothing may be connected when this is
+   * called. The new SwitchViewer is registered before the first await, so
+   * a disconnect() at any later point finds it and tears it down. A move
+   * is followed only once media has arrived: before that it just fails
+   * this attach, so a follow never starts inside another one.
+   * `quietUntilAttached` (a move rejoin try) keeps a failed try's `error`
+   * to the caller: only the final outcome of a rejoin is announced.
+   */
+  private async attachSwitch(
+    join: JoinStreamResponse,
+    grant?: SwitchViewerGrant,
+    quietUntilAttached = false,
+  ): Promise<void> {
     const sw = new SwitchViewer({
       peerConnectionFactory: this.switchPcFactory,
       fetchFn: this.switchFetch,
     });
     this._switchViewer = sw;
+    let attached = false;
     sw.on("connected", () => this.emitter.emit("connected", undefined));
     sw.on("track", (t) => this.emitter.emit("switchTrack", t));
     sw.on("captions", (segs) => this.emitter.emit("switchCaptions", segs));
     sw.on("ended", () => void this.disconnect());
+    sw.on("moved", (move) => {
+      if (attached) void this.followMove(sw, move, grant);
+    });
     sw.on("disconnected", () => {
       if (this._switchViewer !== sw) return;
       this._switchViewer = null;
       this.emitter.emit("disconnected", undefined);
     });
-    sw.on("error", (e) => this.emitter.emit("error", e));
+    sw.on("error", (e) => {
+      if (attached || !quietUntilAttached) this.emitter.emit("error", e);
+    });
     try {
       await sw.connect(join, grant);
       await waitForSwitchTrack(sw, 15_000);
+      attached = true;
     } catch (err) {
-      this._switchViewer = null;
+      if (this._switchViewer === sw) this._switchViewer = null;
       await sw.disconnect().catch(() => {});
       throw err instanceof Error ? err : new Error("Failed to connect via mm-switch");
     }
   }
 
+  /**
+   * mm-switch said "move": this node is hanging up, the stream is live.
+   * With a `rejoin` callback, fetch a fresh join and attach to the node it
+   * names — at once, then with a short backoff, a bounded number of times.
+   * A rejoin stays on mm-switch, where the move came from: connect()'s
+   * LiveKit fallback would "succeed" against the empty room of a
+   * switch-native server and hide a failed try from the retry. So a fresh
+   * join without switch credentials is a failed try too.
+   */
+  private async followMove(
+    sw: SwitchViewer,
+    move: SwitchMoveEvent,
+    grant?: SwitchViewerGrant,
+  ): Promise<void> {
+    if (this._switchViewer !== sw) return;
+    const generation = this.generation;
+    this.emitter.emit("moved", move);
+    // A `moved` listener may have disconnected or connected anew.
+    if (this.generation !== generation) return;
+    const rejoin = this.rejoin;
+    if (!rejoin) {
+      await this.disconnect();
+      return;
+    }
+
+    // Let go of the old node without announcing a disconnect: to the
+    // consumer this is a reconnect. (Nulling the field first silences the
+    // identity-guarded `disconnected` relay.)
+    this._switchViewer = null;
+    this.followingMove = true;
+    await sw.disconnect();
+    if (this.generation !== generation) return;
+    this.emitter.emit("reconnecting", undefined);
+
+    if (Date.now() - this.lastRejoinAt > MOVE_REJOIN_STABLE_MS) {
+      this.moveTries = 0;
+    }
+    let lastError: Error | null = null;
+    while (this.moveTries < MOVE_REJOIN_DELAYS_MS.length) {
+      const delay = MOVE_REJOIN_DELAYS_MS[this.moveTries++];
+      if (delay > 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, delay));
+        if (this.generation !== generation) return;
+      }
+      try {
+        const join = await rejoin();
+        if (this.generation !== generation) return;
+        if (join.e2ee?.enabled || !canConnectViaSwitch(join)) {
+          throw new Error("the fresh join has no mm-switch viewer credentials");
+        }
+        await this.attachSwitch(join, grant, true);
+      } catch (err) {
+        if (this.generation !== generation) return;
+        lastError = err instanceof Error ? err : new Error(String(err));
+        continue;
+      }
+      if (this.generation !== generation) return;
+      this.followingMove = false;
+      this.lastRejoinAt = Date.now();
+      this.emitter.emit("reconnected", undefined);
+      return;
+    }
+
+    this.followingMove = false;
+    this.emitter.emit("disconnected", undefined);
+    this.emitter.emit(
+      "error",
+      new Error(
+        lastError
+          ? `Could not rejoin after mm-switch moved this viewer: ${lastError.message}`
+          : "mm-switch moved this viewer too many times in a row",
+      ),
+    );
+  }
+
   private async connectLiveKit(join: JoinStreamResponse): Promise<void> {
-    await this.disconnect();
+    await this.release();
 
     // LiveKit auto-reconnects by default. When autoReconnect is disabled we
     // pass a policy that never retries so a drop surfaces as `disconnected`.
@@ -260,16 +409,36 @@ export class StreamViewer {
 
   /** Disconnect and release the Room/Switch connection. Safe when not connected. */
   async disconnect(): Promise<void> {
+    // Stop a move rejoin that is still in flight. If it had nothing
+    // connected yet, release() has nothing to announce — but the consumer
+    // was told `reconnecting`, so close that with one `disconnected`.
+    this.generation++;
+    const wasFollowingMove = this.followingMove;
+    this.followingMove = false;
+    const announced = await this.release();
+    if (wasFollowingMove && !announced) {
+      this.emitter.emit("disconnected", undefined);
+    }
+  }
+
+  /**
+   * Tear down whatever is connected; resolves true when it emitted
+   * `disconnected`. Unlike disconnect() it leaves a move rejoin alone, so
+   * the rejoin's own connect steps can use it.
+   */
+  private async release(): Promise<boolean> {
+    let announced = false;
     const sw = this._switchViewer;
     if (sw) {
       this._switchViewer = null;
       await sw.disconnect();
-      // The identity guard in connectViaSwitch silences the relay for
-      // this teardown, so emit exactly once here.
+      // The identity guard in attachSwitch silences the relay for this
+      // teardown, so emit exactly once here.
       this.emitter.emit("disconnected", undefined);
+      announced = true;
     }
     const room = this._room;
-    if (!room) return;
+    if (!room) return announced;
     this._room = null;
     this._mediaStream = null;
     // Detach our handlers BEFORE room.disconnect() so LiveKit's own
@@ -280,6 +449,7 @@ export class StreamViewer {
       await room.disconnect();
     }
     this.emitter.emit("disconnected", undefined);
+    return true;
   }
 
   /** WebRTC stats for the active connection, or null when not connected. */
@@ -391,12 +561,18 @@ function waitForSwitchTrack(sw: SwitchViewer, ms: number): Promise<void> {
       cleanup();
       reject(new Error("stream ended before media arrived"));
     };
+    const onMoved = () => {
+      cleanup();
+      reject(new Error("mm-switch moved the viewer before media arrived"));
+    };
     function cleanup() {
       clearTimeout(timer);
       sw.off("track", onTrack);
       sw.off("ended", onEnded);
+      sw.off("moved", onMoved);
     }
     sw.on("track", onTrack);
     sw.on("ended", onEnded);
+    sw.on("moved", onMoved);
   });
 }

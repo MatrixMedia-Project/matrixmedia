@@ -6,6 +6,7 @@ import {
   canConnectViaSwitch,
   isSwitchEndedMessage,
   parseSwitchCaptionMessage,
+  parseSwitchMoveMessage,
 } from "../SwitchViewer";
 
 // ---------------------------------------------------------------------------
@@ -245,6 +246,29 @@ describe("SwitchViewer", () => {
     expect(onEnded).toHaveBeenCalledTimes(1);
   });
 
+  it("emits moved, not ended, for a move message and for the hangup that follows it", async () => {
+    const fake = makePc();
+    const sw = new SwitchViewer({
+      peerConnectionFactory: () => fake.pc,
+      fetchFn: answerFetch(),
+    });
+    const onMoved = vi.fn();
+    const onEnded = vi.fn();
+    sw.on("moved", onMoved);
+    sw.on("ended", onEnded);
+    await sw.connect(JOIN_SWITCH);
+    fake.channel.onopen?.(new Event("open"));
+    fake.channel.onmessage?.({
+      data: JSON.stringify({ type: "move", source: "stream-1", reason: "drain" }),
+    } as MessageEvent);
+    // mm-switch hangs up 250 ms after "move": the control channel closes
+    // while the stream is still live elsewhere.
+    fake.channel.onclose?.(new Event("close"));
+    expect(onMoved).toHaveBeenCalledTimes(1);
+    expect(onMoved).toHaveBeenCalledWith({ source: "stream-1", reason: "drain" });
+    expect(onEnded).not.toHaveBeenCalled();
+  });
+
   it("rejects on a non-OK offer HTTP response and closes the PC", async () => {
     const fake = makePc();
     const sw = new SwitchViewer({
@@ -318,5 +342,19 @@ describe("switch helpers", () => {
     expect(isSwitchEndedMessage('{"type":"ended"}')).toBe(true);
     expect(isSwitchEndedMessage('{"type":"caption"}')).toBe(false);
     expect(isSwitchEndedMessage("garbage")).toBe(false);
+  });
+
+  it("parseSwitchMoveMessage reads the control move shape and nothing else", () => {
+    expect(
+      parseSwitchMoveMessage('{"type":"move","source":"stream-1","reason":"drain"}'),
+    ).toEqual({ source: "stream-1", reason: "drain" });
+    expect(parseSwitchMoveMessage('{"type":"move"}')).toEqual({
+      source: "",
+      reason: "",
+    });
+    expect(parseSwitchMoveMessage('{"type":"ended","source":"stream-1"}')).toBeNull();
+    expect(parseSwitchMoveMessage("garbage")).toBeNull();
+    // A move is not an end: the stream is still live on another node.
+    expect(isSwitchEndedMessage('{"type":"move","source":"stream-1"}')).toBe(false);
   });
 });

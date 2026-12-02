@@ -379,10 +379,20 @@ func handleUpdateCascadeToken(w http.ResponseWriter, r *http.Request) {
 	jsonReply(w, map[string]string{"ok": "true"})
 }
 
-// DELETE /api/sources/{id} — Remove a source
+// DELETE /api/sources/{id} — Remove a source.
+//
+// With ?viewers=move (and an optional reason=…) the programme is only leaving this node
+// while the broadcast goes on: its viewers are told {"type":"move"} instead of "ended"
+// (see RemoveSourceMovingViewers). A build without this ignores the query and says
+// "ended", which is what every build did before.
 func handleRemoveSource(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	mediaSwitch.RemoveSource(id)
+	query := r.URL.Query()
+	if query.Get("viewers") == "move" {
+		mediaSwitch.RemoveSourceMovingViewers(id, query.Get("reason"))
+	} else {
+		mediaSwitch.RemoveSource(id)
+	}
 	jsonReply(w, map[string]string{"ok": "true"})
 }
 

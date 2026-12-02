@@ -60,7 +60,8 @@ func moveMessage(id, reason string) string {
 
 // moveProgramme signals "move" on the viewer's control channel (when it
 // has one), waits the shared grace so SCTP can deliver, then hangs up.
-// Mirrors EndProgramme's contract; the caller has not removed the viewer.
+// Mirrors EndProgramme's contract. MoveProgramme calls it for a viewer still
+// on the switch; RemoveSourceMovingViewers for one it has already removed.
 func (v *Viewer) moveProgramme(msg string) {
 	v.mu.RLock()
 	dc := v.control

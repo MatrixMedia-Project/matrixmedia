@@ -219,7 +219,9 @@ pub struct FeedRow {
 /// A removal of a cascade source ends the programme for everyone on that relay
 /// (mm-switch treats every `stream-…` id as a programme), so only `remove` ever calls
 /// the switch's removal, and only for a row nobody can be watching through, or for a row
-/// of a stream whose relays are stopped (see [`plan_feeds`]).
+/// of a stream whose relays are stopped (see [`plan_feeds`]). The second kind has people
+/// on it and the stream is live, so its removal asks the relay to tell them to move
+/// ([`Removal`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FeedPlan {
     /// New rows: seeded against their feeder, written only if the seed created the
@@ -272,9 +274,10 @@ enum Standing {
 /// carrier to nobody. This overrides, on purpose, the rule that a removal is sent only
 /// where nobody can be watching: the owner's rule is that a streamer at the end of their
 /// allowance loses rented delivery for that stream and the stream continues from the core.
-/// The removal makes each relay's switch hang up on that stream's viewers, whose apps
-/// re-check the stream, find it live and reconnect through the core. Only that stream's
-/// rows are touched; the other streams on the same relays are planned as usual.
+/// The removal asks each relay's switch to tell that stream's viewers to move before it
+/// hangs up on them: an app that understands it rejoins at once and is placed on the
+/// core, and one that does not sees the hangup it saw before. Only that stream's rows are
+/// touched; the other streams on the same relays are planned as usual.
 ///
 /// Wanted only decides who JOINS; it never cuts anyone off. A stored row stays while its
 /// node is still a relay and its stream is wanted or the pair is held, or while a row
@@ -1248,7 +1251,10 @@ async fn feed_relays(
     }
     let mut work: HashMap<NodeId, NodeFeedWork> = HashMap::new();
     for (stream, node) in &plan.remove {
-        work.entry(node.clone()).or_default().remove.push(stream.clone());
+        work.entry(node.clone()).or_default().remove.push(Removal {
+            stream: stream.clone(),
+            move_viewers: stopped.contains(stream),
+        });
     }
     // Every row that stays is ensured: added and kept rows against their feeder, an
     // orphan against its fallback. Each carries the row to write if its seed creates or
@@ -1353,6 +1359,24 @@ impl EntryClaims {
 /// seed returns, so a relay that runs out of budget still reports the seeds it finished.
 type SeedReports = Arc<std::sync::Mutex<HashMap<NodeId, HashMap<String, Seeded>>>>;
 
+/// A stream whose cascade source is removed from a relay.
+struct Removal {
+    stream: String,
+    /// Ask the relay to tell the stream's viewers there to move, where a plain removal
+    /// tells them the broadcast ended. Set for a stream whose relays are stopped: it is
+    /// live, people are on the relay, and when they rejoin viewer placement puts them on
+    /// the core.
+    ///
+    /// Not set for a row nobody can be watching through, even of a live stream. A move
+    /// there would send whoever connected a moment ago straight back: viewer placement
+    /// takes this relay to carry the stream until the tick has written the carried sets
+    /// (the end of `feed_relays`).
+    move_viewers: bool,
+}
+
+/// The reason sent with a removal that asks a relay to move the source's viewers.
+const MOVE_REASON_FEED_REMOVED: &str = "feed_removed";
+
 /// One relay's share of a tick's [`FeedPlan`]: removals first, then every row that
 /// stays is ensured.
 ///
@@ -1364,7 +1388,7 @@ type SeedReports = Arc<std::sync::Mutex<HashMap<NodeId, HashMap<String, Seeded>>
 #[derive(Default)]
 struct NodeFeedWork {
     /// Streams whose cascade source is removed, and their rows with it.
-    remove: Vec<String>,
+    remove: Vec<Removal>,
     /// (the row the seed is for, what kind of row it is, the URL it pulls from). What
     /// gets written is [`row_to_write`]'s call.
     ensure: Vec<(FeedRow, Ensure, String)>,
@@ -1386,9 +1410,16 @@ impl NodeFeedWork {
 
         // Only rows nobody can be watching through, and rows of a stream whose relays are
         // stopped, reach this list (see `FeedPlan`).
-        for stream in self.remove {
+        for Removal { stream, move_viewers } in self.remove {
             let source_id = switch_source_id(&stream);
-            match client.remove_source(&source_id).await {
+            let removed = if move_viewers {
+                client
+                    .remove_source_moving_viewers(&source_id, MOVE_REASON_FEED_REMOVED)
+                    .await
+            } else {
+                client.remove_source(&source_id).await
+            };
+            match removed {
                 Ok(()) => {
                     inactive_tracker()
                         .lock()

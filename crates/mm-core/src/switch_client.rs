@@ -457,6 +457,28 @@ impl SwitchClient {
         Ok(())
     }
 
+    /// Remove a programme source that is only leaving this node while the broadcast goes
+    /// on, telling its viewers there to move instead of "ended" (mm-switch
+    /// `RemoveSourceMovingViewers`): an app that understands it rejoins at once and is
+    /// placed again. Same result contract as [`Self::remove_source`]. A switch build
+    /// without it ignores the query and removes the source the plain way.
+    pub async fn remove_source_moving_viewers(&self, id: &str, reason: &str) -> Result<(), String> {
+        let req = self
+            .http
+            .delete(format!("{}/api/sources/{}", self.base_url, id))
+            .query(&[("viewers", "move"), ("reason", reason)]);
+        let resp = self.apply_auth(req)
+            .send_timed(crate::http::DEP_SWITCH)
+            .await
+            .map_err(|e| format!("switch request failed: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() && status.as_u16() != 404 {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!("switch remove_source error {status}: {text}"));
+        }
+        Ok(())
+    }
+
     /// Pause a programme source. `Ok(false)` when the switch has no such source (404);
     /// any other non-2xx — including 400 for a non-programme source — is an error.
     pub async fn pause_source(&self, id: &str) -> Result<bool, String> {

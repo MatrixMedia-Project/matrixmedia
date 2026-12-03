@@ -291,6 +291,11 @@ fn test_paths(tag: &str) -> (PathBuf, PathBuf) {
 mod tests {
     use super::*;
 
+    /// The database tests here share one job queue, and `run_once` claims the oldest
+    /// pending row in it, whichever test inserted that row: two tests running at once
+    /// would take each other's rows, and neither could say "no work left". One at a time.
+    static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     fn test_config(stub_dir: &Path) -> Config {
         Config {
             ffmpeg_bin: stub_dir.join("ffmpeg").to_string_lossy().into_owned(),
@@ -347,6 +352,7 @@ mod tests {
 
     #[tokio::test]
     async fn full_pipeline_marks_ready_and_publishes_vtt() {
+        let _serial = SERIAL.lock().await;
         let Some(pool) = mm_db::test_support::require_or_try_pool().await else {
             eprintln!("MM_DATABASE_URL not set — skipping");
             return;
@@ -420,6 +426,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_media_marks_failed_not_hanging() {
+        let _serial = SERIAL.lock().await;
         let Some(pool) = mm_db::test_support::require_or_try_pool().await else {
             eprintln!("MM_DATABASE_URL not set — skipping");
             return;

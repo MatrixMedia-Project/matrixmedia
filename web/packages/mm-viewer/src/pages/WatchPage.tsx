@@ -59,16 +59,18 @@ export function WatchPage() {
 
     let cancelled = false;
 
+    // One join call for the first join and for every rejoin: when mm-switch
+    // moves this viewer off its node while the stream is still live, the
+    // viewer asks again and is placed on a node that has the stream.
+    const fetchJoin = () =>
+      grant
+        ? mmClient.publicJoinStream(streamId!, grant, paywallToken ?? undefined)
+        : mmClient.joinStream(streamId!);
+
     async function joinStream() {
       setJoinError(null);
       try {
-        const joinResp = grant
-          ? await mmClient.publicJoinStream(
-              streamId!,
-              grant,
-              paywallToken ?? undefined,
-            )
-          : await mmClient.joinStream(streamId!);
+        const joinResp = await fetchJoin();
         if (!cancelled) {
           // Anonymous joins ride the fleet viewer proxy, which admits the
           // offer from the body's grant credential — no member JWT exists.
@@ -80,6 +82,7 @@ export function WatchPage() {
                   ...(paywallToken ? { accessToken: paywallToken } : {}),
                 }
               : undefined,
+            fetchJoin,
           );
         }
       } catch (err) {

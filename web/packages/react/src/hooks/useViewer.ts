@@ -31,6 +31,13 @@ export interface UseViewerResult {
  * `joinable` is non-null, constructs a viewer, connects, and subscribes to its
  * events; exposes the live MediaStream + connection state. Disconnects on
  * cleanup or when `joinable` becomes null.
+ *
+ * Pass `options.rejoin` (e.g. `() => client.joinStream(streamId)`) so the
+ * viewer can follow an mm-switch "move": when its node lets it go while the
+ * stream is still live, it fetches a fresh join and carries on from the
+ * node that join names (`state` goes "reconnecting", then "connected", and
+ * `mediaStream` becomes a new stream). Without it a move ends in
+ * "disconnected".
  */
 export function useViewer(
   joinable: JoinStreamResponse | null,
@@ -87,6 +94,12 @@ export function useViewer(
     v.on("switchTrack", (e: SwitchTrackEvent) => {
       if (cancelled) return;
       absorbStream(e.mediaStream);
+    });
+    v.on("moved", () => {
+      // The node let this viewer go: its tracks are dead. Start a new
+      // combined stream, so the tracks of the node the viewer lands on are
+      // not queued behind them (an element plays a stream's first video).
+      combinedRef.current = null;
     });
     v.on("reconnecting", () => {
       if (!cancelled) setState("reconnecting");

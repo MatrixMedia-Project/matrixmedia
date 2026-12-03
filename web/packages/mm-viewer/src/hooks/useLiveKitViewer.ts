@@ -22,7 +22,17 @@ export interface LiveKitViewerHandle {
   /** Live-caption segments off the mm-switch control channel (empty on LiveKit). */
   captionSegments: TranscriptionSegment[];
   error: string | null;
-  connect: (join: JoinStreamResponse, grant?: SwitchViewerGrant) => Promise<void>;
+  /**
+   * Connect with a join result. `rejoin` fetches a fresh join for the same
+   * stream: when mm-switch moves this viewer off its node while the stream
+   * is still live, the viewer uses it to join again by itself
+   * (`reconnecting` is true meanwhile).
+   */
+  connect: (
+    join: JoinStreamResponse,
+    grant?: SwitchViewerGrant,
+    rejoin?: () => Promise<JoinStreamResponse>,
+  ) => Promise<void>;
   disconnect: () => Promise<void>;
   setVolume: (volume: number) => void;
   setMuted: (muted: boolean) => void;
@@ -233,7 +243,11 @@ export function useLiveKitViewer(): LiveKitViewerHandle {
   }, [cleanupAudio]);
 
   const connect = useCallback(
-    async (join: JoinStreamResponse, grant?: SwitchViewerGrant) => {
+    async (
+      join: JoinStreamResponse,
+      grant?: SwitchViewerGrant,
+      rejoin?: () => Promise<JoinStreamResponse>,
+    ) => {
       setError(null);
 
       try {
@@ -244,6 +258,7 @@ export function useLiveKitViewer(): LiveKitViewerHandle {
             new Worker(new URL('livekit-client/e2ee-worker', import.meta.url), {
               type: 'module',
             }),
+          rejoin,
         });
 
         viewer.on('track', onTrack);

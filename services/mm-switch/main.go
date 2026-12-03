@@ -239,11 +239,21 @@ func main() {
 // ---------------------------------------------------------------------------
 
 // POST /api/sources/file — Add a file/URL source
+//
+// An http(s) path is loaded before the answer (ad_file_cache.go): a file the node cannot fetch in
+// time, or one of the wrong size or hash, is answered with an error status (502 could not fetch,
+// timed out, not ready yet or recently failed; 422 wrong size or hash) and nothing is registered.
+// With sha256 the file is served from, or stored in, the in-memory ad file cache. A local path
+// behaves as before. A caller that has left gets nothing registered.
 func handleAddFileSource(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ID   string `json:"id"`
 		Path string `json:"path"` // local file or HTTP URL
 		Loop bool   `json:"loop"`
+		// Optional, for an http(s) path (newer cores): the file's SHA-256 as 64 lower-case hex
+		// characters (the cache key, and checked against the download), and its size in bytes.
+		SHA256 string `json:"sha256"`
+		Bytes  int64  `json:"bytes"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, err.Error(), 400)
@@ -253,13 +263,40 @@ func handleAddFileSource(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "id and path required", 400)
 		return
 	}
+	if req.SHA256 != "" && !isSHA256Hex(req.SHA256) {
+		http.Error(w, "sha256 must be 64 lower-case hex characters", 400)
+		return
+	}
+	if req.Bytes < 0 {
+		http.Error(w, "bytes must not be negative", 400)
+		return
+	}
 
-	src, err := NewFileSource(req.ID, req.Path, req.Loop)
+	var src *FileSource
+	var err error
+	if isRemoteAdPath(req.Path) {
+		data, lerr := loadRemoteAdFile(r.Context(), req.ID, req.Path, req.SHA256, req.Bytes)
+		if lerr != nil {
+			http.Error(w, lerr.Error(), adFileStatus(lerr))
+			return
+		}
+		src, err = NewFileSourceFromBytes(req.ID, req.Path, data, req.Loop)
+	} else {
+		src, err = NewFileSource(req.ID, req.Path, req.Loop)
+	}
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
 	}
 
+	// The caller left (mm-core dropped the request: the viewer closed the app) while the file was
+	// loaded: nobody will switch a viewer to this source or remove it, so register nothing.
+	if r.Context().Err() != nil {
+		src.Stop()
+		adFileErrorsTotal.WithLabelValues(adErrCancelled).Inc()
+		log.Printf("[file-source:%s] caller left before the source was registered: not registered", req.ID)
+		return
+	}
 	mediaSwitch.AddSource(req.ID, src)
 	jsonReply(w, map[string]string{"id": req.ID, "status": "active"})
 }

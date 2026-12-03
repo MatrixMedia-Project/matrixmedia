@@ -193,3 +193,35 @@ var programmeHoldsTotal = promauto.NewCounterVec(
 	},
 	[]string{"reason"},
 )
+
+// Remote ad files loaded by POST /api/sources/file (an http(s) path), by result: hit (from the
+// in-memory cache, or from another add's download of the same hash), miss (downloaded, verified
+// and stored), uncached (downloaded without a sha256: a legacy file or an older core; never
+// stored), error (refused: nothing registered, the core answered with an error status).
+var adFileTotal = promauto.NewCounterVec(
+	prometheus.CounterOpts{
+		Name: "mm_switch_ad_file_total",
+		Help: "Remote ad files for file sources, by result: hit, miss, uncached, error.",
+	},
+	[]string{"result"},
+)
+
+// Refused remote ad files, by reason (a fixed set, see the adErr* kinds in ad_file_cache.go):
+// fetch, status, timeout, not_ready, size, hash, redirect, recent_failure, cancelled, internal,
+// busy (too many downloads running at once; not remembered as a failure).
+// Counts each refused add once, plus each failed download that no add was waiting for any more
+// (it ran on after its adds were answered "not ready" or left), plus each add whose caller left
+// after the bytes were in hand (cancelled, registered nothing).
+var adFileErrorsTotal = promauto.NewCounterVec(
+	prometheus.CounterOpts{
+		Name: "mm_switch_ad_file_errors_total",
+		Help: "Refused remote ad files and failed background downloads, by reason: fetch, status, timeout, not_ready, size, hash, redirect, recent_failure, cancelled, internal, busy.",
+	},
+	[]string{"reason"},
+)
+
+// Total bytes held by the in-memory ad file cache (limit 128 MiB), set on every store and eviction.
+var adFileCacheBytes = promauto.NewGauge(prometheus.GaugeOpts{
+	Name: "mm_switch_ad_file_cache_bytes",
+	Help: "Bytes held by the in-memory ad file cache.",
+})

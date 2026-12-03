@@ -62,6 +62,8 @@ const DEAD: &str = "http://127.0.0.1:9";
 enum SwitchCall {
     Switch { viewer: String, source: String },
     RemoveSource(String),
+    /// `POST /api/sources/file` and the body it carried.
+    AddFile(Value),
 }
 
 type Calls = Arc<Mutex<Vec<SwitchCall>>>;
@@ -79,6 +81,12 @@ struct Server {
 const GONE: &str = "gone-";
 /// mm-switch holds no source whose id starts with this (see [`no_programme_source`]).
 const MISSING: &str = "missing-";
+/// mm-switch cannot fetch the file of an ad source whose id contains this. The ad source id is
+/// built from the viewer's user id, so a viewer made with `user("refuse")` gets the refusal.
+const REFUSE: &str = "_refuse_";
+/// mm-switch never answers the add of an ad source whose id contains this (a slow download), so
+/// a viewer made with `user("hold")` keeps `ad-decision` waiting on the node.
+const HOLD: &str = "_hold_";
 
 /// An mm-switch that answers 200 to a switch and a source removal, and records both. A
 /// switch for a [`GONE`] viewer or onto a [`MISSING`] source gets the 404 the real one
@@ -109,6 +117,23 @@ async fn stub_switch() -> (String, Calls) {
             ),
         )
         .route(
+            "/api/sources/file",
+            post(
+                |State(calls): State<Calls>, axum::Json(body): axum::Json<Value>| async move {
+                    let id = body["id"].as_str().unwrap_or_default().to_string();
+                    calls.lock().unwrap().push(SwitchCall::AddFile(body));
+                    if id.contains(HOLD) {
+                        std::future::pending::<()>().await;
+                    }
+                    if id.contains(REFUSE) {
+                        Err((StatusCode::BAD_GATEWAY, "download failed\n"))
+                    } else {
+                        Ok(axum::Json(json!({ "status": "active" })))
+                    }
+                },
+            ),
+        )
+        .route(
             "/api/sources/{id}",
             delete(
                 |State(calls): State<Calls>, Path(id): Path<String>| async move {
@@ -125,6 +150,12 @@ async fn stub_switch() -> (String, Calls) {
 }
 
 async fn start() -> Option<Server> {
+    start_with(|_| {}).await
+}
+
+/// [`start`], with `edit` applied to the config before anything is built from it (the decision
+/// engine keeps its own copy of the advertising settings).
+async fn start_with(edit: impl FnOnce(&mut Config)) -> Option<Server> {
     let pool = require_or_try_pool().await?;
     mm_db::run_pg_migrations(&pool).await.expect("migrations");
     let database_url = std::env::var("MM_DATABASE_URL").expect("require_or_try_pool saw it");
@@ -149,6 +180,7 @@ async fn start() -> Option<Server> {
     // The minimum view time is not what these tests are about; with it on, every skip
     // would wait out the default 5 s.
     config.advertising.skip_after_secs = 0;
+    edit(&mut config);
 
     let (switch_url, switch_calls) = stub_switch().await;
     let engine =
@@ -439,6 +471,7 @@ async fn assert_ad_ended(server: &Server, served: &ServedAd, event: &str) {
         .filter(|c| match c {
             SwitchCall::Switch { viewer, .. } => viewer == &served.viewer_id,
             SwitchCall::RemoveSource(id) => id == &served.ad_source_id,
+            SwitchCall::AddFile(body) => body["id"] == served.ad_source_id.as_str(),
         })
         .collect();
     assert_eq!(
@@ -2339,4 +2372,416 @@ async fn a_paused_stream_gets_no_ad() {
     assert_eq!(body["reason"], "stream_paused", "{body}");
     let calls = server.switch_calls.lock().unwrap().clone();
     assert!(calls.is_empty(), "a paused stream must not touch mm-switch: {calls:?}");
+}
+
+// ── ads on a relay: the address, hash and size the node is told, and a registration failure ──
+
+const PUBLIC_URL: &str = "https://matrix.example.org";
+const FILE_SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const FILE_BYTES: i64 = 1_234_567;
+
+/// A server whose decisions come from the host's own creatives only (other tests' platform
+/// creatives in the shared database must not answer), with `public_url` as its public address.
+async fn start_for_relay_ads(public_url: Option<&str>) -> Option<Server> {
+    let public_url = public_url.map(str::to_string);
+    start_with(move |c| {
+        c.advertising.platform_ads_enabled = false;
+        c.server.public_url = public_url;
+    })
+    .await
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdFile {
+    /// A converted rendition with its row in `mm_ad_renditions`.
+    Converted,
+    /// The `{id}.webm` of an upload that predates conversion: no row.
+    Legacy,
+}
+
+/// A live stream of a fresh host with one ready creative of `file`'s form. Returns the stream id,
+/// the creative id and the creative's internal address.
+async fn live_stream_with_ad(server: &Server, file: AdFile) -> (String, String, String) {
+    let host = user("host");
+    let room = server
+        .state
+        .db
+        .get_or_create_room(&mm_core::types::RoomId(format!(
+            "!relayads-{}:example.org",
+            Uuid::new_v4().simple()
+        )))
+        .await
+        .expect("room");
+    let stream = server
+        .state
+        .db
+        .create_stream(
+            room.id,
+            &mm_core::types::UserId(host.clone()),
+            None,
+            "video",
+            None,
+            None,
+            "core",
+        )
+        .await
+        .expect("create stream");
+    let ad_id = creative(server, &host).await;
+    let url = match file {
+        AdFile::Legacy => format!("http://mm-web/_mm/ads/{ad_id}.webm"),
+        AdFile::Converted => {
+            // A finished job and its rendition, written straight to the tables (no worker here).
+            let job = Uuid::new_v4();
+            let rel = format!(
+                "r/{ad_id}/{}-webrtc_vp8-{}.webm",
+                &job.simple().to_string()[..8],
+                &FILE_SHA[..16]
+            );
+            sqlx::query(
+                "INSERT INTO mm_ad_conversion_jobs (id, creative_id, source_sha256, source_bytes, source_kind,
+                        profile_version, limits, state, created_by)
+                 VALUES ($1, $2, $3, 10, 'mov', 1, '{}'::jsonb, 'succeeded', 'test')",
+            )
+            .bind(job)
+            .bind(&ad_id)
+            .bind(FILE_SHA)
+            .execute(&server.pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO mm_ad_renditions (id, job_id, creative_id, kind, rel_path, sha256, bytes, duration_ms,
+                        width, height, fps_num, fps_den, max_kf_gap_ms, first_kf_bytes, has_source_audio)
+                 VALUES ($1, $2, $3, 'webrtc_vp8', $4, $5, $6, 15000, 1280, 720, 30, 1, 500, 9000, true)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(job)
+            .bind(&ad_id)
+            .bind(&rel)
+            .bind(FILE_SHA)
+            .bind(FILE_BYTES)
+            .execute(&server.pool)
+            .await
+            .unwrap();
+            format!("http://mm-web/_mm/ads/{rel}")
+        }
+    };
+    set_cdn_url(&server.pool, &ad_id, &url).await;
+    (stream.id, ad_id, url)
+}
+
+/// Puts the viewer of `stream_id` on a rented relay: a second stub mm-switch in the pool, with the
+/// viewer bound to it. Returns what the relay was asked.
+async fn on_relay(server: &Server, stream_id: &str, viewer: &str) -> Calls {
+    let (url, calls) = stub_switch().await;
+    let node = mm_core::fleet::FleetNode {
+        id: mm_core::fleet::NodeId::new("relay-1"),
+        flavor: mm_core::fleet::NodeFlavor::Fanout,
+        ownership: mm_core::fleet::Ownership::Rented,
+        state: mm_core::fleet::NodeState::Healthy,
+        viewer_capacity: 250,
+        viewers_current: 0,
+        funding: mm_core::fleet::funding::Funding::Wallet,
+    };
+    let pool = server.state.switch_pool.as_ref().unwrap();
+    pool.upsert(&node, Arc::new(SwitchClient::new(&url))).await;
+    let viewer_id = mm_core::switch_client::switch_viewer_id(stream_id, viewer);
+    pool.bind_viewer(mm_core::fleet::ViewerId::new(&viewer_id), node.id.clone())
+        .await;
+    calls
+}
+
+async fn ad_decision(server: &Server, viewer: &str, stream_id: &str) -> Value {
+    let (status, body) = call(
+        server,
+        reqwest::Method::GET,
+        viewer,
+        &format!("/streams/{stream_id}/ad-decision?slot=pre_roll"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ad-decision was refused: {body}");
+    body
+}
+
+/// The viewer's one decision row: (token, counted as an impression, marked as an error).
+async fn decision_row(server: &Server, viewer: &str) -> (String, bool, bool) {
+    sqlx::query_as(
+        "SELECT impression_token, sfu_revoked_at IS NOT NULL, error_at IS NOT NULL
+           FROM mm_ad_impressions WHERE viewer_user_id = $1",
+    )
+    .bind(viewer)
+    .fetch_one(&server.pool)
+    .await
+    .expect("exactly one decision row for this viewer")
+}
+
+fn added_files(calls: &Calls) -> Vec<Value> {
+    calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|c| match c {
+            SwitchCall::AddFile(body) => Some(body.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn switched(calls: &Calls) -> bool {
+    calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| matches!(c, SwitchCall::Switch { .. }))
+}
+
+/// What the node was told, without the per-request source id.
+fn without_id(body: &Value) -> Value {
+    let mut b = body.clone();
+    assert!(
+        b["id"].as_str().is_some_and(|id| id.starts_with("ad-")),
+        "{body}"
+    );
+    b.as_object_mut().unwrap().remove("id");
+    b
+}
+
+/// The ad was served and counted: switched on `calls`'s node, `sfu_revoked_at` set, no error, and
+/// the switch-back remembered.
+async fn assert_served(server: &Server, body: &Value, viewer: &str, calls: &Calls) {
+    assert_eq!(body["type"], "serve_ad", "{body}");
+    assert!(switched(calls), "the viewer was not switched onto the ad");
+    let (token, counted, error) = decision_row(server, viewer).await;
+    assert_eq!(body["impression_token"], token.as_str());
+    assert_eq!(
+        (counted, error),
+        (true, false),
+        "a served ad is counted, as before"
+    );
+    assert!(
+        server.state.ad_switches.lock().await.contains_key(&token),
+        "the switch-back is remembered"
+    );
+}
+
+/// The ad could not be registered on the node: the app gets `NoAd`, nothing was switched, the
+/// decision row is an error and not an impression, and nothing waits to switch the viewer back.
+async fn assert_not_served(server: &Server, body: &Value, viewer: &str, nodes: &[&Calls]) {
+    assert_eq!(
+        body["type"], "no_ad",
+        "the app must not draw an ad countdown: {body}"
+    );
+    assert_eq!(body["reason"], "ad_unavailable", "{body}");
+    for calls in nodes {
+        assert!(!switched(calls), "the viewer must stay on the programme");
+    }
+    let (token, counted, error) = decision_row(server, viewer).await;
+    assert!(
+        !counted,
+        "sfu_revoked_at stays null: no impression is counted"
+    );
+    assert!(error, "the decision row is marked as an error");
+    assert!(
+        !server.state.ad_switches.lock().await.contains_key(&token),
+        "no switch-back is remembered"
+    );
+}
+
+/// Main server x converted (public URL set and unset): the internal address with the file's own
+/// hash and size.
+#[tokio::test]
+async fn a_main_server_viewer_gets_the_internal_address_with_the_files_hash_and_size() {
+    for public_url in [Some(PUBLIC_URL), None] {
+        let Some(server) = start_for_relay_ads(public_url).await else {
+            return;
+        };
+        let (stream_id, ad_id, url) = live_stream_with_ad(&server, AdFile::Converted).await;
+        let viewer = user("viewer");
+        let body = ad_decision(&server, &viewer, &stream_id).await;
+        let added = added_files(&server.switch_calls);
+        assert_eq!(added.len(), 1, "{added:?}");
+        assert_eq!(
+            without_id(&added[0]),
+            json!({ "path": url, "loop": false, "sha256": FILE_SHA, "bytes": FILE_BYTES }),
+            "public_url={public_url:?}"
+        );
+        assert_served(&server, &body, &viewer, &server.switch_calls).await;
+        cleanup(&server.pool, &ad_id).await;
+    }
+}
+
+/// Main server x legacy (public URL set and unset): the internal address, no hash, no size.
+#[tokio::test]
+async fn a_main_server_viewer_of_a_legacy_ad_gets_the_internal_address_only() {
+    for public_url in [Some(PUBLIC_URL), None] {
+        let Some(server) = start_for_relay_ads(public_url).await else {
+            return;
+        };
+        let (stream_id, ad_id, url) = live_stream_with_ad(&server, AdFile::Legacy).await;
+        let viewer = user("viewer");
+        let body = ad_decision(&server, &viewer, &stream_id).await;
+        let added = added_files(&server.switch_calls);
+        assert_eq!(added.len(), 1, "{added:?}");
+        assert_eq!(
+            without_id(&added[0]),
+            json!({ "path": url, "loop": false }),
+            "public_url={public_url:?}"
+        );
+        assert_served(&server, &body, &viewer, &server.switch_calls).await;
+        cleanup(&server.pool, &ad_id).await;
+    }
+}
+
+/// Relay x converted and legacy, public URL set: the relay is told the public address of the same
+/// file (with hash and size for a converted one); the main server's switch is not asked.
+#[tokio::test]
+async fn a_relay_viewer_gets_the_public_address_of_the_same_file() {
+    for file in [AdFile::Converted, AdFile::Legacy] {
+        let Some(server) = start_for_relay_ads(Some(PUBLIC_URL)).await else {
+            return;
+        };
+        let (stream_id, ad_id, url) = live_stream_with_ad(&server, file).await;
+        let viewer = user("viewer");
+        let relay = on_relay(&server, &stream_id, &viewer).await;
+        let body = ad_decision(&server, &viewer, &stream_id).await;
+
+        let rest = url.strip_prefix("http://mm-web/_mm/ads/").unwrap();
+        let public = format!("{PUBLIC_URL}/_mm/ads/{rest}");
+        let want = match file {
+            AdFile::Converted => {
+                json!({ "path": public, "loop": false, "sha256": FILE_SHA, "bytes": FILE_BYTES })
+            }
+            AdFile::Legacy => json!({ "path": public, "loop": false }),
+        };
+        let added = added_files(&relay);
+        assert_eq!(added.len(), 1, "{file:?}: {added:?}");
+        assert_eq!(without_id(&added[0]), want, "{file:?}");
+        assert!(
+            server.switch_calls.lock().unwrap().is_empty(),
+            "{file:?}: the main server's switch is not asked"
+        );
+        assert_served(&server, &body, &viewer, &relay).await;
+        cleanup(&server.pool, &ad_id).await;
+    }
+}
+
+/// Relay x converted and legacy, no public URL: the relay cannot be given an address, so nothing is
+/// registered anywhere and the app gets no ad (and nothing is counted).
+#[tokio::test]
+async fn a_relay_viewer_gets_no_ad_without_a_public_url() {
+    for (file, public_url) in [
+        (AdFile::Converted, None),
+        (AdFile::Legacy, None),
+        (AdFile::Converted, Some("")),
+    ] {
+        let Some(server) = start_for_relay_ads(public_url).await else {
+            return;
+        };
+        let (stream_id, ad_id, _) = live_stream_with_ad(&server, file).await;
+        let viewer = user("viewer");
+        let relay = on_relay(&server, &stream_id, &viewer).await;
+        let body = ad_decision(&server, &viewer, &stream_id).await;
+        assert!(
+            added_files(&relay).is_empty(),
+            "{file:?}: nothing is registered on the relay"
+        );
+        assert!(
+            added_files(&server.switch_calls).is_empty(),
+            "{file:?}: nor on the main server"
+        );
+        assert_not_served(&server, &body, &viewer, &[&relay, &server.switch_calls]).await;
+        cleanup(&server.pool, &ad_id).await;
+    }
+}
+
+/// The node refuses the source (it could not fetch or check the file), on the main server and on a
+/// relay: the app gets no ad, the viewer stays on the programme and nothing is counted.
+#[tokio::test]
+async fn an_ad_the_node_cannot_register_is_no_ad() {
+    for relay_viewer in [false, true] {
+        let Some(server) = start_for_relay_ads(Some(PUBLIC_URL)).await else {
+            return;
+        };
+        let (stream_id, ad_id, _) = live_stream_with_ad(&server, AdFile::Converted).await;
+        let viewer = user("refuse");
+        let relay = if relay_viewer {
+            Some(on_relay(&server, &stream_id, &viewer).await)
+        } else {
+            None
+        };
+        let body = ad_decision(&server, &viewer, &stream_id).await;
+        let node = relay.as_ref().unwrap_or(&server.switch_calls);
+        assert_eq!(
+            added_files(node).len(),
+            1,
+            "relay={relay_viewer}: the node was asked and refused"
+        );
+        assert_not_served(&server, &body, &viewer, &[node, &server.switch_calls]).await;
+        cleanup(&server.pool, &ad_id).await;
+    }
+}
+
+/// Polls `check` until it holds, failing after 10 s. For effects of a detached task, which has no
+/// handle to await.
+async fn eventually<F, Fut>(what: &str, mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !check().await {
+        assert!(Instant::now() < deadline, "timed out waiting for: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The node downloads the file before it answers, so registering the ad can take seconds. If the
+/// app gives up on `ad-decision` meanwhile, the handler is dropped mid-await: the decision row must
+/// still end as an error (or `/ad-status` reports an ad break for minutes), and the node that may
+/// yet register the source is asked to remove it. Nothing is switched, counted or remembered.
+#[tokio::test]
+async fn an_ad_decision_abandoned_while_the_node_downloads_leaves_no_half_made_ad() {
+    for relay_viewer in [false, true] {
+        let Some(server) = start_for_relay_ads(Some(PUBLIC_URL)).await else { return };
+        let (stream_id, ad_id, _) = live_stream_with_ad(&server, AdFile::Converted).await;
+        let viewer = user("hold");
+        let relay = if relay_viewer { Some(on_relay(&server, &stream_id, &viewer).await) } else { None };
+        let node = relay.clone().unwrap_or_else(|| server.switch_calls.clone());
+
+        // The app asks, and gives up once the node is busy downloading.
+        let request = {
+            let (base, viewer, stream_id) = (server.base.clone(), viewer.clone(), stream_id.clone());
+            tokio::spawn(async move {
+                reqwest::Client::new()
+                    .get(format!("{base}/streams/{stream_id}/ad-decision?slot=pre_roll"))
+                    .bearer_auth(bearer(&viewer))
+                    .send()
+                    .await
+            })
+        };
+        let (n, srv, v) = (&node, &server, viewer.as_str());
+        eventually("the node is asked to add the ad", || async move { added_files(n).len() == 1 }).await;
+        let ad_source_id = added_files(&node)[0]["id"].as_str().unwrap().to_string();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+
+        let removed = SwitchCall::RemoveSource(ad_source_id.clone());
+        let r = &removed;
+        eventually("the node is asked to remove the ad source", || async move { n.lock().unwrap().contains(r) }).await;
+        eventually("the decision row is marked as an error", || async move { decision_row(srv, v).await.2 }).await;
+
+        let (token, counted, _) = decision_row(&server, &viewer).await;
+        assert!(!counted, "relay={relay_viewer}: sfu_revoked_at stays null");
+        assert!(!switched(&node) && !switched(&server.switch_calls), "relay={relay_viewer}: nothing was switched");
+        assert!(!server.state.ad_switches.lock().await.contains_key(&token), "no switch-back is remembered");
+        if relay_viewer {
+            assert!(
+                !server.switch_calls.lock().unwrap().contains(&removed),
+                "the remove goes to the node the add went to, not the main server"
+            );
+        }
+        let (status, body) = call(&server, reqwest::Method::GET, &viewer, &format!("/streams/{stream_id}/ad-status")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["in_ad_break"], false, "relay={relay_viewer}: {body}");
+        cleanup(&server.pool, &ad_id).await;
+    }
 }

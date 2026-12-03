@@ -10,7 +10,7 @@ pub mod validate;
 pub mod verify;
 
 pub use error::{ConversionError, ErrorCode};
-pub use media_url::{classify_cdn_url, LocalMedia};
+pub use media_url::{classify_cdn_url, local_rel_path, public_media_url, LocalMedia};
 pub use probe::{Loudness, Ratio, SourceInfo, SourceKind, VideoInfo};
 pub use profile::{Geometry, Plan, RenditionKind, PROFILE_VERSION};
 pub use validate::{validate, Limits, Warning};

@@ -182,6 +182,58 @@ pub struct LiveVtt {
     pub storage_key: String,
 }
 
+/// The SHA-256 and size in bytes of a file a node is told to play (`POST /api/sources/file`), so
+/// the node can check what it downloads and cache it by hash. Only a well-formed value exists: 64
+/// lower-case hex characters and a positive size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileIntegrity {
+    sha256: String,
+    bytes: u64,
+}
+
+impl FileIntegrity {
+    /// `None` unless `sha256` is 64 lower-case hex characters and `bytes` is positive.
+    pub fn new(sha256: &str, bytes: i64) -> Option<Self> {
+        let well_formed = sha256.len() == 64
+            && sha256
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        let bytes = u64::try_from(bytes).ok().filter(|&n| n > 0)?;
+        well_formed.then(|| Self {
+            sha256: sha256.to_string(),
+            bytes,
+        })
+    }
+
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+/// The body of `POST /api/sources/file`: `id`, `path` and `loop`, plus `sha256` and `bytes` when
+/// the file's integrity is known. Both keys are left out entirely when it is not.
+fn file_source_body(
+    id: &str,
+    path: &str,
+    loop_playback: bool,
+    integrity: Option<&FileIntegrity>,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "id": id,
+        "path": path,
+        "loop": loop_playback,
+    });
+    if let Some(i) = integrity {
+        body["sha256"] = serde_json::Value::from(i.sha256.as_str());
+        body["bytes"] = serde_json::Value::from(i.bytes);
+    }
+    body
+}
+
 impl SwitchClient {
     pub fn new(base_url: &str) -> Self {
         Self {
@@ -287,21 +339,21 @@ impl SwitchClient {
         Ok(())
     }
 
-    /// Register a file/URL as a media source.
+    /// Register a file/URL as a media source. `integrity`, when known, is the file's SHA-256 and
+    /// size: the node downloads the file when the source is added, checks it against them and
+    /// caches it by hash, and answers with an error (registering nothing) when it cannot. Without
+    /// it the body carries only `id`, `path` and `loop`, as before.
     pub async fn add_file_source(
         &self,
         id: &str,
         path: &str,
         loop_playback: bool,
+        integrity: Option<&FileIntegrity>,
     ) -> Result<(), String> {
         let req = self
             .http
             .post(format!("{}/api/sources/file", self.base_url))
-            .json(&serde_json::json!({
-                "id": id,
-                "path": path,
-                "loop": loop_playback,
-            }));
+            .json(&file_source_body(id, path, loop_playback, integrity));
         let resp = self.apply_auth(req)
             .send_timed(crate::http::DEP_SWITCH)
             .await
@@ -950,6 +1002,79 @@ mod id_tests {
     #[test]
     fn source_id_is_stream_dash_id() {
         assert_eq!(switch_source_id("abc"), "stream-abc");
+    }
+}
+
+#[cfg(test)]
+mod file_source_tests {
+    use super::*;
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn keys(body: &serde_json::Value) -> Vec<&str> {
+        let mut k: Vec<&str> = body
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        k.sort_unstable();
+        k
+    }
+
+    #[test]
+    fn a_known_file_is_sent_with_its_hash_and_size() {
+        let integrity = FileIntegrity::new(SHA, 6_000_000).unwrap();
+        let body = file_source_body(
+            "ad-1",
+            "http://mm-web/_mm/ads/x.webm",
+            false,
+            Some(&integrity),
+        );
+        assert_eq!(keys(&body), ["bytes", "id", "loop", "path", "sha256"]);
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "id": "ad-1",
+                "path": "http://mm-web/_mm/ads/x.webm",
+                "loop": false,
+                "sha256": SHA,
+                "bytes": 6_000_000,
+            })
+        );
+        assert!(body["bytes"].is_u64(), "the size is a JSON integer: {body}");
+    }
+
+    #[test]
+    fn an_unknown_file_is_sent_with_the_three_old_keys_only() {
+        let body = file_source_body("ad-1", "http://mm-web/_mm/ads/x.webm", true, None);
+        assert_eq!(keys(&body), ["id", "loop", "path"]);
+        assert_eq!(
+            body,
+            serde_json::json!({ "id": "ad-1", "path": "http://mm-web/_mm/ads/x.webm", "loop": true })
+        );
+    }
+
+    #[test]
+    fn only_a_well_formed_hash_and_a_positive_size_make_an_integrity() {
+        assert!(FileIntegrity::new(SHA, 1).is_some());
+        let got = FileIntegrity::new(SHA, 42).unwrap();
+        assert_eq!((got.sha256(), got.bytes()), (SHA, 42));
+        for bad in [
+            "",
+            &SHA[1..],                  // 63
+            &format!("{SHA}0"),         // 65
+            &SHA.to_uppercase(),        // upper case
+            &format!("{}g", &SHA[1..]), // not hex
+            &format!(" {}", &SHA[1..]),
+        ] {
+            assert!(FileIntegrity::new(bad, 42).is_none(), "{bad:?}");
+        }
+        assert!(
+            FileIntegrity::new(SHA, 0).is_none(),
+            "an empty file is not an ad"
+        );
+        assert!(FileIntegrity::new(SHA, -1).is_none());
     }
 }
 

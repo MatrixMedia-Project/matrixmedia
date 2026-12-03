@@ -1088,3 +1088,173 @@ async fn a_failed_job_is_revived_when_the_same_bytes_come_under_other_limits() {
     assert_eq!(publish_ms(&pool, &again, "w", 45_000).await, PublishOutcome::Live);
     assert_eq!(status(&pool, "cv-rejudge").await, "ready");
 }
+
+// ── the hash and size a node is told to check (ads on a relay) ───────────────────────────────
+
+/// A creative with a canonical UUID id (only those have addresses `classify_cdn_url` accepts),
+/// and its own cleanup: `setup` only wipes `cv-` creatives.
+async fn uuid_creative(pool: &PgPool) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    creative(pool, &id, "draft").await;
+    id
+}
+
+fn rendition_at(creative_id: &str, job: &JobRow, c: char, bytes: i64) -> NewRendition {
+    NewRendition {
+        kind: RenditionKind::WebrtcVp8,
+        rel_path: format!(
+            "r/{creative_id}/{}-webrtc_vp8-{}.webm",
+            &job.id.simple().to_string()[..8],
+            &sha(c)[..16]
+        ),
+        sha256: sha(c),
+        bytes,
+        duration_ms: 20_000,
+        width: 1280,
+        height: 720,
+        fps_num: 30,
+        fps_den: 1,
+        max_kf_gap_ms: 500,
+        first_kf_bytes: 22_000,
+        integrated_lufs: None,
+        has_source_audio: true,
+    }
+}
+
+async fn publish_rendition(pool: &PgPool, job: &JobRow, r: NewRendition) -> String {
+    let rel = r.rel_path.clone();
+    let rs = [r];
+    let p = Publication {
+        renditions: &rs,
+        warnings: &[],
+        fetch_base: "http://mm-web/_mm/ads",
+    };
+    assert_eq!(
+        q::publish(pool, job, "w", &p).await.unwrap(),
+        PublishOutcome::Live
+    );
+    format!("http://mm-web/_mm/ads/{rel}")
+}
+
+/// The command to the node carries the hash and size of exactly the file its address names: with
+/// two renditions of one creative (a re-render went live after the decision), the older address
+/// still gets the older file's values. A legacy address, an address whose `rel_path` has no row, and
+/// an address `classify_cdn_url` refuses get none.
+#[tokio::test]
+async fn the_integrity_is_that_of_the_file_the_address_names() {
+    let Some((pool, _g)) = setup().await else {
+        return;
+    };
+    let id = uuid_creative(&pool).await;
+    let other = uuid_creative(&pool).await;
+
+    enqueue(&pool, &id, 'a').await.unwrap();
+    let first = claim(&pool, "w").await.unwrap();
+    let old_url = publish_rendition(&pool, &first, rendition_at(&id, &first, 'b', 111_111)).await;
+    enqueue(&pool, &id, 'c').await.unwrap();
+    let second = claim(&pool, "w").await.unwrap();
+    let new_url = publish_rendition(&pool, &second, rendition_at(&id, &second, 'd', 222_222)).await;
+    assert_ne!(old_url, new_url);
+    let superseded: bool = sqlx::query_scalar(
+        "SELECT superseded_at IS NOT NULL FROM mm_ad_renditions WHERE job_id = $1",
+    )
+    .bind(first.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(superseded, "the first rendition is no longer the live one");
+
+    let integrity = |url: String| {
+        let (pool, id) = (pool.clone(), id.clone());
+        async move {
+            q::rendition_integrity(&pool, &id, &url)
+                .await
+                .unwrap()
+                .map(|i| (i.sha256().to_string(), i.bytes()))
+        }
+    };
+    assert_eq!(
+        integrity(new_url.clone()).await,
+        Some((sha('d'), 222_222)),
+        "the live file"
+    );
+    assert_eq!(
+        integrity(old_url.clone()).await,
+        Some((sha('b'), 111_111)),
+        "the file the address names, not the newest"
+    );
+
+    // A legacy upload has no row.
+    assert_eq!(
+        integrity(format!("http://mm-web/_mm/ads/{id}.webm")).await,
+        None
+    );
+    // A well-formed address of this creative whose `rel_path` has no row.
+    assert_eq!(
+        integrity(format!(
+            "http://mm-web/_mm/ads/r/{id}/0badc0de-webrtc_vp8-{}.webm",
+            &sha('f')[..16]
+        ))
+        .await,
+        None
+    );
+    // Addresses `classify_cdn_url` refuses: another creative's file, another host, a query, `..`.
+    let rel = old_url.strip_prefix("http://mm-web/_mm/ads/").unwrap();
+    for url in [
+        old_url.replace(&id, &other),
+        format!("http://mm-web.evil.example/_mm/ads/{rel}"),
+        format!("{old_url}?x=1"),
+        format!("http://mm-web/_mm/ads/r/{id}/../{rel}"),
+        format!("https://matrix.example.org/_mm/ads/{rel}"),
+    ] {
+        assert_eq!(integrity(url.clone()).await, None, "{url}");
+    }
+    // The row belongs to its own creative: asking under another creative's id finds nothing.
+    assert!(
+        q::rendition_integrity(&pool, &other, &old_url)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    sqlx::query("DELETE FROM mm_ad_creatives WHERE id = ANY($1)")
+        .bind(vec![id, other])
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+/// A row whose hash is not 64 lower-case hex characters is not sent: the node would refuse every
+/// download of the file against it.
+#[tokio::test]
+async fn a_malformed_stored_hash_is_not_sent() {
+    let Some((pool, _g)) = setup().await else {
+        return;
+    };
+    let id = uuid_creative(&pool).await;
+    enqueue(&pool, &id, 'a').await.unwrap();
+    let job = claim(&pool, "w").await.unwrap();
+    let url = publish_rendition(&pool, &job, rendition_at(&id, &job, 'b', 5)).await;
+    assert!(
+        q::rendition_integrity(&pool, &id, &url)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    sqlx::query("UPDATE mm_ad_renditions SET sha256 = upper(sha256) WHERE job_id = $1")
+        .bind(job.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        q::rendition_integrity(&pool, &id, &url)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    sqlx::query("DELETE FROM mm_ad_creatives WHERE id = $1")
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .unwrap();
+}

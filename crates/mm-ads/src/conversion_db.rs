@@ -18,7 +18,7 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::conversion::validate::CAP_GRACE_MS;
-use crate::conversion::{classify_cdn_url, ConversionError, ErrorCode, LocalMedia, Limits, RenditionKind, SourceKind, Warning, PROFILE_VERSION};
+use crate::conversion::{classify_cdn_url, local_rel_path, ConversionError, ErrorCode, LocalMedia, Limits, RenditionKind, SourceKind, Warning, PROFILE_VERSION};
 use crate::creative::AdStatus;
 use crate::lifecycle::{self, Event, LastJob, Transition};
 
@@ -664,6 +664,42 @@ pub async fn active_duration_ms(pool: &PgPool, creative_id: &str) -> sqlx::Resul
     .bind(creative_id)
     .fetch_optional(pool)
     .await
+}
+
+/// The SHA-256 and size of exactly the file `media_url` names, for the node that plays it to check
+/// what it downloads. The row is matched by the creative and by the `rel_path` the address carries,
+/// never as "the creative's newest rendition": a re-render can go live between the ad decision and
+/// the command to the node, and the address still names the older file (superseded rows are kept
+/// until their file is swept, so they still answer).
+///
+/// `None` for a legacy upload (`{id}.webm` has no row), for an address [`classify_cdn_url`]
+/// refuses, for a `rel_path` with no row, and for a row whose hash or size is not well formed (the
+/// node then fetches the file unchecked, as it does a legacy one).
+pub async fn rendition_integrity(
+    pool: &PgPool,
+    creative_id: &str,
+    media_url: &str,
+) -> sqlx::Result<Option<mm_core::switch_client::FileIntegrity>> {
+    if classify_cdn_url(creative_id, media_url) != Some(LocalMedia::Rendition) {
+        return Ok(None);
+    }
+    let Some(rel_path) = local_rel_path(creative_id, media_url) else {
+        return Ok(None);
+    };
+    let row: Option<(String, i64)> = sqlx::query_as(
+        "SELECT sha256, bytes FROM mm_ad_renditions WHERE creative_id = $1 AND rel_path = $2",
+    )
+    .bind(creative_id)
+    .bind(rel_path)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.and_then(|(sha256, bytes)| {
+        let integrity = mm_core::switch_client::FileIntegrity::new(&sha256, bytes);
+        if integrity.is_none() {
+            tracing::warn!(creative = %creative_id, rel_path, "rendition row has a malformed hash or size; sending none");
+        }
+        integrity
+    }))
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

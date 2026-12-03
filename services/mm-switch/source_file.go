@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -89,9 +90,28 @@ type FileSource struct {
 
 	// startOnce starts playback at the first Subscribe (internal spec 2026-10-11 D11).
 	startOnce sync.Once
+
+	// data, when set, is the whole file already in memory (a remote ad the add-file route
+	// downloaded): playback reads it instead of opening path, which then only names the file and
+	// its format. Shared with the ad file cache and other sources: never modified.
+	data []byte
 }
 
 func NewFileSource(id, path string, loop bool) (*FileSource, error) {
+	return newFileSource(id, path, nil, loop)
+}
+
+// NewFileSourceFromBytes is NewFileSource for a file already loaded into memory: data is played
+// instead of opening path (path still names the format by its suffix, ".webm" or IVF). data is
+// not copied and must never be modified. Playback starts at the first subscriber, as for a file.
+func NewFileSourceFromBytes(id, path string, data []byte, loop bool) (*FileSource, error) {
+	if len(data) == 0 {
+		return nil, errors.New("file source: no data")
+	}
+	return newFileSource(id, path, data, loop)
+}
+
+func newFileSource(id, path string, data []byte, loop bool) (*FileSource, error) {
 	if path == "" {
 		return nil, errors.New("file source: path required")
 	}
@@ -101,6 +121,7 @@ func NewFileSource(id, path string, loop bool) (*FileSource, error) {
 		loop:        loop,
 		subscribers: make(map[string]PacketHandler),
 		stopCh:      make(chan struct{}),
+		data:        data,
 	}
 	// Preload the first keyframe synchronously so it's cached before
 	// any viewer subscribes. This eliminates the 4-second black screen
@@ -122,7 +143,7 @@ func NewFileSource(id, path string, loop bool) (*FileSource, error) {
 // VP8 RTP packets, then closes. playOnce() will re-open and play from
 // the beginning — the preload only ensures the cache is warm.
 func (s *FileSource) preloadKeyframe() error {
-	rdr, closer, err := openSource(s.path)
+	rdr, closer, err := s.openMedia()
 	if err != nil {
 		return err
 	}
@@ -345,7 +366,7 @@ func (s *FileSource) emitSilence() {
 // playOnce opens the IVF source, reads frames pacing them by their per-frame
 // presentation timestamps. real_seconds = pts_ticks * num / den.
 func (s *FileSource) playOnce() {
-	rdr, closer, err := openSource(s.path)
+	rdr, closer, err := s.openMedia()
 	if err != nil {
 		log.Printf("[file-source:%s] open %s failed: %v", s.id, s.path, err)
 		time.Sleep(2 * time.Second)
@@ -460,6 +481,15 @@ func (s *FileSource) playOnce() {
 				s.id, frameCount, pts, time.Since(startTime).Round(time.Millisecond))
 		}
 	}
+}
+
+// openMedia opens the source's own file: the bytes held in memory when it was built from them,
+// otherwise path. The returned closer is nil for the in-memory case.
+func (s *FileSource) openMedia() (io.Reader, io.Closer, error) {
+	if s.data != nil {
+		return bytes.NewReader(s.data), nil, nil
+	}
+	return openSource(s.path)
 }
 
 // openSource opens the path as a local file or HTTP(S) URL.

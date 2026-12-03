@@ -13,7 +13,9 @@ name: build-images
 #
 # development never publishes: a PR's ref is refs/pull/N/merge and a
 # development dispatch's is refs/heads/development, so PUBLISH (below) is
-# false for both.
+# false for both. The two images that ARE built from development have their own
+# workflows and their own `dev` tag: allinone-image.yml (matrixmedia-allinone:dev)
+# and switch-dev-image.yml (matrixmedia-mm-switch:dev, for a dev server's relays).
 
 on:
   push:

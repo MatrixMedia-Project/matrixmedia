@@ -141,6 +141,22 @@ pub async fn process(pool: &PgPool, cfg: &Config, job: &Job) -> Result<(), Strin
     ));
     let res = process_inner(pool, cfg, job, &scratch).await;
     let _ = std::fs::remove_dir_all(&scratch);
+    // The net under every error path of `process_inner`, also the ones that
+    // return through `?` without marking the row themselves. A row left
+    // `pending` here is claimed again by the next poll, and that poll comes
+    // at once (`run_once` reports work done): the worker would run the same
+    // job forever, with every later job waiting behind it.
+    // `fail` only touches a row that is still `pending`: it changes nothing
+    // when the path already marked the row or another worker resolved it.
+    if let Err(e) = &res
+        && let Err(mark) = fail(pool, job, e).await
+    {
+        tracing::warn!(
+            recording_id = %job.recording_id,
+            error = %mark,
+            "caption job could not be marked failed; it stays pending"
+        );
+    }
     res
 }
 
@@ -489,5 +505,128 @@ mod tests {
             .await
             .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Insert a recording and its source caption row in the given status,
+    /// replacing what an earlier run under the same process id may have left.
+    async fn seed_job(pool: &PgPool, rec: &str, media: &Path, vtt: &Path, status: &str) {
+        delete_job(pool, rec).await;
+        sqlx::query(
+            "INSERT INTO mm_recordings \
+             (id, stream_id, room_id, host_user_id, status, media_type, storage_key) \
+             VALUES ($1, 's', 1, '@h:x', 'ready', 'video', $2)",
+        )
+        .bind(rec)
+        .bind(media.to_str().unwrap())
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO mm_recording_captions \
+             (recording_id, lang, kind, status, storage_key) \
+             VALUES ($1, 'en', 'source', $2, $3)",
+        )
+        .bind(rec)
+        .bind(status)
+        .bind(vtt.to_str().unwrap())
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn delete_job(pool: &PgPool, rec: &str) {
+        for sql in [
+            "DELETE FROM mm_recording_captions WHERE recording_id = $1",
+            "DELETE FROM mm_recordings WHERE id = $1",
+        ] {
+            sqlx::query(sql).bind(rec).execute(pool).await.unwrap();
+        }
+    }
+
+    /// The caption row's `(status, error)`.
+    async fn job_outcome(pool: &PgPool, rec: &str) -> (String, Option<String>) {
+        sqlx::query_as("SELECT status, error FROM mm_recording_captions WHERE recording_id = $1")
+            .bind(rec)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// A job that transcribes but cannot publish its sidecar must end `failed` with
+    /// the cause. Left `pending`, it is claimed again on every poll with no pause
+    /// between polls, and every job queued behind it waits forever.
+    #[tokio::test]
+    async fn unpublishable_sidecar_marks_failed_not_retried() {
+        let _serial = SERIAL.lock().await;
+        let Some(pool) = mm_db::test_support::require_or_try_pool().await else {
+            eprintln!("MM_DATABASE_URL not set — skipping");
+            return;
+        };
+        mm_db::run_pg_migrations(&pool).await.expect("migrations");
+        let (media, _) = test_paths("unpublishable");
+        let dir = media.parent().unwrap().to_path_buf();
+        stub_bins(&dir);
+        std::fs::write(&media, vec![0u8; 20_000]).unwrap();
+        // The sidecar's folder is a plain file, so the folder cannot be created:
+        // extraction and transcription work, publishing cannot.
+        let not_a_folder = dir.join("not-a-folder");
+        std::fs::write(&not_a_folder, b"x").unwrap();
+        let vtt = not_a_folder.join("out.en.vtt");
+        let rec = format!("cap-e1-unpublishable-{}", std::process::id());
+        seed_job(&pool, &rec, &media, &vtt, "pending").await;
+
+        let cfg = test_config(&dir);
+        let first_poll = run_once(&pool, &cfg).await;
+        let (status, err) = job_outcome(&pool, &rec).await;
+        let second_poll = run_once(&pool, &cfg).await;
+
+        // Clean up before asserting: a row this test left `pending` would be the
+        // first one claimed by every later test on this database.
+        delete_job(&pool, &rec).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(first_poll, "worker should find work");
+        assert_eq!(status, "failed", "error: {err:?}");
+        let err = err.unwrap_or_default();
+        assert!(err.contains("vtt dir"), "error names the cause: {err:?}");
+        assert!(!second_poll, "a failed job is not claimed again");
+    }
+
+    /// A second worker that finishes the same job late finds the row already
+    /// resolved by the first. Its own error must not turn that row into `failed`.
+    #[tokio::test]
+    async fn late_duplicate_worker_leaves_a_ready_row_ready() {
+        let _serial = SERIAL.lock().await;
+        let Some(pool) = mm_db::test_support::require_or_try_pool().await else {
+            eprintln!("MM_DATABASE_URL not set — skipping");
+            return;
+        };
+        mm_db::run_pg_migrations(&pool).await.expect("migrations");
+        let (media, vtt) = test_paths("duplicate");
+        let dir = media.parent().unwrap().to_path_buf();
+        stub_bins(&dir);
+        std::fs::write(&media, vec![0u8; 20_000]).unwrap();
+        let rec = format!("cap-e1-duplicate-{}", std::process::id());
+        // The first worker has already published and marked the row.
+        seed_job(&pool, &rec, &media, &vtt, "ready").await;
+        let job = Job {
+            recording_id: rec.clone(),
+            lang: "en".into(),
+            media_path: media.to_str().unwrap().into(),
+            vtt_path: vtt.to_str().unwrap().into(),
+        };
+
+        let res = process(&pool, &test_config(&dir), &job).await;
+        let (status, err) = job_outcome(&pool, &rec).await;
+
+        delete_job(&pool, &rec).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            res.is_err(),
+            "the late worker reports that it lost: {res:?}"
+        );
+        assert_eq!(status, "ready");
+        assert_eq!(err, None);
     }
 }

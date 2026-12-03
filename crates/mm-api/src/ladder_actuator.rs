@@ -59,9 +59,9 @@ impl LadderActuator for StateLadderActuator {
     ///
     /// It marks the stream (`mm_streams.relays_stopped_at`, [`drain_relays`]); from then on
     /// the pool sync drops every feed row of the stream, even with viewers connected, which
-    /// removes its source on each relay; the relay's switch hangs up on its viewers, and
-    /// their re-offers are placed on the core (`switch_proxy::place_viewer`). A reconnect,
-    /// not FR-502's make-before-break.
+    /// removes its source on each relay; the relay's switch tells its viewers to move and
+    /// hangs up on them, and their re-offers are placed on the core
+    /// (`switch_proxy::place_viewer`). A reconnect, not FR-502's make-before-break.
     ///
     /// Done only when no relay carries the stream any more (no feed row left) and no
     /// per-broadcast `bc-{id}-` fan-out node serves it ([`drain_verdict`]: nothing moves a

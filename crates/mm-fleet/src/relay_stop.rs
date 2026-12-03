@@ -7,8 +7,8 @@
 //! * the pool ([`crate::pool_autoscale::live_media_paths`]) and the relay tree read the
 //!   stream as state `core`, so it orders no pool node and no relay joins it;
 //! * the relay tree drops every feed row the stream has, even with viewers connected
-//!   (`mm_api::pool_sync::plan_feeds`): the relay's switch then hangs up on them and their
-//!   apps reconnect through the core;
+//!   (`mm_api::pool_sync::plan_feeds`): the relay's switch then tells them to move and
+//!   hangs up on them, and their apps reconnect through the core;
 //! * viewer placement answers the core, also for a viewer bound to a relay
 //!   (`mm_api::switch_proxy::place_viewer`).
 //!

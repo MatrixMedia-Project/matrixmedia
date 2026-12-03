@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -30,6 +30,10 @@ struct Calls {
     seeds: Vec<Value>,
     /// Ids of every `DELETE /api/sources/{id}`.
     removals: Vec<String>,
+    /// Every source removal in the order they arrived: `remove {id}`, or
+    /// `remove {id} viewers=move reason={reason}` when the removal asked the relay to tell
+    /// the source's viewers to move.
+    journal: Vec<String>,
     /// Cascade sources it holds now.
     held: HashSet<String>,
     /// Answer every removal with a 500 and keep the source.
@@ -130,15 +134,27 @@ async fn fake_relay(viewers: Value) -> (String, Recorder) {
         )
         .route(
             "/api/sources/{id}",
-            delete(|State(calls): State<Recorder>, Path(id): Path<String>| async move {
+            delete(
+                |State(calls): State<Recorder>,
+                 Path(id): Path<String>,
+                 Query(query): Query<HashMap<String, String>>| async move {
                 let mut calls = calls.lock().await;
                 calls.removals.push(id.clone());
+                let how = match query.get("viewers") {
+                    Some(viewers) => format!(
+                        " viewers={viewers} reason={}",
+                        query.get("reason").map(String::as_str).unwrap_or_default()
+                    ),
+                    None => String::new(),
+                };
+                calls.journal.push(format!("remove {id}{how}"));
                 if calls.fail_removals {
                     return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "boom" })));
                 }
                 calls.held.remove(&id);
                 (StatusCode::OK, Json(json!({ "ok": "true" })))
-            }),
+            },
+            ),
         )
         .with_state(calls.clone());
     (serve(app).await, calls)
@@ -198,6 +214,19 @@ async fn removals_of(calls: &Recorder, source: &str) -> usize {
         .iter()
         .filter(|id| *id == source)
         .count()
+}
+
+/// The removals of `source` that `calls` received, in order, each with what it asked for
+/// the source's viewers.
+async fn journal_of(calls: &Recorder, source: &str) -> Vec<String> {
+    calls
+        .lock()
+        .await
+        .journal
+        .iter()
+        .filter(|entry| entry.split(' ').nth(1) == Some(source))
+        .cloned()
+        .collect()
 }
 
 async fn feeds(db: &sqlx::PgPool, stream_id: &str) -> Vec<(String, Option<String>, i16)> {
@@ -602,6 +631,164 @@ async fn a_stopped_stream_loses_its_relay_source_and_the_other_stream_keeps_its_
         .update_stream_status(&StreamId(kept.clone()), StreamStatus::Ended)
         .await
         .expect("end stream");
+}
+
+/// One live stream on one relay, the way the tests below start: fed from the entry, with
+/// one person watching it on the entry.
+struct OnOneRelay {
+    stream: String,
+    source: String,
+    node: String,
+    provider: String,
+    calls: Recorder,
+    pool: Arc<mm_api::switch_pool::SwitchPool>,
+    ctx: mm_api::pool_sync::PoolSyncContext,
+}
+
+/// With `watched_on_relay` the stream uses relays and a second person watches it on the
+/// relay. Without, its stored state is `core` and nobody is on the relay: its row there is
+/// one nobody can be watching through, which the next pass removes.
+async fn a_stream_on_one_relay(db: &sqlx::PgPool, ip: &str, watched_on_relay: bool) -> OnOneRelay {
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let node = format!("0-feeds-{tag}-move");
+    let provider = format!("feeds-{tag}");
+    let zone = "ams-1";
+
+    let stream = seed_active_stream(db).await;
+    if watched_on_relay {
+        sqlx::query("UPDATE mm_streams SET media_path = 'relay_after_threshold' WHERE id = $1")
+            .bind(&stream)
+            .execute(db)
+            .await
+            .expect("set media_path");
+    }
+    let source = switch_source_id(&stream);
+    let origin_url = fake_origin(
+        json!([{ "id": source, "type": "webrtc", "active": true }]),
+        json!([
+            { "id": switch_viewer_id(&stream, "@alice:example.org"), "current_source": source, "connected": true }
+        ]),
+    )
+    .await;
+    let on_relay = if watched_on_relay {
+        json!([
+            { "id": switch_viewer_id(&stream, "@bob:example.org"), "current_source": source, "connected": true }
+        ])
+    } else {
+        json!([])
+    };
+    let (url, calls) = fake_relay(on_relay).await;
+    calls.lock().await.held.insert(source.clone());
+
+    seed_provider_zone(db, &provider, zone).await;
+    seed_relay(db, &node, ip, &provider, zone).await;
+    sqlx::query(
+        "INSERT INTO mm_fleet_relay_feeds (stream_id, node_id, feeder_node_id, depth) VALUES ($1, $2, NULL, 1)",
+    )
+    .bind(&stream)
+    .bind(&node)
+    .execute(db)
+    .await
+    .expect("insert feed");
+
+    OnOneRelay {
+        stream,
+        source,
+        node,
+        provider,
+        calls,
+        pool: Arc::new(mm_api::switch_pool::SwitchPool::new(Arc::new(
+            SwitchClient::new(&origin_url),
+        ))),
+        ctx: context(HashMap::from([(ip.to_string(), url)])),
+    }
+}
+
+/// A stream whose relays are stopped is still live. The removal of its source on the relay
+/// asks the relay to tell the people watching there to move (they rejoin and land on the
+/// core), because a plain removal tells them the broadcast ended.
+#[tokio::test]
+async fn the_viewers_of_a_stopped_stream_are_told_to_move_not_that_it_ended() {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = try_pool().await else {
+        eprintln!("MM_DATABASE_URL not set — skipping");
+        return;
+    };
+    mm_db::run_pg_migrations(&db)
+        .await
+        .expect("migrations should apply cleanly");
+    let t = a_stream_on_one_relay(&db, "192.0.2.31", true).await;
+
+    // Not stopped: bob stays where he is.
+    mm_api::pool_sync::sync_once(&t.pool, &db, &t.ctx).await;
+    assert_eq!(journal_of(&t.calls, &t.source).await, Vec::<String>::new());
+
+    assert!(
+        mm_fleet::relay_stop::stop_relays(&db, &t.stream, chrono::Utc::now())
+            .await
+            .expect("stop")
+    );
+    mm_api::pool_sync::sync_once(&t.pool, &db, &t.ctx).await;
+    assert_eq!(
+        journal_of(&t.calls, &t.source).await,
+        vec![format!("remove {} viewers=move reason=feed_removed", t.source)]
+    );
+    assert_eq!(feeds(&db, &t.stream).await, vec![]);
+
+    cleanup(&db, &t.stream, &[&t.node], &t.provider).await;
+}
+
+/// A stream that ended is the one case where "ended" is true: its source is removed from
+/// the relay with a plain removal.
+#[tokio::test]
+async fn the_viewers_of_an_ended_stream_are_not_told_to_move() {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = try_pool().await else {
+        eprintln!("MM_DATABASE_URL not set — skipping");
+        return;
+    };
+    mm_db::run_pg_migrations(&db)
+        .await
+        .expect("migrations should apply cleanly");
+    let t = a_stream_on_one_relay(&db, "192.0.2.32", true).await;
+
+    PgDatabase::from_pool(db.clone())
+        .update_stream_status(&StreamId(t.stream.clone()), StreamStatus::Ended)
+        .await
+        .expect("end stream");
+    mm_api::pool_sync::sync_once(&t.pool, &db, &t.ctx).await;
+    assert_eq!(
+        journal_of(&t.calls, &t.source).await,
+        vec![format!("remove {}", t.source)]
+    );
+    assert_eq!(feeds(&db, &t.stream).await, vec![]);
+
+    cleanup(&db, &t.stream, &[&t.node], &t.provider).await;
+}
+
+/// A live stream's row that nobody can be watching through goes with a plain removal too.
+/// A move there would send whoever connected a moment ago straight back: until the pass is
+/// over, viewer placement still takes this relay to carry the stream.
+#[tokio::test]
+async fn a_row_nobody_watches_through_is_removed_without_a_move() {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = try_pool().await else {
+        eprintln!("MM_DATABASE_URL not set — skipping");
+        return;
+    };
+    mm_db::run_pg_migrations(&db)
+        .await
+        .expect("migrations should apply cleanly");
+    let t = a_stream_on_one_relay(&db, "192.0.2.33", false).await;
+
+    mm_api::pool_sync::sync_once(&t.pool, &db, &t.ctx).await;
+    assert_eq!(
+        journal_of(&t.calls, &t.source).await,
+        vec![format!("remove {}", t.source)]
+    );
+    assert_eq!(feeds(&db, &t.stream).await, vec![]);
+
+    cleanup(&db, &t.stream, &[&t.node], &t.provider).await;
 }
 
 /// A relay that does not answer the census keeps what it carried, except a stream whose

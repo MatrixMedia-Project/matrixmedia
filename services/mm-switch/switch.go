@@ -139,7 +139,28 @@ func (ms *MediaSwitch) AddSourceIfAbsent(id string, src Source) bool {
 
 // RemoveSource removes an input source and disconnects viewers using it.
 func (ms *MediaSwitch) RemoveSource(id string) {
-	ms.removeSource(id, nil)
+	ms.removeSource(id, nil, endViewer)
+}
+
+// RemoveSourceMovingViewers removes a programme source that is only leaving THIS node:
+// the broadcast goes on elsewhere. mm-core does this on a relay when relay delivery is
+// stopped for a stream, which continues from the origin.
+//
+// It is RemoveSource with one difference. The programme's viewers are told
+// {"type":"move"} (see programme_move.go) where RemoveSource tells them "ended", so an
+// app that understands it rejoins at once, and mm-core places it on a node that still
+// has the stream, instead of showing the end of a broadcast that is still live. An app
+// that does not sees the same hangup as after "ended".
+//
+// One call, not a move followed by a removal: the viewers are taken off the switch under
+// the same lock that removes the source, so none of them is left to hear "ended", and
+// none can join in between.
+func (ms *MediaSwitch) RemoveSourceMovingViewers(id, reason string) {
+	if reason == "" {
+		reason = "drain"
+	}
+	msg := moveMessage(id, reason)
+	ms.removeSource(id, nil, func(v *Viewer, sourceID string) { moveViewer(v, sourceID, msg) })
 }
 
 // RemoveSourceIf removes the source registered under `id` ONLY if it is still `want`.
@@ -153,7 +174,7 @@ func (ms *MediaSwitch) RemoveSource(id string) {
 // Any cleanup path that did not itself just create the source it is removing must use
 // this, not RemoveSource.
 func (ms *MediaSwitch) RemoveSourceIf(id string, want Source) {
-	ms.removeSource(id, want)
+	ms.removeSource(id, want, endViewer)
 }
 
 // want == nil means "remove whatever is there".
@@ -163,7 +184,10 @@ func (ms *MediaSwitch) RemoveSourceIf(id string, want Source) {
 // and told (Viewer.EndProgramme) instead of being left on a black picture until their app
 // next polls. Removing any other source (an ad, a file) only detaches its viewers; mm-core
 // moves them on.
-func (ms *MediaSwitch) removeSource(id string, want Source) {
+//
+// leave finishes each dropped viewer of a programme: endViewer when the broadcast is
+// over, moveViewer when the programme only leaves this node.
+func (ms *MediaSwitch) removeSource(id string, want Source, leave func(v *Viewer, sourceID string)) {
 	ms.mu.Lock()
 	src, ok := ms.sources[id]
 	if !ok {
@@ -195,9 +219,9 @@ func (ms *MediaSwitch) removeSource(id string, want Source) {
 	ms.StopCaptionTap(id)
 	log.Printf("[switch] source removed: %s", id)
 
-	// Outside ms.mu: EndProgramme waits for the message to go out and Close can block.
+	// Outside ms.mu: telling the viewer waits for the message to go out and Close can block.
 	for _, v := range ended {
-		go endViewer(v, id)
+		go leave(v, id)
 	}
 }
 
@@ -209,6 +233,15 @@ func endViewer(v *Viewer, sourceID string) {
 	src, bytes := v.EgressSnapshot()
 	recordClosedViewerEgress(src, bytes)
 	log.Printf("[switch] viewer removed: %s (programme %s ended)", v.id, sourceID)
+}
+
+// moveViewer is endViewer for a programme that only leaves this node: the app is told to
+// move (msg), not that the broadcast ended.
+func moveViewer(v *Viewer, sourceID, msg string) {
+	v.moveProgramme(msg)
+	src, bytes := v.EgressSnapshot()
+	recordClosedViewerEgress(src, bytes)
+	log.Printf("[switch] viewer removed: %s (programme %s left this node, told to move)", v.id, sourceID)
 }
 
 // AddViewer registers a viewer output.

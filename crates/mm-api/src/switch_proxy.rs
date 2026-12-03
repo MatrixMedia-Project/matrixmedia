@@ -305,7 +305,8 @@ async fn offer_to_node(
 /// This is the one deliberate exception to "nobody already watching is moved": the owner's
 /// rule is that a streamer at the end of their allowance loses rented delivery for that
 /// stream, and the stream continues from the core. The pool sync removes the stream's
-/// source on its relays, the relays hang up on its viewers, and their re-offers land here.
+/// source on its relays, the relays tell its viewers to move and hang up on them, and
+/// their re-offers land here.
 pub async fn place_viewer(
     pool: &SwitchPool,
     cfg: &mm_core::config::Config,

@@ -42,6 +42,34 @@ pub fn classify_cdn_url(creative_id: &str, cdn_url: &str) -> Option<LocalMedia> 
     (id == creative_id && is_rendition_name(name)).then_some(LocalMedia::Rendition)
 }
 
+/// The part of `cdn_url` after the internal base (`r/{id}/{name}` or `{id}.webm`): a converted
+/// file's `rel_path` in `mm_ad_renditions`. `Some` only when [`classify_cdn_url`] accepts `cdn_url`.
+pub fn local_rel_path<'a>(creative_id: &str, cdn_url: &'a str) -> Option<&'a str> {
+    classify_cdn_url(creative_id, cdn_url)?;
+    cdn_url.strip_prefix(BASE)
+}
+
+/// The public address of the same file, for a node that cannot reach the internal one (a rented
+/// relay is another machine): `{public_base}/{rest}`, with `{rest}` the part of `cdn_url` after the
+/// internal base. `public_base` is the public ads directory, e.g. `https://matrix.example.org/_mm/ads`
+/// (a trailing slash is tolerated).
+///
+/// `None` when `cdn_url` is not an address [`classify_cdn_url`] accepts, or when `public_base` is not
+/// an absolute `http`/`https` address with a host and without a query or fragment (an empty base, or
+/// the relative one used when no public URL is configured, names nothing a relay can fetch).
+pub fn public_media_url(creative_id: &str, cdn_url: &str, public_base: &str) -> Option<String> {
+    let rest = local_rel_path(creative_id, cdn_url)?;
+    let base = public_base.trim_end_matches('/');
+    let after_scheme = base
+        .strip_prefix("https://")
+        .or_else(|| base.strip_prefix("http://"))?;
+    let absolute = !after_scheme.is_empty()
+        && !after_scheme.starts_with('/')
+        && !base.contains(['?', '#'])
+        && !base.chars().any(char::is_whitespace);
+    absolute.then(|| format!("{base}/{rest}"))
+}
+
 fn is_canonical_uuid(s: &str) -> bool {
     Uuid::parse_str(s).is_ok_and(|u| u.hyphenated().to_string() == s)
 }
@@ -187,5 +215,117 @@ mod tests {
         assert_eq!(classify(&format!("http://mm-web/_mm/ads/{ID}.mp4")), None);
         assert_eq!(classify(&format!("http://mm-web/_mm/ads/{ID}")), None);
         assert_eq!(classify(&format!("http://mm-web/_mm/ads/{ID}.webm.webm")), None);
+    }
+
+    const PUBLIC: &str = "https://matrix.example.org/_mm/ads";
+
+    /// Addresses `classify_cdn_url` refuses for [`ID`]: another host, scheme, port, userinfo, a
+    /// query or fragment, `..`, another creative's file, nothing at all.
+    fn refused() -> Vec<String> {
+        vec![
+            format!("https://mm-web/_mm/ads/r/{ID}/{NAME}"),
+            format!("ftp://mm-web/_mm/ads/{ID}.webm"),
+            format!("http://mm-web:8080/_mm/ads/r/{ID}/{NAME}"),
+            format!("http://mm-web.evil.example/_mm/ads/r/{ID}/{NAME}"),
+            format!("http://evil.example/_mm/ads/{ID}.webm"),
+            format!("http://mm-web@evil.example/_mm/ads/{ID}.webm"),
+            format!("http://mm-web/_mm/ads/r/{ID}/{NAME}?x=1"),
+            format!("http://mm-web/_mm/ads/{ID}.webm#t=1"),
+            format!("http://mm-web/_mm/ads/r/{ID}/../{OTHER}/{NAME}"),
+            format!("http://mm-web/_mm/ads/../{ID}.webm"),
+            rendition(OTHER, NAME),
+            format!("http://mm-web/_mm/ads/{OTHER}.webm"),
+            format!("{PUBLIC}/r/{ID}/{NAME}"),
+            String::new(),
+        ]
+    }
+
+    #[test]
+    fn the_rel_path_is_the_part_after_the_internal_base_of_an_accepted_address() {
+        assert_eq!(
+            local_rel_path(ID, &rendition(ID, NAME)),
+            Some(format!("r/{ID}/{NAME}").as_str())
+        );
+        assert_eq!(
+            local_rel_path(ID, &format!("http://mm-web/_mm/ads/{ID}.webm")),
+            Some(format!("{ID}.webm").as_str())
+        );
+        for url in refused() {
+            assert_eq!(local_rel_path(ID, &url), None, "{url:?}");
+        }
+    }
+
+    #[test]
+    fn both_accepted_forms_map_to_the_same_file_under_the_public_base() {
+        for base in [
+            PUBLIC,
+            "https://matrix.example.org/_mm/ads/",
+            "https://matrix.example.org/_mm/ads//",
+        ] {
+            assert_eq!(
+                public_media_url(ID, &rendition(ID, NAME), base).as_deref(),
+                Some(format!("{PUBLIC}/r/{ID}/{NAME}").as_str()),
+                "{base}"
+            );
+            assert_eq!(
+                public_media_url(ID, &format!("http://mm-web/_mm/ads/{ID}.webm"), base).as_deref(),
+                Some(format!("{PUBLIC}/{ID}.webm").as_str()),
+                "{base}"
+            );
+        }
+        // A plain-http install and a public URL with a port or a path prefix are kept as given.
+        for base in [
+            "http://media.example.org/_mm/ads",
+            "https://example.org:8448/_mm/ads",
+            "https://example.org/mm/_mm/ads",
+        ] {
+            assert_eq!(
+                public_media_url(ID, &rendition(ID, NAME), base),
+                Some(format!("{base}/r/{ID}/{NAME}"))
+            );
+        }
+    }
+
+    #[test]
+    fn an_address_classify_refuses_has_no_public_form() {
+        for url in refused() {
+            assert_eq!(public_media_url(ID, &url, PUBLIC), None, "{url:?}");
+        }
+        // The creative is part of the check: a fixture id that is not a UUID never maps.
+        assert_eq!(
+            public_media_url("ad-1", "http://mm-web/_mm/ads/ad-1.webm", PUBLIC),
+            None
+        );
+    }
+
+    #[test]
+    fn an_empty_or_relative_public_base_has_no_public_form() {
+        // `public_ads_base` answers "/_mm/ads" when no public URL is configured.
+        for base in [
+            "",
+            "/",
+            "/_mm/ads",
+            "_mm/ads",
+            "//matrix.example.org/_mm/ads",
+            "matrix.example.org/_mm/ads",
+            "https://",
+            "https:///_mm/ads",
+            "ftp://matrix.example.org/_mm/ads",
+            "file:///_mm/ads",
+            "https://matrix.example.org/_mm/ads?x=1",
+            "https://matrix.example.org/_mm/ads#x",
+            "https://matrix example.org/_mm/ads",
+        ] {
+            assert_eq!(
+                public_media_url(ID, &rendition(ID, NAME), base),
+                None,
+                "{base:?}"
+            );
+            assert_eq!(
+                public_media_url(ID, &format!("http://mm-web/_mm/ads/{ID}.webm"), base),
+                None,
+                "{base:?}"
+            );
+        }
     }
 }

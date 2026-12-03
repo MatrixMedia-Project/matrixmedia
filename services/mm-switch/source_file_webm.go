@@ -29,20 +29,22 @@ type mediaBlock struct {
 // playWebM reads a WebM file (VP8 video + Opus audio), demuxes both tracks,
 // and plays them back at the correct rate as RTP.
 func (s *FileSource) playWebM() {
-	rdr, closer, err := openSource(s.path)
-	if err != nil {
-		log.Printf("[file-source:%s] open %s failed: %v", s.id, s.path, err)
-		time.Sleep(2 * time.Second)
-		return
-	}
-	if closer != nil {
-		defer closer.Close()
-	}
-
-	raw, err := io.ReadAll(rdr)
-	if err != nil {
-		log.Printf("[file-source:%s] read failed: %v", s.id, err)
-		return
+	raw := s.data // a file already in memory (see NewFileSourceFromBytes): read in place, not copied
+	if raw == nil {
+		rdr, closer, err := openSource(s.path)
+		if err != nil {
+			log.Printf("[file-source:%s] open %s failed: %v", s.id, s.path, err)
+			time.Sleep(2 * time.Second)
+			return
+		}
+		if closer != nil {
+			defer closer.Close()
+		}
+		raw, err = io.ReadAll(rdr)
+		if err != nil {
+			log.Printf("[file-source:%s] read failed: %v", s.id, err)
+			return
+		}
 	}
 
 	var doc webmDoc

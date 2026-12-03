@@ -383,6 +383,137 @@ fn default_pre_roll() -> String {
     "pre_roll".to_string()
 }
 
+/// The `NoAd` reason the app gets when the decided ad could not be registered on the node that
+/// holds the viewer. Machine-read, like `stream_paused` and `creator_opt_out`.
+pub(crate) const AD_UNAVAILABLE: &str = "ad_unavailable";
+
+/// The address the node holding the viewer is told to fetch the ad from. The main server's own
+/// switch (`on_relay == false`) keeps the internal address it can reach; a rented relay is another
+/// machine and gets the public address of the same file, `{public_base}/{rest}`. Only an address
+/// `classify_cdn_url` accepts for this creative is ever handed to a node.
+///
+/// `Err` (the text to log) when the node cannot be given an address: the decided address is not
+/// the creative's own file, or the viewer is on a relay and no public URL is configured.
+pub(crate) fn ad_address_for_node(
+    creative_id: &str,
+    media_url: &str,
+    on_relay: bool,
+    public_base: &str,
+) -> Result<String, &'static str> {
+    if on_relay {
+        mm_ads::conversion::public_media_url(creative_id, media_url, public_base)
+            .ok_or("no public address of this ad for a relay (server.public_url unset?)")
+    } else if mm_ads::conversion::local_rel_path(creative_id, media_url).is_some() {
+        Ok(media_url.to_string())
+    } else {
+        Err("ad has no playable URL")
+    }
+}
+
+/// The SHA-256 and size of exactly the file `media_url` names, if it is a converted rendition.
+/// A failed lookup is logged and sends neither: the node then fetches the file unchecked, as it
+/// does a legacy upload.
+async fn ad_file_integrity(
+    engine: &mm_ads::AdDecisionEngine,
+    creative_id: &str,
+    media_url: &str,
+) -> Option<mm_core::switch_client::FileIntegrity> {
+    let pool = engine.creative_service().pool();
+    match mm_ads::conversion_db::rendition_integrity(pool, creative_id, media_url).await {
+        Ok(integrity) => integrity,
+        Err(e) => {
+            tracing::warn!(error = %e, ad = %creative_id,
+                "Reading the ad file's hash failed; registering it without one");
+            None
+        }
+    }
+}
+
+/// The decided ad could not be registered on the viewer's node. Its decision row is marked as an
+/// error (`error_at`) and is never counted as an impression; the app is told there is no ad.
+async fn ad_not_registered(
+    engine: &mm_ads::AdDecisionEngine,
+    impression_token: &str,
+) -> AdDecision {
+    if let Err(e) = engine
+        .impression_service()
+        .update_event(impression_token, AdEvent::Error)
+        .await
+    {
+        tracing::warn!(error = %e, "Marking the unregistered ad as an error failed");
+    }
+    AdDecision::NoAd {
+        reason: AD_UNAVAILABLE.into(),
+    }
+}
+
+/// Armed across the `add_file_source` await, which can last seconds: the node downloads the file
+/// before it answers. If the app drops `ad-decision` meanwhile, axum drops the handler there, and
+/// without this the decision row would stay open (`/ad-status` reports an ad break for minutes)
+/// while the node may still register a source nobody removes. Dropped while armed, it spawns a
+/// detached task that marks the row as an error and asks the SAME node to remove the source. Both
+/// are best effort and only logged. [`Self::disarm`] as soon as the await returns, Ok or Err: the
+/// normal paths then behave exactly as without it.
+struct AbandonedAdGuard {
+    armed: Option<AbandonedAd>,
+}
+
+struct AbandonedAd {
+    engine: std::sync::Arc<mm_ads::AdDecisionEngine>,
+    switch: std::sync::Arc<mm_core::switch_client::SwitchClient>,
+    impression_token: String,
+    ad_source_id: String,
+}
+
+impl AbandonedAdGuard {
+    fn arm(
+        engine: std::sync::Arc<mm_ads::AdDecisionEngine>,
+        switch: std::sync::Arc<mm_core::switch_client::SwitchClient>,
+        impression_token: &str,
+        ad_source_id: &str,
+    ) -> Self {
+        Self {
+            armed: Some(AbandonedAd {
+                engine,
+                switch,
+                impression_token: impression_token.to_string(),
+                ad_source_id: ad_source_id.to_string(),
+            }),
+        }
+    }
+
+    fn disarm(mut self) {
+        self.armed = None;
+    }
+}
+
+impl Drop for AbandonedAdGuard {
+    fn drop(&mut self) {
+        let Some(ad) = self.armed.take() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!(ad = %ad.ad_source_id, "Ad registration abandoned with no runtime to clean up on");
+            return;
+        };
+        tracing::warn!(ad = %ad.ad_source_id, "Ad decision abandoned while the node registered the ad; cleaning up");
+        runtime.spawn(async move {
+            if let Err(e) = ad
+                .engine
+                .impression_service()
+                .update_event(&ad.impression_token, AdEvent::Error)
+                .await
+            {
+                tracing::warn!(error = %e, "Marking the abandoned ad as an error failed");
+            }
+            if let Err(e) = ad.switch.remove_source(&ad.ad_source_id).await {
+                // A not-found is expected: the node may never have registered it.
+                tracing::warn!(error = %e, ad = %ad.ad_source_id, "Removing the abandoned ad source failed");
+            }
+        });
+    }
+}
+
 async fn ad_decision(
     auth: AuthUser,
     State(state): State<SharedState>,
@@ -466,18 +597,33 @@ async fn ad_decision(
                 //
                 // Every servable creative has a converted WebM (internal spec 2026-10-11 §6.3):
                 // there is no fallback clip. The engine only decides on a creative whose URL is one
-                // of its own two local forms (D8); the scheme check below is the last guard, and a
-                // failure skips the switch through the existing error arm so the viewer stays on
-                // the programme.
-                let media_url = ad.media_url.clone();
-                let add_result = if media_url.starts_with("http://") || media_url.starts_with("https://") {
-                    switch.add_file_source(&ad_source_id, &media_url, false).await
-                } else {
-                    Err("ad has no playable URL".to_string())
-                };
+                // of its own two local forms (D8); `ad_address_for_node` checks it again and picks
+                // the form the viewer's node can fetch. The node downloads and checks the file when
+                // the source is added and answers with an error when it cannot.
+                let on_relay = route.node_id.is_some();
+                let public_base = crate::ads_media::public_ads_base(&state.config());
+                let add_result =
+                    match ad_address_for_node(&ad.ad_id, &ad.media_url, on_relay, &public_base) {
+                        Ok(url) => {
+                            let integrity =
+                                ad_file_integrity(engine, &ad.ad_id, &ad.media_url).await;
+                            let guard = AbandonedAdGuard::arm(
+                                engine.clone(),
+                                switch.clone(),
+                                impression_token,
+                                &ad_source_id,
+                            );
+                            let added = switch
+                                .add_file_source(&ad_source_id, &url, false, integrity.as_ref())
+                                .await;
+                            guard.disarm();
+                            added.map(|()| url)
+                        }
+                        Err(e) => Err(e.to_string()),
+                    };
 
                 match add_result {
-                    Ok(()) => {
+                    Ok(media_url) => {
                         // No delay needed: mm-switch's FileSource starts playing at its
                         // first subscriber, so this viewer's switch starts the ad, and the
                         // first video packet it gets is the opening keyframe (a WebM's
@@ -541,8 +687,15 @@ async fn ad_decision(
                             switch_back_on_timer(&state2, &token).await;
                         });
                     }
-                    Err(e) => tracing::warn!(error = %e, ad_url = %media_url,
-                        "Ad source creation in mm-switch failed"),
+                    Err(e) => {
+                        // Nothing was registered on the node, so the viewer stays on the
+                        // programme: no switch, no impression, nothing remembered, no timer.
+                        // The app is told there is no ad, or it would draw its ad countdown
+                        // over the live picture.
+                        tracing::warn!(error = %e, ad = %ad.ad_id, ad_url = %ad.media_url,
+                            on_relay, "Ad source creation in mm-switch failed: serving no ad");
+                        return Ok(Json(ad_not_registered(engine, impression_token).await));
+                    }
                 }
             } else if let Some(ref sfu_room) = stream.sfu_room_id {
                 // Fallback: canSubscribe revocation (no mm-switch configured)
@@ -839,4 +992,79 @@ async fn trigger_ad_break(
         "ok": true,
         "message": "mid-roll trigger registered"
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: &str = "391aca35-fad3-4d39-a8f0-9dfaa53f6380";
+    const OTHER: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+    const NAME: &str = "01234567-webrtc_vp8-0123456789abcdef.webm";
+    const PUBLIC: &str = "https://matrix.example.org/_mm/ads";
+    /// What `public_ads_base` answers when no public URL is configured.
+    const UNSET: &str = "/_mm/ads";
+
+    #[derive(Debug, Clone, Copy)]
+    enum Form {
+        Converted,
+        Legacy,
+        Refused,
+    }
+
+    fn address(form: Form) -> String {
+        match form {
+            Form::Converted => format!("http://mm-web/_mm/ads/r/{ID}/{NAME}"),
+            Form::Legacy => format!("http://mm-web/_mm/ads/{ID}.webm"),
+            Form::Refused => format!("http://mm-web/_mm/ads/r/{OTHER}/{NAME}"),
+        }
+    }
+
+    /// Every cell of node kind x address form x public base.
+    #[test]
+    fn each_node_gets_the_address_it_can_fetch_or_none() {
+        for on_relay in [false, true] {
+            for form in [Form::Converted, Form::Legacy, Form::Refused] {
+                for base in [PUBLIC, UNSET] {
+                    let got = ad_address_for_node(ID, &address(form), on_relay, base);
+                    let want = match (on_relay, form, base) {
+                        (_, Form::Refused, _) => None,
+                        // The main server's own switch keeps the internal address, with or
+                        // without a public URL.
+                        (false, _, _) => Some(address(form)),
+                        // A relay gets the public form of the same file, only when there is one.
+                        (true, _, UNSET) => None,
+                        (true, Form::Converted, _) => Some(format!("{PUBLIC}/r/{ID}/{NAME}")),
+                        (true, Form::Legacy, _) => Some(format!("{PUBLIC}/{ID}.webm")),
+                    };
+                    assert_eq!(
+                        got.as_ref().ok(),
+                        want.as_ref(),
+                        "relay={on_relay} form={form:?} base={base}: {got:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The scheme guard the handler had before stays: nothing but the creative's own file, on
+    /// either kind of node.
+    #[test]
+    fn an_address_that_is_not_the_creatives_own_file_is_never_handed_to_a_node() {
+        for url in [
+            "https://cdn.example.org/ad.webm".to_string(),
+            format!("http://mm-web:8080/_mm/ads/{ID}.webm"),
+            format!("http://mm-web/_mm/ads/{ID}.webm?next=http://evil.example"),
+            format!("http://mm-web/_mm/ads/r/{ID}/../../../etc/passwd"),
+            format!("{PUBLIC}/r/{ID}/{NAME}"),
+            String::new(),
+        ] {
+            for on_relay in [false, true] {
+                assert!(
+                    ad_address_for_node(ID, &url, on_relay, PUBLIC).is_err(),
+                    "{url:?} relay={on_relay}"
+                );
+            }
+        }
+    }
 }

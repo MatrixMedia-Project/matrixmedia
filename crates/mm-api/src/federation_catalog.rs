@@ -260,11 +260,17 @@ async fn get_federation_search(
         .into());
     }
     let pool = crate::guards::catalogue_pool(&state);
+    let local_origin = state.config().matrix.server_name.clone();
     let entries = mm_db::catalog_db::search(
-        pool, &query.q, None, None, None, None, origin, false,
+        pool, &local_origin, &query.q, None, None, None, None, origin, false,
         query.limit.unwrap_or(50).clamp(1, 200), 0,
     )
     .await?;
+    // Categories are local-only: never handed to a peer.
+    let entries: Vec<_> = entries
+        .into_iter()
+        .filter(|e| exportable(&e.kind))
+        .collect();
     Ok(Json(entries))
 }
 

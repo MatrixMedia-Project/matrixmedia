@@ -79,9 +79,87 @@ async fn display_name_from_homeserver(
         .map(str::to_string))
 }
 
+/// May what `host` streams in `matrix_room_id` be catalogued now? Only when the
+/// room is a listed channel of `origin` (its `kind=room` row exists: public
+/// directory, public join rule, not encrypted, MatrixMedia on) and the host is
+/// not suspended. Fails closed: a failed lookup counts as "no".
+pub(crate) async fn stream_catalogable(
+    pool: &sqlx::PgPool,
+    origin: &str,
+    matrix_room_id: &str,
+    host: &str,
+) -> bool {
+    match mm_db::catalog_db::local_room_listed(pool, origin, matrix_room_id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::debug!(
+                room_id = matrix_room_id,
+                "catalogue: room is not a listed channel, skipped"
+            );
+            return false;
+        }
+        Err(e) => {
+            tracing::warn!(room_id = matrix_room_id, error = %e, "catalogue: channel lookup failed, skipped");
+            return false;
+        }
+    }
+    match mm_db::moderation_db::is_user_suspended(pool, host).await {
+        Ok(false) => true,
+        Ok(true) => {
+            tracing::debug!(user_id = host, "catalogue: host is suspended, skipped");
+            false
+        }
+        Err(e) => {
+            tracing::warn!(user_id = host, error = %e, "catalogue: suspension lookup failed, skipped");
+            false
+        }
+    }
+}
+
+/// The live row (and the host's creator row) for a stream that just started:
+/// only for a discoverable, non-E2EE stream in a listed channel whose host is
+/// not suspended. Called, spawned, from the stream-start path. Best-effort:
+/// every failure is logged and swallowed.
+pub async fn on_stream_started(
+    state: &SharedState,
+    stream: &mm_db::models::Stream,
+    matrix_room_id: &str,
+) {
+    let pool = crate::guards::catalogue_pool(state);
+    let origin = state.config().matrix.server_name.clone();
+    if !stream_catalogable(pool, &origin, matrix_room_id, &stream.host_user_id).await {
+        return;
+    }
+    let category_slug = match stream.category_id {
+        Some(cid) => category_slug(state, cid).await,
+        None => None,
+    };
+    if let Some(entry) =
+        mm_db::catalog_db::live_entry_for_stream(&origin, stream, matrix_room_id, category_slug)
+    {
+        if let Err(e) = mm_db::catalog_db::upsert_entry(pool, &entry).await {
+            tracing::warn!(stream_id = %stream.id, error = %e, "catalogue live upsert failed");
+        }
+        // Same condition as the live row: unlisted and E2EE streams
+        // never create a creator row. The room and host gates ran above.
+        upsert_creator(state, &stream.host_user_id).await;
+    }
+}
+
 /// Make sure the streamer has a `kind=creator` catalogue row and refresh its
-/// title. Runs on every discoverable stream start. Best-effort.
-pub async fn ensure_creator(state: &SharedState, user_id: &str) {
+/// title, when `matrix_room_id` (the room they stream in) is a listed channel
+/// and they are not suspended. Runs on every discoverable stream start.
+/// Best-effort.
+pub async fn ensure_creator(state: &SharedState, user_id: &str, matrix_room_id: &str) {
+    let pool = crate::guards::catalogue_pool(state);
+    let origin = state.config().matrix.server_name.clone();
+    if stream_catalogable(pool, &origin, matrix_room_id, user_id).await {
+        upsert_creator(state, user_id).await;
+    }
+}
+
+/// The creator-row write behind `ensure_creator`, without its gates.
+async fn upsert_creator(state: &SharedState, user_id: &str) {
     let profile_name = match state.db.get_creator_profile(user_id).await {
         Ok(p) => p.map(|p| p.display_name),
         Err(e) => {
@@ -359,12 +437,74 @@ async fn remove_stale(
     removed
 }
 
+/// The recordings pass of `reconcile`: snapshot the `vod` rows in scope, read
+/// the eligible recordings, write them, remove the snapshot rows that are not
+/// eligible.
+async fn reconcile_recordings(
+    pool: &sqlx::PgPool,
+    origin: &str,
+    scope: &ReconcileScope,
+    filter: mm_db::catalog_db::RowFilter<'_>,
+    slugs: &std::collections::HashMap<uuid::Uuid, String>,
+    dry_run: bool,
+) -> Result<KindCounts, mm_core::error::MMError> {
+    use mm_db::catalog_db;
+    let mut counts = KindCounts::default();
+    let existing_vod: Vec<String> = match scope {
+        ReconcileScope::All => catalog_db::local_ids(pool, origin, "vod")
+            .await?
+            .into_iter()
+            .collect(),
+        ReconcileScope::User(u) => catalog_db::local_vod_ids_of_host(pool, origin, u)
+            .await?
+            .into_iter()
+            .collect(),
+        ReconcileScope::Recording(r) => {
+            if catalog_db::local_ids(pool, origin, "vod")
+                .await?
+                .contains(r)
+            {
+                vec![r.clone()]
+            } else {
+                Vec::new()
+            }
+        }
+    };
+    let recordings = catalog_db::eligible_recordings(pool, origin, filter).await?;
+    let mut keep_vod = std::collections::HashSet::new();
+    for rec in &recordings {
+        let slug = rec.stream.category_id.and_then(|c| slugs.get(&c).cloned());
+        let Some(entry) = catalog_db::vod_entry(
+            origin,
+            &rec.stream,
+            &rec.recording_id,
+            rec.recording_title.as_deref(),
+            &rec.matrix_room_id,
+            slug,
+            None,
+        ) else {
+            continue;
+        };
+        keep_vod.insert(rec.recording_id.clone());
+        counts.eligible += 1;
+        if !dry_run {
+            let res = catalog_db::upsert_entry_if_changed(pool, &entry).await;
+            count_upsert(&mut counts, res, "vod", &rec.recording_id);
+        }
+    }
+    counts.removed = remove_stale(pool, origin, "vod", existing_vod, &keep_vod, dry_run).await;
+    Ok(counts)
+}
+
 /// Bring the catalogue in line with the database: add every eligible item,
 /// remove rows that should not be there. Idempotent (unchanged rows are not
-/// rewritten). With `dry_run` nothing is written or removed.
+/// rewritten). With `dry_run` nothing is written or removed (and a dry run's
+/// eligibility reads the room rows as they are, before the channel changes a
+/// real run would make).
 ///
 /// `Err` only when the eligibility queries cannot be read; a bad row or a
-/// failed channel/category sync is logged and skipped.
+/// failed channel/category sync is logged and skipped, and a failed category
+/// list skips the recordings pass.
 pub async fn reconcile(
     state: &SharedState,
     scope: ReconcileScope,
@@ -381,58 +521,38 @@ pub async fn reconcile(
         ReconcileScope::Recording(r) => RowFilter::Recording(r),
     };
 
+    // Channels first: the recording and creator eligibility below reads the
+    // `kind=room` rows (only a listed channel's recordings and hosts are
+    // catalogued), so they must be current. A failed sync is logged and the run
+    // goes on with the room rows that exist (R2).
+    if matches!(scope, ReconcileScope::All) {
+        match sync_local_channels(state, dry_run).await {
+            Ok(c) => report.channels = c,
+            Err(e) => tracing::warn!(error = %e, "catalogue: reconcile channel sync failed"),
+        }
+    }
+
     // Order matters for every kind below: read the existing rows FIRST, then the
     // eligibility query, then write, then remove only snapshot rows that are not
     // eligible. A row a writer adds after the snapshot is never in the removal set,
     // so a concurrent stream end or recording finalisation cannot be tombstoned by
     // an eligibility read that predates it.
 
-    // Recordings.
-    let existing_vod: Vec<String> = match &scope {
-        ReconcileScope::All => catalog_db::local_ids(pool, &origin, "vod").await?.into_iter().collect(),
-        ReconcileScope::User(u) => {
-            catalog_db::local_vod_ids_of_host(pool, &origin, u).await?.into_iter().collect()
+    // Recordings. Without the category list every row would be rewritten without
+    // its category, so a failed lookup skips this pass (no writes, no removals).
+    match state.db.get_categories().await {
+        Ok(cats) => {
+            let slugs: std::collections::HashMap<uuid::Uuid, String> = cats
+                .into_iter()
+                .filter_map(|c| c.slug.map(|s| (c.id, s)))
+                .collect();
+            report.recordings =
+                reconcile_recordings(pool, &origin, &scope, filter, &slugs, dry_run).await?;
         }
-        ReconcileScope::Recording(r) => {
-            if catalog_db::local_ids(pool, &origin, "vod").await?.contains(r) {
-                vec![r.clone()]
-            } else {
-                Vec::new()
-            }
-        }
-    };
-    let recordings = catalog_db::eligible_recordings(pool, filter).await?;
-    let slugs: std::collections::HashMap<uuid::Uuid, String> = match state.db.get_categories().await
-    {
-        Ok(cats) => cats.into_iter().filter_map(|c| c.slug.map(|s| (c.id, s))).collect(),
         Err(e) => {
-            tracing::warn!(error = %e, "catalogue: category lookup failed");
-            Default::default()
-        }
-    };
-    let mut keep_vod = std::collections::HashSet::new();
-    for rec in &recordings {
-        let slug = rec.stream.category_id.and_then(|c| slugs.get(&c).cloned());
-        let Some(entry) = catalog_db::vod_entry(
-            &origin,
-            &rec.stream,
-            &rec.recording_id,
-            rec.recording_title.as_deref(),
-            &rec.matrix_room_id,
-            slug,
-            None,
-        ) else {
-            continue;
-        };
-        keep_vod.insert(rec.recording_id.clone());
-        report.recordings.eligible += 1;
-        if !dry_run {
-            let res = catalog_db::upsert_entry_if_changed(pool, &entry).await;
-            count_upsert(&mut report.recordings, res, "vod", &rec.recording_id);
+            tracing::warn!(error = %e, "catalogue: category lookup failed, recordings pass skipped")
         }
     }
-    report.recordings.removed =
-        remove_stale(pool, &origin, "vod", existing_vod, &keep_vod, dry_run).await;
 
     // Creators (never for a single recording).
     if !matches!(scope, ReconcileScope::Recording(_)) {
@@ -444,7 +564,7 @@ pub async fn reconcile(
                 .collect(),
             _ => catalog_db::local_ids(pool, &origin, "creator").await?.into_iter().collect(),
         };
-        let creators = catalog_db::eligible_creators(pool, filter).await?;
+        let creators = catalog_db::eligible_creators(pool, &origin, filter).await?;
         let mut keep_creators = std::collections::HashSet::new();
         let mut lookup_failures = 0u64;
         for (user_id, profile_name) in &creators {
@@ -489,10 +609,6 @@ pub async fn reconcile(
         let active = catalog_db::active_stream_ids(pool).await?;
         report.live_removed = remove_stale(pool, &origin, "live", live, &active, dry_run).await;
 
-        match sync_local_channels(state, dry_run).await {
-            Ok(c) => report.channels = c,
-            Err(e) => tracing::warn!(error = %e, "catalogue: reconcile channel sync failed"),
-        }
         match sync_categories(state, dry_run).await {
             Ok(c) => report.categories = c,
             Err(e) => tracing::warn!(error = %e, "catalogue: reconcile category sync failed"),
@@ -511,6 +627,17 @@ pub struct BackfillRequest {
 
 fn yes() -> bool {
     true
+}
+
+/// A recording was deleted (the host's own delete, an admin delete, retention
+/// cleanup): its `vod` row leaves search. Best-effort: a failure is logged and
+/// swallowed, so the delete never fails because of search.
+pub async fn on_recording_deleted(state: &SharedState, recording_id: &str) {
+    let pool = crate::guards::catalogue_pool(state);
+    let origin = state.config().matrix.server_name.clone();
+    if let Err(e) = mm_db::catalog_db::tombstone(pool, &origin, "vod", recording_id).await {
+        tracing::warn!(recording_id, error = %e, "catalogue: deleted recording tombstone failed");
+    }
 }
 
 /// Keep the catalogue in step with a successful moderation action.

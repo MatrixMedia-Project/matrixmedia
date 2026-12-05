@@ -525,13 +525,21 @@ async fn apply_action(
         }
         "deactivate_user" => {
             actuate_deactivate_user(&state, &req.target_id).await?;
+            // Flag the erased account like a suspension, so every suspension gate
+            // (catalogue eligibility, search) keeps it out for good.
+            mm_db::moderation_db::set_user_suspended(
+                &state.signup_pool,
+                &req.target_id,
+                true,
+                &op,
+                "deactivated",
+            )
+            .await
+            .map_err(|e| MMError::Internal(format!("set_user_suspended: {e}")))?;
             metadata = json!({ "erase": true });
         }
         _ => return Err(MMError::api(ErrorCode::InvalidRequest, "unknown action").into()),
     }
-
-    // The action took effect: bring search in line (best-effort, never fails).
-    crate::catalogue::on_moderation(&state, &req.action_type, &req.target_id).await;
 
     mm_db::moderation_db::append_action(
         &state.signup_pool,
@@ -553,6 +561,10 @@ async fn apply_action(
             .await
             .map_err(|e| MMError::Internal(format!("set_report_status: {e}")))?;
     }
+
+    // The action took effect and is audited: bring search in line (best-effort,
+    // never fails). Last, so a slow reconcile cannot cancel the audit write.
+    crate::catalogue::on_moderation(&state, &req.action_type, &req.target_id).await;
 
     Ok(Json(json!({ "ok": true })))
 }

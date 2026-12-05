@@ -435,6 +435,8 @@ async fn admin_delete_recording(
         .db
         .update_recording_status(&recording.id, RecordingStatus::Deleted)
         .await?;
+    // Out of search too (best-effort).
+    crate::catalogue::on_recording_deleted(&state, &recording.id).await;
 
     Ok(Json(json!({ "ok": true })))
 }
@@ -470,7 +472,11 @@ async fn admin_cleanup_recordings(
             .update_recording_status(&recording.id, RecordingStatus::Deleted)
             .await
         {
-            Ok(()) => deleted += 1,
+            Ok(()) => {
+                deleted += 1;
+                // Out of search too (best-effort).
+                crate::catalogue::on_recording_deleted(&state, &recording.id).await;
+            }
             Err(e) => {
                 tracing::warn!(
                     recording_id = %recording.id,

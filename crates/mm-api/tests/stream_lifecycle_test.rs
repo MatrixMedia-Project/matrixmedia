@@ -1756,6 +1756,63 @@ async fn a_host_end_never_announces_a_hidden_recording() {
     assert_eq!(hidden_state(&pool, &open).await, (false, false));
 }
 
+/// Search (C1): a host end writes a recording's `vod` catalogue row only when the stream's
+/// room is a listed channel (a local `kind=room` catalogue row exists for it). A room that
+/// is not a channel (encrypted, invite-only, unlisted, MatrixMedia off) gets none.
+#[tokio::test]
+async fn a_host_end_catalogues_its_recordings_only_in_a_listed_channel() {
+    let Some(pool) = try_pool().await else {
+        eprintln!("MM_DATABASE_URL not set — skipping");
+        return;
+    };
+    ensure_migrations(&pool).await;
+    let _guard = lifecycle_lock().lock().await;
+
+    let (_stub, base_url) = spawn_stub(StatePutMode::AlwaysOk).await;
+    let db = PgDatabase::from_pool(pool.clone());
+    let journal = Journal::default();
+    let switch = spawn_switch(&journal, None).await;
+    let sfu = StubSfu::empty();
+    let client = hs_client(&base_url);
+    let matrix_cfg = test_matrix_config(&base_url);
+    let metrics = Metrics::new();
+    let origin = matrix_cfg.server_name.clone();
+
+    let mut catalogued = Vec::new();
+    for listed in [false, true] {
+        let (matrix_room_id, stream) =
+            seed_stream(&db, if listed { "vod-channel" } else { "vod-private" }).await;
+        assert!(stream.discoverable && !stream.e2ee_enabled, "a catalogable stream");
+        if listed {
+            let channel = mm_db::catalog_db::room_entry(&origin, &matrix_room_id, "Listed");
+            mm_db::catalog_db::upsert_entry(&pool, &channel).await.expect("channel row");
+        }
+        let open = seed_switch_recording(&pool, &stream).await;
+        let ctx = MarkerContext { hs_client: &client, db: &db, matrix: &matrix_cfg, metrics: &metrics };
+        let mut end = end_ctx(ctx, &sfu, Some(&switch), Some(&pool));
+        end.catalogue_pool = Some(&pool);
+        end_and_finalise_stream(&end, &stream, RecordingRelease::Publish)
+            .await
+            .expect("the end succeeds");
+        let has_row: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM mm_public_catalogue
+                            WHERE origin_server = $1 AND kind = 'vod' AND resource_id = $2)",
+        )
+        .bind(&origin)
+        .bind(&open)
+        .fetch_one(&pool)
+        .await
+        .expect("catalogue read");
+        catalogued.push((listed, has_row));
+        sqlx::query("DELETE FROM mm_public_catalogue WHERE resource_id = ANY($1)")
+            .bind(vec![open.clone(), matrix_room_id.clone()])
+            .execute(&pool)
+            .await
+            .expect("cleanup");
+    }
+    assert_eq!(catalogued, vec![(false, false), (true, true)]);
+}
+
 /// A stream keeps the media path state it started in. The state is read
 /// from the live settings when the stream starts (`starting_media_path`, what stream
 /// creation stores) and written on the row; changing the setting afterwards changes the

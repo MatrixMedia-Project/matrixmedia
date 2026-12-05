@@ -284,16 +284,21 @@ pub struct CategoryPageResponse {
     pub items: Vec<CategoryItemResponse>,
 }
 
-/// One category page: live streams first, then recordings, optionally
-/// narrowed by tag and/or language (A4). Only public discovery metadata
-/// is read here; suspended hosts are excluded.
+/// One category page for a signed-in user: live streams first, then
+/// recordings, optionally narrowed by tag and/or language (A4). Items come
+/// from the public catalogue through `catalog_db::search`, so every
+/// catalogue and query-time gate applies (listed channels only, no hidden or
+/// deleted recordings, no suspended or blocking hosts, no mature content).
 pub async fn get_category_page(
+    auth: AuthUser,
     State(state): State<SharedState>,
     Path(slug): Path<String>,
     Query(query): Query<CategoryPageQuery>,
 ) -> Result<Json<CategoryPageResponse>, ApiError> {
     let pool = catalogue_pool(&state);
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
+    let local_origin = state.config().matrix.server_name.clone();
+    let tag = query.tag.as_deref().map(|t| t.trim().to_lowercase());
 
     let categories = state.db.get_categories().await?;
     let category = categories
@@ -301,86 +306,42 @@ pub async fn get_category_page(
         .find(|c| c.slug.as_deref() == Some(slug.as_str()))
         .ok_or_else(|| MMError::api(ErrorCode::NotFound, "category not found"))?;
 
-    let live_rows: Vec<(
-        String,
-        String,
-        Option<String>,
-        Vec<String>,
-        Option<String>,
-        String,
-    )> = sqlx::query_as(
-        "SELECT id, host_user_id, title, tags, language, content_rating
-             FROM mm_streams
-             WHERE category_id = $1 AND status = 'active'
-               AND ($2::text IS NULL OR $2 = ANY(tags))
-               AND ($3::text IS NULL OR language = $3)
-             ORDER BY started_at DESC
-             LIMIT $4",
-    )
-    .bind(category.id)
-    .bind(query.tag.as_deref().map(|t| t.trim().to_lowercase()))
-    .bind(query.lang.as_deref())
-    .bind(limit)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| MMError::Internal(format!("category live query failed: {e}")))?;
-
-    let mut items: Vec<CategoryItemResponse> = live_rows
-        .into_iter()
-        .map(
-            |(id, host, title, tags, language, rating)| CategoryItemResponse {
-                kind: "live".to_string(),
-                id: id.clone(),
-                stream_id: Some(id),
-                host_user_id: host,
-                title,
-                tags,
-                language,
-                content_rating: rating,
-                live: true,
-            },
+    let mut items: Vec<CategoryItemResponse> = Vec::new();
+    for kind in ["live", "vod"] {
+        let remaining = limit - items.len() as i64;
+        if remaining <= 0 {
+            break;
+        }
+        // An empty query matches every catalogued item that passes the filters.
+        let entries = mm_db::catalog_db::search(
+            pool,
+            &local_origin,
+            "",
+            Some(kind),
+            Some(slug.as_str()),
+            tag.as_deref(),
+            query.lang.as_deref(),
+            auth.user_id.0.as_str(),
+            false,
+            remaining,
+            0,
         )
-        .collect();
-
-    let remaining = limit - items.len() as i64;
-    if remaining > 0 {
-        let vod_rows: Vec<(
-            String,
-            String,
-            String,
-            Option<String>,
-            Vec<String>,
-            Option<String>,
-            String,
-        )> = sqlx::query_as(
-            "SELECT id, stream_id, host_user_id, title, tags, language, content_rating
-                 FROM mm_recordings
-                 WHERE category_id = $1
-                   AND ($2::text IS NULL OR $2 = ANY(tags))
-                   AND ($3::text IS NULL OR language = $3)
-                 ORDER BY created_at DESC
-                 LIMIT $4",
-        )
-        .bind(category.id)
-        .bind(query.tag.as_deref().map(|t| t.trim().to_lowercase()))
-        .bind(query.lang.as_deref())
-        .bind(remaining)
-        .fetch_all(pool)
-        .await
-        .map_err(|e| MMError::Internal(format!("category vod query failed: {e}")))?;
-        items.extend(vod_rows.into_iter().map(
-            |(id, stream_id, host, title, tags, language, rating)| CategoryItemResponse {
-                kind: "vod".to_string(),
-                id,
-                stream_id: Some(stream_id),
-                host_user_id: host,
-                title,
-                tags,
-                language,
-                content_rating: rating,
-                live: false,
-            },
-        ));
+        .await?;
+        items.extend(entries.into_iter().map(|e| {
+            let live = e.kind == "live";
+            CategoryItemResponse {
+                // A live row's id is its stream id; a vod row does not carry its stream's.
+                stream_id: live.then(|| e.resource_id.clone()),
+                kind: e.kind,
+                id: e.resource_id,
+                host_user_id: e.host_user_id.unwrap_or_default(),
+                title: e.title,
+                tags: e.tags,
+                language: e.language,
+                content_rating: e.content_rating,
+                live,
+            }
+        }));
     }
 
     Ok(Json(CategoryPageResponse {
@@ -465,8 +426,10 @@ pub async fn search_catalogue(
     let limit = query.limit.unwrap_or(20).clamp(1, 50);
     let offset = query.cursor.unwrap_or(0).max(0);
 
+    let local_origin = state.config().matrix.server_name.clone();
     let entries = mm_db::catalog_db::search(
         pool,
+        &local_origin,
         &q,
         query.kind.as_deref(),
         query.category.as_deref(),

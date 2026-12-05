@@ -261,6 +261,121 @@ pub fn category_entry(origin: &str, slug: &str, name: &str) -> CatalogueEntry {
     }
 }
 
+/// Which rows a reconcile reads.
+#[derive(Debug, Clone, Copy)]
+pub enum RowFilter<'a> {
+    All,
+    User(&'a str),
+    Recording(&'a str),
+}
+
+/// A finished recording that may become a `vod` row, with its stream.
+#[derive(Debug, Clone)]
+pub struct EligibleRecording {
+    pub recording_id: String,
+    pub recording_title: Option<String>,
+    pub matrix_room_id: String,
+    pub stream: Stream,
+}
+
+/// Ready, visible recordings of discoverable, non-E2EE streams whose host is
+/// not suspended.
+pub async fn eligible_recordings(
+    pool: &PgPool,
+    filter: RowFilter<'_>,
+) -> Result<Vec<EligibleRecording>, MMError> {
+    use sqlx::Row;
+    let (user, rec): (Option<&str>, Option<&str>) = match filter {
+        RowFilter::All => (None, None),
+        RowFilter::User(u) => (Some(u), None),
+        RowFilter::Recording(r) => (None, Some(r)),
+    };
+    let rows = sqlx::query(
+        "SELECT s.*, r.id AS rec_id, r.title AS rec_title, m.matrix_room_id AS rec_matrix_room_id
+         FROM mm_recordings r
+         JOIN mm_streams s ON s.id = r.stream_id
+         JOIN mm_rooms m ON m.id = s.room_id
+         WHERE r.status = 'ready' AND NOT r.hidden AND s.discoverable AND NOT s.e2ee_enabled
+           AND NOT EXISTS (SELECT 1 FROM mm_user_moderation u
+                           WHERE u.user_id = s.host_user_id AND u.suspended)
+           AND ($1::text IS NULL OR s.host_user_id = $1)
+           AND ($2::text IS NULL OR r.id = $2)",
+    )
+    .bind(user)
+    .bind(rec)
+    .fetch_all(pool)
+    .await
+    .map_err(db_err)?;
+    rows.iter()
+        .map(|row| {
+            Ok(EligibleRecording {
+                recording_id: row.try_get("rec_id")?,
+                recording_title: row.try_get("rec_title")?,
+                matrix_room_id: row.try_get("rec_matrix_room_id")?,
+                stream: Stream::from_pg_row(row)?,
+            })
+        })
+        .collect::<Result<Vec<_>, sqlx::Error>>()
+        .map_err(db_err)
+}
+
+/// `(user_id, profile display name)` of every user who may have a creator row:
+/// creator profiles plus hosts of a discoverable, non-E2EE stream, minus
+/// suspended users. A `Recording` filter names no creator.
+pub async fn eligible_creators(
+    pool: &PgPool,
+    filter: RowFilter<'_>,
+) -> Result<Vec<(String, Option<String>)>, MMError> {
+    let user = match filter {
+        RowFilter::All => None,
+        RowFilter::User(u) => Some(u),
+        RowFilter::Recording(_) => return Ok(Vec::new()),
+    };
+    sqlx::query_as(
+        "SELECT u.user_id, p.display_name
+         FROM (SELECT user_id FROM mm_creator_profiles
+               UNION
+               SELECT host_user_id FROM mm_streams WHERE discoverable AND NOT e2ee_enabled) u
+         LEFT JOIN mm_creator_profiles p ON p.user_id = u.user_id
+         WHERE NOT EXISTS (SELECT 1 FROM mm_user_moderation m
+                           WHERE m.user_id = u.user_id AND m.suspended)
+           AND ($1::text IS NULL OR u.user_id = $1)",
+    )
+    .bind(user)
+    .fetch_all(pool)
+    .await
+    .map_err(db_err)
+}
+
+/// Ids of the streams that are live now (`status = 'active'`).
+pub async fn active_stream_ids(
+    pool: &PgPool,
+) -> Result<std::collections::HashSet<String>, MMError> {
+    let rows: Vec<(String,)> = sqlx::query_as("SELECT id FROM mm_streams WHERE status = 'active'")
+        .fetch_all(pool)
+        .await
+        .map_err(db_err)?;
+    Ok(rows.into_iter().map(|r| r.0).collect())
+}
+
+/// Local `vod` rows hosted by `user_id`.
+pub async fn local_vod_ids_of_host(
+    pool: &PgPool,
+    origin: &str,
+    user_id: &str,
+) -> Result<std::collections::HashSet<String>, MMError> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT resource_id FROM mm_public_catalogue
+         WHERE origin_server = $1 AND kind = 'vod' AND provenance = 'local' AND host_user_id = $2",
+    )
+    .bind(origin)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+    .map_err(db_err)?;
+    Ok(rows.into_iter().map(|r| r.0).collect())
+}
+
 /// Resource ids of the catalogue rows of one kind for an origin.
 pub async fn local_ids(
     pool: &PgPool,

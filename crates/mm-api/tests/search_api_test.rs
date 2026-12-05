@@ -447,3 +447,256 @@ async fn sync_categories_writes_slugged_skips_unslugged_removes_gone() {
         .await
         .unwrap();
 }
+
+// ---- reconcile ----------------------------------------------------------
+
+struct ReconcileFixture {
+    tag: String,
+    host: String,
+    sus: String,
+    r1: String,
+}
+
+async fn insert_stream(
+    pool: &PgPool,
+    id: &str,
+    room: i64,
+    host: &str,
+    status: &str,
+    disc: bool,
+    e2ee: bool,
+) {
+    sqlx::query(
+        "INSERT INTO mm_streams (id, room_id, host_user_id, media_type, status, discoverable, e2ee_enabled)
+         VALUES ($1, $2, $3, 'video', $4, $5, $6)",
+    )
+    .bind(id)
+    .bind(room)
+    .bind(host)
+    .bind(status)
+    .bind(disc)
+    .bind(e2ee)
+    .execute(pool)
+    .await
+    .expect("stream row");
+}
+
+async fn insert_recording(
+    pool: &PgPool,
+    id: &str,
+    stream: &str,
+    room: i64,
+    host: &str,
+    status: &str,
+    hidden: bool,
+) {
+    sqlx::query(
+        "INSERT INTO mm_recordings (id, stream_id, room_id, host_user_id, status, media_type, storage_key, hidden, title)
+         VALUES ($1, $2, $3, $4, $5, 'video', 'k', $6, 'A recording')",
+    )
+    .bind(id)
+    .bind(stream)
+    .bind(room)
+    .bind(host)
+    .bind(status)
+    .bind(hidden)
+    .execute(pool)
+    .await
+    .expect("recording row");
+}
+
+async fn reconcile_fixture(server: &Server) -> ReconcileFixture {
+    let pool = &server.pool;
+    let origin = Config::default().matrix.server_name.clone();
+    let tag = Uuid::new_v4().simple().to_string();
+    let host = format!("@host_{tag}:s");
+    let sus = format!("@sus_{tag}:s");
+    let room: i64 =
+        sqlx::query_scalar("INSERT INTO mm_rooms (matrix_room_id) VALUES ($1) RETURNING id")
+            .bind(format!("!rec_{tag}:test"))
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let (s1, s2, s3, s4) =
+        (format!("s1_{tag}"), format!("s2_{tag}"), format!("s3_{tag}"), format!("s4_{tag}"));
+    insert_stream(pool, &s1, room, &host, "ended", true, false).await;
+    insert_stream(pool, &s2, room, &host, "ended", false, false).await;
+    insert_stream(pool, &s3, room, &host, "ended", true, true).await;
+    insert_stream(pool, &s4, room, &sus, "ended", true, false).await;
+    let r1 = format!("r1_{tag}");
+    insert_recording(pool, &r1, &s1, room, &host, "ready", false).await;
+    insert_recording(pool, &format!("r2_{tag}"), &s1, room, &host, "ready", true).await;
+    insert_recording(pool, &format!("r3_{tag}"), &s2, room, &host, "ready", false).await;
+    insert_recording(pool, &format!("r4_{tag}"), &s3, room, &host, "ready", false).await;
+    insert_recording(pool, &format!("r5_{tag}"), &s1, room, &host, "recording", false).await;
+    insert_recording(pool, &format!("r6_{tag}"), &s4, room, &sus, "ready", false).await;
+    sqlx::query("INSERT INTO mm_user_moderation (user_id, suspended) VALUES ($1, true)")
+        .bind(&sus)
+        .execute(pool)
+        .await
+        .unwrap();
+    // Rows that must go: a vod whose recording is gone, and a live row whose stream ended.
+    let sample = mm_db::catalog_db::category_entry(&origin, "x", "x");
+    let mut vod = sample.clone();
+    vod.kind = "vod".into();
+    vod.resource_id = format!("r_deleted_{tag}");
+    vod.host_user_id = Some(host.clone());
+    mm_db::catalog_db::upsert_entry_if_changed(pool, &vod).await.unwrap();
+    let mut live = sample;
+    live.kind = "live".into();
+    live.resource_id = s1.clone();
+    live.status = "live".into();
+    mm_db::catalog_db::upsert_entry_if_changed(pool, &live).await.unwrap();
+    ReconcileFixture { tag, host, sus, r1 }
+}
+
+async fn reconcile_cleanup(server: &Server, f: &ReconcileFixture) {
+    let like = format!("%{}%", f.tag);
+    for q in [
+        "DELETE FROM mm_recordings WHERE id LIKE $1",
+        "DELETE FROM mm_streams WHERE id LIKE $1",
+        "DELETE FROM mm_rooms WHERE matrix_room_id LIKE $1",
+        "DELETE FROM mm_user_moderation WHERE user_id LIKE $1",
+        "DELETE FROM mm_public_catalogue WHERE resource_id LIKE $1",
+    ] {
+        sqlx::query(q).bind(&like).execute(&server.pool).await.unwrap();
+    }
+}
+
+fn tagged(ids: std::collections::HashSet<String>, tag: &str) -> std::collections::HashSet<String> {
+    ids.into_iter().filter(|i| i.contains(tag)).collect()
+}
+
+async fn vod_updated_at(pool: &PgPool, id: &str) -> chrono::DateTime<chrono::Utc> {
+    sqlx::query_scalar(
+        "SELECT updated_at FROM mm_public_catalogue WHERE kind='vod' AND resource_id=$1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn reconcile_backfills_only_eligible_and_is_idempotent() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let origin = Config::default().matrix.server_name.clone();
+    let all = || mm_api::catalogue::reconcile(&server.state, mm_api::catalogue::ReconcileScope::All, false);
+    // Other test binaries share this database and leave eligible items behind: settle them
+    // first, so the counts below are this fixture's alone.
+    all().await.unwrap();
+    let f = reconcile_fixture(&server).await;
+
+    let report = all().await.unwrap();
+    let vods =
+        tagged(mm_db::catalog_db::local_ids(&server.pool, &origin, "vod").await.unwrap(), &f.tag);
+    assert_eq!(vods, std::collections::HashSet::from([f.r1.clone()]), "{report:?}");
+    let creators = mm_db::catalog_db::local_ids(&server.pool, &origin, "creator").await.unwrap();
+    assert!(creators.contains(&f.host));
+    assert!(!creators.contains(&f.sus));
+    let live =
+        tagged(mm_db::catalog_db::local_ids(&server.pool, &origin, "live").await.unwrap(), &f.tag);
+    assert!(live.is_empty(), "stale live row removed");
+    assert_eq!(report.recordings.written, 1, "{report:?}");
+    assert!(report.live_removed >= 1, "{report:?}");
+
+    let before = vod_updated_at(&server.pool, &f.r1).await;
+    let again = all().await.unwrap();
+    assert_eq!(again.recordings.written, 0, "{again:?}");
+    assert_eq!(again.recordings.unchanged, again.recordings.eligible, "{again:?}");
+    assert_eq!(vod_updated_at(&server.pool, &f.r1).await, before);
+
+    // Hiding the recording and re-running its scope removes its row.
+    sqlx::query("UPDATE mm_recordings SET hidden = true WHERE id = $1")
+        .bind(&f.r1)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    mm_api::catalogue::reconcile(
+        &server.state,
+        mm_api::catalogue::ReconcileScope::Recording(f.r1.clone()),
+        false,
+    )
+    .await
+    .unwrap();
+    let vods =
+        tagged(mm_db::catalog_db::local_ids(&server.pool, &origin, "vod").await.unwrap(), &f.tag);
+    assert!(vods.is_empty());
+    reconcile_cleanup(&server, &f).await;
+}
+
+#[tokio::test]
+async fn reconcile_user_scope_touches_only_that_user() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let origin = Config::default().matrix.server_name.clone();
+    let f = reconcile_fixture(&server).await;
+    mm_api::catalogue::reconcile(&server.state, mm_api::catalogue::ReconcileScope::All, false)
+        .await
+        .unwrap();
+    // A stale vod of ANOTHER user must survive a scoped run for the host.
+    let mut other = mm_db::catalog_db::category_entry(&origin, "x", "x");
+    other.kind = "vod".into();
+    other.resource_id = format!("r_other_{}", f.tag);
+    other.host_user_id = Some(f.sus.clone());
+    mm_db::catalog_db::upsert_entry_if_changed(&server.pool, &other).await.unwrap();
+    // And a stale vod of the host must go.
+    let mut mine = other.clone();
+    mine.resource_id = format!("r_mine_{}", f.tag);
+    mine.host_user_id = Some(f.host.clone());
+    mm_db::catalog_db::upsert_entry_if_changed(&server.pool, &mine).await.unwrap();
+    mm_api::catalogue::reconcile(
+        &server.state,
+        mm_api::catalogue::ReconcileScope::User(f.host.clone()),
+        false,
+    )
+    .await
+    .unwrap();
+    let vods =
+        tagged(mm_db::catalog_db::local_ids(&server.pool, &origin, "vod").await.unwrap(), &f.tag);
+    assert!(vods.contains(&other.resource_id), "other user's row untouched");
+    assert!(!vods.contains(&mine.resource_id), "own stale row removed");
+    assert!(vods.contains(&f.r1));
+    reconcile_cleanup(&server, &f).await;
+}
+
+#[tokio::test]
+async fn backfill_dry_run_writes_nothing() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let origin = Config::default().matrix.server_name.clone();
+    // Other test binaries share this database: count what is eligible before the fixture.
+    let baseline = mm_db::catalog_db::eligible_recordings(&server.pool, mm_db::catalog_db::RowFilter::All)
+        .await
+        .unwrap()
+        .len() as u64;
+    let f = reconcile_fixture(&server).await;
+    let auth = AuthConfig {
+        jwt_signing_key: JWT_KEY.into(),
+        admin_token: ADMIN_TOKEN.into(),
+        hs_token: String::new(),
+        matrix_homeserver_url: String::new(),
+    };
+    let router = mm_api::admin_router(server.state.clone()).layer(axum::Extension(auth));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/_mm/admin/v1/catalogue/backfill"))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["dry_run"], true, "{body}");
+    assert_eq!(body["recordings"]["eligible"], baseline + 1, "{body}");
+    assert_eq!(body["recordings"]["written"], 0, "{body}");
+    let vods =
+        tagged(mm_db::catalog_db::local_ids(&server.pool, &origin, "vod").await.unwrap(), &f.tag);
+    assert_eq!(vods.len(), 1, "only the stale row, still there");
+    assert!(!vods.contains(&f.r1), "dry run writes nothing");
+    reconcile_cleanup(&server, &f).await;
+}

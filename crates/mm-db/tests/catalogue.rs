@@ -203,3 +203,186 @@ async fn search_finds_by_title_host_and_typo() {
     .expect("search blocked");
     assert!(hits.is_empty(), "blocked creator leaked: {hits:?}");
 }
+
+fn unique_origin(prefix: &str) -> String {
+    format!("{prefix}-{}.test", uuid::Uuid::new_v4().simple())
+}
+
+fn test_stream(discoverable: bool, e2ee_enabled: bool) -> mm_db::models::Stream {
+    mm_db::models::Stream {
+        id: "stream-1".into(),
+        room_id: 1,
+        host_user_id: "@host:test".into(),
+        media_type: "video".into(),
+        title: Some("Stream title".into()),
+        status: "active".into(),
+        sfu_room_id: None,
+        participant_count: 0,
+        started_at: chrono::Utc::now(),
+        ended_at: None,
+        state_event_id: None,
+        feed_started_event_id: None,
+        e2ee_enabled,
+        e2ee_algorithm: None,
+        e2ee_key_id: None,
+        e2ee_key_generation: None,
+        min_tier_level: Some(2),
+        ended_event_id: None,
+        marker_generation: 1,
+        link_access: "members".into(),
+        paywall_price_sats: None,
+        media_path: "core".into(),
+        relays_stopped_at: None,
+        category_id: None,
+        tags: vec!["t".into()],
+        language: Some("en".into()),
+        content_rating: "general".into(),
+        rating_forced: false,
+        discoverable,
+        paused_since: None,
+        pause_reason: None,
+    }
+}
+
+#[tokio::test]
+async fn upsert_if_changed_skips_identical_rows() {
+    let _g = lock().lock().await;
+    let Some(pool) = try_pool().await else { return };
+    ensure_migrations(&pool).await;
+    let origin = unique_origin("ifchanged");
+
+    let e = entry(&origin, "c1", "creator");
+    assert!(catalog_db::upsert_entry_if_changed(&pool, &e).await.expect("first"));
+    let t_after_first = chrono::Utc::now();
+    assert!(!catalog_db::upsert_entry_if_changed(&pool, &e).await.expect("second"));
+    let rows = catalog_db::list_since(&pool, t_after_first, 1000).await.expect("list");
+    assert!(
+        !rows.iter().any(|r| r.origin_server == origin),
+        "identical upsert must not bump updated_at"
+    );
+
+    let mut changed = e.clone();
+    changed.title = Some("New title".into());
+    assert!(catalog_db::upsert_entry_if_changed(&pool, &changed).await.expect("changed"));
+
+    // R3: a None thumbnail never overwrites a stored one.
+    let mut with_thumb = entry(&origin, "c2", "vod");
+    with_thumb.thumbnail_hint = Some("t".into());
+    assert!(catalog_db::upsert_entry_if_changed(&pool, &with_thumb).await.expect("thumb"));
+    let mut no_thumb = with_thumb.clone();
+    no_thumb.thumbnail_hint = None;
+    assert!(!catalog_db::upsert_entry_if_changed(&pool, &no_thumb).await.expect("none thumb"));
+    let rows = catalog_db::list_since(&pool, chrono::Utc::now() - chrono::Duration::minutes(5), 1000)
+        .await
+        .expect("list 2");
+    let row = rows
+        .iter()
+        .find(|r| r.origin_server == origin && r.resource_id == "c2")
+        .expect("c2 row");
+    assert_eq!(row.thumbnail_hint.as_deref(), Some("t"));
+}
+
+#[tokio::test]
+async fn upsert_clears_tombstone() {
+    let _g = lock().lock().await;
+    let Some(pool) = try_pool().await else { return };
+    ensure_migrations(&pool).await;
+    let origin = unique_origin("clrtomb");
+    let epoch = chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).expect("epoch");
+    let key = (origin.clone(), "vod".to_string(), "v1".to_string());
+
+    catalog_db::tombstone(&pool, &origin, "vod", "v1").await.expect("tombstone");
+    assert!(catalog_db::list_tombstones_since(&pool, epoch, 100_000).await.expect("t1").contains(&key));
+    assert!(catalog_db::upsert_entry_if_changed(&pool, &entry(&origin, "v1", "vod"))
+        .await
+        .expect("upsert if changed"));
+    assert!(!catalog_db::list_tombstones_since(&pool, epoch, 100_000).await.expect("t2").contains(&key));
+
+    catalog_db::tombstone(&pool, &origin, "vod", "v1").await.expect("tombstone 2");
+    assert!(catalog_db::list_tombstones_since(&pool, epoch, 100_000).await.expect("t3").contains(&key));
+    catalog_db::upsert_entry(&pool, &entry(&origin, "v1", "vod")).await.expect("upsert");
+    assert!(!catalog_db::list_tombstones_since(&pool, epoch, 100_000).await.expect("t4").contains(&key));
+}
+
+#[tokio::test]
+async fn tombstone_host_removes_all_rows_of_user() {
+    let _g = lock().lock().await;
+    let Some(pool) = try_pool().await else { return };
+    ensure_migrations(&pool).await;
+    let origin = unique_origin("tombhost");
+    let a = format!("@a:{origin}");
+    let b = format!("@b:{origin}");
+    let epoch = chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).expect("epoch");
+
+    let mut live = entry(&origin, "s1", "live");
+    live.host_user_id = Some(a.clone());
+    let mut vod = entry(&origin, "r1", "vod");
+    vod.host_user_id = Some(a.clone());
+    let creator = catalog_db::creator_entry(&origin, &a, "Alice");
+    let mut vod_b = entry(&origin, "r2", "vod");
+    vod_b.host_user_id = Some(b.clone());
+    for e in [&live, &vod, &creator, &vod_b] {
+        catalog_db::upsert_entry(&pool, e).await.expect("seed");
+    }
+
+    let n = catalog_db::tombstone_host(&pool, &origin, &a).await.expect("tombstone_host");
+    assert_eq!(n, 3);
+
+    let rows = catalog_db::list_since(&pool, epoch, 100_000).await.expect("list");
+    let mine: Vec<_> = rows.iter().filter(|r| r.origin_server == origin).collect();
+    assert_eq!(mine.len(), 1);
+    assert_eq!(mine[0].resource_id, "r2");
+    let tombs = catalog_db::list_tombstones_since(&pool, epoch, 100_000).await.expect("tombs");
+    assert_eq!(tombs.iter().filter(|t| t.0 == origin).count(), 3);
+}
+
+#[test]
+fn vod_entry_respects_gates() {
+    assert!(catalog_db::vod_entry("o", &test_stream(false, false), "r", None, "!r:o", None, None).is_none());
+    assert!(catalog_db::vod_entry("o", &test_stream(true, true), "r", None, "!r:o", None, None).is_none());
+    let e = catalog_db::vod_entry(
+        "o",
+        &test_stream(true, false),
+        "r",
+        Some("T"),
+        "!r:o",
+        Some("music".into()),
+        Some("th".into()),
+    )
+    .expect("entry");
+    assert_eq!(e.kind, "vod");
+    assert_eq!(e.status, "available");
+    assert_eq!(e.provenance, "local");
+    assert_eq!(e.title.as_deref(), Some("T"));
+    assert_eq!(e.min_tier_level, Some(2));
+    assert_eq!(e.room_id.as_deref(), Some("!r:o"));
+}
+
+#[tokio::test]
+async fn builders_and_local_ids() {
+    let _g = lock().lock().await;
+    let Some(pool) = try_pool().await else { return };
+    ensure_migrations(&pool).await;
+    let origin = unique_origin("builders");
+    let c = catalog_db::creator_entry(&origin, "@u:x", "U");
+    assert_eq!(
+        (c.kind.as_str(), c.resource_id.as_str(), c.host_user_id.as_deref()),
+        ("creator", "@u:x", Some("@u:x"))
+    );
+    let r = catalog_db::room_entry(&origin, "!r:x", "Room");
+    assert_eq!(
+        (r.kind.as_str(), r.room_id.as_deref(), r.host_user_id.as_deref()),
+        ("room", Some("!r:x"), None)
+    );
+    let k = catalog_db::category_entry(&origin, "music", "Music");
+    assert_eq!(
+        (k.kind.as_str(), k.category_slug.as_deref(), k.title.as_deref()),
+        ("category", Some("music"), Some("Music"))
+    );
+    for e in [&c, &r, &k] {
+        catalog_db::upsert_entry(&pool, e).await.expect("seed");
+    }
+    let ids = catalog_db::local_ids(&pool, &origin, "creator").await.expect("ids");
+    assert_eq!(ids.len(), 1);
+    assert!(ids.contains("@u:x"));
+}

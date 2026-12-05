@@ -87,7 +87,218 @@ pub async fn upsert_entry(pool: &PgPool, entry: &CatalogueEntry) -> Result<(), M
     .execute(pool)
     .await
     .map_err(db_err)?;
+    clear_tombstone(pool, entry).await
+}
+
+/// Drop the key's tombstone: a re-published item must not be deleted
+/// again on a peer that pulls the same delta.
+async fn clear_tombstone(pool: &PgPool, entry: &CatalogueEntry) -> Result<(), MMError> {
+    sqlx::query(
+        "DELETE FROM mm_catalogue_tombstones
+         WHERE origin_server = $1 AND kind = $2 AND resource_id = $3",
+    )
+    .bind(&entry.origin_server)
+    .bind(&entry.kind)
+    .bind(&entry.resource_id)
+    .execute(pool)
+    .await
+    .map_err(db_err)?;
     Ok(())
+}
+
+/// Like `upsert_entry`, but writes (and bumps `updated_at`) only when a
+/// compared column differs, so back-fill and reconcile runs do not make
+/// peers re-pull unchanged rows. `viewer_count` is not compared. A
+/// `None` thumbnail never overwrites a stored one. Returns `true` when
+/// a row was inserted or changed; a write also clears the key's
+/// tombstone.
+pub async fn upsert_entry_if_changed(
+    pool: &PgPool,
+    entry: &CatalogueEntry,
+) -> Result<bool, MMError> {
+    let res = sqlx::query(
+        "INSERT INTO mm_public_catalogue
+            (origin_server, kind, resource_id, room_id, host_user_id, title,
+             category_slug, tags, language, content_rating, min_tier_level,
+             status, thumbnail_hint, viewer_count, provenance, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15, now())
+         ON CONFLICT (origin_server, kind, resource_id) DO UPDATE SET
+            room_id = EXCLUDED.room_id,
+            host_user_id = EXCLUDED.host_user_id,
+            title = EXCLUDED.title,
+            category_slug = EXCLUDED.category_slug,
+            tags = EXCLUDED.tags,
+            language = EXCLUDED.language,
+            content_rating = EXCLUDED.content_rating,
+            min_tier_level = EXCLUDED.min_tier_level,
+            status = EXCLUDED.status,
+            thumbnail_hint = COALESCE(EXCLUDED.thumbnail_hint,
+                                      mm_public_catalogue.thumbnail_hint),
+            viewer_count = EXCLUDED.viewer_count,
+            provenance = EXCLUDED.provenance,
+            updated_at = now()
+         WHERE (mm_public_catalogue.room_id, mm_public_catalogue.host_user_id,
+                mm_public_catalogue.title, mm_public_catalogue.category_slug,
+                mm_public_catalogue.tags, mm_public_catalogue.language,
+                mm_public_catalogue.content_rating,
+                mm_public_catalogue.min_tier_level, mm_public_catalogue.status,
+                mm_public_catalogue.thumbnail_hint,
+                mm_public_catalogue.provenance)
+               IS DISTINCT FROM
+               (EXCLUDED.room_id, EXCLUDED.host_user_id, EXCLUDED.title,
+                EXCLUDED.category_slug, EXCLUDED.tags, EXCLUDED.language,
+                EXCLUDED.content_rating, EXCLUDED.min_tier_level,
+                EXCLUDED.status,
+                COALESCE(EXCLUDED.thumbnail_hint,
+                         mm_public_catalogue.thumbnail_hint),
+                EXCLUDED.provenance)",
+    )
+    .bind(&entry.origin_server)
+    .bind(&entry.kind)
+    .bind(&entry.resource_id)
+    .bind(&entry.room_id)
+    .bind(&entry.host_user_id)
+    .bind(&entry.title)
+    .bind(&entry.category_slug)
+    .bind(&entry.tags)
+    .bind(&entry.language)
+    .bind(&entry.content_rating)
+    .bind(entry.min_tier_level)
+    .bind(&entry.status)
+    .bind(&entry.thumbnail_hint)
+    .bind(entry.viewer_count)
+    .bind(&entry.provenance)
+    .execute(pool)
+    .await
+    .map_err(db_err)?;
+    if res.rows_affected() == 0 {
+        return Ok(false);
+    }
+    clear_tombstone(pool, entry).await?;
+    Ok(true)
+}
+
+/// The catalogue entry for a finished local recording (kind=vod), or
+/// `None` when the stream must never be catalogued (unlisted or E2EE).
+pub fn vod_entry(
+    origin: &str,
+    stream: &Stream,
+    recording_id: &str,
+    title: Option<&str>,
+    room_id: &str,
+    category_slug: Option<String>,
+    thumbnail_hint: Option<String>,
+) -> Option<CatalogueEntry> {
+    if !stream.discoverable || stream.e2ee_enabled {
+        return None;
+    }
+    Some(CatalogueEntry {
+        origin_server: origin.to_string(),
+        kind: "vod".to_string(),
+        resource_id: recording_id.to_string(),
+        room_id: Some(room_id.to_string()),
+        host_user_id: Some(stream.host_user_id.clone()),
+        title: title.map(str::to_string).or_else(|| stream.title.clone()),
+        category_slug,
+        tags: stream.tags.clone(),
+        language: stream.language.clone(),
+        content_rating: stream.content_rating.clone(),
+        min_tier_level: stream.min_tier_level,
+        status: "available".to_string(),
+        thumbnail_hint,
+        viewer_count: 0,
+        provenance: "local".to_string(),
+        updated_at: Utc::now(),
+    })
+}
+
+fn base_entry(origin: &str, kind: &str, resource_id: &str) -> CatalogueEntry {
+    CatalogueEntry {
+        origin_server: origin.to_string(),
+        kind: kind.to_string(),
+        resource_id: resource_id.to_string(),
+        room_id: None,
+        host_user_id: None,
+        title: None,
+        category_slug: None,
+        tags: Vec::new(),
+        language: None,
+        content_rating: "general".to_string(),
+        min_tier_level: None,
+        status: "available".to_string(),
+        thumbnail_hint: None,
+        viewer_count: 0,
+        provenance: "local".to_string(),
+        updated_at: Utc::now(),
+    }
+}
+
+/// A creator (kind=creator) entry; `resource_id` is the user id.
+pub fn creator_entry(origin: &str, user_id: &str, display_name: &str) -> CatalogueEntry {
+    CatalogueEntry {
+        host_user_id: Some(user_id.to_string()),
+        title: Some(display_name.to_string()),
+        ..base_entry(origin, "creator", user_id)
+    }
+}
+
+/// A channel/room (kind=room) entry; same shape as the ones
+/// `federation_catalog::pull_public_rooms` writes for peers.
+pub fn room_entry(origin: &str, room_id: &str, name: &str) -> CatalogueEntry {
+    CatalogueEntry {
+        room_id: Some(room_id.to_string()),
+        title: Some(name.to_string()),
+        ..base_entry(origin, "room", room_id)
+    }
+}
+
+/// A category (kind=category) entry; `resource_id` is the slug.
+pub fn category_entry(origin: &str, slug: &str, name: &str) -> CatalogueEntry {
+    CatalogueEntry {
+        category_slug: Some(slug.to_string()),
+        title: Some(name.to_string()),
+        ..base_entry(origin, "category", slug)
+    }
+}
+
+/// Resource ids of the catalogue rows of one kind for an origin.
+pub async fn local_ids(
+    pool: &PgPool,
+    origin: &str,
+    kind: &str,
+) -> Result<std::collections::HashSet<String>, MMError> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT resource_id FROM mm_public_catalogue
+         WHERE origin_server = $1 AND kind = $2",
+    )
+    .bind(origin)
+    .bind(kind)
+    .fetch_all(pool)
+    .await
+    .map_err(db_err)?;
+    Ok(rows.into_iter().map(|r| r.0).collect())
+}
+
+/// Tombstone every row of `origin` hosted by `user_id`, plus the user's
+/// creator row. Each goes through `tombstone` so peers learn of it.
+/// Returns the number of rows tombstoned.
+pub async fn tombstone_host(pool: &PgPool, origin: &str, user_id: &str) -> Result<u64, MMError> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT kind, resource_id FROM mm_public_catalogue
+         WHERE origin_server = $1
+           AND (host_user_id = $2 OR (kind = 'creator' AND resource_id = $2))",
+    )
+    .bind(origin)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+    .map_err(db_err)?;
+    let mut n = 0;
+    for (kind, resource_id) in &rows {
+        tombstone(pool, origin, kind, resource_id).await?;
+        n += 1;
+    }
+    Ok(n)
 }
 
 /// Remove an entry (stream ended, hidden, suspended, unlisted) and

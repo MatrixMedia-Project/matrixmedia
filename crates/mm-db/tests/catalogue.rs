@@ -409,3 +409,40 @@ async fn search_finds_category_by_name() {
         );
     }
 }
+
+#[tokio::test]
+async fn search_skips_suspended_hosts() {
+    let _g = lock().lock().await;
+    let Some(pool) = try_pool().await else { return };
+    ensure_migrations(&pool).await;
+    let origin = unique_origin("susgate");
+    let sus = format!("@sus:{origin}");
+    let mut vod = entry(&origin, "r1", "vod");
+    vod.title = Some("Zebracorn Tutorial".to_string());
+    vod.host_user_id = Some(sus.clone());
+    catalog_db::upsert_entry(&pool, &vod).await.expect("seed");
+    let find = || {
+        catalog_db::search(&pool, "zebracorn", None, None, None, None, "@viewer:test", false, 10, 0)
+    };
+    assert_eq!(find().await.expect("before").len(), 1);
+
+    sqlx::query(
+        "INSERT INTO mm_user_moderation (user_id, suspended) VALUES ($1, true)
+         ON CONFLICT (user_id) DO UPDATE SET suspended = true",
+    )
+    .bind(&sus)
+    .execute(&pool)
+    .await
+    .expect("suspend");
+    assert!(find().await.expect("suspended").is_empty(), "suspended host never returned");
+
+    sqlx::query("UPDATE mm_user_moderation SET suspended = false WHERE user_id = $1")
+        .bind(&sus)
+        .execute(&pool)
+        .await
+        .expect("unsuspend");
+    assert_eq!(find().await.expect("after").len(), 1);
+
+    sqlx::query("DELETE FROM mm_user_moderation WHERE user_id = $1").bind(&sus).execute(&pool).await.ok();
+    sqlx::query("DELETE FROM mm_public_catalogue WHERE origin_server = $1").bind(&origin).execute(&pool).await.ok();
+}

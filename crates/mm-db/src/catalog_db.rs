@@ -584,6 +584,12 @@ pub async fn search(
                WHERE (b.creator_user_id = host_user_id AND b.blocked_user_id = $6)
                   OR (b.creator_user_id = $6 AND b.blocked_user_id = host_user_id)
            )
+           -- Defence in depth: a suspended host never appears, even before
+           -- the moderation hook's tombstone lands.
+           AND NOT EXISTS (
+               SELECT 1 FROM mm_user_moderation u
+               WHERE u.user_id = host_user_id AND u.suspended
+           )
            AND (
                host_user_id = $1
                OR room_id = $1

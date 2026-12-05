@@ -530,6 +530,9 @@ async fn apply_action(
         _ => return Err(MMError::api(ErrorCode::InvalidRequest, "unknown action").into()),
     }
 
+    // The action took effect: bring search in line (best-effort, never fails).
+    crate::catalogue::on_moderation(&state, &req.action_type, &req.target_id).await;
+
     mm_db::moderation_db::append_action(
         &state.signup_pool,
         &mm_db::moderation_db::NewAction {

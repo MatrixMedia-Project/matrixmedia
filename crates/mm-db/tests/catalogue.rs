@@ -386,3 +386,26 @@ async fn builders_and_local_ids() {
     assert_eq!(ids.len(), 1);
     assert!(ids.contains("@u:x"));
 }
+
+#[tokio::test]
+async fn search_finds_category_by_name() {
+    let _g = lock().lock().await;
+    let Some(pool) = try_pool().await else { return };
+    ensure_migrations(&pool).await;
+    let origin = format!("cat-{}.test", uuid::Uuid::new_v4().simple());
+    let word = format!("zzgenre{}", uuid::Uuid::new_v4().simple());
+    let entry = catalog_db::category_entry(&origin, &word, &word);
+    catalog_db::upsert_entry_if_changed(&pool, &entry).await.expect("category upsert");
+
+    for kind in [None, Some("category")] {
+        let hits = catalog_db::search(
+            &pool, &word, kind, None, None, None, "@viewer:test", false, 10, 0,
+        )
+        .await
+        .expect("search category");
+        assert!(
+            hits.iter().any(|h| h.kind == "category" && h.resource_id == word),
+            "kind filter {kind:?} missed the category: {hits:?}"
+        );
+    }
+}

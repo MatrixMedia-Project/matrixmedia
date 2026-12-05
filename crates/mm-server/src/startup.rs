@@ -690,8 +690,8 @@ pub async fn run(
         }
     });
 
-    // Catalogue sync: keep this server's public channels in the search
-    // catalogue, so a channel unlisted in the app drops out within one tick.
+    // Catalogue sync: keep this server's public channels and categories in
+    // the search catalogue, so a channel unlisted in the app drops out within one tick.
     // Failures log and retry next tick.
     let cat_sync_state = shared_state.clone();
     let cat_sync_cancel = cancel.clone();
@@ -712,6 +712,14 @@ pub async fn run(
                             ),
                             Ok(_) => {}
                             Err(e) => tracing::warn!(error = %e, "catalogue: channel sync failed"),
+                        }
+                        match mm_api::catalogue::sync_categories(&cat_sync_state, false).await {
+                            Ok(c) if c.written > 0 || c.removed > 0 => info!(
+                                eligible = c.eligible, written = c.written, removed = c.removed,
+                                "catalogue: categories synced"
+                            ),
+                            Ok(_) => {}
+                            Err(e) => tracing::warn!(error = %e, "catalogue: category sync failed"),
                         }
                         mm_core::metrics_global::heartbeat("catalogue_sync");
                     }

@@ -513,6 +513,43 @@ fn yes() -> bool {
     true
 }
 
+/// Keep the catalogue in step with a successful moderation action.
+/// Best-effort: every failure is logged and swallowed, so a moderation
+/// action never fails because of search.
+pub async fn on_moderation(state: &SharedState, action: &str, target_id: &str) {
+    let pool = crate::guards::catalogue_pool(state);
+    let origin = state.config().matrix.server_name.clone();
+    match action {
+        "hide_recording" | "delete_recording" => {
+            if let Err(e) = mm_db::catalog_db::tombstone(pool, &origin, "vod", target_id).await {
+                tracing::warn!(action, target_id, error = %e, "catalogue: moderation tombstone failed");
+            }
+        }
+        "unhide_recording" => {
+            if let Err(e) =
+                reconcile(state, ReconcileScope::Recording(target_id.to_string()), false).await
+            {
+                tracing::warn!(action, target_id, error = %e, "catalogue: moderation reconcile failed");
+            }
+        }
+        "suspend_user" | "deactivate_user" => {
+            if let Err(e) = mm_db::catalog_db::tombstone_host(pool, &origin, target_id).await {
+                tracing::warn!(action, target_id, error = %e, "catalogue: moderation tombstone failed");
+            }
+        }
+        "unsuspend_user" => {
+            if let Err(e) =
+                reconcile(state, ReconcileScope::User(target_id.to_string()), false).await
+            {
+                tracing::warn!(action, target_id, error = %e, "catalogue: moderation reconcile failed");
+            }
+        }
+        // The stream-end path already tombstones the live row.
+        "force_stop_stream" => {}
+        _ => {}
+    }
+}
+
 /// `POST /catalogue/backfill` (admin): reconcile the whole catalogue.
 /// `{"dry_run": true}` (the default) returns the counts only.
 pub async fn backfill_handler(

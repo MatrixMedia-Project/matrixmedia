@@ -766,3 +766,109 @@ async fn failed_name_lookup_keeps_stored_creator_title() {
         sqlx::query(q).bind(format!("%{tag}%")).execute(&server.pool).await.unwrap();
     }
 }
+
+async fn tombstone_exists(pool: &PgPool, origin: &str, kind: &str, id: &str) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM mm_catalogue_tombstones
+                        WHERE origin_server = $1 AND kind = $2 AND resource_id = $3)",
+    )
+    .bind(origin)
+    .bind(kind)
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn local_vods(pool: &PgPool, origin: &str, tag: &str) -> std::collections::HashSet<String> {
+    tagged(mm_db::catalog_db::local_ids(pool, origin, "vod").await.unwrap(), tag)
+}
+
+async fn set_suspended(pool: &PgPool, user: &str, suspended: bool) {
+    sqlx::query(
+        "INSERT INTO mm_user_moderation (user_id, suspended) VALUES ($1, $2)
+         ON CONFLICT (user_id) DO UPDATE SET suspended = $2",
+    )
+    .bind(user)
+    .bind(suspended)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn set_hidden(pool: &PgPool, id: &str, hidden: bool) {
+    sqlx::query("UPDATE mm_recordings SET hidden = $2 WHERE id = $1")
+        .bind(id)
+        .bind(hidden)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn moderation_hide_and_unhide_update_search() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let origin = Config::default().matrix.server_name.clone();
+    let f = reconcile_fixture(&server).await;
+    mm_api::catalogue::reconcile(&server.state, mm_api::catalogue::ReconcileScope::All, false)
+        .await
+        .unwrap();
+    assert!(local_vods(&server.pool, &origin, &f.tag).await.contains(&f.r1));
+
+    set_hidden(&server.pool, &f.r1, true).await;
+    mm_api::catalogue::on_moderation(&server.state, "hide_recording", &f.r1).await;
+    assert!(
+        !local_vods(&server.pool, &origin, &f.tag).await.contains(&f.r1),
+        "hidden recording leaves the catalogue"
+    );
+    assert!(tombstone_exists(&server.pool, &origin, "vod", &f.r1).await);
+
+    set_hidden(&server.pool, &f.r1, false).await;
+    mm_api::catalogue::on_moderation(&server.state, "unhide_recording", &f.r1).await;
+    assert!(
+        local_vods(&server.pool, &origin, &f.tag).await.contains(&f.r1),
+        "unhidden recording is back"
+    );
+    assert!(!tombstone_exists(&server.pool, &origin, "vod", &f.r1).await, "tombstone cleared");
+
+    // Actions with no catalogue effect never panic.
+    mm_api::catalogue::on_moderation(&server.state, "force_stop_stream", "nope").await;
+    reconcile_cleanup(&server, &f).await;
+}
+
+#[tokio::test]
+async fn moderation_suspend_removes_creator_rows() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let origin = Config::default().matrix.server_name.clone();
+    let f = reconcile_fixture(&server).await;
+    mm_api::catalogue::reconcile(&server.state, mm_api::catalogue::ReconcileScope::All, false)
+        .await
+        .unwrap();
+    let has_creator = || async {
+        mm_db::catalog_db::local_ids(&server.pool, &origin, "creator")
+            .await
+            .unwrap()
+            .contains(&f.host)
+    };
+    assert!(local_vods(&server.pool, &origin, &f.tag).await.contains(&f.r1));
+    assert!(has_creator().await);
+
+    set_suspended(&server.pool, &f.host, true).await;
+    mm_api::catalogue::on_moderation(&server.state, "suspend_user", &f.host).await;
+    assert!(
+        !local_vods(&server.pool, &origin, &f.tag).await.contains(&f.r1),
+        "suspended host's recording removed"
+    );
+    assert!(!has_creator().await, "suspended host's creator row removed");
+
+    set_suspended(&server.pool, &f.host, false).await;
+    mm_api::catalogue::on_moderation(&server.state, "unsuspend_user", &f.host).await;
+    assert!(
+        local_vods(&server.pool, &origin, &f.tag).await.contains(&f.r1),
+        "unsuspended host's recording is back"
+    );
+    assert!(has_creator().await, "creator row is back");
+    reconcile_cleanup(&server, &f).await;
+}

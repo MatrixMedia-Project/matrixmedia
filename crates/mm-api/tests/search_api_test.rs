@@ -535,6 +535,21 @@ async fn reconcile_fixture(server: &Server) -> ReconcileFixture {
         .execute(pool)
         .await
         .unwrap();
+    // A room with MatrixMedia turned off: its host has no profile and no other stream.
+    let off_room: i64 =
+        sqlx::query_scalar("INSERT INTO mm_rooms (matrix_room_id) VALUES ($1) RETURNING id")
+            .bind(format!("!off_{tag}:test"))
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    sqlx::query("INSERT INTO mm_room_config (matrix_room_id, mm_enabled, updated_by) VALUES ($1, false, 'test')")
+        .bind(format!("!off_{tag}:test"))
+        .execute(pool)
+        .await
+        .unwrap();
+    let off_host = format!("@offhost_{tag}:s");
+    insert_stream(pool, &format!("s5_{tag}"), off_room, &off_host, "ended", true, false).await;
+    insert_recording(pool, &format!("r7_{tag}"), &format!("s5_{tag}"), off_room, &off_host, "ready", false).await;
     // Rows that must go: a vod whose recording is gone, and a live row whose stream ended.
     let sample = mm_db::catalog_db::category_entry(&origin, "x", "x");
     let mut vod = sample.clone();
@@ -556,6 +571,7 @@ async fn reconcile_cleanup(server: &Server, f: &ReconcileFixture) {
         "DELETE FROM mm_recordings WHERE id LIKE $1",
         "DELETE FROM mm_streams WHERE id LIKE $1",
         "DELETE FROM mm_rooms WHERE matrix_room_id LIKE $1",
+        "DELETE FROM mm_room_config WHERE matrix_room_id LIKE $1",
         "DELETE FROM mm_user_moderation WHERE user_id LIKE $1",
         "DELETE FROM mm_public_catalogue WHERE resource_id LIKE $1",
     ] {
@@ -595,6 +611,10 @@ async fn reconcile_backfills_only_eligible_and_is_idempotent() {
     let creators = mm_db::catalog_db::local_ids(&server.pool, &origin, "creator").await.unwrap();
     assert!(creators.contains(&f.host));
     assert!(!creators.contains(&f.sus));
+    assert!(
+        !creators.iter().any(|c| c.starts_with("@offhost_") && c.contains(&f.tag)),
+        "a host whose only stream is in an MM-off room gets no creator row"
+    );
     let live =
         tagged(mm_db::catalog_db::local_ids(&server.pool, &origin, "live").await.unwrap(), &f.tag);
     assert!(live.is_empty(), "stale live row removed");
@@ -699,4 +719,50 @@ async fn backfill_dry_run_writes_nothing() {
     assert_eq!(vods.len(), 1, "only the stale row, still there");
     assert!(!vods.contains(&f.r1), "dry run writes nothing");
     reconcile_cleanup(&server, &f).await;
+}
+
+#[tokio::test]
+async fn failed_name_lookup_keeps_stored_creator_title() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let origin = Config::default().matrix.server_name.clone();
+    let tag = Uuid::new_v4().simple().to_string();
+    let user = format!("@keeper_{tag}:s");
+    let room: i64 =
+        sqlx::query_scalar("INSERT INTO mm_rooms (matrix_room_id) VALUES ($1) RETURNING id")
+            .bind(format!("!keep_{tag}:test"))
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+    insert_stream(&server.pool, &format!("sk_{tag}"), room, &user, "ended", true, false).await;
+    let stored = mm_db::catalog_db::creator_entry(&origin, &user, "Kept Name");
+    mm_db::catalog_db::upsert_entry_if_changed(&server.pool, &stored).await.unwrap();
+    server.stub.answer_get("/displayname", StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!({}));
+
+    let report = mm_api::catalogue::reconcile(
+        &server.state,
+        mm_api::catalogue::ReconcileScope::User(user.clone()),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.creators.eligible, 1, "{report:?}");
+    assert_eq!((report.creators.written, report.creators.removed), (0, 0), "{report:?}");
+    assert_eq!(title_of(&server.pool, &user).await.as_deref(), Some("Kept Name"));
+
+    // ensure_creator with a failing lookup writes nothing either.
+    let other = format!("@fresh_{tag}:s");
+    mm_api::catalogue::ensure_creator(&server.state, &other).await;
+    mm_api::catalogue::ensure_creator(&server.state, &user).await;
+    let ids = mm_db::catalog_db::local_ids(&server.pool, &origin, "creator").await.unwrap();
+    assert!(!ids.contains(&other), "no row written on a failed lookup");
+    assert_eq!(title_of(&server.pool, &user).await.as_deref(), Some("Kept Name"));
+
+    for q in [
+        "DELETE FROM mm_streams WHERE id LIKE $1",
+        "DELETE FROM mm_rooms WHERE matrix_room_id LIKE $1",
+        "DELETE FROM mm_public_catalogue WHERE resource_id LIKE $1",
+    ] {
+        sqlx::query(q).bind(format!("%{tag}%")).execute(&server.pool).await.unwrap();
+    }
 }

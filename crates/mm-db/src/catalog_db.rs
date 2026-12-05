@@ -298,6 +298,8 @@ pub async fn eligible_recordings(
          WHERE r.status = 'ready' AND NOT r.hidden AND s.discoverable AND NOT s.e2ee_enabled
            AND NOT EXISTS (SELECT 1 FROM mm_user_moderation u
                            WHERE u.user_id = s.host_user_id AND u.suspended)
+           AND NOT EXISTS (SELECT 1 FROM mm_room_config c
+                           WHERE c.matrix_room_id = m.matrix_room_id AND NOT c.mm_enabled)
            AND ($1::text IS NULL OR s.host_user_id = $1)
            AND ($2::text IS NULL OR r.id = $2)",
     )
@@ -335,7 +337,11 @@ pub async fn eligible_creators(
         "SELECT u.user_id, p.display_name
          FROM (SELECT user_id FROM mm_creator_profiles
                UNION
-               SELECT host_user_id FROM mm_streams WHERE discoverable AND NOT e2ee_enabled) u
+               SELECT s.host_user_id FROM mm_streams s
+               JOIN mm_rooms m ON m.id = s.room_id
+               WHERE s.discoverable AND NOT s.e2ee_enabled
+                 AND NOT EXISTS (SELECT 1 FROM mm_room_config c
+                                 WHERE c.matrix_room_id = m.matrix_room_id AND NOT c.mm_enabled)) u
          LEFT JOIN mm_creator_profiles p ON p.user_id = u.user_id
          WHERE NOT EXISTS (SELECT 1 FROM mm_user_moderation m
                            WHERE m.user_id = u.user_id AND m.suspended)

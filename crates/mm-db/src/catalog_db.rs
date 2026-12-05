@@ -279,6 +279,30 @@ pub async fn local_ids(
     Ok(rows.into_iter().map(|r| r.0).collect())
 }
 
+/// Matrix room ids of every MatrixMedia room (`mm_rooms`).
+pub async fn local_matrix_room_ids(
+    pool: &PgPool,
+) -> Result<std::collections::HashSet<String>, MMError> {
+    let rows: Vec<(String,)> = sqlx::query_as("SELECT matrix_room_id FROM mm_rooms")
+        .fetch_all(pool)
+        .await
+        .map_err(db_err)?;
+    Ok(rows.into_iter().map(|r| r.0).collect())
+}
+
+/// Rooms whose MatrixMedia switch is off (`mm_room_config.mm_enabled = false`).
+/// A room without a config row counts as enabled.
+pub async fn mm_disabled_room_ids(
+    pool: &PgPool,
+) -> Result<std::collections::HashSet<String>, MMError> {
+    let rows: Vec<(String,)> =
+        sqlx::query_as("SELECT matrix_room_id FROM mm_room_config WHERE NOT mm_enabled")
+            .fetch_all(pool)
+            .await
+            .map_err(db_err)?;
+    Ok(rows.into_iter().map(|r| r.0).collect())
+}
+
 /// Tombstone every row of `origin` hosted by `user_id`, plus the user's
 /// creator row. Each goes through `tombstone` so peers learn of it.
 /// Returns the number of rows tombstoned.

@@ -690,6 +690,36 @@ pub async fn run(
         }
     });
 
+    // Catalogue sync: keep this server's public channels in the search
+    // catalogue, so a channel unlisted in the app drops out within one tick.
+    // Failures log and retry next tick.
+    let cat_sync_state = shared_state.clone();
+    let cat_sync_cancel = cancel.clone();
+    supervise("catalogue_sync", cancel.clone(), move || {
+        let cat_sync_state = cat_sync_state.clone();
+        let cat_sync_cancel = cat_sync_cancel.clone();
+        async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(60));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = cat_sync_cancel.cancelled() => break,
+                    _ = ticker.tick() => {
+                        match mm_api::catalogue::sync_local_channels(&cat_sync_state, false).await {
+                            Ok(c) if c.written > 0 || c.removed > 0 => info!(
+                                eligible = c.eligible, written = c.written, removed = c.removed,
+                                "catalogue: channels synced"
+                            ),
+                            Ok(_) => {}
+                            Err(e) => tracing::warn!(error = %e, "catalogue: channel sync failed"),
+                        }
+                        mm_core::metrics_global::heartbeat("catalogue_sync");
+                    }
+                }
+            }
+        }
+    });
+
     // Dynamic TURN row reaper: every 60s, delete expired `turn_users` rows.
     // The end-of-call hook is the fast path; this is the backstop for crashed
     // hosts, non-stream calls, and missed revokes. Unconditional: a cheap

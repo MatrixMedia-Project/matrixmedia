@@ -31,6 +31,12 @@ pub fn routes(state: SharedState) -> Router {
             "/room-markers/backfill",
             axum::routing::post(crate::room_marker::backfill_handler),
         )
+        // Fill the search catalogue with every eligible existing item and
+        // drop rows that should not be there (dry run by default).
+        .route(
+            "/catalogue/backfill",
+            axum::routing::post(crate::catalogue::backfill_handler),
+        )
         .route("/streams/{id}", get(get_stream).delete(force_stop_stream))
         .route("/recordings", get(admin_list_recordings))
         .route("/recordings/{id}", delete(admin_delete_recording))

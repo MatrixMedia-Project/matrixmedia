@@ -280,6 +280,202 @@ pub async fn sync_categories(
     Ok(counts)
 }
 
+/// What a reconcile covers.
+#[derive(Debug, Clone)]
+pub enum ReconcileScope {
+    /// Everything: recordings, creators, stale live rows, channels, categories.
+    All,
+    /// One user's recordings and creator row.
+    User(String),
+    /// One recording.
+    Recording(String),
+}
+
+/// What a reconcile found and, on a real run, did.
+#[derive(Debug, Default, serde::Serialize)]
+pub struct ReconcileReport {
+    pub dry_run: bool,
+    pub creators: KindCounts,
+    pub recordings: KindCounts,
+    pub live_removed: u64,
+    pub channels: KindCounts,
+    pub categories: KindCounts,
+}
+
+/// Add a counted outcome of one upsert.
+fn count_upsert(counts: &mut KindCounts, res: Result<bool, mm_core::error::MMError>, what: &str, id: &str) {
+    match res {
+        Ok(true) => counts.written += 1,
+        Ok(false) => counts.unchanged += 1,
+        Err(e) => tracing::warn!(id, error = %e, "catalogue: {what} upsert failed"),
+    }
+}
+
+/// Tombstone (or, in a dry run, count) the `existing` ids that are not `keep`.
+async fn remove_stale(
+    pool: &sqlx::PgPool,
+    origin: &str,
+    kind: &str,
+    existing: impl IntoIterator<Item = String>,
+    keep: &std::collections::HashSet<String>,
+    dry_run: bool,
+) -> u64 {
+    let mut removed = 0;
+    for id in existing.into_iter().filter(|i| !keep.contains(i)) {
+        if dry_run {
+            removed += 1;
+        } else {
+            match mm_db::catalog_db::tombstone(pool, origin, kind, &id).await {
+                Ok(()) => removed += 1,
+                Err(e) => tracing::warn!(id, kind, error = %e, "catalogue: tombstone failed"),
+            }
+        }
+    }
+    removed
+}
+
+/// Bring the catalogue in line with the database: add every eligible item,
+/// remove rows that should not be there. Idempotent (unchanged rows are not
+/// rewritten). With `dry_run` nothing is written or removed.
+///
+/// `Err` only when the eligibility queries cannot be read; a bad row or a
+/// failed channel/category sync is logged and skipped.
+pub async fn reconcile(
+    state: &SharedState,
+    scope: ReconcileScope,
+    dry_run: bool,
+) -> Result<ReconcileReport, mm_core::error::MMError> {
+    use mm_db::catalog_db::{self, RowFilter};
+    let pool = crate::guards::catalogue_pool(state);
+    let origin = state.config().matrix.server_name.clone();
+    let mut report = ReconcileReport { dry_run, ..Default::default() };
+
+    let filter = match &scope {
+        ReconcileScope::All => RowFilter::All,
+        ReconcileScope::User(u) => RowFilter::User(u),
+        ReconcileScope::Recording(r) => RowFilter::Recording(r),
+    };
+
+    // Recordings.
+    let recordings = catalog_db::eligible_recordings(pool, filter).await?;
+    let slugs: std::collections::HashMap<uuid::Uuid, String> = match state.db.get_categories().await
+    {
+        Ok(cats) => cats.into_iter().filter_map(|c| c.slug.map(|s| (c.id, s))).collect(),
+        Err(e) => {
+            tracing::warn!(error = %e, "catalogue: category lookup failed");
+            Default::default()
+        }
+    };
+    let mut keep_vod = std::collections::HashSet::new();
+    for rec in &recordings {
+        let slug = rec.stream.category_id.and_then(|c| slugs.get(&c).cloned());
+        let Some(entry) = catalog_db::vod_entry(
+            &origin,
+            &rec.stream,
+            &rec.recording_id,
+            rec.recording_title.as_deref(),
+            &rec.matrix_room_id,
+            slug,
+            None,
+        ) else {
+            continue;
+        };
+        keep_vod.insert(rec.recording_id.clone());
+        report.recordings.eligible += 1;
+        if !dry_run {
+            let res = catalog_db::upsert_entry_if_changed(pool, &entry).await;
+            count_upsert(&mut report.recordings, res, "vod", &rec.recording_id);
+        }
+    }
+    let existing_vod: Vec<String> = match &scope {
+        ReconcileScope::All => catalog_db::local_ids(pool, &origin, "vod").await?.into_iter().collect(),
+        ReconcileScope::User(u) => {
+            catalog_db::local_vod_ids_of_host(pool, &origin, u).await?.into_iter().collect()
+        }
+        ReconcileScope::Recording(r) => {
+            if catalog_db::local_ids(pool, &origin, "vod").await?.contains(r) {
+                vec![r.clone()]
+            } else {
+                Vec::new()
+            }
+        }
+    };
+    report.recordings.removed =
+        remove_stale(pool, &origin, "vod", existing_vod, &keep_vod, dry_run).await;
+
+    // Creators (never for a single recording).
+    if !matches!(scope, ReconcileScope::Recording(_)) {
+        let creators = catalog_db::eligible_creators(pool, filter).await?;
+        let mut keep_creators = std::collections::HashSet::new();
+        for (user_id, profile_name) in &creators {
+            keep_creators.insert(user_id.clone());
+            report.creators.eligible += 1;
+            if dry_run {
+                continue;
+            }
+            let has_name = profile_name.as_deref().is_some_and(|n| !n.trim().is_empty());
+            let homeserver_name =
+                if has_name { None } else { display_name_from_homeserver(state, user_id).await };
+            let title = creator_title(profile_name.as_deref(), homeserver_name.as_deref(), user_id);
+            let entry = catalog_db::creator_entry(&origin, user_id, &title);
+            let res = catalog_db::upsert_entry_if_changed(pool, &entry).await;
+            count_upsert(&mut report.creators, res, "creator", user_id);
+        }
+        let existing: Vec<String> = match &scope {
+            ReconcileScope::User(u) => catalog_db::local_ids(pool, &origin, "creator")
+                .await?
+                .into_iter()
+                .filter(|id| id == u)
+                .collect(),
+            _ => catalog_db::local_ids(pool, &origin, "creator").await?.into_iter().collect(),
+        };
+        report.creators.removed =
+            remove_stale(pool, &origin, "creator", existing, &keep_creators, dry_run).await;
+    }
+
+    if matches!(scope, ReconcileScope::All) {
+        // Live rows whose stream is no longer active.
+        let active = catalog_db::active_stream_ids(pool).await?;
+        let live = catalog_db::local_ids(pool, &origin, "live").await?;
+        report.live_removed = remove_stale(pool, &origin, "live", live, &active, dry_run).await;
+
+        match sync_local_channels(state, dry_run).await {
+            Ok(c) => report.channels = c,
+            Err(e) => tracing::warn!(error = %e, "catalogue: reconcile channel sync failed"),
+        }
+        match sync_categories(state, dry_run).await {
+            Ok(c) => report.categories = c,
+            Err(e) => tracing::warn!(error = %e, "catalogue: reconcile category sync failed"),
+        }
+    }
+    Ok(report)
+}
+
+/// Body of `POST /_mm/admin/v1/catalogue/backfill`.
+#[derive(Debug, serde::Deserialize)]
+pub struct BackfillRequest {
+    /// Count only; write nothing. Defaults to `true`: a real run is asked for explicitly.
+    #[serde(default = "yes")]
+    pub dry_run: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// `POST /catalogue/backfill` (admin): reconcile the whole catalogue.
+/// `{"dry_run": true}` (the default) returns the counts only.
+pub async fn backfill_handler(
+    admin: crate::middleware::AdminAuth,
+    axum::extract::State(state): axum::extract::State<SharedState>,
+    body: Option<axum::Json<BackfillRequest>>,
+) -> Result<axum::Json<ReconcileReport>, crate::error::ApiError> {
+    admin.require_admin()?;
+    let dry_run = body.map(|b| b.0.dry_run).unwrap_or(true);
+    let report = reconcile(&state, ReconcileScope::All, dry_run).await?;
+    Ok(axum::Json(report))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

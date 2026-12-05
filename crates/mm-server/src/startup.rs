@@ -728,6 +728,23 @@ pub async fn run(
         }
     });
 
+    // Catalogue reconcile: once per start, in the background. Fills the search
+    // catalogue with everything eligible that predates the writers and repairs
+    // stale rows. Best-effort: never delays or fails startup.
+    let reconcile_state = shared_state.clone();
+    tokio::spawn(async move {
+        match mm_api::catalogue::reconcile(
+            &reconcile_state,
+            mm_api::catalogue::ReconcileScope::All,
+            false,
+        )
+        .await
+        {
+            Ok(report) => info!(?report, "catalogue: startup reconcile done"),
+            Err(e) => tracing::warn!(error = %e, "catalogue: startup reconcile failed"),
+        }
+    });
+
     // Dynamic TURN row reaper: every 60s, delete expired `turn_users` rows.
     // The end-of-call hook is the fast path; this is the backstop for crashed
     // hosts, non-stream calls, and missed revokes. Unconditional: a cheap

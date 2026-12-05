@@ -241,3 +241,35 @@ async fn ensure_creator_writes_once_and_refreshes_on_rename() {
     mm_api::catalogue::ensure_creator(&server.state, &user).await;
     assert_eq!(title_of(&server.pool, &user).await.as_deref(), Some("Second Name"));
 }
+
+#[tokio::test]
+async fn sync_removes_unlisted_channel() {
+    // The stub homeserver lists no rooms, so a stored channel is no longer listed.
+    let Some(server) = start().await else { return };
+    let origin = Config::default().matrix.server_name.clone();
+    let room = format!("!gone_{}:test", Uuid::new_v4().simple());
+    let entry = mm_db::catalog_db::room_entry(&origin, &room, "Gone");
+    mm_db::catalog_db::upsert_entry_if_changed(&server.pool, &entry).await.unwrap();
+    assert!(mm_db::catalog_db::local_ids(&server.pool, &origin, "room").await.unwrap().contains(&room));
+
+    let dry = mm_api::catalogue::sync_local_channels(&server.state, true).await.unwrap();
+    assert_eq!(dry.eligible, 0);
+    assert!(dry.removed >= 1);
+    assert!(
+        mm_db::catalog_db::local_ids(&server.pool, &origin, "room").await.unwrap().contains(&room),
+        "dry run must not remove"
+    );
+
+    let counts = mm_api::catalogue::sync_local_channels(&server.state, false).await.unwrap();
+    assert!(counts.removed >= 1, "{counts:?}");
+    assert!(!mm_db::catalog_db::local_ids(&server.pool, &origin, "room").await.unwrap().contains(&room));
+    let tombstoned: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mm_catalogue_tombstones WHERE origin_server=$1 AND kind='room' AND resource_id=$2",
+    )
+    .bind(&origin)
+    .bind(&room)
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
+    assert_eq!(tombstoned, 1);
+}

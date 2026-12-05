@@ -21,6 +21,27 @@ pub struct HomeserverClient {
     federation: Arc<FederationResolver>,
 }
 
+/// One page of this homeserver's public room directory.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct PublicRoomsPage {
+    #[serde(default)]
+    pub chunk: Vec<PublicRoom>,
+    #[serde(default)]
+    pub next_batch: Option<String>,
+}
+
+/// A directory entry; unknown fields are ignored.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct PublicRoom {
+    pub room_id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub canonical_alias: Option<String>,
+    #[serde(default)]
+    pub join_rule: Option<String>,
+}
+
 /// Response from `/_matrix/client/v3/account/whoami`.
 #[derive(Debug, Deserialize)]
 pub struct WhoamiResponse {
@@ -840,6 +861,38 @@ impl HomeserverClient {
             .unwrap_or_default())
     }
 
+    /// One page of this server's own public room directory.
+    ///
+    /// `POST /_matrix/client/v3/publicRooms` with `{"limit", "since"}` and no
+    /// `server` field, so Synapse answers from its own directory.
+    pub async fn public_rooms(
+        &self,
+        since: Option<&str>,
+        limit: u32,
+    ) -> Result<PublicRoomsPage, mm_core::error::MMError> {
+        let url = format!("{}/_matrix/client/v3/publicRooms", self.homeserver_url);
+        debug!("POST {url}");
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.as_token)
+            .query(&[("user_id", &self.bot_user_id)])
+            .json(&serde_json::json!({ "limit": limit, "since": since }))
+            .send_timed(mm_core::http::DEP_SYNAPSE)
+            .await
+            .map_err(|e| mm_core::error::MMError::Homeserver(format!("publicRooms failed: {e}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(mm_core::error::MMError::Homeserver(format!(
+                "publicRooms returned {status}: {body}"
+            )));
+        }
+        resp.json::<PublicRoomsPage>().await.map_err(|e| {
+            mm_core::error::MMError::Homeserver(format!("publicRooms parse failed: {e}"))
+        })
+    }
+
     // ---------------------------------------------------------------
     // check_room_encrypted
     // ---------------------------------------------------------------
@@ -1180,6 +1233,37 @@ mod tests {
             blocked,
         ));
         client
+    }
+
+    #[tokio::test]
+    async fn public_rooms_reads_local_directory() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/_matrix/client/v3/publicRooms"))
+            .and(header("authorization", "Bearer tok"))
+            .and(query_param("user_id", "@bot:x"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "chunk": [
+                    {"room_id": "!a:x", "name": "A", "join_rule": "public", "num_joined_members": 3},
+                    {"room_id": "!b:x", "canonical_alias": "#b:x"}
+                ],
+                "next_batch": "n2",
+                "total_room_count_estimate": 2
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = HomeserverClient::new(server.uri(), "tok".into(), "@bot:x".into());
+        let page = client.public_rooms(Some("n1"), 100).await.unwrap();
+        assert_eq!(page.chunk.len(), 2);
+        assert_eq!(page.chunk[0].name.as_deref(), Some("A"));
+        assert_eq!(page.chunk[1].canonical_alias.as_deref(), Some("#b:x"));
+        assert_eq!(page.next_batch.as_deref(), Some("n2"));
+        let reqs = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        assert_eq!(body["limit"], 100);
+        assert_eq!(body["since"], "n1");
+        assert!(body.get("server").is_none(), "must read our own directory");
     }
 
     fn sub(user_id: &str) -> ResponseTemplate {

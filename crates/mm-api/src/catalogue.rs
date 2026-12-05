@@ -88,9 +88,162 @@ pub async fn ensure_creator(state: &SharedState, user_id: &str) {
     }
 }
 
+/// Per-kind outcome of a catalogue sync.
+#[derive(Debug, Default, serde::Serialize)]
+pub struct KindCounts {
+    pub eligible: u64,
+    pub written: u64,
+    pub unchanged: u64,
+    pub removed: u64,
+}
+
+/// `(room_id, title)` of the listed rooms that may become search results:
+/// MatrixMedia rooms only, MatrixMedia on, not encrypted, public join rule.
+pub fn eligible_channels(
+    listed: &[mm_matrix::client::PublicRoom],
+    mm_rooms: &std::collections::HashSet<String>,
+    disabled: &std::collections::HashSet<String>,
+    encrypted: &std::collections::HashSet<String>,
+) -> Vec<(String, String)> {
+    listed
+        .iter()
+        .filter(|r| {
+            mm_rooms.contains(&r.room_id)
+                && !disabled.contains(&r.room_id)
+                && !encrypted.contains(&r.room_id)
+                && matches!(r.join_rule.as_deref(), None | Some("public"))
+        })
+        .map(|r| {
+            let title = [r.name.as_deref(), r.canonical_alias.as_deref()]
+                .into_iter()
+                .flatten()
+                .find(|n| !n.trim().is_empty())
+                .unwrap_or(&r.room_id)
+                .to_string();
+            (r.room_id.clone(), title)
+        })
+        .collect()
+}
+
+const DIRECTORY_PAGE_LIMIT: u32 = 100;
+const DIRECTORY_MAX_PAGES: usize = 50;
+
+/// Make this server's public MatrixMedia channels the `kind=room` rows of the
+/// catalogue: write the eligible ones, tombstone the rest. With `dry_run`
+/// nothing is written or tombstoned; `written` and `unchanged` stay 0 and
+/// `removed` is what a real run would remove.
+///
+/// `Err` only when the directory or the database cannot be read at all;
+/// per-room problems are logged and skipped.
+pub async fn sync_local_channels(
+    state: &SharedState,
+    dry_run: bool,
+) -> Result<KindCounts, mm_core::error::MMError> {
+    let pool = crate::guards::catalogue_pool(state);
+    let origin = state.config().matrix.server_name.clone();
+
+    let mut listed = Vec::new();
+    let mut since: Option<String> = None;
+    for _ in 0..DIRECTORY_MAX_PAGES {
+        let page = state
+            .hs_client
+            .public_rooms(since.as_deref(), DIRECTORY_PAGE_LIMIT)
+            .await?;
+        let empty = page.chunk.is_empty();
+        listed.extend(page.chunk);
+        match page.next_batch {
+            Some(next) if !empty => since = Some(next),
+            _ => break,
+        }
+    }
+
+    let mm_rooms = mm_db::catalog_db::local_matrix_room_ids(pool).await?;
+    let disabled = mm_db::catalog_db::mm_disabled_room_ids(pool).await?;
+    let mut encrypted = std::collections::HashSet::new();
+    for room in listed.iter().filter(|r| mm_rooms.contains(&r.room_id)) {
+        match state.hs_client.check_room_encrypted(&room.room_id).await {
+            Ok(false) => {}
+            Ok(true) => {
+                encrypted.insert(room.room_id.clone());
+            }
+            Err(e) => {
+                // Fail closed: a room whose encryption we cannot read is left out this round.
+                tracing::warn!(room_id = %room.room_id, error = %e, "catalogue: encryption check failed, skipping room");
+                encrypted.insert(room.room_id.clone());
+            }
+        }
+    }
+
+    let eligible = eligible_channels(&listed, &mm_rooms, &disabled, &encrypted);
+    let mut counts = KindCounts { eligible: eligible.len() as u64, ..Default::default() };
+    let eligible_ids: std::collections::HashSet<&str> =
+        eligible.iter().map(|(id, _)| id.as_str()).collect();
+
+    if !dry_run {
+        for (room_id, title) in &eligible {
+            let entry = mm_db::catalog_db::room_entry(&origin, room_id, title);
+            match mm_db::catalog_db::upsert_entry_if_changed(pool, &entry).await {
+                Ok(true) => counts.written += 1,
+                Ok(false) => counts.unchanged += 1,
+                Err(e) => tracing::warn!(room_id, error = %e, "catalogue: channel upsert failed"),
+            }
+        }
+    }
+
+    let existing = mm_db::catalog_db::local_ids(pool, &origin, "room").await?;
+    for id in existing.iter().filter(|id| !eligible_ids.contains(id.as_str())) {
+        if dry_run {
+            counts.removed += 1;
+        } else {
+            match mm_db::catalog_db::tombstone(pool, &origin, "room", id).await {
+                Ok(()) => counts.removed += 1,
+                Err(e) => {
+                    tracing::warn!(room_id = %id, error = %e, "catalogue: channel tombstone failed")
+                }
+            }
+        }
+    }
+    Ok(counts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mm_matrix::client::PublicRoom;
+    use std::collections::HashSet;
+
+    fn room(id: &str, name: Option<&str>, alias: Option<&str>, jr: Option<&str>) -> PublicRoom {
+        PublicRoom {
+            room_id: id.into(),
+            name: name.map(Into::into),
+            canonical_alias: alias.map(Into::into),
+            join_rule: jr.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn eligible_channels_filters() {
+        let listed = vec![
+            room("!ok:x", Some("Ok"), None, Some("public")),
+            room("!notmm:x", Some("N"), None, Some("public")),
+            room("!off:x", Some("Off"), None, None),
+            room("!enc:x", Some("Enc"), None, None),
+            room("!inv:x", Some("Inv"), None, Some("invite")),
+            room("!alias:x", None, Some("#a:x"), None),
+            room("!bare:x", None, None, None),
+        ];
+        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<HashSet<_>>();
+        let mm = set(&["!ok:x", "!off:x", "!enc:x", "!inv:x", "!alias:x", "!bare:x"]);
+        let got = eligible_channels(&listed, &mm, &set(&["!off:x"]), &set(&["!enc:x"]));
+        assert_eq!(
+            got,
+            vec![
+                ("!ok:x".to_string(), "Ok".to_string()),
+                ("!alias:x".to_string(), "#a:x".to_string()),
+                ("!bare:x".to_string(), "!bare:x".to_string()),
+            ]
+        );
+    }
 
     #[test]
     fn creator_title_prefers_profile_then_homeserver_then_localpart() {

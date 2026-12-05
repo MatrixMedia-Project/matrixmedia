@@ -139,12 +139,24 @@ pub async fn sync_local_channels(
     state: &SharedState,
     dry_run: bool,
 ) -> Result<KindCounts, mm_core::error::MMError> {
+    sync_local_channels_with_cap(state, dry_run, DIRECTORY_MAX_PAGES).await
+}
+
+/// `sync_local_channels` with an explicit page cap. When the cap is reached
+/// with more pages left, the read is incomplete: eligible rooms found are
+/// still written, but nothing is removed this round.
+pub async fn sync_local_channels_with_cap(
+    state: &SharedState,
+    dry_run: bool,
+    max_pages: usize,
+) -> Result<KindCounts, mm_core::error::MMError> {
     let pool = crate::guards::catalogue_pool(state);
     let origin = state.config().matrix.server_name.clone();
 
     let mut listed = Vec::new();
     let mut since: Option<String> = None;
-    for _ in 0..DIRECTORY_MAX_PAGES {
+    let mut truncated = false;
+    for page_no in 1..=max_pages {
         let page = state
             .hs_client
             .public_rooms(since.as_deref(), DIRECTORY_PAGE_LIMIT)
@@ -152,7 +164,16 @@ pub async fn sync_local_channels(
         let empty = page.chunk.is_empty();
         listed.extend(page.chunk);
         match page.next_batch {
-            Some(next) if !empty => since = Some(next),
+            Some(next) if !empty => {
+                if page_no == max_pages {
+                    truncated = true;
+                    tracing::warn!(
+                        pages = page_no,
+                        "catalogue: room directory read truncated, skipping channel removals this round"
+                    );
+                }
+                since = Some(next);
+            }
             _ => break,
         }
     }
@@ -190,6 +211,9 @@ pub async fn sync_local_channels(
         }
     }
 
+    if truncated {
+        return Ok(counts);
+    }
     let existing = mm_db::catalog_db::local_ids(pool, &origin, "room").await?;
     for id in existing.iter().filter(|id| !eligible_ids.contains(id.as_str())) {
         if dry_run {

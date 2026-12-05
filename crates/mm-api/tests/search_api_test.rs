@@ -246,6 +246,7 @@ async fn ensure_creator_writes_once_and_refreshes_on_rename() {
 
 #[tokio::test]
 async fn sync_removes_unlisted_channel() {
+    let _serial = SYNC_LOCK.lock().await;
     // The stub homeserver answers `{"chunk": []}`, so a stored channel is no longer listed.
     let Some(server) = start().await else { return };
     let origin = Config::default().matrix.server_name.clone();
@@ -278,6 +279,7 @@ async fn sync_removes_unlisted_channel() {
 
 #[tokio::test]
 async fn sync_with_a_chunkless_directory_reply_removes_nothing() {
+    let _serial = SYNC_LOCK.lock().await;
     let Some(server) = start().await else { return };
     let origin = Config::default().matrix.server_name.clone();
     let room = format!("!keep_{}:test", Uuid::new_v4().simple());
@@ -290,4 +292,109 @@ async fn sync_with_a_chunkless_directory_reply_removes_nothing() {
         mm_db::catalog_db::local_ids(&server.pool, &origin, "room").await.unwrap().contains(&room),
         "a reply without chunk must not remove rows"
     );
+}
+
+/// Catalogue syncs share one origin in one database: serialise the tests that run one.
+static SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn seed_mm_room(pool: &PgPool, room: &str) {
+    sqlx::query("INSERT INTO mm_rooms (matrix_room_id) VALUES ($1)")
+        .bind(room)
+        .execute(pool)
+        .await
+        .expect("mm_rooms row");
+}
+
+async fn row_title(pool: &PgPool, origin: &str, room: &str) -> Option<String> {
+    sqlx::query_scalar::<_, Option<String>>(
+        "SELECT title FROM mm_public_catalogue WHERE origin_server=$1 AND kind='room' AND resource_id=$2",
+    )
+    .bind(origin)
+    .bind(room)
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+    .flatten()
+}
+
+#[tokio::test]
+async fn sync_writes_listed_channels_once_and_keeps_peer_rows() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let origin = Config::default().matrix.server_name.clone();
+    let tag = Uuid::new_v4().simple().to_string();
+    let good = format!("!good_{tag}:test");
+    let off = format!("!off_{tag}:test");
+    let broken = format!("!broken_{tag}:test");
+    for r in [&good, &off, &broken] {
+        seed_mm_room(&server.pool, r).await;
+    }
+    sqlx::query("INSERT INTO mm_room_config (matrix_room_id, mm_enabled, updated_by) VALUES ($1, false, '@a:s')")
+        .bind(&off)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    // A peer's channel: other origin, provenance publicrooms.
+    let peer_origin = format!("peer-{tag}.example");
+    let peer_room = format!("!peer_{tag}:peer");
+    let mut peer = mm_db::catalog_db::room_entry(&peer_origin, &peer_room, "Peer room");
+    peer.provenance = "publicrooms".to_string();
+    mm_db::catalog_db::upsert_entry_if_changed(&server.pool, &peer).await.unwrap();
+
+    server.stub.answer_post(
+        "/publicRooms",
+        StatusCode::OK,
+        serde_json::json!({ "chunk": [
+            { "room_id": good, "name": "Good channel", "join_rule": "public" },
+            { "room_id": off, "name": "Switched off" },
+            { "room_id": broken, "name": "Unreadable" },
+        ]}),
+    );
+    // `good` has no encryption event (the stub's default 404); `broken` errors.
+    server.stub.answer_get(
+        &format!("{broken}/state/m.room.encryption/"),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        serde_json::json!({ "errcode": "M_UNKNOWN" }),
+    );
+
+    let first = mm_api::catalogue::sync_local_channels(&server.state, false).await.unwrap();
+    assert_eq!((first.eligible, first.written, first.unchanged), (1, 1, 0), "{first:?}");
+    assert_eq!(row_title(&server.pool, &origin, &good).await.as_deref(), Some("Good channel"));
+    assert!(row_title(&server.pool, &origin, &off).await.is_none(), "disabled room");
+    assert!(row_title(&server.pool, &origin, &broken).await.is_none(), "R4: fail closed");
+
+    let second = mm_api::catalogue::sync_local_channels(&server.state, false).await.unwrap();
+    assert_eq!((second.written, second.unchanged), (0, 1), "{second:?}");
+
+    assert_eq!(
+        row_title(&server.pool, &peer_origin, &peer_room).await.as_deref(),
+        Some("Peer room"),
+        "a peer's room row survives the sync"
+    );
+}
+
+#[tokio::test]
+async fn truncated_directory_read_removes_nothing() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let origin = Config::default().matrix.server_name.clone();
+    let tag = Uuid::new_v4().simple().to_string();
+    let keep = format!("!keep_trunc_{tag}:test");
+    let seen = format!("!seen_{tag}:test");
+    seed_mm_room(&server.pool, &seen).await;
+    let entry = mm_db::catalog_db::room_entry(&origin, &keep, "Keep");
+    mm_db::catalog_db::upsert_entry_if_changed(&server.pool, &entry).await.unwrap();
+
+    // Every page claims there is another one.
+    server.stub.answer_post(
+        "/publicRooms",
+        StatusCode::OK,
+        serde_json::json!({ "chunk": [{ "room_id": seen, "name": "Seen" }], "next_batch": "more" }),
+    );
+    let counts = mm_api::catalogue::sync_local_channels_with_cap(&server.state, false, 1)
+        .await
+        .unwrap();
+    assert_eq!(counts.removed, 0, "{counts:?}");
+    assert_eq!(counts.written, 1, "rooms found are still written: {counts:?}");
+    assert!(row_title(&server.pool, &origin, &keep).await.is_some(), "unseen row survives");
 }

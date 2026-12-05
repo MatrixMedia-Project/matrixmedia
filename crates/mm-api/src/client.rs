@@ -976,6 +976,9 @@ pub(crate) async fn publish_stream_started(
                 if let Err(e) = mm_db::catalog_db::upsert_entry(&pool, &entry).await {
                     tracing::warn!(stream_id = %stream.id, error = %e, "catalogue live upsert failed");
                 }
+                // Same condition as the live row: unlisted and E2EE streams
+                // never create a creator row.
+                crate::catalogue::ensure_creator(&state, &stream.host_user_id).await;
             }
         });
     }

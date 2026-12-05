@@ -141,6 +141,8 @@ pub(super) fn all() -> Vec<SettingDef> {
             "Directory of built widget files served at /_mm/widget/ (empty = not served)."),
         setting!(server.feed_enabled; General, Bool, LIVE, secret: false, env: Some("MM_FEED_ENABLED"),
             "Newsfeed endpoints on or off."),
+        setting!(server.search_rate_limit_per_minute; General, int(1, 6000), LIVE, secret: false, env: Some("MM_SEARCH_RATE_LIMIT_PER_MINUTE"),
+            "Searches per user per minute."),
         setting!(server.request_webhook_url; General, OptUrl, LIVE, secret: true, env: Some("MM_SERVER_REQUEST_WEBHOOK_URL"),
             "Webhook notified when someone requests a server (chat webhook URLs contain a token)."),
         setting!(matrix.alert_matrix_room; General, OptText, LIVE, secret: false, env: Some("MM_ALERT_MATRIX_ROOM"),

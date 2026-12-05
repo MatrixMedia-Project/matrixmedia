@@ -105,6 +105,9 @@ pub struct AppState {
     pub feed_cache: Arc<moka::future::Cache<String, Vec<String>>>,
     /// Per-user rate limiter for `/feed` reads (30 req/min ≈ 1800/hr).
     pub feed_limiter: crate::rate_limit::SignupRateLimiter,
+    /// Per-user rate limiter for `GET /discover/search`; the quota is
+    /// `server.search_rate_limit_per_minute`, read live on every call.
+    pub search_limiter: crate::rate_limit::LiveQuotaLimiter,
     /// Per-reporter rate limit for POST /_mm/client/v1/moderation/report.
     pub moderation_report_limiter: crate::rate_limit::SignupRateLimiter,
     /// 60s cache for the (subscriber, room) → effective `TierPermissions`

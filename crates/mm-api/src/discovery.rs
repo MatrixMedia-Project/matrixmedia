@@ -446,6 +446,15 @@ pub async fn search_catalogue(
     Query(query): Query<SearchQuery>,
 ) -> Result<Json<SearchResponse>, ApiError> {
     let pool = catalogue_pool(&state);
+    // Per-user limit, keyed on the MXID and read live from config. It runs before the
+    // empty-query early return so that path cannot be used to hammer the endpoint.
+    let per_minute = state.config().server.search_rate_limit_per_minute;
+    if state.search_limiter.allow(&auth.user_id.0, per_minute).is_err() {
+        return Err(ApiError(MMError::api(
+            ErrorCode::RateLimited,
+            "search rate limit exceeded",
+        )));
+    }
     let q = query.q.trim().to_string();
     if q.is_empty() {
         return Ok(Json(SearchResponse {

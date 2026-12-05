@@ -40,6 +40,10 @@ struct Server {
 }
 
 async fn start() -> Option<Server> {
+    start_with_search_limit(60).await
+}
+
+async fn start_with_search_limit(per_minute: u32) -> Option<Server> {
     let pool = require_or_try_pool().await?;
     mm_db::run_pg_migrations(&pool).await.expect("migrations");
     let database_url = std::env::var("MM_DATABASE_URL").expect("require_or_try_pool saw it");
@@ -49,6 +53,7 @@ async fn start() -> Option<Server> {
     let mut config = Config::default();
     config.matrix.homeserver_url = hs_url.clone();
     config.sfu.livekit_url = Some(DEAD.into());
+    config.server.search_rate_limit_per_minute = per_minute;
     // The settings service imports its base config into the shared database, so boot it
     // with the plain config the other AppState tests use.
     let settings = SettingsService::boot(
@@ -99,6 +104,9 @@ async fn start() -> Option<Server> {
         announcement_cache: Arc::new(moka::future::Cache::builder().max_capacity(1).build()),
         feed_cache: Arc::new(moka::future::Cache::builder().max_capacity(10).build()),
         feed_limiter: mm_api::rate_limit::SignupRateLimiter::new(1800),
+        search_limiter: mm_api::rate_limit::LiveQuotaLimiter::per_minute(
+            per_minute,
+        ),
         moderation_report_limiter: mm_api::rate_limit::SignupRateLimiter::new(10),
         permissions_cache: Arc::new(moka::future::Cache::builder().max_capacity(10).build()),
         trending_engine: None,
@@ -174,4 +182,21 @@ async fn categories_work_with_payments_off() {
     let who = format!("@browser_{}:s", Uuid::new_v4().simple());
     let (status, body) = get(&server, "/discover/categories", &who).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn search_is_rate_limited_per_user() {
+    let Some(server) = start_with_search_limit(5).await else { return };
+    let tag = Uuid::new_v4().simple().to_string();
+    let a = format!("@limit_a_{tag}:s");
+    let b = format!("@limit_b_{tag}:s");
+    // An empty query is limited too: the check runs before the early return.
+    for i in 0..5 {
+        let (status, body) = get(&server, "/discover/search?q=", &a).await;
+        assert_eq!(status, StatusCode::OK, "call {i}: {body}");
+    }
+    let (status, body) = get(&server, "/discover/search?q=piano", &a).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "6th call: {body}");
+    let (status, body) = get(&server, "/discover/search?q=piano", &b).await;
+    assert_eq!(status, StatusCode::OK, "another user is unaffected: {body}");
 }

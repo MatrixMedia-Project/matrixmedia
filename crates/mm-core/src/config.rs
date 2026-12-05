@@ -138,6 +138,9 @@ pub struct ServerConfig {
     /// Newsfeed endpoints on/off (MM_FEED_ENABLED; "false"/"0"/"off" disables).
     #[serde(default = "adcfg_true")]
     pub feed_enabled: bool,
+    /// Searches allowed per user per minute (MM_SEARCH_RATE_LIMIT_PER_MINUTE).
+    #[serde(default = "default_search_rate_limit_per_minute")]
+    pub search_rate_limit_per_minute: u32,
     /// Webhook notified when someone requests a server (MM_SERVER_REQUEST_WEBHOOK_URL).
     /// Treated as a secret: chat webhooks embed their token in the URL.
     #[serde(default, skip_serializing)]
@@ -154,7 +157,8 @@ pub struct ServerConfig {
 
 redacting_debug!(ServerConfig {
     client_bind, admin_bind, metrics_port, drain_seconds, public_url, #[secret] admin_token,
-    cors_origins, widget_dir, feed_enabled, #[secret] request_webhook_url,
+    cors_origins, widget_dir, feed_enabled, search_rate_limit_per_minute,
+    #[secret] request_webhook_url,
     #[secret] alert_webhook_token,
 });
 
@@ -170,6 +174,7 @@ impl Default for ServerConfig {
             cors_origins: Vec::new(),
             widget_dir: None,
             feed_enabled: true,
+            search_rate_limit_per_minute: default_search_rate_limit_per_minute(),
             request_webhook_url: None,
             alert_webhook_token: String::new(),
         }
@@ -1278,6 +1283,10 @@ fn is_allowed_from_file_path(canonical: &std::path::Path) -> bool {
     false
 }
 
+fn default_search_rate_limit_per_minute() -> u32 {
+    60
+}
+
 fn default_signup_rate_limit_per_ip_per_hour() -> u32 {
     5
 }
@@ -1804,6 +1813,15 @@ impl Config {
         if let Ok(v) = std::env::var("MM_FEED_ENABLED") {
             self.server.feed_enabled =
                 !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "off");
+        }
+        if let Ok(v) = std::env::var("MM_SEARCH_RATE_LIMIT_PER_MINUTE") {
+            match v.trim().parse::<u32>() {
+                Ok(n) if n > 0 => {
+                    info!("Config override: MM_SEARCH_RATE_LIMIT_PER_MINUTE");
+                    self.server.search_rate_limit_per_minute = n;
+                }
+                _ => tracing::warn!("MM_SEARCH_RATE_LIMIT_PER_MINUTE must be a positive integer; ignoring"),
+            }
         }
         if let Some(v) = read_env_or_file("MM_SERVER_REQUEST_WEBHOOK_URL").filter(|s| !s.is_empty()) {
             self.server.request_webhook_url = Some(v);

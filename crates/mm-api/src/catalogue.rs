@@ -40,8 +40,15 @@ pub fn creator_title(
         })
 }
 
-/// The user's homeserver display name, `None` on any error.
-async fn display_name_from_homeserver(state: &SharedState, user_id: &str) -> Option<String> {
+/// The user's homeserver display name. `Err` = the lookup failed (request error,
+/// timeout, or a status other than 404); `Ok(None)` = no display name (404, or
+/// absent/blank); `Ok(Some)` = a name. Callers must not treat `Err` as "no name":
+/// that would overwrite a stored title with the MXID localpart.
+async fn display_name_from_homeserver(
+    state: &SharedState,
+    user_id: &str,
+) -> Result<Option<String>, mm_core::error::MMError> {
+    use mm_core::error::MMError;
     let cfg = state.config();
     let url = format!(
         "{}/_matrix/client/v3/profile/{}/displayname",
@@ -53,12 +60,23 @@ async fn display_name_from_homeserver(state: &SharedState, user_id: &str) -> Opt
         .timeout(std::time::Duration::from_secs(5))
         .send_timed(mm_core::http::DEP_SYNAPSE)
         .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
+        .map_err(|e| MMError::Homeserver(format!("displayname lookup: {e}")))?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
     }
-    let body: serde_json::Value = resp.json().await.ok()?;
-    body.get("displayname")?.as_str().map(str::to_string)
+    if !status.is_success() {
+        return Err(MMError::Homeserver(format!("displayname lookup: HTTP {status}")));
+    }
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| MMError::Homeserver(format!("displayname lookup body: {e}")))?;
+    Ok(body
+        .get("displayname")
+        .and_then(|v| v.as_str())
+        .filter(|n| !n.trim().is_empty())
+        .map(str::to_string))
 }
 
 /// Make sure the streamer has a `kind=creator` catalogue row and refresh its
@@ -75,7 +93,14 @@ pub async fn ensure_creator(state: &SharedState, user_id: &str) {
     let homeserver_name = if has_profile_name {
         None
     } else {
-        display_name_from_homeserver(state, user_id).await
+        match display_name_from_homeserver(state, user_id).await {
+            Ok(n) => n,
+            Err(e) => {
+                // Not "no name": keep whatever title is stored.
+                tracing::warn!(user_id, error = %e, "catalogue: creator name lookup failed, row left as is");
+                return;
+            }
+        }
     };
     let title = creator_title(profile_name.as_deref(), homeserver_name.as_deref(), user_id);
     let origin = state.config().matrix.server_name.clone();
@@ -356,7 +381,26 @@ pub async fn reconcile(
         ReconcileScope::Recording(r) => RowFilter::Recording(r),
     };
 
+    // Order matters for every kind below: read the existing rows FIRST, then the
+    // eligibility query, then write, then remove only snapshot rows that are not
+    // eligible. A row a writer adds after the snapshot is never in the removal set,
+    // so a concurrent stream end or recording finalisation cannot be tombstoned by
+    // an eligibility read that predates it.
+
     // Recordings.
+    let existing_vod: Vec<String> = match &scope {
+        ReconcileScope::All => catalog_db::local_ids(pool, &origin, "vod").await?.into_iter().collect(),
+        ReconcileScope::User(u) => {
+            catalog_db::local_vod_ids_of_host(pool, &origin, u).await?.into_iter().collect()
+        }
+        ReconcileScope::Recording(r) => {
+            if catalog_db::local_ids(pool, &origin, "vod").await?.contains(r) {
+                vec![r.clone()]
+            } else {
+                Vec::new()
+            }
+        }
+    };
     let recordings = catalog_db::eligible_recordings(pool, filter).await?;
     let slugs: std::collections::HashMap<uuid::Uuid, String> = match state.db.get_categories().await
     {
@@ -387,40 +431,11 @@ pub async fn reconcile(
             count_upsert(&mut report.recordings, res, "vod", &rec.recording_id);
         }
     }
-    let existing_vod: Vec<String> = match &scope {
-        ReconcileScope::All => catalog_db::local_ids(pool, &origin, "vod").await?.into_iter().collect(),
-        ReconcileScope::User(u) => {
-            catalog_db::local_vod_ids_of_host(pool, &origin, u).await?.into_iter().collect()
-        }
-        ReconcileScope::Recording(r) => {
-            if catalog_db::local_ids(pool, &origin, "vod").await?.contains(r) {
-                vec![r.clone()]
-            } else {
-                Vec::new()
-            }
-        }
-    };
     report.recordings.removed =
         remove_stale(pool, &origin, "vod", existing_vod, &keep_vod, dry_run).await;
 
     // Creators (never for a single recording).
     if !matches!(scope, ReconcileScope::Recording(_)) {
-        let creators = catalog_db::eligible_creators(pool, filter).await?;
-        let mut keep_creators = std::collections::HashSet::new();
-        for (user_id, profile_name) in &creators {
-            keep_creators.insert(user_id.clone());
-            report.creators.eligible += 1;
-            if dry_run {
-                continue;
-            }
-            let has_name = profile_name.as_deref().is_some_and(|n| !n.trim().is_empty());
-            let homeserver_name =
-                if has_name { None } else { display_name_from_homeserver(state, user_id).await };
-            let title = creator_title(profile_name.as_deref(), homeserver_name.as_deref(), user_id);
-            let entry = catalog_db::creator_entry(&origin, user_id, &title);
-            let res = catalog_db::upsert_entry_if_changed(pool, &entry).await;
-            count_upsert(&mut report.creators, res, "creator", user_id);
-        }
         let existing: Vec<String> = match &scope {
             ReconcileScope::User(u) => catalog_db::local_ids(pool, &origin, "creator")
                 .await?
@@ -429,14 +444,49 @@ pub async fn reconcile(
                 .collect(),
             _ => catalog_db::local_ids(pool, &origin, "creator").await?.into_iter().collect(),
         };
+        let creators = catalog_db::eligible_creators(pool, filter).await?;
+        let mut keep_creators = std::collections::HashSet::new();
+        let mut lookup_failures = 0u64;
+        for (user_id, profile_name) in &creators {
+            keep_creators.insert(user_id.clone());
+            report.creators.eligible += 1;
+            if dry_run {
+                continue;
+            }
+            let has_name = profile_name.as_deref().is_some_and(|n| !n.trim().is_empty());
+            let homeserver_name = if has_name {
+                None
+            } else {
+                match display_name_from_homeserver(state, user_id).await {
+                    Ok(n) => n,
+                    Err(_) => {
+                        // Not "no name": keep the row (and its stored title) untouched.
+                        lookup_failures += 1;
+                        continue;
+                    }
+                }
+            };
+            let title = creator_title(profile_name.as_deref(), homeserver_name.as_deref(), user_id);
+            let entry = catalog_db::creator_entry(&origin, user_id, &title);
+            let res = catalog_db::upsert_entry_if_changed(pool, &entry).await;
+            count_upsert(&mut report.creators, res, "creator", user_id);
+        }
+        if lookup_failures > 0 {
+            tracing::warn!(
+                lookup_failures,
+                "catalogue: reconcile skipped creators whose homeserver name lookup failed"
+            );
+        }
         report.creators.removed =
             remove_stale(pool, &origin, "creator", existing, &keep_creators, dry_run).await;
     }
 
     if matches!(scope, ReconcileScope::All) {
         // Live rows whose stream is no longer active.
-        let active = catalog_db::active_stream_ids(pool).await?;
+        // Live rows first, then the active set (a stream started in between has a
+        // live row we never saw, so it cannot be removed).
         let live = catalog_db::local_ids(pool, &origin, "live").await?;
+        let active = catalog_db::active_stream_ids(pool).await?;
         report.live_removed = remove_stale(pool, &origin, "live", live, &active, dry_run).await;
 
         match sync_local_channels(state, dry_run).await {

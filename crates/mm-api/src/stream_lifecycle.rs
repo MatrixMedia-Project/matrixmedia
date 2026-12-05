@@ -572,36 +572,22 @@ async fn announce_ready_recordings(
             && stream.discoverable
             && !stream.e2ee_enabled
         {
-            let entry = mm_db::models::CatalogueEntry {
-                origin_server: ctx.marker.matrix.server_name.clone(),
-                kind: "vod".to_string(),
-                resource_id: rec_id.clone(),
-                room_id: Some(matrix_room_id.to_string()),
-                host_user_id: Some(stream.host_user_id.clone()),
-                title: title.clone().or_else(|| stream.title.clone()),
-                category_slug: match stream.category_id {
-                    Some(cid) => ctx
-                        .marker
-                        .db
-                        .get_categories()
-                        .await
-                        .ok()
-                        .and_then(|cats| {
-                            cats.into_iter().find(|c| c.id == cid).and_then(|c| c.slug)
-                        }),
-                    None => None,
-                },
-                tags: stream.tags.clone(),
-                language: stream.language.clone(),
-                content_rating: stream.content_rating.clone(),
-                min_tier_level: stream.min_tier_level,
-                status: "available".to_string(),
-                thumbnail_hint: content.thumbnail_url_hint.clone(),
-                viewer_count: 0,
-                provenance: "local".to_string(),
-                updated_at: chrono::Utc::now(),
+            let category_slug = match stream.category_id {
+                Some(cid) => ctx.marker.db.get_categories().await.ok().and_then(|cats| {
+                    cats.into_iter().find(|c| c.id == cid).and_then(|c| c.slug)
+                }),
+                None => None,
             };
-            if let Err(e) = mm_db::catalog_db::upsert_entry(pool, &entry).await {
+            if let Some(entry) = mm_db::catalog_db::vod_entry(
+                &ctx.marker.matrix.server_name,
+                stream,
+                &rec_id,
+                title.as_deref(),
+                matrix_room_id,
+                category_slug,
+                content.thumbnail_url_hint.clone(),
+            ) && let Err(e) = mm_db::catalog_db::upsert_entry(pool, &entry).await
+            {
                 tracing::warn!(stream_id = %stream.id, recording_id = %rec_id, error = %e,
                     "catalogue vod upsert failed");
             }

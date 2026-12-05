@@ -24,7 +24,7 @@ pub struct HomeserverClient {
 /// One page of this homeserver's public room directory.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct PublicRoomsPage {
-    #[serde(default)]
+    /// Required by the Matrix spec: a body without it is an error, not an empty directory.
     pub chunk: Vec<PublicRoom>,
     #[serde(default)]
     pub next_batch: Option<String>,
@@ -1264,6 +1264,21 @@ mod tests {
         assert_eq!(body["limit"], 100);
         assert_eq!(body["since"], "n1");
         assert!(body.get("server").is_none(), "must read our own directory");
+    }
+
+    #[tokio::test]
+    async fn public_rooms_without_chunk_is_an_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/_matrix/client/v3/publicRooms"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+        let client = HomeserverClient::new(server.uri(), "tok".into(), "@bot:x".into());
+        assert!(matches!(
+            client.public_rooms(None, 100).await,
+            Err(MMError::Homeserver(_))
+        ));
     }
 
     fn sub(user_id: &str) -> ResponseTemplate {

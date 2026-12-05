@@ -230,6 +230,56 @@ pub async fn sync_local_channels_with_cap(
     Ok(counts)
 }
 
+/// Make this server's categories the `kind=category` rows of the catalogue:
+/// one row per category that has a slug, and a tombstone for every local
+/// category row whose slug is gone. Categories are local-only; they are never
+/// exported to peers. With `dry_run` nothing is written or tombstoned;
+/// `written` and `unchanged` stay 0 and `removed` is what a real run would remove.
+///
+/// `Err` only when the category list or the database cannot be read.
+pub async fn sync_categories(
+    state: &SharedState,
+    dry_run: bool,
+) -> Result<KindCounts, mm_core::error::MMError> {
+    let pool = crate::guards::catalogue_pool(state);
+    let origin = state.config().matrix.server_name.clone();
+
+    let categories = state.db.get_categories().await?;
+    let eligible: Vec<(String, String)> = categories
+        .into_iter()
+        .filter_map(|c| c.slug.filter(|s| !s.trim().is_empty()).map(|s| (s, c.name)))
+        .collect();
+    let mut counts = KindCounts { eligible: eligible.len() as u64, ..Default::default() };
+    let eligible_slugs: std::collections::HashSet<&str> =
+        eligible.iter().map(|(s, _)| s.as_str()).collect();
+
+    if !dry_run {
+        for (slug, name) in &eligible {
+            let entry = mm_db::catalog_db::category_entry(&origin, slug, name);
+            match mm_db::catalog_db::upsert_entry_if_changed(pool, &entry).await {
+                Ok(true) => counts.written += 1,
+                Ok(false) => counts.unchanged += 1,
+                Err(e) => tracing::warn!(slug, error = %e, "catalogue: category upsert failed"),
+            }
+        }
+    }
+
+    let existing = mm_db::catalog_db::local_ids(pool, &origin, "category").await?;
+    for slug in existing.iter().filter(|s| !eligible_slugs.contains(s.as_str())) {
+        if dry_run {
+            counts.removed += 1;
+        } else {
+            match mm_db::catalog_db::tombstone(pool, &origin, "category", slug).await {
+                Ok(()) => counts.removed += 1,
+                Err(e) => {
+                    tracing::warn!(slug, error = %e, "catalogue: category tombstone failed")
+                }
+            }
+        }
+    }
+    Ok(counts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

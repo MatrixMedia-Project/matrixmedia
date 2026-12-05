@@ -398,3 +398,52 @@ async fn truncated_directory_read_removes_nothing() {
     assert_eq!(counts.written, 1, "rooms found are still written: {counts:?}");
     assert!(row_title(&server.pool, &origin, &keep).await.is_some(), "unseen row survives");
 }
+
+async fn insert_category(pool: &PgPool, name: &str, slug: Option<&str>) {
+    sqlx::query("INSERT INTO mm_content_categories (name, slug) VALUES ($1, $2)")
+        .bind(name)
+        .bind(slug)
+        .execute(pool)
+        .await
+        .expect("category row");
+}
+
+#[tokio::test]
+async fn sync_categories_writes_slugged_skips_unslugged_removes_gone() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let origin = Config::default().matrix.server_name.clone();
+    let tag = Uuid::new_v4().simple().to_string();
+    let slugged = format!("cat-{tag}");
+    let gone = format!("gone-{tag}");
+    let bare = format!("Bare {tag}");
+    insert_category(&server.pool, &format!("Slugged {tag}"), Some(&slugged)).await;
+    insert_category(&server.pool, &bare, None).await;
+    // A local category row whose category no longer exists.
+    let stale = mm_db::catalog_db::category_entry(&origin, &gone, "Gone");
+    mm_db::catalog_db::upsert_entry_if_changed(&server.pool, &stale).await.unwrap();
+
+    let dry = mm_api::catalogue::sync_categories(&server.state, true).await.unwrap();
+    assert!(dry.eligible >= 1 && dry.removed >= 1, "{dry:?}");
+    assert_eq!((dry.written, dry.unchanged), (0, 0), "{dry:?}");
+    let ids = mm_db::catalog_db::local_ids(&server.pool, &origin, "category").await.unwrap();
+    assert!(!ids.contains(&slugged), "dry run writes nothing");
+    assert!(ids.contains(&gone), "dry run removes nothing");
+
+    let first = mm_api::catalogue::sync_categories(&server.state, false).await.unwrap();
+    assert!(first.written >= 1 && first.removed >= 1, "{first:?}");
+    let ids = mm_db::catalog_db::local_ids(&server.pool, &origin, "category").await.unwrap();
+    assert!(ids.contains(&slugged));
+    assert!(!ids.contains(&gone));
+    assert!(!ids.iter().any(|i| i.contains(&tag) && i != &slugged), "no slug, no row");
+
+    let second = mm_api::catalogue::sync_categories(&server.state, false).await.unwrap();
+    assert_eq!((second.written, second.removed), (0, 0), "{second:?}");
+    assert!(second.unchanged >= 1);
+
+    sqlx::query("DELETE FROM mm_content_categories WHERE name LIKE $1")
+        .bind(format!("%{tag}"))
+        .execute(&server.pool)
+        .await
+        .unwrap();
+}

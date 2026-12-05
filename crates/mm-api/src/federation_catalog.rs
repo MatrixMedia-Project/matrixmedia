@@ -44,6 +44,27 @@ pub struct CatalogResponse {
     pub next_since: String,
 }
 
+/// Categories are local to each server (every server has its own list;
+/// slugs match across servers), so they are never sent to or accepted from
+/// a peer.
+pub(crate) fn exportable(kind: &str) -> bool {
+    kind != "category"
+}
+
+/// Drop the non-exportable entries from a page. The cursor is the last entry
+/// of the UNFILTERED page, so a page made only of categories still advances
+/// the peer's cursor instead of stalling on it.
+fn export_page(
+    page: Vec<mm_db::models::CatalogueEntry>,
+) -> (Vec<mm_db::models::CatalogueEntry>, chrono::DateTime<chrono::Utc>) {
+    let next_since = page
+        .last()
+        .map(|e| e.updated_at)
+        .unwrap_or_else(chrono::Utc::now);
+    let kept = page.into_iter().filter(|e| exportable(&e.kind)).collect();
+    (kept, next_since)
+}
+
 /// Is `origin` allowed to pull our catalogue? Deny wins; an empty
 /// allow list closes the endpoint entirely.
 pub fn origin_allowed(state: &SharedState, origin: &str) -> bool {
@@ -79,20 +100,18 @@ async fn get_catalog(
         .unwrap_or_else(|| chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).expect("epoch"));
     let limit = query.limit.unwrap_or(200).clamp(1, 1000);
 
-    let entries = mm_db::catalog_db::list_since(pool, since, limit).await?;
+    let (entries, next_since) =
+        export_page(mm_db::catalog_db::list_since(pool, since, limit).await?);
     let tombstones = mm_db::catalog_db::list_tombstones_since(pool, since, limit)
         .await?
         .into_iter()
+        .filter(|(_, kind, _)| exportable(kind))
         .map(|(origin_server, kind, resource_id)| TombstoneResponse {
             origin_server,
             kind,
             resource_id,
         })
         .collect();
-    let next_since = entries
-        .last()
-        .map(|e| e.updated_at)
-        .unwrap_or_else(chrono::Utc::now);
 
     Ok(Json(CatalogResponse {
         entries,
@@ -138,14 +157,14 @@ pub async fn pull_peer(state: &SharedState, peer: &str) -> Result<usize, MMError
 
     let mut applied = 0usize;
     for entry in &resp.entries {
-        if entry.origin_server != peer {
-            continue; // a peer may only speak for itself
+        if entry.origin_server != peer || !exportable(&entry.kind) {
+            continue; // a peer may only speak for itself; categories stay local
         }
         mm_db::catalog_db::upsert_entry(pool, entry).await?;
         applied += 1;
     }
     for t in &resp.tombstones {
-        if t.origin_server != peer {
+        if t.origin_server != peer || !exportable(&t.kind) {
             continue;
         }
         mm_db::catalog_db::tombstone(pool, &t.origin_server, &t.kind, &t.resource_id).await?;
@@ -254,4 +273,53 @@ pub fn routes(state: SharedState) -> Router {
         .route("/catalog", get(get_catalog))
         .route("/search", get(get_federation_search))
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk(kind: &str, at: i64) -> mm_db::models::CatalogueEntry {
+        mm_db::models::CatalogueEntry {
+            origin_server: "x".into(),
+            kind: kind.into(),
+            resource_id: kind.into(),
+            room_id: None,
+            host_user_id: None,
+            title: None,
+            category_slug: None,
+            tags: vec![],
+            language: None,
+            content_rating: "general".into(),
+            min_tier_level: None,
+            status: "available".into(),
+            thumbnail_hint: None,
+            viewer_count: 0,
+            provenance: "local".into(),
+            updated_at: chrono::DateTime::<chrono::Utc>::from_timestamp(at, 0).unwrap(),
+        }
+    }
+
+    #[test]
+    fn categories_are_not_exported() {
+        assert!(!exportable("category"));
+        assert!(exportable("room"));
+        assert!(exportable("live"));
+    }
+
+    #[test]
+    fn page_cursor_comes_from_the_unfiltered_page() {
+        let t = |s: i64| chrono::DateTime::<chrono::Utc>::from_timestamp(s, 0).unwrap();
+        let (kept, next) = export_page(vec![mk("category", 5), mk("category", 9)]);
+        assert!(kept.is_empty());
+        assert_eq!(next, t(9), "cursor must pass the filtered-out categories");
+
+        let (kept, next) = export_page(vec![mk("room", 5), mk("category", 9)]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(next, t(9));
+
+        let (kept, next) = export_page(vec![]);
+        assert!(kept.is_empty());
+        assert!(next > t(1), "an empty page falls back to now");
+    }
 }

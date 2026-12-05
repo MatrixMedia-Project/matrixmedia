@@ -1,0 +1,177 @@
+//! Search and categories answer on a server with payments off (SEARCH-4).
+//!
+//! `AppState.pg_pool` is `None` without monetization; the catalogue reads `signup_pool`.
+//! Needs a real Postgres: skips without `MM_DATABASE_URL`, fails loudly with `MM_REQUIRE_DB`.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use reqwest::StatusCode;
+use serde_json::Value;
+use sqlx::PgPool;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use mm_api::middleware::AuthConfig;
+use mm_api::settings_service::{BootOptions, SettingsService};
+use mm_api::state::{AppState, SharedState};
+use mm_core::cache::TokenCache;
+use mm_core::config::Config;
+use mm_core::config_handle::ConfigHandle;
+use mm_core::metrics::Metrics;
+use mm_db::test_support::require_or_try_pool;
+use mm_db::PgDatabase;
+use mm_matrix::appservice::AppserviceHandler;
+use mm_matrix::client::HomeserverClient;
+use mm_sfu::CircuitBreakerAdapter;
+use mm_sfu::livekit::LiveKitAdapter;
+
+#[path = "support/stub_homeserver.rs"]
+mod stub_homeserver;
+
+const JWT_KEY: &str = "jwt-key-0123456789abcdefghijklmnopqrstuvwxyzABCDEF";
+const ADMIN_TOKEN: &str = "admin-token-0123456789abcdef0123456789abcdef";
+/// Nothing listens on the discard port, so no outbound call reaches a real service.
+const DEAD: &str = "http://127.0.0.1:9";
+
+struct Server {
+    base: String,
+    pool: PgPool,
+}
+
+async fn start() -> Option<Server> {
+    let pool = require_or_try_pool().await?;
+    mm_db::run_pg_migrations(&pool).await.expect("migrations");
+    let database_url = std::env::var("MM_DATABASE_URL").expect("require_or_try_pool saw it");
+    let db = PgDatabase::new(&database_url).await.expect("database");
+
+    let (_stub_hs, hs_url) = stub_homeserver::spawn().await;
+    let mut config = Config::default();
+    config.matrix.homeserver_url = hs_url.clone();
+    config.sfu.livekit_url = Some(DEAD.into());
+    // The settings service imports its base config into the shared database, so boot it
+    // with the plain config the other AppState tests use.
+    let settings = SettingsService::boot(
+        db.pool().clone(),
+        config.clone(),
+        None,
+        BootOptions::for_tests(),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("settings boot");
+
+    assert!(!config.monetization.enabled, "payments must be off for this test");
+    let hs_client = HomeserverClient::new(hs_url, String::new(), "@bot:example.org".into());
+    let signup_pool = db.pool().clone();
+    let state: SharedState = Arc::new(AppState {
+        sfu: Box::new(CircuitBreakerAdapter::new(LiveKitAdapter::new(
+            DEAD.into(),
+            "key".into(),
+            "secret".into(),
+            None,
+        ))),
+        appservice_handler: AppserviceHandler::new(hs_client.clone()),
+        hs_client,
+        db: Box::new(db),
+        token_cache: TokenCache::default(),
+        config_handle: ConfigHandle::new(config),
+        settings,
+        metrics: Metrics::new(),
+        started_at: std::time::Instant::now(),
+        pg_pool: None,
+        stripe_client: None,
+        payment_registry: None,
+        lnurl_client: mm_payment::lnurl::LnurlPayClient::new(),
+        entitlement_service: None,
+        redis: None,
+        ad_engine: None,
+        switch_pool: None,
+        broadcast_servers: Arc::new(mm_api::broadcast_servers::SnapshotCell::new()),
+        ad_switches: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        signup_limiter: mm_api::rate_limit::LiveQuotaLimiter::new(5),
+        signup_avail_limiter: mm_api::rate_limit::SignupRateLimiter::new(60),
+        synapse_admin: Arc::new(mm_core::synapse_admin::SynapseAdminClient::new(
+            DEAD,
+            String::new(),
+        )),
+        signup_pool,
+        announcement_cache: Arc::new(moka::future::Cache::builder().max_capacity(1).build()),
+        feed_cache: Arc::new(moka::future::Cache::builder().max_capacity(10).build()),
+        feed_limiter: mm_api::rate_limit::SignupRateLimiter::new(1800),
+        moderation_report_limiter: mm_api::rate_limit::SignupRateLimiter::new(10),
+        permissions_cache: Arc::new(moka::future::Cache::builder().max_capacity(10).build()),
+        trending_engine: None,
+    });
+
+    let auth = AuthConfig {
+        jwt_signing_key: JWT_KEY.into(),
+        admin_token: ADMIN_TOKEN.into(),
+        hs_token: String::new(),
+        matrix_homeserver_url: String::new(),
+    };
+    let router = mm_api::client_router(state.clone()).layer(axum::Extension(auth));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    Some(Server {
+        base: format!("http://{addr}"),
+        pool,
+    })
+}
+
+fn bearer(user: &str) -> String {
+    mm_core::auth::issue_session_token(user, JWT_KEY).unwrap().0
+}
+
+async fn get(server: &Server, path: &str, who: &str) -> (StatusCode, Value) {
+    let resp = reqwest::Client::new()
+        .get(format!("{}/_mm/client/v1{path}", server.base))
+        .bearer_auth(bearer(who))
+        .send()
+        .await
+        .expect("request");
+    let status = resp.status();
+    (status, resp.json().await.unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn search_works_with_payments_off() {
+    let Some(server) = start().await else { return };
+    let tag = Uuid::new_v4().simple().to_string();
+    let title = format!("Payments Off Piano {tag}");
+    let id = format!("rec-{tag}");
+    let entry = mm_db::models::CatalogueEntry {
+        origin_server: Config::default().matrix.server_name.clone(),
+        kind: "vod".to_string(),
+        resource_id: id.clone(),
+        room_id: None,
+        host_user_id: Some(format!("@host_{tag}:s")),
+        title: Some(title.clone()),
+        category_slug: None,
+        tags: Vec::new(),
+        language: None,
+        content_rating: "general".to_string(),
+        min_tier_level: None,
+        status: "available".to_string(),
+        thumbnail_hint: None,
+        viewer_count: 0,
+        provenance: "local".to_string(),
+        updated_at: chrono::Utc::now(),
+    };
+    mm_db::catalog_db::upsert_entry(&server.pool, &entry).await.expect("seed");
+
+    let who = format!("@searcher_{tag}:s");
+    let (status, body) = get(&server, &format!("/discover/search?q={tag}"), &who).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["results"][0]["id"], id.as_str(), "{body}");
+    assert_eq!(body["results"][0]["title"], title.as_str(), "{body}");
+}
+
+#[tokio::test]
+async fn categories_work_with_payments_off() {
+    let Some(server) = start().await else { return };
+    let who = format!("@browser_{}:s", Uuid::new_v4().simple());
+    let (status, body) = get(&server, "/discover/categories", &who).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}

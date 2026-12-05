@@ -15,7 +15,7 @@ use std::sync::Arc;
 use mm_core::error::{ErrorCode, MMError};
 
 use crate::error::ApiError;
-use crate::guards::{pg_pool, require_monetization};
+use crate::guards::{catalogue_pool, pg_pool, require_monetization};
 use crate::middleware::AuthUser;
 use crate::state::SharedState;
 use mm_db::models::{ContentCategory, CreatorFollow, CreatorProfile};
@@ -129,7 +129,7 @@ pub async fn get_for_you(
 
     // Impression logging (R2): first-party only, spawned best-effort.
     {
-        let pool = pool.clone();
+        let pool = catalogue_pool(&state).clone();
         let user = auth.user_id.0.clone();
         let ids: Vec<String> = items.iter().map(|i| i.stream_id.clone()).collect();
         tokio::spawn(async move {
@@ -235,8 +235,6 @@ pub struct CategoryResponse {
 pub async fn list_categories(
     State(state): State<SharedState>,
 ) -> Result<Json<CategoriesResponse>, ApiError> {
-    require_monetization(&state)?;
-
     let categories: Vec<ContentCategory> = state.db.get_categories().await?;
 
     let response = categories
@@ -294,8 +292,7 @@ pub async fn get_category_page(
     Path(slug): Path<String>,
     Query(query): Query<CategoryPageQuery>,
 ) -> Result<Json<CategoryPageResponse>, ApiError> {
-    require_monetization(&state)?;
-    let pool = pg_pool(&state)?;
+    let pool = catalogue_pool(&state);
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
 
     let categories = state.db.get_categories().await?;
@@ -448,8 +445,7 @@ pub async fn search_catalogue(
     State(state): State<SharedState>,
     Query(query): Query<SearchQuery>,
 ) -> Result<Json<SearchResponse>, ApiError> {
-    require_monetization(&state)?;
-    let pool = pg_pool(&state)?;
+    let pool = catalogue_pool(&state);
     let q = query.q.trim().to_string();
     if q.is_empty() {
         return Ok(Json(SearchResponse {
@@ -644,7 +640,7 @@ pub async fn get_discovery_prefs(
     State(state): State<SharedState>,
 ) -> Result<Json<DiscoveryPrefsRequest>, ApiError> {
     require_monetization(&state)?;
-    let pool = pg_pool(&state)?;
+    let pool = catalogue_pool(&state);
     let personalisation =
         mm_db::catalog_db::get_personalisation(pool, auth.user_id.0.as_str()).await?;
     Ok(Json(DiscoveryPrefsRequest { personalisation }))
@@ -658,7 +654,7 @@ pub async fn set_discovery_prefs(
     Json(body): Json<DiscoveryPrefsRequest>,
 ) -> Result<Json<DiscoveryPrefsRequest>, ApiError> {
     require_monetization(&state)?;
-    let pool = pg_pool(&state)?;
+    let pool = catalogue_pool(&state);
     mm_db::catalog_db::set_personalisation(pool, auth.user_id.0.as_str(), body.personalisation)
         .await?;
     Ok(Json(body))

@@ -32,9 +32,7 @@ pub async fn upsert_vod_for_recording(
     title: Option<&str>,
     thumbnail_hint: Option<String>,
 ) {
-    let Some(pool) = state.pg_pool.as_ref() else {
-        return;
-    };
+    let pool = crate::guards::catalogue_pool(state);
     if !stream.discoverable || stream.e2ee_enabled {
         return;
     }
@@ -67,9 +65,7 @@ pub async fn upsert_vod_for_recording(
 
 /// Remove a stream's live catalogue entry (stream ended).
 pub async fn tombstone_live(state: &SharedState, stream: &Stream) {
-    let Some(pool) = state.pg_pool.as_ref() else {
-        return;
-    };
+    let pool = crate::guards::catalogue_pool(state);
     let origin = state.config().matrix.server_name.clone();
     if let Err(e) = catalog_db::tombstone(pool, &origin, "live", &stream.id).await {
         tracing::warn!(stream_id = %stream.id, error = %e, "catalogue live tombstone failed");

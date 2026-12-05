@@ -119,6 +119,10 @@ async fn search_finds_by_title_host_and_typo() {
     ensure_migrations(&pool).await;
     let origin = format!("search-{}.test", uuid::Uuid::new_v4().simple());
 
+    // Local live and vod rows show only while their room is a listed channel (C1).
+    catalog_db::upsert_entry(&pool, &catalog_db::room_entry(&origin, "!room:test", "Channel"))
+        .await
+        .expect("channel");
     let mut live = entry(&origin, "s1", "live");
     live.title = Some("Morning Piano Practice".to_string());
     live.host_user_id = Some(format!("@pianist:{origin}"));
@@ -131,7 +135,7 @@ async fn search_finds_by_title_host_and_typo() {
 
     // Exact-ish text finds the live entry first.
     let hits = catalog_db::search(
-        &pool, "piano", None, None, None, None, "@viewer:test", false, 10, 0,
+        &pool, &origin, "piano", None, None, None, None, "@viewer:test", false, 10, 0,
     )
     .await
     .expect("search piano");
@@ -140,7 +144,7 @@ async fn search_finds_by_title_host_and_typo() {
 
     // Mature appears only with explicit opt-in.
     let hits = catalog_db::search(
-        &pool, "piano", None, None, None, None, "@viewer:test", true, 10, 0,
+        &pool, &origin, "piano", None, None, None, None, "@viewer:test", true, 10, 0,
     )
     .await
     .expect("search piano mature");
@@ -148,7 +152,7 @@ async fn search_finds_by_title_host_and_typo() {
 
     // Two-character typo still finds the creator (trigram path).
     let hits = catalog_db::search(
-        &pool, "pianost", None, None, None, None, "@viewer:test", false, 10, 0,
+        &pool, &origin, "pianost", None, None, None, None, "@viewer:test", false, 10, 0,
     )
     .await
     .expect("search typo");
@@ -166,7 +170,7 @@ async fn search_finds_by_title_host_and_typo() {
     r.provenance = "feed".to_string();
     catalog_db::upsert_entry(&pool, &r).await.expect("remote upsert");
     let hits = catalog_db::search(
-        &pool, "piano", None, None, None, None, "@someone-else:test", false, 10, 0,
+        &pool, &origin, "piano", None, None, None, None, "@someone-else:test", false, 10, 0,
     )
     .await
     .expect("search remote");
@@ -178,7 +182,7 @@ async fn search_finds_by_title_host_and_typo() {
         .await
         .expect("remote tombstone");
     let hits = catalog_db::search(
-        &pool, "Remote Piano", None, None, None, None, "@someone-else:test", false, 10, 0,
+        &pool, &origin, "Remote Piano", None, None, None, None, "@someone-else:test", false, 10, 0,
     )
     .await
     .expect("search after tombstone");
@@ -197,7 +201,7 @@ async fn search_finds_by_title_host_and_typo() {
     .await
     .expect("block");
     let hits = catalog_db::search(
-        &pool, "piano", None, None, None, None, "@viewer:test", true, 10, 0,
+        &pool, &origin, "piano", None, None, None, None, "@viewer:test", true, 10, 0,
     )
     .await
     .expect("search blocked");
@@ -291,6 +295,7 @@ async fn upsert_clears_tombstone() {
     let epoch = chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).expect("epoch");
     let key = (origin.clone(), "vod".to_string(), "v1".to_string());
 
+    catalog_db::upsert_entry(&pool, &entry(&origin, "v1", "vod")).await.expect("seed");
     catalog_db::tombstone(&pool, &origin, "vod", "v1").await.expect("tombstone");
     assert!(catalog_db::list_tombstones_since(&pool, epoch, 100_000).await.expect("t1").contains(&key));
     assert!(catalog_db::upsert_entry_if_changed(&pool, &entry(&origin, "v1", "vod"))
@@ -399,7 +404,7 @@ async fn search_finds_category_by_name() {
 
     for kind in [None, Some("category")] {
         let hits = catalog_db::search(
-            &pool, &word, kind, None, None, None, "@viewer:test", false, 10, 0,
+            &pool, &origin, &word, kind, None, None, None, "@viewer:test", false, 10, 0,
         )
         .await
         .expect("search category");
@@ -417,12 +422,15 @@ async fn search_skips_suspended_hosts() {
     ensure_migrations(&pool).await;
     let origin = unique_origin("susgate");
     let sus = format!("@sus:{origin}");
+    catalog_db::upsert_entry(&pool, &catalog_db::room_entry(&origin, "!room:test", "Channel"))
+        .await
+        .expect("channel");
     let mut vod = entry(&origin, "r1", "vod");
     vod.title = Some("Zebracorn Tutorial".to_string());
     vod.host_user_id = Some(sus.clone());
     catalog_db::upsert_entry(&pool, &vod).await.expect("seed");
     let find = || {
-        catalog_db::search(&pool, "zebracorn", None, None, None, None, "@viewer:test", false, 10, 0)
+        catalog_db::search(&pool, &origin, "zebracorn", None, None, None, None, "@viewer:test", false, 10, 0)
     };
     assert_eq!(find().await.expect("before").len(), 1);
 
@@ -445,4 +453,25 @@ async fn search_skips_suspended_hosts() {
 
     sqlx::query("DELETE FROM mm_user_moderation WHERE user_id = $1").bind(&sus).execute(&pool).await.ok();
     sqlx::query("DELETE FROM mm_public_catalogue WHERE origin_server = $1").bind(&origin).execute(&pool).await.ok();
+}
+
+/// M9: tombstoning a key that has no row writes no tombstone (a stream that was never
+/// catalogued must not be exported as deleted, and the table must not grow for it).
+#[tokio::test]
+async fn tombstone_of_a_missing_row_writes_nothing() {
+    let _g = lock().lock().await;
+    let Some(pool) = try_pool().await else { return };
+    ensure_migrations(&pool).await;
+    let origin = unique_origin("notomb");
+    let epoch = chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).expect("epoch");
+
+    catalog_db::tombstone(&pool, &origin, "live", "never-catalogued").await.expect("tombstone");
+    let tombs = catalog_db::list_tombstones_since(&pool, epoch, 100_000).await.expect("tombs");
+    assert!(!tombs.iter().any(|t| t.0 == origin), "no row, no tombstone: {tombs:?}");
+
+    // A row that exists is still tombstoned.
+    catalog_db::upsert_entry(&pool, &entry(&origin, "s1", "live")).await.expect("seed");
+    catalog_db::tombstone(&pool, &origin, "live", "s1").await.expect("tombstone 2");
+    let tombs = catalog_db::list_tombstones_since(&pool, epoch, 100_000).await.expect("tombs 2");
+    assert_eq!(tombs.iter().filter(|t| t.0 == origin).count(), 1);
 }

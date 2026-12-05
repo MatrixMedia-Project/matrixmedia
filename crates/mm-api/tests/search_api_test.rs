@@ -33,6 +33,8 @@ const JWT_KEY: &str = "jwt-key-0123456789abcdefghijklmnopqrstuvwxyzABCDEF";
 const ADMIN_TOKEN: &str = "admin-token-0123456789abcdef0123456789abcdef";
 /// Nothing listens on the discard port, so no outbound call reaches a real service.
 const DEAD: &str = "http://127.0.0.1:9";
+/// The one peer allowed to call the federation endpoints.
+const PEER: &str = "peer.search-test.example";
 
 struct Server {
     base: String,
@@ -56,6 +58,9 @@ async fn start_with_search_limit(per_minute: u32) -> Option<Server> {
     config.matrix.homeserver_url = hs_url.clone();
     config.sfu.livekit_url = Some(DEAD.into());
     config.server.search_rate_limit_per_minute = per_minute;
+    // Moderation actions call the (stub) Synapse admin API; federation search answers PEER.
+    config.matrix.synapse_admin_token = "syn-admin-test".into();
+    config.federation.allow_list = vec![PEER.into()];
     // The settings service imports its base config into the shared database, so boot it
     // with the plain config the other AppState tests use.
     let settings = SettingsService::boot(
@@ -149,15 +154,21 @@ async fn get(server: &Server, path: &str, who: &str) -> (StatusCode, Value) {
 
 #[tokio::test]
 async fn search_works_with_payments_off() {
+    // A local vod shows only while its channel's room row exists: hold off the channel syncs.
+    let _serial = SYNC_LOCK.lock().await;
     let Some(server) = start().await else { return };
     let tag = Uuid::new_v4().simple().to_string();
     let title = format!("Payments Off Piano {tag}");
     let id = format!("rec-{tag}");
+    let origin = Config::default().matrix.server_name.clone();
+    let room = format!("!payoff_{tag}:test");
+    let channel = mm_db::catalog_db::room_entry(&origin, &room, "Payments off channel");
+    mm_db::catalog_db::upsert_entry(&server.pool, &channel).await.expect("channel");
     let entry = mm_db::models::CatalogueEntry {
-        origin_server: Config::default().matrix.server_name.clone(),
+        origin_server: origin,
         kind: "vod".to_string(),
         resource_id: id.clone(),
-        room_id: None,
+        room_id: Some(room),
         host_user_id: Some(format!("@host_{tag}:s")),
         title: Some(title.clone()),
         category_slug: None,
@@ -178,6 +189,13 @@ async fn search_works_with_payments_off() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["results"][0]["id"], id.as_str(), "{body}");
     assert_eq!(body["results"][0]["title"], title.as_str(), "{body}");
+    // Later test binaries (mm-db's catalogue tests search "piano" across every origin)
+    // share this database: leave nothing behind.
+    sqlx::query("DELETE FROM mm_public_catalogue WHERE resource_id LIKE $1")
+        .bind(format!("%{tag}%"))
+        .execute(&server.pool)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -215,12 +233,23 @@ async fn title_of(pool: &PgPool, user: &str) -> Option<String> {
     .unwrap()
 }
 
+/// A listed channel: the local `kind=room` row the channel sync writes for it.
+async fn seed_channel(pool: &PgPool, room: &str) {
+    let origin = Config::default().matrix.server_name.clone();
+    let entry = mm_db::catalog_db::room_entry(&origin, room, "A listed channel");
+    mm_db::catalog_db::upsert_entry_if_changed(pool, &entry).await.expect("channel row");
+}
+
 #[tokio::test]
 async fn ensure_creator_writes_once_and_refreshes_on_rename() {
+    let _serial = SYNC_LOCK.lock().await;
     // The profile row supplies the name, so no homeserver lookup happens.
     let Some(server) = start().await else { return };
     let origin = Config::default().matrix.server_name.clone();
-    let user = format!("@streamer_{}:s", Uuid::new_v4().simple());
+    let tag = Uuid::new_v4().simple().to_string();
+    let user = format!("@streamer_{tag}:s");
+    let room = format!("!streamer_{tag}:test");
+    seed_channel(&server.pool, &room).await;
     sqlx::query(
         "INSERT INTO mm_creator_profiles (user_id, display_name, platform_fee_pct) VALUES ($1, 'First Name', 0)",
     )
@@ -229,8 +258,8 @@ async fn ensure_creator_writes_once_and_refreshes_on_rename() {
     .await
     .expect("profile");
 
-    mm_api::catalogue::ensure_creator(&server.state, &user).await;
-    mm_api::catalogue::ensure_creator(&server.state, &user).await;
+    mm_api::catalogue::ensure_creator(&server.state, &user, &room).await;
+    mm_api::catalogue::ensure_creator(&server.state, &user, &room).await;
     let ids = mm_db::catalog_db::local_ids(&server.pool, &origin, "creator").await.unwrap();
     assert_eq!(ids.iter().filter(|i| **i == user).count(), 1);
     assert_eq!(title_of(&server.pool, &user).await.as_deref(), Some("First Name"));
@@ -240,7 +269,7 @@ async fn ensure_creator_writes_once_and_refreshes_on_rename() {
         .execute(&server.pool)
         .await
         .unwrap();
-    mm_api::catalogue::ensure_creator(&server.state, &user).await;
+    mm_api::catalogue::ensure_creator(&server.state, &user, &room).await;
     assert_eq!(title_of(&server.pool, &user).await.as_deref(), Some("Second Name"));
 }
 
@@ -455,6 +484,20 @@ struct ReconcileFixture {
     host: String,
     sus: String,
     r1: String,
+    /// The listed channel the fixture's recordings are in: Matrix id and `mm_rooms.id`.
+    room: String,
+    room_pk: i64,
+    /// The host's discoverable, ended stream (r1's stream).
+    s1: String,
+}
+
+/// Make the stub's room directory list exactly `rooms`, each with a public join rule.
+fn list_channels(server: &Server, rooms: &[&str]) {
+    let chunk: Vec<Value> = rooms
+        .iter()
+        .map(|r| serde_json::json!({ "room_id": r, "name": format!("Channel {r}"), "join_rule": "public" }))
+        .collect();
+    server.stub.answer_post("/publicRooms", StatusCode::OK, serde_json::json!({ "chunk": chunk }));
 }
 
 async fn insert_stream(
@@ -511,12 +554,18 @@ async fn reconcile_fixture(server: &Server) -> ReconcileFixture {
     let tag = Uuid::new_v4().simple().to_string();
     let host = format!("@host_{tag}:s");
     let sus = format!("@sus_{tag}:s");
+    let room_id = format!("!rec_{tag}:test");
     let room: i64 =
         sqlx::query_scalar("INSERT INTO mm_rooms (matrix_room_id) VALUES ($1) RETURNING id")
-            .bind(format!("!rec_{tag}:test"))
+            .bind(&room_id)
             .fetch_one(pool)
             .await
             .unwrap();
+    // The recordings' room is a listed public channel (C1): the directory lists it (the
+    // channel sync at the start of a full reconcile keeps its row), and its room row exists
+    // already for the scoped runs, which do not sync channels.
+    list_channels(server, &[&room_id]);
+    seed_channel(pool, &room_id).await;
     let (s1, s2, s3, s4) =
         (format!("s1_{tag}"), format!("s2_{tag}"), format!("s3_{tag}"), format!("s4_{tag}"));
     insert_stream(pool, &s1, room, &host, "ended", true, false).await;
@@ -562,7 +611,7 @@ async fn reconcile_fixture(server: &Server) -> ReconcileFixture {
     live.resource_id = s1.clone();
     live.status = "live".into();
     mm_db::catalog_db::upsert_entry_if_changed(pool, &live).await.unwrap();
-    ReconcileFixture { tag, host, sus, r1 }
+    ReconcileFixture { tag, host, sus, r1, room: room_id, room_pk: room, s1 }
 }
 
 async fn reconcile_cleanup(server: &Server, f: &ReconcileFixture) {
@@ -687,10 +736,14 @@ async fn backfill_dry_run_writes_nothing() {
     let Some(server) = start().await else { return };
     let origin = Config::default().matrix.server_name.clone();
     // Other test binaries share this database: count what is eligible before the fixture.
-    let baseline = mm_db::catalog_db::eligible_recordings(&server.pool, mm_db::catalog_db::RowFilter::All)
-        .await
-        .unwrap()
-        .len() as u64;
+    let baseline = mm_db::catalog_db::eligible_recordings(
+        &server.pool,
+        &origin,
+        mm_db::catalog_db::RowFilter::All,
+    )
+    .await
+    .unwrap()
+    .len() as u64;
     let f = reconcile_fixture(&server).await;
     let auth = AuthConfig {
         jwt_signing_key: JWT_KEY.into(),
@@ -728,9 +781,12 @@ async fn failed_name_lookup_keeps_stored_creator_title() {
     let origin = Config::default().matrix.server_name.clone();
     let tag = Uuid::new_v4().simple().to_string();
     let user = format!("@keeper_{tag}:s");
+    // The host's stream is in a listed channel, so the lookup is what is tested.
+    let channel = format!("!keep_{tag}:test");
+    seed_channel(&server.pool, &channel).await;
     let room: i64 =
         sqlx::query_scalar("INSERT INTO mm_rooms (matrix_room_id) VALUES ($1) RETURNING id")
-            .bind(format!("!keep_{tag}:test"))
+            .bind(&channel)
             .fetch_one(&server.pool)
             .await
             .unwrap();
@@ -752,8 +808,8 @@ async fn failed_name_lookup_keeps_stored_creator_title() {
 
     // ensure_creator with a failing lookup writes nothing either.
     let other = format!("@fresh_{tag}:s");
-    mm_api::catalogue::ensure_creator(&server.state, &other).await;
-    mm_api::catalogue::ensure_creator(&server.state, &user).await;
+    mm_api::catalogue::ensure_creator(&server.state, &other, &channel).await;
+    mm_api::catalogue::ensure_creator(&server.state, &user, &channel).await;
     let ids = mm_db::catalog_db::local_ids(&server.pool, &origin, "creator").await.unwrap();
     assert!(!ids.contains(&other), "no row written on a failed lookup");
     assert_eq!(title_of(&server.pool, &user).await.as_deref(), Some("Kept Name"));
@@ -871,4 +927,481 @@ async fn moderation_suspend_removes_creator_rows() {
     );
     assert!(has_creator().await, "creator row is back");
     reconcile_cleanup(&server, &f).await;
+}
+
+// ---- final-review fix wave ------------------------------------------------
+
+/// The admin router on its own port; returns its `/_mm/admin/v1` base URL.
+async fn spawn_admin(server: &Server) -> String {
+    let auth = AuthConfig {
+        jwt_signing_key: JWT_KEY.into(),
+        admin_token: ADMIN_TOKEN.into(),
+        hs_token: String::new(),
+        matrix_homeserver_url: String::new(),
+    };
+    let router = mm_api::admin_router(server.state.clone()).layer(axum::Extension(auth));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    format!("http://{addr}/_mm/admin/v1")
+}
+
+/// Ids of the search results for `q`, as `who` sees them.
+async fn search_ids(server: &Server, q: &str, who: &str) -> std::collections::HashSet<String> {
+    let (status, body) = get(server, &format!("/discover/search?q={q}&limit=50"), who).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["results"]
+        .as_array()
+        .expect("results")
+        .iter()
+        .map(|r| r["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+async fn load_stream(pool: &PgPool, id: &str) -> mm_db::models::Stream {
+    let row = sqlx::query("SELECT * FROM mm_streams WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("stream row");
+    mm_db::models::Stream::from_pg_row(&row).expect("stream")
+}
+
+async fn insert_mm_room(pool: &PgPool, room: &str) -> i64 {
+    sqlx::query_scalar("INSERT INTO mm_rooms (matrix_room_id) VALUES ($1) RETURNING id")
+        .bind(room)
+        .fetch_one(pool)
+        .await
+        .expect("mm_rooms row")
+}
+
+/// A local catalogue row of `kind` (live or vod) for the tests to seed directly.
+fn local_row(
+    kind: &str,
+    id: &str,
+    room: Option<&str>,
+    host: &str,
+    title: &str,
+) -> mm_db::models::CatalogueEntry {
+    let origin = Config::default().matrix.server_name.clone();
+    mm_db::models::CatalogueEntry {
+        kind: kind.into(),
+        resource_id: id.into(),
+        room_id: room.map(str::to_string),
+        host_user_id: Some(host.into()),
+        title: Some(title.into()),
+        category_slug: None,
+        status: if kind == "live" { "live" } else { "available" }.into(),
+        ..mm_db::catalog_db::category_entry(&origin, "unused", "unused")
+    }
+}
+
+/// C1: a discoverable, non-E2EE stream's recording is catalogued only when its room is a
+/// listed public channel. An encrypted room, an invite-only room and a room that left the
+/// directory give no vod row, and their profile-less hosts no creator row — the startup
+/// back-fill (`reconcile(All)`) included.
+#[tokio::test]
+async fn reconcile_catalogues_only_recordings_in_listed_channels() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let origin = Config::default().matrix.server_name.clone();
+    let f = reconcile_fixture(&server).await;
+    let pool = &server.pool;
+    let enc = format!("!enc_{}:test", f.tag);
+    let inv = format!("!inv_{}:test", f.tag);
+    let gone = format!("!gone_{}:test", f.tag);
+    server.stub.answer_post(
+        "/publicRooms",
+        StatusCode::OK,
+        serde_json::json!({ "chunk": [
+            { "room_id": f.room, "name": "Rec", "join_rule": "public" },
+            { "room_id": enc, "name": "Encrypted", "join_rule": "public" },
+            { "room_id": inv, "name": "Invite only", "join_rule": "invite" },
+        ]}),
+    );
+    server.stub.answer_get(
+        &format!("{enc}/state/m.room.encryption/"),
+        StatusCode::OK,
+        serde_json::json!({ "algorithm": "m.megolm.v1.aes-sha2" }),
+    );
+    // `gone` was a channel once: its stale room row must not let its recording through (the
+    // channel sync runs before the eligibility reads).
+    seed_channel(pool, &gone).await;
+    let mut private_hosts = Vec::new();
+    let mut private_recs = Vec::new();
+    for (i, room) in [&enc, &inv, &gone].into_iter().enumerate() {
+        let pk = insert_mm_room(pool, room).await;
+        let host = format!("@private{i}_{}:s", f.tag);
+        let stream = format!("sp{i}_{}", f.tag);
+        let rec = format!("rp{i}_{}", f.tag);
+        insert_stream(pool, &stream, pk, &host, "ended", true, false).await;
+        insert_recording(pool, &rec, &stream, pk, &host, "ready", false).await;
+        private_hosts.push(host);
+        private_recs.push(rec);
+    }
+
+    let report =
+        mm_api::catalogue::reconcile(&server.state, mm_api::catalogue::ReconcileScope::All, false)
+            .await
+            .unwrap();
+    let only_r1 = std::collections::HashSet::from([f.r1.clone()]);
+    assert_eq!(local_vods(pool, &origin, &f.tag).await, only_r1, "{report:?}");
+    let creators = mm_db::catalog_db::local_ids(pool, &origin, "creator").await.unwrap();
+    assert!(creators.contains(&f.host), "{report:?}");
+    for host in &private_hosts {
+        assert!(!creators.contains(host), "{host} has no stream in a listed channel");
+    }
+    assert!(
+        !mm_db::catalog_db::local_ids(pool, &origin, "room").await.unwrap().contains(&gone),
+        "the stale channel row is gone"
+    );
+    // A scoped run reads the same gate.
+    for rec in &private_recs {
+        mm_api::catalogue::reconcile(
+            &server.state,
+            mm_api::catalogue::ReconcileScope::Recording(rec.clone()),
+            false,
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(local_vods(pool, &origin, &f.tag).await, only_r1);
+    reconcile_cleanup(&server, &f).await;
+}
+
+/// C1, I2, M7: the stream-start hook writes a live row (and the host's creator row) only for
+/// a stream in a listed channel whose host is not suspended. A room that is not a channel
+/// (encrypted, invite-only, unlisted) or has MatrixMedia off gets nothing.
+#[tokio::test]
+async fn live_hook_catalogues_only_streams_in_listed_channels() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let origin = Config::default().matrix.server_name.clone();
+    let pool = &server.pool;
+    let tag = Uuid::new_v4().simple().to_string();
+    let channel = format!("!chan_{tag}:test");
+    let private = format!("!priv_{tag}:test");
+    let off = format!("!mmoff_{tag}:test");
+    seed_channel(pool, &channel).await;
+    sqlx::query(
+        "INSERT INTO mm_room_config (matrix_room_id, mm_enabled, updated_by) VALUES ($1, false, 'test')",
+    )
+    .bind(&off)
+    .execute(pool)
+    .await
+    .unwrap();
+    let channel_pk = insert_mm_room(pool, &channel).await;
+    let private_pk = insert_mm_room(pool, &private).await;
+    let off_pk = insert_mm_room(pool, &off).await;
+    // (case, matrix room, host, stream)
+    let cases: Vec<(&str, String, String, String)> = [
+        ("ok", &channel, channel_pk),
+        ("priv", &private, private_pk),
+        ("off", &off, off_pk),
+        ("sus", &channel, channel_pk),
+    ]
+    .into_iter()
+    .map(|(name, room, _)| {
+        (name, room.clone(), format!("@live{name}_{tag}:s"), format!("sl{name}_{tag}"))
+    })
+    .collect();
+    for ((_, _, host, stream), pk) in cases.iter().zip([channel_pk, private_pk, off_pk, channel_pk]) {
+        insert_stream(pool, stream, pk, host, "active", true, false).await;
+    }
+    set_suspended(pool, &cases[3].2, true).await;
+
+    for (_, room, _, stream) in &cases {
+        let stream = load_stream(pool, stream).await;
+        mm_api::catalogue::on_stream_started(&server.state, &stream, room).await;
+    }
+
+    let live = tagged(mm_db::catalog_db::local_ids(pool, &origin, "live").await.unwrap(), &tag);
+    assert_eq!(live, std::collections::HashSet::from([cases[0].3.clone()]));
+    let creators = mm_db::catalog_db::local_ids(pool, &origin, "creator").await.unwrap();
+    assert!(creators.contains(&cases[0].2), "the channel's host gets a creator row");
+    for (name, _, host, _) in &cases[1..] {
+        assert!(!creators.contains(host), "{name}: no creator row");
+    }
+    // ensure_creator on its own applies the same gate.
+    mm_api::catalogue::ensure_creator(&server.state, &cases[1].2, &private).await;
+    mm_api::catalogue::ensure_creator(&server.state, &cases[3].2, &channel).await;
+    let creators = mm_db::catalog_db::local_ids(pool, &origin, "creator").await.unwrap();
+    assert!(!creators.contains(&cases[1].2) && !creators.contains(&cases[3].2));
+
+    for q in [
+        "DELETE FROM mm_streams WHERE id LIKE $1",
+        "DELETE FROM mm_rooms WHERE matrix_room_id LIKE $1",
+        "DELETE FROM mm_room_config WHERE matrix_room_id LIKE $1",
+        "DELETE FROM mm_user_moderation WHERE user_id LIKE $1",
+        "DELETE FROM mm_public_catalogue WHERE resource_id LIKE $1",
+    ] {
+        sqlx::query(q).bind(format!("%{tag}%")).execute(pool).await.unwrap();
+    }
+}
+
+/// C1: search shows a local live or vod row only while its room is a listed channel; a
+/// peer's rows are not gated by our channels.
+#[tokio::test]
+async fn search_shows_local_rows_only_while_their_channel_is_listed() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let pool = &server.pool;
+    let tag = Uuid::new_v4().simple().to_string();
+    let room = format!("!gate_{tag}:test");
+    let host = format!("@gatehost_{tag}:s");
+    let vod = local_row("vod", &format!("vod-{tag}"), Some(&room), &host, "Gate vod");
+    let live = local_row("live", &format!("live-{tag}"), Some(&room), &host, "Gate live");
+    let peer_room = format!("!p_{tag}:peer");
+    let mut peer = local_row("vod", &format!("peervod-{tag}"), Some(&peer_room), &host, "Peer");
+    peer.origin_server = PEER.into();
+    peer.provenance = "feed".into();
+    for e in [&vod, &live, &peer] {
+        mm_db::catalog_db::upsert_entry(pool, e).await.unwrap();
+    }
+    let who = format!("@viewer_{tag}:s");
+
+    let ids = search_ids(&server, &tag, &who).await;
+    assert!(!ids.contains(&vod.resource_id) && !ids.contains(&live.resource_id), "{ids:?}");
+    assert!(ids.contains(&peer.resource_id), "peer rows are not gated: {ids:?}");
+
+    seed_channel(pool, &room).await;
+    let ids = search_ids(&server, &tag, &who).await;
+    assert!(ids.contains(&vod.resource_id) && ids.contains(&live.resource_id), "{ids:?}");
+
+    sqlx::query("DELETE FROM mm_public_catalogue WHERE resource_id LIKE $1")
+        .bind(format!("%{tag}%"))
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// C2: a deactivated user stays out of search: the action flags the user like a
+/// suspension, so the next full reconcile does not bring their recordings or creator row
+/// back. Driven through `POST /moderation/actions`.
+#[tokio::test]
+async fn deactivated_user_stays_out_after_reconcile() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let origin = Config::default().matrix.server_name.clone();
+    let f = reconcile_fixture(&server).await;
+    let all = || {
+        mm_api::catalogue::reconcile(&server.state, mm_api::catalogue::ReconcileScope::All, false)
+    };
+    all().await.unwrap();
+    let has_creator = || async {
+        mm_db::catalog_db::local_ids(&server.pool, &origin, "creator")
+            .await
+            .unwrap()
+            .contains(&f.host)
+    };
+    assert!(local_vods(&server.pool, &origin, &f.tag).await.contains(&f.r1));
+    assert!(has_creator().await);
+
+    let admin = spawn_admin(&server).await;
+    let resp = reqwest::Client::new()
+        .post(format!("{admin}/moderation/actions"))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&serde_json::json!({
+            "action_type": "deactivate_user",
+            "target_type": "user",
+            "target_id": f.host,
+            "reason": "test deactivation",
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = resp.status();
+    assert_eq!(status, StatusCode::OK, "{}", resp.text().await.unwrap_or_default());
+    assert!(
+        server.stub.recorded().iter().any(|r| r.path.contains("/_synapse/admin/v1/deactivate/")),
+        "Synapse deactivation called"
+    );
+    assert!(!local_vods(&server.pool, &origin, &f.tag).await.contains(&f.r1));
+    assert!(!has_creator().await);
+
+    all().await.unwrap();
+    assert!(
+        !local_vods(&server.pool, &origin, &f.tag).await.contains(&f.r1),
+        "reconcile must not bring a deactivated user's recording back"
+    );
+    assert!(!has_creator().await, "nor their creator row");
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mm_moderation_actions
+         WHERE action_type = 'deactivate_user' AND target_id = $1",
+    )
+    .bind(&f.host)
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
+    assert_eq!(audited, 1, "the action is in the audit log");
+    reconcile_cleanup(&server, &f).await;
+}
+
+/// I1: the host's own delete and the admin delete remove the recording's vod row.
+#[tokio::test]
+async fn deleting_a_recording_removes_its_vod_row() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let origin = Config::default().matrix.server_name.clone();
+    let f = reconcile_fixture(&server).await;
+    let r8 = format!("r8_{}", f.tag);
+    insert_recording(&server.pool, &r8, &f.s1, f.room_pk, &f.host, "ready", false).await;
+    mm_api::catalogue::reconcile(&server.state, mm_api::catalogue::ReconcileScope::All, false)
+        .await
+        .unwrap();
+    let vods = local_vods(&server.pool, &origin, &f.tag).await;
+    assert!(vods.contains(&f.r1) && vods.contains(&r8), "{vods:?}");
+
+    let resp = reqwest::Client::new()
+        .delete(format!("{}/_mm/client/v1/recordings/{}", server.base, f.r1))
+        .bearer_auth(bearer(&f.host))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(!local_vods(&server.pool, &origin, &f.tag).await.contains(&f.r1), "host delete");
+    assert!(tombstone_exists(&server.pool, &origin, "vod", &f.r1).await);
+
+    let admin = spawn_admin(&server).await;
+    let resp = reqwest::Client::new()
+        .delete(format!("{admin}/recordings/{r8}"))
+        .bearer_auth(ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(!local_vods(&server.pool, &origin, &f.tag).await.contains(&r8), "admin delete");
+    reconcile_cleanup(&server, &f).await;
+}
+
+/// I1: search never returns a local vod whose recording is hidden or no longer ready, even
+/// while its catalogue row is still there.
+#[tokio::test]
+async fn search_hides_a_vod_whose_recording_is_hidden_or_deleted() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let origin = Config::default().matrix.server_name.clone();
+    let f = reconcile_fixture(&server).await;
+    mm_api::catalogue::reconcile(&server.state, mm_api::catalogue::ReconcileScope::All, false)
+        .await
+        .unwrap();
+    let who = format!("@viewer_{}:s", f.tag);
+    assert!(search_ids(&server, &f.tag, &who).await.contains(&f.r1));
+
+    set_hidden(&server.pool, &f.r1, true).await;
+    assert!(local_vods(&server.pool, &origin, &f.tag).await.contains(&f.r1), "row still there");
+    assert!(!search_ids(&server, &f.tag, &who).await.contains(&f.r1), "hidden recording");
+
+    set_hidden(&server.pool, &f.r1, false).await;
+    assert!(search_ids(&server, &f.tag, &who).await.contains(&f.r1));
+    sqlx::query("UPDATE mm_recordings SET status = 'deleted' WHERE id = $1")
+        .bind(&f.r1)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    assert!(!search_ids(&server, &f.tag, &who).await.contains(&f.r1), "deleted recording");
+    reconcile_cleanup(&server, &f).await;
+}
+
+/// I3: a category page needs a signed-in user and lists only catalogued items, live first;
+/// a stream that is not in the catalogue never shows.
+#[tokio::test]
+async fn category_page_lists_only_catalogued_items_to_signed_in_users() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let pool = &server.pool;
+    let tag = Uuid::new_v4().simple().to_string();
+    let slug = format!("catpage-{tag}");
+    insert_category(pool, &format!("Cat page {tag}"), Some(&slug)).await;
+    let category_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM mm_content_categories WHERE slug = $1")
+            .bind(&slug)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let channel = format!("!catpage_{tag}:test");
+    seed_channel(pool, &channel).await;
+    let host = format!("@cathost_{tag}:s");
+    let mut live = local_row("live", &format!("live-{tag}"), Some(&channel), &host, "Cat live");
+    live.category_slug = Some(slug.clone());
+    let mut vod = local_row("vod", &format!("vod-{tag}"), Some(&channel), &host, "Cat vod");
+    vod.category_slug = Some(slug.clone());
+    for e in [&vod, &live] {
+        mm_db::catalog_db::upsert_entry(pool, e).await.unwrap();
+    }
+    // An active stream in the category that is not catalogued (a private room).
+    let private = insert_mm_room(pool, &format!("!catpriv_{tag}:test")).await;
+    let uncatalogued = format!("scat_{tag}");
+    insert_stream(pool, &uncatalogued, private, &host, "active", true, false).await;
+    sqlx::query("UPDATE mm_streams SET category_id = $2 WHERE id = $1")
+        .bind(&uncatalogued)
+        .bind(category_id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    let who = format!("@viewer_{tag}:s");
+    let (status, body) = get(&server, &format!("/discover/categories/{slug}"), &who).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["category"]["slug"], slug.as_str(), "{body}");
+    let items = body["items"].as_array().expect("items");
+    let ids: Vec<&str> = items.iter().map(|i| i["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec![live.resource_id.as_str(), vod.resource_id.as_str()], "{body}");
+    assert_eq!(items[0]["kind"], "live");
+    assert_eq!(items[0]["live"], true);
+    assert_eq!(items[0]["stream_id"], live.resource_id.as_str());
+    assert_eq!(items[0]["host_user_id"], host.as_str());
+    assert_eq!(items[1]["kind"], "vod");
+    assert_eq!(items[1]["live"], false);
+
+    let anon = reqwest::Client::new()
+        .get(format!("{}/_mm/client/v1/discover/categories/{slug}", server.base))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        matches!(anon.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
+        "anonymous request: {}",
+        anon.status()
+    );
+
+    for q in [
+        "DELETE FROM mm_streams WHERE id LIKE $1",
+        "DELETE FROM mm_rooms WHERE matrix_room_id LIKE $1",
+        "DELETE FROM mm_public_catalogue WHERE resource_id LIKE $1",
+        "DELETE FROM mm_content_categories WHERE slug LIKE $1",
+    ] {
+        sqlx::query(q).bind(format!("%{tag}%")).execute(pool).await.unwrap();
+    }
+}
+
+/// M5: federation search never hands a peer a category (categories are local-only).
+#[tokio::test]
+async fn federation_search_never_returns_categories() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let origin = Config::default().matrix.server_name.clone();
+    let word = format!("zzfedcat{}", Uuid::new_v4().simple());
+    let category = mm_db::catalog_db::category_entry(&origin, &word, &word);
+    let creator = mm_db::catalog_db::creator_entry(&origin, &format!("@{word}:s"), &word);
+    for e in [&category, &creator] {
+        mm_db::catalog_db::upsert_entry(&server.pool, e).await.unwrap();
+    }
+    let resp = reqwest::Client::new()
+        .get(format!("{}/_mm/federation/v1/search?q={word}", server.base))
+        .header("x-mm-origin-server", PEER)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    let kinds: Vec<&str> =
+        body.as_array().expect("array").iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    assert!(kinds.contains(&"creator"), "{body}");
+    assert!(!kinds.contains(&"category"), "{body}");
+    sqlx::query("DELETE FROM mm_public_catalogue WHERE resource_id LIKE $1")
+        .bind(format!("%{word}%"))
+        .execute(&server.pool)
+        .await
+        .unwrap();
 }

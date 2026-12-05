@@ -567,10 +567,19 @@ async fn announce_ready_recordings(
         // New-video follow fan-out (V065): same content into qualifying
         // followers' personal rooms. Best-effort like the emit above.
         crate::follow_rooms::notify_new_video(&ctx.marker, stream, &content).await;
-        // Public catalogue (V070, C1): VOD entry for this recording.
+        // Public catalogue (V070, C1): VOD entry for this recording, only when the
+        // stream's room is a listed channel (its `kind=room` row exists; a failed
+        // lookup writes nothing).
         if let Some(pool) = ctx.catalogue_pool
             && stream.discoverable
             && !stream.e2ee_enabled
+            && room_listed_for_vod(
+                pool,
+                &ctx.marker.matrix.server_name,
+                matrix_room_id,
+                &rec_id,
+            )
+            .await
         {
             let category_slug = match stream.category_id {
                 Some(cid) => ctx.marker.db.get_categories().await.ok().and_then(|cats| {
@@ -591,6 +600,37 @@ async fn announce_ready_recordings(
                 tracing::warn!(stream_id = %stream.id, recording_id = %rec_id, error = %e,
                     "catalogue vod upsert failed");
             }
+        }
+    }
+}
+
+/// Is `matrix_room_id` a listed channel of `origin` (so its recordings may be
+/// catalogued)? Fails closed: a lookup error is logged and counts as "no".
+async fn room_listed_for_vod(
+    pool: &sqlx::PgPool,
+    origin: &str,
+    matrix_room_id: &str,
+    recording_id: &str,
+) -> bool {
+    match mm_db::catalog_db::local_room_listed(pool, origin, matrix_room_id).await {
+        Ok(listed) => {
+            if !listed {
+                tracing::debug!(
+                    recording_id,
+                    room_id = matrix_room_id,
+                    "catalogue: room is not a listed channel, no vod row"
+                );
+            }
+            listed
+        }
+        Err(e) => {
+            tracing::warn!(
+                recording_id,
+                room_id = matrix_room_id,
+                error = %e,
+                "catalogue: channel lookup failed, no vod row"
+            );
+            false
         }
     }
 }

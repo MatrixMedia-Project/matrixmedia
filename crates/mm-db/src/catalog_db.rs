@@ -3,7 +3,10 @@
 //! Free functions over a PgPool, following the `ingest_db` pattern.
 //! Only public, discoverable resources are ever written here; writers
 //! are responsible for that gate (`live_entry_for_stream` enforces the
-//! stream-side half: not discoverable or E2EE-on means no entry).
+//! stream-side half: not discoverable or E2EE-on means no entry; the
+//! room-side half is `local_room_listed`: only a listed channel's streams,
+//! recordings and hosts are catalogued). `search` re-applies the room and
+//! recording gates at query time.
 
 use chrono::{DateTime, Utc};
 use mm_core::error::MMError;
@@ -279,9 +282,12 @@ pub struct EligibleRecording {
 }
 
 /// Ready, visible recordings of discoverable, non-E2EE streams whose host is
-/// not suspended.
+/// not suspended, in a room that is a listed channel of `origin` (its local
+/// `kind=room` row exists: public directory, public join rule, not encrypted,
+/// MatrixMedia on).
 pub async fn eligible_recordings(
     pool: &PgPool,
+    origin: &str,
     filter: RowFilter<'_>,
 ) -> Result<Vec<EligibleRecording>, MMError> {
     use sqlx::Row;
@@ -300,11 +306,15 @@ pub async fn eligible_recordings(
                            WHERE u.user_id = s.host_user_id AND u.suspended)
            AND NOT EXISTS (SELECT 1 FROM mm_room_config c
                            WHERE c.matrix_room_id = m.matrix_room_id AND NOT c.mm_enabled)
+           AND EXISTS (SELECT 1 FROM mm_public_catalogue ch
+                       WHERE ch.origin_server = $3 AND ch.kind = 'room'
+                         AND ch.resource_id = m.matrix_room_id)
            AND ($1::text IS NULL OR s.host_user_id = $1)
            AND ($2::text IS NULL OR r.id = $2)",
     )
     .bind(user)
     .bind(rec)
+    .bind(origin)
     .fetch_all(pool)
     .await
     .map_err(db_err)?;
@@ -322,10 +332,12 @@ pub async fn eligible_recordings(
 }
 
 /// `(user_id, profile display name)` of every user who may have a creator row:
-/// creator profiles plus hosts of a discoverable, non-E2EE stream, minus
-/// suspended users. A `Recording` filter names no creator.
+/// creator profiles plus hosts of a discoverable, non-E2EE stream in a listed
+/// channel of `origin` (see `eligible_recordings`), minus suspended users. A
+/// `Recording` filter names no creator.
 pub async fn eligible_creators(
     pool: &PgPool,
+    origin: &str,
     filter: RowFilter<'_>,
 ) -> Result<Vec<(String, Option<String>)>, MMError> {
     let user = match filter {
@@ -341,13 +353,17 @@ pub async fn eligible_creators(
                JOIN mm_rooms m ON m.id = s.room_id
                WHERE s.discoverable AND NOT s.e2ee_enabled
                  AND NOT EXISTS (SELECT 1 FROM mm_room_config c
-                                 WHERE c.matrix_room_id = m.matrix_room_id AND NOT c.mm_enabled)) u
+                                 WHERE c.matrix_room_id = m.matrix_room_id AND NOT c.mm_enabled)
+                 AND EXISTS (SELECT 1 FROM mm_public_catalogue ch
+                             WHERE ch.origin_server = $2 AND ch.kind = 'room'
+                               AND ch.resource_id = m.matrix_room_id)) u
          LEFT JOIN mm_creator_profiles p ON p.user_id = u.user_id
          WHERE NOT EXISTS (SELECT 1 FROM mm_user_moderation m
                            WHERE m.user_id = u.user_id AND m.suspended)
            AND ($1::text IS NULL OR u.user_id = $1)",
     )
     .bind(user)
+    .bind(origin)
     .fetch_all(pool)
     .await
     .map_err(db_err)
@@ -424,6 +440,26 @@ pub async fn mm_disabled_room_ids(
     Ok(rows.into_iter().map(|r| r.0).collect())
 }
 
+/// Is `matrix_room_id` a listed channel of `origin`, i.e. does its local
+/// `kind=room` row exist? Channel sync writes that row only for rooms in the
+/// public directory with a public join rule, not encrypted, MatrixMedia on;
+/// live, vod and stream-host creator rows are written only for such rooms.
+pub async fn local_room_listed(
+    pool: &PgPool,
+    origin: &str,
+    matrix_room_id: &str,
+) -> Result<bool, MMError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM mm_public_catalogue
+                        WHERE origin_server = $1 AND kind = 'room' AND resource_id = $2)",
+    )
+    .bind(origin)
+    .bind(matrix_room_id)
+    .fetch_one(pool)
+    .await
+    .map_err(db_err)
+}
+
 /// Tombstone every row of `origin` hosted by `user_id`, plus the user's
 /// creator row. Each goes through `tombstone` so peers learn of it.
 /// Returns the number of rows tombstoned.
@@ -447,14 +483,16 @@ pub async fn tombstone_host(pool: &PgPool, origin: &str, user_id: &str) -> Resul
 }
 
 /// Remove an entry (stream ended, hidden, suspended, unlisted) and
-/// record a tombstone so catalogue-sync peers learn of the deletion.
+/// record a tombstone so catalogue-sync peers learn of the deletion. A key
+/// with no row writes no tombstone: an item that was never catalogued (an
+/// unlisted or E2EE stream ending) is not exported as deleted.
 pub async fn tombstone(
     pool: &PgPool,
     origin_server: &str,
     kind: &str,
     resource_id: &str,
 ) -> Result<(), MMError> {
-    sqlx::query(
+    let deleted = sqlx::query(
         "DELETE FROM mm_public_catalogue
          WHERE origin_server = $1 AND kind = $2 AND resource_id = $3",
     )
@@ -464,6 +502,9 @@ pub async fn tombstone(
     .execute(pool)
     .await
     .map_err(db_err)?;
+    if deleted.rows_affected() == 0 {
+        return Ok(());
+    }
     sqlx::query(
         "INSERT INTO mm_catalogue_tombstones (origin_server, kind, resource_id)
          VALUES ($1, $2, $3)
@@ -556,9 +597,16 @@ pub async fn list_since(
 /// creators who blocked the requester, and creators the requester (as
 /// a creator) blocked, never appear. Mature rows are excluded unless
 /// `include_mature`.
+///
+/// `local_origin` is this server's name. Its live and vod rows appear only
+/// while their room is a listed channel (the room's `kind=room` row exists),
+/// and its vod rows never while the recording is hidden or not `ready`:
+/// query-time gates on top of the writers' own. An empty `query` matches
+/// every row the filters and gates let through (category pages browse so).
 #[allow(clippy::too_many_arguments)]
 pub async fn search(
     pool: &PgPool,
+    local_origin: &str,
     query: &str,
     kind: Option<&str>,
     category_slug: Option<&str>,
@@ -590,10 +638,30 @@ pub async fn search(
                SELECT 1 FROM mm_user_moderation u
                WHERE u.user_id = host_user_id AND u.suspended
            )
+           -- Our live and vod rows only while their room is a listed channel.
+           AND NOT (
+               origin_server = $10 AND kind IN ('live', 'vod')
+               AND NOT EXISTS (
+                   SELECT 1 FROM mm_public_catalogue rc
+                   WHERE rc.origin_server = $10 AND rc.kind = 'room'
+                     AND rc.resource_id = mm_public_catalogue.room_id
+               )
+           )
+           -- Our vod rows never while the recording is hidden or not ready
+           -- (deleted), even before a writer's tombstone lands.
+           AND NOT (
+               kind = 'vod' AND origin_server = $10
+               AND EXISTS (
+                   SELECT 1 FROM mm_recordings r
+                   WHERE r.id = mm_public_catalogue.resource_id
+                     AND (r.hidden OR r.status <> 'ready')
+               )
+           )
            AND (
-               host_user_id = $1
+               $1 = ''
+               OR host_user_id = $1
                OR room_id = $1
-               OR search_tsv @@ websearch_to_tsquery('simple', $1)
+               OR search_tsv @@ websearch_to_tsquery('simple', NULLIF($1, ''))
                OR title ILIKE '%' || $1 || '%'
                OR host_user_id ILIKE '%' || $1 || '%'
                OR similarity(coalesce(title, ''), $1) > 0.15
@@ -611,7 +679,7 @@ pub async fn search(
          ORDER BY
            (host_user_id = $1) DESC,
            (kind = 'live') DESC,
-           ts_rank(search_tsv, websearch_to_tsquery('simple', $1)) DESC,
+           ts_rank(search_tsv, websearch_to_tsquery('simple', NULLIF($1, ''))) DESC,
            GREATEST(similarity(coalesce(title, ''), $1),
                     similarity(coalesce(host_user_id, ''), $1)) DESC,
            updated_at DESC
@@ -626,6 +694,7 @@ pub async fn search(
     .bind(include_mature)
     .bind(limit)
     .bind(offset)
+    .bind(local_origin)
     .fetch_all(pool)
     .await
     .map_err(db_err)

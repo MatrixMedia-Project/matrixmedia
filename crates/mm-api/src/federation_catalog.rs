@@ -70,10 +70,7 @@ async fn get_catalog(
         )
         .into());
     }
-    let pool = state
-        .pg_pool
-        .as_ref()
-        .ok_or_else(|| MMError::Internal("PG pool not initialized".to_string()))?;
+    let pool = crate::guards::catalogue_pool(&state);
     let since = query
         .since
         .as_deref()
@@ -107,10 +104,7 @@ async fn get_catalog(
 /// Pull one peer's delta into our catalogue. Entries are written with
 /// their own origin (never rewritten to us); tombstones delete.
 pub async fn pull_peer(state: &SharedState, peer: &str) -> Result<usize, MMError> {
-    let pool = state
-        .pg_pool
-        .as_ref()
-        .ok_or_else(|| MMError::Internal("PG pool not initialized".to_string()))?;
+    let pool = crate::guards::catalogue_pool(state);
     if !origin_allowed(state, peer) {
         return Ok(0);
     }
@@ -177,10 +171,7 @@ pub async fn pull_peer(state: &SharedState, peer: &str) -> Result<usize, MMError
 /// `POST /_matrix/client/v3/publicRooms`) and mirror rooms into the
 /// catalogue with `provenance = "publicrooms"`.
 pub async fn pull_public_rooms(state: &SharedState, peer: &str) -> Result<usize, MMError> {
-    let pool = state
-        .pg_pool
-        .as_ref()
-        .ok_or_else(|| MMError::Internal("PG pool not initialized".to_string()))?;
+    let pool = crate::guards::catalogue_pool(state);
     let resp: serde_json::Value = mm_core::http::shared()
         .post(format!("https://matrix.{peer}/_matrix/client/v3/publicRooms"))
         .json(&serde_json::json!({ "limit": 100, "server": peer }))
@@ -249,10 +240,7 @@ async fn get_federation_search(
         )
         .into());
     }
-    let pool = state
-        .pg_pool
-        .as_ref()
-        .ok_or_else(|| MMError::Internal("PG pool not initialized".to_string()))?;
+    let pool = crate::guards::catalogue_pool(&state);
     let entries = mm_db::catalog_db::search(
         pool, &query.q, None, None, None, None, origin, false,
         query.limit.unwrap_or(50).clamp(1, 200), 0,

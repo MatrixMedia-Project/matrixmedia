@@ -477,6 +477,7 @@ fn end_ctx<'a>(
         sfu,
         switch,
         pg_pool: pool,
+        catalogue_pool: None,
         public_url: "https://mm.example",
         switch_call_timeout: Duration::from_secs(5),
     }

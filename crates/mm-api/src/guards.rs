@@ -51,6 +51,14 @@ pub(crate) fn pg_pool(state: &SharedState) -> Result<&sqlx::PgPool, MMError> {
         .ok_or_else(|| MMError::Internal("PG pool not initialized".to_string()))
 }
 
+/// The pool every catalogue read and write uses (search, categories, live, VOD,
+/// creator and federation rows). `AppState.pg_pool` is `None` when payments are
+/// off, so catalogue code must not depend on it: discovery works on every server.
+/// `signup_pool` is the same database and is always present.
+pub(crate) fn catalogue_pool(state: &SharedState) -> &sqlx::PgPool {
+    &state.signup_pool
+}
+
 /// Get the EntitlementService, returning an error if None.
 pub(crate) fn entitlement_service(
     state: &SharedState,

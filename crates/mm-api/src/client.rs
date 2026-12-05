@@ -956,7 +956,8 @@ pub(crate) async fn publish_stream_started(
     crate::directory_announce::announce_started(state, stream, title.map(str::to_string));
     // Public catalogue (V070, C1): live entry for discoverable streams.
     // Spawned/best-effort like the fan-out above.
-    if let Some(pool) = state.pg_pool.clone() {
+    {
+        let pool = crate::guards::catalogue_pool(state).clone();
         let stream = stream.clone();
         let matrix_room_id = matrix_room_id.to_string();
         let origin = cfg.matrix.server_name.clone();

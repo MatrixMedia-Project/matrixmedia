@@ -80,6 +80,9 @@ pub struct EndContext<'a> {
     pub switch: Option<&'a Arc<SwitchClient>>,
     /// `None` when mm-core runs without the raw pool (monetization off): no recording rows.
     pub pg_pool: Option<&'a sqlx::PgPool>,
+    /// The public catalogue's pool (`signup_pool`): present with payments off too.
+    /// `None` only where a test builds the context by hand.
+    pub catalogue_pool: Option<&'a sqlx::PgPool>,
     /// `server.public_url` ("" when unset), for the recording.available thumbnail hint.
     pub public_url: &'a str,
     /// Time limit of each mm-switch call in the end path ([`END_SWITCH_CALL_TIMEOUT`]).
@@ -102,6 +105,7 @@ impl<'a> EndContext<'a> {
             // origin, where the publisher publishes.
             switch: state.origin_switch_ref(),
             pg_pool: state.pg_pool.as_ref(),
+            catalogue_pool: Some(crate::guards::catalogue_pool(state)),
             public_url: cfg.server.public_url.as_deref().unwrap_or(""),
             switch_call_timeout: END_SWITCH_CALL_TIMEOUT,
         }
@@ -361,7 +365,7 @@ pub async fn end_and_finalise_stream_with_reason(
     }
 
     // Public catalogue (V070, C1): the live entry dies with the stream.
-    if let Some(pool) = ctx.pg_pool
+    if let Some(pool) = ctx.catalogue_pool
         && let Err(e) = mm_db::catalog_db::tombstone(
             pool,
             &mctx.matrix.server_name,
@@ -564,7 +568,7 @@ async fn announce_ready_recordings(
         // followers' personal rooms. Best-effort like the emit above.
         crate::follow_rooms::notify_new_video(&ctx.marker, stream, &content).await;
         // Public catalogue (V070, C1): VOD entry for this recording.
-        if let Some(pool) = ctx.pg_pool
+        if let Some(pool) = ctx.catalogue_pool
             && stream.discoverable
             && !stream.e2ee_enabled
         {

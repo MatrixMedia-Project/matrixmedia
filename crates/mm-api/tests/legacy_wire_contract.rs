@@ -443,6 +443,7 @@ async fn end_writes_the_legacy_terminal_marker_clears_the_key_and_sends_feed_end
         sfu: &sfu,
         switch: None,
         pg_pool: None,
+        catalogue_pool: None,
         public_url: PUBLIC_URL,
         switch_call_timeout: Duration::from_secs(1),
     };
@@ -839,6 +840,7 @@ async fn pg_start_stores_the_legacy_feed_started_id_and_end_relates_to_it() {
         sfu: &sfu,
         switch: None,
         pg_pool: Some(&pool),
+        catalogue_pool: None,
         public_url: PUBLIC_URL,
         switch_call_timeout: Duration::from_secs(1),
     };
@@ -885,6 +887,7 @@ async fn pg_the_end_path_announces_ready_recordings_under_the_legacy_name() {
         sfu: &sfu,
         switch: None,
         pg_pool: Some(&pool),
+        catalogue_pool: None,
         public_url: PUBLIC_URL,
         switch_call_timeout: Duration::from_secs(1),
     };
@@ -1001,6 +1004,7 @@ async fn every_legacy_payload_matches_its_golden_file() {
         sfu: &sfu,
         switch: None,
         pg_pool: None,
+        catalogue_pool: None,
         public_url: PUBLIC_URL,
         switch_call_timeout: Duration::from_secs(1),
     };

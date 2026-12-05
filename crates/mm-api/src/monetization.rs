@@ -98,7 +98,8 @@ pub async fn creator_onboard(
         .await?;
 
     // Public catalogue (V070, C1): creator entry. Best-effort.
-    if let Some(pool) = state.pg_pool.as_ref() {
+    {
+        let pool = crate::guards::catalogue_pool(&state);
         let entry = mm_db::models::CatalogueEntry {
             origin_server: cfg.matrix.server_name.clone(),
             kind: "creator".to_string(),

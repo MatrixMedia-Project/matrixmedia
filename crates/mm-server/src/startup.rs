@@ -478,6 +478,9 @@ pub async fn run(
                 .build(),
         ),
         feed_limiter: mm_api::rate_limit::SignupRateLimiter::new(1800),
+        search_limiter: mm_api::rate_limit::LiveQuotaLimiter::per_minute(
+            config.server.search_rate_limit_per_minute,
+        ),
         moderation_report_limiter: mm_api::rate_limit::SignupRateLimiter::new(10),
         permissions_cache: Arc::new(mm_api::middleware::tier_gate::new_permissions_cache()),
         trending_engine,

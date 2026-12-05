@@ -225,6 +225,7 @@ async fn start_with(edit: impl FnOnce(&mut Config)) -> Option<Server> {
         announcement_cache: Arc::new(moka::future::Cache::builder().max_capacity(1).build()),
         feed_cache: Arc::new(moka::future::Cache::builder().max_capacity(10).build()),
         feed_limiter: mm_api::rate_limit::SignupRateLimiter::new(1800),
+        search_limiter: mm_api::rate_limit::LiveQuotaLimiter::per_minute(60),
         moderation_report_limiter: mm_api::rate_limit::SignupRateLimiter::new(10),
         permissions_cache: Arc::new(moka::future::Cache::builder().max_capacity(10).build()),
         trending_engine: None,

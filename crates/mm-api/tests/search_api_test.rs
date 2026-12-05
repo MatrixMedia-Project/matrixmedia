@@ -38,6 +38,7 @@ struct Server {
     base: String,
     pool: PgPool,
     state: SharedState,
+    stub: Arc<stub_homeserver::StubHomeserver>,
 }
 
 async fn start() -> Option<Server> {
@@ -50,7 +51,7 @@ async fn start_with_search_limit(per_minute: u32) -> Option<Server> {
     let database_url = std::env::var("MM_DATABASE_URL").expect("require_or_try_pool saw it");
     let db = PgDatabase::new(&database_url).await.expect("database");
 
-    let (_stub_hs, hs_url) = stub_homeserver::spawn().await;
+    let (stub_hs, hs_url) = stub_homeserver::spawn().await;
     let mut config = Config::default();
     config.matrix.homeserver_url = hs_url.clone();
     config.sfu.livekit_url = Some(DEAD.into());
@@ -127,6 +128,7 @@ async fn start_with_search_limit(per_minute: u32) -> Option<Server> {
         base: format!("http://{addr}"),
         pool,
         state,
+        stub: stub_hs,
     })
 }
 
@@ -244,7 +246,7 @@ async fn ensure_creator_writes_once_and_refreshes_on_rename() {
 
 #[tokio::test]
 async fn sync_removes_unlisted_channel() {
-    // The stub homeserver lists no rooms, so a stored channel is no longer listed.
+    // The stub homeserver answers `{"chunk": []}`, so a stored channel is no longer listed.
     let Some(server) = start().await else { return };
     let origin = Config::default().matrix.server_name.clone();
     let room = format!("!gone_{}:test", Uuid::new_v4().simple());
@@ -272,4 +274,20 @@ async fn sync_removes_unlisted_channel() {
     .await
     .unwrap();
     assert_eq!(tombstoned, 1);
+}
+
+#[tokio::test]
+async fn sync_with_a_chunkless_directory_reply_removes_nothing() {
+    let Some(server) = start().await else { return };
+    let origin = Config::default().matrix.server_name.clone();
+    let room = format!("!keep_{}:test", Uuid::new_v4().simple());
+    let entry = mm_db::catalog_db::room_entry(&origin, &room, "Keep");
+    mm_db::catalog_db::upsert_entry_if_changed(&server.pool, &entry).await.unwrap();
+
+    server.stub.answer_post("/publicRooms", StatusCode::OK, serde_json::json!({}));
+    assert!(mm_api::catalogue::sync_local_channels(&server.state, false).await.is_err());
+    assert!(
+        mm_db::catalog_db::local_ids(&server.pool, &origin, "room").await.unwrap().contains(&room),
+        "a reply without chunk must not remove rows"
+    );
 }

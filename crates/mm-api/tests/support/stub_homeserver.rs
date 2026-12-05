@@ -72,6 +72,8 @@ pub struct StubHomeserver {
     fail_times: Mutex<HashMap<String, usize>>,
     /// `GET` answers by path suffix (account data, power levels, state).
     get_answers: Mutex<Vec<(String, StatusCode, Value)>>,
+    /// `POST` answers by path suffix; the first match wins over the defaults.
+    post_answers: Mutex<Vec<(String, StatusCode, Value)>>,
 }
 
 impl StubHomeserver {
@@ -117,6 +119,14 @@ impl StubHomeserver {
     /// Answer `GET` requests whose path ends with `suffix`.
     pub fn answer_get(&self, suffix: &str, status: StatusCode, body: Value) {
         self.get_answers
+            .lock()
+            .unwrap()
+            .push((suffix.to_string(), status, body));
+    }
+
+    /// Answer `POST` requests whose path ends with `suffix`.
+    pub fn answer_post(&self, suffix: &str, status: StatusCode, body: Value) {
+        self.post_answers
             .lock()
             .unwrap()
             .push((suffix.to_string(), status, body));
@@ -178,6 +188,21 @@ async fn handle(State(stub): State<Arc<StubHomeserver>>, req: Request<Body>) -> 
         && path.ends_with("/login")
     {
         axum::Json(json!({ "access_token": "syn_user_tok" })).into_response()
+    } else if let Some((_, status, body)) = (method == "POST")
+        .then(|| {
+            stub.post_answers
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|(suffix, _, _)| path.ends_with(suffix.as_str()))
+                .cloned()
+        })
+        .flatten()
+    {
+        (status, axum::Json(body)).into_response()
+    } else if method == "POST" && path.ends_with("/publicRooms") {
+        axum::Json(json!({ "chunk": [] })).into_response()
     } else if method == "POST" && path.ends_with("/createRoom") {
         let n = stub.rooms_created.fetch_add(1, Ordering::SeqCst);
         axum::Json(json!({ "room_id": format!("!room-{n}:stub.example.org") })).into_response()

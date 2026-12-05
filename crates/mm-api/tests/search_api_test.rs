@@ -37,6 +37,7 @@ const DEAD: &str = "http://127.0.0.1:9";
 struct Server {
     base: String,
     pool: PgPool,
+    state: SharedState,
 }
 
 async fn start() -> Option<Server> {
@@ -125,6 +126,7 @@ async fn start_with_search_limit(per_minute: u32) -> Option<Server> {
     Some(Server {
         base: format!("http://{addr}"),
         pool,
+        state,
     })
 }
 
@@ -199,4 +201,43 @@ async fn search_is_rate_limited_per_user() {
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "6th call: {body}");
     let (status, body) = get(&server, "/discover/search?q=piano", &b).await;
     assert_eq!(status, StatusCode::OK, "another user is unaffected: {body}");
+}
+
+async fn title_of(pool: &PgPool, user: &str) -> Option<String> {
+    sqlx::query_scalar::<_, Option<String>>(
+        "SELECT title FROM mm_public_catalogue WHERE kind='creator' AND resource_id=$1",
+    )
+    .bind(user)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn ensure_creator_writes_once_and_refreshes_on_rename() {
+    // The profile row supplies the name, so no homeserver lookup happens.
+    let Some(server) = start().await else { return };
+    let origin = Config::default().matrix.server_name.clone();
+    let user = format!("@streamer_{}:s", Uuid::new_v4().simple());
+    sqlx::query(
+        "INSERT INTO mm_creator_profiles (user_id, display_name, platform_fee_pct) VALUES ($1, 'First Name', 0)",
+    )
+    .bind(&user)
+    .execute(&server.pool)
+    .await
+    .expect("profile");
+
+    mm_api::catalogue::ensure_creator(&server.state, &user).await;
+    mm_api::catalogue::ensure_creator(&server.state, &user).await;
+    let ids = mm_db::catalog_db::local_ids(&server.pool, &origin, "creator").await.unwrap();
+    assert_eq!(ids.iter().filter(|i| **i == user).count(), 1);
+    assert_eq!(title_of(&server.pool, &user).await.as_deref(), Some("First Name"));
+
+    sqlx::query("UPDATE mm_creator_profiles SET display_name='Second Name' WHERE user_id=$1")
+        .bind(&user)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    mm_api::catalogue::ensure_creator(&server.state, &user).await;
+    assert_eq!(title_of(&server.pool, &user).await.as_deref(), Some("Second Name"));
 }

@@ -78,6 +78,8 @@ pub struct PowerLevelsContent {
     pub state_default: i64,
     #[serde(default = "default_events_default")]
     pub events_default: i64,
+    #[serde(default)]
+    pub users_default: i64,
 }
 
 fn default_state_default() -> i64 {
@@ -86,6 +88,93 @@ fn default_state_default() -> i64 {
 
 fn default_events_default() -> i64 {
     0
+}
+
+/// A room's power levels together with its privileged creators.
+///
+/// From room version 12 (MSC4289) the room's creators -- the sender of
+/// `m.room.create` plus its `additional_creators` -- outrank every power
+/// level and are never listed in `m.room.power_levels`. Anything asking
+/// "what level does this user have here?" must go through
+/// [`RoomPower::level_of`], not `levels.users`.
+#[derive(Debug)]
+pub struct RoomPower {
+    pub levels: PowerLevelsContent,
+    /// Empty before room version 12.
+    pub privileged_creators: Vec<String>,
+}
+
+impl RoomPower {
+    /// The user's effective power level: `i64::MAX` for a privileged
+    /// creator, else their listed level, else `users_default`.
+    pub fn level_of(&self, user_id: &str) -> i64 {
+        if self.privileged_creators.iter().any(|c| c == user_id) {
+            return i64::MAX;
+        }
+        self.levels
+            .users
+            .get(user_id)
+            .copied()
+            .unwrap_or(self.levels.users_default)
+    }
+
+    /// Users at power level 100 or above: the privileged creators plus the
+    /// users listed at 100+. Sorted, no duplicates. `users_default` never
+    /// counts, so a room cannot make every member a creator.
+    pub fn creators(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .levels
+            .users
+            .iter()
+            .filter(|(_, lvl)| **lvl >= 100)
+            .map(|(u, _)| u.clone())
+            .chain(self.privileged_creators.iter().cloned())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+}
+
+/// Whether a room version gives its creators unlimited power (MSC4289):
+/// numeric versions 12 and later, and the `org.matrix.hydra.11` preview.
+/// Unknown custom versions are assumed not to.
+fn room_version_privileges_creators(version: &str) -> bool {
+    version == "org.matrix.hydra.11" || version.parse::<u32>().is_ok_and(|v| v >= 12)
+}
+
+/// The privileged creators named by a room's `m.room.create` event: its
+/// sender plus `content.additional_creators`, sorted and without
+/// duplicates; empty before room version 12. Accepts the whole event or,
+/// from a homeserver that ignores `format=event`, the bare content (whose
+/// sender is then unknown).
+pub fn privileged_creators(create: &serde_json::Value) -> Vec<String> {
+    let content = create.get("content").unwrap_or(create);
+    // A create event without `room_version` is version 1.
+    let version = content
+        .get("room_version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("1");
+    if !room_version_privileges_creators(version) {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = create
+        .get("sender")
+        .and_then(|s| s.as_str())
+        .into_iter()
+        .chain(
+            content
+                .get("additional_creators")
+                .and_then(|a| a.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|u| u.as_str()),
+        )
+        .map(str::to_string)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Check whether an IP address is private, reserved, or otherwise not
@@ -723,6 +812,47 @@ impl HomeserverClient {
 
         resp.json().await.map_err(|e| {
             mm_core::error::MMError::Homeserver(format!("get power levels parse failed: {e}"))
+        })
+    }
+
+    /// A room's power levels plus its privileged creators (room version
+    /// 12+, MSC4289), for deciding what level a user really has.
+    ///
+    /// Reads `m.room.power_levels` and the whole `m.room.create` event
+    /// (`?format=event`, so its sender comes back too).
+    pub async fn get_room_power(
+        &self,
+        room_id: &str,
+    ) -> Result<RoomPower, mm_core::error::MMError> {
+        let levels = self.get_power_levels(room_id).await?;
+        let url = format!(
+            "{}/_matrix/client/v3/rooms/{}/state/m.room.create/",
+            self.homeserver_url, room_id
+        );
+        debug!("GET {url}");
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.as_token)
+            .query(&[("user_id", self.bot_user_id.as_str()), ("format", "event")])
+            .send_timed(mm_core::http::DEP_SYNAPSE)
+            .await
+            .map_err(|e| {
+                mm_core::error::MMError::Homeserver(format!("get create event failed: {e}"))
+            })?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(mm_core::error::MMError::Homeserver(format!(
+                "get create event returned {status}: {body}"
+            )));
+        }
+        let create: serde_json::Value = resp.json().await.map_err(|e| {
+            mm_core::error::MMError::Homeserver(format!("get create event parse failed: {e}"))
+        })?;
+        Ok(RoomPower {
+            levels,
+            privileged_creators: privileged_creators(&create),
         })
     }
 
@@ -1467,5 +1597,130 @@ mod tests {
         assert!(!is_user_on_server("@:example.org", "example.org"));
         assert!(!is_user_on_server("alice:example.org", "example.org"));
         assert!(!is_user_on_server("@alice:example.org", "example.org:8448"));
+    }
+
+    // ---------------------------------------------------------------
+    // Effective power levels: room version 12 creators (MSC4289)
+    // ---------------------------------------------------------------
+
+    fn levels(v: serde_json::Value) -> PowerLevelsContent {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn v12_creators_are_the_create_sender_and_additional_creators() {
+        let create = serde_json::json!({
+            "type": "m.room.create",
+            "sender": "@owner:x",
+            "content": {"room_version": "12", "additional_creators": ["@co:x", 7, "@owner:x"]}
+        });
+        assert_eq!(privileged_creators(&create), vec!["@co:x", "@owner:x"]);
+    }
+
+    #[test]
+    fn creators_have_no_privilege_before_v12() {
+        let v10 = serde_json::json!({
+            "sender": "@owner:x",
+            "content": {"room_version": "10", "creator": "@owner:x"}
+        });
+        assert!(privileged_creators(&v10).is_empty());
+        // A create event without room_version is version 1.
+        let v1 = serde_json::json!({"sender": "@owner:x", "content": {"creator": "@owner:x"}});
+        assert!(privileged_creators(&v1).is_empty());
+        // Unknown custom versions are not assumed to privilege creators.
+        let custom = serde_json::json!({"sender": "@owner:x", "content": {"room_version": "com.example.12"}});
+        assert!(privileged_creators(&custom).is_empty());
+    }
+
+    #[test]
+    fn later_numeric_versions_and_hydra_privilege_creators() {
+        for version in ["13", "org.matrix.hydra.11"] {
+            let create =
+                serde_json::json!({"sender": "@owner:x", "content": {"room_version": version}});
+            assert_eq!(privileged_creators(&create), vec!["@owner:x"], "{version}");
+        }
+    }
+
+    #[test]
+    fn a_content_only_create_body_still_yields_additional_creators() {
+        // A homeserver that ignores `format=event` answers with the content
+        // alone: the sender is unknown, but additional_creators still count.
+        let content = serde_json::json!({"room_version": "12", "additional_creators": ["@co:x"]});
+        assert_eq!(privileged_creators(&content), vec!["@co:x"]);
+    }
+
+    #[test]
+    fn a_privileged_creator_outranks_every_listed_level() {
+        let power = RoomPower {
+            levels: levels(serde_json::json!({"users": {"@bot:x": 100, "@mod:x": 50}})),
+            privileged_creators: vec!["@owner:x".into()],
+        };
+        assert_eq!(power.level_of("@owner:x"), i64::MAX);
+        assert_eq!(power.level_of("@bot:x"), 100);
+        assert_eq!(power.level_of("@mod:x"), 50);
+    }
+
+    #[test]
+    fn an_unlisted_user_gets_users_default() {
+        let none = RoomPower {
+            levels: levels(serde_json::json!({"users": {}})),
+            privileged_creators: vec![],
+        };
+        assert_eq!(none.level_of("@fan:x"), 0);
+        let raised = RoomPower {
+            levels: levels(serde_json::json!({"users": {}, "users_default": 10})),
+            privileged_creators: vec![],
+        };
+        assert_eq!(raised.level_of("@fan:x"), 10);
+    }
+
+    #[test]
+    fn creators_are_privileged_creators_plus_users_listed_at_100() {
+        let power = RoomPower {
+            levels: levels(serde_json::json!({
+                "users": {"@bot:x": 100, "@mod:x": 50, "@owner:x": 100},
+                "users_default": 100
+            })),
+            privileged_creators: vec!["@owner:x".into(), "@co:x".into()],
+        };
+        // users_default never makes everyone a creator: only named users count.
+        assert_eq!(power.creators(), vec!["@bot:x", "@co:x", "@owner:x"]);
+    }
+
+    #[tokio::test]
+    async fn room_power_reads_power_levels_and_the_whole_create_event() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/_matrix/client/v3/rooms/!r/state/m.room.power_levels/",
+            ))
+            .and(header("authorization", "Bearer tok"))
+            .and(query_param("user_id", "@bot:x"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"users": {"@bot:x": 100}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/_matrix/client/v3/rooms/!r/state/m.room.create/"))
+            .and(header("authorization", "Bearer tok"))
+            .and(query_param("user_id", "@bot:x"))
+            .and(query_param("format", "event"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "type": "m.room.create",
+                "state_key": "",
+                "sender": "@owner:x",
+                "content": {"room_version": "12"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = HomeserverClient::new(server.uri(), "tok".into(), "@bot:x".into());
+        let power = client.get_room_power("!r").await.unwrap();
+        assert_eq!(power.privileged_creators, vec!["@owner:x"]);
+        assert_eq!(power.level_of("@owner:x"), i64::MAX);
+        assert_eq!(power.level_of("@bot:x"), 100);
     }
 }

@@ -57,6 +57,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The legacy event schemas now describe what the server sends: `source` on an
   ingest-started stream, `reason` on a terminal stream event, and Lightning
   donations (`currency: "sats"`, no fixed amount range).
+- Room version 12 creators (MSC4289) count as creators. Matrix leaves them out
+  of `m.room.power_levels`, so the chat badges route gave them no `creator`
+  badge and their subscribers no tier badge, and stream-info edits refused
+  them as room managers. The server now reads the `m.room.create` event too.
 
 ## [0.11.0] - 2026-11-08
 

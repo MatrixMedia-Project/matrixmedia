@@ -27,11 +27,11 @@ class MMClient extends ChangeNotifier {
     Future<String?>? pendingClientHeader,
     Duration clientHeaderWait = const Duration(seconds: 2),
   }) : _api = MMApiClient(
-          baseUrl: serverUrl,
-          clientHeader: clientHeader,
-          pendingClientHeader: pendingClientHeader,
-          clientHeaderWait: clientHeaderWait,
-        );
+         baseUrl: serverUrl,
+         clientHeader: clientHeader,
+         pendingClientHeader: pendingClientHeader,
+         clientHeaderWait: clientHeaderWait,
+       );
 
   // -----------------------------------------------------------------------
   // State
@@ -119,7 +119,11 @@ class MMClient extends ChangeNotifier {
     // Prefer mm-switch direct publish when available — gives mm-switch full
     // PLI control over the publisher (fast keyframes, fast viewer joins).
     if (info.useSwitchPublish) {
-      await stream.publishToSwitch(info.switchUrl!, info.switchSourceId!, authToken: info.switchPublisherToken);
+      await stream.publishToSwitch(
+        info.switchUrl!,
+        info.switchSourceId!,
+        authToken: info.switchPublisherToken,
+      );
     } else if (info.sfuUrl != null && info.sfuToken != null) {
       // Legacy fallback: publish via LiveKit
       await stream.connect(info.sfuUrl!, info.sfuToken!);
@@ -149,7 +153,6 @@ class MMClient extends ChangeNotifier {
   }
 
   Future<MMStream> _joinStreamImpl({required String roomId}) async {
-
     // Find active stream in room
     final streams = await _api.listRoomStreams(roomId);
     final active = streams.where((s) => s.isActive).firstOrNull;

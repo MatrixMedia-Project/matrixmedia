@@ -112,44 +112,53 @@ void main() {
         ..setToken('mm-token', 'refresh-token');
     }
 
-    test('createStreamShareGrant POSTs link_access public and returns the grant', () async {
-      http.Request? seen;
-      final api = apiWith((r) => seen = r);
-      // The mock answers {} so the shape assertion lives in the
-      // integration path; here we pin method, path, and body.
-      await api.createStreamShareGrant('abc', linkAccess: 'public');
-      expect(
-        seen!.url.toString(),
-        'https://mm.example/_mm/client/v1/streams/abc/share-grants',
-      );
-      expect(seen!.method, 'POST');
-      expect(seen!.body, '{"link_access":"public"}');
-    });
+    test(
+      'createStreamShareGrant POSTs link_access public and returns the grant',
+      () async {
+        http.Request? seen;
+        final api = apiWith((r) => seen = r);
+        // The mock answers {} so the shape assertion lives in the
+        // integration path; here we pin method, path, and body.
+        await api.createStreamShareGrant('abc', linkAccess: 'public');
+        expect(
+          seen!.url.toString(),
+          'https://mm.example/_mm/client/v1/streams/abc/share-grants',
+        );
+        expect(seen!.method, 'POST');
+        expect(seen!.body, '{"link_access":"public"}');
+      },
+    );
 
     test('createStreamShareGrant decodes the minted grant', () async {
       final api = apiReturning(
         '{"grant_id":"g1","stream_id":"abc","expires_at":"2026-11-13T04:33:07Z","link_access":"public","paywall_price_sats":null}',
       );
-      final grant = await api.createStreamShareGrant('abc', linkAccess: 'public');
+      final grant = await api.createStreamShareGrant(
+        'abc',
+        linkAccess: 'public',
+      );
       expect(grant['grant_id'], 'g1');
       expect(grant['link_access'], 'public');
     });
 
-    test('createStreamShareGrant sends share_type and price when given', () async {
-      http.Request? seen;
-      final api = apiWith((r) => seen = r);
-      await api.createStreamShareGrant(
-        'abc',
-        linkAccess: 'public',
-        shareType: 'SINGLE_SHARE_PAID',
-        paywallPriceSats: 250,
-      );
-      expect(seen!.method, 'POST');
-      expect(
-        seen!.body,
-        '{"link_access":"public","share_type":"SINGLE_SHARE_PAID","paywall_price_sats":250}',
-      );
-    });
+    test(
+      'createStreamShareGrant sends share_type and price when given',
+      () async {
+        http.Request? seen;
+        final api = apiWith((r) => seen = r);
+        await api.createStreamShareGrant(
+          'abc',
+          linkAccess: 'public',
+          shareType: 'SINGLE_SHARE_PAID',
+          paywallPriceSats: 250,
+        );
+        expect(seen!.method, 'POST');
+        expect(
+          seen!.body,
+          '{"link_access":"public","share_type":"SINGLE_SHARE_PAID","paywall_price_sats":250}',
+        );
+      },
+    );
 
     test('createStreamShareGrant decodes the minted share_type', () async {
       final api = apiReturning(
@@ -173,12 +182,15 @@ void main() {
       expect(seen!.method, 'DELETE');
     });
 
-    test('shareWatchUrl builds the anonymous viewer link on the API origin', () async {
-      final api = apiWith((_) {});
-      expect(
-        api.shareWatchUrl('abc', 'g1'),
-        'https://mm.example/_mm/viewer/watch/abc?grant=g1',
-      );
-    });
+    test(
+      'shareWatchUrl builds the anonymous viewer link on the API origin',
+      () async {
+        final api = apiWith((_) {});
+        expect(
+          api.shareWatchUrl('abc', 'g1'),
+          'https://mm.example/_mm/viewer/watch/abc?grant=g1',
+        );
+      },
+    );
   });
 }

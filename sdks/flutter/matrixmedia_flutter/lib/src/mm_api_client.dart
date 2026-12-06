@@ -79,17 +79,17 @@ class MMApiClient {
   // -----------------------------------------------------------------------
 
   Map<String, String> _headersFor(Uri uri) => {
-        'Content-Type': 'application/json',
-        if (_mmToken != null) 'Authorization': 'Bearer $_mmToken',
-        if (clientHeader != null &&
-            mmMaySendClientHeader(
-              uri,
-              isWeb: debugIsWeb ?? kIsWeb,
-              page: debugPageUri ?? Uri.base,
-              crossOriginOptIn: sendClientHeaderCrossOrigin,
-            ))
-          'X-MM-Client': clientHeader!,
-      };
+    'Content-Type': 'application/json',
+    if (_mmToken != null) 'Authorization': 'Bearer $_mmToken',
+    if (clientHeader != null &&
+        mmMaySendClientHeader(
+          uri,
+          isWeb: debugIsWeb ?? kIsWeb,
+          page: debugPageUri ?? Uri.base,
+          crossOriginOptIn: sendClientHeaderCrossOrigin,
+        ))
+      'X-MM-Client': clientHeader!,
+  };
 
   Future<Map<String, dynamic>> _request(
     String method,
@@ -109,10 +109,18 @@ class MMApiClient {
         res = await _http.get(uri, headers: headers);
         break;
       case 'POST':
-        res = await _http.post(uri, headers: headers, body: body != null ? jsonEncode(body) : null);
+        res = await _http.post(
+          uri,
+          headers: headers,
+          body: body != null ? jsonEncode(body) : null,
+        );
         break;
       case 'PUT':
-        res = await _http.put(uri, headers: headers, body: body != null ? jsonEncode(body) : null);
+        res = await _http.put(
+          uri,
+          headers: headers,
+          body: body != null ? jsonEncode(body) : null,
+        );
         break;
       case 'DELETE':
         res = await _http.delete(uri, headers: headers);
@@ -136,7 +144,8 @@ class MMApiClient {
     //   * we're already in the retry pass (no infinite loop),
     //   * we have no refresh token (login required),
     //   * the failing call IS the refresh / token endpoint itself.
-    final canRetry = !isRetry &&
+    final canRetry =
+        !isRetry &&
         (res.statusCode == 401 || res.statusCode == 403) &&
         _refreshToken != null &&
         path != '/auth/refresh' &&
@@ -152,8 +161,14 @@ class MMApiClient {
         // the signing key, etc.) — surface the original error.
         throw ex;
       }
-      return _request(method, path,
-          body: body, extraHeaders: extraHeaders, apiPrefix: apiPrefix, isRetry: true);
+      return _request(
+        method,
+        path,
+        body: body,
+        extraHeaders: extraHeaders,
+        apiPrefix: apiPrefix,
+        isRetry: true,
+      );
     }
 
     throw ex;
@@ -186,9 +201,11 @@ class MMApiClient {
 
   /// Exchange a Matrix OpenID token for an MM JWT.
   Future<MMAuthResult> authenticate(MMOpenIdToken openIdToken) async {
-    final data = await _request('POST', '/auth/token', body: {
-      'openid_token': openIdToken.toJson(),
-    });
+    final data = await _request(
+      'POST',
+      '/auth/token',
+      body: {'openid_token': openIdToken.toJson()},
+    );
     final result = MMAuthResult.fromJson(data);
     setToken(result.mmToken, result.refreshToken);
     _recordEventNamespaces(result);
@@ -208,9 +225,11 @@ class MMApiClient {
   /// Refresh the MM JWT using the refresh token.
   Future<MMAuthResult> refreshSession() async {
     if (_refreshToken == null) throw MMException.notAuthenticated();
-    final data = await _request('POST', '/auth/refresh', body: {
-      'refresh_token': _refreshToken,
-    });
+    final data = await _request(
+      'POST',
+      '/auth/refresh',
+      body: {'refresh_token': _refreshToken},
+    );
     final result = MMAuthResult.fromJson(data);
     setToken(result.mmToken, result.refreshToken);
     _recordEventNamespaces(result);
@@ -229,13 +248,17 @@ class MMApiClient {
     bool e2ee = false,
     int? minTier,
   }) async {
-    final data = await _request('POST', '/streams', body: {
-      'room_id': roomId,
-      'media_type': mediaType.value,
-      if (title != null) 'title': title,
-      'e2ee': e2ee,
-      if (minTier != null) 'min_tier': minTier,
-    });
+    final data = await _request(
+      'POST',
+      '/streams',
+      body: {
+        'room_id': roomId,
+        'media_type': mediaType.value,
+        if (title != null) 'title': title,
+        'e2ee': e2ee,
+        if (minTier != null) 'min_tier': minTier,
+      },
+    );
     return MMStreamInfo.fromJson(data);
   }
 
@@ -247,7 +270,10 @@ class MMApiClient {
   /// Get per-room stream-host permissions.
   /// Returns `{ mode, owner_user_id, allowed_user_ids }`.
   Future<Map<String, dynamic>> getStreamPermissions(String roomId) async {
-    return _request('GET', '/rooms/${Uri.encodeComponent(roomId)}/stream-permissions');
+    return _request(
+      'GET',
+      '/rooms/${Uri.encodeComponent(roomId)}/stream-permissions',
+    );
   }
 
   /// Update stream-host permissions for a room (owner only).
@@ -256,18 +282,23 @@ class MMApiClient {
     required String mode,
     required List<String> allowedUserIds,
   }) async {
-    return _request('PUT', '/rooms/${Uri.encodeComponent(roomId)}/stream-permissions',
-        body: {
-          'mode': mode,
-          'allowed_user_ids': allowedUserIds,
-          'owner_user_id': null,
-        });
+    return _request(
+      'PUT',
+      '/rooms/${Uri.encodeComponent(roomId)}/stream-permissions',
+      body: {
+        'mode': mode,
+        'allowed_user_ids': allowedUserIds,
+        'owner_user_id': null,
+      },
+    );
   }
 
   /// Claim ownership of a room's stream-host permissions (first-claim wins).
   Future<Map<String, dynamic>> claimRoomOwner(String roomId) async {
-    return _request('POST',
-        '/rooms/${Uri.encodeComponent(roomId)}/stream-permissions/claim');
+    return _request(
+      'POST',
+      '/rooms/${Uri.encodeComponent(roomId)}/stream-permissions/claim',
+    );
   }
 
   /// Invite the MM appservice bot to a room. The bot auto-joins.
@@ -288,8 +319,11 @@ class MMApiClient {
     String roomId, {
     required bool mmEnabled,
   }) async {
-    return _request('PUT', '/rooms/${Uri.encodeComponent(roomId)}/mm-config',
-        body: {'mm_enabled': mmEnabled});
+    return _request(
+      'PUT',
+      '/rooms/${Uri.encodeComponent(roomId)}/mm-config',
+      body: {'mm_enabled': mmEnabled},
+    );
   }
 
   /// Update creator defaults. Pass `adsEnabled: false` to opt out of ads.
@@ -300,13 +334,17 @@ class MMApiClient {
   }) async {
     // Server requires the full object; fetch then merge.
     final cur = await getCreatorDefaults();
-    return _request('PUT', '/creator/me/defaults', body: {
-      'default_stream_min_tier':
-          defaultStreamMinTier ?? cur['default_stream_min_tier'] ?? 0,
-      'default_recording_min_tier':
-          defaultRecordingMinTier ?? cur['default_recording_min_tier'] ?? 0,
-      'ads_enabled': adsEnabled ?? cur['ads_enabled'] ?? true,
-    });
+    return _request(
+      'PUT',
+      '/creator/me/defaults',
+      body: {
+        'default_stream_min_tier':
+            defaultStreamMinTier ?? cur['default_stream_min_tier'] ?? 0,
+        'default_recording_min_tier':
+            defaultRecordingMinTier ?? cur['default_recording_min_tier'] ?? 0,
+        'ads_enabled': adsEnabled ?? cur['ads_enabled'] ?? true,
+      },
+    );
   }
 
   /// Get stream details.
@@ -323,9 +361,11 @@ class MMApiClient {
   /// Override this broadcast's captions opt-in (`inherit`, `on`, `off`).
   /// Call after the stream exists; the server answers 410 once it has ended.
   Future<void> setStreamCaptions(String streamId, String optIn) async {
-    await _request('PUT', '/streams/$streamId/captions', body: {
-      'opt_in': optIn,
-    });
+    await _request(
+      'PUT',
+      '/streams/$streamId/captions',
+      body: {'opt_in': optIn},
+    );
   }
 
   /// Get the broadcaster's default captions opt-in (`{default_opt_in}`).
@@ -336,8 +376,13 @@ class MMApiClient {
 
   /// Join a stream as viewer.
   Future<MMJoinResult> joinStream(String streamId) async {
-    final data = await _request('POST', '/streams/$streamId/join',
-        extraHeaders: {'Idempotency-Key': DateTime.now().microsecondsSinceEpoch.toString()});
+    final data = await _request(
+      'POST',
+      '/streams/$streamId/join',
+      extraHeaders: {
+        'Idempotency-Key': DateTime.now().microsecondsSinceEpoch.toString(),
+      },
+    );
     return MMJoinResult.fromJson(data);
   }
 
@@ -348,16 +393,26 @@ class MMApiClient {
 
   /// End a stream (host only).
   Future<void> endStream(String streamId) async {
-    await _request('POST', '/streams/$streamId/end',
-        extraHeaders: {'Idempotency-Key': DateTime.now().microsecondsSinceEpoch.toString()});
+    await _request(
+      'POST',
+      '/streams/$streamId/end',
+      extraHeaders: {
+        'Idempotency-Key': DateTime.now().microsecondsSinceEpoch.toString(),
+      },
+    );
   }
 
   /// List active streams in a Matrix room.
   Future<List<MMStreamInfo>> listRoomStreams(String roomId) async {
     try {
-      final data = await _request('GET', '/rooms/${Uri.encodeComponent(roomId)}/streams');
+      final data = await _request(
+        'GET',
+        '/rooms/${Uri.encodeComponent(roomId)}/streams',
+      );
       final list = data['streams'] as List<dynamic>? ?? [];
-      return list.map((e) => MMStreamInfo.fromJson(e as Map<String, dynamic>)).toList();
+      return list
+          .map((e) => MMStreamInfo.fromJson(e as Map<String, dynamic>))
+          .toList();
     } catch (e) {
       if (e is MMException && e.httpStatus == 404) return [];
       rethrow;
@@ -368,7 +423,9 @@ class MMApiClient {
   Future<List<MMParticipant>> listParticipants(String streamId) async {
     final data = await _request('GET', '/streams/$streamId/participants');
     final list = data['participants'] as List<dynamic>? ?? [];
-    return list.map((e) => MMParticipant.fromJson(e as Map<String, dynamic>)).toList();
+    return list
+        .map((e) => MMParticipant.fromJson(e as Map<String, dynamic>))
+        .toList();
   }
 
   /// Authenticated viewer count for a stream.
@@ -378,7 +435,11 @@ class MMApiClient {
   /// requires the switch server role (and would otherwise return 401), while
   /// the proxy returns a per-stream count that never exposes viewer ids.
   Future<int> getStreamViewerCount(String streamId) async {
-    final data = await _request('GET', '/streams/$streamId/api/viewers', apiPrefix: '/_mm/fleet/v1');
+    final data = await _request(
+      'GET',
+      '/streams/$streamId/api/viewers',
+      apiPrefix: '/_mm/fleet/v1',
+    );
     final viewers = data['viewers'];
     if (viewers is int) return viewers;
     if (viewers is num) return viewers.toInt();
@@ -395,10 +456,18 @@ class MMApiClient {
   // -----------------------------------------------------------------------
 
   /// List recordings in a room.
-  Future<List<MMRecording>> listRoomRecordings(String roomId, {int limit = 20}) async {
-    final data = await _request('GET', '/rooms/${Uri.encodeComponent(roomId)}/recordings?limit=$limit');
+  Future<List<MMRecording>> listRoomRecordings(
+    String roomId, {
+    int limit = 20,
+  }) async {
+    final data = await _request(
+      'GET',
+      '/rooms/${Uri.encodeComponent(roomId)}/recordings?limit=$limit',
+    );
     final list = data['recordings'] as List<dynamic>? ?? [];
-    return list.map((e) => MMRecording.fromJson(e as Map<String, dynamic>)).toList();
+    return list
+        .map((e) => MMRecording.fromJson(e as Map<String, dynamic>))
+        .toList();
   }
 
   /// Get recording details.
@@ -419,12 +488,16 @@ class MMApiClient {
     String? message,
     String provider = 'stripe',
   }) async {
-    return _request('POST', '/donations', body: {
-      'stream_id': streamId,
-      'amount_cents': amountCents,
-      if (message != null && message.isNotEmpty) 'message': message,
-      'payment_provider': provider,
-    });
+    return _request(
+      'POST',
+      '/donations',
+      body: {
+        'stream_id': streamId,
+        'amount_cents': amountCents,
+        if (message != null && message.isNotEmpty) 'message': message,
+        'payment_provider': provider,
+      },
+    );
   }
 
   /// Create a Lightning donation (amount in sats).
@@ -435,12 +508,16 @@ class MMApiClient {
     required int amountSats,
     String? message,
   }) async {
-    return _request('POST', '/donations', body: {
-      'stream_id': streamId,
-      'amount_cents': amountSats, // For Lightning, cents field carries sats
-      'payment_provider': 'lightning',
-      if (message != null && message.isNotEmpty) 'message': message,
-    });
+    return _request(
+      'POST',
+      '/donations',
+      body: {
+        'stream_id': streamId,
+        'amount_cents': amountSats, // For Lightning, cents field carries sats
+        'payment_provider': 'lightning',
+        if (message != null && message.isNotEmpty) 'message': message,
+      },
+    );
   }
 
   /// Update the authenticated creator's profile (LUD-16 Lightning Address).
@@ -450,9 +527,11 @@ class MMApiClient {
   Future<Map<String, dynamic>> updateMyCreatorProfile({
     String? lightningAddress,
   }) async {
-    return _request('PUT', '/creator/profile', body: {
-      'lightning_address': lightningAddress,
-    });
+    return _request(
+      'PUT',
+      '/creator/profile',
+      body: {'lightning_address': lightningAddress},
+    );
   }
 
   /// Read the authenticated user's creator profile, including any
@@ -494,10 +573,14 @@ class MMApiClient {
   // -----------------------------------------------------------------------
 
   /// List tiers for a creator.
-  Future<List<Map<String, dynamic>>> listCreatorTiers(String creatorUserId) async {
-    final data = await _request('GET', '/creators/${Uri.encodeComponent(creatorUserId)}/tiers');
-    return (data['tiers'] as List<dynamic>? ?? [])
-        .cast<Map<String, dynamic>>();
+  Future<List<Map<String, dynamic>>> listCreatorTiers(
+    String creatorUserId,
+  ) async {
+    final data = await _request(
+      'GET',
+      '/creators/${Uri.encodeComponent(creatorUserId)}/tiers',
+    );
+    return (data['tiers'] as List<dynamic>? ?? []).cast<Map<String, dynamic>>();
   }
 
   /// Subscribe to a tier.
@@ -507,7 +590,10 @@ class MMApiClient {
 
   /// Check entitlement for a creator.
   Future<Map<String, dynamic>> checkEntitlement(String creatorUserId) async {
-    return _request('GET', '/subscriptions/check?creator_user_id=${Uri.encodeComponent(creatorUserId)}');
+    return _request(
+      'GET',
+      '/subscriptions/check?creator_user_id=${Uri.encodeComponent(creatorUserId)}',
+    );
   }
 
   /// Create a subscription tier.
@@ -517,19 +603,25 @@ class MMApiClient {
     required int priceCents,
     List<String> perks = const [],
   }) async {
-    return _request('POST', '/creator/tiers', body: {
-      'name': name,
-      'tier_level': tierLevel,
-      'price_cents': priceCents,
-      'perks': perks,
-    });
+    return _request(
+      'POST',
+      '/creator/tiers',
+      body: {
+        'name': name,
+        'tier_level': tierLevel,
+        'price_cents': priceCents,
+        'perks': perks,
+      },
+    );
   }
 
   /// Onboard as creator.
   Future<Map<String, dynamic>> onboardCreator(String displayName) async {
-    return _request('POST', '/creator/onboard', body: {
-      'display_name': displayName,
-    });
+    return _request(
+      'POST',
+      '/creator/onboard',
+      body: {'display_name': displayName},
+    );
   }
 
   /// Get creator profile.
@@ -537,7 +629,8 @@ class MMApiClient {
     try {
       return await _request('GET', '/creator/profile');
     } catch (e) {
-      if (e is MMException && (e.httpStatus == 404 || e.httpStatus == 412)) return null;
+      if (e is MMException && (e.httpStatus == 404 || e.httpStatus == 412))
+        return null;
       rethrow;
     }
   }
@@ -563,7 +656,10 @@ class MMApiClient {
 
   /// Follow a creator.
   Future<void> followCreator(String creatorUserId) async {
-    await _request('POST', '/discover/follow/${Uri.encodeComponent(creatorUserId)}');
+    await _request(
+      'POST',
+      '/discover/follow/${Uri.encodeComponent(creatorUserId)}',
+    );
   }
 
   /// Get following list.
@@ -589,24 +685,37 @@ class MMApiClient {
     required int minTierLevel,
     int previewSeconds = 120,
   }) async {
-    return _request('POST', '/gates', body: {
-      'content_type': contentType,
-      'content_id': contentId,
-      'min_tier_level': minTierLevel,
-      'preview_seconds': previewSeconds,
-    });
+    return _request(
+      'POST',
+      '/gates',
+      body: {
+        'content_type': contentType,
+        'content_id': contentId,
+        'min_tier_level': minTierLevel,
+        'preview_seconds': previewSeconds,
+      },
+    );
   }
 
   /// Get gate for content.
-  Future<Map<String, dynamic>?> getGate(String contentType, String contentId) async {
-    final data = await _request('GET', '/gates/${Uri.encodeComponent(contentType)}/${Uri.encodeComponent(contentId)}');
+  Future<Map<String, dynamic>?> getGate(
+    String contentType,
+    String contentId,
+  ) async {
+    final data = await _request(
+      'GET',
+      '/gates/${Uri.encodeComponent(contentType)}/${Uri.encodeComponent(contentId)}',
+    );
     if (data['gate'] == null && data['id'] == null) return null;
     return data;
   }
 
   /// Delete gate.
   Future<void> deleteGate(String contentType, String contentId) async {
-    await _request('DELETE', '/gates/${Uri.encodeComponent(contentType)}/${Uri.encodeComponent(contentId)}');
+    await _request(
+      'DELETE',
+      '/gates/${Uri.encodeComponent(contentType)}/${Uri.encodeComponent(contentId)}',
+    );
   }
 
   // -----------------------------------------------------------------------
@@ -628,22 +737,33 @@ class MMApiClient {
   // -----------------------------------------------------------------------
 
   /// Get an ad decision for a stream (pre-roll, mid-roll, etc.).
-  Future<MMAdDecision> getAdDecision(String streamId, {String slot = 'pre_roll'}) async {
-    final data = await _request('GET', '/streams/$streamId/ad-decision?slot=$slot');
+  Future<MMAdDecision> getAdDecision(
+    String streamId, {
+    String slot = 'pre_roll',
+  }) async {
+    final data = await _request(
+      'GET',
+      '/streams/$streamId/ad-decision?slot=$slot',
+    );
     return MMAdDecision.fromJson(data);
   }
 
   /// Submit ad completion proof (HMAC challenge-response).
-  Future<void> submitAdComplete(String streamId, {
+  Future<void> submitAdComplete(
+    String streamId, {
     required String impressionToken,
     required String challengeResponse,
     required int timestamp,
   }) async {
-    await _request('POST', '/streams/$streamId/ad-complete', body: {
-      'impression_token': impressionToken,
-      'challenge_response': challengeResponse,
-      'timestamp': timestamp,
-    });
+    await _request(
+      'POST',
+      '/streams/$streamId/ad-complete',
+      body: {
+        'impression_token': impressionToken,
+        'challenge_response': challengeResponse,
+        'timestamp': timestamp,
+      },
+    );
   }
 
   /// Report an ad event (quartile progress, click, skip, error).
@@ -652,11 +772,15 @@ class MMApiClient {
     required String event,
     int? positionSecs,
   }) async {
-    await _request('POST', '/ads/events', body: {
-      'impression_token': impressionToken,
-      'event': event,
-      if (positionSecs != null) 'position_secs': positionSecs,
-    });
+    await _request(
+      'POST',
+      '/ads/events',
+      body: {
+        'impression_token': impressionToken,
+        'event': event,
+        if (positionSecs != null) 'position_secs': positionSecs,
+      },
+    );
   }
 
   /// Check if the viewer is currently in an ad break.
@@ -673,13 +797,17 @@ class MMApiClient {
     String? clickThroughUrl,
     List<String> categories = const [],
   }) async {
-    final data = await _request('POST', '/ads', body: {
-      'title': title,
-      'placement': placement,
-      'duration_secs': durationSecs,
-      if (clickThroughUrl != null) 'click_through_url': clickThroughUrl,
-      'categories': categories,
-    });
+    final data = await _request(
+      'POST',
+      '/ads',
+      body: {
+        'title': title,
+        'placement': placement,
+        'duration_secs': durationSecs,
+        if (clickThroughUrl != null) 'click_through_url': clickThroughUrl,
+        'categories': categories,
+      },
+    );
     return MMAdCreative.fromJson(data);
   }
 
@@ -736,12 +864,16 @@ class MMApiClient {
     String? shareType,
     int? paywallPriceSats,
   }) async {
-    return _request('POST', '/streams/$streamId/share-grants', body: {
-      if (ttlSecs != null) 'ttl_secs': ttlSecs,
-      if (linkAccess != null) 'link_access': linkAccess,
-      if (shareType != null) 'share_type': shareType,
-      if (paywallPriceSats != null) 'paywall_price_sats': paywallPriceSats,
-    });
+    return _request(
+      'POST',
+      '/streams/$streamId/share-grants',
+      body: {
+        if (ttlSecs != null) 'ttl_secs': ttlSecs,
+        if (linkAccess != null) 'link_access': linkAccess,
+        if (shareType != null) 'share_type': shareType,
+        if (paywallPriceSats != null) 'paywall_price_sats': paywallPriceSats,
+      },
+    );
   }
 
   /// Revoke a stream share grant (host only). Revoking is idempotent;

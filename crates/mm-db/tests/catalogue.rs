@@ -119,11 +119,14 @@ async fn search_finds_by_title_host_and_typo() {
     ensure_migrations(&pool).await;
     let origin = format!("search-{}.test", uuid::Uuid::new_v4().simple());
 
-    // Local live and vod rows show only while their room is a listed channel (C1).
+    // Local live and vod rows show only while their room is a listed channel (C1),
+    // and a local live row only while its stream is discoverable and not E2EE.
     catalog_db::upsert_entry(&pool, &catalog_db::room_entry(&origin, "!room:test", "Channel"))
         .await
         .expect("channel");
-    let mut live = entry(&origin, "s1", "live");
+    let live_id = format!("s1-{origin}");
+    insert_listed_stream(&pool, &live_id).await;
+    let mut live = entry(&origin, &live_id, "live");
     live.title = Some("Morning Piano Practice".to_string());
     live.host_user_id = Some(format!("@pianist:{origin}"));
     catalog_db::upsert_entry(&pool, &live).await.expect("live");
@@ -140,7 +143,7 @@ async fn search_finds_by_title_host_and_typo() {
     .await
     .expect("search piano");
     assert_eq!(hits.len(), 1, "mature hidden by default: {hits:?}");
-    assert_eq!(hits[0].resource_id, "s1");
+    assert_eq!(hits[0].resource_id, live_id);
 
     // Mature appears only with explicit opt-in.
     let hits = catalog_db::search(
@@ -157,7 +160,7 @@ async fn search_finds_by_title_host_and_typo() {
     .await
     .expect("search typo");
     assert!(
-        hits.iter().any(|h| h.resource_id == "s1"),
+        hits.iter().any(|h| h.resource_id == live_id),
         "typo search missed: {hits:?}"
     );
 
@@ -206,10 +209,45 @@ async fn search_finds_by_title_host_and_typo() {
     .await
     .expect("search blocked");
     assert!(hits.is_empty(), "blocked creator leaked: {hits:?}");
+    drop_stream(&pool, &live_id).await;
 }
 
 fn unique_origin(prefix: &str) -> String {
     format!("{prefix}-{}.test", uuid::Uuid::new_v4().simple())
+}
+
+/// The `mm_streams` row (in a room of its own) a local live catalogue row needs to
+/// pass the visibility gate: ended (nothing else sees it as live), discoverable, not
+/// E2EE. The gate reads the switches, not the status.
+async fn insert_listed_stream(pool: &PgPool, id: &str) {
+    let room: i64 =
+        sqlx::query_scalar("INSERT INTO mm_rooms (matrix_room_id) VALUES ($1) RETURNING id")
+            .bind(format!("!room-{id}:test"))
+            .fetch_one(pool)
+            .await
+            .expect("room row");
+    sqlx::query(
+        "INSERT INTO mm_streams (id, room_id, host_user_id, media_type, status, discoverable, e2ee_enabled)
+         VALUES ($1, $2, '@host:test', 'video', 'ended', TRUE, FALSE)",
+    )
+    .bind(id)
+    .bind(room)
+    .execute(pool)
+    .await
+    .expect("stream row");
+}
+
+async fn drop_stream(pool: &PgPool, id: &str) {
+    sqlx::query("DELETE FROM mm_streams WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .ok();
+    sqlx::query("DELETE FROM mm_rooms WHERE matrix_room_id = $1")
+        .bind(format!("!room-{id}:test"))
+        .execute(pool)
+        .await
+        .ok();
 }
 
 fn test_stream(discoverable: bool, e2ee_enabled: bool) -> mm_db::models::Stream {

@@ -8,13 +8,14 @@ String describePublishCapture({
   required List<String> trackKinds,
   required String offerSdp,
 }) {
-  final mLines = RegExp(r'^m=(audio|video)', multiLine: true)
-      .allMatches(offerSdp)
-      .map((m) => m.group(1))
-      .join(',');
-  final senders = RegExp(r'a=(sendonly|sendrecv)', multiLine: true)
-      .allMatches(offerSdp)
-      .length;
+  final mLines = RegExp(
+    r'^m=(audio|video)',
+    multiLine: true,
+  ).allMatches(offerSdp).map((m) => m.group(1)).join(',');
+  final senders = RegExp(
+    r'a=(sendonly|sendrecv)',
+    multiLine: true,
+  ).allMatches(offerSdp).length;
   return 'capture tracks=${trackKinds.length}'
       ' [${trackKinds.join(',')}]'
       ' offer m-lines=[$mLines] senders=$senders';

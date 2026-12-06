@@ -105,7 +105,6 @@ class PlatformWebRTC {
 
   static const _iceServers = turnIceServers;
 
-
   /// Connect as a viewer via mm-switch (plain WebRTC).
   ///
   /// Media lines are added with explicit recvonly transceivers rather than

@@ -6,10 +6,7 @@ Widget buildSwitchVideo(dynamic mediaStream, {bool alwaysMuted = false}) {
   if (mediaStream == null || mediaStream is! MediaStream) {
     return const SizedBox.shrink();
   }
-  return _SwitchVideoMobile(
-    mediaStream: mediaStream,
-    alwaysMuted: alwaysMuted,
-  );
+  return _SwitchVideoMobile(mediaStream: mediaStream, alwaysMuted: alwaysMuted);
 }
 
 class _SwitchVideoMobile extends StatefulWidget {

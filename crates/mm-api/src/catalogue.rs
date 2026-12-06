@@ -728,11 +728,12 @@ pub async fn reconcile(
     }
 
     if matches!(scope, ReconcileScope::All) {
-        // Live rows whose stream is no longer active.
+        // Live rows whose stream is no longer active, or is unlisted or E2EE (a
+        // backstop for an unlist whose own cleanup never ran).
         // Live rows first, then the active set (a stream started in between has a
         // live row we never saw, so it cannot be removed).
         let live = catalog_db::local_ids(pool, &origin, "live").await?;
-        let active = catalog_db::active_stream_ids(pool).await?;
+        let active = catalog_db::listed_active_stream_ids(pool).await?;
         report.live_removed = remove_stale(pool, &origin, "live", live, &active, dry_run).await;
 
         match sync_categories(state, dry_run).await {

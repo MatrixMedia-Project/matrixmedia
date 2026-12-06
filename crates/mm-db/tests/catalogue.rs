@@ -22,6 +22,11 @@ async fn ensure_migrations(pool: &PgPool) {
     }
 }
 
+/// The exporting server's name in the `list_since` calls: no test row has this
+/// origin, so only the gates that apply to every origin (feed provenance, suspended
+/// hosts) act on them.
+const EXPORTER: &str = "exporter.catalogue-test";
+
 fn lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
@@ -63,15 +68,21 @@ async fn catalogue_upsert_tombstone_expire() {
         .expect("upsert vod");
 
     let since = chrono::Utc::now() - chrono::Duration::minutes(5);
-    let rows = catalog_db::list_since(&pool, since, 100).await.expect("list");
+    let rows = catalog_db::list_since(&pool, EXPORTER, since, 100)
+        .await
+        .expect("list");
     let mine: Vec<_> = rows.iter().filter(|r| r.origin_server == origin).collect();
     assert_eq!(mine.len(), 2);
 
     // Upsert replaces in place (no duplicate).
     let mut changed = entry(&origin, "s1", "live");
     changed.title = Some("Changed".to_string());
-    catalog_db::upsert_entry(&pool, &changed).await.expect("re-upsert");
-    let rows = catalog_db::list_since(&pool, since, 100).await.expect("list 2");
+    catalog_db::upsert_entry(&pool, &changed)
+        .await
+        .expect("re-upsert");
+    let rows = catalog_db::list_since(&pool, EXPORTER, since, 100)
+        .await
+        .expect("list 2");
     let mine: Vec<_> = rows.iter().filter(|r| r.origin_server == origin).collect();
     assert_eq!(mine.len(), 2);
     assert!(mine.iter().any(|r| r.title.as_deref() == Some("Changed")));
@@ -80,11 +91,10 @@ async fn catalogue_upsert_tombstone_expire() {
     catalog_db::tombstone(&pool, &origin, "live", "s1")
         .await
         .expect("tombstone");
-    let rows = catalog_db::list_since(&pool, since, 100).await.expect("list 3");
-    assert_eq!(
-        rows.iter().filter(|r| r.origin_server == origin).count(),
-        1
-    );
+    let rows = catalog_db::list_since(&pool, EXPORTER, since, 100)
+        .await
+        .expect("list 3");
+    assert_eq!(rows.iter().filter(|r| r.origin_server == origin).count(), 1);
 
     // Expire: a live row backdated past the TTL disappears, VOD stays.
     catalog_db::upsert_entry(&pool, &entry(&origin, "s2", "live"))
@@ -102,6 +112,7 @@ async fn catalogue_upsert_tombstone_expire() {
     assert!(expired >= 1);
     let rows = catalog_db::list_since(
         &pool,
+        EXPORTER,
         chrono::Utc::now() - chrono::Duration::days(2),
         100,
     )
@@ -333,8 +344,14 @@ async fn upsert_if_changed_skips_identical_rows() {
     let e = entry(&origin, "c1", "creator");
     assert!(catalog_db::upsert_entry_if_changed(&pool, &e).await.expect("first"));
     let t_after_first = chrono::Utc::now();
-    assert!(!catalog_db::upsert_entry_if_changed(&pool, &e).await.expect("second"));
-    let rows = catalog_db::list_since(&pool, t_after_first, 1000).await.expect("list");
+    assert!(
+        !catalog_db::upsert_entry_if_changed(&pool, &e)
+            .await
+            .expect("second")
+    );
+    let rows = catalog_db::list_since(&pool, EXPORTER, t_after_first, 1000)
+        .await
+        .expect("list");
     assert!(
         !rows.iter().any(|r| r.origin_server == origin),
         "identical upsert must not bump updated_at"
@@ -350,10 +367,19 @@ async fn upsert_if_changed_skips_identical_rows() {
     assert!(catalog_db::upsert_entry_if_changed(&pool, &with_thumb).await.expect("thumb"));
     let mut no_thumb = with_thumb.clone();
     no_thumb.thumbnail_hint = None;
-    assert!(!catalog_db::upsert_entry_if_changed(&pool, &no_thumb).await.expect("none thumb"));
-    let rows = catalog_db::list_since(&pool, chrono::Utc::now() - chrono::Duration::minutes(5), 1000)
-        .await
-        .expect("list 2");
+    assert!(
+        !catalog_db::upsert_entry_if_changed(&pool, &no_thumb)
+            .await
+            .expect("none thumb")
+    );
+    let rows = catalog_db::list_since(
+        &pool,
+        EXPORTER,
+        chrono::Utc::now() - chrono::Duration::minutes(5),
+        1000,
+    )
+    .await
+    .expect("list 2");
     let row = rows
         .iter()
         .find(|r| r.origin_server == origin && r.resource_id == "c2")
@@ -408,7 +434,9 @@ async fn tombstone_host_removes_all_rows_of_user() {
     let n = catalog_db::tombstone_host(&pool, &origin, &a).await.expect("tombstone_host");
     assert_eq!(n, 3);
 
-    let rows = catalog_db::list_since(&pool, epoch, 100_000).await.expect("list");
+    let rows = catalog_db::list_since(&pool, EXPORTER, epoch, 100_000)
+        .await
+        .expect("list");
     let mine: Vec<_> = rows.iter().filter(|r| r.origin_server == origin).collect();
     assert_eq!(mine.len(), 1);
     assert_eq!(mine[0].resource_id, "r2");
@@ -650,7 +678,7 @@ async fn list_since_leaves_out_feed_rows() {
     let since = chrono::Utc::now() - chrono::Duration::seconds(5);
     seed_feed_fixture(&pool, &local, &remote, &tag).await;
 
-    let rows = catalog_db::list_since(&pool, since, 100_000)
+    let rows = catalog_db::list_since(&pool, EXPORTER, since, 100_000)
         .await
         .expect("list");
     for origin in [&local, &remote] {

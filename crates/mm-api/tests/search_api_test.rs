@@ -2266,15 +2266,31 @@ async fn create_stream_stores_discoverable_false() {
         "omitted means listed"
     );
 
-    // Leave no active stream behind for the other tests.
-    sqlx::query(
-        "UPDATE mm_streams SET status = 'ended', ended_at = now()
-         WHERE room_id IN (SELECT id FROM mm_rooms WHERE matrix_room_id LIKE $1)",
+    // Leave nothing behind: the streams (uuid ids) are found through their rooms.
+    let in_rooms = "(SELECT s.id FROM mm_streams s JOIN mm_rooms m ON m.id = s.room_id
+                     WHERE m.matrix_room_id LIKE $1)";
+    for q in [
+        format!("DELETE FROM mm_participants WHERE stream_id IN {in_rooms}"),
+        format!("DELETE FROM mm_public_catalogue WHERE resource_id IN {in_rooms}"),
+        format!("DELETE FROM mm_streams WHERE id IN {in_rooms}"),
+        "DELETE FROM mm_rooms WHERE matrix_room_id LIKE $1".to_string(),
+    ] {
+        sqlx::query(&q)
+            .bind(format!("%{tag}%"))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    let left: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM mm_streams WHERE id = ANY($1))
+              + (SELECT count(*) FROM mm_rooms WHERE matrix_room_id LIKE $2)",
     )
+    .bind(vec![unlisted, default])
     .bind(format!("%{tag}%"))
-    .execute(pool)
+    .fetch_one(pool)
     .await
     .unwrap();
+    assert_eq!(left, 0, "cleanup left rows behind");
 }
 
 /// A listed channel with an active, discoverable stream whose live row the start hook

@@ -549,6 +549,10 @@ pub struct ReconcileReport {
     pub live_removed: u64,
     pub channels: KindCounts,
     pub categories: KindCounts,
+    /// Local users Synapse reports deactivated that this run suspended (a dry run:
+    /// would suspend). See [`suspend_deactivated`].
+    #[serde(default)]
+    pub deactivated_suspended: u64,
 }
 
 /// Add a counted outcome of one upsert.
@@ -581,6 +585,198 @@ async fn remove_stale(
         }
     }
     removed
+}
+
+/// The server part of an MXID (`@ana:example.org:8448` -> `example.org:8448`).
+fn server_part(user_id: &str) -> Option<&str> {
+    user_id.strip_prefix('@')?.split_once(':').map(|(_, server)| server)
+}
+
+/// How many Synapse admin lookups a reconcile runs at once.
+const DEACTIVATION_LOOKUP_CONCURRENCY: usize = 8;
+
+/// Whether Synapse reports the account `user_id` deactivated, read through the admin API
+/// (`GET /_synapse/admin/v2/users/{id}` with the admin token, as
+/// `admin::check_synapse_admin` does). `Ok(false)`: not deactivated, or unknown to
+/// Synapse (404). `Err`: the lookup failed (request error, timeout, any other non-2xx,
+/// unreadable body). Only `deactivated` is read; the answer also carries the account's
+/// contact details, so it is never logged.
+async fn deactivated_in_synapse(
+    state: &SharedState,
+    token: &str,
+    user_id: &str,
+) -> Result<bool, mm_core::error::MMError> {
+    use mm_core::error::MMError;
+    let url = format!(
+        "{}/_synapse/admin/v2/users/{}",
+        state.config().matrix.homeserver_url.trim_end_matches('/'),
+        urlencoding::encode(user_id)
+    );
+    let resp = mm_core::http::shared()
+        .get(&url)
+        .header("Authorization", format!("Bearer {token}"))
+        .timeout(std::time::Duration::from_secs(5))
+        .send_timed(mm_core::http::DEP_SYNAPSE)
+        .await
+        .map_err(|e| MMError::Homeserver(format!("deactivation lookup: {e}")))?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(false);
+    }
+    if !status.is_success() {
+        return Err(MMError::Homeserver(format!("deactivation lookup: HTTP {status}")));
+    }
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| MMError::Homeserver(format!("deactivation lookup body: {e}")))?;
+    // Older Synapse releases answer 0/1 instead of a boolean.
+    Ok(match body.get("deactivated") {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::Number(n)) => n.as_i64().is_some_and(|n| n != 0),
+        _ => false,
+    })
+}
+
+/// The local users whose rows a reconcile of `scope` may add back: for `All`, every
+/// eligible creator and the hosts of the eligible recordings; for `User(u)`, `u` unless
+/// already suspended; for `Recording(r)`, its host when the recording is eligible. The
+/// eligibility queries leave suspended users out already, so a moderator's suspension
+/// is never overwritten. Users of other servers are dropped: the local Synapse cannot
+/// speak for them.
+async fn deactivation_candidates(
+    state: &SharedState,
+    origin: &str,
+    scope: &ReconcileScope,
+    filter: mm_db::catalog_db::RowFilter<'_>,
+) -> Result<std::collections::BTreeSet<String>, mm_core::error::MMError> {
+    use mm_db::catalog_db;
+    let pool = crate::guards::catalogue_pool(state);
+    let mut users = std::collections::BTreeSet::new();
+    match scope {
+        ReconcileScope::User(u) => {
+            let suspended = mm_db::moderation_db::is_user_suspended(&state.signup_pool, u)
+                .await
+                .map_err(|e| {
+                    mm_core::error::MMError::Internal(format!("suspension lookup: {e}"))
+                })?;
+            if !suspended {
+                users.insert(u.clone());
+            }
+        }
+        ReconcileScope::All | ReconcileScope::Recording(_) => {
+            users.extend(
+                catalog_db::eligible_creators(pool, origin, filter)
+                    .await?
+                    .into_iter()
+                    .map(|(u, _)| u),
+            );
+            users.extend(
+                catalog_db::eligible_recordings(pool, origin, filter)
+                    .await?
+                    .into_iter()
+                    .map(|r| r.stream.host_user_id),
+            );
+        }
+    }
+    users.retain(|u| server_part(u) == Some(origin));
+    Ok(users)
+}
+
+/// The deactivation check of `reconcile`. Only MatrixMedia's own deactivate paths flag
+/// a user in `mm_user_moderation`; an account deactivated straight in Synapse (its
+/// admin API, synadm) stays eligible, so the passes would add its rows back. This asks
+/// Synapse about each candidate (see [`deactivation_candidates`]) and, on a real run,
+/// suspends every deactivated one (`system`, "deactivated in Synapse"), so every
+/// suspension gate leaves them out, and removes their rows with tombstones, as the
+/// `deactivate_user` moderation action does. Synapse's own suspend is not called: the
+/// account is deactivated already. A dry run asks and counts, and writes nothing.
+///
+/// Fails open, never failing the reconcile: without an admin token the check is
+/// skipped; a failed lookup keeps that user (one `warn` with the count); a failed
+/// candidate read skips the check. Returns how many users were (or, in a dry run,
+/// would be) suspended.
+async fn suspend_deactivated(
+    state: &SharedState,
+    scope: &ReconcileScope,
+    filter: mm_db::catalog_db::RowFilter<'_>,
+    dry_run: bool,
+) -> u64 {
+    use futures::StreamExt;
+    let cfg = state.config();
+    let token = cfg.matrix.synapse_admin_token.as_str();
+    if token.is_empty() {
+        tracing::warn!(
+            "catalogue: MM_SYNAPSE_ADMIN_TOKEN not configured; reconcile skips the check for users deactivated in Synapse"
+        );
+        return 0;
+    }
+    let origin = cfg.matrix.server_name.as_str();
+    let users = match deactivation_candidates(state, origin, scope, filter).await {
+        Ok(users) => users,
+        Err(e) => {
+            tracing::warn!(error = %e, "catalogue: deactivation check skipped, candidate read failed");
+            return 0;
+        }
+    };
+    let lookups: Vec<(String, Result<bool, mm_core::error::MMError>)> =
+        futures::stream::iter(users)
+            .map(|user| async move {
+                let res = deactivated_in_synapse(state, token, &user).await;
+                (user, res)
+            })
+            .buffer_unordered(DEACTIVATION_LOOKUP_CONCURRENCY)
+            .collect()
+            .await;
+
+    let pool = crate::guards::catalogue_pool(state);
+    let mut suspended = 0u64;
+    let mut lookup_failures = 0u64;
+    for (user_id, res) in lookups {
+        match res {
+            Ok(false) => {}
+            Err(e) => {
+                lookup_failures += 1;
+                tracing::debug!(user_id, error = %e, "catalogue: deactivation lookup failed");
+            }
+            Ok(true) if dry_run => {
+                suspended += 1;
+                tracing::info!(
+                    user_id,
+                    "catalogue: user deactivated in Synapse would be suspended (dry run)"
+                );
+            }
+            Ok(true) => {
+                if let Err(e) = mm_db::moderation_db::set_user_suspended(
+                    &state.signup_pool,
+                    &user_id,
+                    true,
+                    "system",
+                    "deactivated in Synapse",
+                )
+                .await
+                {
+                    tracing::warn!(user_id, error = %e, "catalogue: suspending a user deactivated in Synapse failed");
+                    continue;
+                }
+                suspended += 1;
+                tracing::info!(
+                    user_id,
+                    "catalogue: user deactivated in Synapse suspended and removed from search"
+                );
+                if let Err(e) = mm_db::catalog_db::tombstone_host(pool, origin, &user_id).await {
+                    tracing::warn!(user_id, error = %e, "catalogue: deactivated user tombstone failed");
+                }
+            }
+        }
+    }
+    if lookup_failures > 0 {
+        tracing::warn!(
+            lookup_failures,
+            "catalogue: reconcile kept users whose Synapse deactivation lookup failed"
+        );
+    }
+    suspended
 }
 
 /// The recordings pass of `reconcile`: snapshot the `vod` rows in scope, read
@@ -644,13 +840,15 @@ async fn reconcile_recordings(
 
 /// Bring the catalogue in line with the database: add every eligible item,
 /// remove rows that should not be there. Idempotent (unchanged rows are not
-/// rewritten). With `dry_run` nothing is written or removed (and a dry run's
-/// eligibility reads the room rows as they are, before the channel changes a
-/// real run would make).
+/// rewritten). Before the recordings and creators passes, local users Synapse
+/// reports deactivated are suspended and their rows removed (see
+/// [`suspend_deactivated`]). With `dry_run` nothing is written or removed (and a
+/// dry run's eligibility reads the room rows as they are, before the channel and
+/// suspension changes a real run would make).
 ///
 /// `Err` only when the eligibility queries cannot be read; a bad row or a
-/// failed channel/category sync is logged and skipped, and a failed category
-/// list skips the recordings pass.
+/// failed channel/category sync is logged and skipped, a failed category
+/// list skips the recordings pass, and a failed Synapse lookup never fails it.
 pub async fn reconcile(
     state: &SharedState,
     scope: ReconcileScope,
@@ -676,6 +874,18 @@ pub async fn reconcile(
             Ok(c) => report.channels = c,
             Err(e) => tracing::warn!(error = %e, "catalogue: reconcile channel sync failed"),
         }
+    }
+
+    // Users deactivated straight in Synapse are not flagged here, so the passes below
+    // would add their rows back: suspend them first. Fails open (see
+    // `suspend_deactivated`). A full real run drops trending's cache at the end; a
+    // scoped one does it here, as the moderation hook does after a suspension.
+    report.deactivated_suspended = suspend_deactivated(state, &scope, filter, dry_run).await;
+    if !dry_run
+        && report.deactivated_suspended > 0
+        && !matches!(scope, ReconcileScope::All)
+    {
+        invalidate_trending(state.trending_engine.as_deref()).await;
     }
 
     // Order matters for every kind below: read the existing rows FIRST, then the
@@ -907,6 +1117,15 @@ mod tests {
         // A chosen name stays, even one that differs from the localpart only in case.
         assert_eq!(creator_title(Some("Kai"), Some("Other"), "@kai:x"), "Kai");
         assert_eq!(creator_title(Some("kai fan"), Some("Kai"), "@kai:x"), "kai fan");
+    }
+
+    #[test]
+    fn server_part_keeps_a_port_and_rejects_non_mxids() {
+        assert_eq!(server_part("@ana:example.org"), Some("example.org"));
+        assert_eq!(server_part("@ana:example.org:8448"), Some("example.org:8448"));
+        assert_eq!(server_part("@ana:"), Some(""));
+        assert_eq!(server_part("@ana"), None);
+        assert_eq!(server_part("ana:example.org"), None);
     }
 
     #[test]

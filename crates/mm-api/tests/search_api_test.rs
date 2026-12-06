@@ -93,6 +93,12 @@ async fn start() -> Option<Server> {
 }
 
 async fn start_with_search_limit(per_minute: u32) -> Option<Server> {
+    start_with(per_minute, |_| {}).await
+}
+
+/// `start_with_search_limit`, with `tweak` applied to the config the server reads. It
+/// runs after the settings boot, so the shared settings rows keep the base config.
+async fn start_with(per_minute: u32, tweak: impl FnOnce(&mut Config)) -> Option<Server> {
     let pool = require_or_try_pool().await?;
     mm_db::run_pg_migrations(&pool).await.expect("migrations");
     let database_url = std::env::var("MM_DATABASE_URL").expect("require_or_try_pool saw it");
@@ -117,6 +123,7 @@ async fn start_with_search_limit(per_minute: u32) -> Option<Server> {
     )
     .await
     .expect("settings boot");
+    tweak(&mut config);
 
     assert!(!config.monetization.enabled, "payments must be off for this test");
     let hs_client = HomeserverClient::new(hs_url, String::new(), "@bot:example.org".into());
@@ -3557,5 +3564,208 @@ async fn patch_drops_trending_cache_only_when_the_switch_changes() {
         ids.contains(&late) && !ids.contains(&f.stream),
         "a change dropped it: {ids:?}"
     );
+    drop_tagged(pool, &f.tag).await;
+}
+
+// ---- users deactivated directly in Synapse -----------------------------------
+
+/// The Synapse admin API path the reconcile asks about `user` (the stub matches the
+/// decoded path).
+fn synapse_user_path(user: &str) -> String {
+    format!("/_synapse/admin/v2/users/{user}")
+}
+
+/// How many times the stub was asked about `user` through the Synapse admin API.
+fn synapse_lookups(server: &Server, user: &str) -> usize {
+    let path = synapse_user_path(user);
+    server
+        .stub
+        .recorded()
+        .iter()
+        .filter(|r| r.method == "GET" && r.path == path)
+        .count()
+}
+
+/// Make the stub's Synapse admin API say whether `user` is deactivated.
+fn answer_deactivated(server: &Server, user: &str, deactivated: bool) {
+    server.stub.answer_get(
+        &synapse_user_path(user),
+        StatusCode::OK,
+        serde_json::json!({ "name": user, "admin": false, "deactivated": deactivated }),
+    );
+}
+
+async fn reconcile_all(server: &Server, dry_run: bool) -> mm_api::catalogue::ReconcileReport {
+    mm_api::catalogue::reconcile(&server.state, mm_api::catalogue::ReconcileScope::All, dry_run)
+        .await
+        .expect("reconcile")
+}
+
+struct DeactivationFixture {
+    tag: String,
+    host: String,
+    rec: String,
+    room_pk: i64,
+}
+
+/// A host whose MXID ends in `:{server_part}`, with an ended, discoverable stream in a
+/// listed channel and a ready recording. The test server's name is empty, so `""` makes
+/// a local user. One real full reconcile writes their creator and vod rows: the stub
+/// answers the admin lookup with 404 (unknown: not deactivated) until a test says
+/// otherwise.
+async fn deactivation_fixture(server: &Server, server_part: &str) -> DeactivationFixture {
+    let pool = &server.pool;
+    let origin = Config::default().matrix.server_name.clone();
+    let tag = Uuid::new_v4().simple().to_string();
+    let host = format!("@dz_{tag}:{server_part}");
+    let room_id = format!("!dz_{tag}:test");
+    let room_pk = insert_mm_room(pool, &room_id).await;
+    list_channels(server, &[&room_id]);
+    seed_channel(pool, &room_id).await;
+    let stream = format!("dzs_{tag}");
+    insert_stream(pool, &stream, room_pk, &host, "ended", true, false).await;
+    let rec = format!("dzr_{tag}");
+    insert_recording(pool, &rec, &stream, room_pk, &host, "ready", false).await;
+
+    reconcile_all(server, false).await;
+    assert!(creator_ids(pool).await.contains(&host), "fixture: creator row written");
+    assert!(local_vods(pool, &origin, &tag).await.contains(&rec), "fixture: vod row written");
+    DeactivationFixture { tag, host, rec, room_pk }
+}
+
+/// A user deactivated straight in Synapse (not through MatrixMedia) is suspended by the
+/// next reconcile, which removes their creator and vod rows with tombstones; search no
+/// longer returns them, and a later run neither asks again nor counts them.
+#[tokio::test]
+async fn reconcile_suspends_a_creator_deactivated_in_synapse() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let pool = &server.pool;
+    let origin = Config::default().matrix.server_name.clone();
+    let f = deactivation_fixture(&server, "").await;
+    let who = format!("@viewer_{}:s", f.tag);
+    let found = search_ids(&server, &f.tag, &who).await;
+    assert!(found.contains(&f.rec) && found.contains(&f.host), "before: {found:?}");
+
+    answer_deactivated(&server, &f.host, true);
+    let report = reconcile_all(&server, false).await;
+    assert_eq!(report.deactivated_suspended, 1);
+    assert_eq!(
+        moderation_row(pool, &f.host).await,
+        Some((true, Some("system".to_string()), Some("deactivated in Synapse".to_string())))
+    );
+    assert!(!creator_ids(pool).await.contains(&f.host), "creator row removed");
+    assert!(!local_vods(pool, &origin, &f.tag).await.contains(&f.rec), "vod row removed");
+    assert!(tombstone_exists(pool, &origin, "creator", &f.host).await);
+    assert!(tombstone_exists(pool, &origin, "vod", &f.rec).await);
+    let found = search_ids(&server, &f.tag, &who).await;
+    assert!(!found.contains(&f.rec) && !found.contains(&f.host), "after: {found:?}");
+
+    let asked = synapse_lookups(&server, &f.host);
+    let report = reconcile_all(&server, false).await;
+    assert_eq!(report.deactivated_suspended, 0, "already suspended: not counted again");
+    assert_eq!(synapse_lookups(&server, &f.host), asked, "nor asked about again");
+    assert!(!creator_ids(pool).await.contains(&f.host), "nothing came back");
+    drop_tagged(pool, &f.tag).await;
+}
+
+/// A failed lookup (here a 500) keeps the user and their rows, and the reconcile still
+/// succeeds.
+#[tokio::test]
+async fn reconcile_keeps_users_when_the_lookup_fails() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let pool = &server.pool;
+    let origin = Config::default().matrix.server_name.clone();
+    let f = deactivation_fixture(&server, "").await;
+
+    server.stub.answer_get(
+        &synapse_user_path(&f.host),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        serde_json::json!({ "errcode": "M_UNKNOWN", "error": "stub failure" }),
+    );
+    let asked = synapse_lookups(&server, &f.host);
+    let report = reconcile_all(&server, false).await;
+    assert!(synapse_lookups(&server, &f.host) > asked, "the lookup was made");
+    assert_eq!(report.deactivated_suspended, 0);
+    assert_eq!(moderation_row(pool, &f.host).await, None, "nothing suspended");
+    assert!(creator_ids(pool).await.contains(&f.host), "creator row kept");
+    assert!(local_vods(pool, &origin, &f.tag).await.contains(&f.rec), "vod row kept");
+    drop_tagged(pool, &f.tag).await;
+}
+
+/// Without a Synapse admin token (self-hosters) the check is skipped: no lookup is made
+/// and the rows stay.
+#[tokio::test]
+async fn reconcile_skips_the_check_without_an_admin_token() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start_with(60, |c| c.matrix.synapse_admin_token.clear()).await else {
+        return;
+    };
+    let pool = &server.pool;
+    let origin = Config::default().matrix.server_name.clone();
+    let f = deactivation_fixture(&server, "").await;
+
+    answer_deactivated(&server, &f.host, true);
+    let report = reconcile_all(&server, false).await;
+    assert!(
+        !server.stub.recorded().iter().any(|r| r.path.contains("/_synapse/admin/v2/users/")),
+        "no admin lookup without a token"
+    );
+    assert_eq!(report.deactivated_suspended, 0);
+    assert_eq!(moderation_row(pool, &f.host).await, None, "nothing suspended");
+    assert!(creator_ids(pool).await.contains(&f.host), "creator row kept");
+    assert!(local_vods(pool, &origin, &f.tag).await.contains(&f.rec), "vod row kept");
+    drop_tagged(pool, &f.tag).await;
+}
+
+/// A dry run counts the users a real run would suspend, and writes nothing.
+#[tokio::test]
+async fn dry_run_counts_but_does_not_suspend() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let pool = &server.pool;
+    let origin = Config::default().matrix.server_name.clone();
+    let f = deactivation_fixture(&server, "").await;
+
+    answer_deactivated(&server, &f.host, true);
+    let report = reconcile_all(&server, true).await;
+    assert!(report.dry_run);
+    assert_eq!(report.deactivated_suspended, 1);
+    assert_eq!(moderation_row(pool, &f.host).await, None, "nothing suspended");
+    assert!(creator_ids(pool).await.contains(&f.host), "creator row kept");
+    assert!(local_vods(pool, &origin, &f.tag).await.contains(&f.rec), "vod row kept");
+    assert!(!tombstone_exists(pool, &origin, "creator", &f.host).await);
+    assert!(!tombstone_exists(pool, &origin, "vod", &f.rec).await);
+    drop_tagged(pool, &f.tag).await;
+}
+
+/// Only users of this server are looked up: the local Synapse cannot speak for another
+/// server's users. A local host in the same channel is the control: asked and suspended.
+#[tokio::test]
+async fn remote_mxids_are_not_checked() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let pool = &server.pool;
+    let origin = Config::default().matrix.server_name.clone();
+    let f = deactivation_fixture(&server, "remote.example").await;
+    let local = format!("@dzlocal_{}:", f.tag);
+    let local_stream = format!("dzls_{}", f.tag);
+    insert_stream(pool, &local_stream, f.room_pk, &local, "ended", true, false).await;
+    let local_rec = format!("dzlr_{}", f.tag);
+    insert_recording(pool, &local_rec, &local_stream, f.room_pk, &local, "ready", false).await;
+
+    answer_deactivated(&server, &f.host, true);
+    answer_deactivated(&server, &local, true);
+    let report = reconcile_all(&server, false).await;
+    assert_eq!(synapse_lookups(&server, &f.host), 0, "the remote user is never asked about");
+    assert_eq!(moderation_row(pool, &f.host).await, None, "nor suspended");
+    assert!(creator_ids(pool).await.contains(&f.host), "their creator row stays");
+    assert!(local_vods(pool, &origin, &f.tag).await.contains(&f.rec), "their vod row stays");
+
+    assert_eq!(synapse_lookups(&server, &local), 1, "the local user is asked about");
+    assert_eq!(report.deactivated_suspended, 1);
+    assert!(moderation_row(pool, &local).await.is_some_and(|m| m.0), "and suspended");
+    assert!(!local_vods(pool, &origin, &f.tag).await.contains(&local_rec));
     drop_tagged(pool, &f.tag).await;
 }

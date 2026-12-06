@@ -456,6 +456,11 @@ pub async fn sync_local_channels_with_cap(
             }
         }
     }
+    // A removed channel takes its live streams out of trending (the room gate): the
+    // cached list must not keep them.
+    if !dry_run && counts.removed > 0 {
+        invalidate_trending(state.trending_engine.as_deref()).await;
+    }
     Ok(counts)
 }
 

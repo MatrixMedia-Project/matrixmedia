@@ -68,16 +68,18 @@ async fn metadata_round_trip_normalised_tags_and_forced_rating() {
     ]);
     assert_eq!(tags, vec!["live", "music", "a", "b", "c"]);
 
-    db.update_stream_metadata(
-        &id,
-        Some(music.id),
-        tags.clone(),
-        Some("en".to_string()),
-        Some("mature".to_string()),
-        None,
-    )
-    .await
-    .expect("set metadata");
+    let changed = db
+        .update_stream_metadata(
+            &id,
+            Some(music.id),
+            tags.clone(),
+            Some("en".to_string()),
+            Some("mature".to_string()),
+            None,
+        )
+        .await
+        .expect("set metadata");
+    assert!(!changed, "no switch in the edit: nothing changed");
 
     let loaded = db
         .get_stream(&id)
@@ -123,9 +125,11 @@ async fn metadata_round_trip_normalised_tags_and_forced_rating() {
     );
 
     // Non-rating fields still update under a forced rating, the unlist switch too.
-    db.update_stream_metadata(&id, None, vec!["x".to_string()], None, None, Some(false))
+    let changed = db
+        .update_stream_metadata(&id, None, vec!["x".to_string()], None, None, Some(false))
         .await
         .expect("metadata without rating still updates");
+    assert!(changed, "true -> false is a change");
     let loaded = db
         .get_stream(&id)
         .await
@@ -134,10 +138,19 @@ async fn metadata_round_trip_normalised_tags_and_forced_rating() {
     assert_eq!(loaded.tags, vec!["x"]);
     assert!(!loaded.discoverable);
 
+    // The stored value again: no change.
+    let changed = db
+        .update_stream_metadata(&id, None, vec!["x".to_string()], None, None, Some(false))
+        .await
+        .expect("same switch");
+    assert!(!changed, "false -> false is no change");
+
     // `None` keeps the switch as it is.
-    db.update_stream_metadata(&id, None, vec!["y".to_string()], None, None, None)
+    let changed = db
+        .update_stream_metadata(&id, None, vec!["y".to_string()], None, None, None)
         .await
         .expect("metadata without the switch");
+    assert!(!changed);
     let loaded = db
         .get_stream(&id)
         .await

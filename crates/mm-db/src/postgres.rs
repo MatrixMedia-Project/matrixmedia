@@ -492,13 +492,17 @@ impl Database for PgDatabase {
         language: Option<String>,
         content_rating: Option<String>,
         discoverable: Option<bool>,
-    ) -> Result<(), MMError> {
+    ) -> Result<bool, MMError> {
+        // The switch's previous value comes from a locked read of the row in the same
+        // statement (`prev`), so "changed" is exact even when edits overlap.
         if let Some(rating) = &content_rating {
-            let updated = sqlx::query(
-                "UPDATE mm_streams
+            let updated: Option<(bool, bool)> = sqlx::query_as(
+                "UPDATE mm_streams s
                  SET category_id = $1, tags = $2, language = $3, content_rating = $4,
-                     discoverable = COALESCE($6, discoverable)
-                 WHERE id = $5 AND rating_forced = FALSE",
+                     discoverable = COALESCE($6, s.discoverable)
+                 FROM (SELECT id, discoverable FROM mm_streams WHERE id = $5 FOR UPDATE) prev
+                 WHERE s.id = prev.id AND s.rating_forced = FALSE
+                 RETURNING prev.discoverable, s.discoverable",
             )
             .bind(category_id)
             .bind(&tags)
@@ -506,45 +510,47 @@ impl Database for PgDatabase {
             .bind(rating)
             .bind(&stream_id.0)
             .bind(discoverable)
-            .execute(&self.pool)
+            .fetch_optional(&self.pool)
             .await
             .map_err(db_err)?;
-            if updated.rows_affected() == 0 {
-                // Either the stream is missing, or its rating is forced.
-                let exists: Option<(bool,)> =
-                    sqlx::query_as("SELECT rating_forced FROM mm_streams WHERE id = $1")
-                        .bind(&stream_id.0)
-                        .fetch_optional(&self.pool)
-                        .await
-                        .map_err(db_err)?;
-                return match exists {
-                    Some((true,)) => Err(MMError::api(
-                        mm_core::error::ErrorCode::Forbidden,
-                        "content rating is forced by a moderator",
-                    )),
-                    Some((false,)) => Ok(()),
-                    None => Err(MMError::api(
-                        mm_core::error::ErrorCode::NotFound,
-                        "stream not found",
-                    )),
-                };
+            if let Some((before, after)) = updated {
+                return Ok(before != after);
             }
-            return Ok(());
+            // Either the stream is missing, or its rating is forced.
+            let exists: Option<(bool,)> =
+                sqlx::query_as("SELECT rating_forced FROM mm_streams WHERE id = $1")
+                    .bind(&stream_id.0)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(db_err)?;
+            return match exists {
+                Some((true,)) => Err(MMError::api(
+                    mm_core::error::ErrorCode::Forbidden,
+                    "content rating is forced by a moderator",
+                )),
+                Some((false,)) => Ok(false),
+                None => Err(MMError::api(
+                    mm_core::error::ErrorCode::NotFound,
+                    "stream not found",
+                )),
+            };
         }
-        sqlx::query(
-            "UPDATE mm_streams SET category_id = $1, tags = $2, language = $3,
-                 discoverable = COALESCE($5, discoverable)
-             WHERE id = $4",
+        let updated: Option<(bool, bool)> = sqlx::query_as(
+            "UPDATE mm_streams s SET category_id = $1, tags = $2, language = $3,
+                 discoverable = COALESCE($5, s.discoverable)
+             FROM (SELECT id, discoverable FROM mm_streams WHERE id = $4 FOR UPDATE) prev
+             WHERE s.id = prev.id
+             RETURNING prev.discoverable, s.discoverable",
         )
         .bind(category_id)
         .bind(&tags)
         .bind(&language)
         .bind(&stream_id.0)
         .bind(discoverable)
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .map_err(db_err)?;
-        Ok(())
+        Ok(updated.is_some_and(|(before, after)| before != after))
     }
 
     async fn force_stream_rating(

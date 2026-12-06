@@ -224,17 +224,20 @@ async fn remove_live_row(pool: &sqlx::PgPool, origin: &str, stream_id: &str) {
 ///   [`current_live_entry`]), and removed otherwise. An end or unlist that lands
 ///   while this runs may remove the row before the write, so the stream is read
 ///   again after it and the row removed if it no longer qualifies.
-/// - `switch_in_edit` (the edit carried `discoverable`, changed or not): the host is
-///   reconciled ([`ReconcileScope::User`]), which recomputes their `vod` rows and
-///   their creator row from the database. Unlisting removes the stream's recordings
-///   and, unless something else keeps it (a profile, another listed stream), the
-///   creator row; relisting, live or ended, restores them. Trending's cache is
-///   dropped.
+/// - `switch` is not [`SwitchEdit::Absent`] (the edit carried `discoverable`,
+///   changed or not): the host is reconciled ([`ReconcileScope::User`]), which
+///   recomputes their `vod` rows and their creator row from the database.
+///   Unlisting removes the stream's recordings and, unless something else keeps it
+///   (a profile, another listed stream), the creator row; relisting, live or ended,
+///   restores them. A repeat of the stored value still reconciles, so it repairs a
+///   cleanup an overlapping edit skipped.
+/// - [`SwitchEdit::Changed`] only: trending's cache is dropped. Apps resend the
+///   whole form, so dropping it on every repeat would defeat the cache.
 pub async fn on_stream_changed(
     state: &SharedState,
     stream: &mm_db::models::Stream,
     matrix_room_id: &str,
-    switch_in_edit: bool,
+    switch: SwitchEdit,
 ) {
     let pool = crate::guards::catalogue_pool(state);
     let origin = state.config().matrix.server_name.clone();
@@ -258,18 +261,30 @@ pub async fn on_stream_changed(
         None => remove_live_row(pool, &origin, &stream.id).await,
     }
 
-    if switch_in_edit {
-        if let Err(e) = reconcile(
+    if switch != SwitchEdit::Absent
+        && let Err(e) = reconcile(
             state,
             ReconcileScope::User(stream.host_user_id.clone()),
             false,
         )
         .await
-        {
-            tracing::warn!(stream_id = %stream.id, error = %e, "catalogue: host reconcile failed");
-        }
+    {
+        tracing::warn!(stream_id = %stream.id, error = %e, "catalogue: host reconcile failed");
+    }
+    if switch == SwitchEdit::Changed {
         invalidate_trending(state.trending_engine.as_deref()).await;
     }
+}
+
+/// What an edit did to a stream's discoverability switch (for [`on_stream_changed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchEdit {
+    /// The edit did not carry `discoverable`.
+    Absent,
+    /// It carried the value already stored.
+    Unchanged,
+    /// It changed the stored value.
+    Changed,
 }
 
 /// Make sure the streamer has a `kind=creator` catalogue row and refresh its

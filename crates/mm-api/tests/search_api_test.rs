@@ -3222,8 +3222,11 @@ async fn refresh_follows_the_stored_switch_not_the_callers_copy() {
         .execute(pool)
         .await
         .unwrap();
-    for _ in 0..2 {
-        mm_api::catalogue::on_stream_changed(&server.state, &stale, &f.channel, true).await;
+    for switch in [
+        mm_api::catalogue::SwitchEdit::Changed,
+        mm_api::catalogue::SwitchEdit::Unchanged,
+    ] {
+        mm_api::catalogue::on_stream_changed(&server.state, &stale, &f.channel, switch).await;
     }
     assert!(
         !live_ids(pool, &f.tag).await.contains(&f.stream),
@@ -3498,4 +3501,61 @@ async fn channel_sync_removal_drops_trending_cache() {
         "gone now, not when the cache expires"
     );
     drop_tagged(&server.pool, &f.tag).await;
+}
+
+/// A PATCH drops trending's cache only when the stored switch changes: resending the
+/// stored value (apps send their whole form) keeps the cached list; a real change
+/// drops it.
+#[tokio::test]
+async fn patch_drops_trending_cache_only_when_the_switch_changes() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let pool = &server.pool;
+    let f = live_fixture(&server).await;
+    assert!(
+        served_trending(&server, &f.tag).await.contains(&f.stream),
+        "cached with it"
+    );
+    // A second live stream appears after the cache was filled: only a fresh
+    // computation can list it, so it shows whether the cache was dropped.
+    let late = format!("slate_{}", f.tag);
+    let pk: i64 = sqlx::query_scalar("SELECT room_id FROM mm_streams WHERE id = $1")
+        .bind(&f.stream)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    insert_stream(pool, &late, pk, &f.host, "active", true, false).await;
+    let channel = f.channel.clone();
+    mm_db::catalog_db::upsert_entry(
+        pool,
+        &local_row("live", &late, Some(&channel), &f.host, "Late"),
+    )
+    .await
+    .unwrap();
+
+    patch_stream(
+        &server,
+        &f.stream,
+        &f.host,
+        serde_json::json!({ "discoverable": true }),
+    )
+    .await;
+    assert!(
+        !served_trending(&server, &f.tag).await.contains(&late),
+        "the same switch value kept the cached list"
+    );
+
+    patch_stream(
+        &server,
+        &f.stream,
+        &f.host,
+        serde_json::json!({ "discoverable": false }),
+    )
+    .await;
+    let ids = served_trending(&server, &f.tag).await;
+    assert!(
+        ids.contains(&late) && !ids.contains(&f.stream),
+        "a change dropped it: {ids:?}"
+    );
+    drop_tagged(pool, &f.tag).await;
 }

@@ -953,7 +953,12 @@ pub(crate) async fn publish_stream_started(
     // Go-live follow fan-out (V065): best-effort, spawned so stream
     // creation never waits on followers' rooms.
     crate::follow_rooms::spawn_notify_go_live(state, stream, title.map(str::to_string));
-    crate::directory_announce::announce_started(state, stream, title.map(str::to_string));
+    crate::directory_announce::announce_started(
+        state,
+        stream,
+        matrix_room_id,
+        title.map(str::to_string),
+    );
     // Public catalogue (V070, C1): live entry for discoverable streams.
     // Spawned/best-effort like the fan-out above.
     {

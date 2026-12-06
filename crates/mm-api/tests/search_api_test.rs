@@ -1154,10 +1154,7 @@ async fn search_shows_local_rows_only_while_their_channel_is_listed() {
     let peer_room = format!("!p_{tag}:peer");
     let mut peer = local_row("vod", &format!("peervod-{tag}"), Some(&peer_room), &host, "Peer");
     peer.origin_server = PEER.into();
-    peer.provenance = "feed".into();
-    // The peer lists its room as a channel: a feed row needs that (the peer's own gate).
-    let peer_channel = mm_db::catalog_db::room_entry(PEER, &peer_room, "Peer channel");
-    for e in [&vod, &live, &peer, &peer_channel] {
+    for e in [&vod, &live, &peer] {
         mm_db::catalog_db::upsert_entry(pool, e).await.unwrap();
     }
     let who = format!("@viewer_{tag}:s");
@@ -1728,6 +1725,285 @@ async fn related_same_category_skips_gated_rows() {
     assert!(
         !ids.contains(&ok),
         "a gated stream lends its category to nothing: {ids:?}"
+    );
+    drop_tagged(pool, &tag).await;
+}
+
+// ---- task 10 fix round 1 ------------------------------------------------------
+
+fn discovery_service(pool: &PgPool) -> mm_recommendations::DiscoveryService {
+    let origin = Config::default().matrix.server_name.clone();
+    mm_recommendations::DiscoveryService::new(
+        pool.clone(),
+        Arc::new(mm_recommendations::TrendingEngine::new(
+            pool.clone(),
+            origin.clone(),
+        )),
+        origin,
+    )
+}
+
+/// Stream ids `related(stream)` returns, among those containing `tag`.
+async fn related_ids(pool: &PgPool, stream: &str, tag: &str) -> std::collections::HashSet<String> {
+    let items = discovery_service(pool).related(stream, 10).await;
+    tagged(items.into_iter().map(|i| i.stream_id).collect(), tag)
+}
+
+/// F2: a `provenance='feed'` row, ours or a peer's, never reaches search, trending or
+/// related, even in a room its origin lists as a channel. A peer row with another
+/// provenance stays visible on all three.
+#[tokio::test]
+async fn feed_rows_never_reach_search_trending_or_related() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let pool = &server.pool;
+    let tag = Uuid::new_v4().simple().to_string();
+    let channel = format!("!feedch_{tag}:test");
+    seed_channel(pool, &channel).await;
+    let channel_pk = insert_mm_room(pool, &channel).await;
+    let peer_room = format!("!feedp_{tag}:peer");
+    let slug = format!("cat-{tag}");
+    let row =
+        |id: &str, room: &str, origin: &str, provenance: &str| mm_db::models::CatalogueEntry {
+            origin_server: origin.into(),
+            provenance: provenance.into(),
+            category_slug: Some(slug.clone()),
+            ..local_row("live", id, Some(room), &format!("@h_{id}:s"), "Feed gate")
+        };
+    let origin = Config::default().matrix.server_name.clone();
+    let seed = format!("seed-{tag}");
+    insert_stream(
+        pool,
+        &seed,
+        channel_pk,
+        &format!("@h_{seed}:s"),
+        "active",
+        true,
+        false,
+    )
+    .await;
+    let (local_feed, peer_feed, peer_synced) = (
+        format!("lfeed-{tag}"),
+        format!("pfeed-{tag}"),
+        format!("psync-{tag}"),
+    );
+    for e in [
+        &row(&seed, &channel, &origin, "local"),
+        &row(&local_feed, &channel, &origin, "feed"),
+        &mm_db::catalog_db::room_entry(PEER, &peer_room, "Peer channel"),
+        &row(&peer_feed, &peer_room, PEER, "feed"),
+        &row(&peer_synced, &peer_room, PEER, "local"),
+    ] {
+        mm_db::catalog_db::upsert_entry(pool, e).await.unwrap();
+    }
+
+    let who = format!("@viewer_{tag}:s");
+    for (surface, ids) in [
+        ("search", search_ids(&server, &tag, &who).await),
+        ("trending", trending_ids(pool, &tag).await),
+        ("related", related_ids(pool, &seed, &tag).await),
+    ] {
+        assert!(
+            !ids.contains(&local_feed) && !ids.contains(&peer_feed),
+            "{surface}: {ids:?}"
+        );
+        assert!(ids.contains(&peer_synced), "{surface}: {ids:?}");
+    }
+    drop_tagged(pool, &tag).await;
+}
+
+/// F2: the catalogue sync export never hands a peer a `provenance='feed'` row.
+#[tokio::test]
+async fn federation_catalog_never_exports_feed_rows() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let tag = Uuid::new_v4().simple().to_string();
+    let since = chrono::Utc::now() - chrono::Duration::seconds(5);
+    let room = format!("!feedexp_{tag}:test");
+    let host = format!("@h_{tag}:s");
+    let mut feed = local_row("live", &format!("feed-{tag}"), Some(&room), &host, "Feed");
+    feed.provenance = "feed".into();
+    let local = local_row("live", &format!("local-{tag}"), Some(&room), &host, "Local");
+    for e in [&feed, &local] {
+        mm_db::catalog_db::upsert_entry(&server.pool, e)
+            .await
+            .unwrap();
+    }
+    let resp = reqwest::Client::new()
+        .get(format!("{}/_mm/federation/v1/catalog", server.base))
+        .query(&[("since", since.to_rfc3339()), ("limit", "1000".to_string())])
+        .header("x-mm-origin-server", PEER)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    let ids: std::collections::HashSet<String> = body["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|e| e["resource_id"].as_str().unwrap().to_string())
+        .collect();
+    let ids = tagged(ids, &tag);
+    assert!(ids.contains(&local.resource_id), "{body}");
+    assert!(!ids.contains(&feed.resource_id), "{body}");
+    drop_tagged(&server.pool, &tag).await;
+}
+
+/// F2: a local row the old feed mirror overwrote with `provenance='feed'` is hidden
+/// until the startup reconcile rewrites it with the writer's provenance; then it is
+/// searchable again.
+#[tokio::test]
+async fn reconcile_rewrites_a_feed_row_with_the_writers_provenance() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let origin = Config::default().matrix.server_name.clone();
+    let f = reconcile_fixture(&server).await;
+    let mut stale = local_row(
+        "vod",
+        &f.r1,
+        Some(&f.room),
+        &f.host,
+        "Overwritten by the feed",
+    );
+    stale.provenance = "feed".into();
+    mm_db::catalog_db::upsert_entry(&server.pool, &stale)
+        .await
+        .unwrap();
+    let who = format!("@viewer_{}:s", f.tag);
+    assert!(
+        !search_ids(&server, &f.tag, &who).await.contains(&f.r1),
+        "a feed row is hidden"
+    );
+
+    mm_api::catalogue::reconcile(&server.state, mm_api::catalogue::ReconcileScope::All, false)
+        .await
+        .unwrap();
+    let provenance: String = sqlx::query_scalar(
+        "SELECT provenance FROM mm_public_catalogue
+         WHERE origin_server = $1 AND kind = 'vod' AND resource_id = $2",
+    )
+    .bind(&origin)
+    .bind(&f.r1)
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
+    assert_eq!(provenance, "local");
+    assert!(
+        search_ids(&server, &f.tag, &who).await.contains(&f.r1),
+        "visible again"
+    );
+    reconcile_cleanup(&server, &f).await;
+}
+
+/// Directory-room sends (`PUT …/rooms/{dir}/send/…feed.broadcast.{kind}…`) for `stream`.
+fn directory_sends(server: &Server, dir: &str, kind: &str, stream: &str) -> usize {
+    server
+        .stub
+        .recorded()
+        .iter()
+        .filter(|r| {
+            r.method == "PUT"
+                && r.path.contains(&format!("/rooms/{dir}/send/"))
+                && r.path.contains(&format!("feed.broadcast.{kind}"))
+                && r.body["stream_id"] == stream
+        })
+        .count()
+}
+
+/// F3: a stream is announced into the directory rooms (start and end) only when its
+/// room is a listed channel; a stream in a room with no channel row is not.
+#[tokio::test]
+async fn directory_announces_only_streams_in_listed_channels() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let pool = &server.pool;
+    let tag = Uuid::new_v4().simple().to_string();
+    let dir = format!("!dir_{tag}:test");
+    let mut cfg = (*server.state.config()).clone();
+    cfg.federation.directory_rooms = vec![dir.clone()];
+    server.state.config_handle.store(cfg);
+    let (channel, unlisted) = (format!("!dirch_{tag}:test"), format!("!dirun_{tag}:test"));
+    seed_channel(pool, &channel).await;
+    let (channel_pk, unlisted_pk) = (
+        insert_mm_room(pool, &channel).await,
+        insert_mm_room(pool, &unlisted).await,
+    );
+    let host = format!("@h_{tag}:s");
+    let (listed, private) = (format!("listed-{tag}"), format!("private-{tag}"));
+    insert_stream(pool, &listed, channel_pk, &host, "active", true, false).await;
+    insert_stream(pool, &private, unlisted_pk, &host, "active", true, false).await;
+
+    for (id, room) in [(&listed, &channel), (&private, &unlisted)] {
+        let stream = load_stream(pool, id).await;
+        mm_api::directory_announce::announce_started(&server.state, &stream, room, None)
+            .expect("spawned")
+            .await
+            .unwrap();
+        mm_api::directory_announce::announce_ended(&server.state, &stream, 1000)
+            .expect("spawned")
+            .await
+            .unwrap();
+    }
+    assert_eq!(directory_sends(&server, &dir, "started", &listed), 1);
+    assert_eq!(directory_sends(&server, &dir, "ended", &listed), 1);
+    assert_eq!(directory_sends(&server, &dir, "started", &private), 0);
+    assert_eq!(directory_sends(&server, &dir, "ended", &private), 0);
+    drop_tagged(pool, &tag).await;
+}
+
+/// F4: related's same-creator streams pass the live-row rule: in a listed channel,
+/// discoverable, not E2EE, host not suspended.
+#[tokio::test]
+async fn related_same_creator_returns_only_catalogable_streams() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let pool = &server.pool;
+    let tag = Uuid::new_v4().simple().to_string();
+    let (channel, unlisted) = (format!("!scch_{tag}:test"), format!("!scun_{tag}:test"));
+    seed_channel(pool, &channel).await;
+    let (channel_pk, unlisted_pk) = (
+        insert_mm_room(pool, &channel).await,
+        insert_mm_room(pool, &unlisted).await,
+    );
+    let host = format!("@h_{tag}:s");
+    let id = |name: &str| format!("{name}-{tag}");
+    insert_stream(pool, &id("seed"), channel_pk, &host, "active", true, false).await;
+    insert_stream(pool, &id("ok"), channel_pk, &host, "active", true, false).await;
+    insert_stream(
+        pool,
+        &id("unlisted-room"),
+        unlisted_pk,
+        &host,
+        "active",
+        true,
+        false,
+    )
+    .await;
+    insert_stream(pool, &id("e2ee"), channel_pk, &host, "active", true, true).await;
+    insert_stream(
+        pool,
+        &id("undiscoverable"),
+        channel_pk,
+        &host,
+        "active",
+        false,
+        false,
+    )
+    .await;
+
+    let ids = related_ids(pool, &id("seed"), &tag).await;
+    assert_eq!(
+        ids,
+        std::collections::HashSet::from([id("ok")]),
+        "only the catalogable stream"
+    );
+
+    set_suspended(pool, &host, true).await;
+    let ids = related_ids(pool, &id("seed"), &tag).await;
+    assert!(
+        ids.is_empty(),
+        "a suspended host's streams are not related: {ids:?}"
     );
     drop_tagged(pool, &tag).await;
 }

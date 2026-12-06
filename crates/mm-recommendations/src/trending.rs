@@ -79,7 +79,7 @@ impl TrendingEngine {
         // can read trending, so an interaction must never surface a stream that could
         // not be catalogued. An interaction whose stream row is gone cannot be
         // checked, so it is dropped (fail closed) instead of scoring with no metadata.
-        let rows = sqlx::query_as::<_, InteractionAggregate>(
+        let interactions_sql = format!(
             "SELECT i.stream_id,
                     COUNT(*) AS interaction_count,
                     MAX(i.created_at) AS last_interaction_at,
@@ -89,17 +89,13 @@ impl TrendingEngine {
              FROM mm_user_interactions i
              JOIN mm_streams s ON s.id = i.stream_id
              JOIN mm_rooms m ON m.id = s.room_id
-             WHERE i.created_at > $1
-               AND s.discoverable AND NOT s.e2ee_enabled
-               AND EXISTS (SELECT 1 FROM mm_public_catalogue ch
-                           WHERE ch.origin_server = $2 AND ch.kind = 'room'
-                             AND ch.resource_id = m.matrix_room_id)
-               AND NOT EXISTS (SELECT 1 FROM mm_user_moderation u
-                               WHERE u.user_id = s.host_user_id AND u.suspended)
+             WHERE i.created_at > $1{rule}
              GROUP BY i.stream_id, s.title, s.host_user_id, s.participant_count
              ORDER BY interaction_count DESC
              LIMIT 100",
-        )
+            rule = live_row_rule_sql("s", "m", "$2"),
+        );
+        let rows = sqlx::query_as::<_, InteractionAggregate>(&interactions_sql)
         .bind(one_hour_ago)
         .bind(&self.local_origin)
         .fetch_all(&self.pg)
@@ -203,6 +199,25 @@ impl TrendingEngine {
     pub async fn invalidate_cache(&self) {
         self.cache.invalidate("hourly").await;
     }
+}
+
+/// The live-row rule for a local stream, as `AND …` conditions: discoverable and not
+/// E2EE (what `catalog_db::live_entry_for_stream` checks), its room a listed channel
+/// (a local `kind=room` row for the room's matrix id), host not suspended. `stream`
+/// aliases `mm_streams`, `room` its `mm_rooms` row, and `origin_param` is the
+/// placeholder bound to this server's name. All three are pasted into the SQL as they
+/// are: pass string literals only, never input. Trending and related use the one rule.
+pub(crate) fn live_row_rule_sql(stream: &str, room: &str, origin_param: &str) -> String {
+    let (s, m, o) = (stream, room, origin_param);
+    format!(
+        "
+               AND {s}.discoverable AND NOT {s}.e2ee_enabled
+               AND EXISTS (SELECT 1 FROM mm_public_catalogue lr_ch
+                           WHERE lr_ch.origin_server = {o} AND lr_ch.kind = 'room'
+                             AND lr_ch.resource_id = {m}.matrix_room_id)
+               AND NOT EXISTS (SELECT 1 FROM mm_user_moderation lr_u
+                               WHERE lr_u.user_id = {s}.host_user_id AND lr_u.suspended)"
+    )
 }
 
 /// Internal row from the aggregate+metadata query (an inner join: every row has its

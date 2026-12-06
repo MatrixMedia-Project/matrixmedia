@@ -211,19 +211,25 @@ impl DiscoveryService {
 
         let has_meta = stream_meta.is_some();
         if let Some(meta) = stream_meta {
-            // Get other streams by same creator.
-            let same_creator = sqlx::query_as::<_, StreamLookup>(
-                "SELECT id, host_user_id, title FROM mm_streams
-                 WHERE host_user_id = $1 AND id != $2 AND status = 'active'
-                 ORDER BY started_at DESC
+            // Get other streams by same creator: only those that pass the live-row
+            // rule trending applies (discoverable, not E2EE, in a listed channel,
+            // host not suspended).
+            let same_creator_sql = format!(
+                "SELECT s.id, s.host_user_id, s.title FROM mm_streams s
+                 JOIN mm_rooms m ON m.id = s.room_id
+                 WHERE s.host_user_id = $1 AND s.id != $2 AND s.status = 'active'{rule}
+                 ORDER BY s.started_at DESC
                  LIMIT $3",
-            )
-            .bind(&meta.host_user_id)
-            .bind(stream_id)
-            .bind(limit as i64 / 2)
-            .fetch_all(&self.pg)
-            .await
-            .unwrap_or_default();
+                rule = crate::trending::live_row_rule_sql("s", "m", "$4"),
+            );
+            let same_creator = sqlx::query_as::<_, StreamLookup>(&same_creator_sql)
+                .bind(&meta.host_user_id)
+                .bind(stream_id)
+                .bind(limit as i64 / 2)
+                .bind(&self.local_origin)
+                .fetch_all(&self.pg)
+                .await
+                .unwrap_or_default();
 
             for s in same_creator {
                 items.push(DiscoveryItem {

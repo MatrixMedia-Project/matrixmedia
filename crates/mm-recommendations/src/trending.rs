@@ -194,17 +194,21 @@ impl TrendingEngine {
 
     /// The first `limit` of the cached list, or of `compute`'s when nothing is cached.
     /// A list computed while an invalidation landed may predate what the
-    /// invalidation was for (an unlist, a moderation action): it is returned to this
-    /// caller but not cached, so the next read computes again.
+    /// invalidation was for (an unlist, a moderation action): it is returned to the
+    /// caller that computed it but not cached, so the next read computes again.
+    /// Callers that waited on that computation get nothing from it (moka hands
+    /// waiters the `None`), so they run their own `compute`, uncached.
     async fn cached_or_compute(
         &self,
         limit: usize,
         compute: impl std::future::Future<Output = Vec<TrendingStream>>,
     ) -> Vec<TrendingStream> {
+        let mut compute = Some(compute);
         let mut uncached: Option<Arc<Vec<TrendingStream>>> = None;
         let cached = self
             .cache
             .optionally_get_with(CACHE_KEY.to_string(), async {
+                let compute = compute.take()?;
                 let generation = self.generation.load(Ordering::Acquire);
                 let list = Arc::new(compute.await);
                 if self.generation.load(Ordering::Acquire) == generation {
@@ -215,7 +219,11 @@ impl TrendingEngine {
                 }
             })
             .await;
-        let list = cached.or(uncached).unwrap_or_default();
+        let list = match (cached, uncached, compute) {
+            (Some(list), _, _) | (None, Some(list), _) => list,
+            (None, None, Some(compute)) => Arc::new(compute.await),
+            (None, None, None) => Arc::default(),
+        };
         list.iter().take(limit).cloned().collect()
     }
 
@@ -385,6 +393,37 @@ mod cache_tests {
             .cached_or_compute(10, async { vec![stream("fresh")] })
             .await;
         assert_eq!(ids(second), ["fresh"], "the stale list was not cached");
+    }
+
+    #[tokio::test]
+    async fn a_caller_waiting_on_a_computation_that_spanned_an_invalidation_gets_a_list() {
+        let engine = engine();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        let first = engine.cached_or_compute(10, async {
+            started_tx.send(()).ok();
+            go_rx.await.ok();
+            engine.invalidate_cache().await;
+            vec![stream("stale")]
+        });
+        // Calls while the first computation runs, so it waits on that one.
+        let waiter = async {
+            started_rx.await.ok();
+            engine
+                .cached_or_compute(10, async { vec![stream("own")] })
+                .await
+        };
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            go_tx.send(()).ok();
+        };
+        let (first, waiter, ()) = tokio::join!(first, waiter, release);
+        assert_eq!(ids(first), ["stale"]);
+        assert_eq!(
+            ids(waiter),
+            ["own"],
+            "the waiter computes its own list, never an empty one"
+        );
     }
 
     #[tokio::test]

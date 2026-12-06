@@ -1223,6 +1223,8 @@ async fn create_stream(
                     tags.clone(),
                     language.clone(),
                     content_rating.clone(),
+                    // Stored with the row already (create_stream_record).
+                    None,
                 )
                 .await?;
             stream.category_id = category_id;
@@ -2275,12 +2277,17 @@ pub struct UpdateStreamInfoRequest {
     pub tags: Option<Vec<String>>,
     pub language: Option<String>,
     pub content_rating: Option<String>,
+    /// Discoverability switch (V070): `false` unlists the stream, `true`
+    /// lists it again; absent keeps it. Unlisting removes the live entry and
+    /// the stream's recordings from search at once; relisting restores them.
+    pub discoverable: Option<bool>,
 }
 
-/// PATCH /streams/{id} -- Edit title/category/tags/language/rating
-/// before or during a broadcast. Host, or a room manager (power level
-/// >= 50 in the stream's room). Republishes the stream marker with a
-/// bumped generation so viewers see the change without reconnecting.
+/// PATCH /streams/{id} -- Edit title/category/tags/language/rating and the
+/// unlist switch before, during or after a broadcast. Host, or a room manager
+/// (power level >= 50 in the stream's room). Republishes the stream marker
+/// with a bumped generation so viewers see the change without reconnecting,
+/// and brings search in line with the edit.
 #[utoipa::path(
     patch,
     path = "/streams/{id}",
@@ -2347,7 +2354,14 @@ async fn update_stream_info(
         .tags
         .as_ref()
         .map(|t| mm_db::models::normalise_tags(t));
-    if body.category_id.is_some() || tags.is_some() || body.language.is_some() || body.content_rating.is_some() {
+    // Against the stored row, before it is overwritten below.
+    let discoverable_changed = body.discoverable.is_some_and(|d| d != stream.discoverable);
+    if body.category_id.is_some()
+        || tags.is_some()
+        || body.language.is_some()
+        || body.content_rating.is_some()
+        || body.discoverable.is_some()
+    {
         state
             .db
             .update_stream_metadata(
@@ -2356,8 +2370,12 @@ async fn update_stream_info(
                 tags.clone().unwrap_or_else(|| stream.tags.clone()),
                 body.language.clone().or_else(|| stream.language.clone()),
                 body.content_rating.clone(),
+                body.discoverable,
             )
             .await?;
+        if let Some(d) = body.discoverable {
+            stream.discoverable = d;
+        }
         if let Some(c) = body.category_id {
             stream.category_id = Some(c);
         }
@@ -2417,6 +2435,16 @@ async fn update_stream_info(
         let ctx = crate::stream_lifecycle::MarkerContext::from_state(&state, &cfg);
         crate::stream_lifecycle::republish_active_marker(&ctx, &stream, room_id, content).await;
     }
+
+    // Search follows every successful edit (best-effort, errors logged). A stream
+    // without a room row can be catalogued nowhere: "" makes the hook remove.
+    crate::catalogue::on_stream_changed(
+        &state,
+        &stream,
+        matrix_room_id.as_deref().unwrap_or(""),
+        discoverable_changed,
+    )
+    .await;
 
     Ok(Json(stream_response(stream)))
 }

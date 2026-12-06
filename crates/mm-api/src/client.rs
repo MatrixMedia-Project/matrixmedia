@@ -123,6 +123,11 @@ pub struct CreateStreamRequest {
     /// the creator default. Cannot override a moderator-forced rating.
     #[serde(default)]
     pub content_rating: Option<String>,
+    /// Discoverability switch (V070). `None` or `true` = listed: in a listed
+    /// channel the stream reaches search, trending and the directory. `false`
+    /// = unlisted: it is never catalogued; room members still see and join it.
+    #[serde(default)]
+    pub discoverable: Option<bool>,
 }
 
 /// Response for `POST /streams`.
@@ -743,6 +748,7 @@ pub(crate) async fn create_stream_record(
     e2ee_requested: bool,
     min_tier: Option<i32>,
     min_tier_level: Option<i32>,
+    discoverable: bool,
 ) -> Result<CreatedStreamRecord, ApiError> {
     let cfg = state.config();
 
@@ -858,7 +864,7 @@ pub(crate) async fn create_stream_record(
     };
     let stream = state
         .db
-        .create_stream(
+        .create_stream_with_discoverable(
             room.id,
             host_user_id,
             title,
@@ -866,6 +872,7 @@ pub(crate) async fn create_stream_record(
             Some(&sfu_room.name),
             min_tier_level,
             media_path.as_str(),
+            discoverable,
         )
         .await?;
 
@@ -1156,6 +1163,7 @@ async fn create_stream(
         body.e2ee,
         body.min_tier,
         body.min_tier_level,
+        body.discoverable.unwrap_or(true),
     )
     .await?;
     let mut stream = record.stream;

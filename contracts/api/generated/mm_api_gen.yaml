@@ -2240,6 +2240,14 @@ components:
           description: |-
             Content rating (V069): `"general"` or `"mature"`. `None` keeps
             the creator default. Cannot override a moderator-forced rating.
+        discoverable:
+          type:
+          - boolean
+          - 'null'
+          description: |-
+            Discoverability switch (V070). `None` or `true` = listed: in a listed
+            channel the stream reaches search, trending and the directory. `false`
+            = unlisted: it is never catalogued; room members still see and join it.
         e2ee:
           type: boolean
           description: Enable E2EE for this stream.

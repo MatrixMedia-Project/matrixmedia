@@ -23,11 +23,56 @@ use mm_db::test_support::require_or_try_pool;
 use mm_db::PgDatabase;
 use mm_matrix::appservice::AppserviceHandler;
 use mm_matrix::client::HomeserverClient;
-use mm_sfu::CircuitBreakerAdapter;
-use mm_sfu::livekit::LiveKitAdapter;
+use mm_sfu::{
+    CreateRoomRequest, ParticipantInfo, ParticipantPermissions, RoomStats, SfuAdapter, SfuError,
+    SfuRoom, SfuToken,
+};
 
 #[path = "support/stub_homeserver.rs"]
 mod stub_homeserver;
+
+/// An SFU that says yes to everything and reaches nothing, so `POST /streams` can run.
+struct OkSfu;
+
+#[async_trait::async_trait]
+impl SfuAdapter for OkSfu {
+    fn name(&self) -> &str {
+        "ok-stub"
+    }
+    async fn health_check(&self) -> Result<(), SfuError> {
+        Ok(())
+    }
+    async fn create_room(&self, req: CreateRoomRequest) -> Result<SfuRoom, SfuError> {
+        Ok(SfuRoom {
+            sfu_room_id: req.name.clone(),
+            name: req.name,
+            num_participants: 0,
+        })
+    }
+    async fn delete_room(&self, _sfu_room_id: &str) -> Result<(), SfuError> {
+        Ok(())
+    }
+    async fn generate_token(
+        &self,
+        _room: &SfuRoom,
+        _participant: &ParticipantInfo,
+        _permissions: ParticipantPermissions,
+    ) -> Result<SfuToken, SfuError> {
+        Ok(SfuToken {
+            token: "stub".into(),
+            url: "ws://stub".into(),
+        })
+    }
+    async fn remove_participant(&self, _room: &str, _participant: &str) -> Result<(), SfuError> {
+        Ok(())
+    }
+    async fn list_participants(&self, _room: &str) -> Result<Vec<ParticipantInfo>, SfuError> {
+        Ok(Vec::new())
+    }
+    async fn room_stats(&self, room: &str) -> Result<RoomStats, SfuError> {
+        Err(SfuError::RoomNotFound(room.to_string()))
+    }
+}
 
 const JWT_KEY: &str = "jwt-key-0123456789abcdefghijklmnopqrstuvwxyzABCDEF";
 const ADMIN_TOKEN: &str = "admin-token-0123456789abcdef0123456789abcdef";
@@ -76,13 +121,13 @@ async fn start_with_search_limit(per_minute: u32) -> Option<Server> {
     assert!(!config.monetization.enabled, "payments must be off for this test");
     let hs_client = HomeserverClient::new(hs_url, String::new(), "@bot:example.org".into());
     let signup_pool = db.pool().clone();
+    // The shared engine the hooks invalidate: tests read trending through it.
+    let trending = Arc::new(mm_recommendations::TrendingEngine::new(
+        pool.clone(),
+        config.matrix.server_name.clone(),
+    ));
     let state: SharedState = Arc::new(AppState {
-        sfu: Box::new(CircuitBreakerAdapter::new(LiveKitAdapter::new(
-            DEAD.into(),
-            "key".into(),
-            "secret".into(),
-            None,
-        ))),
+        sfu: Box::new(OkSfu),
         appservice_handler: AppserviceHandler::new(hs_client.clone()),
         hs_client,
         db: Box::new(db),
@@ -116,7 +161,7 @@ async fn start_with_search_limit(per_minute: u32) -> Option<Server> {
         ),
         moderation_report_limiter: mm_api::rate_limit::SignupRateLimiter::new(10),
         permissions_cache: Arc::new(moka::future::Cache::builder().max_capacity(10).build()),
-        trending_engine: None,
+        trending_engine: Some(trending),
     });
 
     let auth = AuthConfig {
@@ -2068,4 +2113,139 @@ async fn related_same_creator_returns_only_catalogable_streams() {
         "a suspended host's streams are not related: {ids:?}"
     );
     drop_tagged(pool, &tag).await;
+}
+
+// ---- SEARCH-14: unlist switch, stream edits reach search, browse, locked tier -------
+
+/// `method /_mm/client/v1{path}` with a JSON body, as `who`.
+async fn send_json(
+    server: &Server,
+    method: reqwest::Method,
+    path: &str,
+    who: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    let resp = reqwest::Client::new()
+        .request(method, format!("{}/_mm/client/v1{path}", server.base))
+        .bearer_auth(bearer(who))
+        .json(&body)
+        .send()
+        .await
+        .expect("request");
+    let status = resp.status();
+    (status, resp.json().await.unwrap_or(Value::Null))
+}
+
+async fn stream_discoverable(pool: &PgPool, id: &str) -> bool {
+    sqlx::query_scalar("SELECT discoverable FROM mm_streams WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("stream row")
+}
+
+/// SEARCH-3's missing half: an unlisted stream in a listed channel, whose host has no
+/// creator profile, gives no live row and no creator row. The discoverable stream next to
+/// it is the positive control: the same hook does write both rows for it.
+#[tokio::test]
+async fn unlisted_stream_gets_no_live_or_creator_row() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let origin = Config::default().matrix.server_name.clone();
+    let pool = &server.pool;
+    let tag = Uuid::new_v4().simple().to_string();
+    let channel = format!("!unl_{tag}:test");
+    seed_channel(pool, &channel).await;
+    let pk = insert_mm_room(pool, &channel).await;
+    // No creator profile for either host: only a stream start could give them a row.
+    let (unlisted_host, listed_host) = (format!("@unlisted_{tag}:s"), format!("@listed_{tag}:s"));
+    let (unlisted, listed) = (format!("sunl_{tag}"), format!("slst_{tag}"));
+    insert_stream(pool, &unlisted, pk, &unlisted_host, "active", false, false).await;
+    insert_stream(pool, &listed, pk, &listed_host, "active", true, false).await;
+    for id in [&unlisted, &listed] {
+        let stream = load_stream(pool, id).await;
+        mm_api::catalogue::on_stream_started(&server.state, &stream, &channel).await;
+    }
+
+    let live = tagged(
+        mm_db::catalog_db::local_ids(pool, &origin, "live")
+            .await
+            .unwrap(),
+        &tag,
+    );
+    assert_eq!(
+        live,
+        std::collections::HashSet::from([listed.clone()]),
+        "only the listed stream"
+    );
+    let creators = mm_db::catalog_db::local_ids(pool, &origin, "creator")
+        .await
+        .unwrap();
+    assert!(
+        creators.contains(&listed_host),
+        "positive control: the listed host has a row"
+    );
+    assert!(
+        !creators.contains(&unlisted_host),
+        "the unlisted stream's host has no row"
+    );
+    drop_tagged(pool, &tag).await;
+}
+
+/// `POST /streams` stores `discoverable`; leaving it out means listed.
+#[tokio::test]
+async fn create_stream_stores_discoverable_false() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let pool = &server.pool;
+    let tag = Uuid::new_v4().simple().to_string();
+    let host = format!("@creator_{tag}:s");
+    let start_in = |room: String, discoverable: Option<bool>| {
+        let mut body =
+            serde_json::json!({ "room_id": room, "media_type": "video", "title": "S14" });
+        if let Some(d) = discoverable {
+            body["discoverable"] = Value::Bool(d);
+        }
+        body
+    };
+
+    let (status, body) = send_json(
+        &server,
+        reqwest::Method::POST,
+        "/streams",
+        &host,
+        start_in(format!("!create_unl_{tag}:test"), Some(false)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let unlisted = body["stream_id"].as_str().expect("stream_id").to_string();
+    assert!(
+        !stream_discoverable(pool, &unlisted).await,
+        "discoverable=false is stored"
+    );
+
+    let (status, body) = send_json(
+        &server,
+        reqwest::Method::POST,
+        "/streams",
+        &host,
+        start_in(format!("!create_def_{tag}:test"), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let default = body["stream_id"].as_str().expect("stream_id").to_string();
+    assert!(
+        stream_discoverable(pool, &default).await,
+        "omitted means listed"
+    );
+
+    // Leave no active stream behind for the other tests.
+    sqlx::query(
+        "UPDATE mm_streams SET status = 'ended', ended_at = now()
+         WHERE room_id IN (SELECT id FROM mm_rooms WHERE matrix_room_id LIKE $1)",
+    )
+    .bind(format!("%{tag}%"))
+    .execute(pool)
+    .await
+    .unwrap();
 }

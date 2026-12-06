@@ -180,7 +180,7 @@ impl Database for SqliteDatabase {
     // Streams
     // -----------------------------------------------------------------------
 
-    async fn create_stream(
+    async fn create_stream_with_discoverable(
         &self,
         room_id: i64,
         host_user_id: &UserId,
@@ -189,13 +189,14 @@ impl Database for SqliteDatabase {
         sfu_room_id: Option<&str>,
         min_tier_level: Option<i32>,
         media_path: &str,
+        discoverable: bool,
     ) -> Result<Stream, MMError> {
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
 
         sqlx::query(
-            "INSERT INTO mm_streams (id, room_id, host_user_id, media_type, title, status, participant_count, started_at, sfu_room_id, min_tier_level, media_path)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'active', 0, ?6, ?7, ?8, ?9)",
+            "INSERT INTO mm_streams (id, room_id, host_user_id, media_type, title, status, participant_count, started_at, sfu_room_id, min_tier_level, media_path, discoverable)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'active', 0, ?6, ?7, ?8, ?9, ?10)",
         )
         .bind(&id)
         .bind(room_id)
@@ -206,6 +207,7 @@ impl Database for SqliteDatabase {
         .bind(sfu_room_id)
         .bind(min_tier_level)
         .bind(media_path)
+        .bind(i64::from(discoverable))
         .execute(&self.pool)
         .await
         .map_err(db_err)?;

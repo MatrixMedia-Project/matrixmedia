@@ -594,6 +594,11 @@ fn server_part(user_id: &str) -> Option<&str> {
 /// How many Synapse admin lookups a reconcile runs at once.
 const DEACTIVATION_LOOKUP_CONCURRENCY: usize = 8;
 
+/// After this many failed lookups in a row, a reconcile stops asking Synapse: a hung
+/// Synapse would otherwise hold the run (the admin back-fill request included) for
+/// N/8 × the 5 s timeout.
+const DEACTIVATION_LOOKUP_MAX_CONSECUTIVE_FAILURES: u32 = 3;
+
 /// Set once the missing-admin-token warning was logged (once per process).
 static NO_ADMIN_TOKEN_WARNED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -703,7 +708,10 @@ async fn deactivation_candidates(
 /// Fails open, never failing the reconcile:
 /// - without an admin token the check is skipped (one `warn` per process, then a
 ///   `debug` per run);
-/// - a failed lookup keeps that user (one `warn` with the count);
+/// - a failed lookup keeps that user; after
+///   [`DEACTIVATION_LOOKUP_MAX_CONSECUTIVE_FAILURES`] failures in a row the lookups
+///   stop and the users left are not checked (they keep their rows too); one `warn`
+///   gives both counts;
 /// - a failed candidate read skips the check.
 ///
 /// `cfg` is the run's one config snapshot. Returns how many users were (or, in a dry
@@ -737,28 +745,46 @@ async fn suspend_deactivated(
             return 0;
         }
     };
-    let lookups: Vec<(String, Result<bool, mm_core::error::MMError>)> =
-        futures::stream::iter(users)
-            .map(|user| async move {
-                let res = deactivated_in_synapse(homeserver_url, token, &user).await;
-                (user, res)
-            })
-            .buffer_unordered(DEACTIVATION_LOOKUP_CONCURRENCY)
-            .collect()
-            .await;
+    let candidates = users.len();
+    let mut lookups = futures::stream::iter(users)
+        .map(|user| async move {
+            let res = deactivated_in_synapse(homeserver_url, token, &user).await;
+            (user, res)
+        })
+        .buffer_unordered(DEACTIVATION_LOOKUP_CONCURRENCY);
+    let mut answered = 0usize;
     let mut lookup_failures = 0u64;
+    let mut failures_in_a_row = 0u32;
     let mut deactivated = Vec::new();
-    for (user_id, res) in lookups {
+    while let Some((user_id, res)) = lookups.next().await {
+        answered += 1;
         match res {
-            Ok(true) => deactivated.push(user_id),
-            Ok(false) => {}
+            Ok(is_deactivated) => {
+                failures_in_a_row = 0;
+                if is_deactivated {
+                    deactivated.push(user_id);
+                }
+            }
             Err(e) => {
                 lookup_failures += 1;
+                failures_in_a_row += 1;
                 tracing::debug!(user_id, error = %e, "catalogue: deactivation lookup failed");
+                if failures_in_a_row >= DEACTIVATION_LOOKUP_MAX_CONSECUTIVE_FAILURES {
+                    break;
+                }
             }
         }
     }
-    if lookup_failures > 0 {
+    // Dropping the stream cancels the lookups still in flight.
+    drop(lookups);
+    let not_checked = candidates - answered;
+    if not_checked > 0 {
+        tracing::warn!(
+            lookup_failures,
+            not_checked,
+            "catalogue: Synapse deactivation lookups stopped after repeated failures; those users keep their rows"
+        );
+    } else if lookup_failures > 0 {
         tracing::warn!(
             lookup_failures,
             "catalogue: reconcile kept users whose Synapse deactivation lookup failed"

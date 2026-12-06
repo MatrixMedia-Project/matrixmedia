@@ -1351,6 +1351,21 @@ async fn synapse_deactivate_user(
         )).into());
     }
 
+    // As the moderation deactivate action does: flag the erased account like a
+    // suspension, so every suspension gate (catalogue eligibility, search) keeps it
+    // out for good, then take its rows out of the catalogue.
+    let op = crate::moderation::operator_id(&admin, &state);
+    mm_db::moderation_db::set_user_suspended(
+        &state.signup_pool,
+        &user_id,
+        true,
+        &op,
+        "deactivated",
+    )
+    .await
+    .map_err(|e| MMError::Internal(format!("set_user_suspended: {e}")))?;
+    crate::catalogue::on_moderation(&state, "deactivate_user", &user_id).await;
+
     Ok(Json(result))
 }
 

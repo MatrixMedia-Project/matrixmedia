@@ -2278,6 +2278,7 @@ async fn create_stream_stores_discoverable_false() {
 /// wrote. Drop with `drop_tagged(pool, &f.tag)`.
 struct LiveFixture {
     tag: String,
+    channel: String,
     host: String,
     stream: String,
 }
@@ -2297,7 +2298,12 @@ async fn live_fixture(server: &Server) -> LiveFixture {
         live_ids(pool, &tag).await.contains(&stream),
         "fixture: the live row exists"
     );
-    LiveFixture { tag, host, stream }
+    LiveFixture {
+        tag,
+        channel,
+        host,
+        stream,
+    }
 }
 
 async fn live_ids(pool: &PgPool, tag: &str) -> std::collections::HashSet<String> {
@@ -3045,4 +3051,49 @@ async fn gate_hides_a_local_vod_row_without_its_recording() {
         "trending lists live streams only, as before"
     );
     drop_tagged(pool, &tag).await;
+}
+
+/// A full reconcile (startup, admin back-fill) drops trending's cache: a live row it
+/// removes (its stream ended without the end path) leaves trending at once. A dry run
+/// removes nothing and keeps the cache.
+#[tokio::test]
+async fn full_reconcile_drops_trending_cache() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let f = live_fixture(&server).await;
+    // The full reconcile syncs channels first: keep this one listed.
+    list_channels(&server, &[&f.channel]);
+    assert!(
+        served_trending(&server, &f.tag).await.contains(&f.stream),
+        "it trends"
+    );
+    sqlx::query("UPDATE mm_streams SET status = 'ended', ended_at = now() WHERE id = $1")
+        .bind(&f.stream)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+
+    let all = |dry_run| {
+        mm_api::catalogue::reconcile(
+            &server.state,
+            mm_api::catalogue::ReconcileScope::All,
+            dry_run,
+        )
+    };
+    all(true).await.unwrap();
+    assert!(
+        served_trending(&server, &f.tag).await.contains(&f.stream),
+        "a dry run removes nothing and leaves the cache"
+    );
+    let report = all(false).await.unwrap();
+    assert!(report.live_removed >= 1, "{report:?}");
+    assert!(
+        !live_ids(&server.pool, &f.tag).await.contains(&f.stream),
+        "row removed"
+    );
+    assert!(
+        !served_trending(&server, &f.tag).await.contains(&f.stream),
+        "gone now, not when the cache expires"
+    );
+    drop_tagged(&server.pool, &f.tag).await;
 }

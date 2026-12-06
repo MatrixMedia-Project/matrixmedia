@@ -198,8 +198,8 @@ async fn current_live_entry(
 }
 
 /// Drop trending's cached list (5 minutes), so its next read sees the catalogue as
-/// it is now: after an unlist or relist, a moderation action, a stream end. `None`
-/// (no engine: payments off) does nothing.
+/// it is now: after an unlist or relist, a moderation action, a stream end, a real
+/// full reconcile. `None` (no engine: payments off) does nothing.
 pub async fn invalidate_trending(engine: Option<&mm_recommendations::trending::TrendingEngine>) {
     if let Some(engine) = engine {
         engine.invalidate_cache().await;
@@ -741,6 +741,11 @@ pub async fn reconcile(
         match sync_categories(state, dry_run).await {
             Ok(c) => report.categories = c,
             Err(e) => tracing::warn!(error = %e, "catalogue: reconcile category sync failed"),
+        }
+        // A real full run (startup, admin back-fill) may have removed live rows and
+        // channels: trending's cached list must not outlive them.
+        if !dry_run {
+            invalidate_trending(state.trending_engine.as_deref()).await;
         }
     }
     Ok(report)

@@ -445,7 +445,10 @@ export interface paths {
          * @description Badges are derived on the content server, never read from message
          *     content: `creator` for power level >= 100, `moderator` for >= 50,
          *     plus the subscriber tier (name, level, badge_url) from the active
-         *     subscription to a room creator. Results are cached 60 s (the
+         *     subscription to a room creator. In room version 12 and later the
+         *     room's creators (the `m.room.create` sender and its
+         *     `additional_creators`) count as creators although
+         *     `m.room.power_levels` never lists them. Results are cached 60 s (the
          *     entitlement TTL): a new subscription appears within a minute and a
          *     cancelled one drops when its entitlement ends. Users who hid their
          *     tier badge (PUT /me/badge-prefs) return null tier fields to every

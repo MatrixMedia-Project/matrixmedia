@@ -278,6 +278,62 @@ void main() {
       expect(res['results'], isEmpty);
       expect(urls.last.queryParameters['q'], 'a b');
     });
+
+    test('a 401 refresh retry re-sends q, type and cursor', () async {
+      final urls = <Uri>[];
+      var searchCalls = 0;
+      final client = MockClient((request) async {
+        urls.add(request.url);
+        if (request.url.path.endsWith('/auth/refresh')) {
+          return http.Response(
+            '{"mm_token":"m2","refresh_token":"r2","user_id":"@a:example","expires_in":900}',
+            200,
+          );
+        }
+        searchCalls++;
+        if (searchCalls == 1) {
+          return http.Response(
+            '{"error":"MM_TOKEN_EXPIRED","message":"token expired"}',
+            401,
+          );
+        }
+        return http.Response('{"results":[],"next_cursor":null}', 200);
+      });
+      final api = MMApiClient(baseUrl: 'https://mm.example', httpClient: client)
+        ..setToken('mm-token', 'refresh-token');
+      await api.discoverSearch(q: 'a b', type: 'vod', cursor: 40);
+      final searches = urls
+          .where((u) => u.path.endsWith('/discover/search'))
+          .toList();
+      expect(searches, hasLength(2));
+      for (final u in searches) {
+        expect(u.queryParameters, {'q': 'a b', 'type': 'vod', 'cursor': '40'});
+      }
+    });
+
+    test('q with + & # round-trips', () async {
+      late http.Request seen;
+      final api = apiWith((r) => seen = r);
+      await api.discoverSearch(q: 'c++ & #tag');
+      expect(seen.url.query, contains('%2B'));
+      expect(seen.url.query, contains('%26'));
+      expect(seen.url.query, contains('%23'));
+      expect(seen.url.queryParameters['q'], 'c++ & #tag');
+    });
+
+    test('a plain-text 429 body still yields MMException(429)', () async {
+      final client = MockClient(
+        (request) async => http.Response('Too Many Requests', 429),
+      );
+      final api = MMApiClient(baseUrl: 'https://mm.example', httpClient: client)
+        ..setToken('mm-token', 'refresh-token');
+      await expectLater(
+        api.discoverSearch(q: 'abc'),
+        throwsA(
+          isA<MMException>().having((e) => e.httpStatus, 'httpStatus', 429),
+        ),
+      );
+    });
   });
 
   group('createStream body', () {

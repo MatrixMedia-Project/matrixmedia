@@ -3740,6 +3740,52 @@ async fn dry_run_counts_but_does_not_suspend() {
     drop_tagged(pool, &f.tag).await;
 }
 
+/// A user-scoped reconcile (a PATCH carrying `discoverable`, an unsuspend) leaves a
+/// moderator's suspension as it is, without asking Synapse, and suspends the user once
+/// they are unsuspended while Synapse reports them deactivated.
+#[tokio::test]
+async fn user_scope_keeps_a_moderator_suspension_and_catches_an_unsuspended_one() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let pool = &server.pool;
+    let origin = Config::default().matrix.server_name.clone();
+    let f = deactivation_fixture(&server, "").await;
+    let user_scope = || {
+        mm_api::catalogue::reconcile(
+            &server.state,
+            mm_api::catalogue::ReconcileScope::User(f.host.clone()),
+            false,
+        )
+    };
+    answer_deactivated(&server, &f.host, true);
+
+    mm_db::moderation_db::set_user_suspended(pool, &f.host, true, "@op:s", "spam")
+        .await
+        .unwrap();
+    let asked = synapse_lookups(&server, &f.host);
+    let report = user_scope().await.unwrap();
+    assert_eq!(report.deactivated_suspended, 0);
+    assert_eq!(synapse_lookups(&server, &f.host), asked, "a suspended user is not asked about");
+    assert_eq!(
+        moderation_row(pool, &f.host).await,
+        Some((true, Some("@op:s".to_string()), Some("spam".to_string()))),
+        "the moderator's suspension is kept"
+    );
+
+    mm_db::moderation_db::set_user_suspended(pool, &f.host, false, "@op:s", "appeal")
+        .await
+        .unwrap();
+    let report = user_scope().await.unwrap();
+    assert_eq!(report.deactivated_suspended, 1);
+    assert_eq!(
+        moderation_row(pool, &f.host).await,
+        Some((true, Some("system".to_string()), Some("deactivated in Synapse".to_string())))
+    );
+    assert!(!creator_ids(pool).await.contains(&f.host), "creator row removed");
+    assert!(!local_vods(pool, &origin, &f.tag).await.contains(&f.rec), "vod row removed");
+    drop_tagged(pool, &f.tag).await;
+}
+
 /// Only users of this server are looked up: the local Synapse cannot speak for another
 /// server's users. A local host in the same channel is the control: asked and suspended.
 #[tokio::test]

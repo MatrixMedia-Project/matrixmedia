@@ -214,23 +214,27 @@ async fn remove_live_row(pool: &sqlx::PgPool, origin: &str, stream_id: &str) {
 }
 
 /// Bring search in line with an edit of `stream` (`PATCH /streams/{id}`); called
-/// after every successful edit. Best-effort: every failure is logged and swallowed.
+/// after every successful edit. Only the id and host of `stream` are used: every
+/// decision reads the stream as stored, so a caller's outdated copy (overlapping
+/// edits, an end landing meanwhile) cannot undo a later write. Best-effort: every
+/// failure is logged and swallowed.
 ///
 /// - The live row is rewritten with the current title, category, tags, language and
 ///   rating while the stream is not ended and may be catalogued (see
 ///   [`current_live_entry`]), and removed otherwise. An end or unlist that lands
 ///   while this runs may remove the row before the write, so the stream is read
 ///   again after it and the row removed if it no longer qualifies.
-/// - `discoverable_changed`: every recording of the stream is reconciled, so
-///   unlisting removes its `vod` rows at once and relisting restores them, and
-///   trending's cache is dropped. A relist that writes the live row also makes sure
-///   of the host's creator row, as a start does; an unlist leaves the creator row to
-///   the reconcile (it may stand on other streams or a profile).
+/// - `switch_in_edit` (the edit carried `discoverable`, changed or not): the host is
+///   reconciled ([`ReconcileScope::User`]), which recomputes their `vod` rows and
+///   their creator row from the database. Unlisting removes the stream's recordings
+///   and, unless something else keeps it (a profile, another listed stream), the
+///   creator row; relisting, live or ended, restores them. Trending's cache is
+///   dropped.
 pub async fn on_stream_changed(
     state: &SharedState,
     stream: &mm_db::models::Stream,
     matrix_room_id: &str,
-    discoverable_changed: bool,
+    switch_in_edit: bool,
 ) {
     let pool = crate::guards::catalogue_pool(state);
     let origin = state.config().matrix.server_name.clone();
@@ -249,27 +253,20 @@ pub async fn on_stream_changed(
             };
             if !still_listed {
                 remove_live_row(pool, &origin, &stream.id).await;
-            } else if discoverable_changed {
-                upsert_creator(state, &stream.host_user_id).await;
             }
         }
         None => remove_live_row(pool, &origin, &stream.id).await,
     }
 
-    if discoverable_changed {
-        match mm_db::catalog_db::recording_ids_of_stream(pool, &stream.id).await {
-            Ok(ids) => {
-                for id in ids {
-                    if let Err(e) =
-                        reconcile(state, ReconcileScope::Recording(id.clone()), false).await
-                    {
-                        tracing::warn!(stream_id = %stream.id, recording_id = %id, error = %e, "catalogue: recording reconcile failed");
-                    }
-                }
-            }
-            Err(e) => {
-                tracing::warn!(stream_id = %stream.id, error = %e, "catalogue: recording lookup failed")
-            }
+    if switch_in_edit {
+        if let Err(e) = reconcile(
+            state,
+            ReconcileScope::User(stream.host_user_id.clone()),
+            false,
+        )
+        .await
+        {
+            tracing::warn!(stream_id = %stream.id, error = %e, "catalogue: host reconcile failed");
         }
         invalidate_trending(state.trending_engine.as_deref()).await;
     }

@@ -3097,3 +3097,119 @@ async fn full_reconcile_drops_trending_cache() {
     );
     drop_tagged(&server.pool, &f.tag).await;
 }
+
+// ---- SEARCH-14 review round ---------------------------------------------------
+
+async fn creator_ids(pool: &PgPool) -> std::collections::HashSet<String> {
+    let origin = Config::default().matrix.server_name.clone();
+    mm_db::catalog_db::local_ids(pool, &origin, "creator")
+        .await
+        .unwrap()
+}
+
+/// The switch reaches the host's creator row: a listed stream gives a profile-less host
+/// a creator row, an unlist removes it with the vod rows, and relisting an ENDED stream
+/// brings both back (no live row: it ended).
+#[tokio::test]
+async fn unlist_removes_the_creator_row_and_relisting_an_ended_stream_restores_it() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let pool = &server.pool;
+    let f = live_fixture(&server).await;
+    let rec = format!("rcreator_{}", f.tag);
+    let pk: i64 = sqlx::query_scalar("SELECT room_id FROM mm_streams WHERE id = $1")
+        .bind(&f.stream)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    insert_recording(pool, &rec, &f.stream, pk, &f.host, "ready", false).await;
+    mm_api::catalogue::reconcile(
+        &server.state,
+        mm_api::catalogue::ReconcileScope::Recording(rec.clone()),
+        false,
+    )
+    .await
+    .unwrap();
+    let origin = Config::default().matrix.server_name.clone();
+    assert!(
+        creator_ids(pool).await.contains(&f.host),
+        "listed: creator row"
+    );
+    assert!(
+        local_vods(pool, &origin, &f.tag).await.contains(&rec),
+        "listed: vod row"
+    );
+
+    patch_stream(
+        &server,
+        &f.stream,
+        &f.host,
+        serde_json::json!({ "discoverable": false }),
+    )
+    .await;
+    assert!(
+        !creator_ids(pool).await.contains(&f.host),
+        "unlisted: creator row gone"
+    );
+    assert!(
+        !local_vods(pool, &origin, &f.tag).await.contains(&rec),
+        "unlisted: vod row gone"
+    );
+    assert!(
+        !live_ids(pool, &f.tag).await.contains(&f.stream),
+        "unlisted: live row gone"
+    );
+
+    sqlx::query("UPDATE mm_streams SET status = 'ended', ended_at = now() WHERE id = $1")
+        .bind(&f.stream)
+        .execute(pool)
+        .await
+        .unwrap();
+    patch_stream(
+        &server,
+        &f.stream,
+        &f.host,
+        serde_json::json!({ "discoverable": true }),
+    )
+    .await;
+    assert!(
+        creator_ids(pool).await.contains(&f.host),
+        "relisted (ended): creator row back"
+    );
+    assert!(
+        local_vods(pool, &origin, &f.tag).await.contains(&rec),
+        "relisted: vod row back"
+    );
+    assert!(
+        !live_ids(pool, &f.tag).await.contains(&f.stream),
+        "ended: no live row"
+    );
+    drop_tagged(pool, &f.tag).await;
+}
+
+/// Overlapping toggles end consistent: the refresh reads the stream as stored, not the
+/// caller's copy. Two refreshes carrying a stale "listed" copy, with the stored switch
+/// already off, leave no live, creator or vod row.
+#[tokio::test]
+async fn refresh_follows_the_stored_switch_not_the_callers_copy() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let pool = &server.pool;
+    let f = live_fixture(&server).await;
+    let stale = load_stream(pool, &f.stream).await;
+    assert!(stale.discoverable);
+    sqlx::query("UPDATE mm_streams SET discoverable = FALSE WHERE id = $1")
+        .bind(&f.stream)
+        .execute(pool)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        mm_api::catalogue::on_stream_changed(&server.state, &stale, &f.channel, true).await;
+    }
+    assert!(
+        !live_ids(pool, &f.tag).await.contains(&f.stream),
+        "no live row"
+    );
+    assert!(!creator_ids(pool).await.contains(&f.host), "no creator row");
+    drop_tagged(pool, &f.tag).await;
+}

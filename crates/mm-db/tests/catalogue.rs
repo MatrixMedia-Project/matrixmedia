@@ -130,7 +130,9 @@ async fn search_finds_by_title_host_and_typo() {
     live.title = Some("Morning Piano Practice".to_string());
     live.host_user_id = Some(format!("@pianist:{origin}"));
     catalog_db::upsert_entry(&pool, &live).await.expect("live");
-    let mut mature = entry(&origin, "r9", "vod");
+    let vod_id = format!("r9-{origin}");
+    insert_ready_recording(&pool, &vod_id).await;
+    let mut mature = entry(&origin, &vod_id, "vod");
     mature.title = Some("Late Night Piano".to_string());
     mature.host_user_id = Some(format!("@pianist:{origin}"));
     mature.content_rating = "mature".to_string();
@@ -210,6 +212,7 @@ async fn search_finds_by_title_host_and_typo() {
     .expect("search blocked");
     assert!(hits.is_empty(), "blocked creator leaked: {hits:?}");
     drop_stream(&pool, &live_id).await;
+    drop_recording(&pool, &vod_id).await;
 }
 
 fn unique_origin(prefix: &str) -> String {
@@ -219,22 +222,56 @@ fn unique_origin(prefix: &str) -> String {
 /// The `mm_streams` row (in a room of its own) a local live catalogue row needs to
 /// pass the visibility gate: ended (nothing else sees it as live), discoverable, not
 /// E2EE. The gate reads the switches, not the status.
-async fn insert_listed_stream(pool: &PgPool, id: &str) {
-    let room: i64 =
-        sqlx::query_scalar("INSERT INTO mm_rooms (matrix_room_id) VALUES ($1) RETURNING id")
-            .bind(format!("!room-{id}:test"))
-            .fetch_one(pool)
-            .await
-            .expect("room row");
+/// Idempotent: a fixture id reused by another test finds its rows already there.
+async fn insert_listed_stream(pool: &PgPool, id: &str) -> i64 {
+    let room: i64 = sqlx::query_scalar(
+        "INSERT INTO mm_rooms (matrix_room_id) VALUES ($1)
+         ON CONFLICT (matrix_room_id) DO UPDATE SET matrix_room_id = EXCLUDED.matrix_room_id
+         RETURNING id",
+    )
+    .bind(format!("!room-{id}:test"))
+    .fetch_one(pool)
+    .await
+    .expect("room row");
     sqlx::query(
         "INSERT INTO mm_streams (id, room_id, host_user_id, media_type, status, discoverable, e2ee_enabled)
-         VALUES ($1, $2, '@host:test', 'video', 'ended', TRUE, FALSE)",
+         VALUES ($1, $2, '@host:test', 'video', 'ended', TRUE, FALSE)
+         ON CONFLICT (id) DO UPDATE SET discoverable = TRUE, e2ee_enabled = FALSE",
     )
     .bind(id)
     .bind(room)
     .execute(pool)
     .await
     .expect("stream row");
+    room
+}
+
+/// The recording a local vod catalogue row `rec` needs to pass the visibility gate:
+/// `ready`, not hidden, of a listed stream (`vs-{rec}`, see [`insert_listed_stream`]).
+/// Idempotent like it.
+async fn insert_ready_recording(pool: &PgPool, rec: &str) {
+    let stream = format!("vs-{rec}");
+    let room = insert_listed_stream(pool, &stream).await;
+    sqlx::query(
+        "INSERT INTO mm_recordings (id, stream_id, room_id, host_user_id, status, media_type, storage_key, hidden)
+         VALUES ($1, $2, $3, '@host:test', 'ready', 'video', 'k', FALSE)
+         ON CONFLICT (id) DO UPDATE SET status = 'ready', hidden = FALSE, stream_id = EXCLUDED.stream_id",
+    )
+    .bind(rec)
+    .bind(&stream)
+    .bind(room)
+    .execute(pool)
+    .await
+    .expect("recording row");
+}
+
+async fn drop_recording(pool: &PgPool, rec: &str) {
+    sqlx::query("DELETE FROM mm_recordings WHERE id = $1")
+        .bind(rec)
+        .execute(pool)
+        .await
+        .ok();
+    drop_stream(pool, &format!("vs-{rec}")).await;
 }
 
 async fn drop_stream(pool: &PgPool, id: &str) {
@@ -463,7 +500,9 @@ async fn search_skips_suspended_hosts() {
     catalog_db::upsert_entry(&pool, &catalog_db::room_entry(&origin, "!room:test", "Channel"))
         .await
         .expect("channel");
-    let mut vod = entry(&origin, "r1", "vod");
+    let vod_id = format!("r1-{origin}");
+    insert_ready_recording(&pool, &vod_id).await;
+    let mut vod = entry(&origin, &vod_id, "vod");
     vod.title = Some("Zebracorn Tutorial".to_string());
     vod.host_user_id = Some(sus.clone());
     catalog_db::upsert_entry(&pool, &vod).await.expect("seed");
@@ -491,6 +530,7 @@ async fn search_skips_suspended_hosts() {
 
     sqlx::query("DELETE FROM mm_user_moderation WHERE user_id = $1").bind(&sus).execute(&pool).await.ok();
     sqlx::query("DELETE FROM mm_public_catalogue WHERE origin_server = $1").bind(&origin).execute(&pool).await.ok();
+    drop_recording(&pool, &vod_id).await;
 }
 
 /// M9: tombstoning a key that has no row writes no tombstone (a stream that was never
@@ -515,8 +555,10 @@ async fn tombstone_of_a_missing_row_writes_nothing() {
 }
 
 /// Rows of `local` and `remote` titled for `tag`: feed live and vod rows of both
-/// origins in rooms each origin lists as a channel, plus a non-feed vod of each.
+/// origins in rooms each origin lists as a channel, plus a non-feed vod of each (the
+/// local one with the ready recording the vod gate asks for).
 async fn seed_feed_fixture(pool: &PgPool, local: &str, remote: &str, tag: &str) {
+    insert_ready_recording(pool, "other-vod").await;
     for origin in [local, remote] {
         let room = format!("!feedgate_{tag}:{origin}");
         catalog_db::upsert_entry(pool, &catalog_db::room_entry(origin, &room, "Channel"))

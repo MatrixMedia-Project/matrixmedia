@@ -228,6 +228,7 @@ async fn search_works_with_payments_off() {
         updated_at: chrono::Utc::now(),
     };
     mm_db::catalog_db::upsert_entry(&server.pool, &entry).await.expect("seed");
+    insert_vod_recording(&server.pool, &id, &format!("@host_{tag}:s")).await;
 
     let who = format!("@searcher_{tag}:s");
     let (status, body) = get(&server, &format!("/discover/search?q={tag}"), &who).await;
@@ -236,11 +237,7 @@ async fn search_works_with_payments_off() {
     assert_eq!(body["results"][0]["title"], title.as_str(), "{body}");
     // Later test binaries (mm-db's catalogue tests search "piano" across every origin)
     // share this database: leave nothing behind.
-    sqlx::query("DELETE FROM mm_public_catalogue WHERE resource_id LIKE $1")
-        .bind(format!("%{tag}%"))
-        .execute(&server.pool)
-        .await
-        .unwrap();
+    drop_tagged(&server.pool, &tag).await;
 }
 
 #[tokio::test]
@@ -1089,6 +1086,16 @@ async fn insert_live_stream(pool: &PgPool, id: &str, room: &str, host: &str) {
     insert_stream(pool, id, pk, host, "active", true, false).await;
 }
 
+/// The recording a directly seeded local vod row `rec` needs to pass the visibility
+/// gate: `ready`, not hidden, of an ended, discoverable, non-E2EE stream (`vs-{rec}`,
+/// in a room of its own). Ids contain `rec`, so `drop_tagged` removes them.
+async fn insert_vod_recording(pool: &PgPool, rec: &str, host: &str) {
+    let pk = insert_mm_room(pool, &format!("!vodroom-{rec}:test")).await;
+    let stream = format!("vs-{rec}");
+    insert_stream(pool, &stream, pk, host, "ended", true, false).await;
+    insert_recording(pool, rec, &stream, pk, host, "ready", false).await;
+}
+
 /// A local catalogue row of `kind` (live or vod) for the tests to seed directly.
 fn local_row(
     kind: &str,
@@ -1264,6 +1271,7 @@ async fn search_shows_local_rows_only_while_their_channel_is_listed() {
     let room = format!("!gate_{tag}:test");
     let host = format!("@gatehost_{tag}:s");
     let vod = local_row("vod", &format!("vod-{tag}"), Some(&room), &host, "Gate vod");
+    insert_vod_recording(pool, &vod.resource_id, &host).await;
     let live = local_row("live", &format!("live-{tag}"), Some(&room), &host, "Gate live");
     insert_live_stream(pool, &live.resource_id, &room, &host).await;
     let peer_room = format!("!p_{tag}:peer");
@@ -1562,6 +1570,7 @@ async fn category_page_lists_only_catalogued_items_to_signed_in_users() {
     insert_live_stream(pool, &live.resource_id, &channel, &host).await;
     let mut vod = local_row("vod", &format!("vod-{tag}"), Some(&channel), &host, "Cat vod");
     vod.category_slug = Some(slug.clone());
+    insert_vod_recording(pool, &vod.resource_id, &host).await;
     for e in [&vod, &live] {
         mm_db::catalog_db::upsert_entry(pool, e).await.unwrap();
     }
@@ -1602,6 +1611,7 @@ async fn category_page_lists_only_catalogued_items_to_signed_in_users() {
     );
 
     for q in [
+        "DELETE FROM mm_recordings WHERE id LIKE $1",
         "DELETE FROM mm_streams WHERE id LIKE $1",
         "DELETE FROM mm_rooms WHERE matrix_room_id LIKE $1",
         "DELETE FROM mm_public_catalogue WHERE resource_id LIKE $1",
@@ -1674,6 +1684,7 @@ async fn interact(pool: &PgPool, stream: &str, times: usize) {
 
 async fn drop_tagged(pool: &PgPool, tag: &str) {
     for q in [
+        "DELETE FROM mm_recordings WHERE id LIKE $1",
         "DELETE FROM mm_user_interactions WHERE stream_id LIKE $1",
         "DELETE FROM mm_streams WHERE id LIKE $1",
         "DELETE FROM mm_rooms WHERE matrix_room_id LIKE $1",
@@ -1809,6 +1820,7 @@ async fn related_same_category_skips_gated_rows() {
     )
     .await;
     let ok = format!("vodok-{tag}");
+    insert_vod_recording(pool, &ok, &format!("@h_{ok}:s")).await;
     let gated = format!("vodgated-{tag}");
     let mut peer = row("vod", &format!("peerfeed-{tag}"), &format!("!p_{tag}:peer"));
     peer.origin_server = PEER.into();
@@ -2726,6 +2738,7 @@ async fn browse_type_live_with_empty_query() {
     let mut in_category = local_row("live", &live_a, Some(&channel), &host, "Live A");
     in_category.category_slug = Some(slug.clone());
     let mut vod_row = local_row("vod", &vod, Some(&channel), &host, "A recording");
+    insert_vod_recording(pool, &vod, &host).await;
     vod_row.category_slug = Some(slug.clone());
     for e in [
         in_category,
@@ -2802,6 +2815,7 @@ async fn locked_result_carries_min_tier_level() {
     );
     for e in [&gated, &free] {
         mm_db::catalog_db::upsert_entry(pool, e).await.unwrap();
+        insert_vod_recording(pool, &e.resource_id, &host).await;
     }
 
     let (status, body) = get(
@@ -2982,4 +2996,53 @@ async fn forced_rating_refuses_only_a_rating_change() {
         .unwrap();
     assert_eq!(rating, "mature", "nor the rating");
     drop_tagged(pool, &f.tag).await;
+}
+
+/// The vod gate fails closed: a local vod row shows only while its recording exists, is
+/// ready and visible, and its stream is listed and not E2EE. One whose recording row is
+/// missing is hidden in search and in related's same-category list; trending (live only)
+/// is unaffected.
+#[tokio::test]
+async fn gate_hides_a_local_vod_row_without_its_recording() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let pool = &server.pool;
+    let tag = Uuid::new_v4().simple().to_string();
+    let channel = format!("!vodgate_{tag}:test");
+    seed_channel(pool, &channel).await;
+    let host = format!("@vodgate_{tag}:s");
+    let slug = format!("vodgate-{tag}");
+    let (seed, ok, orphan) = (
+        format!("sseed_{tag}"),
+        format!("vok_{tag}"),
+        format!("vorphan_{tag}"),
+    );
+    insert_live_stream(pool, &seed, &channel, &host).await;
+    insert_vod_recording(pool, &ok, &host).await;
+    let row = |kind: &str, id: &str| mm_db::models::CatalogueEntry {
+        category_slug: Some(slug.clone()),
+        ..local_row(kind, id, Some(&channel), &host, "Vod gate")
+    };
+    for e in [row("live", &seed), row("vod", &ok), row("vod", &orphan)] {
+        mm_db::catalog_db::upsert_entry(pool, &e).await.unwrap();
+    }
+
+    let ids = search_ids(&server, &tag, &format!("@viewer_{tag}:s")).await;
+    assert!(
+        ids.contains(&ok),
+        "a vod with its ready recording shows: {ids:?}"
+    );
+    assert!(!ids.contains(&orphan), "no recording row: hidden {ids:?}");
+    let related = related_ids(pool, &seed, &tag).await;
+    assert!(related.contains(&ok), "same category: {related:?}");
+    assert!(
+        !related.contains(&orphan),
+        "same category hides it too: {related:?}"
+    );
+    assert_eq!(
+        trending_ids(pool, &tag).await,
+        std::collections::HashSet::from([seed.clone()]),
+        "trending lists live streams only, as before"
+    );
+    drop_tagged(pool, &tag).await;
 }

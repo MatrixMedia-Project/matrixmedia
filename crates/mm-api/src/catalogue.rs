@@ -901,14 +901,11 @@ pub async fn reconcile(
 
     // Users deactivated straight in Synapse are not flagged here, so the passes below
     // would add their rows back: suspend them first. Fails open (see
-    // `suspend_deactivated`). A full real run drops trending's cache at the end; a
-    // scoped one does it here, as the moderation hook does after a suspension.
+    // `suspend_deactivated`). A suspension drops trending's cache at once, as the
+    // moderation hook does: the passes below may still return early with an error.
     report.deactivated_suspended =
         suspend_deactivated(state, &cfg, &scope, filter, dry_run).await;
-    if !dry_run
-        && report.deactivated_suspended > 0
-        && !matches!(scope, ReconcileScope::All)
-    {
+    if !dry_run && report.deactivated_suspended > 0 {
         invalidate_trending(state.trending_engine.as_deref()).await;
     }
 

@@ -3353,3 +3353,64 @@ async fn catalogue_export_leaves_out_rows_of_unlisted_streams() {
     );
     drop_tagged(pool, &f.tag).await;
 }
+
+/// The stream-end path decides on the vod rows with the switch as stored, not with the
+/// stream it was handed: a stream unlisted after that copy was read gets no vod row.
+/// The listed stream next to it is the positive control.
+#[tokio::test]
+async fn stream_end_writes_no_vod_row_for_a_stream_unlisted_meanwhile() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let pool = &server.pool;
+    let origin = Config::default().matrix.server_name.clone();
+    let cfg = server.state.config();
+    let mut ctx = mm_api::stream_lifecycle::EndContext::from_state(&server.state, &cfg);
+    // Recording rows (and so vod rows at the end) need the raw pool.
+    ctx.pg_pool = Some(pool);
+    let (listed, unlisted) = (live_fixture(&server).await, live_fixture(&server).await);
+    for f in [&listed, &unlisted] {
+        let pk: i64 = sqlx::query_scalar("SELECT room_id FROM mm_streams WHERE id = $1")
+            .bind(&f.stream)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        let rec = format!("rend_{}", f.tag);
+        insert_recording(pool, &rec, &f.stream, pk, &f.host, "recording", false).await;
+    }
+    // Both copies are read while listed; one stream is unlisted before its end.
+    let (listed_copy, unlisted_copy) = (
+        load_stream(pool, &listed.stream).await,
+        load_stream(pool, &unlisted.stream).await,
+    );
+    sqlx::query("UPDATE mm_streams SET discoverable = FALSE WHERE id = $1")
+        .bind(&unlisted.stream)
+        .execute(pool)
+        .await
+        .unwrap();
+    for copy in [&listed_copy, &unlisted_copy] {
+        mm_api::stream_lifecycle::end_and_finalise_stream(
+            &ctx,
+            copy,
+            mm_api::stream_lifecycle::RecordingRelease::Publish,
+        )
+        .await
+        .expect("end");
+    }
+
+    let rec_of = |f: &LiveFixture| format!("rend_{}", f.tag);
+    assert!(
+        local_vods(pool, &origin, &listed.tag)
+            .await
+            .contains(&rec_of(&listed)),
+        "positive control: the listed stream's recording is catalogued"
+    );
+    assert!(
+        !local_vods(pool, &origin, &unlisted.tag)
+            .await
+            .contains(&rec_of(&unlisted)),
+        "the stream unlisted meanwhile gets no vod row"
+    );
+    for f in [&listed, &unlisted] {
+        drop_tagged(pool, &f.tag).await;
+    }
+}

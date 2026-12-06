@@ -575,8 +575,19 @@ async fn announce_ready_recordings(
         crate::follow_rooms::notify_new_video(&ctx.marker, stream, &content).await;
         // Public catalogue (V070, C1): VOD entry for this recording, only when the
         // stream's room is a listed channel (its `kind=room` row exists; a failed
-        // lookup writes nothing).
+        // lookup writes nothing) and the stream, as stored now, is discoverable and
+        // not E2EE: `stream` was read when the end began, and an unlist may have
+        // landed since. A failed read writes nothing.
+        let current = match ctx.marker.db.get_stream(&StreamId(stream.id.clone())).await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(stream_id = %stream.id, error = %e,
+                    "catalogue: stream re-read failed, no vod row");
+                None
+            }
+        };
         if let Some(pool) = ctx.catalogue_pool
+            && let Some(stream) = current.as_ref()
             && stream.discoverable
             && !stream.e2ee_enabled
             && room_listed_for_vod(

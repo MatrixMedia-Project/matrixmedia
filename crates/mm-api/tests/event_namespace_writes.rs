@@ -213,6 +213,7 @@ impl Harness {
             switch: None,
             pg_pool: None,
             catalogue_pool: None,
+            trending: None,
             public_url: "https://mm.example.org",
             switch_call_timeout: Duration::from_secs(1),
         };

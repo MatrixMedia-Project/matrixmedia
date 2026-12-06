@@ -197,6 +197,15 @@ async fn current_live_entry(
     mm_db::catalog_db::live_entry_for_stream(origin, &stream, matrix_room_id, category_slug)
 }
 
+/// Drop trending's cached list (5 minutes), so its next read sees the catalogue as
+/// it is now: after an unlist or relist, a moderation action, a stream end. `None`
+/// (no engine: payments off) does nothing.
+pub async fn invalidate_trending(engine: Option<&mm_recommendations::trending::TrendingEngine>) {
+    if let Some(engine) = engine {
+        engine.invalidate_cache().await;
+    }
+}
+
 /// Remove the live row of `stream_id` (with a tombstone, so peers drop it too).
 async fn remove_live_row(pool: &sqlx::PgPool, origin: &str, stream_id: &str) {
     if let Err(e) = mm_db::catalog_db::tombstone(pool, origin, "live", stream_id).await {
@@ -213,10 +222,10 @@ async fn remove_live_row(pool: &sqlx::PgPool, origin: &str, stream_id: &str) {
 ///   while this runs may remove the row before the write, so the stream is read
 ///   again after it and the row removed if it no longer qualifies.
 /// - `discoverable_changed`: every recording of the stream is reconciled, so
-///   unlisting removes its `vod` rows at once and relisting restores them. A relist
-///   that writes the live row also makes sure of the host's creator row, as a start
-///   does; an unlist leaves the creator row to the reconcile (it may stand on other
-///   streams or a profile).
+///   unlisting removes its `vod` rows at once and relisting restores them, and
+///   trending's cache is dropped. A relist that writes the live row also makes sure
+///   of the host's creator row, as a start does; an unlist leaves the creator row to
+///   the reconcile (it may stand on other streams or a profile).
 pub async fn on_stream_changed(
     state: &SharedState,
     stream: &mm_db::models::Stream,
@@ -262,6 +271,7 @@ pub async fn on_stream_changed(
                 tracing::warn!(stream_id = %stream.id, error = %e, "catalogue: recording lookup failed")
             }
         }
+        invalidate_trending(state.trending_engine.as_deref()).await;
     }
 }
 
@@ -759,10 +769,16 @@ pub async fn on_recording_deleted(state: &SharedState, recording_id: &str) {
     }
 }
 
-/// Keep the catalogue in step with a successful moderation action.
-/// Best-effort: every failure is logged and swallowed, so a moderation
-/// action never fails because of search.
+/// Keep the catalogue in step with a successful moderation action, then drop
+/// trending's cache (whatever the action). Best-effort: every failure is logged
+/// and swallowed, so a moderation action never fails because of search.
 pub async fn on_moderation(state: &SharedState, action: &str, target_id: &str) {
+    on_moderation_rows(state, action, target_id).await;
+    invalidate_trending(state.trending_engine.as_deref()).await;
+}
+
+/// The catalogue-row half of [`on_moderation`].
+async fn on_moderation_rows(state: &SharedState, action: &str, target_id: &str) {
     let pool = crate::guards::catalogue_pool(state);
     let origin = state.config().matrix.server_name.clone();
     match action {

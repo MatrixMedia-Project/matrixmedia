@@ -3694,6 +3694,28 @@ async fn reconcile_keeps_users_when_the_lookup_fails() {
     drop_tagged(pool, &f.tag).await;
 }
 
+/// A local user Synapse knows and reports active (200, `deactivated: false`) keeps their
+/// rows: only `deactivated: true` suspends.
+#[tokio::test]
+async fn reconcile_keeps_a_user_synapse_reports_active() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let pool = &server.pool;
+    let origin = Config::default().matrix.server_name.clone();
+    let f = deactivation_fixture(&server, "").await;
+
+    answer_deactivated(&server, &f.host, false);
+    let asked = synapse_lookups(&server, &f.host);
+    let report = reconcile_all(&server, false).await;
+    assert_eq!(synapse_lookups(&server, &f.host), asked + 1, "the lookup was made");
+    assert_eq!(report.deactivated_suspended, 0);
+    assert_eq!(moderation_row(pool, &f.host).await, None, "nothing suspended");
+    assert!(creator_ids(pool).await.contains(&f.host), "creator row kept");
+    assert!(local_vods(pool, &origin, &f.tag).await.contains(&f.rec), "vod row kept");
+    assert!(!tombstone_exists(pool, &origin, "creator", &f.host).await);
+    drop_tagged(pool, &f.tag).await;
+}
+
 /// Without a Synapse admin token (self-hosters) the check is skipped: no lookup is made
 /// and the rows stay.
 #[tokio::test]

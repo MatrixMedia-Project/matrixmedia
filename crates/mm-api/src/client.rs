@@ -2373,6 +2373,10 @@ async fn update_stream_info(
         .tags
         .as_ref()
         .map(|t| mm_db::models::normalise_tags(t));
+    // A live, listed stream being unlisted: its go-live "started" in the directory
+    // rooms must get its "ended" (announced below, after the write).
+    let unlisting_live =
+        body.discoverable == Some(false) && stream.discoverable && stream.status == "active";
     if body.category_id.is_some()
         || tags.is_some()
         || body.language.is_some()
@@ -2423,6 +2427,15 @@ async fn update_stream_info(
                 .await;
         })
     };
+    let directory_ended = if unlisting_live {
+        let duration_ms = chrono::Utc::now()
+            .signed_duration_since(stream.started_at)
+            .num_milliseconds()
+            .max(0);
+        crate::directory_announce::announce_unlisted(&state, &stream, duration_ms)
+    } else {
+        None
+    };
 
     // Republish the marker (bumped generation) for live streams so the
     // change reaches viewers without a reconnect.
@@ -2472,6 +2485,11 @@ async fn update_stream_info(
 
     if let Err(e) = search_refresh.await {
         tracing::warn!(stream_id = %stream.id, error = %e, "catalogue: stream refresh task failed");
+    }
+    if let Some(task) = directory_ended
+        && let Err(e) = task.await
+    {
+        tracing::warn!(stream_id = %stream.id, error = %e, "directory announce (unlisted) task failed");
     }
 
     Ok(Json(stream_response(stream)))

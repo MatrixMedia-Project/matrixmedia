@@ -3414,3 +3414,49 @@ async fn stream_end_writes_no_vod_row_for_a_stream_unlisted_meanwhile() {
         drop_tagged(pool, &f.tag).await;
     }
 }
+
+/// Unlisting a live stream announces its end into the directory rooms, so the
+/// "started" its go-live left there goes; a relist or a second unlist adds nothing.
+#[tokio::test]
+async fn unlisting_a_live_stream_announces_its_end_in_the_directory() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let f = live_fixture(&server).await;
+    let dir = format!("!dir14_{}:test", f.tag);
+    let mut cfg = (*server.state.config()).clone();
+    cfg.federation.directory_rooms = vec![dir.clone()];
+    server.state.config_handle.store(cfg);
+
+    patch_stream(
+        &server,
+        &f.stream,
+        &f.host,
+        serde_json::json!({ "discoverable": false }),
+    )
+    .await;
+    assert_eq!(
+        directory_sends(&server, &dir, "ended", &f.stream),
+        1,
+        "unlist: ended announced"
+    );
+    patch_stream(
+        &server,
+        &f.stream,
+        &f.host,
+        serde_json::json!({ "discoverable": false }),
+    )
+    .await;
+    patch_stream(
+        &server,
+        &f.stream,
+        &f.host,
+        serde_json::json!({ "discoverable": true }),
+    )
+    .await;
+    assert_eq!(
+        directory_sends(&server, &dir, "ended", &f.stream),
+        1,
+        "nothing more"
+    );
+    drop_tagged(&server.pool, &f.tag).await;
+}

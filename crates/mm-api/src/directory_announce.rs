@@ -76,8 +76,33 @@ pub fn announce_ended(
     stream: &mm_db::models::Stream,
     duration_ms: i64,
 ) -> Option<tokio::task::JoinHandle<()>> {
+    if !stream.discoverable {
+        return None;
+    }
+    announce_ended_regardless_of_switch(state, stream, duration_ms)
+}
+
+/// A live stream was just unlisted: announce its end into the directory rooms, so
+/// the "started" its go-live put there does not stay forever (an unlisted stream's
+/// own end announces nothing). Same gates as [`announce_ended`] except the switch:
+/// E2EE streams and streams outside a listed channel were never announced and are
+/// skipped. Returns the spawned task, if any.
+pub fn announce_unlisted(
+    state: &SharedState,
+    stream: &mm_db::models::Stream,
+    duration_ms: i64,
+) -> Option<tokio::task::JoinHandle<()>> {
+    announce_ended_regardless_of_switch(state, stream, duration_ms)
+}
+
+/// [`announce_ended`] without its `discoverable` check.
+fn announce_ended_regardless_of_switch(
+    state: &SharedState,
+    stream: &mm_db::models::Stream,
+    duration_ms: i64,
+) -> Option<tokio::task::JoinHandle<()>> {
     let rooms = state.config().federation.directory_rooms.clone();
-    if rooms.is_empty() || !stream.discoverable || stream.e2ee_enabled {
+    if rooms.is_empty() || stream.e2ee_enabled {
         return None;
     }
     let state = state.clone();

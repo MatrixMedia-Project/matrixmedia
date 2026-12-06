@@ -2349,6 +2349,21 @@ async fn update_stream_info(
         )
         .into());
     }
+    // A moderator-forced rating: resending the stored value (apps send their whole
+    // form) is no change and is dropped; a different value refuses the whole edit
+    // before anything is written. The update below still refuses a rating forced
+    // after this read.
+    let content_rating = match body.content_rating {
+        Some(r) if stream.rating_forced && r == stream.content_rating => None,
+        Some(_) if stream.rating_forced => {
+            return Err(MMError::api(
+                ErrorCode::Forbidden,
+                "content rating is forced by a moderator",
+            )
+            .into());
+        }
+        other => other,
+    };
 
     if let Some(title) = &body.title {
         state.db.update_stream_title(&stream_id, Some(title)).await?;
@@ -2363,7 +2378,7 @@ async fn update_stream_info(
     if body.category_id.is_some()
         || tags.is_some()
         || body.language.is_some()
-        || body.content_rating.is_some()
+        || content_rating.is_some()
         || body.discoverable.is_some()
     {
         state
@@ -2373,7 +2388,7 @@ async fn update_stream_info(
                 body.category_id.or(stream.category_id),
                 tags.clone().unwrap_or_else(|| stream.tags.clone()),
                 body.language.clone().or_else(|| stream.language.clone()),
-                body.content_rating.clone(),
+                content_rating.clone(),
                 body.discoverable,
             )
             .await?;
@@ -2389,7 +2404,7 @@ async fn update_stream_info(
         if let Some(l) = body.language {
             stream.language = Some(l);
         }
-        if let Some(r) = body.content_rating {
+        if let Some(r) = content_rating {
             stream.content_rating = r;
         }
     }

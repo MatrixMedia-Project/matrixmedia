@@ -240,6 +240,9 @@ async fn ensure_ingest_stream(
         false,
         Some(default_stream_min_tier),
         min_tier_level,
+        // An ingest (WHIP) start has no unlist switch: listed, like an app start
+        // that leaves `discoverable` out.
+        true,
     )
     .await?;
     let stream_id = record.stream.id.clone();

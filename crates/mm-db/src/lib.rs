@@ -734,6 +734,9 @@ pub trait Database: Send + Sync + 'static {
     ///
     /// `media_path` (V066): the media path state the stream is fixed in
     /// (`"core"`, `"relay_after_threshold"` or `"relay_entry"`), stored once here.
+    ///
+    /// The stream is discoverable (listed); see
+    /// [`Database::create_stream_with_discoverable`] to start it unlisted.
     #[allow(clippy::too_many_arguments)]
     async fn create_stream(
         &self,
@@ -744,6 +747,34 @@ pub trait Database: Send + Sync + 'static {
         sfu_room_id: Option<&str>,
         min_tier_level: Option<i32>,
         media_path: &str,
+    ) -> Result<Stream, MMError> {
+        self.create_stream_with_discoverable(
+            room_id,
+            host_user_id,
+            title,
+            media_type,
+            sfu_room_id,
+            min_tier_level,
+            media_path,
+            true,
+        )
+        .await
+    }
+
+    /// [`Database::create_stream`] with the owner's discoverability switch (V070):
+    /// `false` = unlisted, stored in the same insert so the row is never listed,
+    /// not even for a moment.
+    #[allow(clippy::too_many_arguments)]
+    async fn create_stream_with_discoverable(
+        &self,
+        room_id: i64,
+        host_user_id: &UserId,
+        title: Option<&str>,
+        media_type: &str,
+        sfu_room_id: Option<&str>,
+        min_tier_level: Option<i32>,
+        media_path: &str,
+        discoverable: bool,
     ) -> Result<Stream, MMError>;
 
     /// Persist the STARTED `com.matrixmedia.stream` state-event id on a

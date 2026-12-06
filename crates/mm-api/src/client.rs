@@ -2373,8 +2373,6 @@ async fn update_stream_info(
         .tags
         .as_ref()
         .map(|t| mm_db::models::normalise_tags(t));
-    // Against the stored row, before it is overwritten below.
-    let discoverable_changed = body.discoverable.is_some_and(|d| d != stream.discoverable);
     if body.category_id.is_some()
         || tags.is_some()
         || body.language.is_some()
@@ -2408,6 +2406,23 @@ async fn update_stream_info(
             stream.content_rating = r;
         }
     }
+
+    // Search follows every successful edit (best-effort, errors logged). Spawned right
+    // after the writes, so a dropped request (or the homeserver I/O below) cannot cancel
+    // it; awaited before the answer, so the answer reflects search. It reads the stream
+    // as stored. Any edit carrying the switch, changed or not, reconciles the host: a
+    // cleanup an overlapping edit skipped is repaired by the next one. A stream without
+    // a room row can be catalogued nowhere: "" makes the hook remove.
+    let search_refresh = {
+        let state = state.clone();
+        let stream = stream.clone();
+        let matrix_room_id = matrix_room_id.clone().unwrap_or_default();
+        let switch_in_edit = body.discoverable.is_some();
+        tokio::spawn(async move {
+            crate::catalogue::on_stream_changed(&state, &stream, &matrix_room_id, switch_in_edit)
+                .await;
+        })
+    };
 
     // Republish the marker (bumped generation) for live streams so the
     // change reaches viewers without a reconnect.
@@ -2455,15 +2470,9 @@ async fn update_stream_info(
         crate::stream_lifecycle::republish_active_marker(&ctx, &stream, room_id, content).await;
     }
 
-    // Search follows every successful edit (best-effort, errors logged). A stream
-    // without a room row can be catalogued nowhere: "" makes the hook remove.
-    crate::catalogue::on_stream_changed(
-        &state,
-        &stream,
-        matrix_room_id.as_deref().unwrap_or(""),
-        discoverable_changed,
-    )
-    .await;
+    if let Err(e) = search_refresh.await {
+        tracing::warn!(stream_id = %stream.id, error = %e, "catalogue: stream refresh task failed");
+    }
 
     Ok(Json(stream_response(stream)))
 }

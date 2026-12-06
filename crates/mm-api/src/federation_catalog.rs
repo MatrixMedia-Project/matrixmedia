@@ -100,8 +100,9 @@ async fn get_catalog(
         .unwrap_or_else(|| chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).expect("epoch"));
     let limit = query.limit.unwrap_or(200).clamp(1, 1000);
 
+    let local_origin = state.config().matrix.server_name.clone();
     let (entries, next_since) =
-        export_page(mm_db::catalog_db::list_since(pool, since, limit).await?);
+        export_page(mm_db::catalog_db::list_since(pool, &local_origin, since, limit).await?);
     let tombstones = mm_db::catalog_db::list_tombstones_since(pool, since, limit)
         .await?
         .into_iter()

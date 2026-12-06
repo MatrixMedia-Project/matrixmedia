@@ -1955,6 +1955,9 @@ async fn federation_catalog_never_exports_feed_rows() {
     let mut feed = local_row("live", &format!("feed-{tag}"), Some(&room), &host, "Feed");
     feed.provenance = "feed".into();
     let local = local_row("live", &format!("local-{tag}"), Some(&room), &host, "Local");
+    // The export applies the visibility gate: the local row needs its channel and stream.
+    seed_channel(&server.pool, &room).await;
+    insert_live_stream(&server.pool, &local.resource_id, &room, &host).await;
     for e in [&feed, &local] {
         mm_db::catalog_db::upsert_entry(&server.pool, e)
             .await
@@ -3247,6 +3250,106 @@ async fn patch_repeating_the_switch_repairs_a_skipped_cleanup() {
     assert!(
         !creator_ids(pool).await.contains(&f.host),
         "creator row removed"
+    );
+    drop_tagged(pool, &f.tag).await;
+}
+
+/// Backstop: a full reconcile removes the live row of an active stream that is unlisted
+/// (its own cleanup never ran).
+#[tokio::test]
+async fn full_reconcile_removes_the_live_row_of_an_unlisted_active_stream() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let pool = &server.pool;
+    let f = live_fixture(&server).await;
+    list_channels(&server, &[&f.channel]);
+    sqlx::query("UPDATE mm_streams SET discoverable = FALSE WHERE id = $1")
+        .bind(&f.stream)
+        .execute(pool)
+        .await
+        .unwrap();
+    mm_api::catalogue::reconcile(&server.state, mm_api::catalogue::ReconcileScope::All, false)
+        .await
+        .unwrap();
+    assert!(
+        !live_ids(pool, &f.tag).await.contains(&f.stream),
+        "live row removed"
+    );
+    drop_tagged(pool, &f.tag).await;
+}
+
+/// `(kind, id)` of the catalogue export (`GET /_mm/federation/v1/catalog`) a peer gets,
+/// since a minute ago, among ids containing `tag`.
+async fn exported(server: &Server, tag: &str) -> std::collections::HashSet<(String, String)> {
+    let since = (chrono::Utc::now() - chrono::Duration::minutes(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let resp = reqwest::Client::new()
+        .get(format!(
+            "{}/_mm/federation/v1/catalog?since={since}&limit=1000",
+            server.base
+        ))
+        .header("x-mm-origin-server", PEER)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    body["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|e| {
+            (
+                e["kind"].as_str().unwrap().to_string(),
+                e["resource_id"].as_str().unwrap().to_string(),
+            )
+        })
+        .filter(|(_, id)| id.contains(tag))
+        .collect()
+}
+
+/// Backstop: the catalogue export never hands a peer a local live or vod row of an
+/// unlisted stream, even while the rows are still there.
+#[tokio::test]
+async fn catalogue_export_leaves_out_rows_of_unlisted_streams() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let pool = &server.pool;
+    let f = live_fixture(&server).await;
+    let rec = format!("rexport_{}", f.tag);
+    let pk: i64 = sqlx::query_scalar("SELECT room_id FROM mm_streams WHERE id = $1")
+        .bind(&f.stream)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    insert_recording(pool, &rec, &f.stream, pk, &f.host, "ready", false).await;
+    mm_api::catalogue::reconcile(
+        &server.state,
+        mm_api::catalogue::ReconcileScope::Recording(rec.clone()),
+        false,
+    )
+    .await
+    .unwrap();
+    let pair = |k: &str, id: &str| (k.to_string(), id.to_string());
+    let got = exported(&server, &f.tag).await;
+    assert!(
+        got.contains(&pair("live", &f.stream)) && got.contains(&pair("vod", &rec)),
+        "{got:?}"
+    );
+
+    sqlx::query("UPDATE mm_streams SET discoverable = FALSE WHERE id = $1")
+        .bind(&f.stream)
+        .execute(pool)
+        .await
+        .unwrap();
+    let got = exported(&server, &f.tag).await;
+    assert!(
+        !got.contains(&pair("live", &f.stream)),
+        "live row not exported: {got:?}"
+    );
+    assert!(
+        !got.contains(&pair("vod", &rec)),
+        "vod row not exported: {got:?}"
     );
     drop_tagged(pool, &f.tag).await;
 }

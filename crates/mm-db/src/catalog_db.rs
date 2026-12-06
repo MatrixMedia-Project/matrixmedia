@@ -369,14 +369,18 @@ pub async fn eligible_creators(
     .map_err(db_err)
 }
 
-/// Ids of the streams that are live now (`status = 'active'`).
-pub async fn active_stream_ids(
+/// Ids of the streams that are live now (`status = 'active'`) and may have a live
+/// row: discoverable and not E2EE (what `live_entry_for_stream` checks).
+pub async fn listed_active_stream_ids(
     pool: &PgPool,
 ) -> Result<std::collections::HashSet<String>, MMError> {
-    let rows: Vec<(String,)> = sqlx::query_as("SELECT id FROM mm_streams WHERE status = 'active'")
-        .fetch_all(pool)
-        .await
-        .map_err(db_err)?;
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT id FROM mm_streams
+         WHERE status = 'active' AND discoverable AND NOT e2ee_enabled",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(db_err)?;
     Ok(rows.into_iter().map(|r| r.0).collect())
 }
 
@@ -569,29 +573,35 @@ pub async fn set_peer_cursor(
     Ok(())
 }
 
-/// Entries changed since `since` (the catalogue sync export). `provenance =
-/// 'feed'` rows are left out in SQL (a NULL provenance too), so they are never
-/// exported and the page's last row still advances the peer's cursor.
+/// Entries changed since `since` (the catalogue sync export). Every row passes
+/// `visibility_gate_sql` (`local_origin` is this server's name), in SQL, so peers
+/// never receive what our own search would not show (a local live or vod row of
+/// an unlisted or E2EE stream, a `provenance = 'feed'` row, a suspended host's
+/// row), and the page's last row still advances the peer's cursor. A row hidden
+/// when a page is read is not sent later unless it changes again.
 pub async fn list_since(
     pool: &PgPool,
+    local_origin: &str,
     since: DateTime<Utc>,
     limit: i64,
 ) -> Result<Vec<CatalogueEntry>, MMError> {
-    sqlx::query_as::<_, CatalogueEntry>(
+    let sql = format!(
         "SELECT origin_server, kind, resource_id, room_id, host_user_id, title,
                 category_slug, tags, language, content_rating, min_tier_level,
                 status, thumbnail_hint, viewer_count, provenance, updated_at
          FROM mm_public_catalogue
-         WHERE updated_at > $1
-           AND COALESCE(provenance, 'feed') <> 'feed'
+         WHERE updated_at > $1{gate}
          ORDER BY updated_at ASC
          LIMIT $2",
-    )
-    .bind(since)
-    .bind(limit)
-    .fetch_all(pool)
-    .await
-    .map_err(db_err)
+        gate = visibility_gate_sql("mm_public_catalogue", "$3"),
+    );
+    sqlx::query_as::<_, CatalogueEntry>(&sql)
+        .bind(since)
+        .bind(limit)
+        .bind(local_origin)
+        .fetch_all(pool)
+        .await
+        .map_err(db_err)
 }
 
 /// The query-time visibility gates for a catalogue row, as `AND …` conditions

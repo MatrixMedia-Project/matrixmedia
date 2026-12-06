@@ -3460,3 +3460,26 @@ async fn unlisting_a_live_stream_announces_its_end_in_the_directory() {
     );
     drop_tagged(&server.pool, &f.tag).await;
 }
+
+/// The channel sync drops trending's cache when it removes a channel: the channel's
+/// live stream leaves trending at once.
+#[tokio::test]
+async fn channel_sync_removal_drops_trending_cache() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let f = live_fixture(&server).await;
+    assert!(
+        served_trending(&server, &f.tag).await.contains(&f.stream),
+        "it trends"
+    );
+    // The stub's directory lists nothing: the sync removes the channel.
+    let counts = mm_api::catalogue::sync_local_channels(&server.state, false)
+        .await
+        .unwrap();
+    assert!(counts.removed >= 1, "{counts:?}");
+    assert!(
+        !served_trending(&server, &f.tag).await.contains(&f.stream),
+        "gone now, not when the cache expires"
+    );
+    drop_tagged(&server.pool, &f.tag).await;
+}

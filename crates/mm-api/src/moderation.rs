@@ -214,7 +214,7 @@ fn require_operator(admin: &AdminAuth) -> Result<(), ApiError> {
 /// JWT-authenticated admins carry their MXID in `user_id`. The legacy static
 /// admin token has no identity, so we derive a stable synthetic operator MXID
 /// from the configured `server_name`.
-fn operator_id(admin: &AdminAuth, state: &SharedState) -> String {
+pub(crate) fn operator_id(admin: &AdminAuth, state: &SharedState) -> String {
     admin
         .user_id
         .clone()

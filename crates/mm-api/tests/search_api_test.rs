@@ -1239,6 +1239,131 @@ async fn deactivated_user_stays_out_after_reconcile() {
     reconcile_cleanup(&server, &f).await;
 }
 
+/// `(suspended, suspended_by, reason)` of the user's moderation row, if any.
+async fn moderation_row(
+    pool: &PgPool,
+    user: &str,
+) -> Option<(bool, Option<String>, Option<String>)> {
+    sqlx::query_as(
+        "SELECT suspended, suspended_by, reason FROM mm_user_moderation WHERE user_id = $1",
+    )
+    .bind(user)
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+}
+
+async fn admin_deactivate(server: &Server, user: &str) -> StatusCode {
+    let admin = spawn_admin(server).await;
+    reqwest::Client::new()
+        .post(format!(
+            "{admin}/synapse/deactivate/{}",
+            urlencoding::encode(user)
+        ))
+        .bearer_auth(ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .status()
+}
+
+/// L2: the admin Synapse deactivate route flags the erased user like the moderation
+/// action does and removes their catalogue rows; the next full reconcile brings nothing
+/// back.
+#[tokio::test]
+async fn admin_synapse_deactivate_flags_the_user_and_removes_their_rows() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let origin = Config::default().matrix.server_name.clone();
+    let f = reconcile_fixture(&server).await;
+    let all = || {
+        mm_api::catalogue::reconcile(&server.state, mm_api::catalogue::ReconcileScope::All, false)
+    };
+    all().await.unwrap();
+    let has_creator = || async {
+        mm_db::catalog_db::local_ids(&server.pool, &origin, "creator")
+            .await
+            .unwrap()
+            .contains(&f.host)
+    };
+    assert!(
+        local_vods(&server.pool, &origin, &f.tag)
+            .await
+            .contains(&f.r1)
+    );
+    assert!(has_creator().await);
+
+    assert_eq!(admin_deactivate(&server, &f.host).await, StatusCode::OK);
+    assert!(
+        server
+            .stub
+            .recorded()
+            .iter()
+            .any(|r| r.path.contains("/_synapse/admin/v1/deactivate/")),
+        "Synapse deactivation called"
+    );
+    // The static admin token has no identity: the moderation path's operator id.
+    assert_eq!(
+        moderation_row(&server.pool, &f.host).await,
+        Some((
+            true,
+            Some(format!("@operator:{origin}")),
+            Some("deactivated".to_string())
+        ))
+    );
+    assert!(
+        !local_vods(&server.pool, &origin, &f.tag)
+            .await
+            .contains(&f.r1)
+    );
+    assert!(!has_creator().await);
+
+    all().await.unwrap();
+    assert!(
+        !local_vods(&server.pool, &origin, &f.tag)
+            .await
+            .contains(&f.r1),
+        "reconcile must not bring a deactivated user's recording back"
+    );
+    assert!(!has_creator().await, "nor their creator row");
+    reconcile_cleanup(&server, &f).await;
+}
+
+/// L2: when Synapse refuses the deactivation, nothing is flagged or removed.
+#[tokio::test]
+async fn admin_synapse_deactivate_failure_sets_nothing() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let origin = Config::default().matrix.server_name.clone();
+    let f = reconcile_fixture(&server).await;
+    mm_api::catalogue::reconcile(&server.state, mm_api::catalogue::ReconcileScope::All, false)
+        .await
+        .unwrap();
+    server.stub.answer_post(
+        &format!("/deactivate/{}", f.host),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        serde_json::json!({ "errcode": "M_UNKNOWN", "error": "stub failure" }),
+    );
+
+    assert_eq!(
+        admin_deactivate(&server, &f.host).await,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(moderation_row(&server.pool, &f.host).await, None);
+    assert!(
+        local_vods(&server.pool, &origin, &f.tag)
+            .await
+            .contains(&f.r1)
+    );
+    assert!(
+        mm_db::catalog_db::local_ids(&server.pool, &origin, "creator")
+            .await
+            .unwrap()
+            .contains(&f.host)
+    );
+    reconcile_cleanup(&server, &f).await;
+}
+
 /// I1: the host's own delete and the admin delete remove the recording's vod row.
 #[tokio::test]
 async fn deleting_a_recording_removes_its_vod_row() {

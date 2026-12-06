@@ -607,6 +607,8 @@ async fn seed_feed_fixture(pool: &PgPool, local: &str, remote: &str, tag: &str) 
     }
 }
 
+/// Drop what `seed_feed_fixture` wrote: both origins' rows and the local vod's
+/// recording, stream and room.
 async fn drop_origins(pool: &PgPool, origins: [&str; 2]) {
     for origin in origins {
         sqlx::query("DELETE FROM mm_public_catalogue WHERE origin_server = $1")
@@ -615,6 +617,7 @@ async fn drop_origins(pool: &PgPool, origins: [&str; 2]) {
             .await
             .ok();
     }
+    drop_recording(pool, "other-vod").await;
 }
 
 /// A `provenance='feed'` row never reaches search, ours or a peer's, even in a room

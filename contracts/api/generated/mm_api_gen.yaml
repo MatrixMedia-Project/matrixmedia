@@ -3165,6 +3165,7 @@ components:
       - started_at
       - tags
       - content_rating
+      - discoverable
       - paused
       properties:
         category_id:
@@ -3176,6 +3177,11 @@ components:
         content_rating:
           type: string
           description: 'Content rating (V069): `"general"` or `"mature"`.'
+        discoverable:
+          type: boolean
+          description: |-
+            Discoverability switch (V070): `false` = unlisted (never in search,
+            trending or the directory). Set at go-live or with `PATCH /streams/{id}`.
         ended_at:
           type:
           - string

@@ -2879,3 +2879,37 @@ async fn relisting_a_stream_started_unlisted_writes_live_and_creator_rows() {
     assert!(creators().await.contains(&host), "relisted: creator row");
     drop_tagged(pool, &tag).await;
 }
+
+// ---- SEARCH-14 fix round ------------------------------------------------------
+
+/// The apps read the switch back: `GET /streams/{id}` and the PATCH response carry
+/// `discoverable`.
+#[tokio::test]
+async fn stream_responses_carry_discoverable() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let pool = &server.pool;
+    let tag = Uuid::new_v4().simple().to_string();
+    let pk = insert_mm_room(pool, &format!("!readback_{tag}:test")).await;
+    let host = format!("@readback_{tag}:s");
+    let stream = format!("sreadback_{tag}");
+    insert_stream(pool, &stream, pk, &host, "active", false, false).await;
+
+    let (status, body) = get(&server, &format!("/streams/{stream}"), &host).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["discoverable"], false, "{body}");
+
+    let (status, body) = send_json(
+        &server,
+        reqwest::Method::PATCH,
+        &format!("/streams/{stream}"),
+        &host,
+        serde_json::json!({ "discoverable": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["discoverable"], true, "the PATCH answer: {body}");
+    let (_, body) = get(&server, &format!("/streams/{stream}"), &host).await;
+    assert_eq!(body["discoverable"], true, "{body}");
+    drop_tagged(pool, &tag).await;
+}

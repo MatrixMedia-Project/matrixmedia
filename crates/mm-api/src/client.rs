@@ -188,6 +188,9 @@ pub struct StreamResponse {
     pub language: Option<String>,
     /// Content rating (V069): `"general"` or `"mature"`.
     pub content_rating: String,
+    /// Discoverability switch (V070): `false` = unlisted (never in search,
+    /// trending or the directory). Set at go-live or with `PATCH /streams/{id}`.
+    pub discoverable: bool,
     /// Whether the broadcast is paused (the stream stays `active`; no media flows).
     pub paused: bool,
     /// When the pause began (RFC 3339). `None` while not paused.
@@ -2262,6 +2265,7 @@ fn stream_response(stream: mm_db::models::Stream) -> StreamResponse {
         tags: stream.tags,
         language: stream.language,
         content_rating: stream.content_rating,
+        discoverable: stream.discoverable,
         paused: stream.paused_since.is_some(),
         paused_since: stream.paused_since.map(|t| t.to_rfc3339()),
         pause_reason: stream.pause_reason,

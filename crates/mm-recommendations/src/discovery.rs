@@ -45,12 +45,19 @@ pub struct DiscoveryService {
     /// Shared with `AppState` — the engine owns a 5-minute cache, so building a fresh one
     /// per request (as this used to) guaranteed a cold cache on every single call.
     trending: Arc<TrendingEngine>,
+    /// This server's name (`config.matrix.server_name`), for the visibility gates.
+    local_origin: String,
 }
 
 impl DiscoveryService {
-    /// Create a new discovery service.
-    pub fn new(pg: PgPool, trending: Arc<TrendingEngine>) -> Self {
-        Self { pg, trending }
+    /// Create a new discovery service. `local_origin` is this server's name
+    /// (`config.matrix.server_name`).
+    pub fn new(pg: PgPool, trending: Arc<TrendingEngine>, local_origin: String) -> Self {
+        Self {
+            pg,
+            trending,
+            local_origin,
+        }
     }
 
     /// Build a personalized "for-you" feed via the `Ranker` trait
@@ -230,26 +237,33 @@ impl DiscoveryService {
             }
         }
 
-        // Same category/tags from the catalogue (Related v2, R4).
+        // Same category/tags from the catalogue (Related v2, R4). Both the results and
+        // the stream's own row (whose category picks them) pass the visibility gates,
+        // so a gated stream lends its category to nothing.
         if items.len() < limit && has_meta {
-            let same_category = sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
-                "SELECT resource_id, title, host_user_id
-                 FROM mm_public_catalogue
-                 WHERE category_slug IS NOT NULL
-                   AND category_slug = (
-                       SELECT category_slug FROM mm_public_catalogue
-                       WHERE resource_id = $1 AND category_slug IS NOT NULL
+            let same_category_sql = format!(
+                "SELECT c.resource_id, c.title, c.host_user_id
+                 FROM mm_public_catalogue c
+                 WHERE c.category_slug IS NOT NULL
+                   AND c.category_slug = (
+                       SELECT o.category_slug FROM mm_public_catalogue o
+                       WHERE o.resource_id = $1 AND o.category_slug IS NOT NULL{own_gate}
                        LIMIT 1
                    )
-                   AND resource_id != $1
-                 ORDER BY (kind = 'live') DESC, updated_at DESC
+                   AND c.resource_id != $1{gate}
+                 ORDER BY (c.kind = 'live') DESC, c.updated_at DESC
                  LIMIT $2",
-            )
-            .bind(stream_id)
-            .bind((limit - items.len()) as i64)
-            .fetch_all(&self.pg)
-            .await
-            .unwrap_or_default();
+                own_gate = mm_db::catalog_db::visibility_gate_sql("o", "$3"),
+                gate = mm_db::catalog_db::visibility_gate_sql("c", "$3"),
+            );
+            let same_category =
+                sqlx::query_as::<_, (String, Option<String>, Option<String>)>(&same_category_sql)
+                    .bind(stream_id)
+                    .bind((limit - items.len()) as i64)
+                    .bind(&self.local_origin)
+                    .fetch_all(&self.pg)
+                    .await
+                    .unwrap_or_default();
             let seen: std::collections::HashSet<String> =
                 items.iter().map(|i| i.stream_id.clone()).collect();
             for (id, title, host) in same_category {

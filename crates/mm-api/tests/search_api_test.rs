@@ -1532,3 +1532,202 @@ async fn federation_search_never_returns_categories() {
         .await
         .unwrap();
 }
+
+// ---- trending and discovery gates (L3) --------------------------------------
+
+/// Stream ids `calculate_trending` returns, among those containing `tag`.
+async fn trending_ids(pool: &PgPool, tag: &str) -> std::collections::HashSet<String> {
+    let origin = Config::default().matrix.server_name.clone();
+    let engine = mm_recommendations::TrendingEngine::new(pool.clone(), origin);
+    let ids = engine
+        .calculate_trending()
+        .await
+        .into_iter()
+        .map(|t| t.stream_id)
+        .collect();
+    tagged(ids, tag)
+}
+
+/// One view of `stream` by each of `times` fans (one row per user, stream and action).
+async fn interact(pool: &PgPool, stream: &str, times: usize) {
+    for n in 0..times {
+        sqlx::query(
+            "INSERT INTO mm_user_interactions (user_id, stream_id, action_type)
+             VALUES ($1, $2, 'view')",
+        )
+        .bind(format!("@fan{n}:s"))
+        .bind(stream)
+        .execute(pool)
+        .await
+        .expect("interaction");
+    }
+}
+
+async fn drop_tagged(pool: &PgPool, tag: &str) {
+    for q in [
+        "DELETE FROM mm_user_interactions WHERE stream_id LIKE $1",
+        "DELETE FROM mm_streams WHERE id LIKE $1",
+        "DELETE FROM mm_rooms WHERE matrix_room_id LIKE $1",
+        "DELETE FROM mm_user_moderation WHERE user_id LIKE $1",
+        "DELETE FROM mm_public_catalogue WHERE resource_id LIKE $1",
+    ] {
+        sqlx::query(q)
+            .bind(format!("%{tag}%"))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+}
+
+/// L3: a local live catalogue row reaches trending only while its room is a listed
+/// channel, the same gate search applies.
+#[tokio::test]
+async fn trending_lists_a_local_live_row_only_while_its_channel_is_listed() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let tag = Uuid::new_v4().simple().to_string();
+    let room = format!("!trendlive_{tag}:test");
+    let live = local_row(
+        "live",
+        &format!("live-{tag}"),
+        Some(&room),
+        &format!("@h_{tag}:s"),
+        "Live",
+    );
+    mm_db::catalog_db::upsert_entry(&server.pool, &live)
+        .await
+        .unwrap();
+
+    let ids = trending_ids(&server.pool, &tag).await;
+    assert!(!ids.contains(&live.resource_id), "{ids:?}");
+
+    seed_channel(&server.pool, &room).await;
+    let ids = trending_ids(&server.pool, &tag).await;
+    assert!(ids.contains(&live.resource_id), "{ids:?}");
+    drop_tagged(&server.pool, &tag).await;
+}
+
+/// L3: an interaction scores a stream only when the stream passes the live-row rule:
+/// discoverable, not E2EE, its room a listed channel, host not suspended. Interactions
+/// on a stream row that is gone are dropped.
+#[tokio::test]
+async fn trending_counts_interactions_only_for_streams_in_listed_channels() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let pool = &server.pool;
+    let tag = Uuid::new_v4().simple().to_string();
+    let room = format!("!trendint_{tag}:test");
+    let room_pk = insert_mm_room(pool, &room).await;
+    let (host, sus) = (format!("@h_{tag}:s"), format!("@sus_{tag}:s"));
+    let id = |name: &str| format!("{name}-{tag}");
+    insert_stream(pool, &id("ok"), room_pk, &host, "active", true, false).await;
+    insert_stream(pool, &id("e2ee"), room_pk, &host, "active", true, true).await;
+    insert_stream(
+        pool,
+        &id("unlisted"),
+        room_pk,
+        &host,
+        "active",
+        false,
+        false,
+    )
+    .await;
+    insert_stream(pool, &id("sus"), room_pk, &sus, "active", true, false).await;
+    set_suspended(pool, &sus, true).await;
+    for name in ["ok", "e2ee", "unlisted", "sus", "gone"] {
+        interact(pool, &id(name), 3).await;
+    }
+
+    let ids = trending_ids(pool, &tag).await;
+    assert!(ids.is_empty(), "no channel row, nothing trends: {ids:?}");
+
+    seed_channel(pool, &room).await;
+    let ids = trending_ids(pool, &tag).await;
+    assert_eq!(
+        ids,
+        std::collections::HashSet::from([id("ok")]),
+        "only the stream in the channel"
+    );
+    drop_tagged(pool, &tag).await;
+}
+
+/// L3: related streams of the same category never include a gated row, and a gated
+/// stream lends its category to nothing.
+#[tokio::test]
+async fn related_same_category_skips_gated_rows() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let pool = &server.pool;
+    let origin = Config::default().matrix.server_name.clone();
+    let tag = Uuid::new_v4().simple().to_string();
+    let channel = format!("!relch_{tag}:test");
+    let unlisted = format!("!relun_{tag}:test");
+    seed_channel(pool, &channel).await;
+    let channel_pk = insert_mm_room(pool, &channel).await;
+    let unlisted_pk = insert_mm_room(pool, &unlisted).await;
+    let slug = format!("cat-{tag}");
+    let row = |kind: &str, id: &str, room: &str| mm_db::models::CatalogueEntry {
+        category_slug: Some(slug.clone()),
+        ..local_row(kind, id, Some(room), &format!("@h_{id}:s"), "Related")
+    };
+    // The streams whose related list is asked for: one in the channel, one not.
+    let (seed, gated_seed) = (format!("seed-{tag}"), format!("gseed-{tag}"));
+    insert_stream(
+        pool,
+        &seed,
+        channel_pk,
+        &format!("@h_{seed}:s"),
+        "active",
+        true,
+        false,
+    )
+    .await;
+    insert_stream(
+        pool,
+        &gated_seed,
+        unlisted_pk,
+        &format!("@h_{gated_seed}:s"),
+        "active",
+        true,
+        false,
+    )
+    .await;
+    let ok = format!("vodok-{tag}");
+    let gated = format!("vodgated-{tag}");
+    let mut peer = row("vod", &format!("peerfeed-{tag}"), &format!("!p_{tag}:peer"));
+    peer.origin_server = PEER.into();
+    peer.provenance = "feed".into();
+    for e in [
+        &row("live", &seed, &channel),
+        &row("live", &gated_seed, &unlisted),
+        &row("vod", &ok, &channel),
+        &row("vod", &gated, &unlisted),
+        &peer,
+    ] {
+        mm_db::catalog_db::upsert_entry(pool, e).await.unwrap();
+    }
+
+    let service = mm_recommendations::DiscoveryService::new(
+        pool.clone(),
+        Arc::new(mm_recommendations::TrendingEngine::new(
+            pool.clone(),
+            origin.clone(),
+        )),
+        origin,
+    );
+    let related = |ids: Vec<mm_recommendations::discovery::DiscoveryItem>| {
+        tagged(ids.into_iter().map(|i| i.stream_id).collect(), &tag)
+    };
+    let ids = related(service.related(&seed, 10).await);
+    assert!(ids.contains(&ok), "{ids:?}");
+    assert!(
+        !ids.contains(&gated) && !ids.contains(&peer.resource_id),
+        "{ids:?}"
+    );
+    let ids = related(service.related(&gated_seed, 10).await);
+    assert!(
+        !ids.contains(&ok),
+        "a gated stream lends its category to nothing: {ids:?}"
+    );
+    drop_tagged(pool, &tag).await;
+}

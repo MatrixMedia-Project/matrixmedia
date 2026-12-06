@@ -123,7 +123,11 @@ pub async fn get_for_you(
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
 
     let engine = trending_engine(&state)?;
-    let discovery = DiscoveryService::new(pool.clone(), engine);
+    let discovery = DiscoveryService::new(
+        pool.clone(),
+        engine,
+        state.config().matrix.server_name.clone(),
+    );
 
     let items = discovery.for_you(auth.user_id.0.as_str(), limit).await;
 
@@ -512,7 +516,11 @@ pub async fn get_skeleton(
     let pool = pg_pool(&state)?;
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
     let engine = trending_engine(&state)?;
-    let discovery = DiscoveryService::new(pool.clone(), engine);
+    let discovery = DiscoveryService::new(
+        pool.clone(),
+        engine,
+        state.config().matrix.server_name.clone(),
+    );
     let items = discovery.for_you(auth.user_id.0.as_str(), limit).await;
     Ok(Json(SkeletonResponse {
         ranker: "for_you_v1".to_string(),
@@ -657,7 +665,11 @@ pub async fn get_related(
     let limit = query.limit.unwrap_or(10).clamp(1, 50);
 
     let engine = trending_engine(&state)?;
-    let discovery = DiscoveryService::new(pool.clone(), engine);
+    let discovery = DiscoveryService::new(
+        pool.clone(),
+        engine,
+        state.config().matrix.server_name.clone(),
+    );
 
     let items = discovery.related(&stream_id, limit).await;
 

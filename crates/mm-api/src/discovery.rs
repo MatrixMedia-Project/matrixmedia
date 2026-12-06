@@ -365,35 +365,53 @@ pub async fn get_category_page(
 // GET /discover/search
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
+/// Query parameters of `GET /discover/search`.
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct SearchQuery {
-    /// The search text. Empty or absent browses (see [`search_catalogue`]).
+    /// The search text. Empty or absent browses: with `type` or `category` it lists
+    /// what they select; with neither it returns no results.
     #[serde(default)]
+    #[param(required = false)]
     pub q: String,
+    /// Result kind: `live`, `vod`, `room`, `creator` or `category`. Blank = any.
     #[serde(rename = "type")]
+    #[param(rename = "type")]
     pub kind: Option<String>,
+    /// Category slug. Blank = any.
     pub category: Option<String>,
+    /// One tag (lowercased).
     pub tag: Option<String>,
+    /// BCP-47 language tag.
     pub lang: Option<String>,
     /// Explicit per-request opt-in to mature-labelled results.
     pub mature: Option<bool>,
+    /// Page size, 1-50 (default 20).
     pub limit: Option<i64>,
+    /// The `next_cursor` of the previous page.
     pub cursor: Option<i64>,
 }
 
-#[derive(Debug, Serialize)]
+/// One search result.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct SearchResultResponse {
+    /// `live`, `vod`, `room`, `creator` or `category`.
     pub kind: String,
+    /// The resource id: stream id, recording id, room id, user id or category slug.
     pub id: String,
     pub origin_server: String,
+    /// `null` when `locked`.
     pub room_id: Option<String>,
     pub host_user_id: Option<String>,
     pub title: Option<String>,
+    /// Category slug.
     pub category: Option<String>,
     pub tags: Vec<String>,
     pub language: Option<String>,
+    /// `general` or `mature`.
     pub content_rating: String,
     pub live: bool,
+    /// The requester is below the result's tier gate: no room id, show a paywall.
     pub locked: bool,
     /// The row's tier gate (`None` = free), whether or not the requester is
     /// below it, so a locked card can name the tier that opens it.
@@ -401,9 +419,11 @@ pub struct SearchResultResponse {
     pub thumbnail_hint: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+/// Response for `GET /discover/search`.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct SearchResponse {
     pub results: Vec<SearchResultResponse>,
+    /// Pass as `cursor` for the next page; `null` when there is none.
     pub next_cursor: Option<i64>,
 }
 
@@ -417,6 +437,18 @@ pub struct SearchResponse {
 /// `type=live`, a category page with `category=<slug>`), through the same
 /// gates and without trending's cache. With neither filter it returns no
 /// results. A blank filter counts as absent.
+#[utoipa::path(
+    get,
+    path = "/discover/search",
+    tag = "discovery",
+    params(SearchQuery),
+    responses(
+        (status = 200, description = "Search results (empty when `q` is empty and neither `type` nor `category` is given)", body = SearchResponse),
+        (status = 401, description = "Missing/invalid MM JWT", body = mm_core::error::ErrorResponse),
+        (status = 429, description = "Per-user search rate limit exceeded (MM_RATE_LIMITED)", body = mm_core::error::ErrorResponse),
+    ),
+    security(("mm_jwt" = [])),
+)]
 pub async fn search_catalogue(
     auth: AuthUser,
     State(state): State<SharedState>,
@@ -1072,6 +1104,15 @@ pub async fn list_following(
 // ---------------------------------------------------------------------------
 // Route builders
 // ---------------------------------------------------------------------------
+
+/// The discovery routes that are in the generated OpenAPI spec so far (nested
+/// under `/_mm/client/v1` by `openapi::api_doc`): `GET /discover/search`.
+pub fn openapi_fragment() -> utoipa::openapi::OpenApi {
+    utoipa_axum::router::OpenApiRouter::<SharedState>::new()
+        .routes(utoipa_axum::routes!(search_catalogue))
+        .split_for_parts()
+        .1
+}
 
 /// Discovery routes (nested under `/_mm/client/v1/`).
 pub fn routes(state: SharedState) -> axum::Router {

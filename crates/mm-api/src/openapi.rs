@@ -25,7 +25,7 @@ ecosystem. It installs as a sidecar next to any Matrix homeserver and provides l
 audio/video streaming, VoD, and screen sharing.\n\n\
 GENERATED SPEC — produced from the Axum handlers and serde DTOs in `crates/mm-api` by \
 `cargo run -p mm-api --bin mm-openapi`. Do not edit by hand.\n\n\
-Coverage: client streams/recordings module only so far; remaining modules are converted \
+Coverage: client streams/recordings module and `GET /discover/search` so far; remaining modules are converted \
 incrementally (the hand-written `mm_api_v1.yaml` still documents the rest).\n\n\
 **Authentication:**\n\
 - Client API endpoints require a Bearer MM JWT obtained via `/auth/token`.\n\
@@ -44,6 +44,7 @@ All non-2xx responses use a standard JSON envelope with `error` (machine-readabl
         (name = "auth", description = "Authentication -- exchange Matrix OpenID tokens for MM JWTs"),
         (name = "streams", description = "Stream lifecycle -- create, join, leave, end, resume, query"),
         (name = "recordings", description = "Recording start/stop, listing, retrieval, and deletion"),
+        (name = "discovery", description = "Search and browse the public catalogue"),
     ),
     modifiers(&SecuritySchemes),
 )]
@@ -105,6 +106,8 @@ pub fn api_doc() -> utoipa::openapi::OpenApi {
         // Client streams/recordings module — mounted at /_mm/client/v1 in
         // `crate::client_router`. Further modules merge here as they convert.
         .nest("/_mm/client/v1", crate::client::openapi_fragment())
+        // Discovery: `GET /discover/search` so far — mounted at /_mm/client/v1 too.
+        .nest("/_mm/client/v1", crate::discovery::openapi_fragment())
         // S1 viewer proxy (FR-346) — mounted at /_mm/fleet/v1 in `client_router`.
         .nest("/_mm/fleet/v1", crate::switch_proxy::openapi_fragment())
 }
@@ -118,6 +121,12 @@ mod tests {
         let doc = api_doc();
         let paths = &doc.paths.paths;
         assert!(paths.contains_key("/_mm/client/v1/streams"));
+        assert!(
+            paths
+                .get("/_mm/client/v1/discover/search")
+                .is_some_and(|p| p.get.is_some()),
+            "search route missing from the spec"
+        );
         assert!(paths.contains_key("/_mm/client/v1/streams/{id}/resume"));
         assert!(paths.contains_key("/_mm/client/v1/streams/{id}/pause"));
         assert!(paths.contains_key("/_mm/client/v1/recordings/{recording_id}"));

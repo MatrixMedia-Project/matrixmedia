@@ -2300,8 +2300,7 @@ pub struct UpdateStreamInfoRequest {
     request_body = UpdateStreamInfoRequest,
     responses(
         (status = 200, description = "Updated stream info", body = StreamResponse),
-        (status = 401, description = "Missing/invalid MM JWT", body = ErrorResponse),
-        (status = 403, description = "Caller is neither the host nor a room manager, or the rating is moderator-forced", body = ErrorResponse),
+        (status = 401, description = "Missing/invalid MM JWT; or MM_FORBIDDEN: the caller is neither the host nor a room manager, or a moderator forced the stream's rating and the PATCH carries a different `content_rating` (resending the stored one is accepted). Nothing is stored", body = ErrorResponse),
         (status = 404, description = "Stream not found", body = ErrorResponse),
     ),
     security(("mm_jwt" = [])),

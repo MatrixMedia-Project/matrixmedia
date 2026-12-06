@@ -595,6 +595,15 @@ fn server_part(user_id: &str) -> Option<&str> {
 /// How many Synapse admin lookups a reconcile runs at once.
 const DEACTIVATION_LOOKUP_CONCURRENCY: usize = 8;
 
+/// Set once the missing-admin-token warning was logged (once per process).
+static NO_ADMIN_TOKEN_WARNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// `true` the first time it is called on `flag`, `false` after.
+fn first_time(flag: &std::sync::atomic::AtomicBool) -> bool {
+    !flag.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether Synapse reports the account `user_id` deactivated, read through the admin API
 /// (`GET /_synapse/admin/v2/users/{id}` with the admin token, as
 /// `admin::check_synapse_admin` does). `Ok(false)`: not deactivated, or unknown to
@@ -693,7 +702,7 @@ async fn deactivation_candidates(
 /// account is deactivated already. A dry run asks and counts, and writes nothing.
 ///
 /// Fails open, never failing the reconcile: without an admin token the check is
-/// skipped; a failed lookup keeps that user (one `warn` with the count); a failed
+/// skipped (one `warn` per process, a `debug` per run after it); a failed lookup keeps that user (one `warn` with the count); a failed
 /// candidate read skips the check. Returns how many users were (or, in a dry run,
 /// would be) suspended.
 async fn suspend_deactivated(
@@ -706,9 +715,14 @@ async fn suspend_deactivated(
     let cfg = state.config();
     let token = cfg.matrix.synapse_admin_token.as_str();
     if token.is_empty() {
-        tracing::warn!(
-            "catalogue: MM_SYNAPSE_ADMIN_TOKEN not configured; reconcile skips the check for users deactivated in Synapse"
-        );
+        // Once per process: scoped reconciles run on every PATCH, unhide and unsuspend.
+        if first_time(&NO_ADMIN_TOKEN_WARNED) {
+            tracing::warn!(
+                "catalogue: MM_SYNAPSE_ADMIN_TOKEN not configured; reconciles skip the check for users deactivated in Synapse"
+            );
+        } else {
+            tracing::debug!("catalogue: no Synapse admin token, deactivation check skipped");
+        }
         return 0;
     }
     let origin = cfg.matrix.server_name.as_str();
@@ -1117,6 +1131,14 @@ mod tests {
         // A chosen name stays, even one that differs from the localpart only in case.
         assert_eq!(creator_title(Some("Kai"), Some("Other"), "@kai:x"), "Kai");
         assert_eq!(creator_title(Some("kai fan"), Some("Kai"), "@kai:x"), "kai fan");
+    }
+
+    #[test]
+    fn first_time_is_true_once() {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        assert!(first_time(&flag));
+        assert!(!first_time(&flag));
+        assert!(!first_time(&flag));
     }
 
     #[test]

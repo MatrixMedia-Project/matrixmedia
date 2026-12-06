@@ -6,7 +6,7 @@
 //! stream-side half: not discoverable or E2EE-on means no entry; the
 //! room-side half is `local_room_listed`: only a listed channel's streams,
 //! recordings and hosts are catalogued). `visibility_gate_sql` re-applies
-//! the host, room and recording gates at query time.
+//! the host, room, stream and recording gates at query time.
 
 use chrono::{DateTime, Utc};
 use mm_core::error::MMError;
@@ -616,6 +616,10 @@ pub async fn list_since(
 ///   local `kind=room` row exists);
 /// - our vod rows never while the recording is hidden or not `ready` (deleted),
 ///   even before a writer's tombstone lands;
+/// - our live rows only while their stream exists, is discoverable and is not
+///   E2EE (no stream row: hidden, fail closed); our vod rows never while the
+///   recording's stream is unlisted or E2EE. The stream's status is not read: a
+///   paused stream stays, and an ended one's live row is the end path's to remove;
 /// - a `provenance = 'feed'` row never (a NULL provenance fails closed): feed
 ///   events carry no privacy flags, so rows the feed mirror wrote before it
 ///   stopped writing are never trusted.
@@ -645,6 +649,23 @@ pub fn visibility_gate_sql(alias: &str, origin_param: &str) -> String {
                    SELECT 1 FROM mm_recordings vg_r
                    WHERE vg_r.id = {a}.resource_id
                      AND (vg_r.hidden OR vg_r.status <> 'ready')
+               )
+           )
+           AND NOT (
+               {a}.kind = 'live' AND {a}.origin_server = {o}
+               AND NOT EXISTS (
+                   SELECT 1 FROM mm_streams vg_s
+                   WHERE vg_s.id = {a}.resource_id
+                     AND vg_s.discoverable AND NOT vg_s.e2ee_enabled
+               )
+           )
+           AND NOT (
+               {a}.kind = 'vod' AND {a}.origin_server = {o}
+               AND EXISTS (
+                   SELECT 1 FROM mm_recordings vg_rs
+                   JOIN mm_streams vg_rss ON vg_rss.id = vg_rs.stream_id
+                   WHERE vg_rs.id = {a}.resource_id
+                     AND (NOT vg_rss.discoverable OR vg_rss.e2ee_enabled)
                )
            )
            AND COALESCE({a}.provenance, 'feed') <> 'feed'"

@@ -1082,6 +1082,13 @@ async fn insert_mm_room(pool: &PgPool, room: &str) -> i64 {
         .expect("mm_rooms row")
 }
 
+/// The stream a directly seeded local live row needs to pass the visibility gate:
+/// active, discoverable, not E2EE, in `room` (whose `mm_rooms` row is made here).
+async fn insert_live_stream(pool: &PgPool, id: &str, room: &str, host: &str) {
+    let pk = insert_mm_room(pool, room).await;
+    insert_stream(pool, id, pk, host, "active", true, false).await;
+}
+
 /// A local catalogue row of `kind` (live or vod) for the tests to seed directly.
 fn local_row(
     kind: &str,
@@ -1258,6 +1265,7 @@ async fn search_shows_local_rows_only_while_their_channel_is_listed() {
     let host = format!("@gatehost_{tag}:s");
     let vod = local_row("vod", &format!("vod-{tag}"), Some(&room), &host, "Gate vod");
     let live = local_row("live", &format!("live-{tag}"), Some(&room), &host, "Gate live");
+    insert_live_stream(pool, &live.resource_id, &room, &host).await;
     let peer_room = format!("!p_{tag}:peer");
     let mut peer = local_row("vod", &format!("peervod-{tag}"), Some(&peer_room), &host, "Peer");
     peer.origin_server = PEER.into();
@@ -1274,11 +1282,7 @@ async fn search_shows_local_rows_only_while_their_channel_is_listed() {
     let ids = search_ids(&server, &tag, &who).await;
     assert!(ids.contains(&vod.resource_id) && ids.contains(&live.resource_id), "{ids:?}");
 
-    sqlx::query("DELETE FROM mm_public_catalogue WHERE resource_id LIKE $1")
-        .bind(format!("%{tag}%"))
-        .execute(pool)
-        .await
-        .unwrap();
+    drop_tagged(pool, &tag).await;
 }
 
 /// C2: a deactivated user stays out of search: the action flags the user like a
@@ -1555,6 +1559,7 @@ async fn category_page_lists_only_catalogued_items_to_signed_in_users() {
     let host = format!("@cathost_{tag}:s");
     let mut live = local_row("live", &format!("live-{tag}"), Some(&channel), &host, "Cat live");
     live.category_slug = Some(slug.clone());
+    insert_live_stream(pool, &live.resource_id, &channel, &host).await;
     let mut vod = local_row("vod", &format!("vod-{tag}"), Some(&channel), &host, "Cat vod");
     vod.category_slug = Some(slug.clone());
     for e in [&vod, &live] {
@@ -1698,6 +1703,13 @@ async fn trending_lists_a_local_live_row_only_while_its_channel_is_listed() {
         &format!("@h_{tag}:s"),
         "Live",
     );
+    insert_live_stream(
+        &server.pool,
+        &live.resource_id,
+        &room,
+        &format!("@h_{tag}:s"),
+    )
+    .await;
     mm_db::catalog_db::upsert_entry(&server.pool, &live)
         .await
         .unwrap();
@@ -2572,4 +2584,95 @@ async fn trending_drops_an_ended_stream_at_once() {
         "ended: gone now"
     );
     drop_tagged(&server.pool, &f.tag).await;
+}
+
+async fn set_stream_flags(pool: &PgPool, id: &str, discoverable: bool, e2ee: bool) {
+    sqlx::query("UPDATE mm_streams SET discoverable = $2, e2ee_enabled = $3 WHERE id = $1")
+        .bind(id)
+        .bind(discoverable)
+        .bind(e2ee)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// Defence in depth: with its catalogue row still there, search (and trending) hide a
+/// local live row whose stream is unlisted or E2EE, or has no stream row at all, and a
+/// local vod row whose recording's stream is unlisted or E2EE. A paused stream stays.
+#[tokio::test]
+async fn gate_hides_local_live_row_whose_stream_is_unlisted() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let pool = &server.pool;
+    let tag = Uuid::new_v4().simple().to_string();
+    let channel = format!("!gate14_{tag}:test");
+    seed_channel(pool, &channel).await;
+    let pk = insert_mm_room(pool, &channel).await;
+    let host = format!("@gate14_{tag}:s");
+    let (stream, orphan, ended) = (
+        format!("sgate_{tag}"),
+        format!("sorphan_{tag}"),
+        format!("sended_{tag}"),
+    );
+    insert_stream(pool, &stream, pk, &host, "active", true, false).await;
+    insert_stream(pool, &ended, pk, &host, "ended", true, false).await;
+    let rec = format!("rgate_{tag}");
+    insert_recording(pool, &rec, &ended, pk, &host, "ready", false).await;
+    // Written directly: no writer hook runs, so only the query-time gate can hide them.
+    for e in [
+        local_row("live", &stream, Some(&channel), &host, "Gate live"),
+        local_row("live", &orphan, Some(&channel), &host, "Orphan live"),
+        local_row("vod", &rec, Some(&channel), &host, "Gate vod"),
+    ] {
+        mm_db::catalog_db::upsert_entry(pool, &e).await.unwrap();
+    }
+    let who = format!("@viewer_{tag}:s");
+
+    let ids = search_ids(&server, &tag, &who).await;
+    assert!(
+        ids.contains(&stream) && ids.contains(&rec),
+        "listed: shown {ids:?}"
+    );
+    assert!(
+        !ids.contains(&orphan),
+        "a live row without a stream row: fail closed {ids:?}"
+    );
+    assert!(
+        trending_ids(pool, &tag).await.contains(&stream),
+        "listed: trends"
+    );
+
+    // Paused: still `active`, and the gate does not read the status.
+    sqlx::query("UPDATE mm_streams SET paused_since = now(), pause_reason = 'host' WHERE id = $1")
+        .bind(&stream)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(
+        search_ids(&server, &tag, &who).await.contains(&stream),
+        "paused stays visible"
+    );
+
+    for (discoverable, e2ee) in [(false, false), (true, true)] {
+        set_stream_flags(pool, &stream, discoverable, e2ee).await;
+        set_stream_flags(pool, &ended, discoverable, e2ee).await;
+        let ids = search_ids(&server, &tag, &who).await;
+        let case = format!("discoverable={discoverable} e2ee={e2ee}");
+        assert!(!ids.contains(&stream), "{case}: live row hidden {ids:?}");
+        assert!(!ids.contains(&rec), "{case}: vod row hidden {ids:?}");
+        assert!(
+            !trending_ids(pool, &tag).await.contains(&stream),
+            "{case}: not trending"
+        );
+    }
+    assert!(
+        live_ids(pool, &tag).await.contains(&stream),
+        "the rows are still there"
+    );
+    sqlx::query("DELETE FROM mm_recordings WHERE id = $1")
+        .bind(&rec)
+        .execute(pool)
+        .await
+        .unwrap();
+    drop_tagged(pool, &tag).await;
 }

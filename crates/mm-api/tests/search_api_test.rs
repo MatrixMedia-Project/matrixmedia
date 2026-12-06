@@ -2833,3 +2833,49 @@ async fn locked_result_carries_min_tier_level() {
     assert_eq!(f["min_tier_level"], Value::Null, "{f}");
     drop_tagged(pool, &tag).await;
 }
+
+/// A stream that went live unlisted and is relisted mid-broadcast gets what a listed
+/// start gives: its live row and, for a host with no creator profile, a creator row.
+#[tokio::test]
+async fn relisting_a_stream_started_unlisted_writes_live_and_creator_rows() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let origin = Config::default().matrix.server_name.clone();
+    let pool = &server.pool;
+    let tag = Uuid::new_v4().simple().to_string();
+    let channel = format!("!relist_{tag}:test");
+    seed_channel(pool, &channel).await;
+    let pk = insert_mm_room(pool, &channel).await;
+    let host = format!("@relisthost_{tag}:s");
+    let stream = format!("srelist_{tag}");
+    insert_stream(pool, &stream, pk, &host, "active", false, false).await;
+    let row = load_stream(pool, &stream).await;
+    mm_api::catalogue::on_stream_started(&server.state, &row, &channel).await;
+    let creators = || async {
+        mm_db::catalog_db::local_ids(pool, &origin, "creator")
+            .await
+            .unwrap()
+    };
+    assert!(
+        live_ids(pool, &tag).await.is_empty(),
+        "started unlisted: no live row"
+    );
+    assert!(
+        !creators().await.contains(&host),
+        "started unlisted: no creator row"
+    );
+
+    patch_stream(
+        &server,
+        &stream,
+        &host,
+        serde_json::json!({ "discoverable": true }),
+    )
+    .await;
+    assert!(
+        live_ids(pool, &tag).await.contains(&stream),
+        "relisted: live row"
+    );
+    assert!(creators().await.contains(&host), "relisted: creator row");
+    drop_tagged(pool, &tag).await;
+}

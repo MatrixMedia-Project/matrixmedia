@@ -93,59 +93,6 @@ pub async fn upsert_entry(pool: &PgPool, entry: &CatalogueEntry) -> Result<(), M
     clear_tombstone(pool, entry).await
 }
 
-/// The feed mirror's write (`provenance = 'feed'`): like `upsert_entry`, but a
-/// row another writer stored (our own writers, catalogue sync, public rooms) is
-/// never changed, so its rating, category and tier stay as that writer set them.
-/// Returns `true` when a row was inserted or updated; only then is the key's
-/// tombstone cleared.
-pub async fn upsert_feed_entry(pool: &PgPool, entry: &CatalogueEntry) -> Result<bool, MMError> {
-    let res = sqlx::query(
-        "INSERT INTO mm_public_catalogue
-            (origin_server, kind, resource_id, room_id, host_user_id, title,
-             category_slug, tags, language, content_rating, min_tier_level,
-             status, thumbnail_hint, viewer_count, provenance, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15, now())
-         ON CONFLICT (origin_server, kind, resource_id) DO UPDATE SET
-            room_id = EXCLUDED.room_id,
-            host_user_id = EXCLUDED.host_user_id,
-            title = EXCLUDED.title,
-            category_slug = EXCLUDED.category_slug,
-            tags = EXCLUDED.tags,
-            language = EXCLUDED.language,
-            content_rating = EXCLUDED.content_rating,
-            min_tier_level = EXCLUDED.min_tier_level,
-            status = EXCLUDED.status,
-            thumbnail_hint = EXCLUDED.thumbnail_hint,
-            viewer_count = EXCLUDED.viewer_count,
-            provenance = EXCLUDED.provenance,
-            updated_at = now()
-         WHERE mm_public_catalogue.provenance = 'feed'",
-    )
-    .bind(&entry.origin_server)
-    .bind(&entry.kind)
-    .bind(&entry.resource_id)
-    .bind(&entry.room_id)
-    .bind(&entry.host_user_id)
-    .bind(&entry.title)
-    .bind(&entry.category_slug)
-    .bind(&entry.tags)
-    .bind(&entry.language)
-    .bind(&entry.content_rating)
-    .bind(entry.min_tier_level)
-    .bind(&entry.status)
-    .bind(&entry.thumbnail_hint)
-    .bind(entry.viewer_count)
-    .bind(&entry.provenance)
-    .execute(pool)
-    .await
-    .map_err(db_err)?;
-    if res.rows_affected() == 0 {
-        return Ok(false);
-    }
-    clear_tombstone(pool, entry).await?;
-    Ok(true)
-}
-
 /// Drop the key's tombstone: a re-published item must not be deleted
 /// again on a peer that pulls the same delta.
 async fn clear_tombstone(pool: &PgPool, entry: &CatalogueEntry) -> Result<(), MMError> {
@@ -497,8 +444,6 @@ pub async fn mm_disabled_room_ids(
 /// `kind=room` row exist? Channel sync writes that row only for rooms in the
 /// public directory with a public join rule, not encrypted, MatrixMedia on;
 /// live, vod and stream-host creator rows are written only for such rooms.
-/// For a peer's origin, the row is the peer listing the room (catalogue sync
-/// or its public room directory); the feed mirror checks it the same way.
 pub async fn local_room_listed(
     pool: &PgPool,
     origin: &str,
@@ -624,7 +569,9 @@ pub async fn set_peer_cursor(
     Ok(())
 }
 
-/// Entries changed since `since` (catalogue sync + search freshness).
+/// Entries changed since `since` (the catalogue sync export). `provenance =
+/// 'feed'` rows are left out in SQL (a NULL provenance too), so they are never
+/// exported and the page's last row still advances the peer's cursor.
 pub async fn list_since(
     pool: &PgPool,
     since: DateTime<Utc>,
@@ -636,6 +583,7 @@ pub async fn list_since(
                 status, thumbnail_hint, viewer_count, provenance, updated_at
          FROM mm_public_catalogue
          WHERE updated_at > $1
+           AND COALESCE(provenance, 'feed') <> 'feed'
          ORDER BY updated_at ASC
          LIMIT $2",
     )
@@ -655,8 +603,9 @@ pub async fn list_since(
 ///   local `kind=room` row exists);
 /// - our vod rows never while the recording is hidden or not `ready` (deleted),
 ///   even before a writer's tombstone lands;
-/// - a peer's feed-mirrored (`provenance = 'feed'`) live and vod rows only while
-///   that peer lists their room as a channel (its `kind=room` row exists here).
+/// - a `provenance = 'feed'` row never (a NULL provenance fails closed): feed
+///   events carry no privacy flags, so rows the feed mirror wrote before it
+///   stopped writing are never trusted.
 ///
 /// `alias` names the catalogue row in the caller's FROM clause and `origin_param`
 /// is the placeholder (e.g. `$3`) bound to this server's name. Both are pasted
@@ -685,15 +634,7 @@ pub fn visibility_gate_sql(alias: &str, origin_param: &str) -> String {
                      AND (vg_r.hidden OR vg_r.status <> 'ready')
                )
            )
-           AND NOT (
-               {a}.origin_server <> {o} AND {a}.kind IN ('live', 'vod')
-               AND {a}.provenance = 'feed'
-               AND NOT EXISTS (
-                   SELECT 1 FROM mm_public_catalogue vg_fr
-                   WHERE vg_fr.origin_server = {a}.origin_server AND vg_fr.kind = 'room'
-                     AND vg_fr.resource_id = {a}.room_id
-               )
-           )"
+           AND COALESCE({a}.provenance, 'feed') <> 'feed'"
     )
 }
 

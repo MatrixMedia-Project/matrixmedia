@@ -162,19 +162,12 @@ async fn search_finds_by_title_host_and_typo() {
     );
 
     // S4 (test-level): a remote-origin row is searchable here, and its
-    // tombstone removes it again — the two-server acceptance shape. A feed
-    // row needs the remote's channel row for its room.
+    // tombstone removes it again — the two-server acceptance shape. Remote
+    // rows arrive through catalogue sync, with the provenance the peer set.
     let remote = format!("remote-{}.test", uuid::Uuid::new_v4().simple());
-    catalog_db::upsert_entry(
-        &pool,
-        &catalog_db::room_entry(&remote, "!room:test", "Channel"),
-    )
-    .await
-    .expect("remote channel");
     let mut r = entry(&remote, "rs1", "live");
     r.title = Some("Remote Piano Night".to_string());
     r.host_user_id = Some(format!("@pianist:{remote}"));
-    r.provenance = "feed".to_string();
     catalog_db::upsert_entry(&pool, &r).await.expect("remote upsert");
     let hits = catalog_db::search(
         &pool, &origin, "piano", None, None, None, None, "@someone-else:test", false, 10, 0,
@@ -483,81 +476,114 @@ async fn tombstone_of_a_missing_row_writes_nothing() {
     assert_eq!(tombs.iter().filter(|t| t.0 == origin).count(), 1);
 }
 
-/// A peer's feed-mirrored live or vod row is searchable only while that peer lists its
-/// room as a channel (its `kind=room` row exists here). A row stored before the mirror
-/// checked this is hidden at query time. Rows from other writers are not affected.
+/// Rows of `local` and `remote` titled for `tag`: feed live and vod rows of both
+/// origins in rooms each origin lists as a channel, plus a non-feed vod of each.
+async fn seed_feed_fixture(pool: &PgPool, local: &str, remote: &str, tag: &str) {
+    for origin in [local, remote] {
+        let room = format!("!feedgate_{tag}:{origin}");
+        catalog_db::upsert_entry(pool, &catalog_db::room_entry(origin, &room, "Channel"))
+            .await
+            .expect("channel");
+        for (id, kind, provenance) in [
+            ("feed-live", "live", "feed"),
+            ("feed-vod", "vod", "feed"),
+            ("other-vod", "vod", "local"),
+        ] {
+            let mut e = entry(origin, id, kind);
+            e.room_id = Some(room.clone());
+            e.title = Some(format!("Quokkaflight {tag}"));
+            e.host_user_id = Some(format!("@quokka:{origin}"));
+            e.provenance = provenance.to_string();
+            catalog_db::upsert_entry(pool, &e).await.expect("seed");
+        }
+    }
+}
+
+async fn drop_origins(pool: &PgPool, origins: [&str; 2]) {
+    for origin in origins {
+        sqlx::query("DELETE FROM mm_public_catalogue WHERE origin_server = $1")
+            .bind(origin)
+            .execute(pool)
+            .await
+            .ok();
+    }
+}
+
+/// A `provenance='feed'` row never reaches search, ours or a peer's, even in a room
+/// its origin lists as a channel: feed events carry no privacy flags. Rows with
+/// another provenance stay visible.
 #[tokio::test]
-async fn search_hides_a_peers_feed_row_without_its_room_row() {
+async fn search_never_returns_feed_rows() {
     let _g = lock().lock().await;
     let Some(pool) = try_pool().await else { return };
     ensure_migrations(&pool).await;
-    let local = unique_origin("feedgate-local");
-    let remote = unique_origin("feedgate-peer");
+    let (local, remote) = (
+        unique_origin("feedgate-local"),
+        unique_origin("feedgate-peer"),
+    );
     let tag = uuid::Uuid::new_v4().simple().to_string();
-    let room = format!("!feedgate_{tag}:{remote}");
-    let row = |id: &str, kind: &str, provenance: &str| {
-        let mut e = entry(&remote, id, kind);
-        e.room_id = Some(room.clone());
-        e.title = Some(format!("Quokkaflight {tag}"));
-        e.host_user_id = Some(format!("@quokka:{remote}"));
-        e.provenance = provenance.to_string();
-        e
-    };
-    let (feed_live, feed_vod) = (
-        row("feed-live", "live", "feed"),
-        row("feed-vod", "vod", "feed"),
-    );
-    let synced = row("synced-vod", "vod", "local");
-    for e in [&feed_live, &feed_vod, &synced] {
-        catalog_db::upsert_entry(&pool, e).await.expect("seed");
-    }
-    let ids = || async {
-        catalog_db::search(
-            &pool,
-            &local,
-            &tag,
-            None,
-            None,
-            None,
-            None,
-            "@viewer:test",
-            false,
-            50,
-            0,
-        )
-        .await
-        .expect("search")
-        .into_iter()
-        .filter(|h| h.origin_server == remote)
-        .map(|h| h.resource_id)
-        .collect::<std::collections::HashSet<_>>()
-    };
+    seed_feed_fixture(&pool, &local, &remote, &tag).await;
 
-    let found = ids().await;
-    assert!(
-        !found.contains("feed-live") && !found.contains("feed-vod"),
-        "{found:?}"
-    );
-    assert!(
-        found.contains("synced-vod"),
-        "only feed rows are gated: {found:?}"
-    );
-
-    catalog_db::upsert_entry(
+    let found: std::collections::HashSet<(String, String)> = catalog_db::search(
         &pool,
-        &catalog_db::room_entry(&remote, &room, "Peer channel"),
+        &local,
+        &tag,
+        None,
+        None,
+        None,
+        None,
+        "@viewer:test",
+        false,
+        50,
+        0,
     )
     .await
-    .expect("peer channel");
-    let found = ids().await;
-    assert!(
-        found.contains("feed-live") && found.contains("feed-vod"),
-        "{found:?}"
-    );
+    .expect("search")
+    .into_iter()
+    .map(|h| (h.origin_server, h.resource_id))
+    .collect();
+    for origin in [&local, &remote] {
+        let key = |id: &str| (origin.to_string(), id.to_string());
+        assert!(
+            !found.contains(&key("feed-live")) && !found.contains(&key("feed-vod")),
+            "{found:?}"
+        );
+        assert!(
+            found.contains(&key("other-vod")),
+            "other provenance stays: {found:?}"
+        );
+    }
+    drop_origins(&pool, [&local, &remote]).await;
+}
 
-    sqlx::query("DELETE FROM mm_public_catalogue WHERE origin_server = $1")
-        .bind(&remote)
-        .execute(&pool)
+/// The catalogue sync export (`list_since`) never hands out a `provenance='feed'` row.
+#[tokio::test]
+async fn list_since_leaves_out_feed_rows() {
+    let _g = lock().lock().await;
+    let Some(pool) = try_pool().await else { return };
+    ensure_migrations(&pool).await;
+    let (local, remote) = (
+        unique_origin("feedexp-local"),
+        unique_origin("feedexp-peer"),
+    );
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let since = chrono::Utc::now() - chrono::Duration::seconds(5);
+    seed_feed_fixture(&pool, &local, &remote, &tag).await;
+
+    let rows = catalog_db::list_since(&pool, since, 100_000)
         .await
-        .ok();
+        .expect("list");
+    for origin in [&local, &remote] {
+        let ids: std::collections::HashSet<&str> = rows
+            .iter()
+            .filter(|r| &r.origin_server == origin)
+            .map(|r| r.resource_id.as_str())
+            .collect();
+        assert!(ids.contains("other-vod"), "{ids:?}");
+        assert!(
+            !ids.contains("feed-live") && !ids.contains("feed-vod"),
+            "{ids:?}"
+        );
+    }
+    drop_origins(&pool, [&local, &remote]).await;
 }

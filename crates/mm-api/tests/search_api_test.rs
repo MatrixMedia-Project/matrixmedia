@@ -2913,3 +2913,73 @@ async fn stream_responses_carry_discoverable() {
     assert_eq!(body["discoverable"], true, "{body}");
     drop_tagged(pool, &tag).await;
 }
+
+/// A moderator-forced rating refuses only a PATCH that changes the rating. Resending the
+/// stored rating (an app sending its whole form) still unlists and renames; a different
+/// rating is refused and nothing of that PATCH is stored.
+#[tokio::test]
+async fn forced_rating_refuses_only_a_rating_change() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let pool = &server.pool;
+    let f = live_fixture(&server).await;
+    sqlx::query(
+        "UPDATE mm_streams SET content_rating = 'mature', rating_forced = TRUE WHERE id = $1",
+    )
+    .bind(&f.stream)
+    .execute(pool)
+    .await
+    .unwrap();
+    let title = |id: String| async move {
+        sqlx::query_scalar::<_, Option<String>>("SELECT title FROM mm_streams WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    };
+
+    patch_stream(
+        &server,
+        &f.stream,
+        &f.host,
+        serde_json::json!({ "title": "Whole form", "content_rating": "mature", "discoverable": false }),
+    )
+    .await;
+    assert!(
+        !stream_discoverable(pool, &f.stream).await,
+        "the same rating does not block"
+    );
+    assert_eq!(title(f.stream.clone()).await.as_deref(), Some("Whole form"));
+    assert!(
+        !live_ids(pool, &f.tag).await.contains(&f.stream),
+        "unlisted"
+    );
+
+    let (status, body) = send_json(
+        &server,
+        reqwest::Method::PATCH,
+        &format!("/streams/{}", f.stream),
+        &f.host,
+        serde_json::json!({ "title": "Changed", "content_rating": "general", "discoverable": true }),
+    )
+    .await;
+    // `ErrorCode::Forbidden` answers 401 in this API (error.rs), as the refusal did before.
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"], "MM_FORBIDDEN", "{body}");
+    assert!(
+        !stream_discoverable(pool, &f.stream).await,
+        "nothing stored: the switch"
+    );
+    assert_eq!(
+        title(f.stream.clone()).await.as_deref(),
+        Some("Whole form"),
+        "nor the title"
+    );
+    let rating: String = sqlx::query_scalar("SELECT content_rating FROM mm_streams WHERE id = $1")
+        .bind(&f.stream)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(rating, "mature", "nor the rating");
+    drop_tagged(pool, &f.tag).await;
+}

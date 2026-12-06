@@ -468,9 +468,18 @@ impl Database for SqliteDatabase {
         language: Option<String>,
         content_rating: Option<String>,
         discoverable: Option<bool>,
-    ) -> Result<(), MMError> {
+    ) -> Result<bool, MMError> {
         let tags_json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_string());
         let category = category_id.map(|u| u.to_string());
+        // The switch's previous value is read in the same transaction as the write.
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let before: Option<(i64,)> =
+            sqlx::query_as("SELECT discoverable FROM mm_streams WHERE id = ?1")
+                .bind(&stream_id.0)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        let changed = matches!((before, discoverable), (Some((b,)), Some(d)) if (b != 0) != d);
         let discoverable = discoverable.map(i64::from);
         if let Some(rating) = &content_rating {
             let updated = sqlx::query(
@@ -485,14 +494,14 @@ impl Database for SqliteDatabase {
             .bind(rating)
             .bind(&stream_id.0)
             .bind(discoverable)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_err)?;
             if updated.rows_affected() == 0 {
                 let exists: Option<(i64,)> =
                     sqlx::query_as("SELECT rating_forced FROM mm_streams WHERE id = ?1")
                         .bind(&stream_id.0)
-                        .fetch_optional(&self.pool)
+                        .fetch_optional(&mut *tx)
                         .await
                         .map_err(db_err)?;
                 return match exists {
@@ -500,14 +509,15 @@ impl Database for SqliteDatabase {
                         mm_core::error::ErrorCode::Forbidden,
                         "content rating is forced by a moderator",
                     )),
-                    Some(_) => Ok(()),
+                    Some(_) => Ok(false),
                     None => Err(MMError::api(
                         mm_core::error::ErrorCode::NotFound,
                         "stream not found",
                     )),
                 };
             }
-            return Ok(());
+            tx.commit().await.map_err(db_err)?;
+            return Ok(changed);
         }
         sqlx::query(
             "UPDATE mm_streams SET category_id = ?1, tags = ?2, language = ?3,
@@ -519,10 +529,11 @@ impl Database for SqliteDatabase {
         .bind(&language)
         .bind(&stream_id.0)
         .bind(discoverable)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-        Ok(())
+        tx.commit().await.map_err(db_err)?;
+        Ok(changed)
     }
 
     async fn force_stream_rating(

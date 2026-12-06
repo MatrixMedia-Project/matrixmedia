@@ -2372,17 +2372,15 @@ async fn update_stream_info(
         .tags
         .as_ref()
         .map(|t| mm_db::models::normalise_tags(t));
-    // A live, listed stream being unlisted: its go-live "started" in the directory
-    // rooms must get its "ended" (announced below, after the write).
-    let unlisting_live =
-        body.discoverable == Some(false) && stream.discoverable && stream.status == "active";
+    // Whether the stored switch changed, read by the write itself under the row lock.
+    let mut switch_changed = false;
     if body.category_id.is_some()
         || tags.is_some()
         || body.language.is_some()
         || content_rating.is_some()
         || body.discoverable.is_some()
     {
-        state
+        switch_changed = state
             .db
             .update_stream_metadata(
                 &stream_id,
@@ -2414,18 +2412,26 @@ async fn update_stream_info(
     // after the writes, so a dropped request (or the homeserver I/O below) cannot cancel
     // it; awaited before the answer, so the answer reflects search. It reads the stream
     // as stored. Any edit carrying the switch, changed or not, reconciles the host: a
-    // cleanup an overlapping edit skipped is repaired by the next one. A stream without
-    // a room row can be catalogued nowhere: "" makes the hook remove.
+    // cleanup an overlapping edit skipped is repaired by the next one. Only a change
+    // drops trending's cache. A stream without a room row can be catalogued nowhere:
+    // "" makes the hook remove.
+    let switch = match body.discoverable {
+        None => crate::catalogue::SwitchEdit::Absent,
+        Some(_) if switch_changed => crate::catalogue::SwitchEdit::Changed,
+        Some(_) => crate::catalogue::SwitchEdit::Unchanged,
+    };
     let search_refresh = {
         let state = state.clone();
         let stream = stream.clone();
         let matrix_room_id = matrix_room_id.clone().unwrap_or_default();
-        let switch_in_edit = body.discoverable.is_some();
         tokio::spawn(async move {
-            crate::catalogue::on_stream_changed(&state, &stream, &matrix_room_id, switch_in_edit)
-                .await;
+            crate::catalogue::on_stream_changed(&state, &stream, &matrix_room_id, switch).await;
         })
     };
+    // A live stream this edit unlisted (it was listed): its go-live "started" in the
+    // directory rooms gets its "ended".
+    let unlisting_live =
+        body.discoverable == Some(false) && switch_changed && stream.status == "active";
     let directory_ended = if unlisting_live {
         let duration_ms = chrono::Utc::now()
             .signed_duration_since(stream.started_at)

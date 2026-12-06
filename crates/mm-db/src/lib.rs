@@ -832,6 +832,10 @@ pub trait Database: Send + Sync + 'static {
     /// `discoverable` (V070): `Some` sets the owner's unlist switch, `None`
     /// keeps it. It is written in the same statement as the other fields, so
     /// a refused rating change leaves it untouched too.
+    ///
+    /// Returns whether the stored switch changed: its value before this write,
+    /// read under the row lock, differs from the value written. `false` when
+    /// `discoverable` is `None` or equals the stored value.
     async fn update_stream_metadata(
         &self,
         stream_id: &StreamId,
@@ -840,7 +844,7 @@ pub trait Database: Send + Sync + 'static {
         language: Option<String>,
         content_rating: Option<String>,
         discoverable: Option<bool>,
-    ) -> Result<(), MMError>;
+    ) -> Result<bool, MMError>;
 
     /// Force a stream's content rating as a moderator (V069): sets
     /// `rating_forced`, after which the creator cannot change it.

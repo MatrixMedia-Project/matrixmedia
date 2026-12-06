@@ -2319,15 +2319,16 @@ async fn update_stream_info(
         .await?
         .ok_or_else(|| MMError::api(ErrorCode::NotFound, "stream not found"))?;
 
-    // Host, or room manager (PL >= 50 in the stream's Matrix room).
+    // Host, or room manager (PL >= 50 in the stream's Matrix room; a
+    // room-v12 creator counts although power_levels never lists them).
     let room = state.db.get_room(stream.room_id).await?;
     let matrix_room_id = room.as_ref().map(|r| r.matrix_room_id.clone());
     let is_manager = match &matrix_room_id {
         Some(room_id) => state
             .hs_client
-            .get_power_levels(room_id)
+            .get_room_power(room_id)
             .await
-            .map(|pl| pl.users.get(auth.user_id.0.as_str()).copied().unwrap_or(0) >= 50)
+            .map(|p| p.level_of(auth.user_id.0.as_str()) >= 50)
             .unwrap_or(false),
         None => false,
     };

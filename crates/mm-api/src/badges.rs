@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 
 use mm_core::error::{ErrorCode, MMError};
 use mm_db::badge_db;
+use mm_matrix::client::RoomPower;
 
 use crate::error::ApiError;
 use crate::middleware::AuthUser;
@@ -56,17 +57,17 @@ fn cache() -> &'static Mutex<HashMap<String, (Instant, HashMap<String, UserBadge
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Pure derivation, unit-tested: power levels + active tier badges →
-/// per-user badge sets. Opt-out filtering happens afterwards, per request.
+/// Pure derivation, unit-tested: the room's power (levels plus room-v12
+/// creators) + active tier badges → per-user badge sets. Opt-out filtering
+/// happens afterwards, per request.
 fn derive_badges(
-    power_levels: &HashMap<String, i64>,
-    creators: &[String],
+    power: &RoomPower,
     tier_badges: &[badge_db::TierBadge],
     user_ids: &[String],
 ) -> HashMap<String, UserBadges> {
     let mut out = HashMap::new();
     for user in user_ids {
-        let pl = power_levels.get(user).copied().unwrap_or(0);
+        let pl = power.level_of(user);
         let mut roles = Vec::new();
         if pl >= 100 {
             roles.push("creator");
@@ -88,7 +89,6 @@ fn derive_badges(
             },
         );
     }
-    let _ = creators; // creators are the PL>=100 set; kept explicit for callers
     out
 }
 
@@ -136,17 +136,14 @@ async fn room_badges(
         match hit {
             Some((_, v)) => v,
             None => {
-                let pl = state
+                let power = state
                     .hs_client
-                    .get_power_levels(&room_id)
+                    .get_room_power(&room_id)
                     .await
                     .map_err(|e| -> ApiError { e.into() })?;
-                let creators: Vec<String> = pl
-                    .users
-                    .iter()
-                    .filter(|(_, lvl)| **lvl >= 100)
-                    .map(|(u, _)| u.clone())
-                    .collect();
+                // Room v12 creators are not in power_levels; creators()
+                // includes them, so their subscribers get tier badges too.
+                let creators = power.creators();
                 let refs: Vec<&str> = user_ids.iter().map(String::as_str).collect();
                 let mut tiers = Vec::new();
                 for creator in &creators {
@@ -156,7 +153,7 @@ async fn room_badges(
                             .map_err(db_err)?,
                     );
                 }
-                let derived = derive_badges(&pl.users, &creators, &tiers, &user_ids);
+                let derived = derive_badges(&power, &tiers, &user_ids);
                 if let Ok(mut c) = cache().lock() {
                     c.insert(cache_key.clone(), (Instant::now(), derived.clone()));
                 }
@@ -236,21 +233,38 @@ mod tests {
         }]
     }
 
+    fn power(users: Value, privileged_creators: &[&str]) -> RoomPower {
+        RoomPower {
+            levels: serde_json::from_value(json!({ "users": users })).unwrap(),
+            privileged_creators: privileged_creators.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
     #[test]
     fn derivation_roles_and_tier() {
-        let mut pl = HashMap::new();
-        pl.insert("@owner:test".to_string(), 100);
-        pl.insert("@mod:test".to_string(), 50);
-        pl.insert("@fan:test".to_string(), 0);
+        let pl = power(
+            json!({"@owner:test": 100, "@mod:test": 50, "@fan:test": 0}),
+            &[],
+        );
         let users: Vec<String> = ["@owner:test", "@mod:test", "@fan:test", "@nobody:test"]
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let out = derive_badges(&pl, &["@owner:test".into()], &tiers(), &users);
+        let out = derive_badges(&pl, &tiers(), &users);
         assert_eq!(out["@owner:test"].roles, vec!["creator"]);
         assert_eq!(out["@mod:test"].roles, vec!["moderator"]);
         assert!(out["@fan:test"].roles.is_empty());
         assert_eq!(out["@fan:test"].tier_name.as_deref(), Some("Gold"));
         assert_eq!(out["@nobody:test"].tier_name, None);
+    }
+
+    #[test]
+    fn a_v12_creator_missing_from_power_levels_is_a_creator() {
+        // Room v12 (MSC4289): the creator is never listed in power_levels.
+        let pl = power(json!({"@mmbot:test": 100}), &["@owner:test"]);
+        let users = vec!["@owner:test".to_string(), "@mmbot:test".to_string()];
+        let out = derive_badges(&pl, &tiers(), &users);
+        assert_eq!(out["@owner:test"].roles, vec!["creator"]);
+        assert_eq!(out["@mmbot:test"].roles, vec!["creator"]);
     }
 }

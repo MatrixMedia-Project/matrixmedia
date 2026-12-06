@@ -74,6 +74,7 @@ async fn metadata_round_trip_normalised_tags_and_forced_rating() {
         tags.clone(),
         Some("en".to_string()),
         Some("mature".to_string()),
+        None,
     )
     .await
     .expect("set metadata");
@@ -100,6 +101,7 @@ async fn metadata_round_trip_normalised_tags_and_forced_rating() {
             tags.clone(),
             Some("en".to_string()),
             Some("mature".to_string()),
+            Some(false),
         )
         .await
         .expect_err("forced rating must refuse creator change");
@@ -115,9 +117,13 @@ async fn metadata_round_trip_normalised_tags_and_forced_rating() {
         .expect("stream exists");
     assert_eq!(loaded.content_rating, "general");
     assert!(loaded.rating_forced);
+    assert!(
+        loaded.discoverable,
+        "the refused update wrote nothing, the switch included"
+    );
 
-    // Non-rating fields still update under a forced rating.
-    db.update_stream_metadata(&id, None, vec!["x".to_string()], None, None)
+    // Non-rating fields still update under a forced rating, the unlist switch too.
+    db.update_stream_metadata(&id, None, vec!["x".to_string()], None, None, Some(false))
         .await
         .expect("metadata without rating still updates");
     let loaded = db
@@ -126,4 +132,16 @@ async fn metadata_round_trip_normalised_tags_and_forced_rating() {
         .expect("reload stream 2")
         .expect("stream exists");
     assert_eq!(loaded.tags, vec!["x"]);
+    assert!(!loaded.discoverable);
+
+    // `None` keeps the switch as it is.
+    db.update_stream_metadata(&id, None, vec!["y".to_string()], None, None, None)
+        .await
+        .expect("metadata without the switch");
+    let loaded = db
+        .get_stream(&id)
+        .await
+        .expect("reload stream 3")
+        .expect("stream exists");
+    assert!(!loaded.discoverable, "None keeps the stored value");
 }

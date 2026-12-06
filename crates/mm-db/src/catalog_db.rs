@@ -369,6 +369,19 @@ pub async fn eligible_creators(
     .map_err(db_err)
 }
 
+/// Ids of every recording of `stream_id`, whatever its status: a reconcile of each
+/// decides what may be catalogued. No limit, so an unlist reaches all of them.
+pub async fn recording_ids_of_stream(
+    pool: &PgPool,
+    stream_id: &str,
+) -> Result<Vec<String>, MMError> {
+    sqlx::query_scalar("SELECT id FROM mm_recordings WHERE stream_id = $1 ORDER BY id")
+        .bind(stream_id)
+        .fetch_all(pool)
+        .await
+        .map_err(db_err)
+}
+
 /// Ids of the streams that are live now (`status = 'active'`).
 pub async fn active_stream_ids(
     pool: &PgPool,

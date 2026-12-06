@@ -2249,3 +2249,233 @@ async fn create_stream_stores_discoverable_false() {
     .await
     .unwrap();
 }
+
+/// A listed channel with an active, discoverable stream whose live row the start hook
+/// wrote. Drop with `drop_tagged(pool, &f.tag)`.
+struct LiveFixture {
+    tag: String,
+    host: String,
+    stream: String,
+}
+
+async fn live_fixture(server: &Server) -> LiveFixture {
+    let pool = &server.pool;
+    let tag = Uuid::new_v4().simple().to_string();
+    let channel = format!("!live_{tag}:test");
+    seed_channel(pool, &channel).await;
+    let pk = insert_mm_room(pool, &channel).await;
+    let host = format!("@livehost_{tag}:s");
+    let stream = format!("slive_{tag}");
+    insert_stream(pool, &stream, pk, &host, "active", true, false).await;
+    let row = load_stream(pool, &stream).await;
+    mm_api::catalogue::on_stream_started(&server.state, &row, &channel).await;
+    assert!(
+        live_ids(pool, &tag).await.contains(&stream),
+        "fixture: the live row exists"
+    );
+    LiveFixture { tag, host, stream }
+}
+
+async fn live_ids(pool: &PgPool, tag: &str) -> std::collections::HashSet<String> {
+    let origin = Config::default().matrix.server_name.clone();
+    tagged(
+        mm_db::catalog_db::local_ids(pool, &origin, "live")
+            .await
+            .unwrap(),
+        tag,
+    )
+}
+
+async fn patch_stream(server: &Server, stream: &str, who: &str, body: Value) {
+    let (status, resp) = send_json(
+        server,
+        reqwest::Method::PATCH,
+        &format!("/streams/{stream}"),
+        who,
+        body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+}
+
+/// `PATCH /streams/{id}` as the host: unlisting removes the live row (with a tombstone, so
+/// peers drop it too) and relisting brings it back. Checked on the table, not through
+/// search, so the query-time gate cannot stand in for the hook.
+#[tokio::test]
+async fn patch_unlist_removes_live_row_and_relist_restores() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let origin = Config::default().matrix.server_name.clone();
+    let pool = &server.pool;
+    let f = live_fixture(&server).await;
+
+    patch_stream(
+        &server,
+        &f.stream,
+        &f.host,
+        serde_json::json!({ "discoverable": false }),
+    )
+    .await;
+    assert!(!stream_discoverable(pool, &f.stream).await, "stored");
+    assert!(
+        !live_ids(pool, &f.tag).await.contains(&f.stream),
+        "unlist removes the live row"
+    );
+    assert!(
+        tombstone_exists(pool, &origin, "live", &f.stream).await,
+        "peers learn of it"
+    );
+
+    patch_stream(
+        &server,
+        &f.stream,
+        &f.host,
+        serde_json::json!({ "discoverable": true }),
+    )
+    .await;
+    assert!(stream_discoverable(pool, &f.stream).await, "stored");
+    assert!(
+        live_ids(pool, &f.tag).await.contains(&f.stream),
+        "relist restores the live row"
+    );
+    assert!(
+        !tombstone_exists(pool, &origin, "live", &f.stream).await,
+        "tombstone cleared"
+    );
+    drop_tagged(pool, &f.tag).await;
+}
+
+/// Every successful PATCH refreshes the live row: title, category, tags, language, rating.
+#[tokio::test]
+async fn patch_title_updates_live_row() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let origin = Config::default().matrix.server_name.clone();
+    let pool = &server.pool;
+    let f = live_fixture(&server).await;
+    let slug = format!("patchcat-{}", f.tag);
+    insert_category(pool, &format!("Patch cat {}", f.tag), Some(&slug)).await;
+    let category_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM mm_content_categories WHERE slug = $1")
+            .bind(&slug)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let title = format!("Renamed {}", f.tag);
+
+    patch_stream(
+        &server,
+        &f.stream,
+        &f.host,
+        serde_json::json!({ "title": title }),
+    )
+    .await;
+    let row: (Option<String>,) = sqlx::query_as(
+        "SELECT title FROM mm_public_catalogue WHERE origin_server=$1 AND kind='live' AND resource_id=$2",
+    )
+    .bind(&origin)
+    .bind(&f.stream)
+    .fetch_one(pool)
+    .await
+    .expect("live row");
+    assert_eq!(
+        row.0.as_deref(),
+        Some(title.as_str()),
+        "a title-only PATCH reaches the row"
+    );
+
+    patch_stream(
+        &server,
+        &f.stream,
+        &f.host,
+        serde_json::json!({
+            "category_id": category_id,
+            "tags": ["Jazz"],
+            "language": "de",
+            "content_rating": "mature",
+        }),
+    )
+    .await;
+    let row: (
+        Option<String>,
+        Option<String>,
+        Vec<String>,
+        Option<String>,
+        String,
+    ) = sqlx::query_as(
+        "SELECT title, category_slug, tags, language, content_rating FROM mm_public_catalogue
+         WHERE origin_server=$1 AND kind='live' AND resource_id=$2",
+    )
+    .bind(&origin)
+    .bind(&f.stream)
+    .fetch_one(pool)
+    .await
+    .expect("live row");
+    assert_eq!(row.0.as_deref(), Some(title.as_str()));
+    assert_eq!(row.1.as_deref(), Some(slug.as_str()));
+    assert_eq!(row.2, vec!["jazz".to_string()]);
+    assert_eq!(row.3.as_deref(), Some("de"));
+    assert_eq!(row.4, "mature");
+    drop_tagged(pool, &f.tag).await;
+    sqlx::query("DELETE FROM mm_content_categories WHERE slug = $1")
+        .bind(&slug)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// Unlisting an ended stream removes every one of its recordings from search at once;
+/// relisting brings them back.
+#[tokio::test]
+async fn unlisting_an_ended_stream_removes_its_recordings() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let origin = Config::default().matrix.server_name.clone();
+    let pool = &server.pool;
+    let f = reconcile_fixture(&server).await;
+    let r8 = format!("r8_{}", f.tag);
+    insert_recording(pool, &r8, &f.s1, f.room_pk, &f.host, "ready", false).await;
+    for rec in [&f.r1, &r8] {
+        mm_api::catalogue::reconcile(
+            &server.state,
+            mm_api::catalogue::ReconcileScope::Recording(rec.clone()),
+            false,
+        )
+        .await
+        .unwrap();
+    }
+    let vods = local_vods(pool, &origin, &f.tag).await;
+    assert!(
+        vods.contains(&f.r1) && vods.contains(&r8),
+        "fixture: {vods:?}"
+    );
+
+    patch_stream(
+        &server,
+        &f.s1,
+        &f.host,
+        serde_json::json!({ "discoverable": false }),
+    )
+    .await;
+    let vods = local_vods(pool, &origin, &f.tag).await;
+    assert!(
+        !vods.contains(&f.r1) && !vods.contains(&r8),
+        "unlist removes them: {vods:?}"
+    );
+    assert!(tombstone_exists(pool, &origin, "vod", &f.r1).await);
+    assert!(tombstone_exists(pool, &origin, "vod", &r8).await);
+
+    patch_stream(
+        &server,
+        &f.s1,
+        &f.host,
+        serde_json::json!({ "discoverable": true }),
+    )
+    .await;
+    let vods = local_vods(pool, &origin, &f.tag).await;
+    assert!(
+        vods.contains(&f.r1) && vods.contains(&r8),
+        "relist restores them: {vods:?}"
+    );
+    reconcile_cleanup(&server, &f).await;
+}

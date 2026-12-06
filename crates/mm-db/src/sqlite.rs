@@ -467,13 +467,16 @@ impl Database for SqliteDatabase {
         tags: Vec<String>,
         language: Option<String>,
         content_rating: Option<String>,
+        discoverable: Option<bool>,
     ) -> Result<(), MMError> {
         let tags_json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_string());
         let category = category_id.map(|u| u.to_string());
+        let discoverable = discoverable.map(i64::from);
         if let Some(rating) = &content_rating {
             let updated = sqlx::query(
                 "UPDATE mm_streams
-                 SET category_id = ?1, tags = ?2, language = ?3, content_rating = ?4
+                 SET category_id = ?1, tags = ?2, language = ?3, content_rating = ?4,
+                     discoverable = COALESCE(?6, discoverable)
                  WHERE id = ?5 AND rating_forced = 0",
             )
             .bind(&category)
@@ -481,6 +484,7 @@ impl Database for SqliteDatabase {
             .bind(&language)
             .bind(rating)
             .bind(&stream_id.0)
+            .bind(discoverable)
             .execute(&self.pool)
             .await
             .map_err(db_err)?;
@@ -506,12 +510,15 @@ impl Database for SqliteDatabase {
             return Ok(());
         }
         sqlx::query(
-            "UPDATE mm_streams SET category_id = ?1, tags = ?2, language = ?3 WHERE id = ?4",
+            "UPDATE mm_streams SET category_id = ?1, tags = ?2, language = ?3,
+                 discoverable = COALESCE(?5, discoverable)
+             WHERE id = ?4",
         )
         .bind(&category)
         .bind(&tags_json)
         .bind(&language)
         .bind(&stream_id.0)
+        .bind(discoverable)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;

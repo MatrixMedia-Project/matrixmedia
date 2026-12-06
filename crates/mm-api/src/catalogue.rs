@@ -162,6 +162,109 @@ pub async fn on_stream_started(
     }
 }
 
+/// The live row `stream_id` should have now, read from the stream as stored (not a
+/// caller's copy, which an edit or end that landed since may have outdated): `None`
+/// when the stream is gone, ended, unlisted, E2EE, outside a listed channel, or its
+/// host is suspended. A failed stream lookup counts as `None` (fail closed).
+async fn current_live_entry(
+    state: &SharedState,
+    pool: &sqlx::PgPool,
+    origin: &str,
+    stream_id: &str,
+    matrix_room_id: &str,
+) -> Option<mm_db::models::CatalogueEntry> {
+    let stream = match state
+        .db
+        .get_stream(&mm_core::types::StreamId(stream_id.to_string()))
+        .await
+    {
+        Ok(Some(s)) => s,
+        Ok(None) => return None,
+        Err(e) => {
+            tracing::warn!(stream_id, error = %e, "catalogue: stream lookup failed, live row removed");
+            return None;
+        }
+    };
+    if stream.status == "ended"
+        || !stream_catalogable(pool, origin, matrix_room_id, &stream.host_user_id).await
+    {
+        return None;
+    }
+    let category_slug = match stream.category_id {
+        Some(cid) => category_slug(state, cid).await,
+        None => None,
+    };
+    mm_db::catalog_db::live_entry_for_stream(origin, &stream, matrix_room_id, category_slug)
+}
+
+/// Remove the live row of `stream_id` (with a tombstone, so peers drop it too).
+async fn remove_live_row(pool: &sqlx::PgPool, origin: &str, stream_id: &str) {
+    if let Err(e) = mm_db::catalog_db::tombstone(pool, origin, "live", stream_id).await {
+        tracing::warn!(stream_id, error = %e, "catalogue: live tombstone failed");
+    }
+}
+
+/// Bring search in line with an edit of `stream` (`PATCH /streams/{id}`); called
+/// after every successful edit. Best-effort: every failure is logged and swallowed.
+///
+/// - The live row is rewritten with the current title, category, tags, language and
+///   rating while the stream is not ended and may be catalogued (see
+///   [`current_live_entry`]), and removed otherwise. An end or unlist that lands
+///   while this runs may remove the row before the write, so the stream is read
+///   again after it and the row removed if it no longer qualifies.
+/// - `discoverable_changed`: every recording of the stream is reconciled, so
+///   unlisting removes its `vod` rows at once and relisting restores them. A relist
+///   that writes the live row also makes sure of the host's creator row, as a start
+///   does; an unlist leaves the creator row to the reconcile (it may stand on other
+///   streams or a profile).
+pub async fn on_stream_changed(
+    state: &SharedState,
+    stream: &mm_db::models::Stream,
+    matrix_room_id: &str,
+    discoverable_changed: bool,
+) {
+    let pool = crate::guards::catalogue_pool(state);
+    let origin = state.config().matrix.server_name.clone();
+    match current_live_entry(state, pool, &origin, &stream.id, matrix_room_id).await {
+        Some(entry) => {
+            if let Err(e) = mm_db::catalog_db::upsert_entry_if_changed(pool, &entry).await {
+                tracing::warn!(stream_id = %stream.id, error = %e, "catalogue: live row update failed");
+            }
+            let still_listed = match state
+                .db
+                .get_stream(&mm_core::types::StreamId(stream.id.clone()))
+                .await
+            {
+                Ok(Some(s)) => s.status != "ended" && s.discoverable && !s.e2ee_enabled,
+                _ => false,
+            };
+            if !still_listed {
+                remove_live_row(pool, &origin, &stream.id).await;
+            } else if discoverable_changed {
+                upsert_creator(state, &stream.host_user_id).await;
+            }
+        }
+        None => remove_live_row(pool, &origin, &stream.id).await,
+    }
+
+    if discoverable_changed {
+        match mm_db::catalog_db::recording_ids_of_stream(pool, &stream.id).await {
+            Ok(ids) => {
+                for id in ids {
+                    if let Err(e) =
+                        reconcile(state, ReconcileScope::Recording(id.clone()), false).await
+                    {
+                        tracing::warn!(stream_id = %stream.id, recording_id = %id, error = %e, "catalogue: recording reconcile failed");
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(stream_id = %stream.id, error = %e, "catalogue: recording lookup failed")
+            }
+        }
+    }
+}
+
 /// Make sure the streamer has a `kind=creator` catalogue row and refresh its
 /// title, when `matrix_room_id` (the room they stream in) is a listed channel
 /// and they are not suspended. Runs on every discoverable stream start.

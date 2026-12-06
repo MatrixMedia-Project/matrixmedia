@@ -828,6 +828,10 @@ pub trait Database: Send + Sync + 'static {
     /// caller), language, and — unless a moderator forced the rating —
     /// content rating. A forced rating makes a rating change an error;
     /// other fields still update.
+    ///
+    /// `discoverable` (V070): `Some` sets the owner's unlist switch, `None`
+    /// keeps it. It is written in the same statement as the other fields, so
+    /// a refused rating change leaves it untouched too.
     async fn update_stream_metadata(
         &self,
         stream_id: &StreamId,
@@ -835,6 +839,7 @@ pub trait Database: Send + Sync + 'static {
         tags: Vec<String>,
         language: Option<String>,
         content_rating: Option<String>,
+        discoverable: Option<bool>,
     ) -> Result<(), MMError>;
 
     /// Force a stream's content rating as a moderator (V069): sets

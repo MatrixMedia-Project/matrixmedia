@@ -491,11 +491,13 @@ impl Database for PgDatabase {
         tags: Vec<String>,
         language: Option<String>,
         content_rating: Option<String>,
+        discoverable: Option<bool>,
     ) -> Result<(), MMError> {
         if let Some(rating) = &content_rating {
             let updated = sqlx::query(
                 "UPDATE mm_streams
-                 SET category_id = $1, tags = $2, language = $3, content_rating = $4
+                 SET category_id = $1, tags = $2, language = $3, content_rating = $4,
+                     discoverable = COALESCE($6, discoverable)
                  WHERE id = $5 AND rating_forced = FALSE",
             )
             .bind(category_id)
@@ -503,6 +505,7 @@ impl Database for PgDatabase {
             .bind(&language)
             .bind(rating)
             .bind(&stream_id.0)
+            .bind(discoverable)
             .execute(&self.pool)
             .await
             .map_err(db_err)?;
@@ -529,12 +532,15 @@ impl Database for PgDatabase {
             return Ok(());
         }
         sqlx::query(
-            "UPDATE mm_streams SET category_id = $1, tags = $2, language = $3 WHERE id = $4",
+            "UPDATE mm_streams SET category_id = $1, tags = $2, language = $3,
+                 discoverable = COALESCE($5, discoverable)
+             WHERE id = $4",
         )
         .bind(category_id)
         .bind(&tags)
         .bind(&language)
         .bind(&stream_id.0)
+        .bind(discoverable)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;

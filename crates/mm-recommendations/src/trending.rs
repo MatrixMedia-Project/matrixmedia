@@ -45,6 +45,9 @@ pub struct TrendingEngine {
     cache: Cache<String, Arc<Vec<TrendingStream>>>,
     /// Bumped by every invalidation, so a computation that spans one can tell.
     generation: AtomicU64,
+    /// The last list computed across an invalidation (so not cached): the answer for
+    /// the callers that waited on that computation.
+    discarded: std::sync::Mutex<Option<Arc<Vec<TrendingStream>>>>,
 }
 
 impl TrendingEngine {
@@ -63,14 +66,24 @@ impl TrendingEngine {
             local_origin,
             cache,
             generation: AtomicU64::new(0),
+            discarded: std::sync::Mutex::new(None),
         }
     }
 
-    /// Calculate trending scores from raw interaction data.
+    /// Calculate trending scores from raw interaction data and write them to the
+    /// `mm_trending_cache` table ([`Self::compute_trending`], then the write).
+    pub async fn calculate_trending(&self) -> Vec<TrendingStream> {
+        let results = self.compute_trending().await;
+        self.persist_trending(&results).await;
+        results
+    }
+
+    /// Calculate trending scores from raw interaction data, without writing them
+    /// anywhere.
     ///
     /// Queries the last hour of interactions, groups by stream,
     /// applies time decay, and returns sorted results.
-    pub async fn calculate_trending(&self) -> Vec<TrendingStream> {
+    pub async fn compute_trending(&self) -> Vec<TrendingStream> {
         let one_hour_ago = Utc::now() - chrono::Duration::hours(1);
 
         // One query for aggregates AND metadata. This used to be an aggregate query
@@ -166,7 +179,12 @@ impl TrendingEngine {
             }
         }
 
-        // Persist to cache table so other services can read.
+        results
+    }
+
+    /// Write `results` to the `mm_trending_cache` table, so other services can read
+    /// them. Best-effort: a failure is logged.
+    async fn persist_trending(&self, results: &[TrendingStream]) {
         let db = PgMonetizationDb::new(self.pg.clone());
         let entries: Vec<TrendingEntry> = results
             .iter()
@@ -182,29 +200,37 @@ impl TrendingEngine {
         if let Err(e) = db.update_trending_cache("hourly", &entries).await {
             tracing::warn!(error = %e, "Failed to update trending cache in DB");
         }
-
-        results
     }
 
-    /// Get cached trending streams. Recalculates if cache is empty or expired.
+    /// Get cached trending streams. Recalculates if cache is empty or expired; only
+    /// a recalculation that stays cached writes the `mm_trending_cache` table.
     pub async fn get_trending(&self, limit: usize) -> Vec<TrendingStream> {
-        self.cached_or_compute(limit, self.calculate_trending())
-            .await
+        self.cached_or_compute(limit, self.compute_trending(), |list| async move {
+            self.persist_trending(&list).await;
+        })
+        .await
     }
 
     /// The first `limit` of the cached list, or of `compute`'s when nothing is cached.
+    /// Concurrent misses share one computation (moka coalesces them).
+    ///
     /// A list computed while an invalidation landed may predate what the
-    /// invalidation was for (an unlist, a moderation action): it is returned to the
-    /// caller that computed it but not cached, so the next read computes again.
-    /// Callers that waited on that computation get nothing from it (moka hands
-    /// waiters the `None`), so they run their own `compute`, uncached.
-    async fn cached_or_compute(
+    /// invalidation was for (an unlist, a moderation action): it is not cached, so
+    /// the next read computes again. It is still the answer for the caller that
+    /// computed it and for every caller that waited on it (they share it through
+    /// `discarded`), so an invalidation never multiplies computations.
+    ///
+    /// `persist` (the `mm_trending_cache` table write) runs once per computation that
+    /// stays cached, by the caller that computed it, and never for a discarded one.
+    async fn cached_or_compute<P: std::future::Future<Output = ()>>(
         &self,
         limit: usize,
         compute: impl std::future::Future<Output = Vec<TrendingStream>>,
+        persist: impl FnOnce(Arc<Vec<TrendingStream>>) -> P,
     ) -> Vec<TrendingStream> {
         let mut compute = Some(compute);
-        let mut uncached: Option<Arc<Vec<TrendingStream>>> = None;
+        // Set by our own `init` when its list is the one cached: the generation it ran in.
+        let mut cached_here: Option<u64> = None;
         let cached = self
             .cache
             .optionally_get_with(CACHE_KEY.to_string(), async {
@@ -212,17 +238,35 @@ impl TrendingEngine {
                 let generation = self.generation.load(Ordering::Acquire);
                 let list = Arc::new(compute.await);
                 if self.generation.load(Ordering::Acquire) == generation {
+                    cached_here = Some(generation);
                     Some(list)
                 } else {
-                    uncached = Some(list);
+                    // Shared with every caller that waited on this computation (moka
+                    // hands them the `None`), so none of them computes again.
+                    *self.discarded.lock().unwrap_or_else(|e| e.into_inner()) = Some(list);
                     None
                 }
             })
             .await;
-        let list = match (cached, uncached, compute) {
-            (Some(list), _, _) | (None, Some(list), _) => list,
-            (None, None, Some(compute)) => Arc::new(compute.await),
-            (None, None, None) => Arc::default(),
+        let list = match cached {
+            Some(list) => {
+                if let Some(generation) = cached_here {
+                    if self.generation.load(Ordering::Acquire) == generation {
+                        persist(list.clone()).await;
+                    } else {
+                        // An invalidation landed between the check above and moka's
+                        // insert: the list must not stay cached.
+                        self.cache.invalidate(CACHE_KEY).await;
+                    }
+                }
+                list
+            }
+            None => self
+                .discarded
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .unwrap_or_default(),
         };
         list.iter().take(limit).cloned().collect()
     }
@@ -356,6 +400,7 @@ mod tests {
 #[cfg(test)]
 mod cache_tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     fn stream(id: &str) -> TrendingStream {
         TrendingStream {
@@ -378,69 +423,145 @@ mod cache_tests {
         list.into_iter().map(|s| s.stream_id).collect()
     }
 
-    #[tokio::test]
-    async fn a_list_computed_across_an_invalidation_is_returned_but_not_cached() {
-        let engine = engine();
-        let first = engine
-            .cached_or_compute(10, async {
-                // An unlist lands while the list is being computed.
-                engine.invalidate_cache().await;
-                vec![stream("stale")]
-            })
+    /// Counts the computations and the table writes the tests' `compute`/`persist` make.
+    #[derive(Default)]
+    struct Counts {
+        computed: AtomicUsize,
+        persisted: AtomicUsize,
+    }
+
+    impl Counts {
+        fn get(&self) -> (usize, usize) {
+            (
+                self.computed.load(Ordering::SeqCst),
+                self.persisted.load(Ordering::SeqCst),
+            )
+        }
+    }
+
+    /// `cached_or_compute` with a list that counts its computation and a persist step
+    /// that counts table writes.
+    async fn read(engine: &TrendingEngine, counts: &Counts, id: &str) -> Vec<String> {
+        let list = engine
+            .cached_or_compute(
+                10,
+                async {
+                    counts.computed.fetch_add(1, Ordering::SeqCst);
+                    vec![stream(id)]
+                },
+                |_| {
+                    counts.persisted.fetch_add(1, Ordering::SeqCst);
+                    async {}
+                },
+            )
             .await;
-        assert_eq!(ids(first), ["stale"], "this caller still gets its list");
-        let second = engine
-            .cached_or_compute(10, async { vec![stream("fresh")] })
-            .await;
-        assert_eq!(ids(second), ["fresh"], "the stale list was not cached");
+        ids(list)
     }
 
     #[tokio::test]
-    async fn a_caller_waiting_on_a_computation_that_spanned_an_invalidation_gets_a_list() {
+    async fn a_list_computed_across_an_invalidation_is_returned_but_neither_cached_nor_written() {
         let engine = engine();
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
-        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
-        let first = engine.cached_or_compute(10, async {
-            started_tx.send(()).ok();
-            go_rx.await.ok();
-            engine.invalidate_cache().await;
-            vec![stream("stale")]
-        });
-        // Calls while the first computation runs, so it waits on that one.
-        let waiter = async {
-            started_rx.await.ok();
-            engine
-                .cached_or_compute(10, async { vec![stream("own")] })
-                .await
-        };
-        let release = async {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            go_tx.send(()).ok();
-        };
-        let (first, waiter, ()) = tokio::join!(first, waiter, release);
-        assert_eq!(ids(first), ["stale"]);
+        let counts = Counts::default();
+        let first = engine
+            .cached_or_compute(
+                10,
+                async {
+                    counts.computed.fetch_add(1, Ordering::SeqCst);
+                    // An unlist lands while the list is being computed.
+                    engine.invalidate_cache().await;
+                    vec![stream("stale")]
+                },
+                |_| {
+                    counts.persisted.fetch_add(1, Ordering::SeqCst);
+                    async {}
+                },
+            )
+            .await;
+        assert_eq!(ids(first), ["stale"], "this caller still gets its list");
+        assert_eq!(counts.get(), (1, 0), "computed once, table not written");
         assert_eq!(
-            ids(waiter),
-            ["own"],
-            "the waiter computes its own list, never an empty one"
+            read(&engine, &counts, "fresh").await,
+            ["fresh"],
+            "the stale list was not cached"
+        );
+        assert_eq!(
+            counts.get(),
+            (2, 1),
+            "the cached computation writes the table once"
         );
     }
 
+    /// N callers that arrive while a computation runs and is then invalidated share its
+    /// list: one computation in all, no table write, nobody gets an empty list.
     #[tokio::test]
-    async fn an_undisturbed_list_is_cached() {
+    async fn callers_waiting_on_a_discarded_computation_share_its_list() {
+        const WAITERS: usize = 16;
+        let engine = Arc::new(engine());
+        let counts = Arc::new(Counts::default());
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        let first = {
+            let (engine, counts) = (engine.clone(), counts.clone());
+            tokio::spawn(async move {
+                let compute = async {
+                    counts.computed.fetch_add(1, Ordering::SeqCst);
+                    started_tx.send(()).ok();
+                    go_rx.await.ok();
+                    engine.invalidate_cache().await;
+                    vec![stream("shared")]
+                };
+                let persist = |_| {
+                    counts.persisted.fetch_add(1, Ordering::SeqCst);
+                    async {}
+                };
+                ids(engine.cached_or_compute(10, compute, persist).await)
+            })
+        };
+        started_rx.await.ok();
+        let mut waiters = tokio::task::JoinSet::new();
+        for n in 0..WAITERS {
+            let (engine, counts) = (engine.clone(), counts.clone());
+            waiters.spawn(async move { read(&engine, &counts, &format!("own-{n}")).await });
+        }
+        // Let every waiter queue up on the running computation, then let it finish.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        go_tx.send(()).ok();
+
+        assert_eq!(first.await.unwrap(), ["shared"]);
+        while let Some(got) = waiters.join_next().await {
+            assert_eq!(
+                got.unwrap(),
+                ["shared"],
+                "a waiter shares the computation's list"
+            );
+        }
+        let (computed, persisted) = counts.get();
+        assert!(
+            computed <= 2,
+            "{computed} computations for {} callers",
+            WAITERS + 1
+        );
+        assert_eq!(persisted, 0, "a discarded computation writes no table rows");
+    }
+
+    #[tokio::test]
+    async fn an_undisturbed_list_is_cached_and_written_once() {
         let engine = engine();
-        engine
-            .cached_or_compute(10, async { vec![stream("a")] })
-            .await;
-        let again = engine
-            .cached_or_compute(10, async { vec![stream("b")] })
-            .await;
-        assert_eq!(ids(again), ["a"], "served from the cache");
+        let counts = Counts::default();
+        assert_eq!(read(&engine, &counts, "a").await, ["a"]);
+        assert_eq!(
+            read(&engine, &counts, "b").await,
+            ["a"],
+            "served from the cache"
+        );
+        assert_eq!(counts.get(), (1, 1), "one computation, one table write");
         engine.invalidate_cache().await;
-        let after = engine
-            .cached_or_compute(10, async { vec![stream("c")] })
-            .await;
-        assert_eq!(ids(after), ["c"], "recomputed after an invalidation");
+        assert_eq!(
+            read(&engine, &counts, "c").await,
+            ["c"],
+            "recomputed after an invalidation"
+        );
+        assert_eq!(counts.get(), (2, 2));
     }
 }
 

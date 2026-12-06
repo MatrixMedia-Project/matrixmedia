@@ -2676,3 +2676,160 @@ async fn gate_hides_local_live_row_whose_stream_is_unlisted() {
         .unwrap();
     drop_tagged(pool, &tag).await;
 }
+
+/// `(kind, id)` of the results `who` gets for `/discover/search{query}`, among those
+/// containing `tag`; asserts a 200.
+async fn search_results(
+    server: &Server,
+    query: &str,
+    who: &str,
+    tag: &str,
+) -> std::collections::HashSet<(String, String)> {
+    let (status, body) = get(server, &format!("/discover/search{query}"), who).await;
+    assert_eq!(status, StatusCode::OK, "{query}: {body}");
+    body["results"]
+        .as_array()
+        .expect("results")
+        .iter()
+        .map(|r| {
+            (
+                r["kind"].as_str().unwrap().to_string(),
+                r["id"].as_str().unwrap().to_string(),
+            )
+        })
+        .filter(|(_, id)| id.contains(tag))
+        .collect()
+}
+
+/// Browse: an empty or absent `q` lists rows when `type` or `category` is given (a
+/// "Live now" list, a category page); with neither it still answers nothing.
+#[tokio::test]
+async fn browse_type_live_with_empty_query() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let pool = &server.pool;
+    let tag = Uuid::new_v4().simple().to_string();
+    let channel = format!("!browse_{tag}:test");
+    seed_channel(pool, &channel).await;
+    let pk = insert_mm_room(pool, &channel).await;
+    let host = format!("@browse_{tag}:s");
+    let slug = format!("browse-{tag}");
+    let (live_a, live_b, vod) = (
+        format!("sba_{tag}"),
+        format!("sbb_{tag}"),
+        format!("vb_{tag}"),
+    );
+    for id in [&live_a, &live_b] {
+        insert_stream(pool, id, pk, &host, "active", true, false).await;
+    }
+    // Titles without the tag: browse must find them without any text match.
+    let mut in_category = local_row("live", &live_a, Some(&channel), &host, "Live A");
+    in_category.category_slug = Some(slug.clone());
+    let mut vod_row = local_row("vod", &vod, Some(&channel), &host, "A recording");
+    vod_row.category_slug = Some(slug.clone());
+    for e in [
+        in_category,
+        local_row("live", &live_b, Some(&channel), &host, "Live B"),
+        vod_row,
+    ] {
+        mm_db::catalog_db::upsert_entry(pool, &e).await.unwrap();
+    }
+    let who = format!("@viewer_{tag}:s");
+    let pair = |k: &str, id: &str| (k.to_string(), id.to_string());
+
+    for query in [
+        "?type=live&limit=50",
+        "?q=&type=live&limit=50",
+        "?q=%20&type=live&limit=50",
+    ] {
+        assert_eq!(
+            search_results(&server, query, &who, &tag).await,
+            std::collections::HashSet::from([pair("live", &live_a), pair("live", &live_b)]),
+            "{query}"
+        );
+    }
+    assert_eq!(
+        search_results(&server, &format!("?category={slug}"), &who, &tag).await,
+        std::collections::HashSet::from([pair("live", &live_a), pair("vod", &vod)]),
+        "category page"
+    );
+    assert_eq!(
+        search_results(
+            &server,
+            &format!("?q=&type=vod&category={slug}"),
+            &who,
+            &tag
+        )
+        .await,
+        std::collections::HashSet::from([pair("vod", &vod)]),
+    );
+    for query in ["", "?q=", "?q=&tag=x", "?type=&category="] {
+        let (status, body) = get(&server, &format!("/discover/search{query}"), &who).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {body}");
+        assert_eq!(
+            body,
+            serde_json::json!({ "results": [], "next_cursor": null }),
+            "{query}"
+        );
+    }
+    drop_tagged(pool, &tag).await;
+}
+
+/// A tier-gated result is `locked` and says which tier opens it; a free one says none.
+#[tokio::test]
+async fn locked_result_carries_min_tier_level() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let pool = &server.pool;
+    let tag = Uuid::new_v4().simple().to_string();
+    let channel = format!("!locked_{tag}:test");
+    seed_channel(pool, &channel).await;
+    let host = format!("@lockhost_{tag}:s");
+    let mut gated = local_row(
+        "vod",
+        &format!("vgated_{tag}"),
+        Some(&channel),
+        &host,
+        "Gated",
+    );
+    gated.min_tier_level = Some(3);
+    let free = local_row(
+        "vod",
+        &format!("vfree_{tag}"),
+        Some(&channel),
+        &host,
+        "Free",
+    );
+    for e in [&gated, &free] {
+        mm_db::catalog_db::upsert_entry(pool, e).await.unwrap();
+    }
+
+    let (status, body) = get(
+        &server,
+        &format!("/discover/search?q={tag}&limit=50"),
+        &format!("@fan_{tag}:s"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let result = |id: &str| {
+        body["results"]
+            .as_array()
+            .expect("results")
+            .iter()
+            .find(|r| r["id"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("{id} missing: {body}"))
+    };
+    let g = result(&gated.resource_id);
+    assert_eq!(g["locked"], true, "{g}");
+    assert_eq!(g["min_tier_level"], 3, "{g}");
+    assert_eq!(
+        g["room_id"],
+        Value::Null,
+        "a locked result hides its room: {g}"
+    );
+    let f = result(&free.resource_id);
+    assert_eq!(f["locked"], false, "{f}");
+    assert_eq!(f["min_tier_level"], Value::Null, "{f}");
+    drop_tagged(pool, &tag).await;
+}

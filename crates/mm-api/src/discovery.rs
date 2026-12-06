@@ -367,6 +367,8 @@ pub async fn get_category_page(
 
 #[derive(Debug, Deserialize)]
 pub struct SearchQuery {
+    /// The search text. Empty or absent browses (see [`search_catalogue`]).
+    #[serde(default)]
     pub q: String,
     #[serde(rename = "type")]
     pub kind: Option<String>,
@@ -393,6 +395,9 @@ pub struct SearchResultResponse {
     pub content_rating: String,
     pub live: bool,
     pub locked: bool,
+    /// The row's tier gate (`None` = free), whether or not the requester is
+    /// below it, so a locked card can name the tier that opens it.
+    pub min_tier_level: Option<i32>,
     pub thumbnail_hint: Option<String>,
 }
 
@@ -404,7 +409,14 @@ pub struct SearchResponse {
 
 /// Search the public catalogue (S1+S2): live broadcasts, VOD, rooms,
 /// creators, categories. Safety gates run in the query (blocks, mature
-/// filter); tier-gated entries return `locked` with no playable URL.
+/// filter, visibility gates); tier-gated entries return `locked` with no
+/// playable URL and their `min_tier_level`.
+///
+/// Browse: an empty or absent `q` lists every row that `type` and/or
+/// `category` select, live first, newest first (a "Live now" list with
+/// `type=live`, a category page with `category=<slug>`), through the same
+/// gates and without trending's cache. With neither filter it returns no
+/// results. A blank filter counts as absent.
 pub async fn search_catalogue(
     auth: AuthUser,
     State(state): State<SharedState>,
@@ -421,7 +433,18 @@ pub async fn search_catalogue(
         )));
     }
     let q = query.q.trim().to_string();
-    if q.is_empty() {
+    let kind = query
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty());
+    let category = query
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty());
+    // An empty query browses what `type` or `category` select; with neither, nothing.
+    if q.is_empty() && kind.is_none() && category.is_none() {
         return Ok(Json(SearchResponse {
             results: Vec::new(),
             next_cursor: None,
@@ -435,8 +458,8 @@ pub async fn search_catalogue(
         pool,
         &local_origin,
         &q,
-        query.kind.as_deref(),
-        query.category.as_deref(),
+        kind,
+        category,
         query.tag.as_deref().map(|t| t.trim().to_lowercase()).as_deref(),
         query.lang.as_deref(),
         auth.user_id.0.as_str(),
@@ -476,6 +499,7 @@ pub async fn search_catalogue(
             content_rating: entry.content_rating,
             live: entry.kind == "live",
             locked,
+            min_tier_level: entry.min_tier_level,
             thumbnail_hint: entry.thumbnail_hint,
         });
     }

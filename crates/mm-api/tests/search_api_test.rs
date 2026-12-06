@@ -3213,3 +3213,40 @@ async fn refresh_follows_the_stored_switch_not_the_callers_copy() {
     assert!(!creator_ids(pool).await.contains(&f.host), "no creator row");
     drop_tagged(pool, &f.tag).await;
 }
+
+/// A PATCH that repeats the stored switch still runs the full refresh: if an earlier
+/// cleanup was skipped (switch already off, rows still there), it repairs search.
+#[tokio::test]
+async fn patch_repeating_the_switch_repairs_a_skipped_cleanup() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let pool = &server.pool;
+    let f = live_fixture(&server).await;
+    assert!(
+        creator_ids(pool).await.contains(&f.host),
+        "fixture: creator row"
+    );
+    // The switch is off, but no refresh ran: the rows are still there.
+    sqlx::query("UPDATE mm_streams SET discoverable = FALSE WHERE id = $1")
+        .bind(&f.stream)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    patch_stream(
+        &server,
+        &f.stream,
+        &f.host,
+        serde_json::json!({ "discoverable": false }),
+    )
+    .await;
+    assert!(
+        !live_ids(pool, &f.tag).await.contains(&f.stream),
+        "live row removed"
+    );
+    assert!(
+        !creator_ids(pool).await.contains(&f.host),
+        "creator row removed"
+    );
+    drop_tagged(pool, &f.tag).await;
+}

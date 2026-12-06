@@ -5,8 +5,8 @@
 //! are responsible for that gate (`live_entry_for_stream` enforces the
 //! stream-side half: not discoverable or E2EE-on means no entry; the
 //! room-side half is `local_room_listed`: only a listed channel's streams,
-//! recordings and hosts are catalogued). `search` re-applies the room and
-//! recording gates at query time.
+//! recordings and hosts are catalogued). `visibility_gate_sql` re-applies
+//! the host, room and recording gates at query time.
 
 use chrono::{DateTime, Utc};
 use mm_core::error::MMError;
@@ -91,6 +91,59 @@ pub async fn upsert_entry(pool: &PgPool, entry: &CatalogueEntry) -> Result<(), M
     .await
     .map_err(db_err)?;
     clear_tombstone(pool, entry).await
+}
+
+/// The feed mirror's write (`provenance = 'feed'`): like `upsert_entry`, but a
+/// row another writer stored (our own writers, catalogue sync, public rooms) is
+/// never changed, so its rating, category and tier stay as that writer set them.
+/// Returns `true` when a row was inserted or updated; only then is the key's
+/// tombstone cleared.
+pub async fn upsert_feed_entry(pool: &PgPool, entry: &CatalogueEntry) -> Result<bool, MMError> {
+    let res = sqlx::query(
+        "INSERT INTO mm_public_catalogue
+            (origin_server, kind, resource_id, room_id, host_user_id, title,
+             category_slug, tags, language, content_rating, min_tier_level,
+             status, thumbnail_hint, viewer_count, provenance, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15, now())
+         ON CONFLICT (origin_server, kind, resource_id) DO UPDATE SET
+            room_id = EXCLUDED.room_id,
+            host_user_id = EXCLUDED.host_user_id,
+            title = EXCLUDED.title,
+            category_slug = EXCLUDED.category_slug,
+            tags = EXCLUDED.tags,
+            language = EXCLUDED.language,
+            content_rating = EXCLUDED.content_rating,
+            min_tier_level = EXCLUDED.min_tier_level,
+            status = EXCLUDED.status,
+            thumbnail_hint = EXCLUDED.thumbnail_hint,
+            viewer_count = EXCLUDED.viewer_count,
+            provenance = EXCLUDED.provenance,
+            updated_at = now()
+         WHERE mm_public_catalogue.provenance = 'feed'",
+    )
+    .bind(&entry.origin_server)
+    .bind(&entry.kind)
+    .bind(&entry.resource_id)
+    .bind(&entry.room_id)
+    .bind(&entry.host_user_id)
+    .bind(&entry.title)
+    .bind(&entry.category_slug)
+    .bind(&entry.tags)
+    .bind(&entry.language)
+    .bind(&entry.content_rating)
+    .bind(entry.min_tier_level)
+    .bind(&entry.status)
+    .bind(&entry.thumbnail_hint)
+    .bind(entry.viewer_count)
+    .bind(&entry.provenance)
+    .execute(pool)
+    .await
+    .map_err(db_err)?;
+    if res.rows_affected() == 0 {
+        return Ok(false);
+    }
+    clear_tombstone(pool, entry).await?;
+    Ok(true)
 }
 
 /// Drop the key's tombstone: a re-published item must not be deleted
@@ -444,6 +497,8 @@ pub async fn mm_disabled_room_ids(
 /// `kind=room` row exist? Channel sync writes that row only for rooms in the
 /// public directory with a public join rule, not encrypted, MatrixMedia on;
 /// live, vod and stream-host creator rows are written only for such rooms.
+/// For a peer's origin, the row is the peer listing the room (catalogue sync
+/// or its public room directory); the feed mirror checks it the same way.
 pub async fn local_room_listed(
     pool: &PgPool,
     origin: &str,
@@ -591,6 +646,57 @@ pub async fn list_since(
     .map_err(db_err)
 }
 
+/// The query-time visibility gates for a catalogue row, as `AND …` conditions
+/// to append to a WHERE clause. Every read whose catalogue rows reach a response
+/// (search, trending, discovery) applies them, so the surfaces cannot drift apart:
+/// - a suspended host never appears, even before the moderation hook's tombstone
+///   lands;
+/// - our live and vod rows appear only while their room is a listed channel (its
+///   local `kind=room` row exists);
+/// - our vod rows never while the recording is hidden or not `ready` (deleted),
+///   even before a writer's tombstone lands;
+/// - a peer's feed-mirrored (`provenance = 'feed'`) live and vod rows only while
+///   that peer lists their room as a channel (its `kind=room` row exists here).
+///
+/// `alias` names the catalogue row in the caller's FROM clause and `origin_param`
+/// is the placeholder (e.g. `$3`) bound to this server's name. Both are pasted
+/// into the SQL as they are: pass string literals only, never input.
+pub fn visibility_gate_sql(alias: &str, origin_param: &str) -> String {
+    let (a, o) = (alias, origin_param);
+    format!(
+        "
+           AND NOT EXISTS (
+               SELECT 1 FROM mm_user_moderation vg_u
+               WHERE vg_u.user_id = {a}.host_user_id AND vg_u.suspended
+           )
+           AND NOT (
+               {a}.origin_server = {o} AND {a}.kind IN ('live', 'vod')
+               AND NOT EXISTS (
+                   SELECT 1 FROM mm_public_catalogue vg_rc
+                   WHERE vg_rc.origin_server = {o} AND vg_rc.kind = 'room'
+                     AND vg_rc.resource_id = {a}.room_id
+               )
+           )
+           AND NOT (
+               {a}.kind = 'vod' AND {a}.origin_server = {o}
+               AND EXISTS (
+                   SELECT 1 FROM mm_recordings vg_r
+                   WHERE vg_r.id = {a}.resource_id
+                     AND (vg_r.hidden OR vg_r.status <> 'ready')
+               )
+           )
+           AND NOT (
+               {a}.origin_server <> {o} AND {a}.kind IN ('live', 'vod')
+               AND {a}.provenance = 'feed'
+               AND NOT EXISTS (
+                   SELECT 1 FROM mm_public_catalogue vg_fr
+                   WHERE vg_fr.origin_server = {a}.origin_server AND vg_fr.kind = 'room'
+                     AND vg_fr.resource_id = {a}.room_id
+               )
+           )"
+    )
+}
+
 /// One grouped search over the catalogue (S1). Ordering: exact host
 /// hits first, then live before VOD, then text rank + trigram
 /// similarity, then recency. `requester` applies block gates in SQL:
@@ -598,11 +704,10 @@ pub async fn list_since(
 /// a creator) blocked, never appear. Mature rows are excluded unless
 /// `include_mature`.
 ///
-/// `local_origin` is this server's name. Its live and vod rows appear only
-/// while their room is a listed channel (the room's `kind=room` row exists),
-/// and its vod rows never while the recording is hidden or not `ready`:
-/// query-time gates on top of the writers' own. An empty `query` matches
-/// every row the filters and gates let through (category pages browse so).
+/// `local_origin` is this server's name. Every row passes
+/// `visibility_gate_sql`: query-time gates on top of the writers' own. An
+/// empty `query` matches every row the filters and gates let through
+/// (category pages browse so).
 #[allow(clippy::too_many_arguments)]
 pub async fn search(
     pool: &PgPool,
@@ -617,7 +722,7 @@ pub async fn search(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<CatalogueEntry>, MMError> {
-    sqlx::query_as::<_, CatalogueEntry>(
+    let sql = format!(
         "SELECT origin_server, kind, resource_id, room_id, host_user_id, title,
                 category_slug, tags, language, content_rating, min_tier_level,
                 status, thumbnail_hint, viewer_count, provenance, updated_at
@@ -632,31 +737,7 @@ pub async fn search(
                WHERE (b.creator_user_id = host_user_id AND b.blocked_user_id = $6)
                   OR (b.creator_user_id = $6 AND b.blocked_user_id = host_user_id)
            )
-           -- Defence in depth: a suspended host never appears, even before
-           -- the moderation hook's tombstone lands.
-           AND NOT EXISTS (
-               SELECT 1 FROM mm_user_moderation u
-               WHERE u.user_id = host_user_id AND u.suspended
-           )
-           -- Our live and vod rows only while their room is a listed channel.
-           AND NOT (
-               origin_server = $10 AND kind IN ('live', 'vod')
-               AND NOT EXISTS (
-                   SELECT 1 FROM mm_public_catalogue rc
-                   WHERE rc.origin_server = $10 AND rc.kind = 'room'
-                     AND rc.resource_id = mm_public_catalogue.room_id
-               )
-           )
-           -- Our vod rows never while the recording is hidden or not ready
-           -- (deleted), even before a writer's tombstone lands.
-           AND NOT (
-               kind = 'vod' AND origin_server = $10
-               AND EXISTS (
-                   SELECT 1 FROM mm_recordings r
-                   WHERE r.id = mm_public_catalogue.resource_id
-                     AND (r.hidden OR r.status <> 'ready')
-               )
-           )
+           {gate}
            AND (
                $1 = ''
                OR host_user_id = $1
@@ -684,20 +765,22 @@ pub async fn search(
                     similarity(coalesce(host_user_id, ''), $1)) DESC,
            updated_at DESC
          LIMIT $8 OFFSET $9",
-    )
-    .bind(query)
-    .bind(kind)
-    .bind(category_slug)
-    .bind(tag)
-    .bind(language)
-    .bind(requester_user_id)
-    .bind(include_mature)
-    .bind(limit)
-    .bind(offset)
-    .bind(local_origin)
-    .fetch_all(pool)
-    .await
-    .map_err(db_err)
+        gate = visibility_gate_sql("mm_public_catalogue", "$10"),
+    );
+    sqlx::query_as::<_, CatalogueEntry>(&sql)
+        .bind(query)
+        .bind(kind)
+        .bind(category_slug)
+        .bind(tag)
+        .bind(language)
+        .bind(requester_user_id)
+        .bind(include_mature)
+        .bind(limit)
+        .bind(offset)
+        .bind(local_origin)
+        .fetch_all(pool)
+        .await
+        .map_err(db_err)
 }
 
 /// Record feed impressions (R2). First-party only; never leaves the

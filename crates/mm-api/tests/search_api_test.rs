@@ -1155,7 +1155,9 @@ async fn search_shows_local_rows_only_while_their_channel_is_listed() {
     let mut peer = local_row("vod", &format!("peervod-{tag}"), Some(&peer_room), &host, "Peer");
     peer.origin_server = PEER.into();
     peer.provenance = "feed".into();
-    for e in [&vod, &live, &peer] {
+    // The peer lists its room as a channel: a feed row needs that (the peer's own gate).
+    let peer_channel = mm_db::catalog_db::room_entry(PEER, &peer_room, "Peer channel");
+    for e in [&vod, &live, &peer, &peer_channel] {
         mm_db::catalog_db::upsert_entry(pool, e).await.unwrap();
     }
     let who = format!("@viewer_{tag}:s");

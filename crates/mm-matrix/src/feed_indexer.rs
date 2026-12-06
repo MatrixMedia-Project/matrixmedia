@@ -446,6 +446,10 @@ impl FeedIndexer {
 
     /// Mirror one feed event into the public catalogue (V070, C2).
     /// Origin is the host MXID's server; anything unparseable is skipped.
+    /// Our own events are skipped: the gated local writers own local rows (the
+    /// stream-end path tombstones too). A peer's live or vod row is written only
+    /// while the peer lists its room as a channel (the peer's `kind=room` row
+    /// exists here), and never over a row another writer stored.
     /// `broadcast.ended` tombstones the live row. Failures are logged
     /// only — the per-member fan-out above is the load-bearing write.
     async fn mirror_catalogue(
@@ -459,6 +463,13 @@ impl FeedIndexer {
         let Some(origin) = host.rsplit_once(':').map(|(_, s)| s.to_string()) else {
             return;
         };
+        if origin == self.local_server_name {
+            debug!(
+                room_id,
+                "catalogue mirror skipped: local origin (local writers own these rows)"
+            );
+            return;
+        }
         // Trust (F2): deny always wins; a non-empty allow list gates
         // everything else. For server-written events the announcer must
         // be from the origin server itself (its bot), never a third
@@ -476,6 +487,26 @@ impl FeedIndexer {
             if sender_domain != Some(origin.as_str()) && sender != self.bot_user_id {
                 warn!(room_id, sender, origin, "catalogue mirror skipped: announcer is not the origin server");
                 return;
+            }
+        }
+        if matches!(
+            suffix,
+            EventSuffix::FeedBroadcastStarted | EventSuffix::FeedRecordingAvailable
+        ) {
+            match mm_db::catalog_db::local_room_listed(&self.pool, &origin, room_id).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    debug!(
+                        room_id,
+                        origin,
+                        "catalogue mirror skipped: origin does not list the room as a channel"
+                    );
+                    return;
+                }
+                Err(e) => {
+                    warn!(room_id, origin, error = %e, "catalogue mirror skipped: channel check failed");
+                    return;
+                }
             }
         }
         let result = match suffix {
@@ -504,7 +535,7 @@ impl FeedIndexer {
                     provenance: "feed".to_string(),
                     updated_at: chrono::Utc::now(),
                 };
-                mm_db::catalog_db::upsert_entry(&self.pool, &entry).await
+                self.upsert_feed_row(&entry).await
             }
             EventSuffix::FeedBroadcastEnded => {
                 let Some(stream_id) = content.get("stream_id").and_then(|s| s.as_str()) else {
@@ -542,13 +573,25 @@ impl FeedIndexer {
                     provenance: "feed".to_string(),
                     updated_at: chrono::Utc::now(),
                 };
-                mm_db::catalog_db::upsert_entry(&self.pool, &entry).await
+                self.upsert_feed_row(&entry).await
             }
             _ => return,
         };
         if let Err(e) = result {
             warn!(room_id, error = %e, "catalogue mirror failed");
         }
+    }
+
+    /// Write a mirrored row; a row another writer stored is left as it is.
+    async fn upsert_feed_row(
+        &self,
+        entry: &mm_db::models::CatalogueEntry,
+    ) -> Result<(), mm_core::error::MMError> {
+        if !mm_db::catalog_db::upsert_feed_entry(&self.pool, entry).await? {
+            debug!(origin = %entry.origin_server, kind = %entry.kind, resource_id = %entry.resource_id,
+                "catalogue mirror: row stored by another writer left as it is");
+        }
+        Ok(())
     }
 
     /// Set `hidden = TRUE` on every feed item that points at the target
@@ -1728,5 +1771,248 @@ mod tests {
                 .await
                 .expect("read count");
         assert_eq!(count.0, 0);
+    }
+
+    // ---- public catalogue mirror ----------------------------------------
+
+    /// `broadcast.started` (or `.ended`) for `@alice:<origin>`, sent by `origin`'s bot.
+    fn broadcast_from(
+        event_type: &str,
+        origin: &str,
+        room_id: &str,
+        event_id: &str,
+        stream_id: &str,
+        title: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "type": event_type,
+            "room_id": room_id,
+            "event_id": event_id,
+            "sender": format!("@mmbot:{origin}"),
+            "origin_server_ts": 1_700_000_000_000u64,
+            "content": {
+                "version": 1,
+                "body": "live!",
+                "msgtype": "m.notice",
+                "stream_id": stream_id,
+                "host": format!("@alice:{origin}"),
+                "title": title,
+                "started_at": 1_700_000_000_000i64,
+            }
+        })
+    }
+
+    fn mirror_indexer(pool: &PgPool) -> FeedIndexer {
+        FeedIndexer::new(
+            pool.clone(),
+            Arc::new(StaticResolver(vec!["@alice:localhost".to_string()])),
+            "localhost",
+            "@mmbot:localhost",
+        )
+    }
+
+    /// `(provenance, content_rating, category_slug, min_tier_level, title)` of a row.
+    type RowFacts = (String, String, Option<String>, Option<i32>, Option<String>);
+
+    async fn catalogue_row(pool: &PgPool, origin: &str, kind: &str, id: &str) -> Option<RowFacts> {
+        sqlx::query_as(
+            "SELECT provenance, content_rating, category_slug, min_tier_level, title
+             FROM mm_public_catalogue
+             WHERE origin_server = $1 AND kind = $2 AND resource_id = $3",
+        )
+        .bind(origin)
+        .bind(kind)
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .expect("catalogue row")
+    }
+
+    async fn drop_origin(pool: &PgPool, origin: &str) {
+        for table in ["mm_public_catalogue", "mm_catalogue_tombstones"] {
+            sqlx::query(&format!("DELETE FROM {table} WHERE origin_server = $1"))
+                .bind(origin)
+                .execute(pool)
+                .await
+                .expect("cleanup");
+        }
+    }
+
+    /// Our own events never reach the catalogue through the mirror, even in a listed
+    /// channel: the gated local writers own local rows, and the stream-end path
+    /// tombstones them.
+    #[tokio::test]
+    async fn the_mirror_writes_no_row_for_our_own_events() {
+        let Some(pool) = try_pool().await else { return };
+        ensure_migrations(&pool).await;
+        let _guard = appservice_lock().lock().await;
+        truncate(&pool).await;
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let room = format!("!mirror_local_{tag}:localhost");
+        let channel = mm_db::catalog_db::room_entry("localhost", &room, "Our channel");
+        mm_db::catalog_db::upsert_entry(&pool, &channel)
+            .await
+            .expect("channel row");
+        let indexer = mirror_indexer(&pool);
+
+        let stream = format!("local-{tag}");
+        let started = broadcast_from(
+            LEGACY_FEED_BROADCAST_STARTED_EVENT_TYPE,
+            "localhost",
+            &room,
+            &format!("$start-{tag}"),
+            &stream,
+            "Ours",
+        );
+        indexer
+            .handle_event(&started)
+            .await
+            .expect("handle started");
+        assert!(
+            catalogue_row(&pool, "localhost", "live", &stream)
+                .await
+                .is_none()
+        );
+
+        // A local writer's live row survives our own broadcast.ended event too.
+        let mut live = channel.clone();
+        live.kind = "live".to_string();
+        live.resource_id = stream.clone();
+        mm_db::catalog_db::upsert_entry(&pool, &live)
+            .await
+            .expect("local live row");
+        let ended = broadcast_from(
+            LEGACY_FEED_BROADCAST_ENDED_EVENT_TYPE,
+            "localhost",
+            &room,
+            &format!("$end-{tag}"),
+            &stream,
+            "Ours",
+        );
+        indexer.handle_event(&ended).await.expect("handle ended");
+        assert!(
+            catalogue_row(&pool, "localhost", "live", &stream)
+                .await
+                .is_some()
+        );
+
+        sqlx::query("DELETE FROM mm_public_catalogue WHERE resource_id LIKE $1")
+            .bind(format!("%{tag}%"))
+            .execute(&pool)
+            .await
+            .expect("cleanup");
+    }
+
+    /// A peer's stream is mirrored only while the peer lists its room as a channel (the
+    /// peer's `kind=room` row exists here); then it is a `provenance='feed'` row.
+    #[tokio::test]
+    async fn the_mirror_writes_a_peers_row_only_while_the_peer_lists_the_room() {
+        let Some(pool) = try_pool().await else { return };
+        ensure_migrations(&pool).await;
+        let _guard = appservice_lock().lock().await;
+        truncate(&pool).await;
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let origin = format!("peer-{tag}.test");
+        let room = format!("!mirror_{tag}:{origin}");
+        let stream = format!("s-{tag}");
+        let indexer = mirror_indexer(&pool);
+        let started = |n: u32| {
+            broadcast_from(
+                LEGACY_FEED_BROADCAST_STARTED_EVENT_TYPE,
+                &origin,
+                &room,
+                &format!("$start-{n}-{tag}"),
+                &stream,
+                "Peer stream",
+            )
+        };
+
+        indexer
+            .handle_event(&started(1))
+            .await
+            .expect("handle started");
+        assert!(
+            catalogue_row(&pool, &origin, "live", &stream)
+                .await
+                .is_none(),
+            "no row while the peer does not list the room"
+        );
+
+        let channel = mm_db::catalog_db::room_entry(&origin, &room, "Peer channel");
+        mm_db::catalog_db::upsert_entry(&pool, &channel)
+            .await
+            .expect("peer channel row");
+        indexer
+            .handle_event(&started(2))
+            .await
+            .expect("handle started again");
+        let row = catalogue_row(&pool, &origin, "live", &stream)
+            .await
+            .expect("mirrored row");
+        assert_eq!(row.0, "feed");
+        assert_eq!(row.4.as_deref(), Some("Peer stream"));
+
+        drop_origin(&pool, &origin).await;
+    }
+
+    /// The mirror never changes a row another writer stored: a synced peer row keeps
+    /// its rating, category, tier, title and provenance.
+    #[tokio::test]
+    async fn the_mirror_never_changes_another_writers_row() {
+        let Some(pool) = try_pool().await else { return };
+        ensure_migrations(&pool).await;
+        let _guard = appservice_lock().lock().await;
+        truncate(&pool).await;
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let origin = format!("peer-{tag}.test");
+        let room = format!("!mirror_{tag}:{origin}");
+        let stream = format!("s-{tag}");
+        let channel = mm_db::catalog_db::room_entry(&origin, &room, "Peer channel");
+        mm_db::catalog_db::upsert_entry(&pool, &channel)
+            .await
+            .expect("peer channel row");
+        // What catalogue sync stores for the peer's own (local) row.
+        let synced = mm_db::models::CatalogueEntry {
+            kind: "live".to_string(),
+            resource_id: stream.clone(),
+            host_user_id: Some(format!("@alice:{origin}")),
+            title: Some("Synced title".to_string()),
+            category_slug: Some("music".to_string()),
+            content_rating: "mature".to_string(),
+            min_tier_level: Some(2),
+            status: "live".to_string(),
+            ..channel.clone()
+        };
+        mm_db::catalog_db::upsert_entry(&pool, &synced)
+            .await
+            .expect("synced row");
+
+        let started = broadcast_from(
+            LEGACY_FEED_BROADCAST_STARTED_EVENT_TYPE,
+            &origin,
+            &room,
+            &format!("$start-{tag}"),
+            &stream,
+            "Feed title",
+        );
+        mirror_indexer(&pool)
+            .handle_event(&started)
+            .await
+            .expect("handle started");
+        let row = catalogue_row(&pool, &origin, "live", &stream)
+            .await
+            .expect("row");
+        assert_eq!(
+            row,
+            (
+                "local".to_string(),
+                "mature".to_string(),
+                Some("music".to_string()),
+                Some(2),
+                Some("Synced title".to_string()),
+            )
+        );
+
+        drop_origin(&pool, &origin).await;
     }
 }

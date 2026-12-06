@@ -162,8 +162,15 @@ async fn search_finds_by_title_host_and_typo() {
     );
 
     // S4 (test-level): a remote-origin row is searchable here, and its
-    // tombstone removes it again — the two-server acceptance shape.
+    // tombstone removes it again — the two-server acceptance shape. A feed
+    // row needs the remote's channel row for its room.
     let remote = format!("remote-{}.test", uuid::Uuid::new_v4().simple());
+    catalog_db::upsert_entry(
+        &pool,
+        &catalog_db::room_entry(&remote, "!room:test", "Channel"),
+    )
+    .await
+    .expect("remote channel");
     let mut r = entry(&remote, "rs1", "live");
     r.title = Some("Remote Piano Night".to_string());
     r.host_user_id = Some(format!("@pianist:{remote}"));
@@ -474,4 +481,83 @@ async fn tombstone_of_a_missing_row_writes_nothing() {
     catalog_db::tombstone(&pool, &origin, "live", "s1").await.expect("tombstone 2");
     let tombs = catalog_db::list_tombstones_since(&pool, epoch, 100_000).await.expect("tombs 2");
     assert_eq!(tombs.iter().filter(|t| t.0 == origin).count(), 1);
+}
+
+/// A peer's feed-mirrored live or vod row is searchable only while that peer lists its
+/// room as a channel (its `kind=room` row exists here). A row stored before the mirror
+/// checked this is hidden at query time. Rows from other writers are not affected.
+#[tokio::test]
+async fn search_hides_a_peers_feed_row_without_its_room_row() {
+    let _g = lock().lock().await;
+    let Some(pool) = try_pool().await else { return };
+    ensure_migrations(&pool).await;
+    let local = unique_origin("feedgate-local");
+    let remote = unique_origin("feedgate-peer");
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let room = format!("!feedgate_{tag}:{remote}");
+    let row = |id: &str, kind: &str, provenance: &str| {
+        let mut e = entry(&remote, id, kind);
+        e.room_id = Some(room.clone());
+        e.title = Some(format!("Quokkaflight {tag}"));
+        e.host_user_id = Some(format!("@quokka:{remote}"));
+        e.provenance = provenance.to_string();
+        e
+    };
+    let (feed_live, feed_vod) = (
+        row("feed-live", "live", "feed"),
+        row("feed-vod", "vod", "feed"),
+    );
+    let synced = row("synced-vod", "vod", "local");
+    for e in [&feed_live, &feed_vod, &synced] {
+        catalog_db::upsert_entry(&pool, e).await.expect("seed");
+    }
+    let ids = || async {
+        catalog_db::search(
+            &pool,
+            &local,
+            &tag,
+            None,
+            None,
+            None,
+            None,
+            "@viewer:test",
+            false,
+            50,
+            0,
+        )
+        .await
+        .expect("search")
+        .into_iter()
+        .filter(|h| h.origin_server == remote)
+        .map(|h| h.resource_id)
+        .collect::<std::collections::HashSet<_>>()
+    };
+
+    let found = ids().await;
+    assert!(
+        !found.contains("feed-live") && !found.contains("feed-vod"),
+        "{found:?}"
+    );
+    assert!(
+        found.contains("synced-vod"),
+        "only feed rows are gated: {found:?}"
+    );
+
+    catalog_db::upsert_entry(
+        &pool,
+        &catalog_db::room_entry(&remote, &room, "Peer channel"),
+    )
+    .await
+    .expect("peer channel");
+    let found = ids().await;
+    assert!(
+        found.contains("feed-live") && found.contains("feed-vod"),
+        "{found:?}"
+    );
+
+    sqlx::query("DELETE FROM mm_public_catalogue WHERE origin_server = $1")
+        .bind(&remote)
+        .execute(&pool)
+        .await
+        .ok();
 }

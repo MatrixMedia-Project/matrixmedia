@@ -135,9 +135,22 @@ class MMApiClient {
         throw MMException.network('Unknown method: $method');
     }
 
-    final data = res.body.isEmpty
-        ? <String, dynamic>{}
-        : jsonDecode(res.body) as Map<String, dynamic>;
+    final Map<String, dynamic> data;
+    if (res.body.isEmpty) {
+      data = <String, dynamic>{};
+    } else if (res.statusCode < 400) {
+      data = jsonDecode(res.body) as Map<String, dynamic>;
+    } else {
+      // A proxy's plain-text error page must still surface as an
+      // MMException carrying the HTTP status.
+      Object? decoded;
+      try {
+        decoded = jsonDecode(res.body);
+      } on FormatException {
+        decoded = null;
+      }
+      data = decoded is Map<String, dynamic> ? decoded : <String, dynamic>{};
+    }
 
     if (res.statusCode < 400) return data;
 

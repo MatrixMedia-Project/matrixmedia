@@ -823,6 +823,68 @@ async fn failed_name_lookup_keeps_stored_creator_title() {
     }
 }
 
+#[tokio::test]
+async fn placeholder_profile_name_gives_way_to_homeserver_name() {
+    let _serial = SYNC_LOCK.lock().await;
+    // Onboarding stores the MXID (client-sent, Stripe path) or the localpart
+    // (Lightning path default) as the profile name; on stage 2026-12-06 that was
+    // 38 of 48 creators, so search showed "@kai:steegler.com" instead of "Kai".
+    let Some(server) = start().await else { return };
+    let tag = Uuid::new_v4().simple().to_string();
+    let mxid_user = format!("@mxidname_{tag}:s");
+    let local_user = format!("@localname_{tag}:s");
+    let channel = format!("!placeholder_{tag}:test");
+    seed_channel(&server.pool, &channel).await;
+    let room: i64 =
+        sqlx::query_scalar("INSERT INTO mm_rooms (matrix_room_id) VALUES ($1) RETURNING id")
+            .bind(&channel)
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+    insert_stream(&server.pool, &format!("sp_{tag}"), room, &mxid_user, "ended", true, false).await;
+    for (user, name) in [
+        (mxid_user.clone(), mxid_user.clone()),
+        (local_user.clone(), format!("localname_{tag}")),
+    ] {
+        sqlx::query(
+            "INSERT INTO mm_creator_profiles (user_id, display_name, platform_fee_pct) VALUES ($1, $2, 0)",
+        )
+        .bind(&user)
+        .bind(&name)
+        .execute(&server.pool)
+        .await
+        .expect("profile");
+    }
+    server.stub.answer_get(
+        "/displayname",
+        StatusCode::OK,
+        serde_json::json!({ "displayname": "Real Name" }),
+    );
+
+    // The reconcile writer.
+    mm_api::catalogue::reconcile(
+        &server.state,
+        mm_api::catalogue::ReconcileScope::User(mxid_user.clone()),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(title_of(&server.pool, &mxid_user).await.as_deref(), Some("Real Name"));
+
+    // The first-stream writer.
+    mm_api::catalogue::ensure_creator(&server.state, &local_user, &channel).await;
+    assert_eq!(title_of(&server.pool, &local_user).await.as_deref(), Some("Real Name"));
+
+    for q in [
+        "DELETE FROM mm_streams WHERE id LIKE $1",
+        "DELETE FROM mm_rooms WHERE matrix_room_id LIKE $1",
+        "DELETE FROM mm_public_catalogue WHERE resource_id LIKE $1",
+        "DELETE FROM mm_creator_profiles WHERE user_id LIKE $1",
+    ] {
+        sqlx::query(q).bind(format!("%{tag}%")).execute(&server.pool).await.unwrap();
+    }
+}
+
 async fn tombstone_exists(pool: &PgPool, origin: &str, kind: &str, id: &str) -> bool {
     sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT 1 FROM mm_catalogue_tombstones

@@ -61,14 +61,13 @@ pub fn creator_title(
 /// absent/blank); `Ok(Some)` = a name. Callers must not treat `Err` as "no name":
 /// that would overwrite a stored title with the MXID localpart.
 async fn display_name_from_homeserver(
-    state: &SharedState,
+    homeserver_url: &str,
     user_id: &str,
 ) -> Result<Option<String>, mm_core::error::MMError> {
     use mm_core::error::MMError;
-    let cfg = state.config();
     let url = format!(
         "{}/_matrix/client/v3/profile/{}/displayname",
-        cfg.matrix.homeserver_url.trim_end_matches('/'),
+        homeserver_url.trim_end_matches('/'),
         urlencoding::encode(user_id)
     );
     let resp = mm_core::http::shared()
@@ -301,6 +300,7 @@ pub async fn ensure_creator(state: &SharedState, user_id: &str, matrix_room_id: 
 
 /// The creator-row write behind `ensure_creator`, without its gates.
 async fn upsert_creator(state: &SharedState, user_id: &str) {
+    let cfg = state.config();
     let profile_name = match state.db.get_creator_profile(user_id).await {
         Ok(p) => p.map(|p| p.display_name),
         Err(e) => {
@@ -312,7 +312,7 @@ async fn upsert_creator(state: &SharedState, user_id: &str) {
     let homeserver_name = if has_profile_name {
         None
     } else {
-        match display_name_from_homeserver(state, user_id).await {
+        match display_name_from_homeserver(&cfg.matrix.homeserver_url, user_id).await {
             Ok(n) => n,
             Err(e) => {
                 // Not "no name": keep whatever title is stored.
@@ -322,8 +322,7 @@ async fn upsert_creator(state: &SharedState, user_id: &str) {
         }
     };
     let title = creator_title(profile_name.as_deref(), homeserver_name.as_deref(), user_id);
-    let origin = state.config().matrix.server_name.clone();
-    let entry = mm_db::catalog_db::creator_entry(&origin, user_id, &title);
+    let entry = mm_db::catalog_db::creator_entry(&cfg.matrix.server_name, user_id, &title);
     if let Err(e) =
         mm_db::catalog_db::upsert_entry_if_changed(crate::guards::catalogue_pool(state), &entry)
             .await
@@ -611,14 +610,14 @@ fn first_time(flag: &std::sync::atomic::AtomicBool) -> bool {
 /// unreadable body). Only `deactivated` is read; the answer also carries the account's
 /// contact details, so it is never logged.
 async fn deactivated_in_synapse(
-    state: &SharedState,
+    homeserver_url: &str,
     token: &str,
     user_id: &str,
 ) -> Result<bool, mm_core::error::MMError> {
     use mm_core::error::MMError;
     let url = format!(
         "{}/_synapse/admin/v2/users/{}",
-        state.config().matrix.homeserver_url.trim_end_matches('/'),
+        homeserver_url.trim_end_matches('/'),
         urlencoding::encode(user_id)
     );
     let resp = mm_core::http::shared()
@@ -701,18 +700,22 @@ async fn deactivation_candidates(
 /// `deactivate_user` moderation action does. Synapse's own suspend is not called: the
 /// account is deactivated already. A dry run asks and counts, and writes nothing.
 ///
-/// Fails open, never failing the reconcile: without an admin token the check is
-/// skipped (one `warn` per process, a `debug` per run after it); a failed lookup keeps that user (one `warn` with the count); a failed
-/// candidate read skips the check. Returns how many users were (or, in a dry run,
-/// would be) suspended.
+/// Fails open, never failing the reconcile:
+/// - without an admin token the check is skipped (one `warn` per process, then a
+///   `debug` per run);
+/// - a failed lookup keeps that user (one `warn` with the count);
+/// - a failed candidate read skips the check.
+///
+/// `cfg` is the run's one config snapshot. Returns how many users were (or, in a dry
+/// run, would be) suspended.
 async fn suspend_deactivated(
     state: &SharedState,
+    cfg: &mm_core::config::Config,
     scope: &ReconcileScope,
     filter: mm_db::catalog_db::RowFilter<'_>,
     dry_run: bool,
 ) -> u64 {
     use futures::StreamExt;
-    let cfg = state.config();
     let token = cfg.matrix.synapse_admin_token.as_str();
     if token.is_empty() {
         // Once per process: scoped reconciles run on every PATCH, unhide and unsuspend.
@@ -726,6 +729,7 @@ async fn suspend_deactivated(
         return 0;
     }
     let origin = cfg.matrix.server_name.as_str();
+    let homeserver_url = cfg.matrix.homeserver_url.as_str();
     let users = match deactivation_candidates(state, origin, scope, filter).await {
         Ok(users) => users,
         Err(e) => {
@@ -736,51 +740,21 @@ async fn suspend_deactivated(
     let lookups: Vec<(String, Result<bool, mm_core::error::MMError>)> =
         futures::stream::iter(users)
             .map(|user| async move {
-                let res = deactivated_in_synapse(state, token, &user).await;
+                let res = deactivated_in_synapse(homeserver_url, token, &user).await;
                 (user, res)
             })
             .buffer_unordered(DEACTIVATION_LOOKUP_CONCURRENCY)
             .collect()
             .await;
-
-    let pool = crate::guards::catalogue_pool(state);
-    let mut suspended = 0u64;
     let mut lookup_failures = 0u64;
+    let mut deactivated = Vec::new();
     for (user_id, res) in lookups {
         match res {
+            Ok(true) => deactivated.push(user_id),
             Ok(false) => {}
             Err(e) => {
                 lookup_failures += 1;
                 tracing::debug!(user_id, error = %e, "catalogue: deactivation lookup failed");
-            }
-            Ok(true) if dry_run => {
-                suspended += 1;
-                tracing::info!(
-                    user_id,
-                    "catalogue: user deactivated in Synapse would be suspended (dry run)"
-                );
-            }
-            Ok(true) => {
-                if let Err(e) = mm_db::moderation_db::set_user_suspended(
-                    &state.signup_pool,
-                    &user_id,
-                    true,
-                    "system",
-                    "deactivated in Synapse",
-                )
-                .await
-                {
-                    tracing::warn!(user_id, error = %e, "catalogue: suspending a user deactivated in Synapse failed");
-                    continue;
-                }
-                suspended += 1;
-                tracing::info!(
-                    user_id,
-                    "catalogue: user deactivated in Synapse suspended and removed from search"
-                );
-                if let Err(e) = mm_db::catalog_db::tombstone_host(pool, origin, &user_id).await {
-                    tracing::warn!(user_id, error = %e, "catalogue: deactivated user tombstone failed");
-                }
             }
         }
     }
@@ -789,6 +763,39 @@ async fn suspend_deactivated(
             lookup_failures,
             "catalogue: reconcile kept users whose Synapse deactivation lookup failed"
         );
+    }
+
+    let pool = crate::guards::catalogue_pool(state);
+    let mut suspended = 0u64;
+    for user_id in deactivated {
+        if dry_run {
+            suspended += 1;
+            tracing::info!(
+                user_id,
+                "catalogue: user deactivated in Synapse would be suspended (dry run)"
+            );
+            continue;
+        }
+        if let Err(e) = mm_db::moderation_db::set_user_suspended(
+            &state.signup_pool,
+            &user_id,
+            true,
+            "system",
+            "deactivated in Synapse",
+        )
+        .await
+        {
+            tracing::warn!(user_id, error = %e, "catalogue: suspending a user deactivated in Synapse failed");
+            continue;
+        }
+        suspended += 1;
+        tracing::info!(
+            user_id,
+            "catalogue: user deactivated in Synapse suspended and removed from search"
+        );
+        if let Err(e) = mm_db::catalog_db::tombstone_host(pool, origin, &user_id).await {
+            tracing::warn!(user_id, error = %e, "catalogue: deactivated user tombstone failed");
+        }
     }
     suspended
 }
@@ -870,7 +877,9 @@ pub async fn reconcile(
 ) -> Result<ReconcileReport, mm_core::error::MMError> {
     use mm_db::catalog_db::{self, RowFilter};
     let pool = crate::guards::catalogue_pool(state);
-    let origin = state.config().matrix.server_name.clone();
+    // One config snapshot for the run: the origin and every homeserver lookup read it.
+    let cfg = state.config();
+    let origin = cfg.matrix.server_name.clone();
     let mut report = ReconcileReport { dry_run, ..Default::default() };
 
     let filter = match &scope {
@@ -894,7 +903,8 @@ pub async fn reconcile(
     // would add their rows back: suspend them first. Fails open (see
     // `suspend_deactivated`). A full real run drops trending's cache at the end; a
     // scoped one does it here, as the moderation hook does after a suspension.
-    report.deactivated_suspended = suspend_deactivated(state, &scope, filter, dry_run).await;
+    report.deactivated_suspended =
+        suspend_deactivated(state, &cfg, &scope, filter, dry_run).await;
     if !dry_run
         && report.deactivated_suspended > 0
         && !matches!(scope, ReconcileScope::All)
@@ -947,7 +957,7 @@ pub async fn reconcile(
             let homeserver_name = if has_name {
                 None
             } else {
-                match display_name_from_homeserver(state, user_id).await {
+                match display_name_from_homeserver(&cfg.matrix.homeserver_url, user_id).await {
                     Ok(n) => n,
                     Err(_) => {
                         // Not "no name": keep the row (and its stored title) untouched.

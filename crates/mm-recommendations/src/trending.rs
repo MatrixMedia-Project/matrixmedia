@@ -4,6 +4,7 @@
 //! with exponential time decay. Results are cached in moka for 5 minutes.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -42,6 +43,8 @@ pub struct TrendingEngine {
     /// our own catalogue rows and channels from a peer's by it.
     local_origin: String,
     cache: Cache<String, Arc<Vec<TrendingStream>>>,
+    /// Bumped by every invalidation, so a computation that spans one can tell.
+    generation: AtomicU64,
 }
 
 impl TrendingEngine {
@@ -59,6 +62,7 @@ impl TrendingEngine {
             pg,
             local_origin,
             cache,
+            generation: AtomicU64::new(0),
         }
     }
 
@@ -184,22 +188,48 @@ impl TrendingEngine {
 
     /// Get cached trending streams. Recalculates if cache is empty or expired.
     pub async fn get_trending(&self, limit: usize) -> Vec<TrendingStream> {
+        self.cached_or_compute(limit, self.calculate_trending())
+            .await
+    }
+
+    /// The first `limit` of the cached list, or of `compute`'s when nothing is cached.
+    /// A list computed while an invalidation landed may predate what the
+    /// invalidation was for (an unlist, a moderation action): it is returned to this
+    /// caller but not cached, so the next read computes again.
+    async fn cached_or_compute(
+        &self,
+        limit: usize,
+        compute: impl std::future::Future<Output = Vec<TrendingStream>>,
+    ) -> Vec<TrendingStream> {
+        let mut uncached: Option<Arc<Vec<TrendingStream>>> = None;
         let cached = self
             .cache
-            .get_with("hourly".to_string(), async {
-                let results = self.calculate_trending().await;
-                Arc::new(results)
+            .optionally_get_with(CACHE_KEY.to_string(), async {
+                let generation = self.generation.load(Ordering::Acquire);
+                let list = Arc::new(compute.await);
+                if self.generation.load(Ordering::Acquire) == generation {
+                    Some(list)
+                } else {
+                    uncached = Some(list);
+                    None
+                }
             })
             .await;
-
-        cached.iter().take(limit).cloned().collect()
+        let list = cached.or(uncached).unwrap_or_default();
+        list.iter().take(limit).cloned().collect()
     }
 
-    /// Force-invalidate the cache (e.g. after a bulk signal import).
+    /// Force-invalidate the cache (e.g. after a bulk signal import, an unlist, a
+    /// moderation action). A computation already running when this lands does not
+    /// cache its list (see `cached_or_compute`).
     pub async fn invalidate_cache(&self) {
-        self.cache.invalidate("hourly").await;
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.cache.invalidate(CACHE_KEY).await;
     }
 }
+
+/// The cache's one key.
+const CACHE_KEY: &str = "hourly";
 
 /// The live-row rule for a local stream, as `AND …` conditions: discoverable and not
 /// E2EE (what `catalog_db::live_entry_for_stream` checks), its room a listed channel
@@ -312,6 +342,66 @@ mod tests {
         let decoded: TrendingStream = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded.stream_id, "s_abc123");
         assert!((decoded.trending_score - 85.5).abs() < f64::EPSILON);
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    fn stream(id: &str) -> TrendingStream {
+        TrendingStream {
+            stream_id: id.to_string(),
+            title: None,
+            host_user_id: String::new(),
+            viewer_count: 0,
+            trending_score: 0.0,
+            origin_server: None,
+        }
+    }
+
+    /// An engine whose pool never connects: these tests feed the list directly.
+    fn engine() -> TrendingEngine {
+        let pool = PgPool::connect_lazy("postgres://nobody@127.0.0.1:9/none").expect("lazy pool");
+        TrendingEngine::new(pool, "test.local".to_string())
+    }
+
+    fn ids(list: Vec<TrendingStream>) -> Vec<String> {
+        list.into_iter().map(|s| s.stream_id).collect()
+    }
+
+    #[tokio::test]
+    async fn a_list_computed_across_an_invalidation_is_returned_but_not_cached() {
+        let engine = engine();
+        let first = engine
+            .cached_or_compute(10, async {
+                // An unlist lands while the list is being computed.
+                engine.invalidate_cache().await;
+                vec![stream("stale")]
+            })
+            .await;
+        assert_eq!(ids(first), ["stale"], "this caller still gets its list");
+        let second = engine
+            .cached_or_compute(10, async { vec![stream("fresh")] })
+            .await;
+        assert_eq!(ids(second), ["fresh"], "the stale list was not cached");
+    }
+
+    #[tokio::test]
+    async fn an_undisturbed_list_is_cached() {
+        let engine = engine();
+        engine
+            .cached_or_compute(10, async { vec![stream("a")] })
+            .await;
+        let again = engine
+            .cached_or_compute(10, async { vec![stream("b")] })
+            .await;
+        assert_eq!(ids(again), ["a"], "served from the cache");
+        engine.invalidate_cache().await;
+        let after = engine
+            .cached_or_compute(10, async { vec![stream("c")] })
+            .await;
+        assert_eq!(ids(after), ["c"], "recomputed after an invalidation");
     }
 }
 

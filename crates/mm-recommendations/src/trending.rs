@@ -38,20 +38,28 @@ pub struct TrendingStream {
 /// where `time_decay_factor = 1 / (1 + hours_since_start)`.
 pub struct TrendingEngine {
     pg: PgPool,
+    /// This server's name (`config.matrix.server_name`): the visibility gates tell
+    /// our own catalogue rows and channels from a peer's by it.
+    local_origin: String,
     cache: Cache<String, Arc<Vec<TrendingStream>>>,
 }
 
 impl TrendingEngine {
-    /// Create a new trending engine backed by the given PgPool.
+    /// Create a new trending engine backed by the given PgPool. `local_origin` is
+    /// this server's name (`config.matrix.server_name`).
     ///
     /// Cache entries expire after 5 minutes and the cache holds at most
     /// 100 entries (one per period).
-    pub fn new(pg: PgPool) -> Self {
+    pub fn new(pg: PgPool, local_origin: String) -> Self {
         let cache = Cache::builder()
             .max_capacity(100)
             .time_to_live(Duration::from_secs(300))
             .build();
-        Self { pg, cache }
+        Self {
+            pg,
+            local_origin,
+            cache,
+        }
     }
 
     /// Calculate trending scores from raw interaction data.
@@ -65,9 +73,12 @@ impl TrendingEngine {
         // followed by a per-row `SELECT ... FROM mm_streams WHERE id = $1` — 100 extra
         // round-trips per calculation, on an endpoint that is UNAUTHENTICATED.
         //
-        // LEFT JOIN, not INNER: an interaction whose stream row has since been deleted
-        // must still score (the old code produced an empty-metadata entry for it), and an
-        // INNER JOIN would silently drop it and change what "trending" means.
+        // INNER JOIN, and only streams that pass the live-row rule: discoverable and not
+        // E2EE (what `catalog_db::live_entry_for_stream` checks), in a room that is a
+        // listed channel (its local `kind=room` row exists), host not suspended. Anyone
+        // can read trending, so an interaction must never surface a stream that could
+        // not be catalogued. An interaction whose stream row is gone cannot be
+        // checked, so it is dropped (fail closed) instead of scoring with no metadata.
         let rows = sqlx::query_as::<_, InteractionAggregate>(
             "SELECT i.stream_id,
                     COUNT(*) AS interaction_count,
@@ -76,13 +87,21 @@ impl TrendingEngine {
                     s.host_user_id,
                     s.participant_count
              FROM mm_user_interactions i
-             LEFT JOIN mm_streams s ON s.id = i.stream_id
+             JOIN mm_streams s ON s.id = i.stream_id
+             JOIN mm_rooms m ON m.id = s.room_id
              WHERE i.created_at > $1
+               AND s.discoverable AND NOT s.e2ee_enabled
+               AND EXISTS (SELECT 1 FROM mm_public_catalogue ch
+                           WHERE ch.origin_server = $2 AND ch.kind = 'room'
+                             AND ch.resource_id = m.matrix_room_id)
+               AND NOT EXISTS (SELECT 1 FROM mm_user_moderation u
+                               WHERE u.user_id = s.host_user_id AND u.suspended)
              GROUP BY i.stream_id, s.title, s.host_user_id, s.participant_count
              ORDER BY interaction_count DESC
              LIMIT 100",
         )
         .bind(one_hour_ago)
+        .bind(&self.local_origin)
         .fetch_all(&self.pg)
         .await
         .unwrap_or_default();
@@ -102,10 +121,8 @@ impl TrendingEngine {
             results.push(TrendingStream {
                 stream_id: row.stream_id.clone(),
                 title: row.title.clone(),
-                // NULL when the LEFT JOIN found no stream row — same empty-metadata
-                // entry the per-row lookup produced on a miss.
-                host_user_id: row.host_user_id.clone().unwrap_or_default(),
-                viewer_count: row.participant_count.unwrap_or(0),
+                host_user_id: row.host_user_id.clone(),
+                viewer_count: row.participant_count,
                 trending_score: score,
                 origin_server: None,
             });
@@ -117,15 +134,19 @@ impl TrendingEngine {
         // candidate, even with zero interactions in the window —
         // otherwise a quiet server's live streams are invisible
         // everywhere. They sort below interacted streams (score 0).
+        // Only rows that pass the same visibility gates as search.
+        let catalogue_live_sql = format!(
+            "SELECT c.resource_id, c.title, c.host_user_id, c.viewer_count, c.origin_server
+             FROM mm_public_catalogue c
+             WHERE c.kind = 'live' AND c.status = 'live'{gate}",
+            gate = mm_db::catalog_db::visibility_gate_sql("c", "$1"),
+        );
         let catalogue_live: Vec<(String, Option<String>, Option<String>, i32, String)> =
-            sqlx::query_as(
-                "SELECT resource_id, title, host_user_id, viewer_count, origin_server
-                 FROM mm_public_catalogue
-                 WHERE kind = 'live' AND status = 'live'",
-            )
-            .fetch_all(&self.pg)
-            .await
-            .unwrap_or_default();
+            sqlx::query_as(&catalogue_live_sql)
+                .bind(&self.local_origin)
+                .fetch_all(&self.pg)
+                .await
+                .unwrap_or_default();
         {
             let seen: std::collections::HashSet<String> =
                 results.iter().map(|r| r.stream_id.clone()).collect();
@@ -184,18 +205,16 @@ impl TrendingEngine {
     }
 }
 
-/// Internal row from the aggregate+metadata query.
-///
-/// The metadata columns are `Option` because the join is a LEFT JOIN: an interaction can
-/// outlive the stream row it points at.
+/// Internal row from the aggregate+metadata query (an inner join: every row has its
+/// stream).
 #[derive(Debug, sqlx::FromRow)]
 struct InteractionAggregate {
     stream_id: String,
     interaction_count: i64,
     last_interaction_at: chrono::DateTime<Utc>,
     title: Option<String>,
-    host_user_id: Option<String>,
-    participant_count: Option<i32>,
+    host_user_id: String,
+    participant_count: i32,
 }
 
 /// Order two streams by score, highest first.

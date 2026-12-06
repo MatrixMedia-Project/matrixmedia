@@ -3716,6 +3716,46 @@ async fn reconcile_keeps_a_user_synapse_reports_active() {
     drop_tagged(pool, &f.tag).await;
 }
 
+/// A failing Synapse stops the check after 3 consecutive failed lookups: the users left
+/// are not asked about (a hung Synapse would otherwise hold a run for N/8 × 5 s), they
+/// keep their rows, and the reconcile succeeds.
+#[tokio::test]
+async fn lookups_stop_after_three_consecutive_failures() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let pool = &server.pool;
+    let origin = Config::default().matrix.server_name.clone();
+    let f = deactivation_fixture(&server, "").await;
+    let mut users = vec![f.host.clone()];
+    for i in 0..19 {
+        let user = format!("@dzb{i}_{}:", f.tag);
+        let stream = format!("dzbs{i}_{}", f.tag);
+        insert_stream(pool, &stream, f.room_pk, &user, "ended", true, false).await;
+        users.push(user);
+    }
+    for user in &users {
+        server.stub.answer_get(
+            &synapse_user_path(user),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({ "errcode": "M_UNKNOWN", "error": "stub failure" }),
+        );
+    }
+    let total = |server: &Server| users.iter().map(|u| synapse_lookups(server, u)).sum::<usize>();
+    let before = total(&server);
+
+    let report = reconcile_all(&server, false).await;
+    let asked = total(&server) - before;
+    // 8 lookups start at once, and each of the first two results lets one more start.
+    assert!((3..=10).contains(&asked), "{asked} of {} users asked about", users.len());
+    assert_eq!(report.deactivated_suspended, 0);
+    for user in &users {
+        assert_eq!(moderation_row(pool, user).await, None, "nothing suspended: {user}");
+    }
+    assert!(creator_ids(pool).await.contains(&f.host), "creator row kept");
+    assert!(local_vods(pool, &origin, &f.tag).await.contains(&f.rec), "vod row kept");
+    drop_tagged(pool, &f.tag).await;
+}
+
 /// Without a Synapse admin token (self-hosters) the check is skipped: no lookup is made
 /// and the rows stay.
 #[tokio::test]

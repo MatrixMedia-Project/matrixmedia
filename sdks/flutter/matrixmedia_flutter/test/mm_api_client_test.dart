@@ -1,7 +1,11 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'dart:convert';
+
 import 'package:matrixmedia_flutter/src/mm_api_client.dart';
+import 'package:matrixmedia_flutter/src/mm_error.dart';
+import 'package:matrixmedia_flutter/src/mm_types.dart';
 
 void main() {
   MMApiClient apiWith(void Function(http.Request) onRequest) {
@@ -192,5 +196,140 @@ void main() {
         );
       },
     );
+  });
+
+  group('discoverSearch', () {
+    test('encodes spaces, @ and : in the query string', () async {
+      late http.Request seen;
+      final api = apiWith((r) => seen = r);
+      await api.discoverSearch(
+        q: '@alice:example.org live music',
+        type: 'live',
+        category: 'gaming',
+        limit: 20,
+        cursor: 40,
+      );
+      expect(seen.method, 'GET');
+      expect(seen.url.path, '/_mm/client/v1/discover/search');
+      expect(seen.url.queryParameters, {
+        'q': '@alice:example.org live music',
+        'type': 'live',
+        'category': 'gaming',
+        'limit': '20',
+        'cursor': '40',
+      });
+      final raw = seen.url.query;
+      expect(raw, contains('%40alice%3Aexample.org'));
+      expect(raw, isNot(contains(' ')));
+      expect(raw, isNot(contains('@')));
+      expect(seen.headers['Authorization'], 'Bearer mm-token');
+    });
+
+    test('omits optional parameters and sends an empty q', () async {
+      late http.Request seen;
+      final api = apiWith((r) => seen = r);
+      await api.discoverSearch(type: 'live');
+      expect(seen.url.queryParameters, {'q': '', 'type': 'live'});
+    });
+
+    test('429 surfaces as MMException with httpStatus 429', () async {
+      var calls = 0;
+      final client = MockClient((request) async {
+        calls++;
+        return http.Response(
+          '{"error":"MM_RATE_LIMITED","message":"slow down"}',
+          429,
+        );
+      });
+      final api = MMApiClient(baseUrl: 'https://mm.example', httpClient: client)
+        ..setToken('mm-token', 'refresh-token');
+      await expectLater(
+        api.discoverSearch(q: 'abc'),
+        throwsA(
+          isA<MMException>().having((e) => e.httpStatus, 'httpStatus', 429),
+        ),
+      );
+      expect(calls, 1, reason: 'no automatic retry');
+    });
+
+    test('keeps the query when retrying after a token refresh', () async {
+      final urls = <Uri>[];
+      var searchCalls = 0;
+      final client = MockClient((request) async {
+        urls.add(request.url);
+        if (request.url.path.endsWith('/auth/refresh')) {
+          return http.Response(
+            '{"mm_token":"m2","refresh_token":"r2","user_id":"@a:example","expires_in":900}',
+            200,
+          );
+        }
+        searchCalls++;
+        if (searchCalls == 1) {
+          return http.Response(
+            '{"error":"MM_TOKEN_EXPIRED","message":"invalid token: ExpiredSignature"}',
+            403,
+          );
+        }
+        return http.Response('{"results":[],"next_cursor":null}', 200);
+      });
+      final api = MMApiClient(baseUrl: 'https://mm.example', httpClient: client)
+        ..setToken('mm-token', 'refresh-token');
+      final res = await api.discoverSearch(q: 'a b');
+      expect(res['results'], isEmpty);
+      expect(urls.last.queryParameters['q'], 'a b');
+    });
+  });
+
+  group('createStream body', () {
+    Future<Map<String, dynamic>> bodyOf(
+      Future<void> Function(MMApiClient api) call,
+    ) async {
+      late Map<String, dynamic> body;
+      final client = MockClient((request) async {
+        expect(request.url.path, '/_mm/client/v1/streams');
+        body = jsonDecode(request.body) as Map<String, dynamic>;
+        return http.Response('{"stream_id":"s1","room_id":"!r:x"}', 200);
+      });
+      final api = MMApiClient(baseUrl: 'https://mm.example', httpClient: client)
+        ..setToken('mm-token', 'refresh-token');
+      await call(api);
+      return body;
+    }
+
+    test('sends category_id, tags, language and discoverable', () async {
+      final body = await bodyOf((api) async {
+        await api.createStream(
+          roomId: '!r:x',
+          title: 'T',
+          categoryId: '11111111-2222-3333-4444-555555555555',
+          tags: ['music', 'live'],
+          language: 'en',
+          discoverable: false,
+        );
+      });
+      expect(body['category_id'], '11111111-2222-3333-4444-555555555555');
+      expect(body['tags'], ['music', 'live']);
+      expect(body['language'], 'en');
+      expect(body['discoverable'], false);
+    });
+
+    test(
+      'omits null category and language, always sends discoverable',
+      () async {
+        final body = await bodyOf((api) => api.createStream(roomId: '!r:x'));
+        expect(body.containsKey('category_id'), isFalse);
+        expect(body.containsKey('language'), isFalse);
+        expect(body['tags'], isEmpty);
+        expect(body['discoverable'], true);
+      },
+    );
+
+    test('MMStreamConfig defaults', () {
+      const c = MMStreamConfig();
+      expect(c.categoryId, isNull);
+      expect(c.tags, isEmpty);
+      expect(c.language, isNull);
+      expect(c.discoverable, isTrue);
+    });
   });
 }

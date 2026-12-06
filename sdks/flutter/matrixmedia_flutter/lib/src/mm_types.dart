@@ -549,12 +549,28 @@ class MMStreamConfig {
   /// If `null`, nothing is sent and the creator default applies.
   final String? captionsOptIn;
 
+  /// Category id (UUID from `discoverCategories`); omitted when null.
+  final String? categoryId;
+
+  /// Search tags (normalised by the caller: up to 5, lowercase, 1-24 chars).
+  final List<String> tags;
+
+  /// Language code (en, es, ...); omitted when null.
+  final String? language;
+
+  /// Whether the stream is listed in search. Always sent.
+  final bool discoverable;
+
   const MMStreamConfig({
     this.mediaType = MMMediaType.audio,
     this.title,
     this.e2ee = false,
     this.minTier,
     this.captionsOptIn,
+    this.categoryId,
+    this.tags = const [],
+    this.language,
+    this.discoverable = true,
   });
 }
 

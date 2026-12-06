@@ -96,10 +96,16 @@ class MMApiClient {
     String path, {
     Map<String, dynamic>? body,
     Map<String, String>? extraHeaders,
+    Map<String, String>? queryParameters,
     String apiPrefix = '/_mm/client/v1',
     bool isRetry = false,
   }) async {
-    final uri = Uri.parse('$baseUrl$apiPrefix$path');
+    var uri = Uri.parse('$baseUrl$apiPrefix$path');
+    if (queryParameters != null && queryParameters.isNotEmpty) {
+      uri = uri.replace(
+        queryParameters: {...uri.queryParameters, ...queryParameters},
+      );
+    }
     await _waitForClientHeader();
     final headers = {..._headersFor(uri), ...?extraHeaders};
 
@@ -166,6 +172,7 @@ class MMApiClient {
         path,
         body: body,
         extraHeaders: extraHeaders,
+        queryParameters: queryParameters,
         apiPrefix: apiPrefix,
         isRetry: true,
       );
@@ -247,6 +254,10 @@ class MMApiClient {
     String? title,
     bool e2ee = false,
     int? minTier,
+    String? categoryId,
+    List<String>? tags,
+    String? language,
+    bool discoverable = true,
   }) async {
     final data = await _request(
       'POST',
@@ -257,6 +268,10 @@ class MMApiClient {
         if (title != null) 'title': title,
         'e2ee': e2ee,
         if (minTier != null) 'min_tier': minTier,
+        if (categoryId != null) 'category_id': categoryId,
+        'tags': tags ?? const <String>[],
+        if (language != null) 'language': language,
+        'discoverable': discoverable,
       },
     );
     return MMStreamInfo.fromJson(data);
@@ -647,6 +662,31 @@ class MMApiClient {
   /// Get categories.
   Future<Map<String, dynamic>> discoverCategories() async {
     return _request('GET', '/discover/categories');
+  }
+
+  /// Search streams, recordings, channels, creators and categories.
+  /// Returns `{results: [...], next_cursor}`; pass `next_cursor` back as
+  /// [cursor]. Empty [q] with `type: 'live'` browses live now; empty [q]
+  /// with [category] browses that category. A 429 surfaces as an
+  /// [MMException] with `httpStatus == 429` (never retried here).
+  Future<Map<String, dynamic>> discoverSearch({
+    String q = '',
+    String? type,
+    String? category,
+    int? limit,
+    int? cursor,
+  }) async {
+    return _request(
+      'GET',
+      '/discover/search',
+      queryParameters: {
+        'q': q,
+        if (type != null) 'type': type,
+        if (category != null) 'category': category,
+        if (limit != null) 'limit': '$limit',
+        if (cursor != null) 'cursor': '$cursor',
+      },
+    );
   }
 
   /// Get creators list.

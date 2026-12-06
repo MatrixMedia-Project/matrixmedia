@@ -99,6 +99,10 @@ class MMClient extends ChangeNotifier {
       title: config.title,
       e2ee: config.e2ee,
       minTier: config.minTier,
+      categoryId: config.categoryId,
+      tags: config.tags,
+      language: config.language,
+      discoverable: config.discoverable,
     );
 
     // Create MMStream

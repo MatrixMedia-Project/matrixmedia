@@ -83,6 +83,9 @@ pub struct EndContext<'a> {
     /// The public catalogue's pool (`signup_pool`): present with payments off too.
     /// `None` only where a test builds the context by hand.
     pub catalogue_pool: Option<&'a sqlx::PgPool>,
+    /// Trending's engine, whose cache the end drops with the live row. `None` with
+    /// payments off (no engine) and where a test builds the context by hand.
+    pub trending: Option<&'a mm_recommendations::trending::TrendingEngine>,
     /// `server.public_url` ("" when unset), for the recording.available thumbnail hint.
     pub public_url: &'a str,
     /// Time limit of each mm-switch call in the end path ([`END_SWITCH_CALL_TIMEOUT`]).
@@ -106,6 +109,7 @@ impl<'a> EndContext<'a> {
             switch: state.origin_switch_ref(),
             pg_pool: state.pg_pool.as_ref(),
             catalogue_pool: Some(crate::guards::catalogue_pool(state)),
+            trending: state.trending_engine.as_deref(),
             public_url: cfg.server.public_url.as_deref().unwrap_or(""),
             switch_call_timeout: END_SWITCH_CALL_TIMEOUT,
         }
@@ -364,7 +368,8 @@ pub async fn end_and_finalise_stream_with_reason(
         announce_ready_recordings(ctx, pool, stream, &room.matrix_room_id, duration_ms).await;
     }
 
-    // Public catalogue (V070, C1): the live entry dies with the stream.
+    // Public catalogue (V070, C1): the live entry dies with the stream, and trending's
+    // cached list with it.
     if let Some(pool) = ctx.catalogue_pool
         && let Err(e) = mm_db::catalog_db::tombstone(
             pool,
@@ -376,6 +381,7 @@ pub async fn end_and_finalise_stream_with_reason(
     {
         tracing::warn!(stream_id = %stream.id, error = %e, "catalogue live tombstone failed");
     }
+    crate::catalogue::invalidate_trending(ctx.trending).await;
 
     Ok(EndOutcome { ended_now: true, marker_written: terminal.is_some(), withheld_recordings })
 }

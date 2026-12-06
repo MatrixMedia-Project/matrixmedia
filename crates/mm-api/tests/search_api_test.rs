@@ -2479,3 +2479,97 @@ async fn unlisting_an_ended_stream_removes_its_recordings() {
     );
     reconcile_cleanup(&server, &f).await;
 }
+
+/// Stream ids the server's shared trending engine serves (its 5-minute cache
+/// included), among those containing `tag`.
+async fn served_trending(server: &Server, tag: &str) -> std::collections::HashSet<String> {
+    let engine = server
+        .state
+        .trending_engine
+        .clone()
+        .expect("the harness holds an engine");
+    let ids = engine
+        .get_trending(10_000)
+        .await
+        .into_iter()
+        .map(|t| t.stream_id)
+        .collect();
+    tagged(ids, tag)
+}
+
+/// Trending drops an unlisted stream at once, although the read just before the PATCH
+/// filled the cache with it.
+#[tokio::test]
+async fn trending_drops_an_unlisted_stream_at_once() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let f = live_fixture(&server).await;
+    assert!(
+        served_trending(&server, &f.tag).await.contains(&f.stream),
+        "listed: it trends"
+    );
+
+    patch_stream(
+        &server,
+        &f.stream,
+        &f.host,
+        serde_json::json!({ "discoverable": false }),
+    )
+    .await;
+    assert!(
+        !served_trending(&server, &f.tag).await.contains(&f.stream),
+        "unlisted: gone now, not when the cache expires"
+    );
+    drop_tagged(&server.pool, &f.tag).await;
+}
+
+/// A moderation action reaches trending at once: a suspended host's stream drops out.
+#[tokio::test]
+async fn trending_drops_a_suspended_hosts_stream_at_once() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let f = live_fixture(&server).await;
+    assert!(
+        served_trending(&server, &f.tag).await.contains(&f.stream),
+        "it trends"
+    );
+
+    set_suspended(&server.pool, &f.host, true).await;
+    mm_api::catalogue::on_moderation(&server.state, "suspend_user", &f.host).await;
+    assert!(
+        !served_trending(&server, &f.tag).await.contains(&f.stream),
+        "suspended: gone now"
+    );
+    drop_tagged(&server.pool, &f.tag).await;
+}
+
+/// The stream-end path reaches trending at once (`POST /streams/{id}/end` as the host).
+#[tokio::test]
+async fn trending_drops_an_ended_stream_at_once() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let f = live_fixture(&server).await;
+    assert!(
+        served_trending(&server, &f.tag).await.contains(&f.stream),
+        "it trends"
+    );
+
+    let (status, body) = send_json(
+        &server,
+        reqwest::Method::POST,
+        &format!("/streams/{}/end", f.stream),
+        &f.host,
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        !live_ids(&server.pool, &f.tag).await.contains(&f.stream),
+        "the end removed the row"
+    );
+    assert!(
+        !served_trending(&server, &f.tag).await.contains(&f.stream),
+        "ended: gone now"
+    );
+    drop_tagged(&server.pool, &f.tag).await;
+}

@@ -21,23 +21,39 @@ pub async fn category_slug(state: &SharedState, category_id: uuid::Uuid) -> Opti
     }
 }
 
-/// Title for a creator row: the first non-empty trimmed name (profile, then
-/// homeserver), else the MXID localpart (`@ana:x` -> `ana`).
+/// The MXID localpart (`@ana:x` -> `ana`).
+fn localpart(user_id: &str) -> &str {
+    let rest = user_id.strip_prefix('@').unwrap_or(user_id);
+    rest.split(':').next().unwrap_or(rest)
+}
+
+/// The creator profile name, unless it is blank or only repeats the user's own id.
+/// Onboarding stores the MXID (client-sent on the Stripe path) or the localpart
+/// (the Lightning path default) when the user gave no name; such a placeholder must
+/// not hide the homeserver display name the user did choose. Dropping it costs
+/// nothing when there is no homeserver name: the title falls back to the localpart.
+fn usable_profile_name<'a>(profile_name: Option<&'a str>, user_id: &str) -> Option<&'a str> {
+    profile_name.filter(|n| {
+        let n = n.trim();
+        !n.is_empty() && n != user_id && n != localpart(user_id)
+    })
+}
+
+/// Title for a creator row: the profile name if usable (see
+/// [`usable_profile_name`]), else the non-empty trimmed homeserver name, else the
+/// MXID localpart (`@ana:x` -> `ana`).
 pub fn creator_title(
     profile_name: Option<&str>,
     homeserver_name: Option<&str>,
     user_id: &str,
 ) -> String {
-    [profile_name, homeserver_name]
+    [usable_profile_name(profile_name, user_id), homeserver_name]
         .into_iter()
         .flatten()
         .map(str::trim)
         .find(|n| !n.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            let rest = user_id.strip_prefix('@').unwrap_or(user_id);
-            rest.split(':').next().unwrap_or(rest).to_string()
-        })
+        .unwrap_or_else(|| localpart(user_id))
+        .to_string()
 }
 
 /// The user's homeserver display name. `Err` = the lookup failed (request error,
@@ -167,7 +183,7 @@ async fn upsert_creator(state: &SharedState, user_id: &str) {
             None
         }
     };
-    let has_profile_name = profile_name.as_deref().is_some_and(|n| !n.trim().is_empty());
+    let has_profile_name = usable_profile_name(profile_name.as_deref(), user_id).is_some();
     let homeserver_name = if has_profile_name {
         None
     } else {
@@ -573,7 +589,7 @@ pub async fn reconcile(
             if dry_run {
                 continue;
             }
-            let has_name = profile_name.as_deref().is_some_and(|n| !n.trim().is_empty());
+            let has_name = usable_profile_name(profile_name.as_deref(), user_id).is_some();
             let homeserver_name = if has_name {
                 None
             } else {
@@ -735,5 +751,28 @@ mod tests {
         assert_eq!(creator_title(None, Some(" A "), "@ana:x"), "A");
         assert_eq!(creator_title(Some(""), None, "@ana:x"), "ana");
         assert_eq!(creator_title(Some("  "), Some(""), "@ana:x"), "ana");
+    }
+
+    #[test]
+    fn creator_title_skips_a_profile_name_that_only_repeats_the_user_id() {
+        // Onboarding stored the MXID (Stripe path, client-sent) or the localpart
+        // (Lightning path default) as the profile name: the homeserver name wins.
+        assert_eq!(creator_title(Some("@kai:x"), Some("Kai"), "@kai:x"), "Kai");
+        assert_eq!(creator_title(Some(" kai "), Some("Kai"), "@kai:x"), "Kai");
+        // No homeserver name: the localpart, never the MXID.
+        assert_eq!(creator_title(Some("@kai:x"), None, "@kai:x"), "kai");
+        assert_eq!(creator_title(Some("@kai:x"), Some(" "), "@kai:x"), "kai");
+        // A chosen name stays, even one that differs from the localpart only in case.
+        assert_eq!(creator_title(Some("Kai"), Some("Other"), "@kai:x"), "Kai");
+        assert_eq!(creator_title(Some("kai fan"), Some("Kai"), "@kai:x"), "kai fan");
+    }
+
+    #[test]
+    fn usable_profile_name_filters_placeholders() {
+        assert_eq!(usable_profile_name(Some("@kai:x"), "@kai:x"), None);
+        assert_eq!(usable_profile_name(Some("kai"), "@kai:x"), None);
+        assert_eq!(usable_profile_name(Some("  "), "@kai:x"), None);
+        assert_eq!(usable_profile_name(None, "@kai:x"), None);
+        assert_eq!(usable_profile_name(Some(" Kai "), "@kai:x"), Some(" Kai "));
     }
 }

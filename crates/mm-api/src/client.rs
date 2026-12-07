@@ -1219,7 +1219,7 @@ pub async fn publish_stream_started_with(
     request_body = CreateStreamRequest,
     responses(
         (status = 201, description = "Stream created", body = CreateStreamResponse),
-        (status = 400, description = "`room_id` is not a Matrix room id (MM_INVALID_REQUEST)", body = ErrorResponse),
+        (status = 400, description = "MM_INVALID_REQUEST: `room_id` is not a Matrix room id, or `content_rating` is not \"general\" or \"mature\". Nothing is created", body = ErrorResponse),
         (status = 401, description = "Missing/invalid MM JWT; or MM_FORBIDDEN: the caller has not joined the room, or membership could not be checked (fails closed)", body = ErrorResponse),
         (status = 403, description = "Caller lacks streaming permission or is suspended", body = ErrorResponse),
         (status = 402, description = "The account balance is below zero (MM_BALANCE_TOO_LOW)", body = ErrorResponse),
@@ -1239,6 +1239,19 @@ async fn create_stream(
         .unwrap_or(false)
     {
         return Err(MMError::api(ErrorCode::Forbidden, "account suspended").into());
+    }
+    // Validated before anything is created (SEARCH-19): a refusal after
+    // create_stream_record would leave an active stream with no marker, and the
+    // room would answer 409 to every start until it was ended.
+    if !matches!(
+        body.content_rating.as_deref(),
+        None | Some("general") | Some("mature")
+    ) {
+        return Err(MMError::api(
+            ErrorCode::InvalidRequest,
+            "content_rating must be \"general\" or \"mature\"",
+        )
+        .into());
     }
 
     let cfg = state.config();
@@ -1266,17 +1279,7 @@ async fn create_stream(
     // creator's defaults. Applied before the marker publish below so the
     // marker and the row agree from the first publish.
     {
-        let rating_ok = matches!(
-            body.content_rating.as_deref(),
-            None | Some("general") | Some("mature")
-        );
-        if !rating_ok {
-            return Err(MMError::api(
-                ErrorCode::InvalidRequest,
-                "content_rating must be \"general\" or \"mature\"",
-            )
-            .into());
-        }
+        // `body.content_rating` was validated before the stream was created.
         let mut default_category: Option<uuid::Uuid> = None;
         let mut default_language: Option<String> = None;
         let mut default_rating: Option<String> = None;

@@ -2395,6 +2395,62 @@ async fn going_live_needs_a_joined_room() {
     assert_eq!(rooms_like(pool.clone(), tag.clone()).await, 0, "cleanup left rows behind");
 }
 
+/// SEARCH-19: an invalid `content_rating` is refused before anything is created. Before,
+/// the 400 came after the stream row, the SFU room and the host participant existed, so
+/// the room answered 409 to every later start until that orphan was ended.
+#[tokio::test]
+async fn an_invalid_rating_creates_nothing_and_does_not_block_the_room() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let pool = &server.pool;
+    let tag = Uuid::new_v4().simple().to_string();
+    let host = format!("@rating_{tag}:s");
+    let room = format!("!rating_{tag}:test");
+    server.stub.answer_get(
+        &format!("/users/{host}/joined_rooms"),
+        StatusCode::OK,
+        serde_json::json!({ "joined_rooms": [room.clone()] }),
+    );
+    let go_live = |rating: &str| {
+        serde_json::json!({ "room_id": room, "media_type": "video", "title": "S19", "content_rating": rating })
+    };
+
+    let (status, body) =
+        send_json(&server, reqwest::Method::POST, "/streams", &host, go_live("adult")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "MM_INVALID_REQUEST", "{body}");
+    let (rooms, streams): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM mm_rooms WHERE matrix_room_id = $1),
+                (SELECT count(*) FROM mm_streams WHERE host_user_id = $2)",
+    )
+    .bind(&room)
+    .bind(&host)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!((rooms, streams), (0, 0), "a refused rating stores nothing");
+
+    // The room is not blocked: a valid start goes through (it would be 409 before).
+    let (status, body) =
+        send_json(&server, reqwest::Method::POST, "/streams", &host, go_live("mature")).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let in_rooms = "(SELECT s.id FROM mm_streams s JOIN mm_rooms m ON m.id = s.room_id
+                     WHERE m.matrix_room_id LIKE $1)";
+    for q in [
+        format!("DELETE FROM mm_participants WHERE stream_id IN {in_rooms}"),
+        format!("DELETE FROM mm_public_catalogue WHERE resource_id IN {in_rooms}"),
+        format!("DELETE FROM mm_streams WHERE id IN {in_rooms}"),
+        "DELETE FROM mm_rooms WHERE matrix_room_id LIKE $1".to_string(),
+    ] {
+        sqlx::query(&q)
+            .bind(format!("%{tag}%"))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+}
+
 /// SEARCH-18, fail-closed without an admin token: the start is refused with a message that
 /// names the missing setting (not "join the room"), nothing is stored, and no Synapse call
 /// is made at all.

@@ -2401,6 +2401,108 @@ async fn patch_unlist_removes_live_row_and_relist_restores() {
     drop_tagged(pool, &f.tag).await;
 }
 
+/// Relisting is the host's call (owner ruling 2026-12-06): a room manager (PL 50) may unlist
+/// a stream and edit it, but `discoverable: true` on an unlisted stream is refused with
+/// nothing stored. Resending the stored value either way (apps send their whole form) is
+/// accepted, and the host can always relist.
+#[tokio::test]
+async fn room_manager_can_unlist_but_only_the_host_relists() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let pool = &server.pool;
+    let f = live_fixture(&server).await;
+    let manager = format!("@manager_{}:s", f.tag);
+    server.stub.answer_get(
+        "/state/m.room.power_levels/",
+        StatusCode::OK,
+        serde_json::json!({ "users": { manager.clone(): 50 } }),
+    );
+    // The manager check reads the create event too (room v12 creators); a v10 room has
+    // no privileged creators, so only the power levels above count.
+    server.stub.answer_get(
+        "/state/m.room.create/",
+        StatusCode::OK,
+        serde_json::json!({
+            "type": "m.room.create",
+            "sender": "@creator:s",
+            "content": { "room_version": "10" },
+        }),
+    );
+
+    // A manager resending the stored `true` with an edit: accepted, still listed.
+    let title = format!("Manager edit {}", f.tag);
+    patch_stream(
+        &server,
+        &f.stream,
+        &manager,
+        serde_json::json!({ "title": title, "discoverable": true }),
+    )
+    .await;
+    assert!(stream_discoverable(pool, &f.stream).await, "still listed");
+
+    // A manager unlists.
+    patch_stream(
+        &server,
+        &f.stream,
+        &manager,
+        serde_json::json!({ "discoverable": false }),
+    )
+    .await;
+    assert!(!stream_discoverable(pool, &f.stream).await, "unlisted");
+    assert!(
+        !live_ids(pool, &f.tag).await.contains(&f.stream),
+        "unlist removes the live row"
+    );
+
+    // A manager may not relist; the title in the same PATCH is not stored either.
+    let (status, body) = send_json(
+        &server,
+        reqwest::Method::PATCH,
+        &format!("/streams/{}", f.stream),
+        &manager,
+        serde_json::json!({ "title": "should not stick", "discoverable": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"], "MM_FORBIDDEN", "{body}");
+    assert!(!stream_discoverable(pool, &f.stream).await, "still unlisted");
+    assert!(
+        !live_ids(pool, &f.tag).await.contains(&f.stream),
+        "no live row"
+    );
+    let stored_title: Option<String> =
+        sqlx::query_scalar("SELECT title FROM mm_streams WHERE id = $1")
+            .bind(&f.stream)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(stored_title.as_deref(), Some(title.as_str()), "refused edit stored nothing");
+
+    // Resending the stored `false` is accepted.
+    patch_stream(
+        &server,
+        &f.stream,
+        &manager,
+        serde_json::json!({ "discoverable": false }),
+    )
+    .await;
+
+    // The host relists.
+    patch_stream(
+        &server,
+        &f.stream,
+        &f.host,
+        serde_json::json!({ "discoverable": true }),
+    )
+    .await;
+    assert!(stream_discoverable(pool, &f.stream).await, "relisted by the host");
+    assert!(
+        live_ids(pool, &f.tag).await.contains(&f.stream),
+        "relist restores the live row"
+    );
+    drop_tagged(pool, &f.tag).await;
+}
+
 /// Every successful PATCH refreshes the live row: title, category, tags, language, rating.
 #[tokio::test]
 async fn patch_title_updates_live_row() {

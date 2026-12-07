@@ -115,9 +115,11 @@ struct ResolveIngestResponse {
 
 /// `POST /_mm/internal/v1/ingest/resolve` — the pinned contract the WHIP
 /// agent builds against (see the stream-key implementation plan, §3.4).
-/// Unknown, rotated-away and revoked keys are indistinguishable (404);
-/// a valid key whose creator is suspended is 403. Never returns the key
-/// or its hash, and never logs the presented key.
+/// Unknown, rotated-away and revoked keys are indistinguishable (404).
+/// `MM_FORBIDDEN` (401 on the wire) means: the creator is suspended, or a
+/// new broadcast may not start because the creator has not joined the key's
+/// default room or membership could not be checked (SEARCH-18; mm-core logs
+/// which). Never returns the key or its hash, and never logs the presented key.
 ///
 /// A successful resolve also ensures a live broadcast exists for the
 /// creator (stream-ensure): their live stream in the default room is

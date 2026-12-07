@@ -2234,6 +2234,12 @@ async fn create_stream_stores_discoverable_false() {
     let pool = &server.pool;
     let tag = Uuid::new_v4().simple().to_string();
     let host = format!("@creator_{tag}:s");
+    // Going live needs a joined room (SEARCH-18).
+    server.stub.answer_get(
+        &format!("/users/{host}/joined_rooms"),
+        StatusCode::OK,
+        serde_json::json!({ "joined_rooms": [format!("!create_unl_{tag}:test"), format!("!create_def_{tag}:test")] }),
+    );
     let start_in = |room: String, discoverable: Option<bool>| {
         let mut body =
             serde_json::json!({ "room_id": room, "media_type": "video", "title": "S14" });
@@ -2298,6 +2304,195 @@ async fn create_stream_stores_discoverable_false() {
     .await
     .unwrap();
     assert_eq!(left, 0, "cleanup left rows behind");
+}
+
+/// SEARCH-18: only a joined member of a real room goes live in it. A non-member, a
+/// malformed room id and a failed membership lookup are all refused before anything is
+/// stored (no room row, no stream); a member still starts as before.
+#[tokio::test]
+async fn going_live_needs_a_joined_room() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let pool = &server.pool;
+    let tag = Uuid::new_v4().simple().to_string();
+    let host = format!("@golive_{tag}:s");
+    let joined = format!("!golive_in_{tag}:test");
+    let not_joined = format!("!golive_out_{tag}:test");
+    server.stub.answer_get(
+        &format!("/users/{host}/joined_rooms"),
+        StatusCode::OK,
+        serde_json::json!({ "joined_rooms": [joined.clone()] }),
+    );
+    let go_live = |room: &str| serde_json::json!({ "room_id": room, "media_type": "video", "title": "S18" });
+    let rooms_like = |pool: PgPool, tag: String| async move {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM mm_rooms WHERE matrix_room_id LIKE $1")
+            .bind(format!("%{tag}%"))
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+
+    // From here until the member's start, only membership lookups may reach the
+    // homeserver: no bot login or invite, no room marker, no stream state.
+    let seen_before = server.stub.recorded().len();
+
+    // A room the host has not joined: refused, nothing stored.
+    let (status, body) =
+        send_json(&server, reqwest::Method::POST, "/streams", &host, go_live(&not_joined)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"], "MM_FORBIDDEN", "{body}");
+    assert_eq!(rooms_like(pool.clone(), tag.clone()).await, 0, "no room row for a refused start");
+
+    // Not a room id at all (the empty id stage once accepted): 400.
+    for bad in ["", "#alias:test", "!"] {
+        let (status, body) =
+            send_json(&server, reqwest::Method::POST, "/streams", &host, go_live(bad)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad:?}: {body}");
+        assert_eq!(body["error"], "MM_INVALID_REQUEST", "{bad:?}: {body}");
+    }
+
+    // A failed membership lookup fails closed.
+    let unknown = format!("@golive_err_{tag}:s");
+    server.stub.answer_get(
+        &format!("/users/{unknown}/joined_rooms"),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        serde_json::json!({ "errcode": "M_UNKNOWN" }),
+    );
+    let (status, body) =
+        send_json(&server, reqwest::Method::POST, "/streams", &unknown, go_live(&joined)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert!(
+        body["message"].as_str().unwrap_or_default().contains("could not be checked"),
+        "a failed lookup is not reported as \"join the room\": {body}"
+    );
+    assert_eq!(rooms_like(pool.clone(), tag.clone()).await, 0, "still nothing stored");
+    let side_effects: Vec<String> = server.stub.recorded()[seen_before..]
+        .iter()
+        .filter(|r| !(r.method == "GET" && r.path.ends_with("/joined_rooms")))
+        .map(|r| format!("{} {}", r.method, r.path))
+        .collect();
+    assert!(side_effects.is_empty(), "refused starts reached Matrix: {side_effects:?}");
+
+    // The joined room: starts as before.
+    let (status, body) =
+        send_json(&server, reqwest::Method::POST, "/streams", &host, go_live(&joined)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let in_rooms = "(SELECT s.id FROM mm_streams s JOIN mm_rooms m ON m.id = s.room_id
+                     WHERE m.matrix_room_id LIKE $1)";
+    for q in [
+        format!("DELETE FROM mm_participants WHERE stream_id IN {in_rooms}"),
+        format!("DELETE FROM mm_public_catalogue WHERE resource_id IN {in_rooms}"),
+        format!("DELETE FROM mm_streams WHERE id IN {in_rooms}"),
+        "DELETE FROM mm_rooms WHERE matrix_room_id LIKE $1".to_string(),
+    ] {
+        sqlx::query(&q)
+            .bind(format!("%{tag}%"))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    assert_eq!(rooms_like(pool.clone(), tag.clone()).await, 0, "cleanup left rows behind");
+}
+
+/// SEARCH-18, fail-closed without an admin token: the start is refused with a message that
+/// names the missing setting (not "join the room"), nothing is stored, and no Synapse call
+/// is made at all.
+#[tokio::test]
+async fn going_live_without_an_admin_token_is_refused_with_the_reason() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start_with(60, |c| c.matrix.synapse_admin_token.clear()).await else { return };
+    let pool = &server.pool;
+    let tag = Uuid::new_v4().simple().to_string();
+    let host = format!("@golive_notoken_{tag}:s");
+    let room = format!("!golive_notoken_{tag}:test");
+    let seen_before = server.stub.recorded().len();
+
+    let (status, body) = send_json(
+        &server,
+        reqwest::Method::POST,
+        "/streams",
+        &host,
+        serde_json::json!({ "room_id": room, "media_type": "video", "title": "S18" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"], "MM_FORBIDDEN", "{body}");
+    assert!(
+        body["message"].as_str().unwrap_or_default().contains("MM_SYNAPSE_ADMIN_TOKEN"),
+        "the message names the missing setting: {body}"
+    );
+    let rooms: i64 = sqlx::query_scalar("SELECT count(*) FROM mm_rooms WHERE matrix_room_id = $1")
+        .bind(&room)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(rooms, 0, "nothing stored");
+    assert_eq!(server.stub.recorded().len(), seen_before, "no homeserver call at all");
+}
+
+/// SEARCH-18 for the WHIP default room: setting one the creator has not joined, or one that
+/// is not a room id, is refused up front; a joined room is accepted.
+#[tokio::test]
+async fn an_ingest_default_room_must_be_a_joined_room() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let pool = &server.pool;
+    let tag = Uuid::new_v4().simple().to_string();
+    let creator = format!("@ingest_{tag}:s");
+    let joined = format!("!ingest_in_{tag}:test");
+    server.stub.answer_get(
+        &format!("/users/{creator}/joined_rooms"),
+        StatusCode::OK,
+        serde_json::json!({ "joined_rooms": [joined.clone()] }),
+    );
+    let create = |room: &str| serde_json::json!({ "default_room_id": room });
+
+    let (status, body) = send_json(
+        &server,
+        reqwest::Method::POST,
+        "/creator/me/ingest-key",
+        &creator,
+        create(&format!("!ingest_out_{tag}:test")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "not joined: {body}");
+    assert_eq!(body["error"], "MM_FORBIDDEN", "{body}");
+
+    let (status, body) =
+        send_json(&server, reqwest::Method::POST, "/creator/me/ingest-key", &creator, create("not-a-room")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "malformed: {body}");
+
+    let (status, body) =
+        send_json(&server, reqwest::Method::POST, "/creator/me/ingest-key", &creator, create(&joined)).await;
+    assert_eq!(status, StatusCode::CREATED, "joined: {body}");
+    assert_eq!(body["default_room_id"], joined.as_str(), "{body}");
+
+    // PUT keeps the same rule; null still clears.
+    let (status, body) = send_json(
+        &server,
+        reqwest::Method::PUT,
+        "/creator/me/ingest-key/default-room",
+        &creator,
+        serde_json::json!({ "default_room_id": format!("!ingest_out_{tag}:test") }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "PUT not joined: {body}");
+    let (status, body) = send_json(
+        &server,
+        reqwest::Method::PUT,
+        "/creator/me/ingest-key/default-room",
+        &creator,
+        serde_json::json!({ "default_room_id": null }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "PUT null clears: {body}");
+
+    sqlx::query("DELETE FROM mm_ingest_keys WHERE creator_user_id = $1")
+        .bind(&creator)
+        .execute(pool)
+        .await
+        .unwrap();
 }
 
 /// A listed channel with an active, discoverable stream whose live row the start hook

@@ -742,6 +742,88 @@ pub fn starting_media_path(cfg: &mm_core::config::Config) -> mm_core::config::Me
     mm_core::fleet::media_path::effective(cfg.fleet.media_path, cfg.fleet.mode)
 }
 
+/// Whether `id` is shaped like a Matrix room id: `!` and an opaque part, with or
+/// without the `:server` suffix (room v12 ids have none), at most 255 bytes, and
+/// no whitespace, control characters, `/`, `?` or `#`. A cheap first filter only:
+/// the real gate is the exact match against the caller's joined rooms.
+fn is_matrix_room_id(id: &str) -> bool {
+    id.len() > 1
+        && id.len() <= 255
+        && id.starts_with('!')
+        && !id.chars().any(|c| c.is_whitespace() || c.is_control() || c == '/' || c == '?' || c == '#')
+}
+
+/// Refuses unless `user_id` may go live in `matrix_room_id` (SEARCH-18): a Matrix
+/// room id (else 400) the user has joined, per Synapse's admin `joined_rooms`.
+/// Without this, any signed-in user could start a stream "in" a room they are not
+/// in: the bot would announce it there and a listed channel would show it in search.
+///
+/// Fails closed, like every membership gate here (owner ruling 2026-10-06: never
+/// 503). No admin token, a failed lookup and "not joined" are all `MM_FORBIDDEN`,
+/// each with its own message and a warning, so neither the caller nor the operator
+/// is told to "join" a room they are in. Used by every stream start (app and WHIP
+/// ingest) and when a WHIP default room is set.
+pub(crate) async fn require_joined_room(
+    cfg: &mm_core::config::Config,
+    user_id: &str,
+    matrix_room_id: &str,
+) -> Result<(), ApiError> {
+    if !is_matrix_room_id(matrix_room_id) {
+        tracing::warn!(user_id, room_id_len = matrix_room_id.len(), "go-live refused: room_id is not a Matrix room id");
+        return Err(MMError::api(ErrorCode::InvalidRequest, "room_id must be a Matrix room id").into());
+    }
+    if cfg.matrix.synapse_admin_token.is_empty() {
+        tracing::warn!(user_id, room_id = matrix_room_id, "go-live refused: room membership cannot be checked (MM_SYNAPSE_ADMIN_TOKEN is not set)");
+        return Err(MMError::api(
+            ErrorCode::Forbidden,
+            "this server cannot check room membership (MM_SYNAPSE_ADMIN_TOKEN is not set), so it cannot start streams",
+        )
+        .into());
+    }
+    match crate::membership::synapse_joined_rooms(
+        mm_core::http::shared(),
+        &cfg.matrix.homeserver_url,
+        &cfg.matrix.synapse_admin_token,
+        user_id,
+    )
+    .await
+    {
+        Ok(rooms) if rooms.iter().any(|r| r == matrix_room_id) => Ok(()),
+        Ok(_) => {
+            tracing::warn!(user_id, room_id = matrix_room_id, "go-live refused: the user has not joined the room");
+            Err(MMError::api(ErrorCode::Forbidden, "join the room before going live in it").into())
+        }
+        Err(e) => {
+            tracing::warn!(user_id, room_id = matrix_room_id, error = %e, "go-live refused: the room membership lookup failed");
+            Err(MMError::api(
+                ErrorCode::Forbidden,
+                "room membership could not be checked right now; try again shortly",
+            )
+            .into())
+        }
+    }
+}
+
+#[cfg(test)]
+mod room_id_shape_tests {
+    use super::is_matrix_room_id;
+
+    #[test]
+    fn room_ids_of_every_version_pass() {
+        assert!(is_matrix_room_id("!pwvCnMXTLiIieaxiku:steegler.com"));
+        assert!(is_matrix_room_id("!p_p8Z4wAR6dA86s3PL6OznNwFejJNSwUg_Plo8pLTAo"));
+    }
+
+    #[test]
+    fn anything_else_is_refused() {
+        for bad in ["", "!", "pwvCnMX:steegler.com", "#alias:steegler.com", "@user:s", "!a b:s", "!a/b:s", "!a?x", "!a#x", "!a\n:s"] {
+            assert!(!is_matrix_room_id(bad), "{bad:?}");
+        }
+        assert!(!is_matrix_room_id(&format!("!{}", "a".repeat(255))), "over 255 bytes");
+        assert!(is_matrix_room_id(&format!("!{}", "a".repeat(254))), "exactly 255 bytes is fine");
+    }
+}
+
 pub(crate) async fn create_stream_record(
     state: &SharedState,
     host_user_id: &mm_core::types::UserId,
@@ -754,6 +836,10 @@ pub(crate) async fn create_stream_record(
     discoverable: bool,
 ) -> Result<CreatedStreamRecord, ApiError> {
     let cfg = state.config();
+
+    // Only a joined member of a real room goes live in it (SEARCH-18). Runs before
+    // any Matrix call or write below.
+    require_joined_room(&cfg, &host_user_id.0, matrix_room_id).await?;
 
     // Per-room stream-host permission check (no-op when room is in 'open' mode).
     crate::rooms::check_can_host(state, matrix_room_id, &host_user_id.0).await?;
@@ -1116,7 +1202,8 @@ pub async fn publish_stream_started_with(
 
 /// POST /streams -- Create/start a stream. Requires auth.
 ///
-/// 1. Validates the authenticated user.
+/// 1. Validates the authenticated user, the room id's shape, and that the caller
+///    has joined the room (fails closed, SEARCH-18).
 /// 2. Gets or creates the room in DB.
 /// 3. Checks no active stream exists (409 if one does).
 /// 4. Creates an SFU room.
@@ -1132,7 +1219,8 @@ pub async fn publish_stream_started_with(
     request_body = CreateStreamRequest,
     responses(
         (status = 201, description = "Stream created", body = CreateStreamResponse),
-        (status = 401, description = "Missing/invalid MM JWT", body = ErrorResponse),
+        (status = 400, description = "`room_id` is not a Matrix room id (MM_INVALID_REQUEST)", body = ErrorResponse),
+        (status = 401, description = "Missing/invalid MM JWT; or MM_FORBIDDEN: the caller has not joined the room, or membership could not be checked (fails closed)", body = ErrorResponse),
         (status = 403, description = "Caller lacks streaming permission or is suspended", body = ErrorResponse),
         (status = 402, description = "The account balance is below zero (MM_BALANCE_TOO_LOW)", body = ErrorResponse),
         (status = 409, description = "A stream is already active in this room", body = ErrorResponse),

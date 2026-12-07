@@ -790,7 +790,8 @@ paths:
       - streams
       summary: POST /streams -- Create/start a stream. Requires auth.
       description: |-
-        1. Validates the authenticated user.
+        1. Validates the authenticated user, the room id's shape, and that the caller
+           has joined the room (fails closed, SEARCH-18).
         2. Gets or creates the room in DB.
         3. Checks no active stream exists (409 if one does).
         4. Creates an SFU room.
@@ -813,8 +814,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CreateStreamResponse'
+        '400':
+          description: '`room_id` is not a Matrix room id (MM_INVALID_REQUEST)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
-          description: Missing/invalid MM JWT
+          description: 'Missing/invalid MM JWT; or MM_FORBIDDEN: the caller has not joined the room, or membership could not be checked (fails closed)'
           content:
             application/json:
               schema:

@@ -285,7 +285,18 @@ class MMRecording {
   final int? sizeBytes;
   final String? playbackUrl;
   final String? mxcUrl;
+
+  /// H.264/AAC faststart MP4 rendition (`mp4_url`), present only once the
+  /// server's transcode is ready. Prefer it for playback — see
+  /// [preferredPlaybackUrl] — because browsers and native players decode it
+  /// everywhere, while the WebM `playbackUrl` does not play in every browser.
+  final String? mp4Url;
+
   final DateTime createdAt;
+
+  /// The URL to play: [mp4Url] when the server has one, else [playbackUrl]
+  /// (the server's documented client rule for recordings).
+  String? get preferredPlaybackUrl => mp4Url ?? playbackUrl;
 
   /// Caption tracks by BCP-47 language tag (`caption_urls` in the recording
   /// API response). Empty when the broadcast had captions off or the caption
@@ -312,6 +323,7 @@ class MMRecording {
     this.sizeBytes,
     this.playbackUrl,
     this.mxcUrl,
+    this.mp4Url,
     required this.createdAt,
     this.captionUrls = const {},
     this.summary,
@@ -329,6 +341,7 @@ class MMRecording {
     sizeBytes: json['size_bytes'] as int?,
     playbackUrl: json['playback_url'] as String?,
     mxcUrl: json['mxc_url'] as String?,
+    mp4Url: json['mp4_url'] as String?,
     createdAt:
         DateTime.tryParse(json['created_at'] as String? ?? '') ??
         DateTime.now(),

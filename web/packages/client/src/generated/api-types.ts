@@ -70,6 +70,13 @@ export interface paths {
          *
          *     Only one stream may be active per room at a time (single-stream-per-room in v1).
          *
+         *     **Room membership (SEARCH-18):** `room_id` must be a Matrix room id (else 400
+         *     MM_INVALID_REQUEST), and the caller must have joined that room, per the
+         *     homeserver's admin `joined_rooms`. Otherwise the answer is 401 MM_FORBIDDEN,
+         *     and nothing is stored or sent to Matrix. This fails closed: when the server
+         *     cannot check membership (no `MM_SYNAPSE_ADMIN_TOKEN`, or the lookup fails),
+         *     the start is refused with its own message.
+         *
          *     **Rate limit:** 5 requests per minute per user.
          */
         post: operations["createStream"];
@@ -362,7 +369,9 @@ export interface paths {
          * @description Creates the creator's durable ingest key (or replaces a revoked
          *     one) and returns the full key once in `key`. When an active key
          *     already exists, answers 400 (MM_INVALID_REQUEST) — rotate instead.
-         *     A suspended creator is refused.
+         *     A suspended creator is refused. A `default_room_id` must be a Matrix
+         *     room id the creator has joined (400 MM_INVALID_REQUEST, or 401
+         *     MM_FORBIDDEN, as for createStream).
          */
         post: operations["createIngestKey"];
         delete?: never;
@@ -384,7 +393,8 @@ export interface paths {
          * Rotate the creator's ingest key
          * @description Atomically replaces the key; the old key stops resolving for new
          *     connections at once. Returns the new full key once in `key`.
-         *     404 when the creator has no key.
+         *     404 when the creator has no key. A `default_room_id` in the body is
+         *     checked like createIngestKey's.
          */
         post: operations["rotateIngestKey"];
         delete?: never;
@@ -423,7 +433,7 @@ export interface paths {
         get?: never;
         /**
          * Set the ingest key's default room
-         * @description Sets or clears (`null`) the room encoder broadcasts land in, without touching the key. 404 when the creator has no key.
+         * @description Sets or clears (`null`) the room encoder broadcasts land in, without touching the key. 404 when the creator has no key. A room being set must be a Matrix room id the creator has joined (400 MM_INVALID_REQUEST, or 401 MM_FORBIDDEN, as for createStream).
          */
         put: operations["putIngestDefaultRoom"];
         post?: never;
@@ -656,11 +666,14 @@ export interface paths {
          *     in the key's default room, or a newly created WHIP-sourced,
          *     not-E2EE broadcast with the creator's defaults applied) and
          *     returns its `stream_id`/`room_id`. Failures: 400
-         *     MM_INVALID_REQUEST (malformed key, or no default room
-         *     configured), 401 MM_INVALID_TOKEN (internal auth failed), 401
-         *     MM_FORBIDDEN (creator suspended — the code, not the number, is
-         *     the contract), 404 MM_NOT_FOUND (unknown, rotated-away or revoked
-         *     key, deliberately indistinguishable).
+         *     MM_INVALID_REQUEST (malformed key, no default room configured, or
+         *     a default room that is not a Matrix room id), 401 MM_INVALID_TOKEN
+         *     (internal auth failed), 401 MM_FORBIDDEN (the creator is suspended,
+         *     or a new broadcast may not start because the creator has not joined
+         *     the default room or membership could not be checked; mm-core logs
+         *     which — the code, not the number, is the contract), 404
+         *     MM_NOT_FOUND (unknown, rotated-away or revoked key, deliberately
+         *     indistinguishable).
          */
         post: operations["resolveIngestKey"];
         delete?: never;

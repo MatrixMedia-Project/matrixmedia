@@ -55,6 +55,9 @@ services:
       MM_MATRIX_HOMESERVER_URL: http://synapse:8008
       MM_MATRIX_AS_TOKEN: ${MM_AS_TOKEN}
       MM_MATRIX_HS_TOKEN: ${MM_HS_TOKEN}
+      # Required: room membership checks (who may go live in a room, who may watch).
+      # Without it mm-core refuses every stream start (fail-closed).
+      MM_SYNAPSE_ADMIN_TOKEN: ${MM_SYNAPSE_ADMIN_TOKEN}
       MM_DATABASE_URL: postgres://mm:${POSTGRES_PASSWORD}@postgres:5432/matrixmedia
       MM_JWT_SIGNING_KEY: ${MM_JWT_SIGNING_KEY}
       MM_ADMIN_TOKEN: ${MM_ADMIN_TOKEN}

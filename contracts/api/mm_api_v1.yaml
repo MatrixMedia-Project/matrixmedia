@@ -2575,6 +2575,13 @@ paths:
         tier badge (PUT /me/badge-prefs) return null tier fields to every
         requester; the opt-out is applied fresh, not cached. At most 100
         user_ids per request.
+
+        Members only: badges are answered only to a caller who has joined
+        the room, and only for users who have joined it. Any other id comes
+        back with empty `roles` and null tier fields, and so does every id
+        when the caller has not joined the room or their membership cannot
+        be looked up (fail closed). The caller's membership is checked on
+        every request; the room's member list is cached with the badges.
       security:
         - mm_jwt: []
       parameters:

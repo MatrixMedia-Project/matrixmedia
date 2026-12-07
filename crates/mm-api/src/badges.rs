@@ -7,8 +7,12 @@
 //! appears within a minute and a cancelled one drops when its entitlement
 //! ends. The tier-badge opt-out is applied fresh on every request, so
 //! hiding takes effect immediately.
+//!
+//! Members only (TWITCH-76): a caller who has not joined the room learns
+//! nothing, and nor does anyone about a user who has not joined it. Both get
+//! the usual entry with empty roles and null tier fields.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -87,7 +91,9 @@ fn derive_badges(
                 tier_name: tier.map(|t| t.tier_name.clone()),
                 tier_level: tier.map(|t| t.tier_level),
                 // An empty string is how the tier API clears the badge.
-                badge_url: tier.and_then(|t| t.badge_url.clone()).filter(|u| !u.is_empty()),
+                badge_url: tier
+                    .and_then(|t| t.badge_url.clone())
+                    .filter(|u| !u.is_empty()),
             },
         );
     }
@@ -150,6 +156,14 @@ async fn room_badges(
 /// `user_ids` (already parsed by [`parse_user_ids`]), as
 /// `{ "room_id", "badges": [...] }`.
 ///
+/// Only a caller who has joined the room gets badges, and only for ids that
+/// have joined it; every other entry has empty `roles` and null tier fields.
+/// The caller's membership comes from
+/// [`crate::membership::joined_rooms_or_none`], as for the room's stream and
+/// recording listings, and fails closed. It is checked on every request,
+/// before the cache and before any room read, so neither a cached answer nor
+/// a homeserver error tells an outsider anything.
+///
 /// Public, and taking its dependencies as arguments, so tests can drive it
 /// against a real database and a stub Synapse (`AppState` is impractical to
 /// build in tests).
@@ -157,48 +171,29 @@ async fn room_badges(
 pub async fn room_badges_for(
     pool: &PgPool,
     hs_client: &HomeserverClient,
-    _http: &reqwest::Client,
-    _homeserver_url: &str,
-    _synapse_admin_token: &str,
-    _caller: &UserId,
+    http: &reqwest::Client,
+    homeserver_url: &str,
+    synapse_admin_token: &str,
+    caller: &UserId,
     room_id: &str,
     user_ids: &[String],
 ) -> Result<Value, MMError> {
-    let cache_key = format!("{room_id}|{}", user_ids.join(","));
-    let derived = {
-        let hit = cache()
-            .lock()
-            .ok()
-            .and_then(|c| c.get(&cache_key).cloned())
-            .filter(|(at, _)| at.elapsed() < CACHE_TTL);
-        match hit {
-            Some((_, v)) => v,
-            None => {
-                let power = hs_client.get_room_power(room_id).await?;
-                // Room v12 creators are not in power_levels; creators()
-                // includes them, so their subscribers get tier badges too.
-                let creators = power.creators();
-                let refs: Vec<&str> = user_ids.iter().map(String::as_str).collect();
-                let mut tiers = Vec::new();
-                for creator in &creators {
-                    tiers.extend(
-                        badge_db::active_tier_badges(pool, creator, &refs)
-                            .await
-                            .map_err(db_err)?,
-                    );
-                }
-                let derived = derive_badges(&power, &tiers, user_ids);
-                if let Ok(mut c) = cache().lock() {
-                    c.insert(cache_key.clone(), (Instant::now(), derived.clone()));
-                }
-                derived
-            }
-        }
+    let joined = crate::membership::joined_rooms_or_none(
+        http,
+        homeserver_url,
+        synapse_admin_token,
+        &caller.0,
+    )
+    .await;
+    let derived = if joined.iter().any(|r| r == room_id) {
+        member_badges(pool, hs_client, room_id, user_ids).await?
+    } else {
+        HashMap::new()
     };
 
     // Opt-out applies fresh: hiding is effective at once, for everyone.
     let refs: Vec<&str> = user_ids.iter().map(String::as_str).collect();
-    let hidden: std::collections::HashSet<String> = badge_db::hidden_users(pool, &refs)
+    let hidden: HashSet<String> = badge_db::hidden_users(pool, &refs)
         .await
         .map_err(db_err)?
         .into_iter()
@@ -219,6 +214,55 @@ pub async fn room_badges_for(
         })
         .collect();
     Ok(json!({ "room_id": room_id, "badges": badges }))
+}
+
+/// Badges of the ids in `user_ids` that have joined `room_id`, cached for
+/// [`CACHE_TTL`] per (room, id list). Ids that have not joined are left out,
+/// so their entries come back empty. Call it only for a caller who has
+/// joined the room.
+async fn member_badges(
+    pool: &PgPool,
+    hs_client: &HomeserverClient,
+    room_id: &str,
+    user_ids: &[String],
+) -> Result<HashMap<String, UserBadges>, MMError> {
+    let cache_key = format!("{room_id}|{}", user_ids.join(","));
+    let hit = cache()
+        .lock()
+        .ok()
+        .and_then(|c| c.get(&cache_key).cloned())
+        .filter(|(at, _)| at.elapsed() < CACHE_TTL);
+    if let Some((_, v)) = hit {
+        return Ok(v);
+    }
+
+    let power = hs_client.get_room_power(room_id).await?;
+    let joined: HashSet<String> = hs_client
+        .get_joined_members(room_id)
+        .await?
+        .into_iter()
+        .collect();
+    let members: Vec<String> = user_ids
+        .iter()
+        .filter(|u| joined.contains(*u))
+        .cloned()
+        .collect();
+    // Room v12 creators are not in power_levels; creators() includes them, so
+    // their subscribers get tier badges too.
+    let refs: Vec<&str> = members.iter().map(String::as_str).collect();
+    let mut tiers = Vec::new();
+    for creator in &power.creators() {
+        tiers.extend(
+            badge_db::active_tier_badges(pool, creator, &refs)
+                .await
+                .map_err(db_err)?,
+        );
+    }
+    let derived = derive_badges(&power, &tiers, &members);
+    if let Ok(mut c) = cache().lock() {
+        c.insert(cache_key, (Instant::now(), derived.clone()));
+    }
+    Ok(derived)
 }
 
 async fn get_badge_prefs(

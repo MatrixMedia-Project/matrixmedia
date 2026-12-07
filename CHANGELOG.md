@@ -62,6 +62,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   badge and their subscribers no tier badge, and stream-info edits refused
   them as room managers. The server now reads the `m.room.create` event too.
 
+### Security
+- **Chat badges no longer reveal subscriptions outside the room.**
+  `GET /_mm/client/v1/rooms/{room_id}/badges` ignored who was asking and
+  answered for any user id, so any signed-in account could read anyone's
+  subscription tier with a room's creator by naming that room, without being
+  in it. The route now answers only callers who have joined the room (the
+  same Synapse admin `joined_rooms` lookup, failing closed, that gates the
+  room's stream and recording listings), and only about users who have
+  joined it. Everyone else gets the same response shape with empty `roles`
+  and null tier fields. Badges therefore need `MM_SYNAPSE_ADMIN_TOKEN`:
+  without it every caller is treated as outside the room.
+
 ## [0.11.0] - 2026-11-08
 
 ### Added

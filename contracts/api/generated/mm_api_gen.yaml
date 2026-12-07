@@ -918,9 +918,10 @@ paths:
       summary: |-
         PATCH /streams/{id} -- Edit title/category/tags/language/rating and the
         unlist switch before, during or after a broadcast. Host, or a room manager
-        (power level >= 50 in the stream's room). Republishes the stream marker
-        with a bumped generation so viewers see the change without reconnecting,
-        and brings search in line with the edit.
+        (power level >= 50 in the stream's room); listing an unlisted stream again
+        is the host's alone. Republishes the stream marker with a bumped generation
+        so viewers see the change without reconnecting, and brings search in line
+        with the edit.
       operationId: update_stream_info
       parameters:
       - name: id
@@ -943,7 +944,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/StreamResponse'
         '401':
-          description: 'Missing/invalid MM JWT; or MM_FORBIDDEN: the caller is neither the host nor a room manager, or a moderator forced the stream''s rating and the PATCH carries a different `content_rating` (resending the stored one is accepted). Nothing is stored'
+          description: 'Missing/invalid MM JWT; or MM_FORBIDDEN: the caller is neither the host nor a room manager, or a moderator forced the stream''s rating and the PATCH carries a different `content_rating` (resending the stored one is accepted), or a room manager sends `discoverable: true` for an unlisted stream (only the host lists it again; resending `true` for a listed stream is accepted). Nothing is stored'
           content:
             application/json:
               schema:
@@ -3520,6 +3521,8 @@ components:
             Discoverability switch (V070): `false` unlists the stream, `true`
             lists it again; absent keeps it. Unlisting removes the live entry and
             the stream's recordings from search at once; relisting restores them.
+            Only the host may list an unlisted stream again; a room manager may
+            only unlist.
         language:
           type:
           - string

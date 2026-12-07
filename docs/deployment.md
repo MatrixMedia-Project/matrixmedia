@@ -300,7 +300,7 @@ All configuration uses environment variables with the `MM_` prefix. Secrets supp
 |---|---|---|---|
 | `MM_MONETIZATION_ENABLED` | `false` | No | Master toggle for all monetization features |
 | `MM_MONETIZATION_DONATIONS_ENABLED` | `false` | No | Enable donation/tip flow |
-| `MM_MONETIZATION_PLATFORM_FEE_PCT` | `0.10` | No | Platform fee (0.0 = self-hosted, 0.10 = 10%) |
+| `MM_MONETIZATION_PLATFORM_FEE_PCT` | `0.0` | No | Optional platform fee on tips and subscriptions (0.0 = none, creators keep everything; 0.10 = 10%) |
 | `MM_POSTGRES_URL` | (none) | If monetization | PostgreSQL connection URL. Supports `_FROM_FILE`. |
 | `MM_POSTGRES_PASSWORD` | (none) | If monetization | PostgreSQL password (used by docker-compose) |
 | `MM_STRIPE_SECRET_KEY` | (none) | If monetization | Stripe secret API key. Supports `_FROM_FILE`. |
@@ -344,7 +344,7 @@ monetization off): the database owns these settings, and editing `.env` changes 
 Open Operator Console → System → **Settings** → **Monetization** and:
 
 1. turn on `monetization.enabled` and `monetization.donations_enabled`;
-2. set `monetization.platform_fee_pct` (0.0 = no fee for self-hosted, 0.10 = 10% for managed);
+2. optionally set `monetization.platform_fee_pct` (default 0.0 = no fee; 0.10 = 10%);
 3. for `monetization.stripe_secret_key` and `monetization.webhook_signing_secret`, press
    **Replace** and enter the `sk_test_...` key and the `whsec_...` secret;
 4. press **Save**.
@@ -372,7 +372,7 @@ MM_STRIPE_SECRET_KEY=sk_test_YOUR_KEY_HERE
 MM_STRIPE_PUBLISHABLE_KEY=pk_test_YOUR_KEY_HERE
 MM_STRIPE_WEBHOOK_SECRET=whsec_YOUR_SECRET_HERE
 
-# Platform fee (0.0 = no fee for self-hosted, 0.10 = 10% for managed)
+# Optional platform fee (default 0.0 = no fee; 0.10 = 10%)
 MM_MONETIZATION_PLATFORM_FEE_PCT=0.0
 ```
 
@@ -493,7 +493,7 @@ When ready for real payments:
 3. In Operator Console → System → **Settings** → **Monetization**:
    - **Replace** `monetization.stripe_secret_key` with the `sk_live_...` key;
    - **Replace** `monetization.webhook_signing_secret` with the live endpoint's `whsec_...` secret;
-   - set `monetization.platform_fee_pct` to your desired fee (0.0 for self-hosted, up to 0.50);
+   - optionally set `monetization.platform_fee_pct` (default 0.0 = no fee, up to 0.50);
    - press **Save**, then **Apply & restart**.
 
    Do not do this in `.env`: once mm-core has stored the keys, new values there are
@@ -850,4 +850,4 @@ Before going live, verify:
 - [ ] Prometheus metrics endpoint (9090) is scraped by your monitoring stack
 - [ ] coturn `--external-ip` is set to your public IP for non-LAN deployments
 - [ ] LiveKit API key/secret are production values (not `devkey`/`devsecret`)
-- [ ] `monetization.platform_fee_pct` (Settings → Monetization) is set to your desired fee
+- [ ] `monetization.platform_fee_pct` (Settings → Monetization) is 0.0 (the default) unless you chose a fee

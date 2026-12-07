@@ -77,7 +77,7 @@ config:
     enabled: false
     donationsEnabled: false
     subscriptionsEnabled: false
-    platformFeePct: 0.10
+    platformFeePct: 0.0
     postgres:
       # External PostgreSQL URL (if not using subchart)
       url: ""

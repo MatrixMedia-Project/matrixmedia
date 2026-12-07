@@ -99,7 +99,8 @@ export function Creators() {
               <span style={{ color: 'var(--mm-color-text-secondary)' }}>Not connected</span>
             )}
           </td>
-          <td>{creator.platform_fee_pct}%</td>
+          {/* The API sends the fee as a fraction (0.1 = 10%). */}
+          <td>{Number((creator.platform_fee_pct * 100).toFixed(2))}%</td>
           <td>{formatTimestamp(creator.created_at)}</td>
         </tr>
       )),

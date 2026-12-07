@@ -332,7 +332,7 @@ pub(super) fn all() -> Vec<SettingDef> {
         setting!(monetization.max_donation_cents; Monetization, int(100, 100_000_000), LIVE, secret: false, env: None,
             "Largest donation, in cents."),
         setting!(monetization.platform_fee_pct; Monetization, ValueKind::Float { min: 0.0, max: 0.5 }, LIVE, secret: false,
-            env: Some("MM_MONETIZATION_PLATFORM_FEE_PCT"), "Platform fee as a fraction (0.10 = 10%)."),
+            env: Some("MM_MONETIZATION_PLATFORM_FEE_PCT"), "Optional platform fee on tips and subscriptions, as a fraction (0.10 = 10%). Default 0: creators keep everything."),
         setting!(monetization.stripe_secret_key; Monetization, Text, RESTART, secret: true, env: Some("MM_STRIPE_SECRET_KEY"),
             "Stripe secret key (sk_…)."),
         setting!(monetization.webhook_signing_secret; Monetization, Text, RESTART, secret: true, env: Some("MM_STRIPE_WEBHOOK_SECRET"),

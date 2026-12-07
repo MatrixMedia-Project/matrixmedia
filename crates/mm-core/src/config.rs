@@ -919,8 +919,9 @@ pub struct MonetizationConfig {
     #[serde(default = "default_max_donation_cents")]
     pub max_donation_cents: i64,
 
-    /// Platform fee percentage taken from each transaction.
-    /// 0.0 = self-hosted (no fee), 0.10 = 10% (managed).
+    /// Optional platform fee on tips and subscriptions, as a fraction
+    /// (0.10 = 10%). Defaults to 0.0: creators keep everything unless the
+    /// operator chooses to charge a fee (at most 0.50).
     #[serde(default = "default_platform_fee_pct")]
     pub platform_fee_pct: f64,
 
@@ -1001,7 +1002,7 @@ impl Default for MonetizationConfig {
             subscriptions_enabled: false,
             min_donation_cents: 100,
             max_donation_cents: 10000,
-            platform_fee_pct: 0.10,
+            platform_fee_pct: 0.0,
             postgres_url: String::new(),
             stripe_secret_key: String::new(),
             stripe_publishable_key: String::new(),
@@ -1145,7 +1146,7 @@ fn default_max_donation_cents() -> i64 {
     10000
 }
 fn default_platform_fee_pct() -> f64 {
-    0.10
+    0.0
 }
 
 /// Video streaming configuration.
@@ -3025,7 +3026,10 @@ max_bitrate = 1000000
         assert!(!cfg.subscriptions_enabled);
         assert_eq!(cfg.min_donation_cents, 100);
         assert_eq!(cfg.max_donation_cents, 10000);
-        assert!((cfg.platform_fee_pct - 0.10).abs() < f64::EPSILON);
+        assert_eq!(
+            cfg.platform_fee_pct, 0.0,
+            "creators keep everything by default"
+        );
         assert!(cfg.postgres_url.is_empty());
         assert!(cfg.stripe_secret_key.is_empty());
         assert!(cfg.stripe_publishable_key.is_empty());

@@ -2012,7 +2012,7 @@ export interface components {
             onboarding_complete: boolean;
             /**
              * Format: double
-             * @description Platform fee percentage (0.0 = self-hosted, 0.10 = 10% managed).
+             * @description Optional platform fee as a fraction (0.10 = 10%). Defaults to 0: creators keep everything unless the operator sets a fee.
              */
             platform_fee_pct: number;
             /** Format: date-time */

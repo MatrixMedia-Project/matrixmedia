@@ -57,9 +57,10 @@ pub async fn create_checkout_session(
             };
             params.line_items = Some(vec![line_item]);
 
-            // Set transfer_data and application_fee for Connect payouts
+            // Set transfer_data and application_fee for Connect payouts.
+            // A zero fee is sent as no fee at all.
             params.payment_intent_data = Some(stripe::CreateCheckoutSessionPaymentIntentData {
-                application_fee_amount: req.platform_fee_cents,
+                application_fee_amount: req.platform_fee_cents.filter(|&cents| cents > 0),
                 transfer_data: Some(stripe::CreateCheckoutSessionPaymentIntentDataTransferData {
                     destination: req.creator_account_id.clone(),
                     amount: None,
@@ -123,15 +124,19 @@ pub async fn create_checkout_session(
 /// only alongside `transfer_data[destination]` (or a `Stripe-Account`
 /// header), and with at most two decimal places.
 fn subscription_data(req: &CheckoutRequest) -> stripe::CreateCheckoutSessionSubscriptionData {
-    let fee_pct = req.platform_fee_cents.map(|fee| {
-        // Convert cents-based fee to a percentage of the amount
-        // For subscriptions, Stripe uses a percentage (e.g. 10.0 for 10%)
-        let pct = match req.amount_cents {
-            Some(amount) if amount > 0 => (fee as f64 / amount as f64) * 100.0,
-            _ => 0.0,
-        };
-        (pct * 100.0).round() / 100.0
-    });
+    // Convert the cents-based fee to a percentage of the amount (Stripe
+    // wants e.g. 10.0 for 10%). A zero fee — the default — is sent as no
+    // fee at all rather than as `application_fee_percent: 0`.
+    let fee_pct = req
+        .platform_fee_cents
+        .map(|fee| {
+            let pct = match req.amount_cents {
+                Some(amount) if amount > 0 => (fee as f64 / amount as f64) * 100.0,
+                _ => 0.0,
+            };
+            (pct * 100.0).round() / 100.0
+        })
+        .filter(|&pct| pct > 0.0);
 
     stripe::CreateCheckoutSessionSubscriptionData {
         application_fee_percent: fee_pct,
@@ -191,5 +196,25 @@ mod tests {
     fn subscription_fee_percent_has_at_most_two_decimals() {
         let data = subscription_data(&subscription_request());
         assert_eq!(data.application_fee_percent, Some(9.22));
+    }
+
+    /// The default fee is 0: the subscription must carry no
+    /// application_fee_percent at all, and the creator still gets the
+    /// whole transfer.
+    #[test]
+    fn zero_fee_subscription_sends_no_application_fee() {
+        let mut req = subscription_request();
+        req.platform_fee_cents = Some(0);
+        let data = subscription_data(&req);
+        assert_eq!(data.application_fee_percent, None);
+        assert_eq!(
+            data.transfer_data
+                .expect("transfer_data must be set")
+                .destination,
+            "acct_1CreatorTest"
+        );
+
+        req.platform_fee_cents = None;
+        assert_eq!(subscription_data(&req).application_fee_percent, None);
     }
 }

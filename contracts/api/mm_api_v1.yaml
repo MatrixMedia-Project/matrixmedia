@@ -938,7 +938,9 @@ components:
           format: double
           minimum: 0.0
           maximum: 0.5
-          description: Platform fee percentage (0.0 = self-hosted, 0.10 = 10% managed).
+          description: >-
+            Optional platform fee as a fraction (0.10 = 10%). Defaults to 0:
+            creators keep everything unless the operator sets a fee.
         created_at:
           type: string
           format: date-time

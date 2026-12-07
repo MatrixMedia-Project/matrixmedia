@@ -53,7 +53,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`contracts/api/baselines/`): a removed route or field, a changed type or a new
   required request field fails the build.
 
+### Changed
+- **The platform fee now defaults to 0: creators keep everything.**
+  `monetization.platform_fee_pct` (`MM_MONETIZATION_PLATFORM_FEE_PCT`, Helm
+  `platformFeePct`) stays available for operators who want to charge a fee
+  (up to 0.50), but its default moves from 0.10 to 0.0. A zero fee sends no
+  `application_fee_amount` or `application_fee_percent` to Stripe. Migration
+  V078 changes the `mm_creator_profiles.platform_fee_pct` column default to 0.
+  **Upgrade note:** a server that relied on the implicit 10% must now set the
+  fee itself. Creators who already have a profile keep the fee stored on it;
+  lowering it is the operator's call.
+
 ### Fixed
+- The admin dashboard's Creators page showed a 10% fee as "0.1%"; it now
+  shows the stored fraction as a percent.
 - The legacy event schemas now describe what the server sends: `source` on an
   ingest-started stream, `reason` on a terminal stream event, and Lightning
   donations (`currency: "sats"`, no fixed amount range).

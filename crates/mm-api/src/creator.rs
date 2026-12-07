@@ -183,11 +183,13 @@ async fn ensure_demo_stripe_account(
 
     // Single statement: insert the row if missing, otherwise patch the
     // stripe fields on the existing row. display_name defaults to the
-    // MXID since we have nothing better at this point.
+    // MXID since we have nothing better at this point. The fee is the
+    // configured one, as on every other creator insert — never the
+    // column's own default.
     sqlx::query(
         "INSERT INTO mm_creator_profiles
-            (user_id, display_name, stripe_account_id, onboarding_complete)
-         VALUES ($1, $1, $2, true)
+            (user_id, display_name, stripe_account_id, onboarding_complete, platform_fee_pct)
+         VALUES ($1, $1, $2, true, $3)
          ON CONFLICT (user_id) DO UPDATE
             SET stripe_account_id = EXCLUDED.stripe_account_id,
                 onboarding_complete = true,
@@ -195,6 +197,7 @@ async fn ensure_demo_stripe_account(
     )
     .bind(user_id)
     .bind(&account_id)
+    .bind(state.config().monetization.platform_fee_pct)
     .execute(pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;

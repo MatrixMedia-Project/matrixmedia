@@ -19,10 +19,12 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sqlx::PgPool;
 
 use mm_core::error::{ErrorCode, MMError};
+use mm_core::types::UserId;
 use mm_db::badge_db;
-use mm_matrix::client::RoomPower;
+use mm_matrix::client::{HomeserverClient, RoomPower};
 
 use crate::error::ApiError;
 use crate::middleware::AuthUser;
@@ -39,8 +41,8 @@ pub fn routes(state: SharedState) -> axum::Router {
         .with_state(state)
 }
 
-fn db_err(e: sqlx::Error) -> ApiError {
-    MMError::Database(e.to_string()).into()
+fn db_err(e: sqlx::Error) -> MMError {
+    MMError::Database(e.to_string())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -97,13 +99,9 @@ pub struct BadgesQuery {
     pub user_ids: Option<String>,
 }
 
-async fn room_badges(
-    _auth: AuthUser,
-    State(state): State<SharedState>,
-    Path(room_id): Path<String>,
-    Query(q): Query<BadgesQuery>,
-) -> Result<Json<Value>, ApiError> {
-    let raw = q.user_ids.unwrap_or_default();
+/// The `user_ids` query value as a sorted, de-duplicated id list: 400 when it
+/// is empty or names more than [`MAX_BATCH`] ids.
+fn parse_user_ids(raw: &str) -> Result<Vec<String>, MMError> {
     let mut user_ids: Vec<String> = raw
         .split(',')
         .map(|s| s.trim().to_string())
@@ -115,17 +113,57 @@ async fn room_badges(
         return Err(MMError::api(
             ErrorCode::InvalidRequest,
             "user_ids query parameter is required",
-        )
-        .into());
+        ));
     }
     if user_ids.len() > MAX_BATCH {
         return Err(MMError::api(
             ErrorCode::InvalidRequest,
             "at most 100 user_ids per request",
-        )
-        .into());
+        ));
     }
+    Ok(user_ids)
+}
 
+async fn room_badges(
+    auth: AuthUser,
+    State(state): State<SharedState>,
+    Path(room_id): Path<String>,
+    Query(q): Query<BadgesQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let user_ids = parse_user_ids(&q.user_ids.unwrap_or_default())?;
+    let cfg = state.config();
+    let body = room_badges_for(
+        &state.signup_pool,
+        &state.hs_client,
+        mm_core::http::shared(),
+        &cfg.matrix.homeserver_url,
+        &cfg.matrix.synapse_admin_token,
+        &auth.user_id,
+        &room_id,
+        &user_ids,
+    )
+    .await?;
+    Ok(Json(body))
+}
+
+/// The body of `GET /rooms/{room_id}/badges`: one entry per id in
+/// `user_ids` (already parsed by [`parse_user_ids`]), as
+/// `{ "room_id", "badges": [...] }`.
+///
+/// Public, and taking its dependencies as arguments, so tests can drive it
+/// against a real database and a stub Synapse (`AppState` is impractical to
+/// build in tests).
+#[allow(clippy::too_many_arguments)]
+pub async fn room_badges_for(
+    pool: &PgPool,
+    hs_client: &HomeserverClient,
+    _http: &reqwest::Client,
+    _homeserver_url: &str,
+    _synapse_admin_token: &str,
+    _caller: &UserId,
+    room_id: &str,
+    user_ids: &[String],
+) -> Result<Value, MMError> {
     let cache_key = format!("{room_id}|{}", user_ids.join(","));
     let derived = {
         let hit = cache()
@@ -136,11 +174,7 @@ async fn room_badges(
         match hit {
             Some((_, v)) => v,
             None => {
-                let power = state
-                    .hs_client
-                    .get_room_power(&room_id)
-                    .await
-                    .map_err(|e| -> ApiError { e.into() })?;
+                let power = hs_client.get_room_power(room_id).await?;
                 // Room v12 creators are not in power_levels; creators()
                 // includes them, so their subscribers get tier badges too.
                 let creators = power.creators();
@@ -148,12 +182,12 @@ async fn room_badges(
                 let mut tiers = Vec::new();
                 for creator in &creators {
                     tiers.extend(
-                        badge_db::active_tier_badges(&state.signup_pool, creator, &refs)
+                        badge_db::active_tier_badges(pool, creator, &refs)
                             .await
                             .map_err(db_err)?,
                     );
                 }
-                let derived = derive_badges(&power, &tiers, &user_ids);
+                let derived = derive_badges(&power, &tiers, user_ids);
                 if let Ok(mut c) = cache().lock() {
                     c.insert(cache_key.clone(), (Instant::now(), derived.clone()));
                 }
@@ -164,14 +198,11 @@ async fn room_badges(
 
     // Opt-out applies fresh: hiding is effective at once, for everyone.
     let refs: Vec<&str> = user_ids.iter().map(String::as_str).collect();
-    let hidden: std::collections::HashSet<String> = badge_db::hidden_users(
-        &state.signup_pool,
-        &refs,
-    )
-    .await
-    .map_err(db_err)?
-    .into_iter()
-    .collect();
+    let hidden: std::collections::HashSet<String> = badge_db::hidden_users(pool, &refs)
+        .await
+        .map_err(db_err)?
+        .into_iter()
+        .collect();
 
     let badges: Vec<Value> = user_ids
         .iter()
@@ -187,7 +218,7 @@ async fn room_badges(
             })
         })
         .collect();
-    Ok(Json(json!({ "room_id": room_id, "badges": badges })))
+    Ok(json!({ "room_id": room_id, "badges": badges }))
 }
 
 async fn get_badge_prefs(

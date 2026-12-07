@@ -2284,14 +2284,73 @@ pub struct UpdateStreamInfoRequest {
     /// Discoverability switch (V070): `false` unlists the stream, `true`
     /// lists it again; absent keeps it. Unlisting removes the live entry and
     /// the stream's recordings from search at once; relisting restores them.
+    /// Only the host may list an unlisted stream again; a room manager may
+    /// only unlist.
     pub discoverable: Option<bool>,
+}
+
+/// The unlist switch a stream edit may write. Listing an unlisted stream again is
+/// the host's call (owner ruling 2026-12-06): a room manager may unlist but never
+/// relist, so a non-host's `true` is refused while the stored switch is off. A
+/// non-host resending the stored `true` (apps send their whole form) is no change
+/// and is dropped, so a non-host never writes `true` and a host's unlist racing
+/// the edit always wins.
+fn writable_discoverable(
+    requested: Option<bool>,
+    stored: bool,
+    is_host: bool,
+) -> Result<Option<bool>, MMError> {
+    match requested {
+        Some(true) if !is_host && stored => Ok(None),
+        Some(true) if !is_host => Err(MMError::api(
+            ErrorCode::Forbidden,
+            "only the stream host can list it in search again",
+        )),
+        other => Ok(other),
+    }
+}
+
+#[cfg(test)]
+mod writable_discoverable_tests {
+    use super::writable_discoverable;
+
+    #[test]
+    fn the_host_writes_either_value() {
+        for stored in [true, false] {
+            assert_eq!(writable_discoverable(Some(true), stored, true).unwrap(), Some(true));
+            assert_eq!(writable_discoverable(Some(false), stored, true).unwrap(), Some(false));
+            assert_eq!(writable_discoverable(None, stored, true).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn a_manager_may_unlist_or_leave_the_switch_alone() {
+        for stored in [true, false] {
+            assert_eq!(writable_discoverable(Some(false), stored, false).unwrap(), Some(false));
+            assert_eq!(writable_discoverable(None, stored, false).unwrap(), None);
+        }
+    }
+
+    /// The race guard: a manager's resent `true` on a listed stream is dropped, never
+    /// written, so a host's unlist committed meanwhile is not undone.
+    #[test]
+    fn a_managers_resent_true_is_dropped_not_written() {
+        assert_eq!(writable_discoverable(Some(true), true, false).unwrap(), None);
+    }
+
+    #[test]
+    fn a_manager_cannot_relist() {
+        let err = writable_discoverable(Some(true), false, false).unwrap_err();
+        assert!(err.to_string().contains("only the stream host"), "{err}");
+    }
 }
 
 /// PATCH /streams/{id} -- Edit title/category/tags/language/rating and the
 /// unlist switch before, during or after a broadcast. Host, or a room manager
-/// (power level >= 50 in the stream's room). Republishes the stream marker
-/// with a bumped generation so viewers see the change without reconnecting,
-/// and brings search in line with the edit.
+/// (power level >= 50 in the stream's room); listing an unlisted stream again
+/// is the host's alone. Republishes the stream marker with a bumped generation
+/// so viewers see the change without reconnecting, and brings search in line
+/// with the edit.
 #[utoipa::path(
     patch,
     path = "/streams/{id}",
@@ -2300,7 +2359,7 @@ pub struct UpdateStreamInfoRequest {
     request_body = UpdateStreamInfoRequest,
     responses(
         (status = 200, description = "Updated stream info", body = StreamResponse),
-        (status = 401, description = "Missing/invalid MM JWT; or MM_FORBIDDEN: the caller is neither the host nor a room manager, or a moderator forced the stream's rating and the PATCH carries a different `content_rating` (resending the stored one is accepted). Nothing is stored", body = ErrorResponse),
+        (status = 401, description = "Missing/invalid MM JWT; or MM_FORBIDDEN: the caller is neither the host nor a room manager, or a moderator forced the stream's rating and the PATCH carries a different `content_rating` (resending the stored one is accepted), or a room manager sends `discoverable: true` for an unlisted stream (only the host lists it again; resending `true` for a listed stream is accepted). Nothing is stored", body = ErrorResponse),
         (status = 404, description = "Stream not found", body = ErrorResponse),
     ),
     security(("mm_jwt" = [])),
@@ -2364,6 +2423,12 @@ async fn update_stream_info(
         }
         other => other,
     };
+    // Only the host relists (see `writable_discoverable`); refused before any write.
+    let discoverable = writable_discoverable(
+        body.discoverable,
+        stream.discoverable,
+        stream.host_user_id == auth.user_id.0,
+    )?;
 
     if let Some(title) = &body.title {
         state.db.update_stream_title(&stream_id, Some(title)).await?;
@@ -2379,7 +2444,7 @@ async fn update_stream_info(
         || tags.is_some()
         || body.language.is_some()
         || content_rating.is_some()
-        || body.discoverable.is_some()
+        || discoverable.is_some()
     {
         switch_changed = state
             .db
@@ -2389,10 +2454,10 @@ async fn update_stream_info(
                 tags.clone().unwrap_or_else(|| stream.tags.clone()),
                 body.language.clone().or_else(|| stream.language.clone()),
                 content_rating.clone(),
-                body.discoverable,
+                discoverable,
             )
             .await?;
-        if let Some(d) = body.discoverable {
+        if let Some(d) = discoverable {
             stream.discoverable = d;
         }
         if let Some(c) = body.category_id {
@@ -2408,6 +2473,14 @@ async fn update_stream_info(
             stream.content_rating = r;
         }
     }
+    // A non-host's resent `true` was dropped and wrote nothing: answer with the switch
+    // as stored now, since a host's unlist may have landed after the read above.
+    if body.discoverable.is_some()
+        && discoverable.is_none()
+        && let Some(stored) = state.db.get_stream(&stream_id).await?
+    {
+        stream.discoverable = stored.discoverable;
+    }
 
     // Search follows every successful edit (best-effort, errors logged). Spawned right
     // after the writes, so a dropped request (or the homeserver I/O below) cannot cancel
@@ -2415,7 +2488,8 @@ async fn update_stream_info(
     // as stored. Any edit carrying the switch, changed or not, reconciles the host: a
     // cleanup an overlapping edit skipped is repaired by the next one. Only a change
     // drops trending's cache. A stream without a room row can be catalogued nowhere:
-    // "" makes the hook remove.
+    // "" makes the hook remove. A manager's resent `true` (dropped above) still
+    // carried the switch, so it reconciles too.
     let switch = match body.discoverable {
         None => crate::catalogue::SwitchEdit::Absent,
         Some(_) if switch_changed => crate::catalogue::SwitchEdit::Changed,
@@ -2432,7 +2506,7 @@ async fn update_stream_info(
     // A live stream this edit unlisted (it was listed): its go-live "started" in the
     // directory rooms gets its "ended".
     let unlisting_live =
-        body.discoverable == Some(false) && switch_changed && stream.status == "active";
+        discoverable == Some(false) && switch_changed && stream.status == "active";
     let directory_ended = if unlisting_live {
         let duration_ms = chrono::Utc::now()
             .signed_duration_since(stream.started_at)

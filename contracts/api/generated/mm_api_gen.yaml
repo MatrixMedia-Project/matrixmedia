@@ -815,7 +815,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/CreateStreamResponse'
         '400':
-          description: '`room_id` is not a Matrix room id (MM_INVALID_REQUEST)'
+          description: 'MM_INVALID_REQUEST: `room_id` is not a Matrix room id, or `content_rating` is not "general" or "mature". Nothing is created'
           content:
             application/json:
               schema:

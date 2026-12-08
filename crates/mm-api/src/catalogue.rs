@@ -371,6 +371,82 @@ pub fn eligible_channels(
 const DIRECTORY_PAGE_LIMIT: u32 = 100;
 const DIRECTORY_MAX_PAGES: usize = 50;
 
+/// Whether a listed room is encrypted, also when the bot is not in it.
+///
+/// The bot's own read of the room's current state (`check_room_encrypted`) decides
+/// whenever it answers. It answers 403 in a room the bot has not joined, so a public,
+/// unencrypted channel without the bot was never catalogued; when the bot's read fails
+/// and the Synapse admin token is set, the admin Room Details API, which answers for any
+/// room on this homeserver, decides instead. `Err` means neither could tell; the caller
+/// fails closed. Without the token this is the bot's read alone, as before.
+async fn channel_encrypted(
+    state: &SharedState,
+    cfg: &mm_core::config::Config,
+    room_id: &str,
+) -> Result<bool, mm_core::error::MMError> {
+    let bot_err = match state.hs_client.check_room_encrypted(room_id).await {
+        Ok(encrypted) => return Ok(encrypted),
+        Err(e) => e,
+    };
+    let token = cfg.matrix.synapse_admin_token.as_str();
+    if token.is_empty() {
+        return Err(bot_err);
+    }
+    encrypted_per_room_details(&cfg.matrix.homeserver_url, token, room_id)
+        .await
+        .map_err(|admin_err| mm_core::error::MMError::Homeserver(format!("{bot_err}; {admin_err}")))
+}
+
+/// `encryption` from the Synapse admin Room Details API
+/// (`GET /_synapse/admin/v1/rooms/{room_id}`): the algorithm, or `null` for an
+/// unencrypted room. Any other answer (request error, non-2xx including 404, a body
+/// without the field) is `Err`, never "not encrypted".
+async fn encrypted_per_room_details(
+    homeserver_url: &str,
+    token: &str,
+    room_id: &str,
+) -> Result<bool, mm_core::error::MMError> {
+    use mm_core::error::MMError;
+    let url = format!(
+        "{}/_synapse/admin/v1/rooms/{}",
+        homeserver_url.trim_end_matches('/'),
+        urlencoding::encode(room_id)
+    );
+    let resp = mm_core::http::shared()
+        .get(&url)
+        .header("Authorization", format!("Bearer {token}"))
+        .timeout(std::time::Duration::from_secs(5))
+        .send_timed(mm_core::http::DEP_SYNAPSE)
+        .await
+        .map_err(|e| MMError::Homeserver(format!("room details lookup: {e}")))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(MMError::Homeserver(format!(
+            "room details lookup: HTTP {status}"
+        )));
+    }
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| MMError::Homeserver(format!("room details lookup body: {e}")))?;
+    encryption_in_room_details(&body)
+        .ok_or_else(|| MMError::Homeserver("room details lookup: no encryption field".into()))
+}
+
+/// Room Details' `encryption`: `null` → not encrypted; any other value → encrypted
+/// (an unexpected shape is never read as "not encrypted"); missing → `None`.
+///
+/// Synapse fills Room Details from its room stats tables. As a guard against a room
+/// whose stats are missing (its state fields would read `null`), `null` is trusted only
+/// when `join_rules`, which every room has, came back too; otherwise `None`.
+fn encryption_in_room_details(body: &serde_json::Value) -> Option<bool> {
+    body.get("join_rules")?.as_str()?;
+    match body.get("encryption")? {
+        serde_json::Value::Null => Some(false),
+        _ => Some(true),
+    }
+}
+
 /// Make this server's public MatrixMedia channels the `kind=room` rows of the
 /// catalogue: write the eligible ones, tombstone the rest. With `dry_run`
 /// nothing is written or tombstoned; `written` and `unchanged` stay 0 and
@@ -423,9 +499,10 @@ pub async fn sync_local_channels_with_cap(
 
     let mm_rooms = mm_db::catalog_db::local_matrix_room_ids(pool).await?;
     let disabled = mm_db::catalog_db::mm_disabled_room_ids(pool).await?;
+    let cfg = state.config();
     let mut encrypted = std::collections::HashSet::new();
     for room in listed.iter().filter(|r| mm_rooms.contains(&r.room_id)) {
-        match state.hs_client.check_room_encrypted(&room.room_id).await {
+        match channel_encrypted(state, &cfg, &room.room_id).await {
             Ok(false) => {}
             Ok(true) => {
                 encrypted.insert(room.room_id.clone());
@@ -1118,6 +1195,33 @@ mod tests {
             canonical_alias: alias.map(Into::into),
             join_rule: jr.map(Into::into),
         }
+    }
+
+    #[test]
+    fn room_details_encryption_is_read_fail_closed() {
+        use serde_json::json;
+        let read = |encryption: serde_json::Value| {
+            encryption_in_room_details(&json!({ "join_rules": "public", "encryption": encryption }))
+        };
+        assert_eq!(read(json!(null)), Some(false));
+        assert_eq!(read(json!("m.megolm.v1.aes-sha2")), Some(true));
+        // An unexpected shape is never "not encrypted".
+        assert_eq!(read(json!("")), Some(true));
+        assert_eq!(read(json!({})), Some(true));
+        // No field: the lookup cannot tell, so the caller falls back.
+        assert_eq!(
+            encryption_in_room_details(&json!({ "join_rules": "public" })),
+            None
+        );
+        // Stats missing (state fields null): a null `encryption` proves nothing.
+        assert_eq!(
+            encryption_in_room_details(&json!({ "join_rules": null, "encryption": null })),
+            None
+        );
+        assert_eq!(
+            encryption_in_room_details(&json!({ "encryption": null })),
+            None
+        );
     }
 
     #[test]

@@ -451,6 +451,194 @@ async fn sync_writes_listed_channels_once_and_keeps_peer_rows() {
     );
 }
 
+/// The bot's own state read answers 403 in a room the bot has not joined ("not in room,
+/// and room previews are disabled"), so a public, unencrypted channel without the bot was
+/// never catalogued. The Synapse admin Room Details API answers for any room, so it
+/// decides when the bot cannot read and the admin token is set; a room neither can read
+/// still stays out.
+#[tokio::test]
+async fn a_listed_channel_the_bot_has_not_joined_is_catalogued() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let origin = Config::default().matrix.server_name.clone();
+    let tag = Uuid::new_v4().simple().to_string();
+    let open = format!("!nobot_open_{tag}:test");
+    let enc = format!("!nobot_enc_{tag}:test");
+    let down = format!("!nobot_down_{tag}:test");
+    for r in [&open, &enc, &down] {
+        seed_mm_room(&server.pool, r).await;
+        // The bot is in none of them.
+        server.stub.answer_get(
+            &format!("{r}/state/m.room.encryption/"),
+            StatusCode::FORBIDDEN,
+            serde_json::json!({ "errcode": "M_FORBIDDEN", "error": "not in room" }),
+        );
+    }
+    server.stub.answer_post(
+        "/publicRooms",
+        StatusCode::OK,
+        serde_json::json!({ "chunk": [
+            { "room_id": open, "name": "Bot not joined", "join_rule": "public" },
+            { "room_id": enc, "name": "Bot not joined, encrypted", "join_rule": "public" },
+            { "room_id": down, "name": "Bot not joined, unreadable", "join_rule": "public" },
+        ]}),
+    );
+    server.stub.answer_get(
+        &format!("/_synapse/admin/v1/rooms/{open}"),
+        StatusCode::OK,
+        serde_json::json!({ "room_id": open, "encryption": null, "join_rules": "public" }),
+    );
+    server.stub.answer_get(
+        &format!("/_synapse/admin/v1/rooms/{enc}"),
+        StatusCode::OK,
+        serde_json::json!({ "room_id": enc, "encryption": "m.megolm.v1.aes-sha2", "join_rules": "public" }),
+    );
+    server.stub.answer_get(
+        &format!("/_synapse/admin/v1/rooms/{down}"),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        serde_json::json!({ "errcode": "M_UNKNOWN" }),
+    );
+
+    let counts = mm_api::catalogue::sync_local_channels(&server.state, false)
+        .await
+        .unwrap();
+    assert_eq!((counts.eligible, counts.written), (1, 1), "{counts:?}");
+    assert_eq!(
+        row_title(&server.pool, &origin, &open).await.as_deref(),
+        Some("Bot not joined")
+    );
+    assert!(
+        row_title(&server.pool, &origin, &enc).await.is_none(),
+        "encrypted per the admin API"
+    );
+    assert!(
+        row_title(&server.pool, &origin, &down).await.is_none(),
+        "unreadable both ways: fail closed"
+    );
+    let asked_admin = server.stub.recorded().iter().any(|r| {
+        r.method == "GET"
+            && r.path
+                .ends_with(&format!("/_synapse/admin/v1/rooms/{open}"))
+    });
+    assert!(asked_admin, "the admin Room Details API was asked");
+}
+
+/// Where the bot can read the room, its read of the current state decides even when the
+/// admin Room Details answer (built from Synapse's room stats) says otherwise, and the
+/// admin API is not asked at all.
+#[tokio::test]
+async fn the_bots_own_read_decides_whenever_it_answers() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let origin = Config::default().matrix.server_name.clone();
+    let tag = Uuid::new_v4().simple().to_string();
+    let enc = format!("!bot_says_enc_{tag}:test");
+    let open = format!("!bot_says_open_{tag}:test");
+    seed_mm_room(&server.pool, &enc).await;
+    seed_mm_room(&server.pool, &open).await;
+    // The bot sees an encryption event in `enc`; `open` has none (the stub's default 404).
+    server.stub.answer_get(
+        &format!("{enc}/state/m.room.encryption/"),
+        StatusCode::OK,
+        serde_json::json!({ "algorithm": "m.megolm.v1.aes-sha2" }),
+    );
+    // Stale admin answers that contradict the bot.
+    server.stub.answer_get(
+        &format!("/_synapse/admin/v1/rooms/{enc}"),
+        StatusCode::OK,
+        serde_json::json!({ "room_id": enc, "encryption": null, "join_rules": "public" }),
+    );
+    server.stub.answer_get(
+        &format!("/_synapse/admin/v1/rooms/{open}"),
+        StatusCode::OK,
+        serde_json::json!({ "room_id": open, "encryption": "m.megolm.v1.aes-sha2", "join_rules": "public" }),
+    );
+    server.stub.answer_post(
+        "/publicRooms",
+        StatusCode::OK,
+        serde_json::json!({ "chunk": [
+            { "room_id": enc, "name": "Bot reads encrypted", "join_rule": "public" },
+            { "room_id": open, "name": "Bot reads open", "join_rule": "public" },
+        ]}),
+    );
+
+    let counts = mm_api::catalogue::sync_local_channels(&server.state, false)
+        .await
+        .unwrap();
+    assert_eq!((counts.eligible, counts.written), (1, 1), "{counts:?}");
+    assert_eq!(
+        row_title(&server.pool, &origin, &open).await.as_deref(),
+        Some("Bot reads open")
+    );
+    assert!(
+        row_title(&server.pool, &origin, &enc).await.is_none(),
+        "the bot's read says encrypted"
+    );
+    let asked_admin = server.stub.recorded().iter().any(|r| {
+        r.path.ends_with(&format!("/_synapse/admin/v1/rooms/{enc}"))
+            || r.path
+                .ends_with(&format!("/_synapse/admin/v1/rooms/{open}"))
+    });
+    assert!(
+        !asked_admin,
+        "the admin API is asked only when the bot cannot read the room"
+    );
+}
+
+/// Without the admin token the bot's read is the only source, as before: a room the bot
+/// has not joined cannot be read and stays out.
+#[tokio::test]
+async fn without_the_admin_token_a_channel_the_bot_has_not_joined_stays_out() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start_with(60, |c| c.matrix.synapse_admin_token.clear()).await else {
+        return;
+    };
+    let origin = Config::default().matrix.server_name.clone();
+    let tag = Uuid::new_v4().simple().to_string();
+    let open = format!("!nobot_notoken_{tag}:test");
+    let joined = format!("!joined_notoken_{tag}:test");
+    seed_mm_room(&server.pool, &open).await;
+    seed_mm_room(&server.pool, &joined).await;
+    server.stub.answer_get(
+        &format!("{open}/state/m.room.encryption/"),
+        StatusCode::FORBIDDEN,
+        serde_json::json!({ "errcode": "M_FORBIDDEN", "error": "not in room" }),
+    );
+    // The admin API would say "not encrypted", but without the token it must not be asked.
+    server.stub.answer_get(
+        &format!("/_synapse/admin/v1/rooms/{open}"),
+        StatusCode::OK,
+        serde_json::json!({ "room_id": open, "encryption": null }),
+    );
+    server.stub.answer_post(
+        "/publicRooms",
+        StatusCode::OK,
+        serde_json::json!({ "chunk": [
+            { "room_id": open, "name": "Bot not joined", "join_rule": "public" },
+            { "room_id": joined, "name": "Bot joined", "join_rule": "public" },
+        ]}),
+    );
+
+    let counts = mm_api::catalogue::sync_local_channels(&server.state, false)
+        .await
+        .unwrap();
+    assert_eq!((counts.eligible, counts.written), (1, 1), "{counts:?}");
+    assert_eq!(
+        row_title(&server.pool, &origin, &joined).await.as_deref(),
+        Some("Bot joined")
+    );
+    assert!(
+        row_title(&server.pool, &origin, &open).await.is_none(),
+        "fail closed without the token"
+    );
+    let asked_admin = server
+        .stub
+        .recorded()
+        .iter()
+        .any(|r| r.path.contains("/_synapse/admin/v1/rooms/"));
+    assert!(!asked_admin, "no admin call without the admin token");
+}
+
 #[tokio::test]
 async fn truncated_directory_read_removes_nothing() {
     let _serial = SYNC_LOCK.lock().await;

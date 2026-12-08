@@ -65,6 +65,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lowering it is the operator's call.
 
 ### Fixed
+- **A public channel the bot has not joined is now searchable.** The channel
+  sync read each listed room's encryption as the bot, and Synapse answers that
+  read with 403 in a room the bot is not in, so such a channel was left out of
+  the catalogue (and logged a warning every minute). The bot's read still
+  decides whenever it answers; when it fails and `MM_SYNAPSE_ADMIN_TOKEN` is
+  set, the sync reads `encryption` from the Synapse admin Room Details API
+  (`GET /_synapse/admin/v1/rooms/{room_id}`), which answers without
+  membership. A room neither can read still stays out.
 - The admin dashboard's Creators page showed a 10% fee as "0.1%"; it now
   shows the stored fraction as a percent.
 - The legacy event schemas now describe what the server sends: `source` on an

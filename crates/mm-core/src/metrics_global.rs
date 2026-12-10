@@ -460,6 +460,18 @@ pub static STREAM_PAUSES_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     .expect("mm_stream_pauses_total definition")
 });
 
+/// Go-lives the server refused, by reason. Today the only reason is `balance`: the credit
+/// rules are in force and the host's account balance is below zero (402
+/// `MM_BALANCE_TOO_LOW`). Each refusal also writes one log line; the edge's access log
+/// keeps no status codes, so without these a refusal leaves no trace.
+pub static GO_LIVE_REFUSALS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        opts!("mm_go_live_refusals_total", "Go-lives refused by the server, by reason"),
+        &["reason"],
+    )
+    .expect("mm_go_live_refusals_total definition")
+});
+
 /// How long a pause lasted, observed when it ends by a resume (the watcher clears the mark)
 /// or by the pause limit (the sweep ends the stream). Ends by the host or the duration cap
 /// are not observed. Label-free on purpose: the reason
@@ -694,6 +706,7 @@ pub fn register_all(registry: &Registry) -> prometheus::Result<()> {
     registry.register(Box::new(STREAMS_PAUSED.clone()))?;
     registry.register(Box::new(STREAM_PAUSES_TOTAL.clone()))?;
     registry.register(Box::new(STREAM_PAUSE_SECONDS.clone()))?;
+    registry.register(Box::new(GO_LIVE_REFUSALS_TOTAL.clone()))?;
     registry.register(Box::new(RELAY_VIEWER_CAPACITY.clone()))?;
     registry.register(Box::new(RELAY_VIEWERS_CURRENT.clone()))?;
     Ok(())
@@ -793,6 +806,20 @@ mod tests {
         for want in ["mm_streams_paused", "mm_stream_pauses_total", "mm_stream_pause_seconds"] {
             assert!(names.iter().any(|n| n == want), "{want} missing from {names:?}");
         }
+    }
+
+    /// The go-live refusal counter reaches the exposition once a series exists.
+    #[test]
+    fn go_live_refusals_metric_is_registered() {
+        let r = Registry::new();
+        register_all(&r).expect("register");
+        GO_LIVE_REFUSALS_TOTAL.with_label_values(&["balance"]).inc_by(0);
+
+        let names: Vec<String> = r.gather().iter().map(|f| f.get_name().to_string()).collect();
+        assert!(
+            names.iter().any(|n| n == "mm_go_live_refusals_total"),
+            "mm_go_live_refusals_total missing from {names:?}"
+        );
     }
 
     /// Registering twice into the *same* registry is an error — this is what would bite

@@ -82,8 +82,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of `m.room.power_levels`, so the chat badges route gave them no `creator`
   badge and their subscribers no tier badge, and stream-info edits refused
   them as room managers. The server now reads the `m.room.create` event too.
+- **The credit rules can be switched on from `.env`.** mm-core reads
+  `MM_BILLING_ENABLED` and `MM_LADDER_MODE` only from its environment, and the
+  compose template never passed them, so billing stayed off whatever `.env`
+  said. The template now passes both, defaulting to the core's own `false` and
+  `observe`. An installed `docker-compose.yml` gets them when it is refreshed
+  from the template (re-run `install.sh`); `mmctl upgrade` warns until then.
+- **A go-live refused for balance leaves a trace.** A 402
+  `MM_BALANCE_TOO_LOW` at stream start wrote no log line. mm-core now logs one
+  `info` line and counts `mm_go_live_refusals_total{reason="balance"}`.
 
 ### Security
+- **mm-core's healthcheck no longer carries the admin token.** It sent
+  `MM_ADMIN_TOKEN` on curl's command line, so every probe showed it in the
+  host's process list and `docker inspect` printed it. It now probes
+  `http://127.0.0.1:6167/readyz`, which needs no token. This is also stricter:
+  the admin `/health` answered 200 even with the database in error, and
+  `/readyz` answers 503 then. `MM_ADMIN_TOKEN` is still in the container's
+  environment. An installed `docker-compose.yml` keeps the old probe until it is
+  refreshed from the template; `mmctl upgrade` warns until then.
 - **Chat badges no longer reveal subscriptions outside the room.**
   `GET /_mm/client/v1/rooms/{room_id}/badges` ignored who was asking and
   answered for any user id, so any signed-in account could read anyone's

@@ -111,7 +111,24 @@ pub async fn start_decision_with(
             "go-live gate (observe): in degrade mode it would {would}"
         );
     }
-    decide_start(true, mode, &quote, &settings)
+    let decision = decide_start(true, mode, &quote, &settings);
+    if decision == StartDecision::Refuse {
+        note_refusal(host_user_id, mode);
+    }
+    decision
+}
+
+/// A refused go-live leaves a trace an operator can find: one log line and the counter.
+/// `info`, not `warn`: refusing is the rule working, not a fault.
+fn note_refusal(host_user_id: &str, mode: LadderMode) {
+    tracing::info!(
+        user_id = %host_user_id,
+        ladder_mode = %mode,
+        "go-live gate: refused, the account's balance is below zero (402 MM_BALANCE_TOO_LOW)"
+    );
+    mm_core::metrics_global::GO_LIVE_REFUSALS_TOTAL
+        .with_label_values(&["balance"])
+        .inc();
 }
 
 /// What becomes of a stream whose account could not be read or priced, for the log

@@ -454,6 +454,60 @@ teardown() { teardown_tmp; }
   [[ "$block" != *"http://localhost"* ]]
 }
 
+@test "mm-core healthcheck carries no token and probes explicit 127.0.0.1:6167/readyz" {
+  # A token on the probe's command line shows in the host's process list at every probe
+  # and in `docker inspect`. /readyz needs none. The client listener binds IPv4, so no
+  # bare localhost (see the mm-web test above).
+  block="$(awk '/^  mm-core:/,/^  mm-fleet-runner:/' "$DEPLOY_ROOT/docker-compose.tmpl.yml")"
+  health="$(awk '/^    healthcheck:/,/^    networks:/' <<<"$block")"
+  grep -q 'http://127.0.0.1:6167/readyz' <<<"$health"
+  [[ "$health" != *"Authorization"* ]]
+  [[ "$health" != *"MM_ADMIN_TOKEN"* ]]
+  [[ "$health" != *"http://localhost"* ]]
+}
+
+@test "mm-core gets the credit-rule switches from .env, defaulting to the core's own (off, observe)" {
+  block="$(awk '/^  mm-core:/,/^  mm-fleet-runner:/' "$DEPLOY_ROOT/docker-compose.tmpl.yml")"
+  grep -qF 'MM_BILLING_ENABLED: ${MM_BILLING_ENABLED:-false}' <<<"$block"
+  grep -qF 'MM_LADDER_MODE: ${MM_LADDER_MODE:-observe}' <<<"$block"
+  # The example documents both and never ships billing on.
+  grep -q '^# MM_BILLING_ENABLED=false$' "$DEPLOY_ROOT/.env.example"
+  run grep -E '^[[:space:]]*MM_BILLING_ENABLED=true' "$DEPLOY_ROOT/.env.example"
+  [ "$status" -eq 1 ]
+}
+
+@test "compose_passes_credit_switches tells old compose files from new ones" {
+  printf 'services:\n  mm-core:\n    environment:\n      # MM_BILLING_ENABLED: in a comment\n      MM_FLEET_MODE: ${MM_FLEET_MODE:-frozen}\n' > "$MM_ROOT/docker-compose.yml"
+  run compose_passes_credit_switches
+  [ "$status" -ne 0 ]
+  echo '      MM_BILLING_ENABLED: ${MM_BILLING_ENABLED:-false}' >> "$MM_ROOT/docker-compose.yml"
+  run compose_passes_credit_switches
+  [ "$status" -ne 0 ]   # both are needed: billing alone leaves the ladder observing
+  echo '      MM_LADDER_MODE: ${MM_LADDER_MODE:-observe}' >> "$MM_ROOT/docker-compose.yml"
+  run compose_passes_credit_switches
+  [ "$status" -eq 0 ]
+  cp "$DEPLOY_ROOT/docker-compose.tmpl.yml" "$MM_ROOT/docker-compose.yml"
+  run compose_passes_credit_switches
+  [ "$status" -eq 0 ]
+}
+
+@test "compose_probe_sends_admin_token finds the old mm-core healthcheck, and the template has none" {
+  printf 'services:\n  mm-core:\n    healthcheck:\n      test:\n        - CMD\n        - curl\n        - -H\n        - "Authorization: Bearer ${MM_ADMIN_TOKEN}"\n' > "$MM_ROOT/docker-compose.yml"
+  run compose_probe_sends_admin_token
+  [ "$status" -eq 0 ]
+  printf 'services:\n  mm-core:\n    # was: "Authorization: Bearer ${MM_ADMIN_TOKEN}"\n' > "$MM_ROOT/docker-compose.yml"
+  run compose_probe_sends_admin_token
+  [ "$status" -ne 0 ]
+  cp "$DEPLOY_ROOT/docker-compose.tmpl.yml" "$MM_ROOT/docker-compose.yml"
+  run compose_probe_sends_admin_token
+  [ "$status" -ne 0 ]
+}
+
+@test "mmctl upgrade warns about a compose file without the credit switches or with the token probe" {
+  grep -q 'if ! compose_passes_credit_switches; then' "$DEPLOY_ROOT/lib/lifecycle.sh"
+  grep -q 'if compose_probe_sends_admin_token; then' "$DEPLOY_ROOT/lib/lifecycle.sh"
+}
+
 @test "generate_secrets makes POSTGRES_MEDIA_WORKER_PASS, and .env.example never ships the worker enabled" {
   generate_secrets
   grep -q '^POSTGRES_MEDIA_WORKER_PASS=[0-9a-f]\{32\}$' "$MM_ROOT/.env.secrets"

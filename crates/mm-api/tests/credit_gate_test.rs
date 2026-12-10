@@ -11,6 +11,7 @@ use chrono::Utc;
 use mm_api::credit_gate::{start_decision_with, StartDecision};
 use mm_core::config::Config;
 use mm_core::fleet::ladder::LadderMode;
+use mm_core::metrics_global::GO_LIVE_REFUSALS_TOTAL;
 use mm_db::test_support::require_or_try_pool as try_pool;
 use sqlx::PgPool;
 use tokio::sync::{Mutex, MutexGuard};
@@ -140,6 +141,37 @@ async fn an_account_below_zero_is_refused_and_one_at_zero_is_not() {
         start_decision_with(Some(&pool), &config(false, LadderMode::Degrade), ALICE, now).await,
         StartDecision::Go { relays: true }
     );
+}
+
+/// A refused go-live is counted (and logged); a start let through is not. The file's lock
+/// keeps the other tests here from moving the counter meanwhile.
+#[tokio::test]
+async fn only_a_refused_go_live_is_counted() {
+    let Some((pool, _guard)) = fresh().await else {
+        return;
+    };
+    price(&pool, "egress_gb", 500).await;
+    price(&pool, "relay_hour", 1200).await;
+    wallet(&pool, ALICE, 100).await;
+    unrated_usage(&pool, ALICE, "egress_gb", 1000).await;
+    wallet(&pool, BOB, 0).await;
+
+    let refused = || GO_LIVE_REFUSALS_TOTAL.with_label_values(&["balance"]).get();
+    let before = refused();
+    let now = Utc::now();
+    let degrade = config(true, LadderMode::Degrade);
+
+    // Let through: Bob at zero, and Alice while observing or with billing off.
+    start_decision_with(Some(&pool), &degrade, BOB, now).await;
+    start_decision_with(Some(&pool), &config(true, LadderMode::Observe), ALICE, now).await;
+    start_decision_with(Some(&pool), &config(false, LadderMode::Degrade), ALICE, now).await;
+    assert_eq!(refused(), before, "a start that goes ahead is not a refusal");
+
+    assert_eq!(
+        start_decision_with(Some(&pool), &degrade, ALICE, now).await,
+        StartDecision::Refuse
+    );
+    assert_eq!(refused(), before + 1, "the refusal is counted once");
 }
 
 #[tokio::test]

@@ -229,6 +229,16 @@ mm_upgrade() {
          "ad upload fails with a 500 until it is refreshed from docker-compose.tmpl.yml (re-run" \
          "install.sh, which also creates \$MM_ROOT/ad-media). Ad serving and everything else is unaffected."
   fi
+  if ! compose_passes_credit_switches; then
+    warn "docker-compose.yml predates the credit switches: MM_BILLING_ENABLED and MM_LADDER_MODE in .env" \
+         "do not reach mm-core, so the credit rules stay off whatever .env says, until it is refreshed" \
+         "from docker-compose.tmpl.yml (re-run install.sh). Nothing breaks meanwhile."
+  fi
+  if compose_probe_sends_admin_token; then
+    warn "docker-compose.yml still sends MM_ADMIN_TOKEN in mm-core's healthcheck: the token is on curl's" \
+         "command line at every probe (host process list, docker inspect) until it is refreshed from" \
+         "docker-compose.tmpl.yml (re-run install.sh), which probes /readyz without a token."
+  fi
 
   # Again, now: the backup above can take minutes, and a server rented meanwhile is exactly
   # what the first check could not have seen. Nothing has been pulled or restarted yet.

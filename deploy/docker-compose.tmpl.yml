@@ -151,6 +151,11 @@ services:
       # MM_FLEET_MODE as an error, not as unset.
       MM_FLEET_MODE: ${MM_FLEET_MODE:-frozen}
       MM_FLEET_ORPHAN_MIN_AGE_SECS: ${MM_FLEET_ORPHAN_MIN_AGE_SECS:-1800}
+      # Credit rules, read from .env at boot (change them there, then `mmctl start`). Only
+      # mm-core reads them. The defaults are the core's own: billing off, ladder observing.
+      # Non-empty on purpose: mm-core logs an empty MM_LADDER_MODE as an error.
+      MM_BILLING_ENABLED: ${MM_BILLING_ENABLED:-false}
+      MM_LADDER_MODE: ${MM_LADDER_MODE:-observe}
       # Where ad uploads land (internal spec 2026-10-11 §5.10): only incoming/ is mounted below,
       # so mm-core can write nothing the public web root serves. mm-media-worker converts these
       # files and publishes the result into web/ads/r/ itself.
@@ -163,14 +168,12 @@ services:
         condition: service_healthy
       livekit:
         condition: service_healthy
+    # /readyz needs no token: 200 when the database answers, 503 when it does not. The old
+    # check sent the admin token on curl's command line, so every probe showed it in the
+    # host's process list and `docker inspect` printed it. 127.0.0.1, not localhost: the
+    # client listener binds IPv4, and localhost can resolve to ::1 first.
     healthcheck:
-      test:
-        - CMD
-        - curl
-        - -sf
-        - -H
-        - "Authorization: Bearer ${MM_ADMIN_TOKEN}"
-        - http://localhost:6168/_mm/admin/v1/health
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:6167/readyz"]
       interval: 30s
       timeout: 5s
       retries: 3

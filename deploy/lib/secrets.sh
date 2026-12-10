@@ -95,6 +95,22 @@ compose_passes_settings_previous_key() {
   grep -qE '^[[:space:]]*MM_SETTINGS_ENCRYPTION_KEY_PREVIOUS:' "$MM_ROOT/docker-compose.yml" 2>/dev/null
 }
 
+# compose_passes_credit_switches -- true when the rendered compose file hands both
+# MM_BILLING_ENABLED and MM_LADDER_MODE to mm-core (non-comment lines). Files rendered
+# before them don't: the two .env values never reach the container, so the credit rules
+# stay off whatever .env says.
+compose_passes_credit_switches() {
+  grep -qE '^[[:space:]]*MM_BILLING_ENABLED:' "$MM_ROOT/docker-compose.yml" 2>/dev/null \
+    && grep -qE '^[[:space:]]*MM_LADDER_MODE:' "$MM_ROOT/docker-compose.yml" 2>/dev/null
+}
+
+# compose_probe_sends_admin_token -- true when the rendered compose file still sends the
+# admin token in a probe (a non-comment line), as mm-core's healthcheck did before it moved
+# to /readyz. The token is then on curl's command line at every probe.
+compose_probe_sends_admin_token() {
+  grep -qE '^[[:space:]]*[^#[:space:]].*Bearer \$\{MM_ADMIN_TOKEN\}' "$MM_ROOT/docker-compose.yml" 2>/dev/null
+}
+
 # File permission model ("more secure approach", cutover decision B2):
 #
 #   $MM_ROOT/secrets/<compose secret file>   root:matrixmedia(101), 0640.

@@ -93,6 +93,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `info` line and counts `mm_go_live_refusals_total{reason="balance"}`.
 
 ### Security
+- **The edge re-attach helper keeps the ad media worker sandboxed.**
+  `deploy/lib/edge-attach.sh` connected `mm-media-worker` to the external edge
+  network after each deploy, giving a container that is meant to have no way out
+  (it runs ffmpeg on uploads) an internet route. It now attaches only
+  `mm-core`, `mm-switch` and `mm-web`. A container attached earlier stays
+  attached until it is recreated or disconnected.
 - **mm-core's healthcheck no longer carries the admin token.** It sent
   `MM_ADMIN_TOKEN` on curl's command line, so every probe showed it in the
   host's process list and `docker inspect` printed it. It now probes

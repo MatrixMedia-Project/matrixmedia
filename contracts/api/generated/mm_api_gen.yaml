@@ -2320,6 +2320,14 @@ components:
       - room_id
       - media_type
       properties:
+        allow_lightning_tips:
+          type:
+          - boolean
+          - 'null'
+          description: |-
+            "Allow Lightning tips" (V079). `None` or `true` = viewers may tip with
+            Lightning. `false` = `POST /donations` refuses Lightning for this stream
+            (card tips are not affected). Fixed at go-live.
         category_id:
           type:
           - string
@@ -3340,8 +3348,14 @@ components:
       - tags
       - content_rating
       - discoverable
+      - allow_lightning_tips
       - paused
       properties:
+        allow_lightning_tips:
+          type: boolean
+          description: |-
+            Whether viewers may tip this stream with Lightning (V079). `false` =
+            the host turned it off at go-live: clients hide the Lightning option.
         category_id:
           type:
           - string

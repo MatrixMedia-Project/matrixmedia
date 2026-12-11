@@ -60,6 +60,7 @@ fn stream() -> Stream {
         content_rating: "general".into(),
         rating_forced: false,
         discoverable: true,
+        allow_lightning_tips: true,
         paused_since: None,
         pause_reason: None,
     }

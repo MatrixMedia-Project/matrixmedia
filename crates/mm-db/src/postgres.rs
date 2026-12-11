@@ -13,7 +13,7 @@ use crate::models::{
     CaptionTrack, ContentCategory, ContentGate, CreatorBlock, CreatorFollow, CreatorProfile,
     Donation, DonationStatus, FollowRoom, InteractionSummary, MockUser, Participant, Recording,
     RecordingStatus, Room,
-    ServerConfigEntry, Stream, SubscriptionTier, TrendingEntry, UserInteraction,
+    ServerConfigEntry, Stream, StreamSwitches, SubscriptionTier, TrendingEntry, UserInteraction,
 };
 use crate::models::{Subscription, SubscriptionStatus};
 
@@ -217,7 +217,7 @@ impl Database for PgDatabase {
     // Streams
     // -----------------------------------------------------------------------
 
-    async fn create_stream_with_discoverable(
+    async fn create_stream_with_switches(
         &self,
         room_id: i64,
         host_user_id: &UserId,
@@ -226,14 +226,14 @@ impl Database for PgDatabase {
         sfu_room_id: Option<&str>,
         min_tier_level: Option<i32>,
         media_path: &str,
-        discoverable: bool,
+        switches: StreamSwitches,
     ) -> Result<Stream, MMError> {
         let id = Uuid::new_v4().to_string();
 
         // Single round-trip with RETURNING.
         let row = sqlx::query(
-            "INSERT INTO mm_streams (id, room_id, host_user_id, media_type, title, status, participant_count, sfu_room_id, min_tier_level, media_path, discoverable)
-             VALUES ($1, $2, $3, $4, $5, 'active', 0, $6, $7, $8, $9)
+            "INSERT INTO mm_streams (id, room_id, host_user_id, media_type, title, status, participant_count, sfu_room_id, min_tier_level, media_path, discoverable, allow_lightning_tips)
+             VALUES ($1, $2, $3, $4, $5, 'active', 0, $6, $7, $8, $9, $10)
              RETURNING *",
         )
         .bind(&id)
@@ -244,7 +244,8 @@ impl Database for PgDatabase {
         .bind(sfu_room_id)
         .bind(min_tier_level)
         .bind(media_path)
-        .bind(discoverable)
+        .bind(switches.discoverable)
+        .bind(switches.allow_lightning_tips)
         .fetch_one(&self.pool)
         .await
         .map_err(db_err)?;

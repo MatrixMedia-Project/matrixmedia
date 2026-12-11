@@ -118,6 +118,10 @@ pub struct Stream {
     /// written to the public catalogue / announced.
     #[serde(default = "default_discoverable")]
     pub discoverable: bool,
+    /// The host's "Allow Lightning tips" switch (V079), set at go-live: false =
+    /// `POST /donations` refuses the Lightning rail for this stream.
+    #[serde(default = "default_allow_lightning_tips")]
+    pub allow_lightning_tips: bool,
     /// Since when the stream is paused (V068). `None` while it is not. A paused stream
     /// keeps `status = "active"`.
     #[serde(default)]
@@ -129,6 +133,30 @@ pub struct Stream {
 
 fn default_discoverable() -> bool {
     true
+}
+
+fn default_allow_lightning_tips() -> bool {
+    true
+}
+
+/// The choices a host makes at go-live that are stored in the same insert as
+/// the stream row, so it never exists, not even for a moment, without them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamSwitches {
+    /// V070: false = unlisted.
+    pub discoverable: bool,
+    /// V079: false = no Lightning tips.
+    pub allow_lightning_tips: bool,
+}
+
+impl Default for StreamSwitches {
+    /// What an app that sends neither field gets.
+    fn default() -> Self {
+        Self {
+            discoverable: default_discoverable(),
+            allow_lightning_tips: default_allow_lightning_tips(),
+        }
+    }
 }
 
 /// One row of the public discovery catalogue (V070). Only public,
@@ -241,6 +269,7 @@ impl Stream {
                 .unwrap_or_else(default_content_rating),
             rating_forced: row.try_get::<i64, _>("rating_forced").unwrap_or(0) != 0,
             discoverable: row.try_get::<i64, _>("discoverable").unwrap_or(1) != 0,
+            allow_lightning_tips: row.try_get::<i64, _>("allow_lightning_tips").unwrap_or(1) != 0,
             paused_since: row
                 .try_get::<Option<String>, _>("paused_since")
                 .unwrap_or(None)
@@ -293,6 +322,7 @@ impl Stream {
                 .unwrap_or_else(default_content_rating),
             rating_forced: row.try_get("rating_forced").unwrap_or(false),
             discoverable: row.try_get("discoverable").unwrap_or(true),
+            allow_lightning_tips: row.try_get("allow_lightning_tips").unwrap_or(true),
             paused_since: row.try_get("paused_since").unwrap_or(None),
             pause_reason: row.try_get("pause_reason").unwrap_or(None),
         })

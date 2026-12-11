@@ -128,6 +128,11 @@ pub struct CreateStreamRequest {
     /// = unlisted: it is never catalogued; room members still see and join it.
     #[serde(default)]
     pub discoverable: Option<bool>,
+    /// "Allow Lightning tips" (V079). `None` or `true` = viewers may tip with
+    /// Lightning. `false` = `POST /donations` refuses Lightning for this stream
+    /// (card tips are not affected). Fixed at go-live.
+    #[serde(default)]
+    pub allow_lightning_tips: Option<bool>,
 }
 
 /// Response for `POST /streams`.
@@ -191,6 +196,9 @@ pub struct StreamResponse {
     /// Discoverability switch (V070): `false` = unlisted (never in search,
     /// trending or the directory). Set at go-live or with `PATCH /streams/{id}`.
     pub discoverable: bool,
+    /// Whether viewers may tip this stream with Lightning (V079). `false` =
+    /// the host turned it off at go-live: clients hide the Lightning option.
+    pub allow_lightning_tips: bool,
     /// Whether the broadcast is paused (the stream stays `active`; no media flows).
     pub paused: bool,
     /// When the pause began (RFC 3339). `None` while not paused.
@@ -833,7 +841,7 @@ pub(crate) async fn create_stream_record(
     e2ee_requested: bool,
     min_tier: Option<i32>,
     min_tier_level: Option<i32>,
-    discoverable: bool,
+    switches: mm_db::models::StreamSwitches,
 ) -> Result<CreatedStreamRecord, ApiError> {
     let cfg = state.config();
 
@@ -953,7 +961,7 @@ pub(crate) async fn create_stream_record(
     };
     let stream = state
         .db
-        .create_stream_with_discoverable(
+        .create_stream_with_switches(
             room.id,
             host_user_id,
             title,
@@ -961,7 +969,7 @@ pub(crate) async fn create_stream_record(
             Some(&sfu_room.name),
             min_tier_level,
             media_path.as_str(),
-            discoverable,
+            switches,
         )
         .await?;
 
@@ -1267,7 +1275,10 @@ async fn create_stream(
         body.e2ee,
         body.min_tier,
         body.min_tier_level,
-        body.discoverable.unwrap_or(true),
+        mm_db::models::StreamSwitches {
+            discoverable: body.discoverable.unwrap_or(true),
+            allow_lightning_tips: body.allow_lightning_tips.unwrap_or(true),
+        },
     )
     .await?;
     let mut stream = record.stream;
@@ -2357,6 +2368,7 @@ fn stream_response(stream: mm_db::models::Stream) -> StreamResponse {
         language: stream.language,
         content_rating: stream.content_rating,
         discoverable: stream.discoverable,
+        allow_lightning_tips: stream.allow_lightning_tips,
         paused: stream.paused_since.is_some(),
         paused_since: stream.paused_since.map(|t| t.to_rfc3339()),
         pause_reason: stream.pause_reason,

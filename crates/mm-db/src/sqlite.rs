@@ -14,8 +14,8 @@ use crate::models::{
     CaptionTrack, ContentCategory, ContentGate, CreatorBlock, CreatorFollow, CreatorProfile,
     Donation, FollowRoom,
     DonationStatus, InteractionSummary, MockUser, Participant, Recording, RecordingStatus, Room,
-    ServerConfigEntry, Stream, Subscription, SubscriptionStatus, SubscriptionTier, TrendingEntry,
-    UserInteraction,
+    ServerConfigEntry, Stream, StreamSwitches, Subscription, SubscriptionStatus, SubscriptionTier,
+    TrendingEntry, UserInteraction,
 };
 
 /// SQLite-backed database implementation.
@@ -180,7 +180,7 @@ impl Database for SqliteDatabase {
     // Streams
     // -----------------------------------------------------------------------
 
-    async fn create_stream_with_discoverable(
+    async fn create_stream_with_switches(
         &self,
         room_id: i64,
         host_user_id: &UserId,
@@ -189,14 +189,14 @@ impl Database for SqliteDatabase {
         sfu_room_id: Option<&str>,
         min_tier_level: Option<i32>,
         media_path: &str,
-        discoverable: bool,
+        switches: StreamSwitches,
     ) -> Result<Stream, MMError> {
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
 
         sqlx::query(
-            "INSERT INTO mm_streams (id, room_id, host_user_id, media_type, title, status, participant_count, started_at, sfu_room_id, min_tier_level, media_path, discoverable)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'active', 0, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO mm_streams (id, room_id, host_user_id, media_type, title, status, participant_count, started_at, sfu_room_id, min_tier_level, media_path, discoverable, allow_lightning_tips)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'active', 0, ?6, ?7, ?8, ?9, ?10, ?11)",
         )
         .bind(&id)
         .bind(room_id)
@@ -207,7 +207,8 @@ impl Database for SqliteDatabase {
         .bind(sfu_room_id)
         .bind(min_tier_level)
         .bind(media_path)
-        .bind(i64::from(discoverable))
+        .bind(i64::from(switches.discoverable))
+        .bind(i64::from(switches.allow_lightning_tips))
         .execute(&self.pool)
         .await
         .map_err(db_err)?;

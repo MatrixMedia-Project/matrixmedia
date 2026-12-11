@@ -5,6 +5,8 @@ import { TipModal } from './TipModal';
 interface TipButtonProps {
   /** Stream the tip is directed to. */
   streamId: string;
+  /** False when the host turned Lightning tips off: card only. */
+  allowLightning?: boolean;
   /** Optional className to position the button (e.g. floating overlay). */
   className?: string;
 }
@@ -20,7 +22,7 @@ interface TipButtonProps {
  * post). The same component will port to the native iOS App Store
  * client without changes.
  */
-export function TipButton({ streamId, className }: TipButtonProps) {
+export function TipButton({ streamId, allowLightning, className }: TipButtonProps) {
   const [open, setOpen] = useState(false);
 
   return (
@@ -33,7 +35,13 @@ export function TipButton({ streamId, className }: TipButtonProps) {
       >
         ⚡ Tip
       </button>
-      {open && <TipModal streamId={streamId} onClose={() => setOpen(false)} />}
+      {open && (
+        <TipModal
+          streamId={streamId}
+          allowLightning={allowLightning}
+          onClose={() => setOpen(false)}
+        />
+      )}
     </>
   );
 }

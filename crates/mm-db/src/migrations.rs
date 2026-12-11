@@ -258,6 +258,11 @@ pub const V070_PUBLIC_CATALOGUE: &str = r#"
 ALTER TABLE mm_streams ADD COLUMN discoverable INTEGER NOT NULL DEFAULT 1;
 "#;
 
+/// The "Allow Lightning tips" go-live switch (V079 parity for SQLite).
+pub const V079_STREAM_ALLOW_LIGHTNING_TIPS: &str = r#"
+ALTER TABLE mm_streams ADD COLUMN allow_lightning_tips INTEGER NOT NULL DEFAULT 1;
+"#;
+
 pub fn all_migrations() -> Vec<(&'static str, &'static str)> {
     vec![
         ("V001_initial", V001_INITIAL),
@@ -276,5 +281,6 @@ pub fn all_migrations() -> Vec<(&'static str, &'static str)> {
         ("V068_stream_pause", V068_STREAM_PAUSE),
         ("V069_stream_metadata", V069_STREAM_METADATA),
         ("V070_public_catalogue", V070_PUBLIC_CATALOGUE),
+        ("V079_stream_allow_lightning_tips", V079_STREAM_ALLOW_LIGHTNING_TIPS),
     ]
 }

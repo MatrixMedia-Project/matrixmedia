@@ -330,6 +330,14 @@ fn default_payment_provider() -> String {
     "stripe".to_owned()
 }
 
+/// Whether a `payment_provider` value means Lightning (`ln` is the short alias).
+fn asks_for_lightning(payment_provider: &str) -> bool {
+    matches!(
+        payment_provider.to_lowercase().as_str(),
+        "lightning" | "ln"
+    )
+}
+
 #[derive(Debug, Serialize)]
 pub struct CreateDonationResponse {
     pub donation_id: Uuid,
@@ -401,6 +409,19 @@ pub async fn create_donation(
 
     if stream.status != "active" {
         return Err(MMError::api(ErrorCode::StreamEnded, "Stream is not active").into());
+    }
+
+    // The host's "Allow Lightning tips" choice (V079). Judged on the rail the
+    // viewer asked for, not on `provider` below: a sandbox user asking for
+    // Lightning is routed to "mock" and would otherwise slip past.
+    // An existing error code on purpose: shipped apps read the code list as
+    // closed (tests/rest_contract_compat.rs).
+    if !stream.allow_lightning_tips && asks_for_lightning(&req.payment_provider) {
+        return Err(MMError::api(
+            ErrorCode::InvalidPaymentProvider,
+            "The host does not take Lightning tips on this stream",
+        )
+        .into());
     }
 
     // Look up the creator profile for the stream host.
@@ -504,11 +525,7 @@ pub async fn create_donation(
     // unpayable on any real network (lnmock prefix); settlement happens only
     // through the mock settle endpoint / auto_settle below, which flip the
     // mock-tagged row and run the real entitlement side-effects.
-    let mock_lightning = mock_user
-        && matches!(
-            req.payment_provider.to_lowercase().as_str(),
-            "lightning" | "ln"
-        );
+    let mock_lightning = mock_user && asks_for_lightning(&req.payment_provider);
     if mock_lightning {
         let (fake_bolt11, fake_hash) = mock_lightning_invoice(req.amount_cents);
         bolt11_for_storage = Some(fake_bolt11);

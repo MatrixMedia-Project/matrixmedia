@@ -242,9 +242,9 @@ async fn ensure_ingest_stream(
         false,
         Some(default_stream_min_tier),
         min_tier_level,
-        // An ingest (WHIP) start has no unlist switch: listed, like an app start
-        // that leaves `discoverable` out.
-        true,
+        // An ingest (WHIP) start has no go-live switches: listed and open to
+        // Lightning tips, like an app start that leaves both fields out.
+        mm_db::models::StreamSwitches::default(),
     )
     .await?;
     let stream_id = record.stream.id.clone();

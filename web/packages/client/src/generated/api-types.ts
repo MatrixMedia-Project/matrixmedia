@@ -1657,6 +1657,13 @@ export interface components {
              *     level >= n.
              */
             min_tier_level?: number | null;
+            /**
+             * @description "Allow Lightning tips" (V079). Omitted, `null` or `true` = viewers
+             *     may tip with Lightning. `false` = `POST /donations` refuses
+             *     Lightning for this stream (card tips are not affected). Fixed at
+             *     go-live.
+             */
+            allow_lightning_tips?: boolean | null;
         };
         CreateStreamResponse: {
             /**
@@ -1754,6 +1761,12 @@ export interface components {
              *     are unaffected. Clients show the paywall sheet from this.
              */
             paywall_price_sats?: number | null;
+            /**
+             * @description Whether viewers may tip this stream with Lightning (V079). `false` =
+             *     the host turned it off at go-live: clients hide the Lightning
+             *     option. Absent from older servers, which means `true`.
+             */
+            allow_lightning_tips?: boolean;
         };
         JoinStreamResponse: {
             /**
@@ -4214,7 +4227,11 @@ export interface operations {
                     "application/json": components["schemas"]["CreateDonationResponse"];
                 };
             };
-            /** @description Invalid amount or stream not active. */
+            /**
+             * @description Invalid amount, stream not active, or an unusable `payment_provider`
+             *     (`MM_INVALID_PAYMENT_PROVIDER`), which includes `lightning` when the
+             *     host turned Lightning tips off for this stream.
+             */
             400: {
                 headers: {
                     [name: string]: unknown;

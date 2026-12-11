@@ -9,8 +9,11 @@
 
 : "${EDGE_NETWORK:=shared_network}"
 
-# First-party backends Traefik routes to by container name.
-EDGE_SERVICES=(mm-core mm-switch mm-fleet-runner mm-media-worker mm-web mm-fakestripe mm-caption-worker)
+# First-party backends Traefik routes to by container name. Add a service only
+# when the proxy has a route to it: the edge network reaches the internet, and
+# mm-media-worker in particular must stay off it (it runs ffmpeg on uploads and
+# its compose definition keeps it on an `internal: true` network).
+EDGE_SERVICES=(mm-core mm-switch mm-web)
 
 # edge_attach [SERVICE...] -- 0 once every backend container is on EDGE_NETWORK.
 # Defaults to EDGE_SERVICES. Idempotent: already-attached backends are skipped.

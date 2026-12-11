@@ -49,6 +49,18 @@ teardown() { teardown_tmp; rm -rf "$STUB_BIN"; }
   grep -q "network connect shared_network matrixmedia-mm-core-1" "$DOCKER_CALL_LOG"
 }
 
+@test "edge_attach by default attaches only the services the proxy routes to" {
+  # The edge network reaches the internet. mm-media-worker runs ffmpeg on
+  # uploaded files and sits on an `internal: true` network only, so attaching it
+  # would give a compromised ffmpeg a way out. A service belongs in the default
+  # list only if the proxy routes to it.
+  source "$DEPLOY_ROOT/lib/edge-attach.sh"
+  STUB_NETWORKS="matrixmedia_mm_network" run edge_attach
+  [ "$status" -eq 0 ]
+  run bash -c 'awk "{print \$NF}" "$DOCKER_CALL_LOG" | sort'
+  [ "$output" = "$(printf '%s\n' matrixmedia-mm-core-1 matrixmedia-mm-switch-1 matrixmedia-mm-web-1)" ]
+}
+
 @test "edge_attach skips backends already on the edge network" {
   source "$DEPLOY_ROOT/lib/edge-attach.sh"
   STUB_NETWORKS="matrixmedia_mm_network shared_network" run edge_attach mm-web

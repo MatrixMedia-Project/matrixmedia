@@ -215,7 +215,9 @@ export function WatchPage() {
       )}
       <ViewerControls onVolumeChange={handleVolumeChange} onMuteToggle={handleMuteToggle} />
       {streamId && <ShareButton streamId={streamId} grantId={grant ?? undefined} />}
-      {streamId && stream.active && <TipButton streamId={streamId} />}
+      {streamId && stream.active && (
+        <TipButton streamId={streamId} allowLightning={stream.allowLightningTips} />
+      )}
     </div>
   );
 }

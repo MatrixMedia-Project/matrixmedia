@@ -425,6 +425,13 @@ components:
             Per-content tier gate persisted on the stream row (V026).
             `null` = free; `n` = requires an active subscription at
             level >= n.
+        allow_lightning_tips:
+          type: ["boolean", "null"]
+          description: |
+            "Allow Lightning tips" (V079). Omitted, `null` or `true` = viewers
+            may tip with Lightning. `false` = `POST /donations` refuses
+            Lightning for this stream (card tips are not affected). Fixed at
+            go-live.
 
     CreateStreamResponse:
       type: object
@@ -542,6 +549,12 @@ components:
             anonymous paywall; `n` = a share-link viewer must settle an
             n-sat invoice before `public-join` admits them. Member viewers
             are unaffected. Clients show the paywall sheet from this.
+        allow_lightning_tips:
+          type: boolean
+          description: |
+            Whether viewers may tip this stream with Lightning (V079). `false` =
+            the host turned it off at go-live: clients hide the Lightning
+            option. Absent from older servers, which means `true`.
 
     JoinStreamResponse:
       type: object
@@ -3566,7 +3579,10 @@ paths:
               schema:
                 $ref: "#/components/schemas/CreateDonationResponse"
         "400":
-          description: Invalid amount or stream not active.
+          description: |
+            Invalid amount, stream not active, or an unusable `payment_provider`
+            (`MM_INVALID_PAYMENT_PROVIDER`), which includes `lightning` when the
+            host turned Lightning tips off for this stream.
           content:
             application/json:
               schema:

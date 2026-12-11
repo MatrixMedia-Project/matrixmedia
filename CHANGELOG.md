@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **"Allow Lightning tips" per stream (V079).** The go-live switch in the apps
+  now does something: `POST /streams` takes `allow_lightning_tips`, stream reads
+  return it, and `POST /donations` refuses a Lightning tip
+  (`MM_INVALID_PAYMENT_PROVIDER`) when the host turned it off. Card tips and the
+  share-link paywall are not affected, and the web viewer offers card only.
+  Apps that don't send the field, and older streams, keep Lightning on.
 - **Public discovery catalogue (V070).** One row per public, discoverable
   stream/VOD/creator in `mm_public_catalogue`, written on stream publish,
   recording-ready and creator onboarding, tombstoned on stream end; owners

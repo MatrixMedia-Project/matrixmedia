@@ -25,6 +25,11 @@ export interface StreamInfo {
    * API sends it. Null/absent = no anonymous paywall.
    */
   paywall_price_sats?: number | null;
+  /**
+   * False when the host turned "Allow Lightning tips" off at go-live (V079):
+   * the server refuses Lightning tips, so don't offer them.
+   */
+  allowLightningTips?: boolean;
 }
 
 /**
@@ -45,6 +50,8 @@ export interface StreamResponseWire {
   state_event_id?: string | null;
   min_tier_level?: number | null;
   paywall_price_sats?: number | null;
+  /** Absent from servers older than V079, which means allowed. */
+  allow_lightning_tips?: boolean;
 }
 
 /** Short display form of a Matrix user id (`@alice:hs` → `alice`). */
@@ -72,6 +79,7 @@ export function mapStreamInfo(w: StreamResponseWire): StreamInfo {
     viewerCount: w.participant_count ?? 0,
     roomId: w.room_id != null ? String(w.room_id) : undefined,
     paywall_price_sats: w.paywall_price_sats ?? null,
+    allowLightningTips: w.allow_lightning_tips ?? true,
   };
 }
 

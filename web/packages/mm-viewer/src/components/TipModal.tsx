@@ -18,6 +18,8 @@ import type {
 interface TipModalProps {
   /** Stream the tip is directed to. */
   streamId: string;
+  /** False when the host turned Lightning tips off: card only. */
+  allowLightning?: boolean;
   /** Called when the user dismisses the modal. */
   onClose: () => void;
 }
@@ -56,9 +58,11 @@ const PRESET_AMOUNTS_CENTS = [100, 500, 1000, 2500];
  * - Raw BOLT11 with copy button (QR generation deferred to follow-up PR)
  * - Polling shows "sent" on success; richer animation is M1.5
  */
-export function TipModal({ streamId, onClose }: TipModalProps) {
+export function TipModal({ streamId, allowLightning = true, onClose }: TipModalProps) {
   const [amountCents, setAmountCents] = useState<number>(500);
-  const [provider, setProvider] = useState<PaymentProvider>('lightning');
+  const [provider, setProvider] = useState<PaymentProvider>(
+    allowLightning ? 'lightning' : 'stripe',
+  );
   const [message, setMessage] = useState<string>('');
   const [flow, setFlow] = useState<FlowState>({ kind: 'pick' });
   const [pairing, setPairingState] = useState<NwcPairing | null>(() => getPairing());
@@ -306,15 +310,17 @@ export function TipModal({ streamId, onClose }: TipModalProps) {
 
             <fieldset>
               <legend>Pay with</legend>
-              <label>
-                <input
-                  type="radio"
-                  name="mm-tip-provider"
-                  checked={provider === 'lightning'}
-                  onChange={() => setProvider('lightning')}
-                />
-                Lightning ⚡
-              </label>
+              {allowLightning && (
+                <label>
+                  <input
+                    type="radio"
+                    name="mm-tip-provider"
+                    checked={provider === 'lightning'}
+                    onChange={() => setProvider('lightning')}
+                  />
+                  Lightning ⚡
+                </label>
+              )}
               <label>
                 <input
                   type="radio"

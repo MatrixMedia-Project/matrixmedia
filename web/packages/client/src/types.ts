@@ -327,6 +327,11 @@ export interface StreamSummary {
    * Absent/undefined = no anonymous paywall.
    */
   paywallPriceSats?: number;
+  /**
+   * False when the host turned "Allow Lightning tips" off at go-live (V079).
+   * Absent/undefined (older servers) = allowed.
+   */
+  allowLightningTips?: boolean;
   /** Convenience: true when the stream is currently active. */
   isLive: boolean;
 }
@@ -349,6 +354,7 @@ export interface StreamSummaryWire {
   state_event_id?: string | null;
   min_tier_level?: number | null;
   paywall_price_sats?: number | null;
+  allow_lightning_tips?: boolean;
 }
 
 export function mapStreamSummary(w: StreamSummaryWire): StreamSummary {
@@ -365,6 +371,7 @@ export function mapStreamSummary(w: StreamSummaryWire): StreamSummary {
     stateEventId: w.state_event_id ?? undefined,
     minTierLevel: w.min_tier_level ?? undefined,
     paywallPriceSats: w.paywall_price_sats ?? undefined,
+    allowLightningTips: w.allow_lightning_tips,
     isLive: w.status === "active",
   };
 }

@@ -34,8 +34,8 @@ use mm_core::types::{
 use models::{
     CaptionTrack, ContentCategory, ContentGate, CreatorBlock, CreatorFollow, CreatorProfile,
     Donation, DonationStatus, FollowRoom, InteractionSummary, MockUser, Participant, Recording,
-    RecordingStatus, Room, ServerConfigEntry, Stream, Subscription, SubscriptionStatus,
-    SubscriptionTier, TrendingEntry, UserInteraction,
+    RecordingStatus, Room, ServerConfigEntry, Stream, StreamSwitches, Subscription,
+    SubscriptionStatus, SubscriptionTier, TrendingEntry, UserInteraction,
 };
 
 // Re-export PgDatabase as the primary implementation.
@@ -412,6 +412,10 @@ async fn run_pg_migrations_locked(
             "V078_creator_fee_default_zero",
             include_str!("../migrations/V078__creator_fee_default_zero.sql"),
         ),
+        (
+            "V079_stream_allow_lightning_tips",
+            include_str!("../migrations/V079__stream_allow_lightning_tips.sql"),
+        ),
     ];
 
     // ── Apply-once bookkeeping ───────────────────────────────────────────────
@@ -464,16 +468,16 @@ async fn run_pg_migrations_locked(
         // DDL), each is recorded as it goes, and the database heals itself — which is what
         // the old always-rerun runner did well and this must not lose.
         //
-        // UPDATE THIS PROBE when adding a migration past V078. (V078's LAST
-        // statement creates the mm_fee_default_zero_migrated marker table;
-        // the table did not exist before V078, so its presence alone proves
+        // UPDATE THIS PROBE when adding a migration past V079. (V079's LAST
+        // statement creates the mm_stream_lightning_tips_migrated marker table;
+        // the table did not exist before V079, so its presence alone proves
         // the migration ran to completion.)
         //
         let fully_migrated: Option<String> = sqlx::query_scalar(
             "SELECT tablename::text
                FROM pg_tables
               WHERE schemaname = 'public'
-                AND tablename  = 'mm_fee_default_zero_migrated'",
+                AND tablename  = 'mm_stream_lightning_tips_migrated'",
         )
         .fetch_optional(pool)
         .await
@@ -739,8 +743,8 @@ pub trait Database: Send + Sync + 'static {
     /// `media_path` (V066): the media path state the stream is fixed in
     /// (`"core"`, `"relay_after_threshold"` or `"relay_entry"`), stored once here.
     ///
-    /// The stream is discoverable (listed); see
-    /// [`Database::create_stream_with_discoverable`] to start it unlisted.
+    /// The stream gets the default switches (listed, Lightning tips on); see
+    /// [`Database::create_stream_with_switches`] to start it otherwise.
     #[allow(clippy::too_many_arguments)]
     async fn create_stream(
         &self,
@@ -752,7 +756,7 @@ pub trait Database: Send + Sync + 'static {
         min_tier_level: Option<i32>,
         media_path: &str,
     ) -> Result<Stream, MMError> {
-        self.create_stream_with_discoverable(
+        self.create_stream_with_switches(
             room_id,
             host_user_id,
             title,
@@ -760,16 +764,16 @@ pub trait Database: Send + Sync + 'static {
             sfu_room_id,
             min_tier_level,
             media_path,
-            true,
+            StreamSwitches::default(),
         )
         .await
     }
 
-    /// [`Database::create_stream`] with the owner's discoverability switch (V070):
-    /// `false` = unlisted, stored in the same insert so the row is never listed,
-    /// not even for a moment.
+    /// [`Database::create_stream`] with the host's go-live switches (V070, V079),
+    /// stored in the same insert so the row never exists without them: an
+    /// unlisted stream is not listed even for a moment.
     #[allow(clippy::too_many_arguments)]
-    async fn create_stream_with_discoverable(
+    async fn create_stream_with_switches(
         &self,
         room_id: i64,
         host_user_id: &UserId,
@@ -778,7 +782,7 @@ pub trait Database: Send + Sync + 'static {
         sfu_room_id: Option<&str>,
         min_tier_level: Option<i32>,
         media_path: &str,
-        discoverable: bool,
+        switches: StreamSwitches,
     ) -> Result<Stream, MMError>;
 
     /// Persist the STARTED `com.matrixmedia.stream` state-event id on a

@@ -329,6 +329,7 @@ fn test_stream(discoverable: bool, e2ee_enabled: bool) -> mm_db::models::Stream 
         content_rating: "general".into(),
         rating_forced: false,
         discoverable,
+        allow_lightning_tips: true,
         paused_since: None,
         pause_reason: None,
     }

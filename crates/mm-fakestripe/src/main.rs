@@ -29,6 +29,7 @@
 //! All fake IDs are `acct_fakeXXX`, `cs_fakeXXX`, `pi_fakeXXX`, `evt_fakeXXX`.
 
 mod errors;
+mod renewal;
 mod store;
 mod subscriptions;
 

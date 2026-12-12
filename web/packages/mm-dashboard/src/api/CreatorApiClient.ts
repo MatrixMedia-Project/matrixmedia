@@ -74,6 +74,16 @@ export function getCreatorProfile(): Promise<CreatorProfile> {
   return clientRequest<CreatorProfile>('/creator/profile');
 }
 
+/** Operator-published terms links (public, unauthenticated). */
+export interface LegalLinks {
+  creator_terms_url: string | null;
+  subscriber_terms_url: string | null;
+}
+
+export function getLegalLinks(): Promise<LegalLinks> {
+  return clientRequest<LegalLinks>('/legal');
+}
+
 /**
  * Update the authenticated user's creator profile.
  *

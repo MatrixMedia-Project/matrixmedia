@@ -2,7 +2,7 @@
 //!
 //! Compares every Stripe-keyed local subscription against Stripe itself
 //! (status, period end, price) and records the run in
-//! `mm_subscription_reconcile_runs`. Runs daily from server startup and on
+//! `mm_subscription_reconcile_runs`. Runs daily (first pass 60 s after startup) and on
 //! demand from the admin API. Stripe stays the source of truth for money;
 //! this job only *reports* drift — the webhook handlers do the syncing.
 
@@ -170,12 +170,24 @@ async fn run_inner(
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
 
+    Ok((rows.len(), check_rows(client, &rows).await))
+}
+
+/// Compares each row with Stripe. A row that cannot be checked becomes a
+/// mismatch of its own and the run carries on with the next row.
+async fn check_rows(client: &stripe::Client, rows: &[LocalSub]) -> Vec<Mismatch> {
     let mut mismatches = Vec::new();
-    for row in &rows {
-        let sid: stripe::SubscriptionId = row
-            .stripe_subscription_id
-            .parse()
-            .map_err(|_| MMError::Stripe("bad subscription id".into()))?;
+    for row in rows {
+        let Ok(sid) = row.stripe_subscription_id.parse::<stripe::SubscriptionId>() else {
+            mismatches.push(Mismatch {
+                subscription_id: row.id,
+                stripe_subscription_id: row.stripe_subscription_id.clone(),
+                field: "parse",
+                local: row.stripe_subscription_id.clone(),
+                stripe: "not a Stripe subscription id (no sub_ prefix)".into(),
+            });
+            continue;
+        };
         match stripe::Subscription::retrieve(client, &sid, &[]).await {
             Ok(stripe_sub) => mismatches.extend(compare(
                 row.id,
@@ -193,20 +205,28 @@ async fn run_inner(
             }),
         }
     }
-    Ok((rows.len(), mismatches))
+    mismatches
 }
 
-/// Daily loop (first pass a minute after boot), spawned from startup.
+const FIRST_PASS_DELAY: Duration = Duration::from_secs(60);
+
+fn schedule() -> tokio::time::Interval {
+    tokio::time::interval_at(
+        tokio::time::Instant::now() + FIRST_PASS_DELAY,
+        Duration::from_secs(24 * 3600),
+    )
+}
+
+/// First pass 60 s after startup (so a roll that restarts mm-core and the fake together does not race the fake's startup), then every 24 h.
 pub fn spawn(state: SharedState) {
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(24 * 3600));
-        tick.tick().await;
+        let mut tick = schedule();
         loop {
+            tick.tick().await;
             match run_once(&state).await {
                 Ok(run) => tracing::info!(run = %run, "subscription reconcile finished"),
                 Err(e) => tracing::warn!(error = %e.0, "subscription reconcile failed"),
             }
-            tick.tick().await;
         }
     });
 }
@@ -263,6 +283,33 @@ mod tests {
         assert_eq!(fields, vec!["status", "current_period_end", "price"]);
         let clean = compare(id, "past_due", chrono::DateTime::from_timestamp(1700000000 + 90000, 0).unwrap(), Some("price_new"), &sub);
         assert!(clean.is_empty(), "matching rows produce no drift: {clean:?}");
+    }
+
+    #[tokio::test]
+    async fn an_unparsable_id_is_one_mismatch_and_the_run_goes_on() {
+        let dead = stripe::Client::from_url("http://127.0.0.1:9/", "sk_test_dead");
+        let row = |sid: &str| LocalSub {
+            id: Uuid::nil(),
+            status: "active".into(),
+            current_period_end: chrono::Utc::now(),
+            stripe_subscription_id: sid.into(),
+            stripe_price_id: None,
+        };
+        let out = check_rows(&dead, &[row("subXlegacy"), row("sub_next")]).await;
+        let fields: Vec<&str> = out.iter().map(|m| m.field).collect();
+        assert_eq!(fields, vec!["parse", "retrieve"]);
+        assert_eq!(out[0].local, "subXlegacy");
+        assert_eq!(out[0].stripe, "not a Stripe subscription id (no sub_ prefix)");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_pass_waits_a_minute_then_runs_daily() {
+        let start = tokio::time::Instant::now();
+        let mut tick = schedule();
+        let first = tick.tick().await;
+        assert_eq!(first - start, Duration::from_secs(60));
+        let second = tick.tick().await;
+        assert_eq!(second - first, Duration::from_secs(24 * 3600));
     }
 }
 

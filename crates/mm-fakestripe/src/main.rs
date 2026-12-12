@@ -25,6 +25,8 @@
 //!
 //! All fake IDs are `acct_fakeXXX`, `cs_fakeXXX`, `pi_fakeXXX`, `evt_fakeXXX`.
 
+mod errors;
+
 use axum::{
     Router,
     extract::{Form, Path, State},
@@ -100,6 +102,7 @@ async fn main() {
         // local demos / integration tests, with no real Lightning node.
         .route("/.well-known/lnurlp/{name}", get(fake_lnurl_metadata))
         .route("/_mm/fakeln/cb/{name}", get(fake_lnurl_callback))
+        .fallback(errors::unrecognized_url)
         .with_state(Arc::new(state));
 
     let listener = tokio::net::TcpListener::bind(&listen)

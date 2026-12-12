@@ -300,11 +300,18 @@ pub async fn update_subscription(
         Ok(Some(Ok((changed, sub)))) => {
             if changed {
                 let state2 = state.clone();
-                let event =
-                    crate::build_event("customer.subscription.updated", subscription_json(&sub));
+                let id = sub.id.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(state2.webhook_delay_ms))
                         .await;
+                    // Build from the row as it is now: a renewal may have
+                    // moved the period since this request.
+                    let current = state2.store.lock().unwrap().get(&id).cloned();
+                    let Some(current) = current else { return };
+                    let event = crate::build_event(
+                        "customer.subscription.updated",
+                        subscription_json(&current),
+                    );
                     crate::send_in_order(&state2, &[event]).await;
                 });
             }

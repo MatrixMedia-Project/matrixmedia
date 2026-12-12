@@ -108,18 +108,14 @@ async fn renew_one(
         warn!(id = %snapshot.id, error = %e, "renewal not delivered; will retry");
         return;
     }
-    let old_end = snapshot.current_period_end;
     let committed = state.store.lock().unwrap().update(&snapshot.id, |sub| {
-        // Changed while the webhook was in flight (cancelled, or the period
-        // moved): leave it alone.
-        if sub.current_period_end != old_end
-            || !matches!(sub.status, FakeStatus::Active | FakeStatus::PastDue)
-        {
+        // Any change since the snapshot (price, pending cancel, cancel, ...)
+        // means the webhook carried a stale row: decline, the next tick
+        // renews from the fresh one.
+        if *sub != snapshot {
             return None;
         }
-        sub.status = FakeStatus::Active;
-        sub.current_period_start = new_start;
-        sub.current_period_end = new_end;
+        *sub = rolled.clone();
         Some(sub.clone())
     });
     let sub = match committed {

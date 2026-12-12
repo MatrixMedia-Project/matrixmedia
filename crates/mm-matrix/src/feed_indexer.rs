@@ -114,20 +114,21 @@ pub trait MemberResolver: Send + Sync {
     /// Return the full list of joined-member MXIDs for `room_id`.
     async fn joined_members(&self, room_id: &str) -> Result<Vec<String>, mm_core::error::MMError>;
 
-    /// The room's `m.room.power_levels` content, for the sender check.
-    /// `Ok(None)` when unknown (the default, for resolvers that do not read
-    /// room state).
-    async fn power_levels(
+    /// The room's power levels and privileged creators, for the sender
+    /// check. `Ok(None)` when unknown (the default, for resolvers that do
+    /// not read room state).
+    async fn room_power(
         &self,
         _room_id: &str,
-    ) -> Result<Option<serde_json::Value>, mm_core::error::MMError> {
+    ) -> Result<Option<crate::client::RoomPower>, mm_core::error::MMError> {
         Ok(None)
     }
 }
 
 /// Sender check for server-written feed events (`matrix.feed_sender_check`,
 /// ADR-0011 section 4 rule 5, brief section 3). "Authorised" means the sender
-/// is the local bot or has at least the room's `state_default` power.
+/// is the local bot or has at least the room's `state_default` power (a
+/// room-v12 creator always has).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SenderCheck {
     /// No check.
@@ -149,13 +150,10 @@ impl SenderCheck {
     }
 }
 
-/// Whether `sender` has at least `state_default` in `power_levels`.
-pub fn has_state_default_power(power_levels: &serde_json::Value, sender: &str) -> bool {
-    let num = |v: Option<&serde_json::Value>, d: i64| v.and_then(|x| x.as_i64()).unwrap_or(d);
-    let users_default = num(power_levels.get("users_default"), 0);
-    let state_default = num(power_levels.get("state_default"), 50);
-    let level = num(power_levels.get("users").and_then(|u| u.get(sender)), users_default);
-    level >= state_default
+/// Whether `sender` has at least the room's `state_default` power. A room
+/// v12 creator always has.
+pub fn has_state_default_power(power: &crate::client::RoomPower, sender: &str) -> bool {
+    power.level_of(sender) >= power.levels.state_default
 }
 
 /// Membership cache entry: cached members + the moment we cached them.
@@ -242,8 +240,8 @@ impl FeedIndexer {
         if sender == self.bot_user_id {
             return Some(true);
         }
-        match self.resolver.power_levels(room_id).await {
-            Ok(Some(pl)) => Some(has_state_default_power(&pl, sender)),
+        match self.resolver.room_power(room_id).await {
+            Ok(Some(p)) => Some(has_state_default_power(&p, sender)),
             _ => None,
         }
     }
@@ -810,11 +808,11 @@ impl MemberResolver for HomeserverMemberResolver {
         self.client.get_joined_members(room_id).await
     }
 
-    async fn power_levels(
+    async fn room_power(
         &self,
         room_id: &str,
-    ) -> Result<Option<serde_json::Value>, mm_core::error::MMError> {
-        self.client.get_state_raw(room_id, "m.room.power_levels", "").await
+    ) -> Result<Option<crate::client::RoomPower>, mm_core::error::MMError> {
+        self.client.get_room_power(room_id).await.map(Some)
     }
 }
 
@@ -990,39 +988,81 @@ mod tests {
     }
 
     /// A resolver that answers power levels too.
-    struct PowerResolver(serde_json::Value);
+    struct PowerResolver(crate::client::RoomPower);
+
+    /// Build a `RoomPower` from raw power-levels content plus creators.
+    fn power(v: serde_json::Value, creators: &[&str]) -> crate::client::RoomPower {
+        crate::client::RoomPower {
+            levels: serde_json::from_value(v).unwrap(),
+            privileged_creators: creators.iter().map(|c| c.to_string()).collect(),
+        }
+    }
 
     #[async_trait]
     impl MemberResolver for PowerResolver {
         async fn joined_members(&self, _: &str) -> Result<Vec<String>, mm_core::error::MMError> {
             Ok(Vec::new())
         }
-        async fn power_levels(
+        async fn room_power(
             &self,
             _: &str,
-        ) -> Result<Option<serde_json::Value>, mm_core::error::MMError> {
+        ) -> Result<Option<crate::client::RoomPower>, mm_core::error::MMError> {
             Ok(Some(self.0.clone()))
         }
     }
 
     #[test]
     fn state_default_power_is_the_authorisation_bar() {
-        let pl = serde_json::json!({ "users": { "@mod:l": 50, "@member:l": 0 }, "state_default": 50 });
+        let pl = power(
+            serde_json::json!({ "users": { "@mod:l": 50, "@member:l": 0 }, "state_default": 50 }),
+            &[],
+        );
         assert!(has_state_default_power(&pl, "@mod:l"));
         assert!(!has_state_default_power(&pl, "@member:l"));
         assert!(!has_state_default_power(&pl, "@stranger:l"));
-        assert!(has_state_default_power(&serde_json::json!({ "users_default": 50 }), "@x:l"));
+        assert!(has_state_default_power(&power(serde_json::json!({ "users_default": 50 }), &[]), "@x:l"));
         assert_eq!(SenderCheck::from_setting("enforce"), SenderCheck::Enforce);
         assert_eq!(SenderCheck::from_setting("off"), SenderCheck::Off);
         assert_eq!(SenderCheck::from_setting("log"), SenderCheck::Log);
         assert_eq!(SenderCheck::from_setting("bogus"), SenderCheck::Log);
     }
 
+    #[test]
+    fn a_v12_creator_has_state_default_power() {
+        let pl = power(
+            serde_json::json!({ "users": { "@mmbot:l": 100 }, "state_default": 50 }),
+            &["@owner:l"],
+        );
+        assert!(has_state_default_power(&pl, "@owner:l"));
+        assert!(!has_state_default_power(&pl, "@member:l"));
+    }
+
+    #[tokio::test]
+    async fn the_sender_check_authorises_a_v12_creator() {
+        let indexer = FeedIndexer::new(
+            lazy_pool(),
+            Arc::new(PowerResolver(power(
+                serde_json::json!({ "users": {} }),
+                &["@owner:localhost"],
+            ))),
+            "localhost",
+            "@mmbot:localhost",
+        );
+        assert_eq!(indexer.sender_authorised("!r:localhost", "@owner:localhost").await, Some(true));
+        assert_eq!(
+            indexer.sender_authorised("!r:localhost", "@member:localhost").await,
+            Some(false)
+        );
+    }
+
     /// In enforce mode a server-written feed event from a plain member is
     /// dropped before any database access (lazy pool never connects).
     #[tokio::test]
     async fn enforce_drops_a_server_written_feed_event_from_an_unauthorised_sender() {
-        let pl = serde_json::json!({ "users": { "@mmbot:localhost": 100 }, "state_default": 50 });
+        let pl = power(
+            serde_json::json!({ "users": { "@mmbot:localhost": 100 }, "state_default": 50 }),
+            &[],
+        );
         let mut indexer = FeedIndexer::new(
             lazy_pool(),
             Arc::new(PowerResolver(pl)),

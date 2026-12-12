@@ -4,6 +4,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use mm_core::cache::{RedisCache, TokenCache};
+use mm_core::media::MediaStorage;
 use mm_core::metrics::Metrics;
 use mm_db::Database;
 use mm_matrix::appservice::AppserviceHandler;
@@ -89,6 +90,9 @@ pub struct AppState {
     /// PostgreSQL pool always available for signup audit writes (independent of
     /// `monetization.enabled`; mirrors `pg_pool` but is never `None`).
     pub signup_pool: sqlx::PgPool,
+    /// Media storage (`storage.backend`, optionally behind the CDN). Today only tier badge
+    /// images use it.
+    pub media_storage: Arc<dyn MediaStorage>,
     /// Moka cache for the single active announcement.
     ///
     /// 30s TTL + max capacity 1 — this is a single hot row that every active

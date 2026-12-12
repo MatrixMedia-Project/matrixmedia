@@ -64,6 +64,8 @@ PUT /_mm/client/v1/creator/profile
 POST /_mm/client/v1/creator/tiers
 PUT /_mm/client/v1/creator/tiers/{tier_id}
 DELETE /_mm/client/v1/creator/tiers/{tier_id}
+POST /_mm/client/v1/creator/tiers/{tier_id}/badge
+GET /_mm/client/v1/media/badges/{name}
 GET /_mm/client/v1/creators/{creator_id}/tiers
 POST /_mm/client/v1/subscriptions
 GET /_mm/client/v1/subscriptions

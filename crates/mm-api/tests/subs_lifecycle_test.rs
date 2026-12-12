@@ -110,6 +110,9 @@ async fn start() -> Option<Server> {
         // Built as startup.rs builds it: the 60 s TTL is what makes a stale entry visible.
         permissions_cache: Arc::new(tier_gate::new_permissions_cache()),
         trending_engine: None,
+        media_storage: std::sync::Arc::new(mm_core::media::LocalStorage::new(
+            std::env::temp_dir().join("mm-test-media"),
+        )),
     });
 
     let auth = AuthConfig {

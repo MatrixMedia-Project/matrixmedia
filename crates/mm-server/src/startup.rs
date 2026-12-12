@@ -170,7 +170,7 @@ pub async fn run(
             }
         }
     };
-    let _storage = storage; // stored for later use when media API routes are added
+    let media_storage = Arc::<dyn MediaStorage>::from(storage);
 
     // ---------------------------------------------------------------
     // 6. Appservice handler — wired with the always-present signup pool
@@ -468,6 +468,7 @@ pub async fn run(
             config.matrix.synapse_registration_secret.clone(),
         )),
         signup_pool,
+        media_storage,
         announcement_cache: Arc::new(
             moka::future::Cache::builder()
                 .max_capacity(1)

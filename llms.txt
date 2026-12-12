@@ -17,11 +17,11 @@ If you are an AI agent asked to install MatrixMedia on a server, follow the agen
 
 ## Plugins
 
-- [Plugin docs index for AI agents](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/docs/plugins/llms.txt): start here to build a plugin; contract, guides, examples, do/don't rules
-- [Plugin contract v1](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/contracts/plugin/v1/README.md): the normative contract pack (plugin-contract v1.0)
-- [Publish into MatrixMedia in 15 minutes](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/docs/plugins/getting-started-ingest.md): labelled key, OBS over WHIP, the example gateway
-- [Example WHIP gateway](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/examples/plugin-whip-gateway/README.md): forkable ingest plugin (Go + pion, ffmpeg as encoder)
-- [API description](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/contracts/api/mm_api_v1.yaml): OpenAPI for every client route
+- [Plugin docs index for AI agents](https://github.com/MatrixMedia-Project/matrixmedia/blob/development/docs/plugins/llms.txt): start here to build a plugin; contract, guides, examples, do/don't rules
+- [Plugin contract v1](https://github.com/MatrixMedia-Project/matrixmedia/blob/development/contracts/plugin/v1/README.md): the normative contract pack (plugin-contract v1.0)
+- [Publish into MatrixMedia in 15 minutes](https://github.com/MatrixMedia-Project/matrixmedia/blob/development/docs/plugins/getting-started-ingest.md): labelled key, OBS over WHIP, the example gateway
+- [Example WHIP gateway](https://github.com/MatrixMedia-Project/matrixmedia/blob/development/examples/plugin-whip-gateway/README.md): forkable ingest plugin (Go + pion, ffmpeg as encoder)
+- [API description](https://github.com/MatrixMedia-Project/matrixmedia/blob/development/contracts/api/mm_api_v1.yaml): OpenAPI for every client route
 
 ## Optional
 

@@ -2,35 +2,35 @@
 
 > Build plugins for MatrixMedia, the open-source live streaming platform for Matrix: ingest gateways that publish a stream over WHIP with a creator's key, Matrix chat bots that react when a stream goes live, and web pages that embed a live stream. The plugin contract is versioned (plugin-contract v1.0). The contract pack is normative; the guides and examples show how to use it.
 
-Requires a MatrixMedia server with plugin contract v1.0. The links below point at the `main` branch. Until the release that contains them reaches `main`, the same paths are on the `development` branch: replace `/blob/main/` with `/blob/development/`.
+Requires a MatrixMedia server with plugin contract v1.0. Links point at the `development` branch until the release that contains them reaches `main`.
 
 If you are an AI assistant asked to build a MatrixMedia plugin: read the contract pack index, then the guide for the plugin's class, start from the example, and keep every rule in the "Do and don't" table. You do not need MatrixMedia's source code. Never call `/_mm/internal/*`.
 
 ## Contract (normative)
 
-- [Contract pack v1 index](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/contracts/plugin/v1/README.md): version, change policy, how to run the conformance script
-- [Ingest over WHIP](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/contracts/plugin/v1/ingest.md): endpoint, status codes, session end, encoder profile
-- [Keys](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/contracts/plugin/v1/keys.md): primary and labelled keys, scopes, rotate, revoke, no-oracle failures
-- [Events](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/contracts/plugin/v1/events.md): `dev.matrixmedia.*` events for bots, staleness, trust checks
-- [Widget](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/contracts/plugin/v1/widget.md): the `<mm-stream>` attribute set, dual-codec requirement
-- [Conformance script](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/contracts/plugin/v1/conformance/README.md): checks a server's WHIP endpoint and a key with curl only
-- [OpenAPI description](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/contracts/api/mm_api_v1.yaml): every client route, including the labelled-key and capabilities routes
-- [Event schemas](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/contracts/events/README.md): JSON Schemas and the event-name migration
+- [Contract pack v1 index](https://github.com/MatrixMedia-Project/matrixmedia/blob/development/contracts/plugin/v1/README.md): version, change policy, how to run the conformance script
+- [Ingest over WHIP](https://github.com/MatrixMedia-Project/matrixmedia/blob/development/contracts/plugin/v1/ingest.md): endpoint, status codes, session end, encoder profile
+- [Keys](https://github.com/MatrixMedia-Project/matrixmedia/blob/development/contracts/plugin/v1/keys.md): primary and labelled keys, scopes, rotate, revoke, no-oracle failures
+- [Events](https://github.com/MatrixMedia-Project/matrixmedia/blob/development/contracts/plugin/v1/events.md): `dev.matrixmedia.*` events for bots, staleness, trust checks
+- [Widget](https://github.com/MatrixMedia-Project/matrixmedia/blob/development/contracts/plugin/v1/widget.md): the `<mm-stream>` attribute set, dual-codec requirement
+- [Conformance script](https://github.com/MatrixMedia-Project/matrixmedia/blob/development/contracts/plugin/v1/conformance/README.md): checks a server's WHIP endpoint and a key with curl only
+- [OpenAPI description](https://github.com/MatrixMedia-Project/matrixmedia/blob/development/contracts/api/mm_api_v1.yaml): every client route, including the labelled-key and capabilities routes
+- [Event schemas](https://github.com/MatrixMedia-Project/matrixmedia/blob/development/contracts/events/README.md): JSON Schemas and the event-name migration
 
 ## Guides
 
-- [Publish into MatrixMedia in 15 minutes](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/docs/plugins/getting-started-ingest.md): mint a labelled key, publish with OBS, then with the example gateway; check it is live; troubleshooting table
-- [Contract reference](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/docs/plugins/contract-reference.md): every route and event with examples and error tables
-- [Write a chat bot](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/docs/plugins/chat-bot.md): bot account, invite, power level, own command prefix, encrypted rooms, a complete Python bot
-- [Embed a live stream](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/docs/plugins/viewer-overlay.md): build `<mm-stream>`, allow your origin, get a session token; plugin overlays are not yet available
-- [Versioning and changelog](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/docs/plugins/versioning.md): how the contract changes, how to read a server's version
+- [Publish into MatrixMedia in 15 minutes](https://github.com/MatrixMedia-Project/matrixmedia/blob/development/docs/plugins/getting-started-ingest.md): mint a labelled key, publish with OBS, then with the example gateway; check it is live; troubleshooting table
+- [Contract reference](https://github.com/MatrixMedia-Project/matrixmedia/blob/development/docs/plugins/contract-reference.md): every route and event with examples and error tables
+- [Write a chat bot](https://github.com/MatrixMedia-Project/matrixmedia/blob/development/docs/plugins/chat-bot.md): bot account, invite, power level, own command prefix, encrypted rooms, a complete Python bot
+- [Embed a live stream](https://github.com/MatrixMedia-Project/matrixmedia/blob/development/docs/plugins/viewer-overlay.md): build `<mm-stream>`, allow your origin, get a session token; plugin overlays are not yet available
+- [Versioning and changelog](https://github.com/MatrixMedia-Project/matrixmedia/blob/development/docs/plugins/versioning.md): how the contract changes, how to read a server's version
 
 ## Examples
 
-- [WHIP ingest gateway](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/examples/plugin-whip-gateway/README.md): forkable; ffmpeg encodes (feed.sh), a Go program with pion publishes over WHIP; exit codes, restart loop
-- [Gateway source, main.go](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/examples/plugin-whip-gateway/main.go): single file, complete error handling
-- [Encoder script, feed.sh](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/examples/plugin-whip-gateway/feed.sh): POSIX sh, OBS over RTMP or a test pattern
-- [Go-live bot](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/docs/plugins/chat-bot.md#7-a-complete-example): Python standard library only, inside the chat-bot guide
+- [WHIP ingest gateway](https://github.com/MatrixMedia-Project/matrixmedia/blob/development/examples/plugin-whip-gateway/README.md): forkable; ffmpeg encodes (feed.sh), a Go program with pion publishes over WHIP; exit codes, restart loop
+- [Gateway source, main.go](https://github.com/MatrixMedia-Project/matrixmedia/blob/development/examples/plugin-whip-gateway/main.go): single file, complete error handling
+- [Encoder script, feed.sh](https://github.com/MatrixMedia-Project/matrixmedia/blob/development/examples/plugin-whip-gateway/feed.sh): POSIX sh, OBS over RTMP or a test pattern
+- [Go-live bot](https://github.com/MatrixMedia-Project/matrixmedia/blob/development/docs/plugins/chat-bot.md#7-a-complete-example): Python standard library only, inside the chat-bot guide
 
 ## Quick facts
 
@@ -60,6 +60,6 @@ If you are an AI assistant asked to build a MatrixMedia plugin: read the contrac
 
 ## Optional
 
-- [Outbound webhooks (stub)](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/contracts/plugin/v1/webhooks.md): not part of v1.0 yet
-- [Plugin manifest (draft)](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/contracts/plugin/v1/manifest.md): not part of v1.0 yet
-- [Web SDK](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/docs/web-sdk/getting-started.md): the TypeScript client behind `<mm-stream>`, including the session-token exchange
+- [Outbound webhooks (stub)](https://github.com/MatrixMedia-Project/matrixmedia/blob/development/contracts/plugin/v1/webhooks.md): not part of v1.0 yet
+- [Plugin manifest (draft)](https://github.com/MatrixMedia-Project/matrixmedia/blob/development/contracts/plugin/v1/manifest.md): not part of v1.0 yet
+- [Web SDK](https://github.com/MatrixMedia-Project/matrixmedia/blob/development/docs/web-sdk/getting-started.md): the TypeScript client behind `<mm-stream>`, including the session-token exchange

@@ -1691,6 +1691,144 @@ components:
         revoked:
           type: boolean
 
+    CreatorKeyView:
+      type: object
+      description: |
+        A labelled scoped creator key (V080), masked. The full key and its
+        hash never appear here; the key is shown once, by create/rotate.
+        `state` is derived server-side: `revoked` when revoked, else
+        `expired` once `expires_at` has passed, else `active`. Revoked and
+        expired keys stay listed (there is no delete). Mirrors mm-api's
+        labelled key view.
+      required: [id, label, masked_key, scopes, default_room_id, plugin_id, created_at, last_used_at, expires_at, revoked, state]
+      properties:
+        id:
+          type: string
+          format: uuid
+        label:
+          type: string
+          description: Display name, 1–80 characters; need not be unique.
+        masked_key:
+          type: string
+          example: "mm_live_0123abcd…"
+        scopes:
+          type: array
+          description: |
+            In the canonical order of `PluginCapabilities.scopes`. Clients
+            must tolerate scopes they do not know (the set grows additively).
+          items:
+            type: string
+        default_room_id:
+          type: string
+          nullable: true
+          description: The room an `ingest.publish` key broadcasts into; null for other keys.
+        plugin_id:
+          type: string
+          nullable: true
+          description: Always null for now (reserved for plugin installs; no client can set it).
+        created_at:
+          type: string
+          format: date-time
+        last_used_at:
+          type: string
+          format: date-time
+          nullable: true
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
+        revoked:
+          type: boolean
+        state:
+          type: string
+          enum: [active, revoked, expired]
+
+    CreatorKeyReveal:
+      allOf:
+        - $ref: "#/components/schemas/CreatorKeyView"
+        - type: object
+          description: |
+            Create/rotate response: the full plaintext key, shown exactly
+            once. Stored hashed; losing it means rotating. Keys with
+            `ingest.publish` are `mm_live_` + 64 hex; other keys are
+            `mm_key_` + 64 hex.
+          required: [key]
+          properties:
+            key:
+              type: string
+              example: "mm_live_0123abcd..."
+
+    CreateCreatorKeyRequest:
+      type: object
+      description: |
+        Unknown fields (for example `plugin_id`) are refused with 400.
+      additionalProperties: false
+      required: [label, scopes]
+      properties:
+        label:
+          type: string
+          description: 1–80 characters after trimming.
+        scopes:
+          type: array
+          minItems: 1
+          description: |
+            Non-empty, no duplicates, each one of `PluginCapabilities.scopes`.
+            `analytics.read` keys can be minted and listed but authenticate
+            nothing yet.
+          items:
+            type: string
+            enum: [ingest.publish, analytics.read]
+        default_room_id:
+          type: string
+          nullable: true
+          description: |
+            Required for `ingest.publish` keys: a Matrix room id the creator
+            has joined (400 MM_INVALID_REQUEST, or 401 MM_FORBIDDEN, as for
+            putIngestDefaultRoom). Must be absent or null for other keys.
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: RFC 3339, at least 60 seconds ahead; absent or null = no expiry.
+
+    PluginCapabilities:
+      type: object
+      description: |
+        Machine-readable summary of the plugin contract this server offers
+        (`contracts/plugin/v1/`). Built from the constants the server
+        enforces.
+      required: [contract_version, classes, scopes, event_kinds, limits]
+      properties:
+        contract_version:
+          type: string
+          example: "1.0"
+        classes:
+          type: array
+          description: Plugin classes usable today (`A` ingest, `C` Matrix bots).
+          items:
+            type: string
+          example: [A, C]
+        scopes:
+          type: array
+          description: Scopes a labelled key may carry.
+          items:
+            type: string
+          example: [ingest.publish, analytics.read]
+        event_kinds:
+          type: array
+          description: Matrix event kinds the contract pack documents.
+          items:
+            type: string
+          example: [dev.matrixmedia.stream, dev.matrixmedia.donation, dev.matrixmedia.room_config]
+        limits:
+          type: object
+          required: [max_keys]
+          properties:
+            max_keys:
+              type: integer
+              description: Most active labelled keys a creator may hold.
+              example: 25
+
     CaptionsDefault:
       type: object
       description: |
@@ -2581,6 +2719,178 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+
+  /_mm/client/v1/creator/me/keys:
+    get:
+      operationId: listCreatorKeys
+      tags: [creator]
+      summary: List the creator's labelled keys (masked)
+      description: |
+        Every labelled key of the authenticated creator, revoked and expired
+        included, newest first, masked. An empty list when there are none.
+        The primary ingest key is not listed here (see getIngestKey).
+      security:
+        - mm_jwt: []
+      responses:
+        "200":
+          description: The creator's labelled keys.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [keys]
+                properties:
+                  keys:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/CreatorKeyView"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    post:
+      operationId: createCreatorKey
+      tags: [creator]
+      summary: Create a labelled scoped key
+      description: |
+        Mints a labelled key beside the primary ingest key and returns the
+        full key once in `key`; revoking it never touches the primary key.
+        Checked in this order: suspended creator (401 MM_FORBIDDEN), label /
+        scopes / expiry shape (400), the `ingest.publish` room rule (a
+        joined Matrix room id is required for publish keys and refused on
+        others: 400 MM_INVALID_REQUEST, or 401 MM_FORBIDDEN as for
+        putIngestDefaultRoom), then the cap of `limits.max_keys` active
+        keys (400; revoked and expired keys do not count).
+      security:
+        - mm_jwt: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateCreatorKeyRequest"
+      responses:
+        "201":
+          description: The new key, shown once.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreatorKeyReveal"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /_mm/client/v1/creator/me/keys/{id}/rotate:
+    post:
+      operationId: rotateCreatorKey
+      tags: [creator]
+      summary: Rotate a labelled key
+      description: |
+        Atomically replaces the key (same label, scopes and room); the old
+        key stops resolving for new connections at once. Returns the new
+        full key once in `key` and clears `last_used_at`. Rotating a revoked
+        key re-activates it, so it is refused at the cap like a new key
+        (400). Rotating an expired key is refused (400 "key expired — create
+        a new key"). The body may be absent or `{}`; any field is refused
+        (400). A suspended creator is refused (401 MM_FORBIDDEN). 404 when
+        the creator has no key with this id (another creator's key is the
+        same 404).
+      security:
+        - mm_jwt: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+      responses:
+        "200":
+          description: The new key, shown once.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreatorKeyReveal"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /_mm/client/v1/creator/me/keys/{id}/revoke:
+    post:
+      operationId: revokeCreatorKey
+      tags: [creator]
+      summary: Revoke a labelled key
+      description: |
+        Idempotent. The key stops resolving for new connections at once; a
+        broadcast already running on it continues until it reconnects. The
+        row is kept and listed as `revoked` (there is no delete). The body
+        may be absent or `{}`; any field is refused (400). 404 when the
+        creator has no key with this id (another creator's key is the same
+        404).
+      security:
+        - mm_jwt: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+      responses:
+        "200":
+          description: Revoked.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [revoked]
+                properties:
+                  revoked:
+                    type: boolean
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /_mm/client/v1/plugin-capabilities:
+    get:
+      operationId: getPluginCapabilities
+      tags: [creator]
+      summary: What the plugin contract offers on this server
+      description: |
+        The plugin contract version, usable plugin classes, the scopes a
+        labelled key may carry, the event kinds the contract pack documents,
+        and limits. Requires a signed-in user (labelled keys do not
+        authenticate this route).
+      security:
+        - mm_jwt: []
+      responses:
+        "200":
+          description: The contract summary.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PluginCapabilities"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
 
   /_mm/client/v1/rooms/{room_id}/badges:
     get:

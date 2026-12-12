@@ -87,6 +87,11 @@ POST /_mm/client/v1/creator/me/ingest-key
 POST /_mm/client/v1/creator/me/ingest-key/rotate
 POST /_mm/client/v1/creator/me/ingest-key/revoke
 PUT /_mm/client/v1/creator/me/ingest-key/default-room
+GET /_mm/client/v1/creator/me/keys
+POST /_mm/client/v1/creator/me/keys
+POST /_mm/client/v1/creator/me/keys/{id}/rotate
+POST /_mm/client/v1/creator/me/keys/{id}/revoke
+GET /_mm/client/v1/plugin-capabilities
 GET /_mm/client/v1/creator/me/overlay-token
 POST /_mm/client/v1/creator/me/overlay-token
 POST /_mm/client/v1/creator/me/overlay-token/rotate

@@ -36,6 +36,13 @@ body_looks_like_spa() {
   printf '%s' "$body" | grep -qiE '<div id="root"|<script[^>]+type="module"|<script[^>]+src="[^"]*assets/'
 }
 
+# compose_masks_studio -- 0 when this install's docker-compose.yml still mounts
+# $MM_ROOT/web/studio over the Creator Studio baked into mm-web (templates before
+# 2026-12-11 did). Only re-running install.sh refreshes that file.
+compose_masks_studio() {
+  grep -qs '^ *- .*/web/studio:/usr/share/nginx/html/studio' "${MM_ROOT:-/opt/mm}/docker-compose.yml"
+}
+
 # probe_spa URL -- 0 if URL serves a real SPA (200 AND a plausible shell body).
 probe_spa() {
   local url="$1" code body tmp
@@ -110,6 +117,15 @@ self_smoke() {
   # dashboard/viewer 404'd could pass smoke and be reported as a success.
   probe_spa "https://matrix.$domain/_mm/dashboard/" || fail=1
   probe_spa "https://matrix.$domain/_mm/viewer/"    || fail=1
+  # The Creator Studio was hidden behind an empty host mount on every self-host, and
+  # nothing probed it. An older docker-compose.yml still has that mount: then this only
+  # warns, so a plain `mmctl upgrade` does not fail after the database has migrated over
+  # a problem the upgrade did not cause.
+  if compose_masks_studio; then
+    warn "smoke: docker-compose.yml mounts ${MM_ROOT:-/opt/mm}/web/studio over the Creator Studio built into mm-web, so /_mm/studio/ serves that folder instead (403 when it is empty). Re-run install.sh to refresh docker-compose.yml."
+  else
+    probe_spa "https://matrix.$domain/_mm/studio/" || fail=1
+  fi
 
   # The public face. matrix / 500'd for weeks (missing landing/ mount in the
   # server compose) while every other probe passed — the SPAs are not evidence

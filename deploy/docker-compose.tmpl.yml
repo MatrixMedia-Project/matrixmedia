@@ -795,12 +795,13 @@ services:
       # Company landing served at / (both hosts). Subdirectory mount, same pattern.
       - ${MM_ROOT:-/opt/mm}/web/steegler-landing:/usr/share/nginx/html/steegler-landing:ro
       # Remaining static roots synced from the previous server (same pattern).
+      # No web/studio here: the image bakes the Creator Studio at html/studio, and an
+      # (empty) host folder mounted over it made /_mm/studio/ answer 403.
       - ${MM_ROOT:-/opt/mm}/web/landing:/usr/share/nginx/html/landing:ro
       - ${MM_ROOT:-/opt/mm}/web/hub:/usr/share/nginx/html/hub:ro
       - ${MM_ROOT:-/opt/mm}/web/brand:/usr/share/nginx/html/brand:ro
       - ${MM_ROOT:-/opt/mm}/web/demo:/usr/share/nginx/html/demo:ro
       - ${MM_ROOT:-/opt/mm}/web/live:/usr/share/nginx/html/live:ro
-      - ${MM_ROOT:-/opt/mm}/web/studio:/usr/share/nginx/html/studio:ro
       - ${MM_ROOT:-/opt/mm}/web/operator:/usr/share/nginx/html/operator:ro
       - ${MM_ROOT:-/opt/mm}/web/playground:/usr/share/nginx/html/playground:ro
       - ${MM_ROOT:-/opt/mm}/web/federation:/usr/share/nginx/html/federation:ro

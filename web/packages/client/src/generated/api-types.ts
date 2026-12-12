@@ -567,8 +567,8 @@ export interface paths {
          *     subscription to a room creator. In room version 12 and later the
          *     room's creators (the `m.room.create` sender and its
          *     `additional_creators`) count as creators although
-         *     `m.room.power_levels` never lists them. Results are cached 60 s (the
-         *     entitlement TTL): a new subscription appears within a minute and a
+         *     `m.room.power_levels` never lists them. Results are cached 30 s per
+         *     room and exact id list: a new subscription appears within 30 s and a
          *     cancelled one drops when its entitlement ends. Users who hid their
          *     tier badge (PUT /me/badge-prefs) return null tier fields to every
          *     requester; the opt-out is applied fresh, not cached. At most 100
@@ -604,7 +604,7 @@ export interface paths {
          * @description The opt-out ships with chat badges: subscription status becomes
          *     visible to a room, so a user may hide their tier badge from every
          *     viewer. Creator/moderator role badges are room-public and are not
-         *     affected. Takes effect immediately (not subject to the 60 s badge
+         *     affected. Takes effect immediately (not subject to the 30 s badge
          *     cache).
          */
         put: operations["putBadgePrefs"];
@@ -3693,7 +3693,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Badges per requested user, in request order. */
+            /** @description One entry per requested user, sorted by user id with duplicates and blank entries removed (not in request order). Key entries by user_id. */
             200: {
                 headers: {
                     [name: string]: unknown;

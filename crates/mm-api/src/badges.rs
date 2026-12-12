@@ -3,8 +3,8 @@
 //! Badges are derived on the content server, never read from message
 //! content: creator/moderator from the room's Matrix power levels,
 //! subscriber from the active subscription to a room creator. Results are
-//! cached for 60 s (the entitlement cache TTL), so a new subscription
-//! appears within a minute and a cancelled one drops when its entitlement
+//! cached for 30 s per (room, id list), so a new subscription
+//! appears within 30 s and a cancelled one drops when its entitlement
 //! ends. The tier-badge opt-out is applied fresh on every request, so
 //! hiding takes effect immediately.
 //!
@@ -34,7 +34,9 @@ use crate::error::ApiError;
 use crate::middleware::AuthUser;
 use crate::state::SharedState;
 
-const CACHE_TTL: Duration = Duration::from_secs(60);
+const CACHE_TTL: Duration = Duration::from_secs(30);
+/// Most (room, id list) entries held at once; at the cap the oldest one goes.
+const CACHE_MAX_ENTRIES: usize = 2048;
 const MAX_BATCH: usize = 100;
 
 pub fn routes(state: SharedState) -> axum::Router {
@@ -57,10 +59,34 @@ struct UserBadges {
     badge_url: Option<String>,
 }
 
-fn cache() -> &'static Mutex<HashMap<String, (Instant, HashMap<String, UserBadges>)>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, HashMap<String, UserBadges>)>>> =
-        OnceLock::new();
+type BadgeCache = HashMap<String, (Instant, HashMap<String, UserBadges>)>;
+
+fn cache() -> &'static Mutex<BadgeCache> {
+    static CACHE: OnceLock<Mutex<BadgeCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Insert with housekeeping: drop entries at or past `ttl`, and when a new
+/// key would exceed `cap`, evict the oldest entry first.
+fn cache_insert(
+    map: &mut BadgeCache,
+    key: String,
+    value: HashMap<String, UserBadges>,
+    now: Instant,
+    ttl: Duration,
+    cap: usize,
+) {
+    map.retain(|_, (at, _)| now.saturating_duration_since(*at) < ttl);
+    if !map.contains_key(&key) && map.len() >= cap {
+        if let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, (at, _))| *at)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(key, (now, value));
 }
 
 /// Pure derivation, unit-tested: the room's power (levels plus room-v12
@@ -260,7 +286,14 @@ async fn member_badges(
     }
     let derived = derive_badges(&power, &tiers, &members);
     if let Ok(mut c) = cache().lock() {
-        c.insert(cache_key, (Instant::now(), derived.clone()));
+        cache_insert(
+            &mut c,
+            cache_key,
+            derived.clone(),
+            Instant::now(),
+            CACHE_TTL,
+            CACHE_MAX_ENTRIES,
+        );
     }
     Ok(derived)
 }
@@ -341,5 +374,62 @@ mod tests {
         let out = derive_badges(&pl, &tiers(), &users);
         assert_eq!(out["@owner:test"].roles, vec!["creator"]);
         assert_eq!(out["@mmbot:test"].roles, vec!["creator"]);
+    }
+
+    fn ago(now: Instant, s: u64) -> Instant {
+        now.checked_sub(Duration::from_secs(s)).unwrap()
+    }
+
+    fn keys(m: &BadgeCache) -> Vec<String> {
+        let mut k: Vec<_> = m.keys().cloned().collect();
+        k.sort();
+        k
+    }
+
+    #[test]
+    fn cache_ttl_is_30_s_and_cap_is_2048() {
+        assert_eq!(CACHE_TTL, Duration::from_secs(30));
+        assert_eq!(CACHE_MAX_ENTRIES, 2048);
+    }
+
+    #[test]
+    fn insert_prunes_entries_at_or_past_the_ttl() {
+        let now = Instant::now();
+        let mut m = BadgeCache::new();
+        m.insert("expired".into(), (ago(now, 31), HashMap::new()));
+        m.insert("at-ttl".into(), (ago(now, 30), HashMap::new()));
+        m.insert("fresh".into(), (ago(now, 29), HashMap::new()));
+        cache_insert(
+            &mut m,
+            "new".into(),
+            HashMap::new(),
+            now,
+            CACHE_TTL,
+            CACHE_MAX_ENTRIES,
+        );
+        assert_eq!(keys(&m), vec!["fresh", "new"]);
+    }
+
+    #[test]
+    fn insert_at_the_cap_evicts_the_oldest_entry() {
+        let now = Instant::now();
+        let mut m = BadgeCache::new();
+        for (k, s) in [("a", 3), ("b", 2), ("c", 1)] {
+            m.insert(k.into(), (ago(now, s), HashMap::new()));
+        }
+        cache_insert(&mut m, "d".into(), HashMap::new(), now, CACHE_TTL, 3);
+        assert_eq!(keys(&m), vec!["b", "c", "d"]);
+    }
+
+    #[test]
+    fn reinserting_a_key_at_the_cap_evicts_nothing_else() {
+        let now = Instant::now();
+        let mut m = BadgeCache::new();
+        for (k, s) in [("a", 3), ("b", 2), ("c", 1)] {
+            m.insert(k.into(), (ago(now, s), HashMap::new()));
+        }
+        cache_insert(&mut m, "a".into(), HashMap::new(), now, CACHE_TTL, 3);
+        assert_eq!(keys(&m), vec!["a", "b", "c"]);
+        assert_eq!(m["a"].0, now);
     }
 }

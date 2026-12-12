@@ -18,7 +18,7 @@ function formatPrice(cents: number, currency: string): string {
 
 export function platformFeeLabel(feePct: number): string {
   if (feePct <= 0) return 'No platform fee';
-  return `Platform fee: ${Number((feePct * 100).toFixed(2))}% of each payment`;
+  return `Platform fee: ${Number((feePct * 100).toFixed(2))}%`;
 }
 
 export function MyTiers() {

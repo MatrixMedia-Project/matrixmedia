@@ -6,8 +6,8 @@
 
 ## Who can earn
 
-A creator account that has completed Stripe Connect onboarding can offer
-donations and tiered subscriptions. Identity verification, payouts and
+A creator account that has completed Stripe Connect onboarding can take
+card payments for donations and tiered subscriptions. Identity verification, payouts and
 tax-document collection for the creator's connected account are handled
 by Stripe Connect under Stripe's own terms.
 
@@ -54,6 +54,9 @@ abuse, fraud, or unlawful content.
 
 ## Purchases are web-checkout only
 
-Subscriptions and donations are bought through the web checkout. The iOS
-and Android apps open that checkout in a browser: there is no in-app
-purchase, and no app-store account is charged.
+Card payments for subscriptions and donations go through the web
+checkout. The iOS and Android apps open that checkout in a browser: there
+is no in-app purchase, and no app-store account is charged.
+
+Lightning tips work differently and are described separately.
+<!-- OWNER: Lightning tips wording -->

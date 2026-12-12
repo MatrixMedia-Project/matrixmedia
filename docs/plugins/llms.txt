@@ -4,7 +4,9 @@
 
 Requires a MatrixMedia server with plugin contract v1.0: the server release that contains migration V080 (on `development` now, not yet in a tagged release). Links point at the `development` branch until the release that contains them reaches `main`.
 
-If you are an AI assistant asked to build a MatrixMedia plugin: read the contract pack index, then the guide for the plugin's class, start from the example, and keep every rule in the "Do and don't" table. You do not need MatrixMedia's source code. Never call `/_mm/internal/*`.
+If you are an AI assistant asked to build a MatrixMedia plugin: read the contract pack index, then the guide for the plugin's class, start from the example, and keep every rule in the "Do and don't" table. The contract pack and the OpenAPI description are normative; you do not need MatrixMedia's source code. Where a server disagrees with them, that is a server bug: report it at https://github.com/MatrixMedia-Project/matrixmedia/issues. Never call `/_mm/internal/*`.
+
+To get the example's source, clone the `development` branch (`git clone -b development https://github.com/MatrixMedia-Project/matrixmedia.git`): the default branch, `main`, does not have the plugin files until the next release.
 
 ## Contract (normative)
 
@@ -41,7 +43,8 @@ If you are an AI assistant asked to build a MatrixMedia plugin: read the contrac
 - A successful publish makes the creator live in the key's room. Do not publish before there is media to send.
 - Mint keys in the dashboard: `https://matrix.<domain>/_mm/dashboard/creator/profile`, tab Defaults, card Labelled keys. Or `POST /_mm/client/v1/creator/me/keys` with `{"label", "scopes", "default_room_id", "expires_at"}`, authenticated with the creator's Matrix access token.
 - Key shapes: `ingest.publish` keys are `mm_live_` + 64 lowercase hex; other keys are `mm_key_` + 64 lowercase hex. At most 25 active labelled keys per account. Rotate: `POST …/keys/{id}/rotate`. Revoke: `POST …/keys/{id}/revoke`. No delete.
-- Capabilities: `GET /_mm/client/v1/plugin-capabilities` (login required) returns `contract_version`, `classes`, `scopes`, `event_kinds`, `limits.max_keys`.
+- Capabilities: `GET /_mm/client/v1/plugin-capabilities` returns `contract_version`, `classes`, `scopes`, `event_kinds`, `limits.max_keys`. It takes a signed-in user's login (any account), never a plugin key (signed out: `401 MM_FORBIDDEN`), and a plugin must not hold the creator's session: the creator, or a setup step running with the creator's session, checks `contract_version` once. An ingest bridge holding only its key cannot; at runtime a WHIP `404` is its only signal that the server or URL is wrong.
+- Leaked key: revoke it, then end the broadcast it may still feed (`POST /_mm/client/v1/streams/{stream_id}/end` as the host); revoking alone stops only new connections. What a bridge sees when its broadcast is ended this way is not specified in v1.0; never republish in a tight loop after the connection is closed.
 - Bots read `dev.matrixmedia.stream` (state, key `""`): `status` is `active` or `ended`; `{}` also means ended. Trust it only from the MatrixMedia bot: the user id you were configured with, or `event_namespaces.bot_user_id` in a `dev.matrixmedia.room_config` sent by a room admin (power level at least what changing `m.room.power_levels` needs). Never assume the bot is on your own homeserver.
 
 ## Do and don't
@@ -51,7 +54,7 @@ If you are an AI assistant asked to build a MatrixMedia plugin: read the contrac
 | Key in transit | Send a key only as `Authorization: Bearer <key>`, over https. | Put a key in a URL (`/whip/<key>`, a query string), in a log line, an error message, a metric label or a crash report. |
 | Key at rest | Keep keys like passwords: environment, secret store, or a file only the owner can read. The server stores only a SHA-256 hash and shows a key once. | Commit a key, store it in browser `localStorage`, or print it to the console. |
 | Key per tool | Give each tool its own labelled key with the smallest scope (`ingest.publish` for publishers). | Borrow the creator's primary stream key for a tool; expect `analytics.read` to authenticate anything in v1.0. |
-| Errors | Treat a WHIP `401` as "this key cannot publish" and tell the user to check or rotate it. Follow the retry rule above: retry `409`, `500`, `502`, other `5xx` except `503`, and network errors, with a growing pause. | Try to tell unknown, revoked, rotated and expired keys apart: the server makes them identical on purpose (no oracle). Retry a `4xx` or a `503`. |
+| Errors | Treat a WHIP `401` as "this key cannot publish" and tell the user to check or rotate it. Follow the retry rule above: retry `409`, `500`, `502`, other `5xx` except `503`, and network errors, with a growing pause. | Try to tell unknown, revoked, rotated and expired keys apart: the server makes them identical on purpose (no oracle). Retry `400`, `401`, `403`, `404`, `415` or `503`. |
 | Encoder | H.264 without B-frames, a keyframe every 2 seconds, Opus at 48 kHz; RTP packets of at most 1200 bytes. | B-frames, long or irregular keyframe intervals, AAC audio. |
 | WebRTC | A stack with full ICE: OBS 30+, pion, browsers, the example gateway. | ffmpeg's `-f whip`: it tries only the first ICE candidate and often fails against MatrixMedia. |
 | Session | Build the session URL as `{switch}` + `Location` (the WHIP endpoint + `/` + the session id); `DELETE` it when done; treat `404` as ended. | Resolve `Location` against the host root; log the session URL (anyone with it can end the broadcast). |

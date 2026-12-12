@@ -35,8 +35,13 @@ release).
 
 ## Capabilities
 
-`GET /_mm/client/v1/plugin-capabilities`. Login required. Use it to check
-that the server speaks contract v1 before your plugin starts.
+`GET /_mm/client/v1/plugin-capabilities`. A signed-in user's login is
+required (any account); a plugin key does not work here, and a plugin must not hold the creator's
+session. So the creator, or a setup step running with the creator's session
+(for example the one that mints the plugin's key), checks it once, before
+the plugin is set up. An ingest bridge that holds only its key cannot check
+it; at runtime, a `404` from the WHIP endpoint is its only signal that the
+server or the URL is wrong.
 
 ```sh
 curl -sS -H "Authorization: Bearer $MATRIX_TOKEN" \
@@ -55,7 +60,7 @@ curl -sS -H "Authorization: Bearer $MATRIX_TOKEN" \
 
 | Field | Meaning |
 | --- | --- |
-| `contract_version` | Plugin contract version. Refuse to run if the major part is not the one you were built for. |
+| `contract_version` | Plugin contract version. Refuse to set the plugin up if the major part is not the one it was built for. |
 | `classes` | Plugin classes with a server-side contract: `A` ingest, `C` Matrix bots. The `<mm-stream>` embed (class B) needs no entry; `B` is listed once plugin overlays ship. |
 | `scopes` | Scopes a labelled key can be minted with. |
 | `event_kinds` | Matrix event types the contract documents. |
@@ -78,7 +83,7 @@ keys**) or with these routes:
 | `GET /_mm/client/v1/creator/me/keys` | List your keys (masked). |
 | `POST /_mm/client/v1/creator/me/keys` | Create a key. The response holds the full key, once. |
 | `POST /_mm/client/v1/creator/me/keys/{id}/rotate` | Replace a key's secret. The response holds the new key, once. |
-| `POST /_mm/client/v1/creator/me/keys/{id}/revoke` | Disable a key for good. |
+| `POST /_mm/client/v1/creator/me/keys/{id}/revoke` | Disable a key. It stays listed; rotating it makes it active again. |
 
 There is no delete: a revoked key stays in the list with state `revoked`.
 Every route acts only on the caller's own keys.
@@ -181,7 +186,10 @@ curl -sS -X POST -H "Authorization: Bearer $MATRIX_TOKEN" \
 
 No body, or `{}`. `200 {"revoked": true}`, also when the key was already
 revoked. A live broadcast keeps running until it reconnects. Revoking a
-labelled key never affects the primary stream key or your other keys.
+labelled key never affects the primary stream key or your other keys. If the
+key leaked, also end its broadcast as the host with
+`POST /_mm/client/v1/streams/{stream_id}/end`
+([keys.md](../../contracts/plugin/v1/keys.md#rules-for-every-key)).
 
 ### Errors
 
@@ -260,7 +268,7 @@ logs: plugins must not use it.
 | 401 | `{"error":"missing stream key"}` | No key sent. | No. |
 | 401 | `{"error":"unknown stream key"}` | The key cannot publish: unknown, rotated, revoked, expired, without `ingest.publish`, malformed, or a primary key without a default room. Deliberately indistinguishable. | No: check the key. |
 | 403 | `{"error":"stream key not accepted"}` | The key is valid but may not go live: the account is suspended, it has not joined the key's room, or the room's stream-host allow-list leaves it out. | No. |
-| 409 | `{"error":"a publisher is already live for this stream key"}` | The broadcast already has a publisher (another encoder, the app, or a dropped connection not yet timed out). | After the other publisher stops (about 10 s for a dropped one). |
+| 409 | `{"error":"a publisher is already live for this stream key"}` | The broadcast already has a publisher (another encoder, the app, or a dropped connection not yet timed out). | After the other publisher stops (a dropped one is timed out about 8 s after its connection goes quiet; wait about 10 s). |
 | 415 | `{"error":"Content-Type must be application/sdp"}` | Wrong content type. Checked after the key. | No: fix the client. |
 | 500 | `{"error":"internal error"}` | The media server could not set up the connection. | Yes, later. |
 | 502 | `{"error":"key resolution failed"}` | The server could not check the key or start the broadcast, for example because another user is live in that room. | Yes, later. |
@@ -268,7 +276,7 @@ logs: plugins must not use it.
 
 The error bodies are JSON but sent as `text/plain`; read the status first.
 In short: retry `409`, `500`, `502` (and any other `5xx` but `503`) with a
-growing pause; never retry a `4xx` or `503`.
+growing pause; never retry `400`, `401`, `403`, `404`, `415` or `503`.
 
 The key is checked first. Once it is accepted, the server has already made
 sure the broadcast exists, so a request that then fails with `415`, `400`,

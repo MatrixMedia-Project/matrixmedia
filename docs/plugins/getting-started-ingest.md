@@ -59,8 +59,9 @@ you can revoke one without touching your OBS stream key or the other tools.
 In the dashboard:
 
 1. Sign in at `$MM_SERVER/_mm/dashboard/`.
-2. Open **My Profile** (`$MM_SERVER/_mm/dashboard/creator/profile`) and
-   choose the **Defaults** tab.
+2. Open **Profile** in the sidebar (the **My Profile** page,
+   `$MM_SERVER/_mm/dashboard/creator/profile`) and choose the **Defaults**
+   tab.
 3. In the **Labelled keys** card, enter a label (for example `OBS bridge`),
    tick the scope `ingest.publish`, paste the room ID into **Room**, and
    leave **Expires** empty or pick a date.
@@ -95,10 +96,13 @@ else
 fi
 ```
 
-`mm_key.txt` now holds the key, readable only by you. On failure the error
-body is printed instead (it never contains a key): a `400` means a field is
-wrong (`message` says which); a `401` with `"error": "MM_FORBIDDEN"` means
-you have not joined the room or the account is suspended. See
+`mm_key.txt` now holds the key, readable only by you (mode 600, from
+`umask 077`). Run this outside any git repository, or move the file out of
+it. On failure the error body is printed instead (it never contains a key):
+a `400` means a field is wrong (`message` says which); a `401` with
+`"error": "MM_FORBIDDEN"` means you have not joined the room, the account is
+suspended, or the `Authorization` header is missing; `"MM_INVALID_TOKEN"`
+means the access token is not valid. See
 [contract-reference.md](contract-reference.md#labelled-keys) for every case.
 
 </details>
@@ -128,10 +132,13 @@ encoder and sends RTP to the gateway on your machine; the gateway (Go, using
 pion) does WebRTC and WHIP. It is also how you connect an RTMP-only encoder.
 
 ```sh
-git clone https://github.com/MatrixMedia-Project/matrixmedia.git
+git clone -b development https://github.com/MatrixMedia-Project/matrixmedia.git
 cd matrixmedia/examples/plugin-whip-gateway
 go build -o plugin-whip-gateway .
 ```
+
+The example is on the `development` branch until the next release; after
+that, the default branch (`main`) has it too and `-b development` can go.
 
 Terminal 1, the gateway:
 
@@ -184,24 +191,33 @@ In the **Labelled keys** card:
 
 - **Rotate** gives the key a new secret. A broadcast that is already live
   keeps running; the old secret fails on the next connect.
-- **Revoke** disables the key for good. Again, a live broadcast keeps running
-  until it reconnects. Revoking a labelled key never affects your primary
-  stream key or your other keys.
+- **Revoke** disables the key. Again, a live broadcast keeps running until it
+  reconnects. A revoked key stays in the list, and rotating it makes it
+  active again with a new secret. Revoking a labelled key never affects your
+  primary stream key or your other keys.
+
+If a key leaks, revoke it, then end the broadcast it may still be feeding:
+as the host, `POST $MM_SERVER/_mm/client/v1/streams/{stream_id}/end` (the
+`id` from step 5; the web SDK's `endStream` and the room widget's
+**End Stream** button make the same call). What a bridge sees when its
+broadcast is ended this way is not specified in v1.0 yet; a bridge must not
+publish again in a tight loop after its connection is closed.
 
 ## When it does not work
 
 The WHIP endpoint answers with a status code; the gateway prints it with a
 hint.
 
-| Status | Meaning | What to do |
-| --- | --- | --- |
-| `401` | The key was not accepted. Unknown, revoked, rotated, expired and wrong-scope keys all look the same, on purpose. A primary stream key without a default room also gets `401`. | Check the key in the dashboard; rotate it if unsure. Make sure it has `ingest.publish`. |
-| `403` | The key is valid but may not go live: the account is suspended, or it has not joined the key's room. | Join the room, or ask the operator. |
-| `404` | Wrong WHIP URL. | Use `$MM_SERVER/_mm/switch/whip`. |
-| `409` | Something is already publishing to this broadcast: another encoder, the app, or a dropped connection the server has not timed out yet. | Stop the other publisher, or wait about 10 s. |
-| `415`, `400` | The request was not a valid SDP offer. | A client bug; use OBS or the gateway. |
-| `502` | The server could not check the key or start the broadcast, for example because someone else is live in that room. | Retry later; check the room. |
-| `503` | WHIP ingest is switched off on this server (`{"error":"whip ingest disabled"}`), or the media server is down. | Ask the operator. |
+| Status | Meaning | What to do | Retry? |
+| --- | --- | --- | --- |
+| `401` | The key was not accepted. Unknown, revoked, rotated, expired and wrong-scope keys all look the same, on purpose. A primary stream key without a default room also gets `401`. | Check the key in the dashboard; rotate it if unsure. Make sure it has `ingest.publish`. | No |
+| `403` | The key is valid but may not go live: the account is suspended, it has not joined the key's room, or the room's stream-host allow-list leaves it out. | Join the room, ask the room owner to allow you, or ask the operator. | No |
+| `404` | Wrong WHIP URL. | Use `$MM_SERVER/_mm/switch/whip`. | No |
+| `409` | Something is already publishing to this broadcast: another encoder, the app, or a dropped connection the server has not timed out yet (it does so about 8 s after the connection goes quiet). | Stop the other publisher, or wait about 10 s. | Yes, after a pause |
+| `415`, `400` | The request was not a valid SDP offer. | A client bug; use OBS or the gateway. | No |
+| `500` | The media server could not set up the connection. | Retry later. | Yes, with a growing pause |
+| `502` | The server could not check the key or start the broadcast, for example because someone else is live in that room. | Retry later; check the room. | Yes, with a growing pause |
+| `503` | The operator turned WHIP ingest off on this server (`{"error":"whip ingest disabled"}`). | Stop, and tell the creator to ask the operator. | No |
 
 If the POST succeeds but the media never connects, outbound UDP to the server
 is blocked (a firewall or VPN). WebRTC media needs UDP.
@@ -212,7 +228,8 @@ is blocked (a firewall or VPN). WebRTC media needs UDP.
   `/whip/<key>` form exists for old encoders and leaks the key into proxy
   logs), never in a log line.
 - The server stores only a hash of each key and shows it once. Your plugin
-  should not store it in plain text either.
+  keeps it in its environment, a secret store, or a file only its owner can
+  read (mode 600) outside any repository, and never in a log.
 - Never call `/_mm/internal/*`. Those routes are between MatrixMedia's own
   services and are not part of the plugin contract.
 - End a broadcast with `DELETE` on the session URL:

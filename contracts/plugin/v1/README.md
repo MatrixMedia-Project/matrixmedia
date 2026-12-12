@@ -49,24 +49,33 @@ tagged release. The primary stream key and WHIP ingest predate them.
 
 ## Normative sources
 
-The prose in this pack is derived. The normative sources are:
+For plugin authors, three things are normative: this pack,
+`contracts/api/mm_api_v1.yaml`, and the Matrix event schemas in
+`contracts/events/*.json` (JSON Schema 2020-12). Build against them; you do
+not need the server's source code.
 
-- `contracts/api/mm_api_v1.yaml`: every MatrixMedia HTTP route, schema and
-  error code a plugin can reach.
-- `contracts/events/*.json`: the Matrix event schemas (JSON Schema 2020-12).
-- The code constants the prose names, in particular:
-  - `services/mm-switch/whip.go` and `services/mm-switch/main.go`: WHIP
-    routes, status codes, the resolve-to-edge error mapping, ICE timeouts;
-  - `crates/mm-db/src/ingest_db.rs`: key format (`KEY_PREFIX`), hashing,
-    resolve semantics of the primary key;
-  - `crates/mm-db/src/creator_keys.rs`
-    (`KNOWN_SCOPES`, `MAX_ACTIVE_KEYS_PER_CREATOR`) and
-    `PLUGIN_CONTRACT_VERSION` in `crates/mm-api/src/creator.rs`, which must
-    equal the version at the top of this file.
+- The YAML covers the MatrixMedia HTTP routes under `/_mm/client/v1` that a
+  plugin can reach, with their schemas and error codes. It does not cover
+  the WHIP routes on mm-switch: [ingest.md](ingest.md) specifies those, and
+  [`conformance/run.sh`](conformance/README.md) checks them.
+- Where this prose and the YAML or a schema disagree, the YAML or schema
+  wins and the prose is a bug.
+- Where a running server disagrees with the pack or the YAML, that is a
+  server bug. Report it at
+  <https://github.com/MatrixMedia-Project/matrixmedia/issues>.
 
-Where this prose and a normative source disagree, the source wins and the
-prose is a bug: report it. Each page lists its sources and says where earlier
-design prose was corrected to match the code.
+For maintainers: the pack is written from the server code, and each page
+names the files it was written from and says where earlier design prose was
+corrected to match the code. Keep these in step with the pack:
+
+- `services/mm-switch/whip.go` and `services/mm-switch/main.go`: WHIP
+  routes, status codes, the resolve-to-edge error mapping, ICE timeouts;
+- `crates/mm-db/src/ingest_db.rs`: key format (`KEY_PREFIX`), hashing,
+  resolve semantics of the primary key;
+- `crates/mm-db/src/creator_keys.rs` (`KNOWN_SCOPES`,
+  `MAX_ACTIVE_KEYS_PER_CREATOR`) and `PLUGIN_CONTRACT_VERSION` in
+  `crates/mm-api/src/creator.rs`, which must equal the version at the top of
+  this file.
 
 ## Versioning
 
@@ -85,10 +94,15 @@ The pack is versioned as a whole: `plugin-contract v<major>.<minor>`.
 - **Breaking changes need v2.** v2 would be published beside v1
   (`contracts/plugin/v2/`); v1 stays readable for the deprecation window.
 
-There is no version negotiation on the wire. A plugin that needs a later
-minor version checks `contract_version` from `plugin-capabilities` and
-refuses to start when it is too old (or when the route answers `404`: the
-server predates labelled keys): fail at setup, never mid-show.
+There is no version negotiation on the wire. `plugin-capabilities` reports
+`contract_version`, but it takes a signed-in user's login (any account),
+never a plugin key, and a plugin must not hold the creator's session. So the
+creator, or a setup step that runs with the creator's session (for example
+the one that mints the plugin's key), checks `contract_version` once and
+refuses to set up the plugin when it is too old, or when the route answers
+`404` (the server predates labelled keys): fail at setup, never mid-show. An ingest bridge that
+holds only its key cannot check the version; at runtime, a `404` from the
+WHIP endpoint is its only signal that the server or the URL is wrong.
 
 ## Rules for every plugin
 

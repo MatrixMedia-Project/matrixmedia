@@ -38,7 +38,7 @@ Use a throwaway test creator and a throwaway room the creator has joined: a
 full run starts and ends a broadcast there ([Side effects](#side-effects)).
 
 - **On any server with WHIP ingest: the primary stream key.** In the
-  dashboard, open My Defaults →
+  dashboard, open Profile (the My Profile page) → Defaults tab →
   "Stream key (encoder ingest)", create the key, set the test room as its
   default room, and copy the key (it is shown once). Or call `POST /_mm/client/v1/creator/me/ingest-key`
   with `{"default_room_id": "!test-room:example.com"}` as that creator

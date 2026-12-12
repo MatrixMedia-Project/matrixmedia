@@ -659,7 +659,9 @@ func statusError(status int, body []byte) error {
 		return fail(exitRefused, "HTTP 400%s: the server could not use the SDP offer", said)
 	case status == http.StatusBadGateway:
 		return fail(exitRetry, "HTTP 502%s: the server could not check the key or start the broadcast right now (for example, someone else is live in that room). Retry later", said)
-	case status == http.StatusServiceUnavailable && strings.Contains(said, "disabled"):
+	case status == http.StatusServiceUnavailable:
+		// Status only, as the contract says: every 503 means the operator
+		// turned WHIP ingest off, and retrying cannot help.
 		return fail(exitRefused, "HTTP 503%s: WHIP ingest is switched off on this server; ask its operator", said)
 	case status >= 300 && status < 400:
 		return fail(exitRefused, "HTTP %d: MM_WHIP_URL redirects; set MM_WHIP_URL to the final URL (the key is never sent to a redirect target)", status)

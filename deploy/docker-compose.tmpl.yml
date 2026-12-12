@@ -428,7 +428,10 @@ services:
       MM_FAKESTRIPE_WEBHOOK_URL: http://mm-core:6167/_mm/webhooks/stripe
       MM_FAKESTRIPE_WEBHOOK_SECRET: ${MM_STRIPE_WEBHOOK_SECRET}
       MM_FAKESTRIPE_WEBHOOK_DELAY_MS: '500'
+      MM_FAKESTRIPE_STATE_FILE: /var/lib/mm-fakestripe/state.json
       RUST_LOG: mm_fakestripe=info
+    volumes:
+      - fakestripe-data:/var/lib/mm-fakestripe
     networks:
       - mm_network
       - internal
@@ -938,6 +941,7 @@ volumes:
   recordings-data:
   lnbits-data:
   acme-data:
+  fakestripe-data:
   mm-fleet-tfvars: {}
 
 networks:

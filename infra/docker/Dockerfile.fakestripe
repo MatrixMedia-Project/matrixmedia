@@ -51,6 +51,10 @@ COPY --from=builder /usr/local/bin/mm-fakestripe /usr/local/bin/mm-fakestripe
 
 RUN adduser --system --no-create-home --group fakestripe
 
+# State dir owned by the runtime user. A fresh named volume copies this ownership;
+# without it the volume mounts root-owned and the fake refuses to start.
+RUN install -d -o fakestripe -g fakestripe -m 0750 /var/lib/mm-fakestripe
+
 USER fakestripe
 
 EXPOSE 8787

@@ -7,6 +7,7 @@ import {
 import { TranscodeDefaultCard } from './transcode/TranscodeDefaultCard';
 import { CaptionsDefaultCard } from './transcode/CaptionsDefaultCard';
 import { IngestKeyCard } from './transcode/IngestKeyCard';
+import { LabelledKeysCard } from './transcode/LabelledKeysCard';
 import { PageHeader } from '../components/PageHeader';
 
 const TIER_LABEL: Record<number, string> = {
@@ -131,6 +132,7 @@ export function MyDefaults() {
       <TranscodeDefaultCard />
       <CaptionsDefaultCard />
       <IngestKeyCard />
+      <LabelledKeysCard />
     </div>
   );
 }

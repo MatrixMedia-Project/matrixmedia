@@ -416,6 +416,10 @@ async fn run_pg_migrations_locked(
             "V079_stream_allow_lightning_tips",
             include_str!("../migrations/V079__stream_allow_lightning_tips.sql"),
         ),
+        (
+            "V080_creator_keys",
+            include_str!("../migrations/V080__creator_keys.sql"),
+        ),
     ];
 
     // ── Apply-once bookkeeping ───────────────────────────────────────────────
@@ -468,16 +472,16 @@ async fn run_pg_migrations_locked(
         // DDL), each is recorded as it goes, and the database heals itself — which is what
         // the old always-rerun runner did well and this must not lose.
         //
-        // UPDATE THIS PROBE when adding a migration past V079. (V079's LAST
-        // statement creates the mm_stream_lightning_tips_migrated marker table;
-        // the table did not exist before V079, so its presence alone proves
-        // the migration ran to completion.)
+        // UPDATE THIS PROBE when adding a migration past V080. (V080's LAST
+        // statement creates the mm_creator_keys_migrated marker table; the
+        // table did not exist before V080, so its presence alone proves the
+        // migration ran to completion.)
         //
         let fully_migrated: Option<String> = sqlx::query_scalar(
             "SELECT tablename::text
                FROM pg_tables
               WHERE schemaname = 'public'
-                AND tablename  = 'mm_stream_lightning_tips_migrated'",
+                AND tablename  = 'mm_creator_keys_migrated'",
         )
         .fetch_optional(pool)
         .await

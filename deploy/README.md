@@ -55,6 +55,12 @@ When piped through `curl | bash` the installer cannot prompt, so omitting
 `--admin-user`/`--admin-pass` generates an admin account (credentials in
 `/opt/mm/admin.credentials`); pass the flags explicitly to choose your own.
 
+`https://matrix.<domain>/` serves a small welcome page, copied from `landing/` into
+`/opt/mm/web/landing` (`lib/landing.sh`). It shows the server's name, links to the Creator
+Studio and the Operator Console, and a public contact address: `--support-email`, or
+`--email` without it. The installer never overwrites a site you put in that folder
+yourself.
+
 mm-core talks to Synapse's admin API with its own account, `@mm-core:<domain>`
 (password `MM_SYNAPSE_SERVICE_PASS` in `.env.secrets`), never with the owner's
 session. So the owner can change their password freely, and a re-run of the

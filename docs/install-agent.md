@@ -145,7 +145,7 @@ done
 # expect: 200 on every line
 ```
 
-`https://matrix.DOMAIN/` on its own answers `403`. That's expected: it's reserved for an optional landing page.
+`https://matrix.DOMAIN/` answers `200` too: it's the server's welcome page, with the install's `--email` (or `--support-email`) as the contact address.
 
 ## Step 4: Hand over to the human
 

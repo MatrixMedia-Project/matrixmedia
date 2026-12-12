@@ -1,0 +1,82 @@
+<!doctype html>
+<!--
+  The page at https://matrix.<domain>/ on a self-hosted MatrixMedia server.
+  install.sh copies it to $MM_ROOT/web/landing and fills in the server's domain and
+  contact address (lib/landing.sh). Replace that folder's contents with your own
+  site and the installer leaves it alone from then on.
+  No scripts, fonts or images from other servers: visitors' browsers talk only to
+  this server.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>matrix.${MM_DOMAIN} · MatrixMedia</title>
+<meta name="description" content="matrix.${MM_DOMAIN} is a MatrixMedia streaming server for Matrix.">
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f7f7f9; --fg: #16161d; --muted: #5b5b6b; --card: #ffffff;
+    --line: #dcdce4; --accent: #4b3fd6;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #111118; --fg: #ececf3; --muted: #a3a3b5; --card: #1b1b25;
+            --line: #2e2e3d; --accent: #a99eff; }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font: 16px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 42rem; margin: 0 auto; padding: 3.5rem 1.25rem 2.5rem; }
+  h1 { font-size: 1.9rem; line-height: 1.2; margin: 0 0 .35rem; overflow-wrap: anywhere; }
+  h2 { font-size: 1.1rem; margin: 2.25rem 0 .5rem; }
+  p { margin: .5rem 0; }
+  .lede { color: var(--muted); margin: 0; }
+  a { color: var(--accent); }
+  a:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+  ul.apps { list-style: none; padding: 0; margin: 1.75rem 0 0; display: grid; gap: .75rem; }
+  ul.apps a {
+    display: block; padding: 1rem 1.15rem; border: 1px solid var(--line);
+    border-radius: 12px; background: var(--card); color: var(--fg); text-decoration: none;
+  }
+  ul.apps a:hover { border-color: var(--accent); }
+  ul.apps strong { display: block; color: var(--accent); font-size: 1.05rem; }
+  ul.apps span { color: var(--muted); }
+  code { font-size: .95em; overflow-wrap: anywhere; }
+  footer { max-width: 42rem; margin: 0 auto; padding: 0 1.25rem 3rem; color: var(--muted); font-size: .9rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>matrix.${MM_DOMAIN}</h1>
+  <p class="lede">A MatrixMedia server: live streams, recordings and stream chat on
+    Matrix, for <strong>${MM_DOMAIN}</strong>.</p>
+
+  <ul class="apps">
+    <li><a href="/_mm/studio/"><strong>Creator Studio</strong>
+      <span>Go live, manage your streams and recordings.</span></a></li>
+    <li><a href="/_mm/dashboard/"><strong>Operator Console</strong>
+      <span>For the people who run this server.</span></a></li>
+  </ul>
+
+  <h2>Watching</h2>
+  <p>Streams open from the links their creators share. They look like
+    <code>https://matrix.${MM_DOMAIN}/_mm/viewer/watch/…</code></p>
+
+  <h2>Signing in</h2>
+  <p>Use your Matrix account on this server. Your Matrix ID looks like
+    <code>@yourname:${MM_DOMAIN}</code>, and Matrix apps ask for the homeserver
+    <code>https://matrix.${MM_DOMAIN}</code>.</p>
+
+  <h2>Contact</h2>
+  <p>Questions about this server, or something to report:
+    <a href="mailto:${MM_SUPPORT_EMAIL}">${MM_SUPPORT_EMAIL}</a></p>
+</main>
+<footer>
+  This server runs <a href="https://matrixmedia.dev/">MatrixMedia</a>, open-source
+  streaming for Matrix. It is run by its operator, not by the MatrixMedia project.
+</footer>
+</body>
+</html>

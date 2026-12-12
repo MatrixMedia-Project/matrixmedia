@@ -135,6 +135,7 @@ export function IngestKeyCard() {
         as you. The full key is shown once, when created or rotated — if you lose it, rotate to
         get a new one.
       </p>
+      <a className="cc-hint" href="#labelled-keys">Need a separate key for a tool? Labelled keys ↓</a>
 
       {!view.has_key && (
         <div className="cc-row">

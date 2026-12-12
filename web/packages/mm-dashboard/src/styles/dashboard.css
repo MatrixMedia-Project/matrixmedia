@@ -1126,6 +1126,10 @@ a.link:hover {
 .cc-summary-full { color: var(--mm-color-text-secondary); font-size: 0.9rem; text-align: left; }
 .cc-subs { font-size: 0.85rem; text-align: left; }
 .cc-action-gap { margin-right: 6px; }
+/* Labelled keys card: one stacked row per key (the card is too narrow for a table). */
+.cc-keys { display: grid; gap: 0.75rem; }
+.cc-key-row { padding-top: 0.5rem; border-top: 1px solid var(--mm-color-border); }
+.cc-chips { flex-wrap: wrap; }
 
 /* Generic empty state. */
 .mm-empty { text-align: center; padding: var(--mm-space-xl); color: var(--mm-color-text-secondary); }

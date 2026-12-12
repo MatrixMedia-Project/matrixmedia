@@ -161,6 +161,74 @@ export function putMyIngestDefaultRoom(defaultRoomId: string | null): Promise<In
   });
 }
 
+// ---- Labelled scoped keys (Plugin Platform) ----
+//
+// Extra keys beside the primary stream key, each with a label and scopes,
+// for tools and bridges. Like the stream key, the full key is returned
+// exactly once, by create/rotate; list rows carry only the masked form.
+// Never persist the full key client-side. There is no delete: a revoked
+// key stays listed as `revoked`.
+
+/** The scopes this server mints. `analytics.read` authenticates nothing yet. */
+export const CREATOR_KEY_SCOPES = ['ingest.publish', 'analytics.read'] as const;
+
+export type CreatorKeyState = 'active' | 'revoked' | 'expired';
+
+export interface CreatorKeyView {
+  id: string;
+  label: string;
+  masked_key: string;
+  scopes: string[];
+  default_room_id: string | null;
+  plugin_id: string | null;
+  created_at: string;
+  last_used_at: string | null;
+  expires_at: string | null;
+  revoked: boolean;
+  /** Derived server-side: `expired` once `expires_at` passes on an unrevoked key. */
+  state: CreatorKeyState;
+}
+
+export interface CreatorKeyReveal extends CreatorKeyView {
+  /** The full key, shown once at create/rotate. Absent otherwise. */
+  key?: string;
+}
+
+/** `POST /keys` body. The server rejects unknown fields, so send only these. */
+export interface CreateCreatorKeyRequest {
+  label: string;
+  scopes: string[];
+  /** Required with `ingest.publish`; must be null for any other key. */
+  default_room_id?: string | null;
+  /** RFC 3339, in the future; null or omitted = no expiry. */
+  expires_at?: string | null;
+}
+
+export function getMyKeys(): Promise<{ keys: CreatorKeyView[] }> {
+  return request<{ keys: CreatorKeyView[] }>('/keys');
+}
+
+export function createMyKey(body: CreateCreatorKeyRequest): Promise<CreatorKeyReveal> {
+  return request<CreatorKeyReveal>('/keys', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+export function rotateMyKey(id: string): Promise<CreatorKeyReveal> {
+  return request<CreatorKeyReveal>(`/keys/${encodeURIComponent(id)}/rotate`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export function revokeMyKey(id: string): Promise<{ revoked: boolean }> {
+  return request<{ revoked: boolean }>(`/keys/${encodeURIComponent(id)}/revoke`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
 // ---- OBS overlay token ----
 //
 // One token per creator for the OBS browser-source overlay. The full token

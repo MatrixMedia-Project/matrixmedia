@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { getMyEarnings, type CreatorEarnings } from '../api/CreatorApiClient';
 import { PageHeader } from '../components/PageHeader';
 import { KpiCard } from '../components/studio/KpiCard';
+import { TermsLinks } from '../components/TermsLinks';
 
 function dollars(cents: number): string {
   return `$${(cents / 100).toFixed(2)}`;
@@ -45,6 +46,7 @@ export function MyEarnings() {
         title="My Earnings"
         description="Lifetime totals from successful donations and active subscriptions."
       />
+      <TermsLinks show={['creator']} />
       <div className="mm-kpi-row">
         {cards.map((c) => (
           <KpiCard key={c.label} value={c.value} label={c.label} />

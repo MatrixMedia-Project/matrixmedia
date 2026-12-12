@@ -93,22 +93,81 @@ impl LocalStorage {
     }
 }
 
+/// Accept only a non-empty key made of plain path components (no `..`, no
+/// root, no `.`), so a key can never name anything outside the base dir.
+fn relative_key(key: &str) -> Result<&std::path::Path, MMError> {
+    use std::path::Component;
+    let path = std::path::Path::new(key);
+    if key.is_empty() || !path.components().all(|c| matches!(c, Component::Normal(_))) {
+        return Err(MMError::Internal(
+            "invalid storage key: must be a relative path without `..`".to_string(),
+        ));
+    }
+    Ok(path)
+}
+
+impl LocalStorage {
+    /// True when the directory that would hold `key` does not exist yet, so
+    /// the object cannot exist either.
+    async fn parent_missing(&self, rel: &std::path::Path) -> bool {
+        match self.base_dir.join(rel).parent() {
+            Some(parent) => matches!(tokio::fs::try_exists(parent).await, Ok(false)),
+            None => false,
+        }
+    }
+}
+
 #[async_trait]
 impl MediaStorage for LocalStorage {
+    // Atomic: a reader never sees a half-written object (badge images are served as immutable).
     async fn put(&self, key: &str, data: &[u8], _content_type: &str) -> Result<String, MMError> {
-        let path = self.key_path(key)?;
-        if let Some(parent) = path.parent() {
+        use tokio::io::AsyncWriteExt;
+
+        let rel = relative_key(key)?;
+        let joined = self.base_dir.join(rel);
+        if let Some(parent) = joined.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
                 .map_err(|e| MMError::Internal(format!("mkdir failed: {e}")))?;
         }
-        tokio::fs::write(&path, data)
-            .await
-            .map_err(|e| MMError::Internal(format!("write failed: {e}")))?;
+        let path = self.key_path(key)?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| MMError::Internal("path has no parent".to_string()))?;
+        let file_name = path
+            .file_name()
+            .ok_or_else(|| MMError::Internal("path has no file name".to_string()))?
+            .to_string_lossy();
+        let tmp = parent.join(format!(".{file_name}.{}.part", uuid::Uuid::new_v4()));
+
+        let result: Result<(), MMError> = async {
+            let mut file = tokio::fs::File::create(&tmp)
+                .await
+                .map_err(|e| MMError::Internal(format!("write failed: {e}")))?;
+            file.write_all(data)
+                .await
+                .map_err(|e| MMError::Internal(format!("write failed: {e}")))?;
+            file.sync_all()
+                .await
+                .map_err(|e| MMError::Internal(format!("write failed: {e}")))?;
+            drop(file);
+            tokio::fs::rename(&tmp, &path)
+                .await
+                .map_err(|e| MMError::Internal(format!("rename failed: {e}")))
+        }
+        .await;
+        if result.is_err() {
+            let _ = tokio::fs::remove_file(&tmp).await;
+        }
+        result?;
         Ok(key.to_string())
     }
 
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, MMError> {
+        let rel = relative_key(key)?;
+        if self.parent_missing(rel).await {
+            return Ok(None);
+        }
         let path = self.key_path(key)?;
         match tokio::fs::read(&path).await {
             Ok(data) => Ok(Some(data)),
@@ -118,6 +177,10 @@ impl MediaStorage for LocalStorage {
     }
 
     async fn delete(&self, key: &str) -> Result<(), MMError> {
+        let rel = relative_key(key)?;
+        if self.parent_missing(rel).await {
+            return Ok(());
+        }
         let path = self.key_path(key)?;
         match tokio::fs::remove_file(&path).await {
             Ok(()) => Ok(()),
@@ -127,6 +190,10 @@ impl MediaStorage for LocalStorage {
     }
 
     async fn exists(&self, key: &str) -> Result<bool, MMError> {
+        let rel = relative_key(key)?;
+        if self.parent_missing(rel).await {
+            return Ok(false);
+        }
         let path = self.key_path(key)?;
         match tokio::fs::metadata(&path).await {
             Ok(_) => Ok(true),
@@ -741,7 +808,7 @@ mod tests {
 
         #[tokio::test]
         #[ignore] // Needs an S3 server: `just dev-s3`, then
-                  // `cargo test -p mm-core --features s3 -- --ignored s3_integration`
+        // `cargo test -p mm-core --features s3 -- --ignored s3_integration`
         async fn test_s3_storage_crud() {
             let config = test_config();
 
@@ -837,5 +904,58 @@ mod tests {
             std::env::remove_var("MM_CDN_SIGNING_KEY");
             std::env::remove_var("MM_CDN_DEFAULT_TTL_SECS");
         }
+    }
+
+    #[tokio::test]
+    async fn put_creates_missing_base_and_parent_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = LocalStorage::new(dir.path().join("not-yet").join("media"));
+        storage
+            .put("badges/ab.png", b"png", "image/png")
+            .await
+            .unwrap();
+        storage
+            .put("badges/ab.png", b"png2", "image/png")
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.get("badges/ab.png").await.unwrap(),
+            Some(b"png2".to_vec())
+        );
+        let names: Vec<_> = std::fs::read_dir(dir.path().join("not-yet/media/badges"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            names,
+            vec![std::ffi::OsString::from("ab.png")],
+            "no temp file left behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn reads_under_missing_dirs_are_absent_not_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = LocalStorage::new(dir.path().join("never-created"));
+        assert_eq!(storage.get("badges/ab.png").await.unwrap(), None);
+        assert!(!storage.exists("badges/ab.png").await.unwrap());
+        storage.delete("badges/ab.png").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn keys_leaving_the_base_are_refused_before_any_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = LocalStorage::new(dir.path().join("media"));
+        for key in ["../escape.png", "/abs.png", "badges/../../escape.png", ""] {
+            assert!(
+                storage.put(key, b"x", "image/png").await.is_err(),
+                "{key:?}"
+            );
+        }
+        assert!(!dir.path().join("escape.png").exists());
+        assert!(
+            !dir.path().join("media").exists(),
+            "nothing created for a refused key"
+        );
     }
 }

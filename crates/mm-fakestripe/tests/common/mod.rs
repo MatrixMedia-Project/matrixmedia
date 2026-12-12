@@ -153,3 +153,47 @@ pub async fn retrieve(f: &Fake, id: &str) -> stripe::Subscription {
         .await
         .unwrap()
 }
+
+/// Spawn the binary expecting it to refuse to start. Waits up to 5 s for the
+/// child to exit; panics if `/healthz` answers first.
+pub async fn spawn_expect_exit(env: &[(&str, &str)]) -> std::process::ExitStatus {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let listen_addr = format!("127.0.0.1:{port}");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mm-fakestripe"));
+    cmd.env("MM_FAKESTRIPE_LISTEN", &listen_addr)
+        .env("MM_FAKESTRIPE_WEBHOOK_URL", "http://127.0.0.1:9/nowhere")
+        .env("MM_FAKESTRIPE_WEBHOOK_SECRET", SECRET)
+        .env("MM_FAKESTRIPE_WEBHOOK_DELAY_MS", "50")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("spawn mm-fakestripe");
+
+    let http = reqwest::Client::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if http
+            .get(format!("http://{listen_addr}/healthz"))
+            .send()
+            .await
+            .map(|r| r.status().is_success())
+            .unwrap_or(false)
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("mm-fakestripe started but was expected to exit");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!("mm-fakestripe neither exited nor served within 5s");
+}

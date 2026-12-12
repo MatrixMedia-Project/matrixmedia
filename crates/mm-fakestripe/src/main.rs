@@ -22,6 +22,9 @@
 //!   MM_FAKESTRIPE_WEBHOOK_URL       e.g. "http://mm-core:6167/_mm/webhooks/stripe"
 //!   MM_FAKESTRIPE_WEBHOOK_SECRET    the same whsec_* mm-core is configured with
 //!   MM_FAKESTRIPE_WEBHOOK_DELAY_MS  default 500
+//!   MM_FAKESTRIPE_STATE_FILE        optional path; subscriptions persist there and
+//!                                   survive restarts. A corrupt or unwritable file
+//!                                   stops startup. Unset = memory-only.
 //!
 //! All fake IDs are `acct_fakeXXX`, `cs_fakeXXX`, `pi_fakeXXX`, `evt_fakeXXX`.
 
@@ -77,6 +80,28 @@ async fn main() {
         );
     }
 
+    // Open the subscription store before binding: an unusable state file must
+    // stop the process rather than silently fall back to memory-only.
+    let state_file = std::env::var("MM_FAKESTRIPE_STATE_FILE")
+        .ok()
+        .filter(|p| !p.is_empty());
+    let store = match store::Store::open(state_file.as_ref().map(std::path::PathBuf::from)) {
+        Ok(store) => store,
+        Err(e) => {
+            error!(
+                path = state_file.as_deref().unwrap_or(""),
+                error = %e,
+                "fake state unusable; refusing to start"
+            );
+            std::process::exit(1);
+        }
+    };
+    info!(
+        path = state_file.as_deref().unwrap_or(""),
+        subscriptions = store.all().count(),
+        "fake state loaded"
+    );
+
     let state = AppState {
         webhook_url: webhook_url.clone(),
         webhook_secret,
@@ -85,7 +110,7 @@ async fn main() {
             .timeout(Duration::from_secs(10))
             .build()
             .expect("reqwest client"),
-        store: std::sync::Mutex::new(store::Store::open(None).expect("open store")),
+        store: std::sync::Mutex::new(store),
     };
 
     let app = Router::new()

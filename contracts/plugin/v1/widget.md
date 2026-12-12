@@ -54,18 +54,20 @@ viewer's own homeserver issues
 (`POST /_matrix/client/v3/user/{userId}/openid/request_token` there):
 
 ```text
-POST {server}/_mm/widget/v1/session   {"openid_access_token": "<access_token of the OpenID token>"}
-→ 200 {"mm_token": "...", "user_id": "@viewer:example.org", "expires_in": 900}
+POST {server}/_mm/client/v1/auth/token   {"openid_token": <the whole OpenID token object>}
+→ 200 {"mm_token": "...", "refresh_token": "...", "user_id": "@viewer:example.org", "expires_in": 900, ...}
 ```
 
-(`crates/mm-api/src/widget.rs`; this route is not yet in the OpenAPI YAML.)
-It checks the OpenID token against the MatrixMedia server's own homeserver
-only, so it serves only accounts on that homeserver. For an account on
-another homeserver, use `POST {server}/_mm/client/v1/auth/token` with
-`{"openid_token": <the whole OpenID token object>}` (in the OpenAPI YAML,
-and the route `<mm-stream>` itself uses). It returns the same kind of token
-plus a `refresh_token`, and accepts another homeserver only when the server
-federates with it.
+This is the route in `contracts/api/mm_api_v1.yaml` and the one
+`<mm-stream>` itself uses (`web/packages/mm-widget/src/auth/WidgetAuth.ts`).
+It accepts accounts on the MatrixMedia server's own homeserver, and on other
+homeservers when the server federates with them.
+
+mm-core also serves `POST {server}/_mm/widget/v1/session` with
+`{"openid_access_token": "<access_token>"}` (`crates/mm-api/src/widget.rs`;
+not in the OpenAPI YAML). It checks the token against the server's own
+homeserver only and returns no refresh token, and the reference deployment's
+proxy does not route `/_mm/widget/*` to mm-core. Do not build on it.
 
 The token is that viewer's identity and lasts 900 s. Mint it per viewer;
 never put one user's token into a page other people load.

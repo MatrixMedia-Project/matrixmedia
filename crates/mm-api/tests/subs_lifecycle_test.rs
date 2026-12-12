@@ -503,3 +503,101 @@ async fn subscription_list_carries_receipt_and_self_service_fields() {
     assert_eq!(sub["status"], "active");
     cleanup(&s.pool, &f).await;
 }
+
+async fn tier_badge(pool: &PgPool, tier: Uuid) -> Option<String> {
+    sqlx::query_scalar("SELECT badge_url FROM mm_subscription_tiers WHERE id = $1")
+        .bind(tier)
+        .fetch_one(pool)
+        .await
+        .expect("read badge_url")
+}
+
+#[tokio::test]
+async fn tier_update_takes_only_https_or_empty_badge_url() {
+    let Some(s) = start().await else { return };
+    let f = fixture("badge_upd");
+    let other = Fixture {
+        creator: format!("{}_other", f.creator),
+        subscriber: String::new(),
+        rooms: [String::new(), String::new()],
+    };
+    let tier = paid_tier(&s.pool, &f.creator, None).await;
+    let other_tier = paid_tier(&s.pool, &other.creator, None).await;
+    let (token, _) = mm_core::auth::issue_session_token(&f.creator, JWT_KEY).unwrap();
+    let client = reqwest::Client::new();
+    let url = format!("{}/_mm/client/v1/creator/tiers/{tier}", s.base);
+    let put = |body: Value| client.put(&url).bearer_auth(&token).json(&body).send();
+
+    let res = put(json!({"badge_url": "http://x.example/b.png"}))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["error"], "MM_INVALID_REQUEST");
+    assert_eq!(
+        tier_badge(&s.pool, tier).await,
+        None,
+        "refused write left the row alone"
+    );
+
+    let good = "https://mm.example/_mm/client/v1/media/badges/a.png";
+    let res = put(json!({"badge_url": good})).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(tier_badge(&s.pool, tier).await.as_deref(), Some(good));
+
+    let res = put(json!({"badge_url": ""})).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(tier_badge(&s.pool, tier).await.as_deref(), Some(""));
+
+    let res = put(json!({"name": "Renamed"})).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(tier_badge(&s.pool, tier).await.as_deref(), Some(""));
+
+    // A non-owner is told exactly what the constant says.
+    let res = client
+        .put(format!(
+            "{}/_mm/client/v1/creator/tiers/{other_tier}",
+            s.base
+        ))
+        .bearer_auth(&token)
+        .json(&json!({"badge_url": ""}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["error"], "MM_FORBIDDEN");
+    assert_eq!(body["message"], mm_api::monetization::NOT_YOUR_TIER);
+
+    cleanup(&s.pool, &f).await;
+    cleanup(&s.pool, &other).await;
+}
+
+#[tokio::test]
+async fn tier_create_refuses_a_bad_badge_url_before_onboarding() {
+    let Some(s) = start().await else { return };
+    let f = fixture("badge_new");
+    let (token, _) = mm_core::auth::issue_session_token(&f.creator, JWT_KEY).unwrap();
+    let res = reqwest::Client::new()
+        .post(format!("{}/_mm/client/v1/creator/tiers", s.base))
+        .bearer_auth(&token)
+        .json(&json!({
+            "name": "Gold", "tier_level": 1, "price_cents": 500,
+            "badge_url": "javascript:alert(1)"
+        }))
+        .send()
+        .await
+        .unwrap();
+    // 400 from the badge check, not 412 MM_CREATOR_NOT_ONBOARDED.
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["error"], "MM_INVALID_REQUEST");
+    let n: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM mm_subscription_tiers WHERE creator_user_id = $1")
+            .bind(&f.creator)
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+    assert_eq!(n, 0);
+    cleanup(&s.pool, &f).await;
+}

@@ -42,7 +42,7 @@ Live audio, video, and screen sharing in any Matrix room -- with VoD recordings,
 - Works across Synapse, Dendrite, and compatible homeservers
 
 **Monetization**
-- Stripe Connect donations with live overlay (creators keep 90-100%)
+- Stripe Connect donations with live overlay (no platform fee by default; an operator may set one)
 - Tiered subscriptions with content gating: full lifecycle (failed-renewal
   grace, proration, resume, refund/chargeback revocation), receipts and a
   daily Stripe reconcile report. Purchases are web-checkout only, on every

@@ -1,35 +1,50 @@
 # Creator Terms — DRAFT, pending legal review
 
-> Status: engineering draft for owner/counsel review (TWITCH-74). Do not
-> present as final legal text until reviewed for the operator's jurisdiction.
+> Status: engineering draft for owner and counsel review. Do not present
+> it as final legal text until it has been reviewed for the operator's
+> jurisdiction. "Operator" means whoever runs this MatrixMedia server.
 
 ## Who can earn
 
 A creator account that has completed Stripe Connect onboarding can offer
-donations and tiered subscriptions. Payouts, identity verification and
-tax-document collection are handled by Stripe Connect under Stripe's own
-terms.
+donations and tiered subscriptions. Identity verification, payouts and
+tax-document collection for the creator's connected account are handled
+by Stripe Connect under Stripe's own terms.
+
+## Fees
+
+- No platform fee by default: out of the box the operator keeps no share
+  of donations or subscriptions.
+- An operator may configure a platform fee of up to 50%. Creator Studio
+  shows the fee on the tiers page before a tier is published.
+- Stripe's processing fees are separate from any platform fee (see
+  Money flow).
 
 ## Money flow
 
-- Payments are processed by Stripe. The platform fee shown in Creator
-  Studio at the time of the transaction is deducted before payout;
-  creators keep the remainder (historically 90–100% depending on the fee
-  configured by the server operator).
+- Card payments (donations and subscriptions) are Stripe destination
+  charges on the operator's Stripe account: the payer pays the operator's
+  Stripe account, and Stripe transfers the amount, less any platform fee,
+  to the creator's connected account. Stripe bills its processing fees
+  for these charges to the operator's Stripe account.
 - Subscriptions renew monthly until cancelled. Tier changes are prorated
   by Stripe. A failed renewal enters a short grace period; access ends
-  when the grace lapses.
-- Refunds and chargebacks: when a payment is refunded or disputed, the
-  associated subscription access is revoked and the amount is recovered
-  through Stripe's standard flows. Creators are responsible for amounts
-  Stripe cannot recover.
+  when the grace period lapses.
+- Refunds and disputes are handled on the operator's Stripe account. When
+  a payment is refunded or a dispute is opened, access to the related
+  subscription is revoked. MatrixMedia does not reverse the transfer to
+  the creator by itself; whether a refunded or disputed amount is
+  recovered from the creator is set by the operator's agreement with the
+  creator.
 
 ## Taxes
 
-Where Stripe Tax is enabled for the connected account, sales tax/VAT is
-calculated and collected by Stripe. Enabling it, registering where
-required, and filing remain the creator's responsibilities — the platform
-does not file taxes on a creator's behalf.
+The intended default is Stripe Tax, which calculates and collects sales
+tax or VAT at checkout. This release does not turn Stripe Tax on at
+checkout yet, so no tax is added to the price shown. Because the charges
+are made on the operator's Stripe account, who registers for, collects
+and files these taxes is set by the operator's agreement with the
+creator. Creators remain responsible for tax on their own income.
 
 ## Content and conduct
 
@@ -39,5 +54,6 @@ abuse, fraud, or unlawful content.
 
 ## Purchases are web-checkout only
 
-Subscriptions and donations are bought through the web checkout. Mobile
-apps link out to that checkout; no purchase is made inside an app store.
+Subscriptions and donations are bought through the web checkout. The iOS
+and Android apps open that checkout in a browser: there is no in-app
+purchase, and no app-store account is charged.

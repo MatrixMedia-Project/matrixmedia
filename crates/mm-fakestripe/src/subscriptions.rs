@@ -91,7 +91,7 @@ pub fn invoice_json(sub: &FakeSubscription, invoice_id: &str, now: i64) -> Value
     })
 }
 
-fn state_write_failed(e: impl std::fmt::Display) -> Response {
+pub(crate) fn state_write_failed(e: impl std::fmt::Display) -> Response {
     stripe_error(
         StatusCode::INTERNAL_SERVER_ERROR,
         "api_error",
@@ -112,13 +112,7 @@ pub async fn retrieve_subscription(
     let found = state.store.lock().unwrap().get(&id).cloned();
     match found {
         Some(sub) => (StatusCode::OK, Json(subscription_json(&sub))).into_response(),
-        None => stripe_error(
-            StatusCode::NOT_FOUND,
-            "invalid_request_error",
-            Some("resource_missing"),
-            format!("No such subscription: '{id}'"),
-            Some("id"),
-        ),
+        None => no_such_subscription(&id),
     }
 }
 
@@ -317,13 +311,68 @@ pub async fn update_subscription(
             (StatusCode::OK, Json(subscription_json(&sub))).into_response()
         }
         Ok(Some(Err(resp))) => resp,
-        Ok(None) => stripe_error(
-            StatusCode::NOT_FOUND,
-            "invalid_request_error",
-            Some("resource_missing"),
-            format!("No such subscription: '{id}'"),
-            Some("id"),
-        ),
+        Ok(None) => no_such_subscription(&id),
+        Err(e) => state_write_failed(e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cancel (DELETE /v1/subscriptions/{id}, the test hook, the period-end sweep)
+// ---------------------------------------------------------------------------
+
+/// Cancel a stored subscription now: `canceled`, `canceled_at` and `ended_at`
+/// set, any pending period-end cancel cleared. Returns the stored row and
+/// whether this call changed it (`false` if it was already canceled, in which
+/// case nothing is touched). `Ok(None)` for an unknown id.
+pub(crate) fn cancel_stored(
+    state: &AppState,
+    id: &str,
+    now: i64,
+) -> Result<Option<(FakeSubscription, bool)>, crate::store::StoreError> {
+    state.store.lock().unwrap().update(id, |sub| {
+        if sub.status == FakeStatus::Canceled {
+            return (sub.clone(), false);
+        }
+        sub.status = FakeStatus::Canceled;
+        sub.cancel_at_period_end = false;
+        sub.canceled_at = Some(now);
+        sub.ended_at = Some(now);
+        (sub.clone(), true)
+    })
+}
+
+/// Send `customer.subscription.deleted` for `sub` after the webhook delay.
+pub(crate) fn spawn_deleted_webhook(state: &Arc<AppState>, sub: &FakeSubscription) {
+    let state = state.clone();
+    let event = crate::build_event("customer.subscription.deleted", subscription_json(sub));
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(state.webhook_delay_ms)).await;
+        crate::send_in_order(&state, &[event]).await;
+    });
+}
+
+pub(crate) fn no_such_subscription(id: &str) -> Response {
+    stripe_error(
+        StatusCode::NOT_FOUND,
+        "invalid_request_error",
+        Some("resource_missing"),
+        format!("No such subscription: '{id}'"),
+        Some("id"),
+    )
+}
+
+pub async fn cancel_subscription(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    match cancel_stored(&state, &id, unix_now()) {
+        Ok(Some((sub, changed))) => {
+            if changed {
+                spawn_deleted_webhook(&state, &sub);
+            }
+            (StatusCode::OK, Json(subscription_json(&sub))).into_response()
+        }
+        Ok(None) => no_such_subscription(&id),
         Err(e) => state_write_failed(e),
     }
 }

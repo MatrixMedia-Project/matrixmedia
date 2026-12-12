@@ -430,3 +430,118 @@ async fn update_rejects_what_the_fake_does_not_implement() {
     assert_eq!(rx.attempts.load(Ordering::SeqCst), before);
     assert_eq!(before, 0);
 }
+
+fn deleted_sub(ev: &stripe::Event) -> &stripe::Subscription {
+    assert_eq!(ev.type_, stripe::EventType::CustomerSubscriptionDeleted);
+    let stripe::EventObject::Subscription(s) = &ev.data.object else {
+        panic!("not a subscription event")
+    };
+    s
+}
+
+#[tokio::test]
+async fn cancel_paths() {
+    let rx = common::webhook_receiver().await;
+    let fake = common::spawn_fake(&[("MM_FAKESTRIPE_WEBHOOK_URL", &rx.url)]).await;
+    let http = reqwest::Client::new();
+    let end = 1_900_000_000;
+    for id in ["sub_fakeD", "sub_fakeL"] {
+        let r = common::seed(
+            &fake,
+            json!({"id":id,"customer":"cus_fakeD","price":"price_tierA",
+                "status":"active","current_period_end":end,"cancel_at_period_end":true}),
+        )
+        .await;
+        assert_eq!(r.status(), 201);
+    }
+
+    // DELETE through async-stripe, built like mm-core
+    let id: stripe::SubscriptionId = "sub_fakeD".parse().unwrap();
+    let s = stripe::Subscription::cancel(&fake.client, &id, stripe::CancelSubscription::default())
+        .await
+        .unwrap();
+    assert_eq!(s.status, stripe::SubscriptionStatus::Canceled);
+    assert!(s.canceled_at.is_some() && s.ended_at.is_some());
+    assert!(!s.cancel_at_period_end);
+    let ev = next_event(&rx, 1).await;
+    let d = deleted_sub(&ev);
+    assert_eq!(d.id.as_str(), "sub_fakeD");
+    assert_eq!(d.status, stripe::SubscriptionStatus::Canceled);
+
+    // a second cancel is a quiet 200
+    let s = stripe::Subscription::cancel(&fake.client, &id, stripe::CancelSubscription::default())
+        .await
+        .unwrap();
+    assert_eq!(s.status, stripe::SubscriptionStatus::Canceled);
+    let before = rx.attempts.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(rx.attempts.load(Ordering::SeqCst), before);
+    assert_eq!(before, 1);
+
+    // a canceled subscription cannot be updated
+    let r = http
+        .post(format!("{}/v1/subscriptions/sub_fakeD", fake.base))
+        .form(&[("cancel_at_period_end", "true")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+
+    // unknown id
+    match stripe::Subscription::cancel(
+        &fake.client,
+        &"sub_nope".parse().unwrap(),
+        stripe::CancelSubscription::default(),
+    )
+    .await
+    {
+        Err(stripe::StripeError::Stripe(e)) => {
+            assert_eq!(e.http_status, 404);
+            assert_eq!(e.code, Some(stripe::ErrorCode::ResourceMissing));
+        }
+        other => panic!("expected a Stripe API error, got {other:?}"),
+    }
+
+    // legacy hook on a stored id changes state and emits deleted
+    let r = http
+        .post(format!("{}/_mm/cancel_subscription/sub_fakeL", fake.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 202);
+    let got = common::retrieve(&fake, "sub_fakeL").await;
+    assert_eq!(got.status, stripe::SubscriptionStatus::Canceled);
+    let ev = next_event(&rx, 2).await;
+    assert_eq!(deleted_sub(&ev).id.as_str(), "sub_fakeL");
+
+    // legacy hook on an already-canceled stored id: event, no state change
+    let canceled_at = got.canceled_at;
+    let r = http
+        .post(format!("{}/_mm/cancel_subscription/sub_fakeL", fake.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 202);
+    let ev = next_event(&rx, 3).await;
+    assert_eq!(deleted_sub(&ev).id.as_str(), "sub_fakeL");
+    assert_eq!(
+        common::retrieve(&fake, "sub_fakeL").await.canceled_at,
+        canceled_at
+    );
+
+    // legacy hook on an unknown id: fabricated event, nothing stored
+    let r = http
+        .post(format!("{}/_mm/cancel_subscription/sub_legacyX", fake.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 202);
+    let ev = next_event(&rx, 4).await;
+    assert_eq!(deleted_sub(&ev).id.as_str(), "sub_legacyX");
+    let r = http
+        .get(format!("{}/v1/subscriptions/sub_legacyX", fake.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+}

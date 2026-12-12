@@ -126,7 +126,9 @@ async fn main() {
         .route("/v1/checkout/sessions", post(create_checkout_session))
         .route(
             "/v1/subscriptions/{id}",
-            get(subscriptions::retrieve_subscription).post(subscriptions::update_subscription),
+            get(subscriptions::retrieve_subscription)
+                .post(subscriptions::update_subscription)
+                .delete(subscriptions::cancel_subscription),
         )
         .route(
             "/_mm/seed_subscription",
@@ -468,8 +470,19 @@ fn checkout_subscription(
 async fn simulate_subscription_cancelled(
     State(state): State<Arc<AppState>>,
     Path(sub_id): Path<String>,
-) -> impl IntoResponse {
+) -> Response {
     let now = unix_now();
+    // A stored subscription is canceled for real (an already-canceled one is
+    // left as is) and announced with its stored shape.
+    match subscriptions::cancel_stored(&state, &sub_id, now) {
+        Ok(Some((sub, _))) => {
+            info!(sub_id = %sub_id, "simulating customer.subscription.deleted webhook");
+            subscriptions::spawn_deleted_webhook(&state, &sub);
+            return StatusCode::ACCEPTED.into_response();
+        }
+        Ok(None) => {}
+        Err(e) => return subscriptions::state_write_failed(e),
+    }
     // async-stripe's Subscription type has many non-Option required fields.
     // The set below matches the minimum surface that deserializes cleanly.
     let sub_object = json!({
@@ -504,7 +517,7 @@ async fn simulate_subscription_cancelled(
             error!(error = %e, "failed to send customer.subscription.deleted webhook");
         }
     });
-    StatusCode::ACCEPTED
+    StatusCode::ACCEPTED.into_response()
 }
 
 // ---------------------------------------------------------------------------

@@ -1,10 +1,11 @@
 # Ingest (Class A): WHIP publish
 
-Part of `plugin-contract v1.0` ([README](README.md)). Normative sources:
+Part of `plugin-contract v1.0` ([README](README.md)). The WHIP routes are
+not in `contracts/api/mm_api_v1.yaml`: this page specifies them, and
+[`conformance/run.sh`](conformance/README.md) checks them. Written from:
 `services/mm-switch/whip.go`, `services/mm-switch/main.go` (routes, ICE
-timeouts), `crates/mm-api/src/internal.rs` (`resolve_ingest_key`),
-`crates/mm-db/src/ingest_db.rs`, and the ingest paths in
-`contracts/api/mm_api_v1.yaml`.
+timeouts), `crates/mm-api/src/internal.rs` (`resolve_ingest_key`) and
+`crates/mm-db/src/ingest_db.rs`.
 
 An ingest plugin (OBS, an RTMP-to-WHIP bridge, a phone or hardware encoder)
 publishes one live broadcast to mm-switch with WHIP (RFC 9725), using a stream
@@ -110,18 +111,23 @@ Error bodies look like JSON (`{"error":"..."}`) but are sent as
 The switch checks a `POST /whip` in this order and answers the first that
 applies:
 
-| # | Status | When | Body |
-| --- | --- | --- | --- |
-| 1 | `503` | WHIP disabled (`MM_WHIP_ENABLED=false`) | `whip ingest disabled` |
-| 2 | `401` | No key | `missing stream key` |
-| 3 | `401` | Key not accepted: unknown, malformed, rotated away, revoked; for labelled keys also expired or without `ingest.publish`; and a key with no default room | `unknown stream key` |
-| 3 | `403` | Creator suspended, or a new broadcast may not start in the key's default room (the creator has not joined it, membership could not be checked, or the room's stream-host allow-list does not include the creator) | `stream key not accepted` |
-| 3 | `502` | The switch could not resolve the key: mm-core unreachable, internal auth failure, or an mm-core error while ensuring the broadcast. That includes **another user's broadcast already live in the key's default room** (mm-core allows one live broadcast per room) | `key resolution failed` |
-| 4 | `415` | `Content-Type` does not start with `application/sdp` | `Content-Type must be application/sdp` |
-| 5 | `400` | Empty body, no `v=0`, or an offer the WebRTC stack rejects | `invalid SDP offer` |
-| 6 | `500` | Internal error creating the PeerConnection or the answer | `internal error` |
-| 7 | `409` | A publisher is already live for this broadcast | `a publisher is already live for this stream key` |
-| | `201` | Success | SDP answer |
+| # | Status | When | Body | Retry |
+| --- | --- | --- | --- | --- |
+| 1 | `503` | WHIP disabled (`MM_WHIP_ENABLED=false`) | `whip ingest disabled` | No: the operator turned WHIP ingest off |
+| 2 | `401` | No key | `missing stream key` | No |
+| 3 | `401` | Key not accepted: unknown, malformed, rotated away, revoked; for labelled keys also expired or without `ingest.publish`; and a key with no default room | `unknown stream key` | No |
+| 3 | `403` | Creator suspended, or a new broadcast may not start in the key's default room (the creator has not joined it, membership could not be checked, or the room's stream-host allow-list does not include the creator) | `stream key not accepted` | No |
+| 3 | `502` | The switch could not resolve the key: mm-core unreachable, internal auth failure, or an mm-core error while ensuring the broadcast. That includes **another user's broadcast already live in the key's default room** (mm-core allows one live broadcast per room) | `key resolution failed` | Yes, with a growing pause |
+| 4 | `415` | `Content-Type` does not start with `application/sdp` | `Content-Type must be application/sdp` | No |
+| 5 | `400` | Empty body, no `v=0`, or an offer the WebRTC stack rejects | `invalid SDP offer` | No |
+| 6 | `500` | Internal error creating the PeerConnection or the answer | `internal error` | Yes, with a growing pause |
+| 7 | `409` | A publisher is already live for this broadcast | `a publisher is already live for this stream key` | Yes, after the other publisher stops (a vanished one about 8 s after its connection goes quiet) |
+| | `201` | Success | SDP answer | |
+
+The retry rule, by status code only: retry `409`, `500`, `502`, any other
+`5xx` except `503`, and network errors, with a growing pause. Never retry
+`400`, `401`, `403`, `404`, `415` or `503`: each needs a person to change
+something first.
 
 Consequences of the order:
 
@@ -198,7 +204,8 @@ that (ffmpeg → RTP → a pion gateway → WHIP). Encoder settings for ffmpeg:
   no plaintext column anywhere.
 - **Rotation and revocation take effect on the next connect.** A live
   broadcast keeps running; the old key fails with `401` on its next
-  `POST /whip`.
+  `POST /whip`. To stop a broadcast fed by a leaked key, end it as well
+  ([keys.md](keys.md#rules-for-every-key)).
 - **Never logged.** Not by the switch, not by mm-core, and not by your plugin:
   no logs, no URLs, no metric labels.
 - **One key per program.** Give each program its own labelled key so you can

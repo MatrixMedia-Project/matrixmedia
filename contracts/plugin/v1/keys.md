@@ -1,12 +1,12 @@
 # Keys: the primary stream key and labelled scoped keys
 
-Part of `plugin-contract v1.0` ([README](README.md)). Normative sources:
+Part of `plugin-contract v1.0` ([README](README.md)). Normative with this
+page: the `/creator/me/ingest-key*`, `/creator/me/keys*` and
+`/plugin-capabilities` paths in `contracts/api/mm_api_v1.yaml`. Written from:
 `crates/mm-db/migrations/V061__ingest_keys.sql`,
-`crates/mm-db/src/ingest_db.rs`, the ingest-key handlers in
-`crates/mm-api/src/creator.rs`, the `/creator/me/ingest-key*` paths in
-`contracts/api/mm_api_v1.yaml`; for labelled keys, migration V080
-(`mm_creator_keys`), `crates/mm-db/src/creator_keys.rs` and the
-`/creator/me/keys*` paths in the same YAML.
+`crates/mm-db/src/ingest_db.rs`, the key handlers in
+`crates/mm-api/src/creator.rs`, migration V080 (`mm_creator_keys`) and
+`crates/mm-db/src/creator_keys.rs`.
 
 A plugin authenticates with a key the creator gives it, never with the
 creator's Matrix login. A key is a bearer credential: whoever holds it can do
@@ -49,13 +49,24 @@ of labelled keys: revoke the bridge without rotating OBS.
   401) and cannot publish (`403` at the WHIP edge).
 - **Never logged.** Not in logs, URLs or metric labels, by the server or by a
   plugin.
+- **A leaked key.** Revoke it (or rotate it), then end the broadcast it may
+  still be feeding, because revoking stops only new connections: as the host,
+  `POST /_mm/client/v1/streams/{stream_id}/end` (the web SDK's `endStream`
+  and the room widget's **End Stream** button make the same call). What a
+  publisher sees when its broadcast is ended this way is not specified in
+  v1.0 yet. A publisher must not publish again in a tight loop after its
+  connection is closed.
 
 Owner routes below are under `/_mm/client/v1`, require the creator's sign-in
 (`Authorization: Bearer` with an MM session token or the creator's Matrix
-access token), and act on the caller's
-own keys only. There is no user id in any path, so another creator's keys are
-unreachable. Error bodies are `{error, message, retry_after_ms}` with `MM_*`
-codes.
+access token; the server accepts both), and act on the caller's own keys
+only. The `mm_jwt` security scheme in `contracts/api/mm_api_v1.yaml`
+describes only the MM session token; that is narrower than the server and
+will be corrected at its source. There is no user id in any path, so another
+creator's keys are unreachable. Error bodies are `{error, message}` with
+`MM_*` codes, plus `retry_after_ms` on a `429` (rate limited) only. A
+missing `Authorization` header is `401 MM_FORBIDDEN`; a token that is not
+valid is `401 MM_INVALID_TOKEN`.
 
 ## Primary stream key (live)
 
@@ -169,9 +180,11 @@ stamped on the key that was used.
 
 ### Capabilities
 
-`GET /_mm/client/v1/plugin-capabilities` requires the creator's login. A
-plugin key does not authenticate there in v1.0. For this pack version it
-answers:
+`GET /_mm/client/v1/plugin-capabilities` requires a signed-in user's login,
+any account (signed out: `401 MM_FORBIDDEN`). A plugin key does not authenticate there
+in v1.0, and a plugin must not hold the creator's session, so the creator or
+a setup step running with the creator's session reads it, once
+([README](README.md#versioning)). For this pack version it answers:
 
 ```json
 {

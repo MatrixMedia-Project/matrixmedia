@@ -18,7 +18,13 @@ without reading git history.
 
 ## Which version a server speaks
 
-Ask the server, logged in:
+Ask the server, signed in (as the creator, or any account).
+`plugin-capabilities` takes a user's login, never a plugin key, and a plugin
+must not hold the creator's session, so the creator (or a setup step running with the creator's session,
+for example the one that mints the plugin's key) checks this once, before the
+plugin is set up. An ingest bridge that holds only its key cannot check it;
+at runtime, a `404` from the WHIP endpoint is its only signal that the server
+or the URL is wrong.
 
 ```sh
 curl -sS -H "Authorization: Bearer $MATRIX_TOKEN" \

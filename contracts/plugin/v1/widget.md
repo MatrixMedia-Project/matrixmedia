@@ -1,10 +1,11 @@
 # Widget (Class B, embed): `<mm-stream>` and switch viewers
 
-Part of `plugin-contract v1.0` ([README](README.md)). Normative sources:
+Part of `plugin-contract v1.0` ([README](README.md)). Normative with this
+page: the `JoinStreamResponse` schema and the `/auth/token` route in
+`contracts/api/mm_api_v1.yaml`. Written from:
 `web/packages/mm-widget/src/mm-stream.element.ts`,
 `web/packages/mm-widget/README.md`, `crates/mm-api/src/widget.rs`,
-`services/mm-switch/viewer.go`, `services/mm-switch/live_captions.go`, and
-the `JoinStreamResponse` schema in `contracts/api/mm_api_v1.yaml`.
+`services/mm-switch/viewer.go` and `services/mm-switch/live_captions.go`.
 
 Class B in v1.0 is the embed: a web page shows a MatrixMedia stream with one
 element. Standalone overlays are not part of this pack.

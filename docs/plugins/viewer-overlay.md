@@ -27,12 +27,16 @@ plugin API, and may change without notice. Do not build on them.
 You need Node.js 20 or newer.
 
 ```sh
-git clone https://github.com/MatrixMedia-Project/matrixmedia.git
+git clone -b development https://github.com/MatrixMedia-Project/matrixmedia.git
 cd matrixmedia/web
 npm ci
 npm run build --workspace=packages/client
 npm run build:lib --workspace=packages/mm-widget
 ```
+
+This page describes the `development` branch, which you get with
+`-b development` until the next release; after that, the default branch
+(`main`) matches it and `-b development` can go.
 
 This writes two bundles to `web/packages/mm-widget/dist-lib/`:
 

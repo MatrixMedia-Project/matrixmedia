@@ -78,10 +78,12 @@ The gateway prints `live: forwarding the feed` within a few seconds. The
 broadcast now shows as live in the key's room. Press Ctrl-C in terminal 1 to
 end it.
 
-`MM_WHIP_URL` is the server's WHIP endpoint. On a standard install it is the
-address you use for MatrixMedia plus `/_mm/switch/whip`. For example, if your
-dashboard is at `https://matrix.example.org/_mm/dashboard/`, use
-`https://matrix.example.org/_mm/switch/whip`.
+`MM_WHIP_URL` is the server's full WHIP endpoint, ending in `/whip`. On a
+standard install it is the address you use for MatrixMedia plus
+`/_mm/switch/whip`. For example, if your dashboard is at
+`https://matrix.example.org/_mm/dashboard/`, use
+`https://matrix.example.org/_mm/switch/whip`. (The conformance script's
+`MM_SWITCH_URL` is different: the base without `/whip`.)
 
 ### With OBS over RTMP
 
@@ -105,7 +107,7 @@ Gateway (`plugin-whip-gateway`):
 
 | Variable | Required | Default | Meaning |
 | --- | --- | --- | --- |
-| `MM_WHIP_URL` | yes | | WHIP endpoint. Must be `https://` (plain `http://` only for localhost). Must not contain a key, a query string or a user name. |
+| `MM_WHIP_URL` | yes | | The full WHIP endpoint, ending in `/whip` (for example `https://matrix.example.org/_mm/switch/whip`). Must be `https://` (plain `http://` only for localhost). Must not contain a key, a query string or a user name. |
 | `MM_KEY` | yes | | Ingest key. Sent only as `Authorization: Bearer`, never printed. |
 | `VIDEO_PORT` | no | `5004` | Local UDP port for H.264 RTP. |
 | `AUDIO_PORT` | no | `5006` | Local UDP port for Opus RTP. At least 2 away from `VIDEO_PORT`, because ffmpeg sends RTCP to port+1. |
@@ -123,6 +125,7 @@ Encoder (`feed.sh rtmp|test`):
 | `HEIGHT` | `720` | Output height. The width follows the aspect ratio. |
 | `VIDEO_BITRATE` | `2500k` | H.264 bitrate. |
 | `FFMPEG` | `ffmpeg` | ffmpeg binary. |
+| `LOGLEVEL` | `warning` | ffmpeg log level (`-loglevel`). |
 
 The encoder settings follow the ingest contract: H.264 Constrained Baseline,
 no B-frames (`-bf 0`), a keyframe every 2 s (`-g`, `-keyint_min`,
@@ -136,7 +139,7 @@ they still fit the network MTU after encryption.
 | 0 | Stopped by Ctrl-C/SIGTERM, or the feed stopped. The broadcast was ended. | Nothing. |
 | 1 | Internal error. | Report it with the log. |
 | 2 | Configuration or local setup error (a missing variable, a port in use). | Fix the message's cause and run again. |
-| 3 | The server refused the publish: `401` key not accepted, `403` account suspended or not in the key's room, `404` wrong URL, `400`/`415`, `503` WHIP switched off, or a redirect. | Retrying will not help. Fix the key, the URL, or ask the operator. |
+| 3 | The server refused the publish: `401` key not accepted, `403` account suspended, not in the key's room, or not on the room's stream-host allow-list, `404` wrong URL, `400`/`415`, `503` WHIP switched off by the operator (every `503`), or a redirect. | Retrying will not help. Fix the key, the URL, or ask the operator. |
 | 4 | Temporary failure: network error, `409` another publisher is live, `502`, other `5xx`, or the media connection failed. | Retry after a pause. |
 
 The server answers every key problem with the same `401`, on purpose: unknown,
@@ -161,16 +164,24 @@ LOOP=1 ./feed.sh rtmp
 # the loop in a subshell, so Ctrl-C and errors end the loop, not your shell.
 (
   trap 'exit 130' INT TERM
+  pause=5
   while :; do
     rc=0
     ./plugin-whip-gateway || rc=$?
     case $rc in
-      0 | 4) sleep 5 ;;   # the feed stopped, or a temporary failure: wait for the next feed
+      0) pause=5 ;;       # the feed stopped: wait for the next feed
+      4) ;;               # a temporary failure: wait, longer each time
       *) exit "$rc" ;;    # configuration error or refused publish: fix it first
     esac
+    sleep "$pause"
+    if [ "$rc" -eq 4 ] && [ "$pause" -lt 300 ]; then pause=$((pause * 2)); fi
   done
 )
 ```
+
+After each temporary failure the pause doubles (5 s, 10 s, … up to 320 s),
+so a broadcast that keeps failing (for example against a server that keeps
+answering `502`) is not retried in a tight loop.
 
 ## Security notes
 
@@ -184,7 +195,10 @@ LOOP=1 ./feed.sh rtmp
 - The RTMP listener has no password. Keep `RTMP_HOST=127.0.0.1` unless the
   encoder is on another machine on a network you trust.
 - Give the gateway its own labelled key (scope `ingest.publish`). Revoking it
-  then stops only the gateway; your OBS stream key keeps working.
+  then affects only the gateway, and your OBS stream key keeps working. It
+  stops the gateway's next publish, not a broadcast that is already live: if
+  the key leaked, also end that broadcast as the host
+  ([keys.md](../../contracts/plugin/v1/keys.md#rules-for-every-key)).
 
 ## Session URL detail
 
@@ -211,6 +225,9 @@ MM_SWITCH_URL="https://matrix.example.org/_mm/switch" \
 MM_TEST_KEY="$(cat /path/to/mm_key.txt)" \
   sh contracts/plugin/v1/conformance/run.sh
 ```
+
+`MM_SWITCH_URL` is the switch's base URL, without the `/whip` that ends
+`MM_WHIP_URL`.
 
 A full run briefly starts and ends a broadcast in the key's room. Run it
 first if the gateway reports a `401`, `403` or `404` you cannot explain. See

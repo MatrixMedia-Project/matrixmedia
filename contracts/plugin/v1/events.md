@@ -1,8 +1,9 @@
 # Events (Class C): reading MatrixMedia state from Matrix
 
-Part of `plugin-contract v1.0` ([README](README.md)). Normative sources: the
-JSON Schemas in `contracts/events/` (draft 2020-12),
-`contracts/events/README.md`, `crates/mm-api/src/matrix_writes.rs` and
+Part of `plugin-contract v1.0` ([README](README.md)). Normative with this
+page: the JSON Schemas in `contracts/events/` (draft 2020-12) and
+`contracts/events/README.md`. Written from:
+`crates/mm-api/src/matrix_writes.rs` and
 `crates/mm-api/src/event_namespaces.rs`.
 
 A bot or other Matrix client plugin needs no MatrixMedia API. It joins the

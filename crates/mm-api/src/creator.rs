@@ -1165,10 +1165,23 @@ async fn rotate_my_key(
 
     // Same scopes, so the same key shape (mm_live_ for ingest keys).
     let generated = keys::generate_scoped_key(&existing.scopes);
-    let row = keys::rotate_key(&state.signup_pool, user, id, &generated)
+    let Some(row) = keys::rotate_key(&state.signup_pool, user, id, &generated)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?
-        .ok_or_else(creator_key_not_found)?;
+    else {
+        // The UPDATE refuses expired rows itself. The row was owned and
+        // unexpired at the read above, so an owned row now means it expired
+        // in between: same answer as the up-front expiry check.
+        let still_owned = keys::get_owned(&state.signup_pool, user, id)
+            .await
+            .map_err(|e| MMError::Database(e.to_string()))?
+            .is_some();
+        return Err(if still_owned {
+            invalid_key_request("key expired — create a new key")
+        } else {
+            creator_key_not_found()
+        });
+    };
     tracing::info!(user_id = %user, key_id = %row.id, "labelled key rotated");
     let mut view = creator_key_view(&row, chrono::Utc::now());
     view["key"] = json!(generated.plaintext);

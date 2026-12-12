@@ -527,16 +527,40 @@ fn build_event(event_type: &str, object: Value) -> Value {
     })
 }
 
-/// Send each event in turn, waiting for each delivery to finish. A failed
-/// delivery is logged and does not stop the rest. Never sleeps.
+/// Send each event in turn, waiting for each delivery to finish. If the first
+/// event cannot be delivered the rest are not sent: mm-core only creates its
+/// row from that event, so later ones would update a row that does not exist.
+/// A failed later delivery is logged and does not stop the rest. Never sleeps.
 async fn send_in_order(state: &AppState, events: &[Value]) {
-    for event in events {
-        if let Err(e) = send_signed_webhook(state, event).await {
+    send_in_order_with(events, |event| async move {
+        send_signed_webhook(state, &event).await
+    })
+    .await;
+}
+
+type SendResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+async fn send_in_order_with<F, Fut>(events: &[Value], mut send: F)
+where
+    F: FnMut(Value) -> Fut,
+    Fut: std::future::Future<Output = SendResult>,
+{
+    for (i, event) in events.iter().enumerate() {
+        let Err(e) = send(event.clone()).await else {
+            continue;
+        };
+        let event_type = event.get("type").and_then(|v| v.as_str()).unwrap_or("?");
+        error!(error = %e, event_type, "failed to send webhook");
+        if i == 0 {
+            let sub_id = event
+                .pointer("/data/object/subscription")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
             error!(
-                error = %e,
-                event_type = %event.get("type").and_then(|v| v.as_str()).unwrap_or("?"),
-                "failed to send webhook"
+                sub_id,
+                "first webhook not delivered; skipping the rest of the sequence"
             );
+            return;
         }
     }
 }
@@ -744,6 +768,34 @@ fn extract_bracketed(params: &HashMap<String, String>, prefix: &str) -> BTreeMap
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_failed_first_event_stops_the_sequence() {
+        let events: Vec<Value> = ["checkout.session.completed", "invoice.paid", "x"]
+            .iter()
+            .map(|t| build_event(t, json!({"subscription": "sub_fakeX"})))
+            .collect();
+        let sent = std::sync::Mutex::new(Vec::new());
+        send_in_order_with(&events, |e| {
+            sent.lock()
+                .unwrap()
+                .push(e["type"].as_str().unwrap().to_string());
+            async { Err("connection refused".into()) }
+        })
+        .await;
+        assert_eq!(*sent.lock().unwrap(), ["checkout.session.completed"]);
+
+        // a later failure does not stop the rest
+        let sent = std::sync::Mutex::new(Vec::new());
+        send_in_order_with(&events, |e| {
+            let t = e["type"].as_str().unwrap().to_string();
+            let fail = t == "invoice.paid";
+            sent.lock().unwrap().push(t);
+            async move { if fail { Err("boom".into()) } else { Ok(()) } }
+        })
+        .await;
+        assert_eq!(sent.lock().unwrap().len(), 3);
+    }
 
     #[test]
     fn checkout_subscription_is_renewable() {

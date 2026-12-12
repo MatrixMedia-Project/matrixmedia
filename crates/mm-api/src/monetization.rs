@@ -1539,6 +1539,50 @@ async fn handle_account_updated(
 // POST /creator/tiers -- Create a subscription tier
 // ---------------------------------------------------------------------------
 
+/// What a non-owner is told when they touch a tier that is not theirs. Shared by
+/// tier update and the badge image upload so both answer identically.
+pub const NOT_YOUR_TIER: &str =
+    "Not your tier (platform defaults are read-only; create your own to override)";
+
+/// The longest badge URL a tier may carry, in characters.
+const BADGE_URL_MAX_CHARS: usize = 2048;
+
+/// Refuses a tier whose owner is not `user_id` (platform defaults have no owner).
+pub(crate) fn ensure_tier_owner(owner: Option<&str>, user_id: &str) -> Result<(), MMError> {
+    if owner == Some(user_id) {
+        Ok(())
+    } else {
+        Err(MMError::api(ErrorCode::Forbidden, NOT_YOUR_TIER))
+    }
+}
+
+/// A tier's chat badge URL on a write: empty (clears the badge) or an `https://` URL
+/// of at most 2048 characters. Existing rows are not re-checked.
+pub(crate) fn validate_badge_url(raw: &str) -> Result<(), MMError> {
+    if raw.is_empty() {
+        return Ok(());
+    }
+    if raw.chars().count() > BADGE_URL_MAX_CHARS {
+        return Err(MMError::api(
+            ErrorCode::InvalidRequest,
+            "badge_url is longer than 2048 characters",
+        ));
+    }
+    let ok = raw.starts_with("https://")
+        && !raw.chars().any(|c| c.is_whitespace() || c.is_control())
+        && url::Url::parse(raw)
+            .map(|u| u.host_str().is_some_and(|h| !h.is_empty()))
+            .unwrap_or(false);
+    if ok {
+        Ok(())
+    } else {
+        Err(MMError::api(
+            ErrorCode::InvalidRequest,
+            "badge_url must be an https:// URL, or empty to clear the badge",
+        ))
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct CreateTierRequest {
     /// When set, the tier is scoped to this room (room-specific ladder).
@@ -1556,7 +1600,8 @@ pub struct CreateTierRequest {
     /// read+tip.
     pub permissions: Option<TierPermissions>,
     /// Chat badge image URL for subscribers of this tier (V005 column;
-    /// surfaced by the badges endpoint and the tiers event).
+    /// surfaced by the badges endpoint and the tiers event). An https:// URL
+    /// (at most 2048 characters); anything else is refused with 400.
     pub badge_url: Option<String>,
 }
 
@@ -1590,6 +1635,9 @@ pub async fn create_tier(
     Json(req): Json<CreateTierRequest>,
 ) -> Result<Json<TierResponse>, ApiError> {
     require_subscriptions(&state)?;
+    if let Some(u) = req.badge_url.as_deref() {
+        validate_badge_url(u)?;
+    }
     let db = db(&state);
     let user_id = auth.user_id.0.as_str();
 
@@ -1765,7 +1813,7 @@ pub struct UpdateTierRequest {
     /// Replace the tier's capability permissions (V027). Omitted = leave
     /// the existing blob untouched.
     pub permissions: Option<TierPermissions>,
-    /// Replace the chat badge image URL. Omitted = leave untouched.
+    /// Replace the chat badge image URL: an https:// URL, or "" to clear. Omitted = leave untouched.
     pub badge_url: Option<String>,
 }
 
@@ -1779,6 +1827,9 @@ pub async fn update_tier(
     Json(req): Json<UpdateTierRequest>,
 ) -> Result<Json<TierResponse>, ApiError> {
     require_subscriptions(&state)?;
+    if let Some(u) = req.badge_url.as_deref() {
+        validate_badge_url(u)?;
+    }
     let pool = pg_pool(&state)?;
     let user_id = auth.user_id.0.as_str();
 
@@ -1795,13 +1846,7 @@ pub async fn update_tier(
     .map_err(|e| MMError::Database(e.to_string()))?
     .ok_or_else(|| MMError::api(ErrorCode::NotFound, "Tier not found"))?;
 
-    if tier.creator_user_id.as_deref() != Some(user_id) {
-        return Err(MMError::api(
-            ErrorCode::Forbidden,
-            "Not your tier (platform defaults are read-only; create your own to override)",
-        )
-        .into());
-    }
+    ensure_tier_owner(tier.creator_user_id.as_deref(), user_id)?;
 
     let new_name = req.name.as_deref().unwrap_or(&tier.name);
     let new_description = req.description.as_deref().or(tier.description.as_deref());
@@ -3219,6 +3264,48 @@ async fn lnbits_webhook(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn badge_url_accepts_empty_or_https_only() {
+        for ok in [
+            "",
+            "https://mm.example/_mm/client/v1/media/badges/a.png",
+            "https://cdn.example:8443/b.gif?v=1",
+        ] {
+            assert!(validate_badge_url(ok).is_ok(), "{ok:?}");
+        }
+        for bad in [
+            "http://mm.example/a.png",
+            "data:image/png;base64,AAAA",
+            "javascript:alert(1)",
+            "https://",
+            " https://mm.example/a.png",
+            "https://mm.example/a.png\n",
+            "https://mm.example/a b.png",
+            "HTTPS://mm.example/a.png",
+            "//mm.example/a.png",
+            "a.png",
+        ] {
+            let e = validate_badge_url(bad).unwrap_err();
+            assert!(
+                matches!(
+                    e,
+                    MMError::Api {
+                        code: ErrorCode::InvalidRequest,
+                        ..
+                    }
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn badge_url_is_capped_at_2048_chars() {
+        let base = "https://mm.example/"; // 19 chars
+        assert!(validate_badge_url(&format!("{base}{}", "a".repeat(2048 - 19))).is_ok());
+        assert!(validate_badge_url(&format!("{base}{}", "a".repeat(2049 - 19))).is_err());
+    }
 
     #[test]
     fn donation_request_defaults_to_stripe() {

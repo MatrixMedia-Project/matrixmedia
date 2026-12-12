@@ -443,6 +443,115 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/_mm/client/v1/creator/me/keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the creator's labelled keys (masked)
+         * @description Every labelled key of the authenticated creator, revoked and expired
+         *     included, newest first, masked. An empty list when there are none.
+         *     The primary ingest key is not listed here (see getIngestKey).
+         */
+        get: operations["listCreatorKeys"];
+        put?: never;
+        /**
+         * Create a labelled scoped key
+         * @description Mints a labelled key beside the primary ingest key and returns the
+         *     full key once in `key`; revoking it never touches the primary key.
+         *     Checked in this order: suspended creator (401 MM_FORBIDDEN), label /
+         *     scopes / expiry shape (400), the `ingest.publish` room rule (a
+         *     joined Matrix room id is required for publish keys and refused on
+         *     others: 400 MM_INVALID_REQUEST, or 401 MM_FORBIDDEN as for
+         *     putIngestDefaultRoom), then the cap of `limits.max_keys` active
+         *     keys (400; revoked and expired keys do not count).
+         */
+        post: operations["createCreatorKey"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/creator/me/keys/{id}/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rotate a labelled key
+         * @description Atomically replaces the key (same label, scopes and room); the old
+         *     key stops resolving for new connections at once. Returns the new
+         *     full key once in `key` and clears `last_used_at`. Rotating a revoked
+         *     key re-activates it, so it is refused at the cap like a new key
+         *     (400). Rotating an expired key is refused (400 "key expired — create
+         *     a new key"). The body may be absent or `{}`; any field is refused
+         *     (400). A suspended creator is refused (401 MM_FORBIDDEN). 404 when
+         *     the creator has no key with this id (another creator's key is the
+         *     same 404).
+         */
+        post: operations["rotateCreatorKey"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/creator/me/keys/{id}/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Revoke a labelled key
+         * @description Idempotent. The key stops resolving for new connections at once; a
+         *     broadcast already running on it continues until it reconnects. The
+         *     row is kept and listed as `revoked` (there is no delete). The body
+         *     may be absent or `{}`; any field is refused (400). 404 when the
+         *     creator has no key with this id (another creator's key is the same
+         *     404).
+         */
+        post: operations["revokeCreatorKey"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/plugin-capabilities": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * What the plugin contract offers on this server
+         * @description The plugin contract version, usable plugin classes, the scopes a
+         *     labelled key may carry, the event kinds the contract pack documents,
+         *     and limits. Requires a signed-in user (labelled keys do not
+         *     authenticate this route).
+         */
+        get: operations["getPluginCapabilities"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/_mm/client/v1/rooms/{room_id}/badges": {
         parameters: {
             query?: never;
@@ -2442,6 +2551,107 @@ export interface components {
             revoked?: boolean;
         };
         /**
+         * @description A labelled scoped creator key (V080), masked. The full key and its
+         *     hash never appear here; the key is shown once, by create/rotate.
+         *     `state` is derived server-side: `revoked` when revoked, else
+         *     `expired` once `expires_at` has passed, else `active`. Revoked and
+         *     expired keys stay listed (there is no delete). Mirrors mm-api's
+         *     labelled key view.
+         */
+        CreatorKeyView: {
+            /** Format: uuid */
+            id: string;
+            /** @description Display name, 1–80 characters; need not be unique. */
+            label: string;
+            /** @example mm_live_0123abcd… */
+            masked_key: string;
+            /**
+             * @description In the canonical order of `PluginCapabilities.scopes`. Clients
+             *     must tolerate scopes they do not know (the set grows additively).
+             */
+            scopes: string[];
+            /** @description The room an `ingest.publish` key broadcasts into; null for other keys. */
+            default_room_id: string | null;
+            /** @description Always null for now (reserved for plugin installs; no client can set it). */
+            plugin_id: string | null;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            last_used_at: string | null;
+            /** Format: date-time */
+            expires_at: string | null;
+            revoked: boolean;
+            /** @enum {string} */
+            state: "active" | "revoked" | "expired";
+        };
+        CreatorKeyReveal: components["schemas"]["CreatorKeyView"] & {
+            /** @example mm_live_0123abcd... */
+            key: string;
+        };
+        /** @description Unknown fields (for example `plugin_id`) are refused with 400. */
+        CreateCreatorKeyRequest: {
+            /** @description 1–80 characters after trimming. */
+            label: string;
+            /**
+             * @description Non-empty, no duplicates, each one of `PluginCapabilities.scopes`.
+             *     `analytics.read` keys can be minted and listed but authenticate
+             *     nothing yet.
+             */
+            scopes: ("ingest.publish" | "analytics.read")[];
+            /**
+             * @description Required for `ingest.publish` keys: a Matrix room id the creator
+             *     has joined (400 MM_INVALID_REQUEST, or 401 MM_FORBIDDEN, as for
+             *     putIngestDefaultRoom). Must be absent or null for other keys.
+             */
+            default_room_id?: string | null;
+            /**
+             * Format: date-time
+             * @description RFC 3339, at least 60 seconds ahead; absent or null = no expiry.
+             */
+            expires_at?: string | null;
+        };
+        /**
+         * @description Machine-readable summary of the plugin contract this server offers
+         *     (`contracts/plugin/v1/`). Built from the constants the server
+         *     enforces.
+         */
+        PluginCapabilities: {
+            /** @example 1.0 */
+            contract_version: string;
+            /**
+             * @description Plugin classes usable today (`A` ingest, `C` Matrix bots).
+             * @example [
+             *       "A",
+             *       "C"
+             *     ]
+             */
+            classes: string[];
+            /**
+             * @description Scopes a labelled key may carry.
+             * @example [
+             *       "ingest.publish",
+             *       "analytics.read"
+             *     ]
+             */
+            scopes: string[];
+            /**
+             * @description Matrix event kinds the contract pack documents.
+             * @example [
+             *       "dev.matrixmedia.stream",
+             *       "dev.matrixmedia.donation",
+             *       "dev.matrixmedia.room_config"
+             *     ]
+             */
+            event_kinds: string[];
+            limits: {
+                /**
+                 * @description Most active labelled keys a creator may hold.
+                 * @example 25
+                 */
+                max_keys: number;
+            };
+        };
+        /**
          * @description The broadcaster's default captions opt-in for their broadcasts
          *     (`GET/PUT /_mm/client/v1/creator/me/captions`). A broadcast can
          *     override it with `PUT /streams/{id}/captions`. English source tracks
@@ -3316,6 +3526,136 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["NotFound"];
+        };
+    };
+    listCreatorKeys: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The creator's labelled keys. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        keys: components["schemas"]["CreatorKeyView"][];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    createCreatorKey: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateCreatorKeyRequest"];
+            };
+        };
+        responses: {
+            /** @description The new key, shown once. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreatorKeyReveal"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    rotateCreatorKey: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description The new key, shown once. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreatorKeyReveal"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    revokeCreatorKey: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description Revoked. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        revoked: boolean;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getPluginCapabilities: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The contract summary. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PluginCapabilities"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
         };
     };
     getRoomBadges: {

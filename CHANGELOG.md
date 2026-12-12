@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Labelled scoped creator keys (V080) and plugin capabilities.** Besides the
+  single primary stream key, a creator can mint up to 25 active labelled keys
+  (`GET/POST /creator/me/keys`, `POST /creator/me/keys/{id}/rotate`,
+  `POST /creator/me/keys/{id}/revoke`), each with a label and scopes
+  (`ingest.publish`, `analytics.read`). An `ingest.publish` key publishes over
+  WHIP into its own default room (one the creator has joined); revoking it
+  never touches the primary key. `analytics.read` keys can be minted but
+  authenticate nothing yet. Keys are stored hashed and shown once; revoked
+  keys stay listed. Resolve checks the primary key first, unchanged, and a
+  labelled key only on a miss; every failure is the same 404. New
+  `GET /plugin-capabilities` (signed-in users) and counter
+  `mm_keys_resolve_total{result}`.
 - **"Allow Lightning tips" per stream (V079).** The go-live switch in the apps
   now does something: `POST /streams` takes `allow_lightning_tips`, stream reads
   return it, and `POST /donations` refuses a Lightning tip

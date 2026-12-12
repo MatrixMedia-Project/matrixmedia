@@ -429,6 +429,26 @@ async fn labelled_suspended_forbidden() {
     assert_eq!(resolved(&server, "labelled"), 0);
     assert!(labelled_last_used(&server, row.id).await.is_none());
 
+    // A suspended creator's revoked or expired key is just a dead key: the
+    // same 404 as an unknown one, decided before the suspension check.
+    let unknown = unknown_key_answer(&server).await;
+    let (revoked, revoked_key) = labelled(&server, &user, &["ingest.publish"], Some(&room)).await;
+    creator_keys::revoke_key(&server.pool, &user, revoked.id)
+        .await
+        .expect("revoke");
+    let (expired, expired_key) = labelled(&server, &user, &["ingest.publish"], Some(&room)).await;
+    sqlx::query(
+        "UPDATE mm_creator_keys SET expires_at = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(expired.id)
+    .execute(&server.pool)
+    .await
+    .expect("expire");
+    for key in [&revoked_key, &expired_key] {
+        assert_eq!(resolve(&server, &key.plaintext).await, unknown);
+    }
+    assert_eq!(resolved(&server, "suspended"), 1);
+
     set_suspended(&server, &user, false).await;
     let (status, body) = resolve(&server, &key.plaintext).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -492,4 +512,741 @@ async fn analytics_key_at_resolve_is_same_404_as_unknown() {
     assert_eq!(resolved(&server, "unknown"), 4);
     assert_eq!(resolved(&server, "suspended"), 0);
     assert!(labelled_last_used(&server, row.id).await.is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Owner routes: /creator/me/keys, rotate, revoke; /plugin-capabilities
+// ---------------------------------------------------------------------------
+
+fn token(who: &str) -> String {
+    mm_core::auth::issue_session_token(who, JWT_KEY).unwrap().0
+}
+
+/// An authenticated client call with a JSON body (or none).
+async fn call(
+    server: &Server,
+    method: Method,
+    path: &str,
+    who: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut request = reqwest::Client::new()
+        .request(method, format!("{}/_mm/client/v1{path}", server.base))
+        .bearer_auth(token(who));
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let response = request.send().await.expect("request");
+    let status = response.status();
+    (status, response.json().await.unwrap_or(Value::Null))
+}
+
+/// An authenticated POST with exactly this body and content type (either may
+/// be absent), as a browser `fetch` or a shell `curl` might send it.
+async fn post_raw(
+    server: &Server,
+    path: &str,
+    who: &str,
+    body: Option<&str>,
+    content_type: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut request = reqwest::Client::new()
+        .post(format!("{}/_mm/client/v1{path}", server.base))
+        .bearer_auth(token(who));
+    if let Some(ct) = content_type {
+        request = request.header(reqwest::header::CONTENT_TYPE, ct);
+    }
+    if let Some(body) = body {
+        request = request.body(body.to_string());
+    }
+    let response = request.send().await.expect("request");
+    let status = response.status();
+    (status, response.json().await.unwrap_or(Value::Null))
+}
+
+fn ingest_body(label: &str, room: &str) -> Value {
+    json!({ "label": label, "scopes": ["ingest.publish"], "default_room_id": room })
+}
+
+fn analytics_body(label: &str) -> Value {
+    json!({ "label": label, "scopes": ["analytics.read"] })
+}
+
+async fn create(server: &Server, user: &str, body: Value) -> (StatusCode, Value) {
+    call(server, Method::POST, "/creator/me/keys", user, Some(body)).await
+}
+
+async fn list(server: &Server, user: &str) -> Vec<Value> {
+    let (status, body) = call(server, Method::GET, "/creator/me/keys", user, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["keys"].as_array().expect("keys array").clone()
+}
+
+async fn rotate(server: &Server, user: &str, id: &str) -> (StatusCode, Value) {
+    let path = format!("/creator/me/keys/{id}/rotate");
+    call(server, Method::POST, &path, user, None).await
+}
+
+async fn revoke(server: &Server, user: &str, id: &str) -> (StatusCode, Value) {
+    let path = format!("/creator/me/keys/{id}/revoke");
+    call(server, Method::POST, &path, user, None).await
+}
+
+fn assert_invalid(answer: &(StatusCode, Value), what: &str) {
+    assert_eq!(answer.0, StatusCode::BAD_REQUEST, "{what}: {}", answer.1);
+    assert_eq!(
+        answer.1["error"], "MM_INVALID_REQUEST",
+        "{what}: {}",
+        answer.1
+    );
+}
+
+fn assert_not_found(answer: &(StatusCode, Value), what: &str) {
+    assert_eq!(answer.0, StatusCode::NOT_FOUND, "{what}: {}", answer.1);
+    assert_eq!(answer.1["error"], "MM_NOT_FOUND", "{what}: {}", answer.1);
+}
+
+async fn stored_hash(server: &Server, id: &str) -> String {
+    sqlx::query_scalar("SELECT key_hash FROM mm_creator_keys WHERE id = $1::uuid")
+        .bind(id)
+        .fetch_one(&server.pool)
+        .await
+        .expect("stored hash")
+}
+
+async fn row_count(server: &Server, user: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM mm_creator_keys WHERE creator_user_id = $1")
+        .bind(user)
+        .fetch_one(&server.pool)
+        .await
+        .expect("count")
+}
+
+async fn expire(server: &Server, id: &str) {
+    // Time travel by row edit, never by sleeping.
+    sqlx::query(
+        "UPDATE mm_creator_keys SET expires_at = now() - interval '1 second' WHERE id = $1::uuid",
+    )
+    .bind(id)
+    .execute(&server.pool)
+    .await
+    .expect("expire");
+}
+
+/// Fill the creator up to `n` active keys through the data layer.
+async fn fill_active(server: &Server, user: &str, room: &str, n: usize) -> Vec<Uuid> {
+    let mut ids = Vec::new();
+    for _ in 0..n {
+        ids.push(
+            labelled(server, user, &["ingest.publish"], Some(room))
+                .await
+                .0
+                .id,
+        );
+    }
+    ids
+}
+
+#[tokio::test]
+async fn create_returns_key_once_and_lists_masked() {
+    let _g = lock().lock().await;
+    let Some(server) = start().await else { return };
+    let (user, room) = creator(&server, "create");
+
+    assert!(
+        list(&server, &user).await.is_empty(),
+        "no keys yet is an empty list"
+    );
+
+    let (status, ingest) = create(&server, &user, ingest_body("  OBS bridge ", &room)).await;
+    assert_eq!(status, StatusCode::CREATED, "{ingest}");
+    let key = ingest["key"].as_str().expect("key shown once").to_string();
+    assert!(
+        ingest_db::is_well_formed(&key),
+        "ingest keys are mm_live_ keys"
+    );
+    assert_eq!(ingest["masked_key"], format!("{}\u{2026}", &key[..16]));
+    assert_eq!(ingest["label"], "OBS bridge");
+    assert_eq!(ingest["scopes"], json!(["ingest.publish"]));
+    assert_eq!(ingest["default_room_id"], room.as_str());
+    assert_eq!(ingest["plugin_id"], Value::Null);
+    assert_eq!(ingest["last_used_at"], Value::Null);
+    assert_eq!(ingest["expires_at"], Value::Null);
+    assert_eq!(ingest["revoked"], false);
+    assert_eq!(ingest["state"], "active");
+    let id = ingest["id"].as_str().expect("id").to_string();
+    Uuid::parse_str(&id).expect("id is a uuid");
+
+    // Same label again is legal; an analytics key is an mm_key_ key.
+    let (status, analytics) = create(&server, &user, analytics_body("OBS bridge")).await;
+    assert_eq!(status, StatusCode::CREATED, "{analytics}");
+    let akey = analytics["key"].as_str().expect("key").to_string();
+    assert!(creator_keys::is_well_formed_labelled(&akey));
+    assert_eq!(analytics["default_room_id"], Value::Null);
+    assert_eq!(analytics["scopes"], json!(["analytics.read"]));
+
+    // Scopes come back canonical whatever order they were sent in.
+    let (status, both) = create(
+        &server,
+        &user,
+        json!({ "label": "Both", "scopes": ["analytics.read", "ingest.publish"],
+                "default_room_id": room, "expires_at": null }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{both}");
+    assert_eq!(both["scopes"], json!(["ingest.publish", "analytics.read"]));
+    assert!(ingest_db::is_well_formed(both["key"].as_str().unwrap()));
+
+    let keys = list(&server, &user).await;
+    assert_eq!(keys.len(), 3);
+    assert_eq!(keys[2]["id"], id.as_str(), "newest first");
+    let listed = serde_json::to_string(&keys).unwrap();
+    let hash = stored_hash(&server, &id).await;
+    assert_eq!(hash, ingest_db::hash_key(&key));
+    for body in [&listed, &ingest.to_string(), &analytics.to_string()] {
+        assert!(!body.contains(&hash), "no key_hash in any body");
+        assert!(!body.contains("key_hash"));
+    }
+    assert!(
+        !listed.contains(&key) && !listed.contains(&akey),
+        "list never shows a key"
+    );
+    assert!(keys.iter().all(|k| k.get("key").is_none()));
+
+    // The minted key publishes.
+    let (status, body) = resolve(&server, &key).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// Review Focus 1: a labelled ingest key cannot point at a room the creator
+/// has not joined; it fails exactly as `PUT …/ingest-key/default-room` does.
+#[tokio::test]
+async fn create_ingest_key_rejects_unjoined_room() {
+    let _g = lock().lock().await;
+    let Some(server) = start().await else { return };
+    let (user, joined) = creator(&server, "unjoined");
+    let stranger_room = format!("!ck_stranger_{}:test", Uuid::new_v4().simple());
+
+    for room in [stranger_room.as_str(), "not-a-room-id"] {
+        let primary_rule = call(
+            &server,
+            Method::PUT,
+            "/creator/me/ingest-key/default-room",
+            &user,
+            Some(json!({ "default_room_id": room })),
+        )
+        .await;
+        let labelled_rule = create(&server, &user, ingest_body("Bridge", room)).await;
+        assert_eq!(labelled_rule, primary_rule, "{room}");
+        assert_ne!(labelled_rule.0, StatusCode::CREATED, "{room}");
+    }
+    let (status, body) = create(&server, &user, ingest_body("Bridge", &stranger_room)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"], "MM_FORBIDDEN", "{body}");
+    assert_eq!(row_count(&server, &user).await, 0, "nothing stored");
+
+    let (status, body) = create(&server, &user, ingest_body("Bridge", &joined)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+#[tokio::test]
+async fn create_rejects_invalid_input() {
+    let _g = lock().lock().await;
+    let Some(server) = start().await else { return };
+    let (user, room) = creator(&server, "invalid");
+    let soon = (chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc3339();
+    let past = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+
+    let cases = [
+        (
+            "empty label",
+            json!({ "label": "", "scopes": ["analytics.read"] }),
+        ),
+        (
+            "blank label",
+            json!({ "label": "   ", "scopes": ["analytics.read"] }),
+        ),
+        (
+            "81-char label",
+            json!({ "label": "x".repeat(81), "scopes": ["analytics.read"] }),
+        ),
+        ("no scopes", json!({ "label": "a", "scopes": [] })),
+        (
+            "unknown scope",
+            json!({ "label": "a", "scopes": ["jobs.submit"] }),
+        ),
+        (
+            "webhooks scope",
+            json!({ "label": "a", "scopes": ["webhooks.manage"] }),
+        ),
+        (
+            "duplicate scope",
+            json!({ "label": "a", "scopes": ["analytics.read", "analytics.read"] }),
+        ),
+        (
+            "ingest without room",
+            json!({ "label": "a", "scopes": ["ingest.publish"] }),
+        ),
+        (
+            "ingest null room",
+            json!({ "label": "a", "scopes": ["ingest.publish"], "default_room_id": null }),
+        ),
+        (
+            "room on analytics key",
+            json!({ "label": "a", "scopes": ["analytics.read"], "default_room_id": room }),
+        ),
+        (
+            "past expiry",
+            json!({ "label": "a", "scopes": ["analytics.read"], "expires_at": past }),
+        ),
+        (
+            "expiry under 60 s",
+            json!({ "label": "a", "scopes": ["analytics.read"], "expires_at": soon }),
+        ),
+        (
+            "expiry not RFC 3339",
+            json!({ "label": "a", "scopes": ["analytics.read"], "expires_at": "tomorrow" }),
+        ),
+        (
+            "plugin_id smuggled",
+            json!({ "label": "a", "scopes": ["analytics.read"], "plugin_id": "x" }),
+        ),
+        (
+            "id smuggled",
+            json!({ "label": "a", "scopes": ["analytics.read"], "id": Uuid::new_v4() }),
+        ),
+        ("missing label", json!({ "scopes": ["analytics.read"] })),
+        ("missing scopes", json!({ "label": "a" })),
+    ];
+    for (what, body) in cases {
+        assert_invalid(&create(&server, &user, body).await, what);
+    }
+    for (what, body, ct) in [
+        ("no body", None, None),
+        ("empty JSON body", Some(""), Some("application/json")),
+        (
+            "not JSON",
+            Some("label=a"),
+            Some("application/x-www-form-urlencoded"),
+        ),
+        ("broken JSON", Some("{\"label\":"), Some("application/json")),
+    ] {
+        assert_invalid(
+            &post_raw(&server, "/creator/me/keys", &user, body, ct).await,
+            what,
+        );
+    }
+    assert_eq!(row_count(&server, &user).await, 0, "nothing stored");
+
+    // The bounds themselves are fine: an 80-char label, an expiry well ahead.
+    let later = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    let (status, body) = create(
+        &server,
+        &user,
+        json!({ "label": "x".repeat(80), "scopes": ["analytics.read"], "expires_at": later }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["state"], "active");
+    assert!(body["expires_at"].is_string());
+}
+
+/// Create checks run in the pinned order: suspended → shape → ingest room →
+/// cap → insert.
+#[tokio::test]
+async fn create_check_order() {
+    let _g = lock().lock().await;
+    let Some(server) = start().await else { return };
+    let (user, room) = creator(&server, "order");
+    let stranger_room = format!("!ck_stranger_{}:test", Uuid::new_v4().simple());
+    fill_active(
+        &server,
+        &user,
+        &room,
+        creator_keys::MAX_ACTIVE_KEYS_PER_CREATOR,
+    )
+    .await;
+
+    // At the cap, a room the creator has not joined is refused for the room.
+    let (status, body) = create(&server, &user, ingest_body("x", &stranger_room)).await;
+    assert_eq!(
+        (status, &body["error"]),
+        (StatusCode::UNAUTHORIZED, &json!("MM_FORBIDDEN"))
+    );
+    // A bad shape is refused for its shape, before the room is looked at.
+    let (status, body) = create(
+        &server,
+        &user,
+        json!({ "label": "", "scopes": ["ingest.publish"], "default_room_id": stranger_room }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["message"].as_str().unwrap().contains("label"),
+        "{body}"
+    );
+    // A good request at the cap hits the cap.
+    let (status, body) = create(&server, &user, ingest_body("x", &room)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body["message"].as_str().unwrap().contains("25"), "{body}");
+    // Suspension comes first of all, even for a malformed body.
+    set_suspended(&server, &user, true).await;
+    let answer = post_raw(
+        &server,
+        "/creator/me/keys",
+        &user,
+        Some("{"),
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(answer.0, StatusCode::UNAUTHORIZED, "{}", answer.1);
+    assert_eq!(answer.1["error"], "MM_FORBIDDEN");
+}
+
+/// Review Focus 5: the cap counts only active rows.
+#[tokio::test]
+async fn cap_counts_only_active() {
+    let _g = lock().lock().await;
+    let Some(server) = start().await else { return };
+    let (user, room) = creator(&server, "cap");
+    let max = creator_keys::MAX_ACTIVE_KEYS_PER_CREATOR;
+    let ids = fill_active(&server, &user, &room, max - 1).await;
+    // Two expired and two revoked rows do not consume the cap.
+    for _ in 0..2 {
+        let (row, _) = labelled(&server, &user, &["ingest.publish"], Some(&room)).await;
+        expire(&server, &row.id.to_string()).await;
+        let (row, _) = labelled(&server, &user, &["analytics.read"], None).await;
+        creator_keys::revoke_key(&server.pool, &user, row.id)
+            .await
+            .expect("revoke");
+    }
+
+    let (status, body) = create(&server, &user, ingest_body("25th", &room)).await;
+    assert_eq!(status, StatusCode::CREATED, "the 25th active key: {body}");
+    let at_cap = create(&server, &user, analytics_body("26th")).await;
+    assert_invalid(&at_cap, "the 26th active key");
+    assert_eq!(
+        at_cap.1["message"],
+        format!("at most {max} active keys per creator; revoke one first")
+    );
+
+    let (status, body) = revoke(&server, &user, &ids[0].to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = create(&server, &user, analytics_body("after revoke")).await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "revoking one frees a slot: {body}"
+    );
+    assert_eq!(row_count(&server, &user).await, (max + 5) as i64);
+}
+
+#[tokio::test]
+async fn rotate_returns_new_key_and_kills_old() {
+    let _g = lock().lock().await;
+    let Some(server) = start().await else { return };
+    let (user, room) = creator(&server, "rotate");
+    let (_, created) = create(&server, &user, ingest_body("Phone", &room)).await;
+    let id = created["id"].as_str().unwrap().to_string();
+    let old = created["key"].as_str().unwrap().to_string();
+    let (status, body) = resolve(&server, &old).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, rotated) = rotate(&server, &user, &id).await;
+    assert_eq!(status, StatusCode::OK, "{rotated}");
+    let new = rotated["key"]
+        .as_str()
+        .expect("new key shown once")
+        .to_string();
+    assert_ne!(new, old);
+    assert!(
+        ingest_db::is_well_formed(&new),
+        "an ingest key stays an ingest key"
+    );
+    assert_eq!(rotated["id"], id.as_str());
+    assert_eq!(rotated["state"], "active");
+    assert_eq!(
+        rotated["last_used_at"],
+        Value::Null,
+        "rotate clears last-used"
+    );
+    assert_eq!(rotated["masked_key"], format!("{}\u{2026}", &new[..16]));
+
+    assert_not_found(&resolve(&server, &old).await, "old key after rotate");
+    let (status, body) = resolve(&server, &new).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // An analytics key rotates into another analytics-shaped key.
+    let (_, analytics) = create(&server, &user, analytics_body("Stats")).await;
+    let (status, body) = rotate(&server, &user, analytics["id"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(creator_keys::is_well_formed_labelled(
+        body["key"].as_str().unwrap()
+    ));
+}
+
+#[tokio::test]
+async fn revoke_idempotent_and_listed_revoked() {
+    let _g = lock().lock().await;
+    let Some(server) = start().await else { return };
+    let (user, room) = creator(&server, "revoke");
+    let (_, created) = create(&server, &user, ingest_body("Bridge", &room)).await;
+    let id = created["id"].as_str().unwrap().to_string();
+    let key = created["key"].as_str().unwrap().to_string();
+
+    for _ in 0..2 {
+        let (status, body) = revoke(&server, &user, &id).await;
+        assert_eq!((status, body), (StatusCode::OK, json!({ "revoked": true })));
+    }
+    assert_not_found(&resolve(&server, &key).await, "revoked key");
+    let keys = list(&server, &user).await;
+    assert_eq!(keys.len(), 1, "revoked rows are retained");
+    assert_eq!(keys[0]["state"], "revoked");
+    assert_eq!(keys[0]["revoked"], true);
+}
+
+/// Review Focus 2: rotating a revoked row re-activates it, so it must pass
+/// the cap check, with the same answer create gives.
+#[tokio::test]
+async fn rotate_revoked_respects_cap() {
+    let _g = lock().lock().await;
+    let Some(server) = start().await else { return };
+    let (user, room) = creator(&server, "rotcap");
+    let (revoked, old) = labelled(&server, &user, &["ingest.publish"], Some(&room)).await;
+    creator_keys::revoke_key(&server.pool, &user, revoked.id)
+        .await
+        .expect("revoke");
+    let ids = fill_active(
+        &server,
+        &user,
+        &room,
+        creator_keys::MAX_ACTIVE_KEYS_PER_CREATOR,
+    )
+    .await;
+    let hash_before = stored_hash(&server, &revoked.id.to_string()).await;
+
+    let at_cap = create(&server, &user, analytics_body("26th")).await;
+    let rotated = rotate(&server, &user, &revoked.id.to_string()).await;
+    assert_invalid(&rotated, "rotate revoked at the cap");
+    assert_eq!(rotated, at_cap, "same answer as create at the cap");
+    assert_eq!(
+        stored_hash(&server, &revoked.id.to_string()).await,
+        hash_before
+    );
+    let still = creator_keys::get_owned(&server.pool, &user, revoked.id)
+        .await
+        .expect("get")
+        .expect("owned");
+    assert!(still.revoked_at.is_some(), "still revoked");
+    assert_not_found(&resolve(&server, &old.plaintext).await, "still dead");
+
+    // An ACTIVE key at the cap rotates freely: it does not add an active key.
+    let (status, body) = rotate(&server, &user, &ids[0].to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Free a slot: now the revoked row rotates back to life.
+    revoke(&server, &user, &ids[1].to_string()).await;
+    let (status, body) = rotate(&server, &user, &revoked.id.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "active");
+    assert_eq!(body["revoked"], false);
+    let (status, answer) = resolve(&server, body["key"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+}
+
+/// Review Focus 2: rotating an expired row would mint a key that is dead on
+/// arrival, so it is refused, revoked or not.
+#[tokio::test]
+async fn rotate_expired_rejected() {
+    let _g = lock().lock().await;
+    let Some(server) = start().await else { return };
+    let (user, room) = creator(&server, "rotexp");
+    let (expired, _) = labelled(&server, &user, &["ingest.publish"], Some(&room)).await;
+    let (both, _) = labelled(&server, &user, &["ingest.publish"], Some(&room)).await;
+    creator_keys::revoke_key(&server.pool, &user, both.id)
+        .await
+        .expect("revoke");
+    for row in [&expired, &both] {
+        let id = row.id.to_string();
+        expire(&server, &id).await;
+        let hash_before = stored_hash(&server, &id).await;
+        let answer = rotate(&server, &user, &id).await;
+        assert_eq!(
+            answer,
+            (
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "MM_INVALID_REQUEST", "message": "key expired — create a new key" })
+            )
+        );
+        assert_eq!(stored_hash(&server, &id).await, hash_before);
+    }
+    let keys = list(&server, &user).await;
+    let states: Vec<&str> = keys.iter().map(|k| k["state"].as_str().unwrap()).collect();
+    assert!(
+        states.contains(&"expired") && states.contains(&"revoked"),
+        "{states:?}"
+    );
+
+    // Revoking an expired key is still allowed.
+    let (status, _) = revoke(&server, &user, &expired.id.to_string()).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// Review Focus 3: the dashboard may send no body, `{}`, or no content type;
+/// all succeed. An unknown field is refused.
+#[tokio::test]
+async fn rotate_revoke_accept_empty_and_absent_body() {
+    let _g = lock().lock().await;
+    let Some(server) = start().await else { return };
+    let (user, room) = creator(&server, "bodies");
+    let id = labelled(&server, &user, &["ingest.publish"], Some(&room))
+        .await
+        .0
+        .id
+        .to_string();
+    let accepted: [(Option<&str>, Option<&str>); 6] = [
+        (None, None),
+        (None, Some("application/json")),
+        (Some(""), Some("application/json")),
+        (Some("{}"), Some("application/json")),
+        (Some("{}"), None),
+        (Some(" { } \n"), Some("text/plain")),
+    ];
+    for action in ["rotate", "revoke"] {
+        let path = format!("/creator/me/keys/{id}/{action}");
+        for (body, ct) in accepted {
+            let (status, answer) = post_raw(&server, &path, &user, body, ct).await;
+            assert_eq!(status, StatusCode::OK, "{action} {body:?} {ct:?}: {answer}");
+        }
+        for (body, ct) in [
+            (r#"{"plugin_id":"x"}"#, Some("application/json")),
+            (r#"{"plugin_id":"x"}"#, None),
+            (r#"{"default_room_id":"!r:s"}"#, Some("application/json")),
+            ("\"x\"", Some("application/json")),
+            ("not json", None),
+        ] {
+            let answer = post_raw(&server, &path, &user, Some(body), ct).await;
+            assert_invalid(&answer, &format!("{action} {body} {ct:?}"));
+        }
+    }
+}
+
+/// Another creator's key id, a random id and a non-uuid all get the same 404,
+/// and the victim's row is unchanged.
+#[tokio::test]
+async fn rotate_and_revoke_owner_scoped() {
+    let _g = lock().lock().await;
+    let Some(server) = start().await else { return };
+    let (victim, room) = creator(&server, "victim");
+    let (thief, _) = creator(&server, "thief");
+    let (row, key) = labelled(&server, &victim, &["ingest.publish"], Some(&room)).await;
+    let id = row.id.to_string();
+
+    let nobody = Uuid::new_v4().to_string();
+    let reference = rotate(&server, &thief, &nobody).await;
+    assert_not_found(&reference, "random id");
+    for target in [id.as_str(), nobody.as_str(), "not-a-uuid"] {
+        assert_eq!(
+            rotate(&server, &thief, target).await,
+            reference,
+            "rotate {target}"
+        );
+        assert_eq!(
+            revoke(&server, &thief, target).await,
+            reference,
+            "revoke {target}"
+        );
+    }
+    let unchanged = creator_keys::get_owned(&server.pool, &victim, row.id)
+        .await
+        .expect("get")
+        .expect("owned");
+    assert_eq!(unchanged, row);
+    assert_eq!(
+        stored_hash(&server, &id).await,
+        ingest_db::hash_key(&key.plaintext)
+    );
+    assert!(list(&server, &thief).await.is_empty());
+    let (status, body) = resolve(&server, &key.plaintext).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn suspended_create_and_rotate_forbidden() {
+    let _g = lock().lock().await;
+    let Some(server) = start().await else { return };
+    let (user, room) = creator(&server, "suspend");
+    let (row, _) = labelled(&server, &user, &["ingest.publish"], Some(&room)).await;
+    let id = row.id.to_string();
+    set_suspended(&server, &user, true).await;
+
+    for answer in [
+        create(&server, &user, ingest_body("x", &room)).await,
+        create(&server, &user, analytics_body("x")).await,
+        rotate(&server, &user, &id).await,
+    ] {
+        assert_eq!(answer.0, StatusCode::UNAUTHORIZED, "{}", answer.1);
+        assert_eq!(answer.1["error"], "MM_FORBIDDEN", "{}", answer.1);
+    }
+    assert_eq!(row_count(&server, &user).await, 1);
+    // Revoking stays possible: it only takes access away.
+    let (status, body) = revoke(&server, &user, &id).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        list(&server, &user).await.len(),
+        1,
+        "listing stays possible"
+    );
+}
+
+#[tokio::test]
+async fn expired_state_listed() {
+    let _g = lock().lock().await;
+    let Some(server) = start().await else { return };
+    let (user, room) = creator(&server, "expiry");
+    let later = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+    let mut body = ingest_body("Temp", &room);
+    body["expires_at"] = json!(later);
+    let (status, created) = create(&server, &user, body).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["state"], "active");
+    let id = created["id"].as_str().unwrap().to_string();
+
+    expire(&server, &id).await;
+    let keys = list(&server, &user).await;
+    assert_eq!(keys[0]["state"], "expired");
+    assert_eq!(keys[0]["revoked"], false);
+    assert_not_found(
+        &resolve(&server, created["key"].as_str().unwrap()).await,
+        "expired",
+    );
+}
+
+#[tokio::test]
+async fn plugin_capabilities_requires_auth_and_matches_constants() {
+    let _g = lock().lock().await;
+    let Some(server) = start().await else { return };
+    let (user, _) = creator(&server, "caps");
+
+    let anonymous = reqwest::get(format!("{}/_mm/client/v1/plugin-capabilities", server.base))
+        .await
+        .expect("request");
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+
+    let (status, body) = call(&server, Method::GET, "/plugin-capabilities", &user, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "contract_version": "1.0",
+            "classes": ["A", "C"],
+            "scopes": ["ingest.publish", "analytics.read"],
+            "event_kinds": [
+                "dev.matrixmedia.stream",
+                "dev.matrixmedia.donation",
+                "dev.matrixmedia.room_config"
+            ],
+            "limits": { "max_keys": 25 }
+        })
+    );
 }

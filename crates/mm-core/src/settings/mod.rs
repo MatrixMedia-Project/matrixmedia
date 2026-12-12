@@ -269,6 +269,25 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn terms_urls_are_live_optional_http_urls() {
+        for (key, env) in [
+            ("monetization.creator_terms_url", "MM_CREATOR_TERMS_URL"),
+            ("monetization.subscriber_terms_url", "MM_SUBSCRIBER_TERMS_URL"),
+        ] {
+            let def = find(key).unwrap_or_else(|| panic!("{key} is not registered"));
+            assert_eq!(def.kind, ValueKind::OptUrl, "{key}");
+            assert_eq!(def.class, ApplyClass::Live, "{key}");
+            assert_eq!(def.group, Group::Monetization, "{key}");
+            assert!(!def.secret, "{key}");
+            assert_eq!(def.env, Some(env), "{key}");
+            assert_eq!((def.get)(&Config::default()), Value::Null, "{key} must default to unset");
+            assert!(def.validate(&Value::Null).is_ok(), "{key}: null clears it");
+            assert!(def.validate(&json!("https://steegler.com/creator-terms.html")).is_ok(), "{key}");
+            assert!(def.validate(&json!("javascript:alert(1)")).is_err(), "{key}");
+        }
+    }
+
+    #[test]
     fn keys_are_unique() {
         let mut seen = std::collections::BTreeSet::new();
         for d in registry() {

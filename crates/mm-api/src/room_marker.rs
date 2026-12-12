@@ -173,8 +173,9 @@ pub async fn pin_power_levels(ctx: &MarkerContext<'_>, room_id: &str) -> PinOutc
         Ok(None) => json!({}),
         Err(e) => return PinOutcome::Failed(e.to_string()),
     };
-    // Reading the create event on every pin check is an accepted exception for
-    // pre-v12 rooms: a v12 creator's power is not in the power-levels event.
+    // The pin needs the creators to judge the bot's level (a v12 creator's power
+    // is not in the power-levels event), and it runs while the pin hash is
+    // unrecorded.
     let create = match ctx.hs_client.get_create_event(room_id).await {
         Ok(c) => c,
         Err(e) => return PinOutcome::Failed(e.to_string()),
@@ -359,8 +360,8 @@ pub struct BackfillReport {
     pub written: usize,
     pub failed: usize,
     pub no_power_rooms: Vec<String>,
-    /// Rooms whose power levels the homeserver did not return (an error, not
-    /// a lack of power); skipped and listed in `unreadable_rooms`.
+    /// Rooms whose power levels or create event the homeserver did not return
+    /// (an error, not a lack of power); skipped and listed in `unreadable_rooms`.
     pub unreadable: usize,
     pub unreadable_rooms: Vec<String>,
     /// Set when the server cannot write markers at all.

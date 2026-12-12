@@ -107,7 +107,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   badge and their subscribers no tier badge, and stream-info edits refused
   them as room managers. The server now reads the `m.room.create` event too.
 - **The bot's power in room version 12 rooms.** Matrix leaves a v12 room's
-  creators out of `m.room.power_levels`, and four checks read only that map.
+  creators out of `m.room.power_levels`, and four functions read only that map.
   They now read `m.room.create` too:
   - the bot-join power warning, the room marker backfill and power-level
     pinning count a bot that created the room (or is an additional creator);
@@ -120,11 +120,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `users`, which Synapse rejected with 400. In a v12 room a person created,
   that creator can always kick or demote the bot. Also fixed:
   - the backfill checks the marker's own level;
-  - `users_default` counts for the bot;
-  - integer-string power levels (rooms before v10) are read.
+  - `users_default` counts for the bot in the join warning and the backfill
+    (pinning already counted it); the promotion deliberately ignores it, since
+    anyone at 100 can lower it;
+  - integer-string power levels (rooms before v10) are read for `users`,
+    `events`, `state_default`, `events_default` and `users_default`.
 
-  Reading the create event adds one Synapse GET to pin checks, bot promotion
-  and each feed event in rooms created before v12.
+  Reading the create event adds one Synapse GET in every room, not only
+  pre-v12 ones: on the join warning, the backfill, pinning, promotion and feed
+  events from non-bot senders. An unreadable create event fails the pin (it is
+  retried later), skips the promotion with a warning, and leaves a feed event
+  unchecked.
 - **The credit rules can be switched on from `.env`.** mm-core reads
   `MM_BILLING_ENABLED` and `MM_LADDER_MODE` only from its environment, and the
   compose template never passed them, so billing stayed off whatever `.env`

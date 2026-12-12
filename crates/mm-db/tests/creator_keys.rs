@@ -401,6 +401,19 @@ async fn expired_is_not_resolved_and_not_counted() {
         .expect("owned");
     assert_eq!(a_now.state(chrono::Utc::now()).as_str(), "expired");
 
+    // The rotate UPDATE refuses an expired row in the same statement, so the
+    // old hash survives and no dead-on-arrival key is minted.
+    let before = stored_hash(&pool, a.id).await;
+    let fresh = creator_keys::generate_scoped_key(&scopes(&["ingest.publish"]));
+    assert!(
+        creator_keys::rotate_key(&pool, creator, a.id, &fresh)
+            .await
+            .expect("rotate")
+            .is_none(),
+        "expired row must not rotate"
+    );
+    assert_eq!(stored_hash(&pool, a.id).await, before);
+
     cleanup(&pool, creator).await;
 }
 

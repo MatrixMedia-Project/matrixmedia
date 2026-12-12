@@ -306,7 +306,9 @@ pub async fn count_active(pool: &PgPool, creator_user_id: &str) -> Result<i64, s
 
 /// Replace the key's hash in one statement, clearing revocation and the
 /// last-used stamp: the old key stops resolving when this commits. `None`
-/// when the creator owns no row with that id.
+/// when the creator owns no row with that id, or the row has expired
+/// (checked in the same statement, so an expiry that lands after the
+/// caller's read cannot be rotated into a dead-on-arrival key).
 pub async fn rotate_key(
     pool: &PgPool,
     creator_user_id: &str,
@@ -317,6 +319,7 @@ pub async fn rotate_key(
         "UPDATE mm_creator_keys
             SET key_hash = $3, key_prefix = $4, revoked_at = NULL, last_used_at = NULL
           WHERE id = $1 AND creator_user_id = $2
+            AND (expires_at IS NULL OR expires_at > now())
           RETURNING {COLUMNS}"
     ))
     .bind(id)

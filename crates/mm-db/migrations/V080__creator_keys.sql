@@ -28,8 +28,7 @@ CREATE TABLE IF NOT EXISTS mm_creator_keys (
     revoked_at      TIMESTAMPTZ
 );
 
-CREATE INDEX IF NOT EXISTS idx_mm_creator_keys_hash
-    ON mm_creator_keys (key_hash);
+-- key_hash lookups use the index behind the UNIQUE constraint above.
 CREATE INDEX IF NOT EXISTS idx_mm_creator_keys_creator_active
     ON mm_creator_keys (creator_user_id) WHERE revoked_at IS NULL;
 

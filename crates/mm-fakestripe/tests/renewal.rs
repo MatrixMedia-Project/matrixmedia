@@ -149,3 +149,183 @@ async fn adopted_lapsed_subscription_is_never_renewed_but_a_live_one_is() {
         assert_eq!(id, "sub_fakeLive");
     }
 }
+
+// ---------------------------------------------------------------------------
+// A receiver that can hold its answer, to change the row mid-send.
+// ---------------------------------------------------------------------------
+
+use axum::{Router, body::Bytes, extract::State, routing::post};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicUsize},
+};
+
+#[derive(Clone)]
+struct Held {
+    hold: Arc<AtomicBool>,
+    attempts: Arc<AtomicUsize>,
+    bodies: Arc<Mutex<Vec<serde_json::Value>>>,
+}
+
+async fn held_receive(State(h): State<Held>, body: Bytes) {
+    h.attempts.fetch_add(1, Ordering::SeqCst);
+    while h.hold.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    h.bodies
+        .lock()
+        .unwrap()
+        .push(serde_json::from_slice(&body).unwrap());
+}
+
+async fn held_receiver() -> (String, Held) {
+    let h = Held {
+        hold: Arc::new(AtomicBool::new(true)),
+        attempts: Arc::new(AtomicUsize::new(0)),
+        bodies: Arc::new(Mutex::new(Vec::new())),
+    };
+    let app = Router::new()
+        .route("/", post(held_receive))
+        .with_state(h.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", l.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(l, app).await.unwrap();
+    });
+    (url, h)
+}
+
+fn types_of(h: &Held, t: &str) -> Vec<serde_json::Value> {
+    h.bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|b| b["type"] == t)
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn a_change_during_the_send_declines_the_commit_and_the_next_tick_renews_fresh() {
+    let (url, h) = held_receiver().await;
+    let fake = common::spawn_fake(&[
+        ("MM_FAKESTRIPE_WEBHOOK_URL", &url),
+        ("MM_FAKESTRIPE_RENEW_INTERVAL_MS", "100"),
+    ])
+    .await;
+    let end = common::unix_now() - 10;
+    let r = common::seed(
+        &fake,
+        json!({"id":"sub_fakeRace","customer":"cus_fakeR","price":"price_tierA",
+            "status":"active","current_period_end":end,"renew":true}),
+    )
+    .await;
+    assert_eq!(r.status(), 201);
+    wait_for(|| async { h.attempts.load(Ordering::SeqCst) >= 1 }).await;
+
+    // the sweeper's send is in flight with price_tierA; change the row now
+    let r = reqwest::Client::new()
+        .post(format!("{}/v1/subscriptions/sub_fakeRace", fake.base))
+        .form(&[("metadata[note]", "changed")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    h.hold.store(false, Ordering::SeqCst);
+
+    wait_for(|| async {
+        common::retrieve(&fake, "sub_fakeRace")
+            .await
+            .current_period_end
+            == end + PERIOD
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    // exactly one committed renewal: one invoice, and the last updated event
+    // carries the fresh row
+    assert_eq!(types_of(&h, "invoice.paid").len(), 1);
+    let updated = types_of(&h, "customer.subscription.updated");
+    let last = updated.last().unwrap();
+    assert_eq!(last["data"]["object"]["current_period_end"], end + PERIOD);
+    assert_eq!(last["data"]["object"]["metadata"]["note"], "changed");
+}
+
+#[tokio::test]
+async fn a_subscription_cancelled_during_the_send_is_not_resurrected() {
+    let (url, h) = held_receiver().await;
+    let fake = common::spawn_fake(&[
+        ("MM_FAKESTRIPE_WEBHOOK_URL", &url),
+        ("MM_FAKESTRIPE_RENEW_INTERVAL_MS", "100"),
+    ])
+    .await;
+    let end = common::unix_now() - 10;
+    let r = common::seed(
+        &fake,
+        json!({"id":"sub_fakeGone","customer":"cus_fakeG","price":"price_tierA",
+            "status":"active","current_period_end":end,"renew":true}),
+    )
+    .await;
+    assert_eq!(r.status(), 201);
+    wait_for(|| async { h.attempts.load(Ordering::SeqCst) >= 1 }).await;
+    let r = reqwest::Client::new()
+        .delete(format!("{}/v1/subscriptions/sub_fakeGone", fake.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    h.hold.store(false, Ordering::SeqCst);
+
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let got = common::retrieve(&fake, "sub_fakeGone").await;
+    assert_eq!(got.status, stripe::SubscriptionStatus::Canceled);
+    assert_eq!(got.current_period_end, end);
+    assert!(types_of(&h, "invoice.paid").is_empty());
+}
+
+#[tokio::test]
+async fn a_delayed_update_event_carries_the_renewed_period() {
+    let rx = common::webhook_receiver().await;
+    let fake = common::spawn_fake(&[
+        ("MM_FAKESTRIPE_WEBHOOK_URL", &rx.url),
+        ("MM_FAKESTRIPE_WEBHOOK_DELAY_MS", "2500"),
+        ("MM_FAKESTRIPE_RENEW_INTERVAL_MS", "100"),
+    ])
+    .await;
+    let end = common::unix_now() + 1;
+    let r = common::seed(
+        &fake,
+        json!({"id":"sub_fakeLate","customer":"cus_fakeL","price":"price_tierA",
+            "status":"active","current_period_end":end,"renew":true}),
+    )
+    .await;
+    assert_eq!(r.status(), 201);
+    let r = reqwest::Client::new()
+        .post(format!("{}/v1/subscriptions/sub_fakeLate", fake.base))
+        .form(&[("metadata[note]", "x")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+
+    // renewal event (~1s) and the delayed update event (2.5s)
+    let deadline = std::time::Instant::now() + Duration::from_secs(6);
+    loop {
+        let n = rx
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.type_ == stripe::EventType::CustomerSubscriptionUpdated)
+            .count();
+        if n >= 2 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "events not seen");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for e in rx.events.lock().unwrap().iter() {
+        if let stripe::EventObject::Subscription(s) = &e.data.object {
+            assert_eq!(s.current_period_end, end + PERIOD);
+        }
+    }
+}

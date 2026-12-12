@@ -49,14 +49,24 @@ or the REST API ([events.md](events.md)).
 
 ### The token
 
-An MM session token is exchanged from a Matrix OpenID token:
+An MM session token is exchanged from a Matrix OpenID token, which the
+viewer's own homeserver issues
+(`POST /_matrix/client/v3/user/{userId}/openid/request_token` there):
 
 ```text
-POST {server}/_mm/widget/v1/session   {"openid_access_token": "<from the user's homeserver>"}
+POST {server}/_mm/widget/v1/session   {"openid_access_token": "<access_token of the OpenID token>"}
 → 200 {"mm_token": "...", "user_id": "@viewer:example.org", "expires_in": 900}
 ```
 
 (`crates/mm-api/src/widget.rs`; this route is not yet in the OpenAPI YAML.)
+It checks the OpenID token against the MatrixMedia server's own homeserver
+only, so it serves only accounts on that homeserver. For an account on
+another homeserver, use `POST {server}/_mm/client/v1/auth/token` with
+`{"openid_token": <the whole OpenID token object>}` (in the OpenAPI YAML,
+and the route `<mm-stream>` itself uses). It returns the same kind of token
+plus a `refresh_token`, and accepts another homeserver only when the server
+federates with it.
+
 The token is that viewer's identity and lasts 900 s. Mint it per viewer;
 never put one user's token into a page other people load.
 
@@ -68,7 +78,9 @@ Feature-detect, never sniff the user agent:
 - `RTCRtpReceiver.getCapabilities('video')` tells you whether the browser
   decodes H.264 and VP8;
 - `plugin-capabilities` ([keys.md](keys.md#capabilities)) tells you what the
-  server offers, once shipped.
+  server offers. It is available from the server release that contains
+  migration V080 (on `development` now, not yet in a tagged release); an
+  older server answers `404`.
 
 `@matrixmedia/client` and `@matrixmedia/react` are libraries for consuming
 MatrixMedia. They have no extension points and load no third-party code; they

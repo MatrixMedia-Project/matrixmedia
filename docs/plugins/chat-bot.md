@@ -38,14 +38,16 @@ starts (the example below does).
 | Post messages and notices | the room's `events_default`, usually 0 |
 | Send state events, redact others' messages, kick | the room's `state_default` or the matching level, usually 50 (`/op @livebot:example.org 50` in Element) |
 
-Ask for the lowest level that works. Never ask for 100. Where its bot has
-the power to, MatrixMedia pins its own event types at level 100, so other
-members cannot forge them; check the sender anyway (step 5).
+Ask for the lowest level that works. Never ask for 100. A MatrixMedia
+server can pin its own event types at level 100 where its bot has the power
+to (setting `matrix.pin_event_power_levels`), but that is off by default, so
+in most rooms moderators can send them too: check the sender (step 5).
 
 ## 4. Pick your own command prefix
 
-`!mm` belongs to MatrixMedia's own bot (`@mmbot:<server>`). Your bot must use
-its own prefix, for example `!live` or `!quiz`, must not answer `!mm`
+`!mm` belongs to MatrixMedia's own bot (by default `@mmbot` on the
+MatrixMedia server's homeserver, which need not be your bot's). Your bot must
+use its own prefix, for example `!live` or `!quiz`, must not answer `!mm`
 commands, and should post `m.notice` messages (other bots ignore notices,
 which prevents bot loops).
 
@@ -57,9 +59,14 @@ MatrixMedia server's bot.
 - `"status": "active"`: a broadcast is live; `stream_id`, `title`,
   `host_user_id` and `updated_at_ms` describe it.
 - `"status": "ended"` (or `{}` from older servers): nothing is live.
-- Accept the marker only from MatrixMedia's bot. The room's
-  `dev.matrixmedia.room_config` state event names it in
-  `event_namespaces.bot_user_id`.
+- Accept the marker only from MatrixMedia's bot. If you know its user id,
+  configure it (`MM_BOT_USER_ID` in the example below). Otherwise read it
+  from `event_namespaces.bot_user_id` in the room's
+  `dev.matrixmedia.room_config` state event, but only when that event's
+  sender is a room admin: power level at least what changing
+  `m.room.power_levels` needs (usually 100). MatrixMedia's bot has that
+  level in rooms where it was added normally. Until you know a trusted bot
+  id, announce nothing.
 - Ignore fields you do not know. A marker can be stale (the server does not
   refresh it while a stream runs): if `updated_at_ms` is old and it matters,
   ask the server with
@@ -71,7 +78,8 @@ migrates from older names, it may write some events under legacy names as
 well, or for now only under them. The stream marker is written under both,
 so a bot that reads `dev.matrixmedia.stream` works today. Donations, on a
 server that still runs its legacy event contract (the default), are written
-under the legacy name only; see
+under the legacy name `com.matrixmedia.donation` only, so a bot that reads
+donations accepts both names; see
 [`contracts/events/README.md`](../../contracts/events/README.md) before you
 build on donation events.
 
@@ -101,6 +109,7 @@ export MATRIX_HOMESERVER="https://matrix.example.org"
 printf 'Bot access token: '; stty -echo; read -r MATRIX_TOKEN; stty echo; echo
 export MATRIX_TOKEN
 export ROOM_ID='!AbCdEf123:example.org'
+export MM_BOT_USER_ID='@mmbot:example.org'   # optional: MatrixMedia's bot
 python3 live_bot.py
 ```
 
@@ -120,6 +129,9 @@ Environment:
   MATRIX_TOKEN       the bot account's access token (never printed)
   ROOM_ID            room to watch, e.g. !AbCdEf123:example.org
   BOT_PREFIX         command prefix (default !live). Never !mm: it is reserved.
+  MM_BOT_USER_ID     optional: MatrixMedia's bot, e.g. @mmbot:example.org. If
+                     unset, the bot named in the room marker, when a room
+                     admin sent that marker.
 """
 import json
 import os
@@ -132,6 +144,7 @@ import uuid
 
 STREAM = "dev.matrixmedia.stream"
 ROOM_CONFIG = "dev.matrixmedia.room_config"
+POWER_LEVELS = "m.room.power_levels"
 
 
 class Fatal(Exception):
@@ -151,6 +164,7 @@ def config():
     token = os.environ.get("MATRIX_TOKEN", "").strip()
     room = os.environ.get("ROOM_ID", "").strip()
     prefix = os.environ.get("BOT_PREFIX", "!live").strip()
+    mm_bot = os.environ.get("MM_BOT_USER_ID", "").strip()
     problems = []
     parts = urllib.parse.urlsplit(hs)
     local = parts.hostname in ("localhost", "127.0.0.1", "::1")
@@ -162,9 +176,11 @@ def config():
         problems.append("ROOM_ID must be a room ID like !AbCdEf123:example.org")
     if not prefix.startswith("!") or prefix == "!mm" or " " in prefix:
         problems.append("BOT_PREFIX must be one word starting with ! and must not be !mm")
+    if mm_bot and not (mm_bot.startswith("@") and ":" in mm_bot):
+        problems.append("MM_BOT_USER_ID must be a user ID like @mmbot:example.org")
     if problems:
         raise Fatal("; ".join(problems))
-    return hs, token, room, prefix
+    return hs, token, room, prefix, mm_bot or None
 
 
 def call(hs, token, method, path, body=None, timeout=60):
@@ -201,15 +217,44 @@ def q(s):
     return urllib.parse.quote(s, safe="")
 
 
+def level(value, default):
+    """A power level from m.room.power_levels; anything but an integer is the default."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else default
+
+
 class Bot:
-    def __init__(self, hs, token, room, prefix):
+    def __init__(self, hs, token, room, prefix, mm_bot):
         self.hs, self.token, self.room, self.prefix = hs, token, room, prefix
         self.me = call(hs, token, "GET", "/_matrix/client/v3/account/whoami")["user_id"]
-        # MatrixMedia's own bot writes the stream marker. The room marker names
-        # it; until we see that, assume the default @mmbot on our server.
-        self.trusted = "@mmbot:" + self.me.split(":", 1)[1]
+        # MatrixMedia's own bot writes the stream marker. Its user id comes from
+        # MM_BOT_USER_ID or from a room marker sent by a room admin, and it need
+        # not be on this bot's homeserver. Until one is known, trust nobody.
+        self.mm_bot = mm_bot
+        self.power = None   # content of m.room.power_levels
+        self.marker = None  # (sender, bot_user_id) of dev.matrixmedia.room_config
         self.live = None  # the current active marker's content, or None
         self.warned_e2ee = False
+        self.warned_untrusted = False
+
+    def power_of(self, user):
+        users = (self.power or {}).get("users")
+        default = level((self.power or {}).get("users_default"), 0)
+        return level(users.get(user), default) if isinstance(users, dict) else default
+
+    def trusted(self):
+        """The only sender whose stream marker counts, or None."""
+        if self.mm_bot:
+            return self.mm_bot
+        if self.marker is None or self.power is None:
+            return None
+        sender, bot_id = self.marker
+        # Moderators can send a room marker too unless the server pins its event
+        # types, so believe one only from a room admin: at least the level that
+        # changing the power levels needs.
+        events = self.power.get("events")
+        admin = level(events.get(POWER_LEVELS) if isinstance(events, dict) else None,
+                      level(self.power.get("state_default"), 50))
+        return bot_id if self.power_of(sender) >= admin else None
 
     def say(self, text):
         path = "/_matrix/client/v3/rooms/%s/send/m.room.message/%s" % (q(self.room), uuid.uuid4().hex)
@@ -217,11 +262,21 @@ class Bot:
 
     def on_event(self, ev, announce):
         etype, content = ev.get("type"), ev.get("content") or {}
-        if etype == ROOM_CONFIG and ev.get("state_key") == "":
-            bot_id = (content.get("event_namespaces") or {}).get("bot_user_id")
-            if isinstance(bot_id, str) and bot_id.startswith("@"):
-                self.trusted = bot_id
-        elif etype == STREAM and ev.get("state_key") == "" and ev.get("sender") == self.trusted:
+        if etype == POWER_LEVELS and ev.get("state_key") == "":
+            self.power = content
+        elif etype == ROOM_CONFIG and ev.get("state_key") == "":
+            ns = content.get("event_namespaces")
+            bot_id = ns.get("bot_user_id") if isinstance(ns, dict) else None
+            ok = isinstance(bot_id, str) and bot_id.startswith("@")
+            self.marker = (ev.get("sender"), bot_id) if ok else None
+        elif etype == STREAM and ev.get("state_key") == "":
+            if ev.get("sender") != self.trusted():
+                if not self.warned_untrusted:
+                    self.warned_untrusted = True
+                    print("ignoring a stream marker from %s: not a trusted MatrixMedia bot "
+                          "(set MM_BOT_USER_ID, or have a room admin's room marker name it)"
+                          % ev.get("sender"), file=sys.stderr)
+                return
             if content.get("status") == "active":
                 was_live = self.live is not None
                 self.live = content
@@ -271,7 +326,9 @@ class Bot:
             backoff = 1.0
             room = resp.get("rooms", {}).get("join", {}).get(self.room, {})
             events = room.get("state", {}).get("events", []) + room.get("timeline", {}).get("events", [])
-            events.sort(key=lambda ev: ev.get("type") != ROOM_CONFIG)  # learn the trusted sender first
+            # Learn who to trust first: power levels, then the room marker.
+            order = {POWER_LEVELS: 0, ROOM_CONFIG: 1}
+            events.sort(key=lambda ev: order.get(ev.get("type"), 2))
             for ev in events:
                 try:
                     # The first sync replays history: learn the state, announce nothing.
@@ -305,8 +362,9 @@ response).
 ## Checklist
 
 - Own prefix, never `!mm`; post `m.notice`.
-- Trust `dev.matrixmedia.stream` only from the bot named in
-  `dev.matrixmedia.room_config`.
+- Trust `dev.matrixmedia.stream` only from MatrixMedia's bot: the one you
+  configured, or the one named in a `dev.matrixmedia.room_config` that a
+  room admin sent. Never assume it is on your bot's homeserver.
 - Ignore unknown fields; treat `{}` as ended.
 - Lowest power level that works.
 - Say so in encrypted rooms; never fail silently.

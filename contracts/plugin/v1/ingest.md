@@ -69,7 +69,9 @@ ETag: "{session}"
 
 `Location` is a path from the switch's own root (`/whip/{session}`). The
 session URL is **`{switch}` + `Location`**, where `{switch}` is the base URL
-the client posted to, prefix included.
+the client posted to, prefix included. With the endpoint `{switch}/whip`,
+that is the same URL as the WHIP endpoint + `/` + `{session}`, which is how
+the example gateway builds it.
 
 Known issue in v1.0: mm-switch does not know about the proxy prefix. A client
 that resolves `Location` per RFC 3986 against the origin
@@ -113,8 +115,8 @@ applies:
 | 1 | `503` | WHIP disabled (`MM_WHIP_ENABLED=false`) | `whip ingest disabled` |
 | 2 | `401` | No key | `missing stream key` |
 | 3 | `401` | Key not accepted: unknown, malformed, rotated away, revoked; for labelled keys also expired or without `ingest.publish`; and a key with no default room | `unknown stream key` |
-| 3 | `403` | Creator suspended, or a new broadcast may not start in the key's default room (the creator has not joined it, or membership could not be checked) | `stream key not accepted` |
-| 3 | `502` | The switch could not resolve the key: mm-core unreachable, internal auth failure, or an mm-core error while ensuring the broadcast | `key resolution failed` |
+| 3 | `403` | Creator suspended, or a new broadcast may not start in the key's default room (the creator has not joined it, membership could not be checked, or the room's stream-host allow-list does not include the creator) | `stream key not accepted` |
+| 3 | `502` | The switch could not resolve the key: mm-core unreachable, internal auth failure, or an mm-core error while ensuring the broadcast. That includes **another user's broadcast already live in the key's default room** (mm-core allows one live broadcast per room) | `key resolution failed` |
 | 4 | `415` | `Content-Type` does not start with `application/sdp` | `Content-Type must be application/sdp` |
 | 5 | `400` | Empty body, no `v=0`, or an offer the WebRTC stack rejects | `invalid SDP offer` |
 | 6 | `500` | Internal error creating the PeerConnection or the answer | `internal error` |
@@ -129,6 +131,9 @@ Consequences of the order:
   "revoked" from "never existed", by design.
 - A key with no default room fails as `401`, not with its own error. Set the
   default room before you hand out the key.
+- `409` and `502` are different conflicts. `409` (step 7) means this
+  broadcast already has a publisher. Another user live in the same room is
+  refused while the broadcast is being ensured (step 3), so it is a `502`.
 
 ### Side effect of a resolved key
 
@@ -175,8 +180,9 @@ the keyframe interval at 2 s and B-frames at 0.
 A client must run full ICE: it tries every candidate in the answer, not
 only the first. A switch behind NAT with more than one network interface
 advertises several host candidates under one public address, and only one of
-them may be reachable. ffmpeg's own WHIP muxer (8.x) tries only the first
-candidate, so it can fail against such a switch even with a valid key.
+them may be reachable. ffmpeg's own WHIP muxer (tested with 8.1) tries only
+the first candidate, so it can fail against such a switch even with a valid
+key.
 
 To publish from ffmpeg, let ffmpeg encode to RTP and let a full-ICE client
 do WHIP. The forkable example `examples/plugin-whip-gateway/` does exactly
@@ -211,10 +217,21 @@ never authenticates there, and a plugin that calls them is broken.
 
 ## Operator metrics
 
-`mm_switch_whip_requests_total{result}` (`accepted`, `unknown_key`,
-`revoked_key`, `conflict`, `bad_sdp`, `resolver_error`, `disabled`) and the
-`mm_switch_whip_sessions` gauge. No key, hash, creator or stream appears in a
-label. `revoked_key` counts every `403`, including suspensions.
+`mm_switch_whip_requests_total{result}` and the `mm_switch_whip_sessions`
+gauge. No key, hash, creator or stream appears in a label. Each `result`
+counts these answers:
+
+| `result` | Answers |
+| --- | --- |
+| `accepted` | `201` |
+| `unknown_key` | Every `401`: no key, and every key mm-core does not accept, **revoked keys included** |
+| `revoked_key` | Every `403`: a suspended creator or a room refusal. Despite its name, it never counts a revoked key |
+| `resolver_error` | Every `502` |
+| `bad_sdp` | `415` and `400` |
+| `conflict` | `409` |
+| `disabled` | `503` |
+
+A `500` is not counted.
 
 ## Where this page follows the code over earlier design prose
 
@@ -223,5 +240,5 @@ label. `revoked_key` counts every `403`, including suspensions.
   suspended creator or a room-membership refusal.
 - `415` and `400` are checked after the key, not before.
 - Error bodies are `text/plain`, not `application/json`.
-- `Location` is relative to the switch's root and ignores proxy prefixes (see
-  [Session URL](#session-url)).
+- `Location` is relative to the switch's root and, as a known issue in v1.0,
+  leaves out proxy prefixes (see [Session URL](#session-url)).

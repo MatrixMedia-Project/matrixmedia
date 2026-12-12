@@ -105,10 +105,10 @@ into every room the bot is in. The server never reads it back and it grants
 nothing. A client uses `mm_server_url` only if it is the server the user is
 signed in to, or the federation trust check for `mm_matrix_server` passes.
 
-When the marker is written, the server also requires power level 100 for its
+When the marker is written and the setting `matrix.pin_event_power_levels`
+is on (it is off by default), the server also requires power level 100 for its
 current-name `stream`, `stream.e2ee_key` and `room_config` types in the room's
-`m.room.power_levels` (setting `matrix.pin_event_power_levels`, on by
-default), where its bot has the power to do so.
+`m.room.power_levels`, where its bot has the power to do so.
 
 ## The `event_namespaces` announcement
 

@@ -5,8 +5,10 @@ program. You mint a labelled key, then publish over WHIP: first with OBS, then
 with the example bridge in
 [`examples/plugin-whip-gateway/`](../../examples/plugin-whip-gateway/README.md).
 
-Requires a MatrixMedia server with plugin contract v1.0. The normative rules
-are in [`contracts/plugin/v1/ingest.md`](../../contracts/plugin/v1/ingest.md)
+Requires a MatrixMedia server with plugin contract v1.0: the server release
+that contains migration V080 (on `development` now, not yet in a tagged
+release). The normative rules are in
+[`contracts/plugin/v1/ingest.md`](../../contracts/plugin/v1/ingest.md)
 and [`contracts/plugin/v1/keys.md`](../../contracts/plugin/v1/keys.md); this
 guide only shows how to use them.
 
@@ -213,8 +215,10 @@ is blocked (a firewall or VPN). WebRTC media needs UDP.
   should not store it in plain text either.
 - Never call `/_mm/internal/*`. Those routes are between MatrixMedia's own
   services and are not part of the plugin contract.
-- End a broadcast with `DELETE` on the session URL from `Location`. Treat
-  `404` as already ended.
+- End a broadcast with `DELETE` on the session URL:
+  `$MM_SERVER/_mm/switch` + `Location`, which is the WHIP endpoint + `/` +
+  the session id ([ingest.md](../../contracts/plugin/v1/ingest.md#session-url)).
+  Treat `404` as already ended.
 
 Next: [contract reference](contract-reference.md) ·
 [versioning](versioning.md) · [all plugin docs for AI assistants](llms.txt)

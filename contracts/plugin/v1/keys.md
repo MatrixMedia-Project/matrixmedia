@@ -4,8 +4,8 @@ Part of `plugin-contract v1.0` ([README](README.md)). Normative sources:
 `crates/mm-db/migrations/V061__ingest_keys.sql`,
 `crates/mm-db/src/ingest_db.rs`, the ingest-key handlers in
 `crates/mm-api/src/creator.rs`, the `/creator/me/ingest-key*` paths in
-`contracts/api/mm_api_v1.yaml`; for labelled keys, once shipped, migration
-V080 (`mm_creator_keys`), `crates/mm-db/src/creator_keys.rs` and the
+`contracts/api/mm_api_v1.yaml`; for labelled keys, migration V080
+(`mm_creator_keys`), `crates/mm-db/src/creator_keys.rs` and the
 `/creator/me/keys*` paths in the same YAML.
 
 A plugin authenticates with a key the creator gives it, never with the
@@ -17,7 +17,7 @@ expires.
 
 | | Primary stream key | Labelled key |
 | --- | --- | --- |
-| Status | **Live** (V061) | **Ships with the mm-core release that contains migration V080** |
+| Status | **Live** (V061) | **Available** from the server release that contains migration V080 (on `development` now, not yet in a tagged release) |
 | Per creator | At most one | Up to 25 active |
 | Shape | `mm_live_` + 64 lowercase hex | `mm_live_` + 64 lowercase hex when it carries `ingest.publish`, otherwise `mm_key_` + 64 lowercase hex |
 | Grants | WHIP publish into its default room | Its scopes ([Scopes](#scopes)) |
@@ -71,14 +71,16 @@ A `default_room_id` must be a Matrix room id the creator has joined:
 otherwise `400 MM_INVALID_REQUEST` (not a room id) or `401 MM_FORBIDDEN`
 (not joined). A key with no default room cannot publish (`401` at the edge).
 
-The primary key's routes, answers and resolve behaviour do not change when
-labelled keys ship. The server checks the primary key first.
+The primary key's routes, answers and resolve behaviour are the same on a
+server with labelled keys. The server checks the primary key first.
 
-## Labelled keys (ships with the mm-core release containing V080)
+## Labelled keys
 
-Until that release runs on a server, none of the routes in this section
-exist there. When this section and `contracts/api/mm_api_v1.yaml` disagree,
-the YAML wins.
+Available from the server release that contains migration V080: on the
+`development` branch now, not yet in a tagged release. A server without it
+answers `404` on every route in this section, `plugin-capabilities`
+included. When this section and `contracts/api/mm_api_v1.yaml` disagree, the
+YAML wins.
 
 ### Scopes
 

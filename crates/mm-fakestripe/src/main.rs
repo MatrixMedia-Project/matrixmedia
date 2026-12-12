@@ -126,7 +126,7 @@ async fn main() {
         .route("/v1/checkout/sessions", post(create_checkout_session))
         .route(
             "/v1/subscriptions/{id}",
-            get(subscriptions::retrieve_subscription),
+            get(subscriptions::retrieve_subscription).post(subscriptions::update_subscription),
         )
         .route(
             "/_mm/seed_subscription",

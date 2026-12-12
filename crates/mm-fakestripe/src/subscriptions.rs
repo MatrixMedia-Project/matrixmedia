@@ -11,7 +11,7 @@ use crate::{
 use axum::{
     Json,
     body::Bytes,
-    extract::{Path, State},
+    extract::{Form, Path, State},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -198,6 +198,130 @@ pub async fn seed_subscription(State(state): State<Arc<AppState>>, body: Bytes) 
             "invalid_request_error",
             Some("resource_already_exists"),
             format!("Subscription already exists: '{id}'"),
+            Some("id"),
+        ),
+        Err(e) => state_write_failed(e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// POST /v1/subscriptions/{id}
+// ---------------------------------------------------------------------------
+
+const PRORATION_BEHAVIORS: [&str; 3] = ["create_prorations", "none", "always_invoice"];
+
+/// The only updates the fake implements; everything else is rejected so a
+/// caller never believes an unsupported change took effect.
+#[derive(Default)]
+struct UpdateParams {
+    cancel_at_period_end: Option<bool>,
+    item_id: Option<String>,
+    price: Option<String>,
+    metadata: BTreeMap<String, String>,
+}
+
+fn parse_update(form: Vec<(String, String)>) -> Result<UpdateParams, Response> {
+    let mut p = UpdateParams::default();
+    for (key, value) in form {
+        match key.as_str() {
+            "cancel_at_period_end" => {
+                p.cancel_at_period_end = Some(match value.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => {
+                        return Err(invalid(
+                            format!("Invalid boolean: {value}"),
+                            Some("cancel_at_period_end"),
+                        ));
+                    }
+                });
+            }
+            "proration_behavior" => {
+                if !PRORATION_BEHAVIORS.contains(&value.as_str()) {
+                    return Err(invalid(
+                        format!("Invalid proration_behavior: {value}"),
+                        Some("proration_behavior"),
+                    ));
+                }
+            }
+            "items[0][id]" => p.item_id = Some(value),
+            "items[0][price]" => p.price = Some(value),
+            k if k.starts_with("metadata[") && k.ends_with(']') && k.len() > "metadata[]".len() => {
+                p.metadata
+                    .insert(k["metadata[".len()..k.len() - 1].to_string(), value);
+            }
+            _ => {
+                return Err(stripe_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    Some("parameter_unknown"),
+                    format!("Received unknown parameter: {key}"),
+                    Some(&key),
+                ));
+            }
+        }
+    }
+    Ok(p)
+}
+
+pub async fn update_subscription(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Form(form): Form<Vec<(String, String)>>,
+) -> Response {
+    let p = match parse_update(form) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    // Validate, apply and detect a change under one lock hold.
+    let res = state.store.lock().unwrap().update(&id, |sub| {
+        if sub.status == FakeStatus::Canceled {
+            return Err(invalid(
+                format!("A canceled subscription can only update its metadata: '{id}'"),
+                None,
+            ));
+        }
+        if let Some(item) = &p.item_id
+            && *item != sub.item_id
+        {
+            return Err(stripe_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                Some("resource_missing"),
+                format!("No such subscription_item: '{item}'"),
+                Some("items[0][id]"),
+            ));
+        }
+        let before = sub.clone();
+        if let Some(c) = p.cancel_at_period_end {
+            sub.cancel_at_period_end = c;
+        }
+        if let Some(price) = &p.price {
+            sub.price_id = price.clone();
+        }
+        sub.metadata.extend(p.metadata.clone());
+        Ok((*sub != before, sub.clone()))
+    });
+    match res {
+        Ok(Some(Ok((changed, sub)))) => {
+            if changed {
+                let state2 = state.clone();
+                let event =
+                    crate::build_event("customer.subscription.updated", subscription_json(&sub));
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(state2.webhook_delay_ms))
+                        .await;
+                    crate::send_in_order(&state2, &[event]).await;
+                });
+            }
+            (StatusCode::OK, Json(subscription_json(&sub))).into_response()
+        }
+        Ok(Some(Err(resp))) => resp,
+        Ok(None) => stripe_error(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            Some("resource_missing"),
+            format!("No such subscription: '{id}'"),
             Some("id"),
         ),
         Err(e) => state_write_failed(e),

@@ -224,3 +224,209 @@ async fn subscription_checkout_stores_and_announces_in_mm_core_order() {
     assert_eq!(body["error"]["code"], "parameter_missing");
     assert_eq!(body["error"]["param"], "line_items[0][price]");
 }
+
+async fn next_event(rx: &common::Receiver, n: usize) -> stripe::Event {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while rx.events.lock().unwrap().len() < n && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    rx.events
+        .lock()
+        .unwrap()
+        .get(n - 1)
+        .cloned()
+        .expect("webhook event did not arrive")
+}
+
+fn updated_sub(ev: &stripe::Event) -> &stripe::Subscription {
+    assert_eq!(ev.type_, stripe::EventType::CustomerSubscriptionUpdated);
+    let stripe::EventObject::Subscription(s) = &ev.data.object else {
+        panic!("not a subscription event")
+    };
+    s
+}
+
+#[tokio::test]
+async fn update_paths_mm_core_uses() {
+    let rx = common::webhook_receiver().await;
+    let fake = common::spawn_fake(&[("MM_FAKESTRIPE_WEBHOOK_URL", &rx.url)]).await;
+    let r = common::seed(
+        &fake,
+        json!({"id":"sub_fakeU","customer":"cus_fakeU","price":"price_tierA",
+            "status":"active","current_period_end":1_900_000_000}),
+    )
+    .await;
+    assert_eq!(r.status(), 201);
+    let url = format!("{}/v1/subscriptions/sub_fakeU", fake.base);
+
+    // (a) raw form: pending cancel
+    let r = reqwest::Client::new()
+        .post(&url)
+        .form(&[("cancel_at_period_end", "true")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let ev = next_event(&rx, 1).await;
+    assert!(updated_sub(&ev).cancel_at_period_end);
+
+    // (b) resume, built like mm-core
+    let mut p = stripe::UpdateSubscription::default();
+    p.cancel_at_period_end = Some(false);
+    let s = stripe::Subscription::update(&fake.client, &"sub_fakeU".parse().unwrap(), p)
+        .await
+        .unwrap();
+    assert!(!s.cancel_at_period_end);
+    let ev = next_event(&rx, 2).await;
+    assert!(!updated_sub(&ev).cancel_at_period_end);
+
+    // (c) tier swap, built like mm-core
+    let item = common::retrieve(&fake, "sub_fakeU").await.items.data[0]
+        .id
+        .clone();
+    let mut p = stripe::UpdateSubscription::default();
+    p.items = Some(vec![stripe::UpdateSubscriptionItems {
+        id: Some(item.to_string()),
+        price: Some("price_tierB".into()),
+        ..Default::default()
+    }]);
+    p.proration_behavior = Some(serde_json::from_value(json!("create_prorations")).unwrap());
+    let s = stripe::Subscription::update(&fake.client, &"sub_fakeU".parse().unwrap(), p)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.items.data[0].price.as_ref().unwrap().id.as_str(),
+        "price_tierB"
+    );
+    assert_eq!(s.items.data[0].id, item);
+    let ev = next_event(&rx, 3).await;
+    let upd = updated_sub(&ev);
+    assert_eq!(
+        upd.items.data[0].price.as_ref().unwrap().id.as_str(),
+        "price_tierB"
+    );
+    let got = common::retrieve(&fake, "sub_fakeU").await;
+    assert_eq!(
+        got.items.data[0].price.as_ref().unwrap().id.as_str(),
+        "price_tierB"
+    );
+}
+
+#[tokio::test]
+async fn update_rejects_what_the_fake_does_not_implement() {
+    let rx = common::webhook_receiver().await;
+    let fake = common::spawn_fake(&[("MM_FAKESTRIPE_WEBHOOK_URL", &rx.url)]).await;
+    common::seed(
+        &fake,
+        json!({"id":"sub_fakeU","customer":"cus_fakeU","price":"price_tierA",
+            "status":"active","current_period_end":1_900_000_000}),
+    )
+    .await;
+    let url = format!("{}/v1/subscriptions/sub_fakeU", fake.base);
+    let http = reqwest::Client::new();
+
+    let r = http
+        .post(&url)
+        .form(&[("pause_collection[behavior]", "void")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "parameter_unknown");
+    assert_eq!(body["error"]["param"], "pause_collection[behavior]");
+    assert_eq!(
+        body["error"]["message"],
+        "Received unknown parameter: pause_collection[behavior]"
+    );
+    let got = common::retrieve(&fake, "sub_fakeU").await;
+    assert!(!got.cancel_at_period_end);
+
+    // an unknown key next to a valid one changes nothing
+    let r = http
+        .post(&url)
+        .form(&[("cancel_at_period_end", "true"), ("trial_end", "now")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    assert!(
+        !common::retrieve(&fake, "sub_fakeU")
+            .await
+            .cancel_at_period_end
+    );
+
+    // bad boolean
+    let r = http
+        .post(&url)
+        .form(&[("cancel_at_period_end", "maybe")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+
+    // wrong item id, through async-stripe
+    let mut p = stripe::UpdateSubscription::default();
+    p.items = Some(vec![stripe::UpdateSubscriptionItems {
+        id: Some("si_wrong".into()),
+        price: Some("price_tierB".into()),
+        ..Default::default()
+    }]);
+    match stripe::Subscription::update(&fake.client, &"sub_fakeU".parse().unwrap(), p).await {
+        Err(stripe::StripeError::Stripe(e)) => {
+            assert_eq!(e.http_status, 400);
+            assert_eq!(e.code, Some(stripe::ErrorCode::ResourceMissing));
+        }
+        other => panic!("expected a Stripe API error, got {other:?}"),
+    }
+    assert_eq!(
+        common::retrieve(&fake, "sub_fakeU").await.items.data[0]
+            .price
+            .as_ref()
+            .unwrap()
+            .id
+            .as_str(),
+        "price_tierA"
+    );
+
+    // unknown subscription
+    let mut p = stripe::UpdateSubscription::default();
+    p.cancel_at_period_end = Some(true);
+    match stripe::Subscription::update(&fake.client, &"sub_nope".parse().unwrap(), p).await {
+        Err(stripe::StripeError::Stripe(e)) => {
+            assert_eq!(e.http_status, 404);
+            assert_eq!(e.code, Some(stripe::ErrorCode::ResourceMissing));
+        }
+        other => panic!("expected a Stripe API error, got {other:?}"),
+    }
+
+    // a canceled subscription cannot be updated
+    common::seed(
+        &fake,
+        json!({"id":"sub_fakeDead","customer":"cus_fakeU","price":"price_tierA",
+            "status":"canceled","current_period_end":1_700_000_000,"canceled_at":1_690_000_000}),
+    )
+    .await;
+    let r = http
+        .post(format!("{}/v1/subscriptions/sub_fakeDead", fake.base))
+        .form(&[("cancel_at_period_end", "true")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+
+    // a no-op sends no webhook
+    let before = rx.attempts.load(Ordering::SeqCst);
+    let r = http
+        .post(&url)
+        .form(&[("cancel_at_period_end", "false")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(rx.attempts.load(Ordering::SeqCst), before);
+    assert_eq!(before, 0);
+}

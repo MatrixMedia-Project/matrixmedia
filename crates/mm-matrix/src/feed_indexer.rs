@@ -235,7 +235,7 @@ impl FeedIndexer {
     }
 
     /// Is `sender` allowed to send server-written feed events in `room_id`?
-    /// `None` when the room's power levels could not be read.
+    /// `None` when the room's power levels or its create event could not be read.
     async fn sender_authorised(&self, room_id: &str, sender: &str) -> Option<bool> {
         if sender == self.bot_user_id {
             return Some(true);

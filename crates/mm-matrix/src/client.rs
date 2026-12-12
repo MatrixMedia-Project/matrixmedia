@@ -76,12 +76,42 @@ pub struct PowerLevelsContent {
     pub users: std::collections::HashMap<String, i64>,
     #[serde(default, deserialize_with = "level_map")]
     pub events: std::collections::HashMap<String, i64>,
-    #[serde(default = "default_state_default")]
+    #[serde(
+        default = "default_state_default",
+        deserialize_with = "level_state_default"
+    )]
     pub state_default: i64,
-    #[serde(default = "default_events_default")]
+    #[serde(
+        default = "default_events_default",
+        deserialize_with = "level_events_default"
+    )]
     pub events_default: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "level_users_default")]
     pub users_default: i64,
+}
+
+/// One numeric level: an integer or an integer string (rooms before v10);
+/// anything else (float, null, junk) gives `default`.
+fn lenient_level<'de, D: serde::Deserializer<'de>>(d: D, default: i64) -> Result<i64, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(value
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+        })
+        .unwrap_or(default))
+}
+
+fn level_state_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+    lenient_level(d, default_state_default())
+}
+
+fn level_events_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+    lenient_level(d, default_events_default())
+}
+
+fn level_users_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+    lenient_level(d, 0)
 }
 
 /// A `users`/`events` map: integers, and integer strings as rooms before
@@ -1776,6 +1806,26 @@ mod tests {
         assert_eq!(pl.events.get("dev.matrixmedia.room_config"), Some(&100));
         assert!(levels(json!({"events": null})).events.is_empty());
         assert!(levels(json!({})).events.is_empty());
+    }
+
+    #[test]
+    fn default_levels_are_lenient_through_from_raw() {
+        let power = RoomPower::from_raw(
+            &json!({"state_default": "50", "events_default": 0.0, "users_default": null,
+                    "users": {"@a:x": "100"}}),
+            &json!({"sender": "@owner:x", "content": {"room_version": "6"}}),
+        )
+        .unwrap();
+        assert_eq!(power.levels.state_default, 50);
+        assert_eq!(power.levels.events_default, 0);
+        assert_eq!(power.levels.users_default, 0);
+        assert_eq!(power.level_of("@a:x"), 100);
+        let junk =
+            levels(json!({"state_default": "x", "events_default": " 25 ", "users_default": true}));
+        assert_eq!(
+            (junk.state_default, junk.events_default, junk.users_default),
+            (50, 25, 0)
+        );
     }
 
     #[test]

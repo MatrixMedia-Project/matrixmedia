@@ -27,9 +27,17 @@ fn create_event(sender: &str, version: &str) -> Value {
 /// Run `ensure_bot_in_room_cfg` against a stub that answers the given create
 /// event (`None` keeps the stub default) and power-levels content.
 async fn run(create: Option<Value>, power_levels: Value) -> std::sync::Arc<StubHomeserver> {
+    run_with_create_status(create, StatusCode::OK, power_levels).await
+}
+
+async fn run_with_create_status(
+    create: Option<Value>,
+    create_status: StatusCode,
+    power_levels: Value,
+) -> std::sync::Arc<StubHomeserver> {
     let (stub, url) = stub_homeserver::spawn().await;
     if let Some(c) = create {
-        stub.answer_get(&format!("{ROOM}/state/m.room.create/"), StatusCode::OK, c);
+        stub.answer_get(&format!("{ROOM}/state/m.room.create/"), create_status, c);
     }
     stub.answer_get(
         &format!("{ROOM}/state/m.room.power_levels"),
@@ -78,4 +86,15 @@ async fn before_v12_the_promotion_is_unchanged() {
     let puts = stub.state_puts("m.room.power_levels");
     assert_eq!(puts.len(), 1);
     assert_eq!(puts[0].body["users"], json!({ ALICE: 100, BOT: 100 }));
+}
+
+#[tokio::test]
+async fn an_unreadable_create_event_makes_no_promotion() {
+    let stub = run_with_create_status(
+        Some(json!({ "errcode": "M_UNKNOWN" })),
+        StatusCode::BAD_GATEWAY,
+        json!({ "users": {} }),
+    )
+    .await;
+    assert!(stub.state_puts("m.room.power_levels").is_empty());
 }

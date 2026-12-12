@@ -925,6 +925,16 @@ pub struct MonetizationConfig {
     #[serde(default = "default_platform_fee_pct")]
     pub platform_fee_pct: f64,
 
+    /// Public URL of the operator's creator terms. Linked from Creator Studio
+    /// and the payout-setup return page; no link when unset.
+    #[serde(default)]
+    pub creator_terms_url: Option<String>,
+
+    /// Public URL of the operator's subscriber terms. Linked from Creator
+    /// Studio and the subscription checkout return pages; no link when unset.
+    #[serde(default)]
+    pub subscriber_terms_url: Option<String>,
+
     /// PostgreSQL connection URL. **Set via `MM_POSTGRES_URL` env var.**
     #[serde(default, skip_serializing)]
     pub postgres_url: String,
@@ -988,7 +998,7 @@ pub struct MonetizationConfig {
 
 redacting_debug!(MonetizationConfig {
     enabled, donations_enabled, subscriptions_enabled, min_donation_cents, max_donation_cents,
-    platform_fee_pct, #[secret] postgres_url, #[secret] stripe_secret_key,
+    platform_fee_pct, creator_terms_url, subscriber_terms_url, #[secret] postgres_url, #[secret] stripe_secret_key,
     #[secret] stripe_publishable_key, #[secret] webhook_signing_secret, stripe_api_base,
     #[secret] redis_url, lnbits_enabled, lnbits_url, #[secret] lnbits_invoice_key,
     #[secret] lnbits_admin_key, demo_mode, mock_users,
@@ -1003,6 +1013,8 @@ impl Default for MonetizationConfig {
             min_donation_cents: 100,
             max_donation_cents: 10000,
             platform_fee_pct: 0.0,
+            creator_terms_url: None,
+            subscriber_terms_url: None,
             postgres_url: String::new(),
             stripe_secret_key: String::new(),
             stripe_publishable_key: String::new(),
@@ -1729,6 +1741,15 @@ impl Config {
         {
             info!("Config override: MM_MONETIZATION_PLATFORM_FEE_PCT");
             self.monetization.platform_fee_pct = n;
+        }
+        if let Ok(v) = std::env::var("MM_CREATOR_TERMS_URL") {
+            info!("Config override: MM_CREATOR_TERMS_URL");
+            self.monetization.creator_terms_url = if v.trim().is_empty() { None } else { Some(v) };
+        }
+        if let Ok(v) = std::env::var("MM_SUBSCRIBER_TERMS_URL") {
+            info!("Config override: MM_SUBSCRIBER_TERMS_URL");
+            self.monetization.subscriber_terms_url =
+                if v.trim().is_empty() { None } else { Some(v) };
         }
 
         // Redis cache URL (optional, works even when monetization is disabled).
@@ -3300,6 +3321,8 @@ max_bitrate = 1000000
             min_donation_cents: 100,
             max_donation_cents: 10000,
             platform_fee_pct: 0.10,
+            creator_terms_url: None,
+            subscriber_terms_url: None,
             postgres_url: "postgres://localhost/mm".into(),
             stripe_secret_key: "sk_test_xxx".into(),
             stripe_publishable_key: "pk_test_xxx".into(),

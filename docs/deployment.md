@@ -301,6 +301,8 @@ All configuration uses environment variables with the `MM_` prefix. Secrets supp
 | `MM_MONETIZATION_ENABLED` | `false` | No | Master toggle for all monetization features |
 | `MM_MONETIZATION_DONATIONS_ENABLED` | `false` | No | Enable donation/tip flow |
 | `MM_MONETIZATION_PLATFORM_FEE_PCT` | `0.0` | No | Optional platform fee on tips and subscriptions (0.0 = none, creators keep everything; 0.10 = 10%) |
+| `MM_CREATOR_TERMS_URL` | (none) | No | Public URL of your creator terms; linked from Creator Studio and the payout-setup return page, hidden when unset. Dashboard setting `monetization.creator_terms_url` (applies at once). |
+| `MM_SUBSCRIBER_TERMS_URL` | (none) | No | Public URL of your subscriber terms; linked from Creator Studio and the subscription checkout return pages, hidden when unset. Dashboard setting `monetization.subscriber_terms_url` (applies at once). |
 | `MM_POSTGRES_URL` | (none) | If monetization | PostgreSQL connection URL. Supports `_FROM_FILE`. |
 | `MM_POSTGRES_PASSWORD` | (none) | If monetization | PostgreSQL password (used by docker-compose) |
 | `MM_STRIPE_SECRET_KEY` | (none) | If monetization | Stripe secret API key. Supports `_FROM_FILE`. |

@@ -108,7 +108,7 @@ pub fn client_router(state: SharedState) -> Router {
         )
         // Unauthenticated pages Stripe sends the browser back to (Checkout,
         // Connect onboarding).
-        .merge(return_pages::router())
+        .merge(return_pages::router(state.config_handle.clone()))
         // Operator's terms links; public.
         .nest("/_mm/client/v1", legal::routes(state.config_handle.clone()))
         // Phase 7c: Discovery & Recommendations

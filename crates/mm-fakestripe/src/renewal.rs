@@ -3,6 +3,9 @@
 //! `subscriptions::cancel_stored`, the single cancel block).
 
 use crate::store::{FakeStatus, FakeSubscription, PERIOD_SECS};
+use crate::{AppState, build_event, send_signed_webhook, short_id, subscriptions, unix_now};
+use std::{sync::Arc, time::Duration};
+use tracing::{error, info, warn};
 
 #[derive(Debug, PartialEq)]
 pub enum Renewal {
@@ -41,6 +44,121 @@ pub fn renewal_due(sub: &FakeSubscription, now: i64) -> Option<Renewal> {
         current_period_start: start,
         current_period_end: end,
     })
+}
+
+/// Sweep for due subscriptions every `every`, for the life of the process.
+pub fn spawn_renewal_loop(state: Arc<AppState>, every: Duration) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            renew_due_once(&state, unix_now()).await;
+        }
+    });
+}
+
+/// One sweep. A change is committed only after mm-core answered the webhook
+/// with 2xx; otherwise the row is untouched and the next tick tries again.
+/// The store lock is never held across a send.
+async fn renew_due_once(state: &AppState, now: i64) {
+    let due: Vec<(FakeSubscription, Renewal)> = {
+        let store = state.store.lock().unwrap();
+        store
+            .all()
+            .filter_map(|s| renewal_due(s, now).map(|r| (s.clone(), r)))
+            .collect()
+    };
+    for (snapshot, renewal) in due {
+        match renewal {
+            Renewal::Renew {
+                current_period_start,
+                current_period_end,
+            } => {
+                renew_one(
+                    state,
+                    snapshot,
+                    current_period_start,
+                    current_period_end,
+                    now,
+                )
+                .await
+            }
+            Renewal::Cancel { ended_at } => end_one(state, snapshot, ended_at).await,
+        }
+    }
+}
+
+async fn renew_one(
+    state: &AppState,
+    snapshot: FakeSubscription,
+    new_start: i64,
+    new_end: i64,
+    now: i64,
+) {
+    let mut rolled = snapshot.clone();
+    rolled.status = FakeStatus::Active;
+    rolled.current_period_start = new_start;
+    rolled.current_period_end = new_end;
+    let event = build_event(
+        "customer.subscription.updated",
+        subscriptions::subscription_json(&rolled),
+    );
+    if let Err(e) = send_signed_webhook(state, &event).await {
+        warn!(id = %snapshot.id, error = %e, "renewal not delivered; will retry");
+        return;
+    }
+    let old_end = snapshot.current_period_end;
+    let committed = state.store.lock().unwrap().update(&snapshot.id, |sub| {
+        // Changed while the webhook was in flight (cancelled, or the period
+        // moved): leave it alone.
+        if sub.current_period_end != old_end
+            || !matches!(sub.status, FakeStatus::Active | FakeStatus::PastDue)
+        {
+            return None;
+        }
+        sub.status = FakeStatus::Active;
+        sub.current_period_start = new_start;
+        sub.current_period_end = new_end;
+        Some(sub.clone())
+    });
+    let sub = match committed {
+        Ok(Some(Some(sub))) => sub,
+        Ok(_) => return,
+        Err(e) => {
+            error!(id = %snapshot.id, error = %e, "renewal not saved; will retry");
+            return;
+        }
+    };
+    info!(id = %sub.id, new_end, "subscription renewed");
+    let invoice = build_event(
+        "invoice.paid",
+        subscriptions::invoice_json(&sub, &format!("in_fake{}", short_id()), now),
+    );
+    if let Err(e) = send_signed_webhook(state, &invoice).await {
+        error!(id = %sub.id, error = %e, "failed to send invoice.paid");
+    }
+}
+
+async fn end_one(state: &AppState, snapshot: FakeSubscription, ended_at: i64) {
+    let mut ended = snapshot.clone();
+    ended.status = FakeStatus::Canceled;
+    ended.cancel_at_period_end = false;
+    ended.canceled_at = Some(ended_at);
+    ended.ended_at = Some(ended_at);
+    let event = build_event(
+        "customer.subscription.deleted",
+        subscriptions::subscription_json(&ended),
+    );
+    if let Err(e) = send_signed_webhook(state, &event).await {
+        warn!(id = %snapshot.id, error = %e, "period-end cancel not delivered; will retry");
+        return;
+    }
+    match subscriptions::cancel_stored(state, &snapshot.id, ended_at) {
+        Ok(Some(_)) => info!(id = %snapshot.id, "subscription ended at period end"),
+        Ok(None) => {}
+        Err(e) => error!(id = %snapshot.id, error = %e, "period-end cancel not saved; will retry"),
+    }
 }
 
 #[cfg(test)]

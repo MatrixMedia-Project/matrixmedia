@@ -197,3 +197,10 @@ pub async fn spawn_expect_exit(env: &[(&str, &str)]) -> std::process::ExitStatus
     let _ = child.wait();
     panic!("mm-fakestripe neither exited nor served within 5s");
 }
+
+pub fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}

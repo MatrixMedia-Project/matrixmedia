@@ -22,6 +22,8 @@
 //!   MM_FAKESTRIPE_WEBHOOK_URL       e.g. "http://mm-core:6167/_mm/webhooks/stripe"
 //!   MM_FAKESTRIPE_WEBHOOK_SECRET    the same whsec_* mm-core is configured with
 //!   MM_FAKESTRIPE_WEBHOOK_DELAY_MS  default 500
+//!   MM_FAKESTRIPE_RENEW_INTERVAL_MS how often due subscriptions are renewed or
+//!                                   ended, default 60000
 //!   MM_FAKESTRIPE_STATE_FILE        optional path; subscriptions persist there and
 //!                                   survive restarts. A corrupt or unwritable file
 //!                                   stops startup. Unset = memory-only.
@@ -107,6 +109,14 @@ async fn main() {
         "fake state loaded"
     );
 
+    let renew_every = Duration::from_millis(
+        std::env::var("MM_FAKESTRIPE_RENEW_INTERVAL_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|ms| *ms > 0)
+            .unwrap_or(60_000),
+    );
+
     let state = AppState {
         webhook_url: webhook_url.clone(),
         webhook_secret,
@@ -117,6 +127,8 @@ async fn main() {
             .expect("reqwest client"),
         store: std::sync::Mutex::new(store),
     };
+    let state = Arc::new(state);
+    renewal::spawn_renewal_loop(state.clone(), renew_every);
 
     let app = Router::new()
         .route("/", get(root))
@@ -146,7 +158,7 @@ async fn main() {
         .route("/.well-known/lnurlp/{name}", get(fake_lnurl_metadata))
         .route("/_mm/fakeln/cb/{name}", get(fake_lnurl_callback))
         .fallback(errors::unrecognized_url)
-        .with_state(Arc::new(state));
+        .with_state(state.clone());
 
     let listener = tokio::net::TcpListener::bind(&listen)
         .await
@@ -613,10 +625,12 @@ async fn send_signed_webhook(
     let body = res.text().await.unwrap_or_default();
     if status.is_success() {
         info!(status = %status, "webhook delivered");
+        Ok(())
     } else {
-        warn!(status = %status, body = %body, "webhook delivery non-2xx");
+        // Callers that must know about delivery (the renewal sweeper) rely on
+        // this being an Err; the others log it as a failed send.
+        Err(format!("webhook delivery answered {status}: {body}").into())
     }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------

@@ -244,7 +244,10 @@ async fn a_change_during_the_send_declines_the_commit_and_the_next_tick_renews_f
     // exactly one committed renewal: one invoice, and the last updated event
     // carries the fresh row
     assert_eq!(types_of(&h, "invoice.paid").len(), 1);
+    // stale send, the POST's own event, then the fresh renewal; a commit of
+    // the stale row would leave only two and lose the note
     let updated = types_of(&h, "customer.subscription.updated");
+    assert_eq!(updated.len(), 3);
     let last = updated.last().unwrap();
     assert_eq!(last["data"]["object"]["current_period_end"], end + PERIOD);
     assert_eq!(last["data"]["object"]["metadata"]["note"], "changed");
@@ -327,5 +330,42 @@ async fn a_delayed_update_event_carries_the_renewed_period() {
         if let stripe::EventObject::Subscription(s) = &e.data.object {
             assert_eq!(s.current_period_end, end + PERIOD);
         }
+    }
+}
+
+#[tokio::test]
+async fn a_delayed_update_event_waits_for_a_renewal_in_flight() {
+    let (url, h) = held_receiver().await;
+    let fake = common::spawn_fake(&[
+        ("MM_FAKESTRIPE_WEBHOOK_URL", &url),
+        ("MM_FAKESTRIPE_WEBHOOK_DELAY_MS", "1500"),
+        ("MM_FAKESTRIPE_RENEW_INTERVAL_MS", "100"),
+    ])
+    .await;
+    let end = common::unix_now() + 1;
+    let r = common::seed(
+        &fake,
+        json!({"id":"sub_fakeOrder","customer":"cus_fakeO","price":"price_tierA",
+            "status":"active","current_period_end":end,"renew":true}),
+    )
+    .await;
+    assert_eq!(r.status(), 201);
+    let r = reqwest::Client::new()
+        .post(format!("{}/v1/subscriptions/sub_fakeOrder", fake.base))
+        .form(&[("metadata[note]", "x")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+
+    // the renewal send is held; the update task wakes at 1.5s and must wait
+    // for it rather than read the uncommitted row
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    assert_eq!(h.attempts.load(Ordering::SeqCst), 1);
+    h.hold.store(false, Ordering::SeqCst);
+
+    wait_for(|| async { types_of(&h, "customer.subscription.updated").len() >= 2 }).await;
+    for e in types_of(&h, "customer.subscription.updated") {
+        assert_eq!(e["data"]["object"]["current_period_end"], end + PERIOD);
     }
 }

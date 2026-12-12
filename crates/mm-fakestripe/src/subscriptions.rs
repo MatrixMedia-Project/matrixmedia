@@ -304,6 +304,7 @@ pub async fn update_subscription(
                 tokio::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(state2.webhook_delay_ms))
                         .await;
+                    let _order = state2.webhook_order.lock().await;
                     // Build from the row as it is now: a renewal may have
                     // moved the period since this request.
                     let current = state2.store.lock().unwrap().get(&id).cloned();

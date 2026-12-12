@@ -62,19 +62,26 @@ pub fn spawn_renewal_loop(state: Arc<AppState>, every: Duration) {
 /// with 2xx; otherwise the row is untouched and the next tick tries again.
 /// The store lock is never held across a send.
 async fn renew_due_once(state: &AppState, now: i64) {
-    let due: Vec<(FakeSubscription, Renewal)> = {
+    let due: Vec<String> = {
         let store = state.store.lock().unwrap();
         store
             .all()
-            .filter_map(|s| renewal_due(s, now).map(|r| (s.clone(), r)))
+            .filter(|s| renewal_due(s, now).is_some())
+            .map(|s| s.id.clone())
             .collect()
     };
-    for (snapshot, renewal) in due {
-        match renewal {
-            Renewal::Renew {
+    for id in due {
+        // Serialise with delayed update events, then decide from the row as it
+        // is now (it may have changed while waiting for the lock).
+        let _order = state.webhook_order.lock().await;
+        let Some(snapshot) = state.store.lock().unwrap().get(&id).cloned() else {
+            continue;
+        };
+        match renewal_due(&snapshot, now) {
+            Some(Renewal::Renew {
                 current_period_start,
                 current_period_end,
-            } => {
+            }) => {
                 renew_one(
                     state,
                     snapshot,
@@ -84,7 +91,8 @@ async fn renew_due_once(state: &AppState, now: i64) {
                 )
                 .await
             }
-            Renewal::Cancel { ended_at } => end_one(state, snapshot, ended_at).await,
+            Some(Renewal::Cancel { ended_at }) => end_one(state, snapshot, ended_at).await,
+            None => {}
         }
     }
 }

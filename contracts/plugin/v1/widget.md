@@ -11,12 +11,16 @@ element. Standalone overlays are not part of this pack.
 
 ## `<mm-stream>`
 
-The npm package `@matrixmedia/widget` (Apache-2.0) registers the custom
-element `<mm-stream>` when it is loaded, as a UMD script or an ES module
-import. The element renders the MatrixMedia widget inside its shadow root.
+The package `@matrixmedia/widget` (Apache-2.0, source in
+`web/packages/mm-widget/`) registers the custom element `<mm-stream>` when it
+is loaded, as a UMD script or an ES module import. The element renders the
+MatrixMedia widget inside its shadow root. The package is not published to
+npm yet: build it with `npm run build:lib` in that directory and serve
+`dist-lib/mm-stream.umd.js` (UMD) or `dist-lib/index.js` (ES module)
+yourself.
 
 ```html
-<script src="https://unpkg.com/@matrixmedia/widget"></script>
+<script src="/assets/mm-stream.umd.js"></script>
 
 <mm-stream
   room="!abc:matrix.example.com"

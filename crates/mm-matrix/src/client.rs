@@ -70,16 +70,38 @@ pub struct MessageRequest {
 }
 
 /// Power levels state event content (partial -- only the fields we need).
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct PowerLevelsContent {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "level_map")]
     pub users: std::collections::HashMap<String, i64>,
+    #[serde(default, deserialize_with = "level_map")]
+    pub events: std::collections::HashMap<String, i64>,
     #[serde(default = "default_state_default")]
     pub state_default: i64,
     #[serde(default = "default_events_default")]
     pub events_default: i64,
     #[serde(default)]
     pub users_default: i64,
+}
+
+/// A `users`/`events` map: integers, and integer strings as rooms before
+/// v10 allow; other entries are dropped.
+fn level_map<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<std::collections::HashMap<String, i64>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(d)?;
+    let Some(serde_json::Value::Object(map)) = value else {
+        return Ok(Default::default());
+    };
+    Ok(map
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let level = v
+                .as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))?;
+            Some((k, level))
+        })
+        .collect())
 }
 
 fn default_state_default() -> i64 {
@@ -97,7 +119,7 @@ fn default_events_default() -> i64 {
 /// level and are never listed in `m.room.power_levels`. Anything asking
 /// "what level does this user have here?" must go through
 /// [`RoomPower::level_of`], not `levels.users`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct RoomPower {
     pub levels: PowerLevelsContent,
     /// Empty before room version 12.
@@ -105,6 +127,30 @@ pub struct RoomPower {
 }
 
 impl RoomPower {
+    /// Build from the raw `m.room.power_levels` content and the whole
+    /// `m.room.create` event.
+    pub fn from_raw(
+        power_levels: &serde_json::Value,
+        create: &serde_json::Value,
+    ) -> Result<RoomPower, serde_json::Error> {
+        Ok(RoomPower {
+            levels: serde_json::from_value(power_levels.clone())?,
+            privileged_creators: privileged_creators(create),
+        })
+    }
+
+    /// Whether `user_id` may send state of `event_type`: its own level in
+    /// `events`, else `state_default`; a room-v12 creator always may.
+    pub fn can_send_state(&self, user_id: &str, event_type: &str) -> bool {
+        self.level_of(user_id)
+            >= self
+                .levels
+                .events
+                .get(event_type)
+                .copied()
+                .unwrap_or(self.levels.state_default)
+    }
+
     /// The user's effective power level: `i64::MAX` for a privileged
     /// creator, else their listed level, else `users_default`.
     pub fn level_of(&self, user_id: &str) -> i64 {
@@ -1127,6 +1173,7 @@ impl HomeserverClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn whoami_response_deserializes() {
@@ -1685,6 +1732,49 @@ mod tests {
         };
         // users_default never makes everyone a creator: only named users count.
         assert_eq!(power.creators(), vec!["@bot:x", "@co:x", "@owner:x"]);
+    }
+
+    #[test]
+    fn level_maps_accept_integer_strings_and_drop_other_entries() {
+        let pl = levels(json!({
+            "users": {"@a:x": "50", "@b:x": true, "@c:x": 75},
+            "events": {"m.room.name": "75", "m.room.topic": null, "dev.matrixmedia.room_config": 100}
+        }));
+        assert_eq!(pl.users.get("@a:x"), Some(&50));
+        assert_eq!(pl.users.get("@b:x"), None);
+        assert_eq!(pl.users.get("@c:x"), Some(&75));
+        assert_eq!(pl.events.get("m.room.name"), Some(&75));
+        assert_eq!(pl.events.get("m.room.topic"), None);
+        assert_eq!(pl.events.get("dev.matrixmedia.room_config"), Some(&100));
+        assert!(levels(json!({"events": null})).events.is_empty());
+        assert!(levels(json!({})).events.is_empty());
+    }
+
+    #[test]
+    fn can_send_state_uses_the_event_level_then_state_default() {
+        let mut power = RoomPower {
+            levels: levels(json!({"users": {"@bot:x": 50}, "state_default": 50,
+                                  "events": {"dev.matrixmedia.room_config": 100}})),
+            privileged_creators: vec![],
+        };
+        assert!(!power.can_send_state("@bot:x", "dev.matrixmedia.room_config"));
+        assert!(power.can_send_state("@bot:x", "m.room.topic"));
+        assert!(!power.can_send_state("@fan:x", "m.room.topic"));
+        power.privileged_creators = vec!["@bot:x".into()];
+        assert!(power.can_send_state("@bot:x", "dev.matrixmedia.room_config"));
+    }
+
+    #[test]
+    fn from_raw_reads_the_levels_and_the_creators() {
+        let power = RoomPower::from_raw(
+            &json!({"users": {"@a:x": 100}}),
+            &json!({"sender": "@bot:x", "content": {"room_version": "12"}}),
+        )
+        .unwrap();
+        assert_eq!(power.level_of("@bot:x"), i64::MAX);
+        assert_eq!(power.level_of("@a:x"), 100);
+        assert_eq!(power.levels.state_default, 50);
+        assert!(RoomPower::from_raw(&json!("x"), &json!({})).is_err());
     }
 
     #[tokio::test]

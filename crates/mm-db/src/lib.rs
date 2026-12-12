@@ -14,6 +14,7 @@ pub mod settings_db;
 pub mod share_grants_db;
 pub mod signups;
 pub mod ingest_db;
+pub mod creator_keys;
 pub mod overlay_db;
 pub mod badge_db;
 pub mod transcode_db;

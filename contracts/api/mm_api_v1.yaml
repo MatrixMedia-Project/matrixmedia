@@ -3837,6 +3837,33 @@ paths:
         "501":
           $ref: "#/components/responses/MonetizationDisabled"
 
+  /_mm/client/v1/legal:
+    get:
+      operationId: getLegalLinks
+      tags: [monetization-viewer]
+      summary: Links to the operator's creator and subscriber terms
+      description: |
+        Public. Each URL is the operator's setting, published only when it is a
+        valid http(s) URL; null when unset.
+      security: []
+      responses:
+        "200":
+          description: Terms links.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [creator_terms_url, subscriber_terms_url]
+                properties:
+                  creator_terms_url:
+                    type: string
+                    format: uri
+                    nullable: true
+                  subscriber_terms_url:
+                    type: string
+                    format: uri
+                    nullable: true
+
   /_mm/client/v1/creator/profile:
     get:
       operationId: getCreatorProfile

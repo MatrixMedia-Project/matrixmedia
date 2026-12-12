@@ -30,6 +30,7 @@ pub mod fleet_census;
 pub mod honeypot;
 pub mod internal;
 pub mod reserved_names;
+pub mod legal;
 pub mod return_pages;
 pub mod room_marker;
 pub mod rooms;
@@ -108,6 +109,8 @@ pub fn client_router(state: SharedState) -> Router {
         // Unauthenticated pages Stripe sends the browser back to (Checkout,
         // Connect onboarding).
         .merge(return_pages::router())
+        // Operator's terms links; public.
+        .nest("/_mm/client/v1", legal::routes(state.config_handle.clone()))
         // Phase 7c: Discovery & Recommendations
         .nest("/_mm/client/v1", discovery::routes(state.clone()))
         // Phase 9: Advertising

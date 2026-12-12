@@ -1207,6 +1207,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/_mm/client/v1/legal": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Links to the operator's creator and subscriber terms
+         * @description Public. Each URL is the operator's setting, published only when it is a
+         *     valid http(s) URL; null when unset.
+         */
+        get: operations["getLegalLinks"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/_mm/client/v1/creator/profile": {
         parameters: {
             query?: never;
@@ -4529,6 +4550,31 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             429: components["responses"]["RateLimited"];
             501: components["responses"]["MonetizationDisabled"];
+        };
+    };
+    getLegalLinks: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Terms links. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** Format: uri */
+                        creator_terms_url: string | null;
+                        /** Format: uri */
+                        subscriber_terms_url: string | null;
+                    };
+                };
+            };
         };
     };
     getCreatorProfile: {

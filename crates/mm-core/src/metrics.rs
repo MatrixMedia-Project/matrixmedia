@@ -123,6 +123,15 @@ pub struct Metrics {
     pub signups_failed_total: IntCounterVec,
     /// Signups rejected because the honeypot field was filled.
     pub signup_honeypot_hits: IntCounter,
+
+    // -- Ingest keys -------------------------------------------------------------
+    /// Ingest-key resolves (`POST /_mm/internal/v1/ingest/resolve`) by which key
+    /// matched: `primary` (V061), `labelled` (V080), `unknown` (no usable key:
+    /// never existed, rotated away, revoked, expired or without the publish
+    /// scope) or `suspended` (a key matched but its creator is suspended).
+    /// Malformed requests are not counted. Labels are this fixed set only;
+    /// never a key, hash or creator.
+    pub keys_resolve_total: IntCounterVec,
 }
 
 impl Metrics {
@@ -469,6 +478,20 @@ impl Metrics {
         )
         .expect("mm_signup_honeypot_hits registration");
 
+        let keys_resolve_total = register_int_counter_vec_with_registry!(
+            opts!(
+                "mm_keys_resolve_total",
+                "Ingest-key resolves by which key matched"
+            ),
+            &["result"],
+            registry
+        )
+        .expect("mm_keys_resolve_total registration");
+        // Start every series at zero so a rate() over a fresh process sees them.
+        for result in ["primary", "labelled", "unknown", "suspended"] {
+            keys_resolve_total.with_label_values(&[result]);
+        }
+
         // Adopt the process-wide collectors (outbound HTTP, auth stages, whoami cache,
         // background-task heartbeats) so `/metrics` exposes them alongside these. A
         // duplicate here would mean `register_all` ran twice on one registry — a bug,
@@ -517,6 +540,7 @@ impl Metrics {
             signups_total,
             signups_failed_total,
             signup_honeypot_hits,
+            keys_resolve_total,
         }
     }
 }
@@ -618,6 +642,29 @@ mod tests {
             m.signups_failed_total
                 .with_label_values(&["honeypot"])
                 .get(),
+            1
+        );
+    }
+
+    #[test]
+    fn keys_resolve_series_start_at_zero() {
+        let m = Metrics::new();
+        let family = m
+            .registry
+            .gather()
+            .into_iter()
+            .find(|f| f.get_name() == "mm_keys_resolve_total")
+            .expect("mm_keys_resolve_total is exported");
+        let mut results: Vec<String> = family
+            .get_metric()
+            .iter()
+            .map(|metric| metric.get_label()[0].get_value().to_string())
+            .collect();
+        results.sort();
+        assert_eq!(results, ["labelled", "primary", "suspended", "unknown"]);
+        m.keys_resolve_total.with_label_values(&["labelled"]).inc();
+        assert_eq!(
+            m.keys_resolve_total.with_label_values(&["labelled"]).get(),
             1
         );
     }

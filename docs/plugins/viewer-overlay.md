@@ -59,13 +59,13 @@ token proves who the user is without handing over their Matrix login. It
 always comes from the viewer's own homeserver, which need not be the
 MatrixMedia server's.
 
-Two routes exchange it. Both return a session token that lasts 900 seconds;
-they differ in which accounts they accept:
+mm-core has two routes that exchange it, each returning a session token that
+lasts 900 seconds ([widget.md](../../contracts/plugin/v1/widget.md#the-token)):
 
-| Route | Body | Accepts |
+| Route | Body | When to use it |
 | --- | --- | --- |
-| `POST /_mm/widget/v1/session` ([widget.md](../../contracts/plugin/v1/widget.md#the-token)) | `{"openid_access_token": "<access_token>"}` | Accounts on the MatrixMedia server's own homeserver only. No refresh token. |
-| `POST /_mm/client/v1/auth/token` (in the [OpenAPI description](../../contracts/api/mm_api_v1.yaml); what `<mm-stream>` and the web SDK use) | `{"openid_token": <the whole OpenID token object>}` | Accounts on the MatrixMedia server's own homeserver, and on other homeservers when the server federates with them. Also returns `refresh_token`. |
+| `POST /_mm/client/v1/auth/token` (in the [OpenAPI description](../../contracts/api/mm_api_v1.yaml); what `<mm-stream>` and the web SDK use) | `{"openid_token": <the whole OpenID token object>}` | Always. Accepts accounts on the MatrixMedia server's own homeserver, and on other homeservers when the server federates with them. Also returns `refresh_token`. |
+| `POST /_mm/widget/v1/session` | `{"openid_access_token": "<access_token>"}` | Not on a standard install: its proxy does not route `/_mm/widget/` to mm-core. Accepts only accounts on the MatrixMedia server's own homeserver, and returns no refresh token. |
 
 From a shell, for testing:
 
@@ -82,21 +82,20 @@ curl -sS --fail -X POST \
   "$MATRIX_HOMESERVER/_matrix/client/v3/user/$(jq -rn --arg u "$MATRIX_USER" '$u|@uri')/openid/request_token" \
   > openid.json
 
-# 2. Exchange it for a MatrixMedia session token (an account on the MatrixMedia server's homeserver).
+# 2. Exchange it for a MatrixMedia session token.
 curl -sS --fail -X POST -H "Content-Type: application/json" \
-  -d "$(jq '{openid_access_token: .access_token}' openid.json)" \
-  "$MM_SERVER/_mm/widget/v1/session" > session.json
-# An account on another homeserver uses the client route instead:
-#   -d "$(jq '{openid_token: .}' openid.json)" "$MM_SERVER/_mm/client/v1/auth/token"
+  -d "$(jq '{openid_token: .}' openid.json)" \
+  "$MM_SERVER/_mm/client/v1/auth/token" > session.json
 rm openid.json
 jq '{user_id, expires_in}' session.json   # the token itself is .mm_token
 ```
 
-The response holds `mm_token` (the value for `token`), `user_id` and
-`expires_in` (seconds); the client route adds `refresh_token`. In a web app,
-use the SDK's `exchangeOpenIdToken`, which calls the client route (see
+The response holds `mm_token` (the value for `token`), `refresh_token`,
+`user_id` and `expires_in` (seconds). In a web app, do the same with the
+SDK's `exchangeOpenIdToken` (see
 [the web SDK auth model](../web-sdk/getting-started.md#auth-model)), and get a
-new token before the old one expires.
+new token, or refresh it with `POST /_mm/client/v1/auth/refresh`
+`{"refresh_token": "..."}`, before it expires.
 
 The session token is a credential for that account: anyone who can read your
 page can use it until it expires. Mint a fresh one per visitor or session on

@@ -158,6 +158,18 @@ By default the owner is `admin`, with a generated password saved in `/opt/mm/adm
 
 The username must be a lowercase Matrix name: `a-z`, `0-9` and `. _ = / -`.
 
+### Your front page and contact address
+
+`https://matrix.<domain>/` shows a small welcome page:
+- your server's name;
+- links to the Creator Studio and the Operator Console;
+- how to sign in;
+- a contact address.
+
+The contact address is the one you pass with `--support-email you@example.com`, or your `--email` if you leave it out. Everyone who visits sees it, so choose an address you're happy to publish. A later run of the installer keeps the address you passed.
+
+To show your own site instead, put its files in `/opt/mm/web/landing/`. The installer and upgrades then leave that folder alone. To get the welcome page back, empty the folder and run the installer again.
+
 ## Step 4: Sign in
 
 1. Read the owner password:
@@ -173,7 +185,6 @@ The username must be a lowercase Matrix name: `a-z`, `0-9` and `. _ = / -`.
 Some things that look wrong but aren't:
 
 - **In *Try it* mode, the browser warns about the certificate.** It's self-signed. Continue past the warning.
-- **`https://matrix.<domain>/` on its own shows "403 Forbidden".** That address is reserved for a landing page you can add. The dashboard, viewer and Matrix API are all at the paths in the table above.
 
 If the password was generated for you, change it in a Matrix app's account settings. Nothing else needs it: running the installer again and upgrading leave the owner account alone.
 

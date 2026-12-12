@@ -19,7 +19,11 @@
 # (it interpolates ${MM_DOMAIN}); the installer renders it and mounts the result.
 # Baking it raw would ship a literal "${MM_DOMAIN}" and break routing.
 #
-# The other paths nginx knows about (landing, hub, chat, brand, demo, …) are
+# NOT baked: the front page at / (/_mm/landing/). Compose bind-mounts
+# $MM_ROOT/web/landing there, which would mask a baked copy; the installer fills
+# that folder from deploy/landing instead (deploy/lib/landing.sh).
+#
+# The other paths nginx knows about (hub, chat, brand, demo, …) are
 # deployment-specific marketing/demo assets that don't live in this repo. nginx
 # 404s those individual paths when absent; the core UI is unaffected. Operators
 # who want them can mount them at /usr/share/nginx/html/<name> — do NOT mount

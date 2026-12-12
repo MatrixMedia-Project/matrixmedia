@@ -130,9 +130,9 @@ service_block() {
   [ "$ln_at" -lt "$up_at" ]
 }
 
-# The closing line said "Sign in at https://matrix.<domain>", which answers 403 on a
-# self-host: only the dashboard and viewer are baked into mm-web, and the root's landing
-# page is an optional mount. Owners sign in to the Operator Console with their Matrix ID.
+# The closing line said "Sign in at https://matrix.<domain>", but that address is the
+# public front page (lib/landing.sh), not a sign-in page. Owners sign in to the Operator
+# Console with their Matrix ID.
 @test "install.sh ends by pointing the owner at the Operator Console and the homeserver" {
   done_line="$(grep '^log "DONE\.' "$DEPLOY_ROOT/install.sh")"
   [[ "$done_line" == *'https://matrix.$DOMAIN/_mm/dashboard/'* ]] || false

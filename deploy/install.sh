@@ -26,7 +26,7 @@ if [ ! -f "$HERE/lib/common.sh" ]; then
   exec bash "$MM_ROOT/src/deploy/install.sh" "$@" </dev/null
 fi
 
-for f in common preflight dns secrets render up smoke bootstrap backup build; do
+for f in common preflight dns secrets render up smoke bootstrap backup build landing; do
   # shellcheck disable=SC1090
   source "$HERE/lib/$f.sh"
 done
@@ -37,9 +37,10 @@ while [ $# -gt 0 ]; do case "$1" in
   --dry-run) DRY=1;; --domain) DOMAIN="$2"; shift;; --email) EMAIL="$2"; shift;;
   --dns-token) die "--dns-token/DNS-01 is not implemented yet (tracked for P2 vendor-DNS). Omit the flag; HTTP-01 requires your A records to exist first.";; --vendor-subdomain) SUBDOMAIN="$2"; shift;;
   --admin-user) ADMIN_USER="$2"; shift;; --admin-pass) ADMIN_PASS="$2"; shift;;
+  --support-email) MM_SUPPORT_EMAIL="$2"; shift;;
   --demo) DEMO=true;; --non-interactive) NONINT=1;; --no-domain) NODOMAIN=1;;
   --build) BUILD_NATIVE=true;;
-  -h|--help) echo "usage: install.sh --domain D --email E [--admin-user U --admin-pass P] [--dns-token T (not yet implemented)] [--vendor-subdomain S] [--demo] [--no-domain] [--non-interactive] [--build] [--dry-run]"; exit 0;;
+  -h|--help) echo "usage: install.sh --domain D --email E [--admin-user U --admin-pass P] [--support-email E] [--dns-token T (not yet implemented)] [--vendor-subdomain S] [--demo] [--no-domain] [--non-interactive] [--build] [--dry-run]"; exit 0;;
   *) die "unknown arg $1";; esac; shift; done
 
 # curl|bash leaves stdin attached to the script text, not a keyboard: any read
@@ -52,6 +53,11 @@ while [ $# -gt 0 ]; do case "$1" in
 # should catch a conflicting argv, not just silently parse past it.
 if [ "$NODOMAIN" -eq 1 ]; then
   [ -z "$DOMAIN$SUBDOMAIN" ] || die "--no-domain conflicts with --domain/--vendor-subdomain"
+fi
+# The front page at https://matrix.<domain>/ shows this address as the server's contact
+# (lib/landing.sh), so it goes into HTML as written: only a plain address is accepted.
+if [ -n "${MM_SUPPORT_EMAIL:-}" ]; then
+  landing_valid_email "$MM_SUPPORT_EMAIL" || die "--support-email '$MM_SUPPORT_EMAIL' is not an email address"
 fi
 
 if [ "$DRY" -eq 1 ]; then log "dry-run OK (libs sourced, args parsed: domain=$DOMAIN demo=$DEMO)"; exit 0; fi
@@ -104,11 +110,16 @@ if [ -f "$MM_ROOT/.env" ]; then
   for k in MM_STRIPE_SECRET_KEY MM_STRIPE_WEBHOOK_SECRET MM_RETENTION_ENABLED MM_BACKUP_KEEP_DAYS \
            MM_RETENTION_MIN_LIFETIME MM_RETENTION_MAX_LIFETIME \
            MM_REGISTRY MM_VERSION MM_SWITCH_VERSION MM_FLEET_RUNNER \
-           MM_MEDIA_WORKER MM_MEDIA_WORKER_ORPHAN_DELETE; do
+           MM_MEDIA_WORKER MM_MEDIA_WORKER_ORPHAN_DELETE MM_SUPPORT_EMAIL; do
     [ -z "${!k:-}" ] || continue
     v="$(read_secret "$k" "$MM_ROOT/.env")"; [ -n "$v" ] && export "$k=$v"
   done
 fi
+# The contact address the front page shows: --support-email (kept in .env across re-runs),
+# else the Let's Encrypt address. Checked before anything below changes the install.
+SUPPORT_EMAIL="${MM_SUPPORT_EMAIL:-$EMAIL}"
+landing_valid_email "$SUPPORT_EMAIL" \
+  || die "the front page would show '$SUPPORT_EMAIL' as this server's contact address, which is not a plain email address: pass --support-email you@example.com"
 # --demo: mm-fakestripe accepts any sk_test_ key and signs its webhooks with the same whsec_
 # mm-core verifies, so throwaway values make demo payments work end to end. A re-run keeps
 # them (read back above). A real install without keys starts with payments off.
@@ -139,7 +150,7 @@ EOF
 # that does not exist, and MM_VERSION=0.8.1). Only an operator's EXPLICIT override is
 # persisted.
 for v in MM_REGISTRY MM_VERSION MM_SWITCH_VERSION MM_FLEET_RUNNER \
-         MM_MEDIA_WORKER MM_MEDIA_WORKER_ORPHAN_DELETE MM_BACKUP_KEEP_DAYS; do
+         MM_MEDIA_WORKER MM_MEDIA_WORKER_ORPHAN_DELETE MM_SUPPORT_EMAIL MM_BACKUP_KEEP_DAYS; do
   [ -n "${!v:-}" ] && echo "$v=${!v}" >> "$MM_ROOT/.env"
 done
 
@@ -167,6 +178,10 @@ enforce_secret_perms
 assert_secret_perms
 # Linked before anything can fail: the failure messages from here on say "run: mmctl …".
 ln -sf "$HERE/mmctl" /usr/local/bin/mmctl
+# The front page at https://matrix.$DOMAIN/ (self_smoke wants 200 there). Never overwrites
+# an operator's own site; refreshes the copy an earlier run wrote.
+seed_landing "$HERE/landing" "$DOMAIN" "$SUPPORT_EMAIL" \
+  || die "could not put the front page into $MM_ROOT/web/landing (see above)"
 stack_up matrixmedia
 
 # bootstrap: provision the OWNER's admin account (so the server owner logs into
@@ -210,6 +225,6 @@ enforce_secret_perms
 assert_secret_perms
 [ "$PAYMENTS" = false ] && log "payments are off (no Stripe keys given). To take payments: Operator Console → System → Settings → Monetization, enter the Stripe secret key and webhook secret, turn payments on, then Apply & restart."
 [ "$MM_TEMP_MODE" = "true" ] && warn "TEMP install: expect a browser certificate warning; this server cannot federate and its identity is disposable."
-# Not the bare https://matrix.$DOMAIN: on a self-host it answers 403 until a landing page is
-# mounted (only the dashboard and viewer are baked into mm-web).
+# Not the bare https://matrix.$DOMAIN: that is the public front page (seed_landing above);
+# owners sign in at the Operator Console.
 log "DONE. Operator Console: https://matrix.$DOMAIN/_mm/dashboard/ (sign in as @$ADMIN_USER:$DOMAIN) | Matrix apps: homeserver https://matrix.$DOMAIN | calls: https://call.$DOMAIN | password: $MM_ROOT/admin.credentials | status: mmctl status"

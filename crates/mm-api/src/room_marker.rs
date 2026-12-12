@@ -27,6 +27,7 @@ use sha2::{Digest, Sha256};
 
 use mm_core::config::Config;
 use mm_core::event_namespace::EventSuffix;
+use mm_matrix::client::RoomPower;
 use mm_matrix::events::{
     ROOM_CONFIG_EVENT_TYPE, ROOM_CONFIG_VERSION, RoomConfigContent, WriteNames,
 };
@@ -123,19 +124,16 @@ fn level(v: Option<&Value>, default: i64) -> i64 {
 pub struct LacksPower;
 
 /// The new power-levels content with every type in `types` at 100 or above,
-/// or `Ok(None)` when nothing needs to change. `Err(LacksPower)` when `bot` cannot
-/// make the change (below 100, or below what editing the power levels needs).
+/// or `Ok(None)` when nothing needs to change. `Err(LacksPower)` when the bot
+/// cannot make the change (below 100, or below what editing the power levels
+/// needs). `bot_level` is the bot's effective level ([`RoomPower::level_of`]): a
+/// room-v12 creator's is `i64::MAX`. The `users` map is never changed.
 pub fn pin_levels(
     power_levels: &Value,
-    bot: &str,
+    bot_level: i64,
     types: &[String],
 ) -> Result<Option<Value>, LacksPower> {
-    let users_default = level(power_levels.get("users_default"), 0);
     let state_default = level(power_levels.get("state_default"), 50);
-    let bot_level = level(
-        power_levels.get("users").and_then(|u| u.get(bot)),
-        users_default,
-    );
     let events = power_levels
         .get("events")
         .and_then(Value::as_object)
@@ -175,8 +173,18 @@ pub async fn pin_power_levels(ctx: &MarkerContext<'_>, room_id: &str) -> PinOutc
         Ok(None) => json!({}),
         Err(e) => return PinOutcome::Failed(e.to_string()),
     };
+    // Reading the create event on every pin check is an accepted exception for
+    // pre-v12 rooms: a v12 creator's power is not in the power-levels event.
+    let create = match ctx.hs_client.get_create_event(room_id).await {
+        Ok(c) => c,
+        Err(e) => return PinOutcome::Failed(e.to_string()),
+    };
+    let bot_level = match RoomPower::from_raw(&current, &create) {
+        Ok(p) => p.level_of(ctx.hs_client.bot_user_id()),
+        Err(e) => return PinOutcome::Failed(format!("power levels unreadable: {e}")),
+    };
     let types = pinned_types(&WriteNames::from_config(ctx.matrix));
-    match pin_levels(&current, ctx.hs_client.bot_user_id(), &types) {
+    match pin_levels(&current, bot_level, &types) {
         Ok(None) => PinOutcome::AlreadyPinned,
         Ok(Some(new)) => match ctx
             .hs_client
@@ -345,7 +353,8 @@ pub struct BackfillReport {
     pub already_marked: usize,
     /// Rooms that need a marker (written on a real run).
     pub to_write: usize,
-    /// Rooms where the bot cannot send state events (listed in `no_power_rooms`).
+    /// Rooms where the bot cannot send the marker (its level in `events`, else
+    /// `state_default`; a room-v12 creator always can), listed in `no_power_rooms`.
     pub no_power: usize,
     pub written: usize,
     pub failed: usize,
@@ -393,7 +402,11 @@ where
             report.already_marked += 1;
             continue;
         }
-        match ctx.hs_client.bot_has_state_power(&room).await {
+        match ctx
+            .hs_client
+            .bot_can_send_state(&room, ROOM_CONFIG_EVENT_TYPE)
+            .await
+        {
             Ok(true) => {}
             Ok(false) => {
                 report.no_power += 1;
@@ -471,7 +484,7 @@ mod tests {
             "state_default": 50,
             "ban": 50
         });
-        let new = pin_levels(&pl, "@mmbot:x", &types()).unwrap().unwrap();
+        let new = pin_levels(&pl, 100, &types()).unwrap().unwrap();
         assert_eq!(new["events"]["dev.matrixmedia.stream"], 100);
         assert_eq!(new["events"]["dev.matrixmedia.stream.e2ee_key"], 100);
         assert_eq!(new["events"]["dev.matrixmedia.room_config"], 100);
@@ -479,17 +492,44 @@ mod tests {
         assert_eq!(new["ban"], 50);
         assert_eq!(new["users"], pl["users"]);
         // Already pinned: nothing to write.
-        assert_eq!(pin_levels(&new, "@mmbot:x", &types()), Ok(None));
+        assert_eq!(pin_levels(&new, 100, &types()), Ok(None));
     }
 
     #[test]
     fn pinning_is_refused_where_the_bot_lacks_the_power() {
-        let pl = json!({ "users": { "@mmbot:x": 50 }, "state_default": 50 });
-        assert_eq!(pin_levels(&pl, "@mmbot:x", &types()), Err(LacksPower));
-        let pl = json!({ "users": { "@mmbot:x": 100 }, "events": { "m.room.power_levels": 150 } });
-        assert_eq!(pin_levels(&pl, "@mmbot:x", &types()), Err(LacksPower));
+        let refused = [
+            (
+                json!({ "users": { "@mmbot:x": 50 }, "state_default": 50 }),
+                50,
+            ),
+            (json!({ "events": { "m.room.power_levels": 150 } }), 100),
+        ];
+        for (pl, level) in refused {
+            assert_eq!(pin_levels(&pl, level, &types()), Err(LacksPower));
+        }
+        let allowed = [
+            (json!({}), i64::MAX),
+            (
+                json!({ "events": { "m.room.power_levels": 150 } }),
+                i64::MAX,
+            ),
+        ];
+        for (pl, level) in allowed {
+            assert!(pin_levels(&pl, level, &types()).unwrap().is_some());
+        }
         let pl = json!({ "users_default": 100 });
-        assert!(pin_levels(&pl, "@mmbot:x", &types()).unwrap().is_some());
+        let level = RoomPower::from_raw(&pl, &json!({}))
+            .unwrap()
+            .level_of("@mmbot:x");
+        assert_eq!(level, 100);
+        assert!(pin_levels(&pl, level, &types()).unwrap().is_some());
+    }
+
+    #[test]
+    fn pinning_never_touches_users() {
+        let pl = json!({ "users": { "@alice:x": 50 } });
+        let new = pin_levels(&pl, i64::MAX, &types()).unwrap().unwrap();
+        assert_eq!(new["users"], json!({ "@alice:x": 50 }));
     }
 
     #[test]

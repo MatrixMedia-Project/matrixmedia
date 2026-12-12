@@ -2,13 +2,17 @@
 //!
 //! An image is accepted by its magic bytes only. The client's file name and
 //! Content-Type are never trusted, and SVG is never accepted (it can carry
-//! script). Stored images are named by the SHA-256 of their content, so an
-//! object name can be parsed strictly and never carries a path.
+//! script). Its header must also declare a size of at most 512x512 pixels:
+//! every chat viewer decodes the badge, so a small file must not be able to
+//! declare a huge bitmap. Stored images are named by the SHA-256 of their
+//! content, so an object name can be parsed strictly and never carries a path.
 
 use sha2::{Digest, Sha256};
 
 /// Largest accepted badge image: 256 KiB.
 pub const MAX_BADGE_IMAGE_BYTES: usize = 262_144;
+/// Largest accepted badge width and height, in pixels.
+pub const MAX_BADGE_IMAGE_SIDE: u32 = 512;
 /// Object-store key prefix for badge images.
 pub const BADGE_KEY_PREFIX: &str = "badges/";
 
@@ -45,6 +49,8 @@ pub enum BadgeImageError {
     Empty,
     TooLarge,
     Unsupported,
+    /// Wider or taller than [`MAX_BADGE_IMAGE_SIDE`].
+    DimensionsTooLarge,
 }
 
 impl BadgeImageError {
@@ -53,11 +59,14 @@ impl BadgeImageError {
             Self::Empty => "The badge image is empty.",
             Self::TooLarge => "The badge image is larger than 256 KiB.",
             Self::Unsupported => "The badge image must be a PNG, JPEG, WebP or GIF file.",
+            Self::DimensionsTooLarge => "Badge images can be at most 512\u{d7}512 pixels.",
         }
     }
 }
 
-/// Classify an upload by its leading bytes. Size is checked first.
+/// Classify an upload by its leading bytes. Size is checked first, then the
+/// magic bytes, then the pixel size the header declares. A header that does not
+/// say how big the image is (or says 0) is refused as unsupported.
 pub fn classify_badge_image(bytes: &[u8]) -> Result<BadgeImageKind, BadgeImageError> {
     if bytes.is_empty() {
         return Err(BadgeImageError::Empty);
@@ -65,17 +74,116 @@ pub fn classify_badge_image(bytes: &[u8]) -> Result<BadgeImageKind, BadgeImageEr
     if bytes.len() > MAX_BADGE_IMAGE_BYTES {
         return Err(BadgeImageError::TooLarge);
     }
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-        Ok(BadgeImageKind::Png)
+    let kind = if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        BadgeImageKind::Png
     } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        Ok(BadgeImageKind::Jpeg)
+        BadgeImageKind::Jpeg
     } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        Ok(BadgeImageKind::Gif)
+        BadgeImageKind::Gif
     } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP".as_slice()) {
-        Ok(BadgeImageKind::Webp)
+        BadgeImageKind::Webp
     } else {
-        Err(BadgeImageError::Unsupported)
+        return Err(BadgeImageError::Unsupported);
+    };
+    let (w, h) = declared_size(bytes, kind)
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .ok_or(BadgeImageError::Unsupported)?;
+    if w > MAX_BADGE_IMAGE_SIDE || h > MAX_BADGE_IMAGE_SIDE {
+        return Err(BadgeImageError::DimensionsTooLarge);
     }
+    Ok(kind)
+}
+
+/// The `(width, height)` an image's header declares, read without decoding it.
+/// `None` when the header is cut short or malformed.
+fn declared_size(b: &[u8], kind: BadgeImageKind) -> Option<(u32, u32)> {
+    match kind {
+        // IHDR must be the first chunk: length 13, then big-endian width and height.
+        BadgeImageKind::Png => {
+            if b.get(8..16)? != b"\0\0\0\x0DIHDR" {
+                return None;
+            }
+            Some((be32(b, 16)?, be32(b, 20)?))
+        }
+        // The logical screen descriptor, little-endian.
+        BadgeImageKind::Gif => Some((le16(b, 6)?, le16(b, 8)?)),
+        BadgeImageKind::Webp => webp_size(b),
+        BadgeImageKind::Jpeg => jpeg_size(b),
+    }
+}
+
+/// The first chunk after `RIFF....WEBP` says which bitstream follows.
+fn webp_size(b: &[u8]) -> Option<(u32, u32)> {
+    match b.get(12..16)? {
+        // Lossy: a 3-byte frame tag, the start code, then 14-bit width and height.
+        b"VP8 " => {
+            if b.get(23..26)? != [0x9D, 0x01, 0x2A] {
+                return None;
+            }
+            Some((le16(b, 26)? & 0x3FFF, le16(b, 28)? & 0x3FFF))
+        }
+        // Lossless: the signature byte, then width - 1 and height - 1 in 14 bits each.
+        b"VP8L" => {
+            if *b.get(20)? != 0x2F {
+                return None;
+            }
+            let bits = u32::from_le_bytes(b.get(21..25)?.try_into().ok()?);
+            Some(((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1))
+        }
+        // Extended: flags, then the canvas width - 1 and height - 1 in 24 bits each.
+        b"VP8X" => Some((le24(b, 24)? + 1, le24(b, 27)? + 1)),
+        _ => None,
+    }
+}
+
+/// Walks the segments after SOI to the first start-of-frame header.
+fn jpeg_size(b: &[u8]) -> Option<(u32, u32)> {
+    let mut i = 2;
+    loop {
+        if *b.get(i)? != 0xFF {
+            return None;
+        }
+        // Any number of 0xFF fill bytes may precede a marker.
+        while *b.get(i + 1)? == 0xFF {
+            i += 1;
+        }
+        let marker = *b.get(i + 1)?;
+        i += 2;
+        match marker {
+            // Standalone markers have no length.
+            0x01 | 0xD0..=0xD7 => {}
+            // Start of frame (not DHT, JPG or DAC): length, precision, height, width.
+            0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) => {
+                return Some((be16(b, i + 5)?, be16(b, i + 3)?));
+            }
+            // Image data, the end of the image, or no marker at all before a frame header.
+            0x00 | 0xD8 | 0xD9 | 0xDA => return None,
+            _ => {
+                let len = be16(b, i)? as usize;
+                if len < 2 {
+                    return None;
+                }
+                i += len;
+            }
+        }
+    }
+}
+
+fn be16(b: &[u8], at: usize) -> Option<u32> {
+    Some(u16::from_be_bytes(b.get(at..at + 2)?.try_into().ok()?).into())
+}
+
+fn le16(b: &[u8], at: usize) -> Option<u32> {
+    Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?).into())
+}
+
+fn le24(b: &[u8], at: usize) -> Option<u32> {
+    let s = b.get(at..at + 3)?;
+    Some(u32::from_le_bytes([s[0], s[1], s[2], 0]))
+}
+
+fn be32(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?))
 }
 
 /// `{lowercase sha256 hex}.{ext}`
@@ -114,31 +222,181 @@ pub fn badge_public_url(base: &str, name: &str) -> String {
 mod tests {
     use super::*;
 
-    fn png(len: usize) -> Vec<u8> {
+    /// Builds an image of one format that declares `(width, height)`.
+    type MakeImage = fn(u32, u32) -> Vec<u8>;
+
+    /// A PNG whose IHDR declares `w`x`h`, padded with zeros to `len` bytes.
+    fn png_sized(w: u32, h: u32, len: usize) -> Vec<u8> {
         let mut v = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-        v.resize(len.max(8), 0);
+        v.extend_from_slice(&[0, 0, 0, 13]);
+        v.extend_from_slice(b"IHDR");
+        v.extend_from_slice(&w.to_be_bytes());
+        v.extend_from_slice(&h.to_be_bytes());
+        v.resize(len.max(v.len()), 0);
         v
+    }
+
+    fn png(len: usize) -> Vec<u8> {
+        png_sized(64, 64, len)
+    }
+
+    fn gif(w: u32, h: u32) -> Vec<u8> {
+        let mut v = b"GIF89a".to_vec();
+        v.extend_from_slice(&(w as u16).to_le_bytes());
+        v.extend_from_slice(&(h as u16).to_le_bytes());
+        v.extend_from_slice(&[0, 0, 0]);
+        v
+    }
+
+    /// A JFIF APP0 segment, then a baseline frame header.
+    fn jpeg(w: u32, h: u32) -> Vec<u8> {
+        let mut v = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        v.extend_from_slice(b"JFIF\0\x01\x01\x00\x00\x01\x00\x01\x00\x00");
+        v.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08]);
+        v.extend_from_slice(&(h as u16).to_be_bytes());
+        v.extend_from_slice(&(w as u16).to_be_bytes());
+        v.extend_from_slice(&[3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+        v
+    }
+
+    /// RIFF/WEBP around one chunk.
+    fn webp(chunk: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut v = b"RIFF".to_vec();
+        v.extend_from_slice(&((12 + payload.len()) as u32).to_le_bytes());
+        v.extend_from_slice(b"WEBP");
+        v.extend_from_slice(chunk);
+        v.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        v.extend_from_slice(payload);
+        v
+    }
+
+    fn webp_lossy(w: u32, h: u32) -> Vec<u8> {
+        let mut p = vec![0x10, 0x02, 0x00, 0x9D, 0x01, 0x2A];
+        p.extend_from_slice(&(w as u16).to_le_bytes());
+        p.extend_from_slice(&(h as u16).to_le_bytes());
+        webp(b"VP8 ", &p)
+    }
+
+    fn webp_lossless(w: u32, h: u32) -> Vec<u8> {
+        let mut p = vec![0x2F];
+        p.extend_from_slice(&((w - 1) | ((h - 1) << 14)).to_le_bytes());
+        webp(b"VP8L", &p)
+    }
+
+    fn webp_extended(w: u32, h: u32) -> Vec<u8> {
+        let mut p = vec![0, 0, 0, 0];
+        p.extend_from_slice(&(w - 1).to_le_bytes()[..3]);
+        p.extend_from_slice(&(h - 1).to_le_bytes()[..3]);
+        webp(b"VP8X", &p)
     }
 
     #[test]
     fn recognises_png_jpeg_gif_webp() {
         assert_eq!(classify_badge_image(&png(16)), Ok(BadgeImageKind::Png));
         assert_eq!(
-            classify_badge_image(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]),
+            classify_badge_image(&jpeg(16, 16)),
             Ok(BadgeImageKind::Jpeg)
         );
         assert_eq!(
-            classify_badge_image(b"GIF87a\x01\x00"),
+            classify_badge_image(b"GIF87a\x01\x00\x01\x00"),
             Ok(BadgeImageKind::Gif)
         );
+        assert_eq!(classify_badge_image(&gif(1, 1)), Ok(BadgeImageKind::Gif));
         assert_eq!(
-            classify_badge_image(b"GIF89a\x01\x00"),
-            Ok(BadgeImageKind::Gif)
-        );
-        assert_eq!(
-            classify_badge_image(b"RIFF\x24\x00\x00\x00WEBPVP8 "),
+            classify_badge_image(&webp_lossy(16, 16)),
             Ok(BadgeImageKind::Webp)
         );
+    }
+    #[test]
+    fn dimensions_are_capped_at_512_per_side() {
+        use BadgeImageError::DimensionsTooLarge;
+        assert_eq!(MAX_BADGE_IMAGE_SIDE, 512);
+        assert_eq!(
+            DimensionsTooLarge.message(),
+            "Badge images can be at most 512\u{d7}512 pixels."
+        );
+        let formats: [(&str, MakeImage, BadgeImageKind); 6] = [
+            ("png", |w, h| png_sized(w, h, 64), BadgeImageKind::Png),
+            ("gif", gif, BadgeImageKind::Gif),
+            ("jpeg", jpeg, BadgeImageKind::Jpeg),
+            ("webp lossy", webp_lossy, BadgeImageKind::Webp),
+            ("webp lossless", webp_lossless, BadgeImageKind::Webp),
+            ("webp extended", webp_extended, BadgeImageKind::Webp),
+        ];
+        for (what, make, kind) in formats {
+            for (w, h) in [(1, 1), (512, 512)] {
+                assert_eq!(
+                    classify_badge_image(&make(w, h)),
+                    Ok(kind),
+                    "{what} {w}x{h}"
+                );
+            }
+            for (w, h) in [(513, 512), (512, 513), (16_000, 16_000)] {
+                assert_eq!(
+                    classify_badge_image(&make(w, h)),
+                    Err(DimensionsTooLarge),
+                    "{what} {w}x{h}"
+                );
+            }
+        }
+        // PNG and GIF headers can declare far more than 16k.
+        assert_eq!(
+            classify_badge_image(&png_sized(20_000, 20_000, 64)),
+            Err(DimensionsTooLarge)
+        );
+        assert_eq!(
+            classify_badge_image(&gif(65_535, 65_535)),
+            Err(DimensionsTooLarge)
+        );
+        // Fill bytes before a JPEG marker are skipped.
+        let mut padded = jpeg(16, 16);
+        padded.insert(20, 0xFF);
+        assert_eq!(classify_badge_image(&padded), Ok(BadgeImageKind::Jpeg));
+    }
+    #[test]
+    fn unreadable_headers_are_refused() {
+        let mut not_ihdr = png(64);
+        not_ihdr[12..16].copy_from_slice(b"IDAT");
+        let cases: [(&str, Vec<u8>); 13] = [
+            ("png cut inside IHDR", png(64)[..20].to_vec()),
+            ("png not starting with IHDR", not_ihdr),
+            ("png 0 wide", png_sized(0, 64, 64)),
+            ("gif cut before the height", b"GIF89a\x01\x00".to_vec()),
+            ("gif 0 high", gif(1, 0)),
+            (
+                "jpeg cut inside APP0",
+                vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10],
+            ),
+            (
+                "jpeg scan before any frame header",
+                vec![0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02, 0x00],
+            ),
+            (
+                "jpeg cut inside the frame header",
+                jpeg(16, 16)[..25].to_vec(),
+            ),
+            (
+                "jpeg segment without its 0xFF",
+                vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0, 0, 0x00, 0xC0],
+            ),
+            ("webp cut inside VP8", webp_lossy(16, 16)[..27].to_vec()),
+            (
+                "webp VP8 without its start code",
+                webp(b"VP8 ", &[0x10, 0x02, 0x00, 0, 0, 0, 16, 0, 16, 0]),
+            ),
+            (
+                "webp VP8L with a bad signature",
+                webp(b"VP8L", &[0x2E, 0, 0, 0, 0]),
+            ),
+            ("webp unknown chunk", webp(b"VP8Z", &[0; 10])),
+        ];
+        for (what, bytes) in cases {
+            assert_eq!(
+                classify_badge_image(&bytes),
+                Err(BadgeImageError::Unsupported),
+                "{what}"
+            );
+        }
     }
     #[test]
     fn refuses_svg_xml_html_and_truncated_magic() {

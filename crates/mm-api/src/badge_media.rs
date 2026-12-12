@@ -87,15 +87,19 @@ fn too_large() -> MMError {
     invalid(BadgeImageError::TooLarge.message())
 }
 
-/// [`https_public_base`], refusing a base with no host (a bare `https://`): the badge URL
-/// would point nowhere.
-fn https_base_with_host(public_url: Option<&str>) -> Option<&str> {
-    https_public_base(public_url).filter(|base| {
-        // A bare `https://` comes back trimmed to `https:`, so the prefix does not strip.
-        base.strip_prefix("https://")
-            .and_then(|rest| rest.split(['/', '?', '#']).next())
-            .is_some_and(|host| !host.is_empty())
-    })
+/// The base of this server's badge URLs: `server.public_url` when it parses as a plain
+/// `https://host[:port][/path]`, as the parser serialises it, without a trailing `/`.
+/// No host means the URL points nowhere; userinfo, a query or a fragment would end up in
+/// every stored badge URL.
+fn badge_url_base(public_url: Option<&str>) -> Option<String> {
+    let url = url::Url::parse(https_public_base(public_url)?).ok()?;
+    let plain = url.scheme() == "https"
+        && url.host_str().is_some_and(|h| !h.is_empty())
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none();
+    plain.then(|| url.as_str().trim_end_matches('/').to_owned())
 }
 
 /// Upload a tier's badge image. The steps run in this order on purpose: the feature gates,
@@ -109,7 +113,7 @@ async fn upload_tier_badge(
 ) -> Result<Json<BadgeUploadResponse>, ApiError> {
     let cfg = m.config.load();
     require_subscriptions_cfg(&cfg)?;
-    let base = https_base_with_host(cfg.server.public_url.as_deref()).ok_or_else(|| {
+    let base = badge_url_base(cfg.server.public_url.as_deref()).ok_or_else(|| {
         MMError::api(
             ErrorCode::FeatureDisabled,
             "Badge image uploads need server.public_url to be an https URL",
@@ -165,7 +169,7 @@ async fn upload_tier_badge(
 
     // Always this server's own URL, never `MediaStorage::public_url`: the apps refuse a badge
     // image from any other host, a CDN's included.
-    let badge_url = badge_public_url(base, &name);
+    let badge_url = badge_public_url(&base, &name);
     let updated = sqlx::query(
         "UPDATE mm_subscription_tiers SET badge_url = $1, updated_at = now()
          WHERE id = $2 AND creator_user_id = $3",

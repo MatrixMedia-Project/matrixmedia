@@ -120,10 +120,19 @@ async fn badge_url(pool: &PgPool, tier: Uuid) -> Option<String> {
         .unwrap()
 }
 
-fn png(len: usize) -> Vec<u8> {
+/// A PNG whose IHDR declares `w`x`h`, padded with zeros to `len` bytes.
+fn png_sized(w: u32, h: u32, len: usize) -> Vec<u8> {
     let mut v = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-    v.resize(len.max(8), 0);
+    v.extend_from_slice(&[0, 0, 0, 13]);
+    v.extend_from_slice(b"IHDR");
+    v.extend_from_slice(&w.to_be_bytes());
+    v.extend_from_slice(&h.to_be_bytes());
+    v.resize(len.max(v.len()), 0);
     v
+}
+
+fn png(len: usize) -> Vec<u8> {
+    png_sized(64, 64, len)
 }
 
 fn multipart(field: &str, file: &[u8]) -> (String, Vec<u8>) {
@@ -316,7 +325,7 @@ async fn non_images_and_oversize_files_are_400() {
     let unsupported = "The badge image must be a PNG, JPEG, WebP or GIF file.";
     let too_large = "The badge image is larger than 256 KiB.";
 
-    let cases: [(&str, Vec<u8>, &str); 4] = [
+    let cases: [(&str, Vec<u8>, &str); 5] = [
         (
             "svg",
             b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>".to_vec(),
@@ -325,6 +334,11 @@ async fn non_images_and_oversize_files_are_400() {
         ("one byte over", png(262_145), too_large),
         ("past the body limit", png(400 * 1024), too_large),
         ("empty", Vec::new(), "The badge image is empty."),
+        (
+            "513 pixels wide",
+            png_sized(513, 513, 64),
+            "Badge images can be at most 512\u{d7}512 pixels.",
+        ),
     ];
     for (what, file, message) in cases {
         let (st, v) = upload(&f, t, &me, &file).await;
@@ -373,18 +387,25 @@ async fn uploads_need_https_public_url_and_subscriptions() {
         ("MM_FEATURE_DISABLED", https_only),
     );
 
-    let Some((st, v)) = gated(|c| c.server.public_url = None).await else {
-        return;
-    };
-    assert_eq!((st, err(&v)), no_https, "no public_url");
-    let (st, v) = gated(|c| c.server.public_url = Some("http://mm.example".into()))
-        .await
-        .unwrap();
-    assert_eq!((st, err(&v)), no_https, "http");
-    let (st, v) = gated(|c| c.server.public_url = Some("https://".into()))
-        .await
-        .unwrap();
-    assert_eq!((st, err(&v)), no_https, "https without a host");
+    // Anything but a plain https origin (and path) would end up in every stored badge URL.
+    for public_url in [
+        None,
+        Some("http://mm.example"),
+        Some("https://"),
+        Some("https://:8443"),
+        Some("https://user@"),
+        Some("https://@"),
+        Some("https://user@mm.example"),
+        Some("https://:secret@mm.example"),
+        Some("https://mm.example?q"),
+        Some("https://mm.example#top"),
+    ] {
+        let Some((st, v)) = gated(|c| c.server.public_url = public_url.map(Into::into)).await
+        else {
+            return;
+        };
+        assert_eq!((st, err(&v)), no_https, "{public_url:?}");
+    }
     let (st, v) = gated(|c| c.monetization.subscriptions_enabled = false)
         .await
         .unwrap();

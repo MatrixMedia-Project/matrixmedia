@@ -172,18 +172,17 @@ OBS (30.x or later): Settings → Stream → Service **WHIP**, Server = the
 endpoint above, Bearer Token = the key. In Output, use an H.264 encoder with
 the keyframe interval at 2 s and B-frames at 0.
 
-ffmpeg 8.x has a WHIP muxer:
+A client must run full ICE: it tries every candidate in the answer, not
+only the first. A switch behind NAT with more than one network interface
+advertises several host candidates under one public address, and only one of
+them may be reachable. ffmpeg's own WHIP muxer (8.x) tries only the first
+candidate, so it can fail against such a switch even with a valid key.
 
-```sh
-ffmpeg -re -i input.mp4 \
-  -c:v libx264 -profile:v baseline -pix_fmt yuv420p -bf 0 -g 60 -keyint_min 60 \
-  -c:a libopus -ar 48000 -ac 2 \
-  -f whip -authorization "$MM_KEY" "$MM_WHIP_URL"
-```
-
-`-g 60` is 2 s at 30 fps. `-authorization` puts the key on ffmpeg's command
-line, where other users of the same machine can see it; run it on a host you
-control.
+To publish from ffmpeg, let ffmpeg encode to RTP and let a full-ICE client
+do WHIP. The forkable example `examples/plugin-whip-gateway/` does exactly
+that (ffmpeg → RTP → a pion gateway → WHIP). Encoder settings for ffmpeg:
+`-c:v libx264 -profile:v baseline -pix_fmt yuv420p -bf 0 -g 60 -keyint_min 60`
+(`-g 60` is 2 s at 30 fps) and `-c:a libopus -ar 48000 -ac 2`.
 
 ## Key rules at the edge
 

@@ -50,8 +50,9 @@ of labelled keys: revoke the bridge without rotating OBS.
 - **Never logged.** Not in logs, URLs or metric labels, by the server or by a
   plugin.
 
-Owner routes below are under `/_mm/client/v1`, require the creator's MM
-session (`Authorization: Bearer <MM session token>`), and act on the caller's
+Owner routes below are under `/_mm/client/v1`, require the creator's sign-in
+(`Authorization: Bearer` with an MM session token or the creator's Matrix
+access token), and act on the caller's
 own keys only. There is no user id in any path, so another creator's keys are
 unreachable. Error bodies are `{error, message, retry_after_ms}` with `MM_*`
 codes.

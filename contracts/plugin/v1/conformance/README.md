@@ -8,7 +8,7 @@ tools (`awk`, `sed`, `od`, `grep`). The exit code is the contract.
 
 **OBS remains the primary Class A conformance test.** The script checks the
 HTTP contract with a fixed offer and never sends media; its sessions never
-connect. Publishing from OBS (or ffmpeg's WHIP muxer) for a minute, watching
+connect. Publishing from OBS (or the pion gateway in `examples/plugin-whip-gateway/`) for a minute, watching
 it, and stopping it proves what the script cannot: media flows, viewers see
 it, and stop ends the broadcast.
 

@@ -2932,6 +2932,17 @@ paths:
         which — the code, not the number, is the contract), 404
         MM_NOT_FOUND (unknown, rotated-away or revoked key, deliberately
         indistinguishable).
+
+        Labelled keys (V080, `/_mm/client/v1/creator/me/keys`) are accepted
+        too: the creator's primary key is looked up first, unchanged, and a
+        labelled key only on a primary miss. A labelled key publishes only
+        with the `ingest.publish` scope, into its own `default_room_id`. A
+        labelled key that is unknown, rotated away, revoked, expired or
+        without `ingest.publish` (for example an `mm_key_…` analytics key)
+        gets the same 404 MM_NOT_FOUND as an unknown key, before the
+        suspension check. Both minted shapes (`mm_live_` + 64 lowercase hex,
+        `mm_key_` + 64 lowercase hex) are well-formed; anything else is the
+        400 above. The response schema is unchanged.
       security:
         - admin_token: []
       requestBody:

@@ -121,6 +121,15 @@ struct ResolveIngestResponse {
 /// default room or membership could not be checked (SEARCH-18; mm-core logs
 /// which). Never returns the key or its hash, and never logs the presented key.
 ///
+/// Two key tables, consulted in order: the creator's primary key
+/// (`mm_ingest_keys`, V061) exactly as before, then — only on a primary miss —
+/// labelled keys (`mm_creator_keys`, V080), which must carry `ingest.publish`.
+/// A labelled key that is unknown, rotated away, revoked, expired or lacks the
+/// scope gets the same 404 as an unknown key, before the suspension check, so
+/// no answer tells a key-holder more than "this key does not publish". Both
+/// minted shapes (`mm_live_`, `mm_key_`) count as well-formed for the same
+/// reason; anything else keeps today's 400.
+///
 /// A successful resolve also ensures a live broadcast exists for the
 /// creator (stream-ensure): their live stream in the default room is
 /// returned as-is, otherwise one is created through the same helpers the
@@ -133,22 +142,64 @@ async fn resolve_ingest_key(
     State(state): State<crate::state::SharedState>,
     Json(req): Json<ResolveIngestRequest>,
 ) -> Result<Json<ResolveIngestResponse>, ApiError> {
-    if !mm_db::ingest_db::is_well_formed(&req.key) {
+    if !mm_db::ingest_db::is_well_formed(&req.key)
+        && !mm_db::creator_keys::is_well_formed_labelled(&req.key)
+    {
         return Err(MMError::api(ErrorCode::InvalidRequest, "malformed ingest key").into());
     }
-    let row = mm_db::ingest_db::resolve_key(&state.signup_pool, &req.key)
+    let resolve_count = |result: &str| {
+        state
+            .metrics
+            .keys_resolve_total
+            .with_label_values(&[result])
+            .inc();
+    };
+    let primary = mm_db::ingest_db::resolve_key(&state.signup_pool, &req.key)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?;
-    let row = row
-        .ok_or_else(|| MMError::api(ErrorCode::NotFound, "ingest key not found"))?;
+    let row = match primary {
+        Some(row) => ResolvedIngestKey {
+            creator_user_id: row.creator_user_id,
+            default_room_id: row.default_room_id,
+            labelled_key_id: None,
+        },
+        None => {
+            let labelled = mm_db::creator_keys::resolve_labelled_key(&state.signup_pool, &req.key)
+                .await
+                .map_err(|e| MMError::Database(e.to_string()))?
+                .filter(|k| {
+                    mm_db::creator_keys::has_scope(
+                        &k.scopes,
+                        mm_db::creator_keys::SCOPE_INGEST_PUBLISH,
+                    )
+                });
+            match labelled {
+                Some(key) => ResolvedIngestKey {
+                    creator_user_id: key.creator_user_id,
+                    default_room_id: key.default_room_id,
+                    labelled_key_id: Some(key.id),
+                },
+                None => {
+                    resolve_count("unknown");
+                    return Err(MMError::api(ErrorCode::NotFound, "ingest key not found").into());
+                }
+            }
+        }
+    };
 
     let suspended =
         mm_db::moderation_db::is_user_suspended(&state.signup_pool, &row.creator_user_id)
             .await
             .map_err(|e| MMError::Database(e.to_string()))?;
     if suspended {
+        resolve_count("suspended");
         return Err(MMError::api(ErrorCode::Forbidden, "creator suspended").into());
     }
+    resolve_count(if row.labelled_key_id.is_some() {
+        "labelled"
+    } else {
+        "primary"
+    });
 
     // Creator broadcast defaults ride along so the media plane need not
     // re-read them; absent row = the documented defaults.
@@ -184,8 +235,13 @@ async fn resolve_ingest_key(
     let stream_id = ensure_ingest_stream(&state, &row.creator_user_id, &room_id, min_stream)
         .await?;
 
-    // Best-effort last-used stamp: never fail a publish over bookkeeping.
-    if let Err(e) = mm_db::ingest_db::touch_last_used(&state.signup_pool, &row.creator_user_id).await {
+    // Best-effort last-used stamp: never fail a publish over bookkeeping. A
+    // labelled key stamps only its own row; the primary key, its creator's.
+    let stamped = match row.labelled_key_id {
+        None => mm_db::ingest_db::touch_last_used(&state.signup_pool, &row.creator_user_id).await,
+        Some(id) => mm_db::creator_keys::touch_labelled_last_used(&state.signup_pool, id).await,
+    };
+    if let Err(e) = stamped {
         tracing::warn!(error = %e, "ingest resolve: last-used stamp failed (continuing)");
     }
 
@@ -198,6 +254,15 @@ async fn resolve_ingest_key(
         default_recording_min_tier: min_recording,
         ads_enabled: ads,
     }))
+}
+
+/// The creator and default room a presented key resolved to, from whichever
+/// table matched. `labelled_key_id` is the `mm_creator_keys` row for a
+/// labelled key, `None` for the primary key.
+struct ResolvedIngestKey {
+    creator_user_id: String,
+    default_room_id: Option<String>,
+    labelled_key_id: Option<uuid::Uuid>,
 }
 
 /// Return the creator's live stream in `room_id`, creating the broadcast

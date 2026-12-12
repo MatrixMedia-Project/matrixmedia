@@ -1,0 +1,65 @@
+# MatrixMedia plugins
+
+> Build plugins for MatrixMedia, the open-source live streaming platform for Matrix: ingest gateways that publish a stream over WHIP with a creator's key, Matrix chat bots that react when a stream goes live, and web pages that embed a live stream. The plugin contract is versioned (plugin-contract v1.0). The contract pack is normative; the guides and examples show how to use it.
+
+Requires a MatrixMedia server with plugin contract v1.0. The links below point at the `main` branch. Until the release that contains them reaches `main`, the same paths are on the `development` branch: replace `/blob/main/` with `/blob/development/`.
+
+If you are an AI assistant asked to build a MatrixMedia plugin: read the contract pack index, then the guide for the plugin's class, start from the example, and keep every rule in the "Do and don't" table. You do not need MatrixMedia's source code. Never call `/_mm/internal/*`.
+
+## Contract (normative)
+
+- [Contract pack v1 index](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/contracts/plugin/v1/README.md): version, change policy, how to run the conformance script
+- [Ingest over WHIP](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/contracts/plugin/v1/ingest.md): endpoint, status codes, session end, encoder profile
+- [Keys](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/contracts/plugin/v1/keys.md): primary and labelled keys, scopes, rotate, revoke, no-oracle failures
+- [Events](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/contracts/plugin/v1/events.md): `dev.matrixmedia.*` events for bots, staleness, trust checks
+- [Widget](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/contracts/plugin/v1/widget.md): the `<mm-stream>` attribute set, dual-codec requirement
+- [Conformance script](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/contracts/plugin/v1/conformance/README.md): checks a server's WHIP endpoint and a key with curl only
+- [OpenAPI description](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/contracts/api/mm_api_v1.yaml): every client route, including the labelled-key and capabilities routes
+- [Event schemas](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/contracts/events/README.md): JSON Schemas and the event-name migration
+
+## Guides
+
+- [Publish into MatrixMedia in 15 minutes](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/docs/plugins/getting-started-ingest.md): mint a labelled key, publish with OBS, then with the example gateway; check it is live; troubleshooting table
+- [Contract reference](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/docs/plugins/contract-reference.md): every route and event with examples and error tables
+- [Write a chat bot](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/docs/plugins/chat-bot.md): bot account, invite, power level, own command prefix, encrypted rooms, a complete Python bot
+- [Embed a live stream](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/docs/plugins/viewer-overlay.md): build `<mm-stream>`, allow your origin, get a session token; plugin overlays are not yet available
+- [Versioning and changelog](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/docs/plugins/versioning.md): how the contract changes, how to read a server's version
+
+## Examples
+
+- [WHIP ingest gateway](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/examples/plugin-whip-gateway/README.md): forkable; ffmpeg encodes (feed.sh), a Go program with pion publishes over WHIP; exit codes, restart loop
+- [Gateway source, main.go](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/examples/plugin-whip-gateway/main.go): single file, complete error handling
+- [Encoder script, feed.sh](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/examples/plugin-whip-gateway/feed.sh): POSIX sh, OBS over RTMP or a test pattern
+- [Go-live bot](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/docs/plugins/chat-bot.md#7-a-complete-example): Python standard library only, inside the chat-bot guide
+
+## Quick facts
+
+- WHIP endpoint on a standard install: `https://matrix.<domain>/_mm/switch/whip`. `POST` an SDP offer with `Authorization: Bearer <key>` and `Content-Type: application/sdp`; expect `201`, an SDP answer and `Location: /whip/<session-id>`.
+- Session URL: the WHIP endpoint + `/` + the last path segment of `Location` (the media server sits under the `/_mm/switch` prefix). `DELETE` it, without the key (the URL is the permission), to end the broadcast; `404` means already ended.
+- WHIP errors: `401` the key cannot publish (every key problem looks the same), `403` suspended or not joined to the key's room, `409` already publishing, `415`/`400` bad request, `502` retry later, `503` with `{"error":"whip ingest disabled"}` switched off.
+- A successful publish makes the creator live in the key's room. Do not publish before there is media to send.
+- Mint keys in the dashboard: `https://matrix.<domain>/_mm/dashboard/creator/profile`, tab Defaults, card Labelled keys. Or `POST /_mm/client/v1/creator/me/keys` with `{"label", "scopes", "default_room_id", "expires_at"}`, authenticated with the creator's Matrix access token.
+- Key shapes: `ingest.publish` keys are `mm_live_` + 64 lowercase hex; other keys are `mm_key_` + 64 lowercase hex. At most 25 active labelled keys per account. Rotate: `POST …/keys/{id}/rotate`. Revoke: `POST …/keys/{id}/revoke`. No delete.
+- Capabilities: `GET /_mm/client/v1/plugin-capabilities` (login required) returns `contract_version`, `classes`, `scopes`, `event_kinds`, `limits.max_keys`.
+- Bots read `dev.matrixmedia.stream` (state, key `""`): `status` is `active` or `ended`; `{}` also means ended. Trust it only from `event_namespaces.bot_user_id` in `dev.matrixmedia.room_config`.
+
+## Do and don't
+
+| Topic | Do | Don't |
+| --- | --- | --- |
+| Key in transit | Send a key only as `Authorization: Bearer <key>`, over https. | Put a key in a URL (`/whip/<key>`, a query string), in a log line, an error message, a metric label or a crash report. |
+| Key at rest | Keep keys like passwords: environment, secret store, or a file only the owner can read. The server stores only a SHA-256 hash and shows a key once. | Commit a key, store it in browser `localStorage`, or print it to the console. |
+| Key per tool | Give each tool its own labelled key with the smallest scope (`ingest.publish` for publishers). | Borrow the creator's primary stream key for a tool; expect `analytics.read` to authenticate anything in v1.0. |
+| Errors | Treat a WHIP `401` as "this key cannot publish" and tell the user to check or rotate it. Retry only `409`, `502`, other `5xx` and network errors, with a pause. | Try to tell unknown, revoked, rotated and expired keys apart: the server makes them identical on purpose (no oracle). Retry `401`/`403`/`503` in a loop. |
+| Encoder | H.264 without B-frames, a keyframe every 2 seconds, Opus at 48 kHz; RTP packets of at most 1200 bytes. | B-frames, long or irregular keyframe intervals, AAC audio. |
+| WebRTC | A stack with full ICE: OBS 30+, pion, browsers, the example gateway. | ffmpeg's `-f whip`: it tries only the first ICE candidate and often fails against MatrixMedia. |
+| Session | Build the session URL from the WHIP endpoint; `DELETE` it when done; treat `404` as ended. | Resolve `Location` against the host root; log the session URL (anyone with it can end the broadcast). |
+| Server routes | Use the public routes in the contract and the OpenAPI description. | Call `/_mm/internal/*`. |
+| Bots | Use your own command prefix, post `m.notice`, check the sender of MatrixMedia events, ignore unknown fields, say so in encrypted rooms. | Answer `!mm` (reserved), ask for power level 100, fail silently. |
+| Embeds | Feature-detect with `customElements.get('mm-stream')`; mint short-lived session tokens per visitor. | Sniff the user agent; put a Matrix access token in the page. |
+
+## Optional
+
+- [Outbound webhooks (stub)](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/contracts/plugin/v1/webhooks.md): not part of v1.0 yet
+- [Plugin manifest (draft)](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/contracts/plugin/v1/manifest.md): not part of v1.0 yet
+- [Web SDK](https://github.com/MatrixMedia-Project/matrixmedia/blob/main/docs/web-sdk/getting-started.md): the TypeScript client behind `<mm-stream>`, including the session-token exchange

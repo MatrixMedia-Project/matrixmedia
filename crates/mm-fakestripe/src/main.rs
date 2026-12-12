@@ -9,6 +9,13 @@
 //!   - `GET  /v1/accounts/{id}`         → retrieve an account
 //!   - `POST /v1/checkout/sessions`     → create a checkout session and
 //!                                        schedule a signed webhook back to mm-core
+//!   - `GET|POST|DELETE /v1/subscriptions/{id}`
+//!                                      → retrieve, update (cancel_at_period_end) or
+//!                                        cancel a stateful subscription
+//!   - `POST /_mm/seed_subscription`    → adopt an existing subscription (fake-only,
+//!                                        sends no webhook)
+//!   - `POST /_mm/cancel_subscription/{id}` → simulate a cancellation webhook
+//!   - anything else                    → Stripe-shaped 404 (`resource_missing`)
 //!
 //! On checkout creation, the fake fires a `checkout.session.completed` event back to
 //! `MM_FAKESTRIPE_WEBHOOK_URL` after a short delay, signed with
@@ -27,6 +34,10 @@
 //!   MM_FAKESTRIPE_STATE_FILE        optional path; subscriptions persist there and
 //!                                   survive restarts. A corrupt or unwritable file
 //!                                   stops startup. Unset = memory-only.
+//!
+//! Renewal: every interval the sweeper renews an `active`/`past_due` subscription
+//! whose period ended (cancelling it instead if `cancel_at_period_end`); seeded
+//! subscriptions whose period had already lapsed are adopted frozen (`renew = false`).
 //!
 //! All fake IDs are `acct_fakeXXX`, `cs_fakeXXX`, `pi_fakeXXX`, `evt_fakeXXX`.
 

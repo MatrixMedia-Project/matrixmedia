@@ -7,7 +7,9 @@ normative: if the two disagree, the pack wins (and please open an issue).
 The machine-readable API description is
 [`contracts/api/mm_api_v1.yaml`](../../contracts/api/mm_api_v1.yaml).
 
-Requires a MatrixMedia server with plugin contract v1.0.
+Requires a MatrixMedia server with plugin contract v1.0: the server release
+that contains migration V080 (on `development` now, not yet in a tagged
+release).
 
 ## Conventions
 
@@ -257,14 +259,16 @@ logs: plugins must not use it.
 | 400 | `{"error":"invalid SDP offer"}` | Empty or unusable SDP. | No: fix the client. |
 | 401 | `{"error":"missing stream key"}` | No key sent. | No. |
 | 401 | `{"error":"unknown stream key"}` | The key cannot publish: unknown, rotated, revoked, expired, without `ingest.publish`, malformed, or a primary key without a default room. Deliberately indistinguishable. | No: check the key. |
-| 403 | `{"error":"stream key not accepted"}` | The key is valid but may not go live: the account is suspended, or it has not joined the key's room. | No. |
+| 403 | `{"error":"stream key not accepted"}` | The key is valid but may not go live: the account is suspended, it has not joined the key's room, or the room's stream-host allow-list leaves it out. | No. |
 | 409 | `{"error":"a publisher is already live for this stream key"}` | The broadcast already has a publisher (another encoder, the app, or a dropped connection not yet timed out). | After the other publisher stops (about 10 s for a dropped one). |
 | 415 | `{"error":"Content-Type must be application/sdp"}` | Wrong content type. Checked after the key. | No: fix the client. |
 | 500 | `{"error":"internal error"}` | The media server could not set up the connection. | Yes, later. |
-| 502 | `{"error":"key resolution failed"}` | The server could not check the key or start the broadcast, for example because someone else is live in that room. | Yes, later. |
+| 502 | `{"error":"key resolution failed"}` | The server could not check the key or start the broadcast, for example because another user is live in that room. | Yes, later. |
 | 503 | `{"error":"whip ingest disabled"}` | The operator switched WHIP ingest off. | No: ask the operator. |
 
 The error bodies are JSON but sent as `text/plain`; read the status first.
+In short: retry `409`, `500`, `502` (and any other `5xx` but `503`) with a
+growing pause; never retry a `4xx` or `503`.
 
 The key is checked first. Once it is accepted, the server has already made
 sure the broadcast exists, so a request that then fails with `415`, `400`,
@@ -278,12 +282,16 @@ publish reuses it, otherwise the server ends it after its idle grace period.
 ended. If a publisher disappears without `DELETE`, the server ends the
 broadcast itself a few seconds after the media connection drops.
 
-The `Location` value is relative to the media server's root, and a standard
-install publishes the media server under `/_mm/switch`. Build the session URL
-as the WHIP endpoint plus `/` plus the last path segment of `Location`
-(`https://matrix.example.org/_mm/switch/whip/9f2c4e1a…`). Plain RFC 3986
-resolution would give `https://matrix.example.org/whip/9f2c4e1a…`, which does
-not reach the media server.
+The session URL is `{switch}` + `Location`, where `{switch}` is the media
+server's base URL, prefix included: on a standard install
+`https://matrix.example.org/_mm/switch`, giving
+`https://matrix.example.org/_mm/switch/whip/9f2c4e1a…`. That is the same as
+the WHIP endpoint plus `/` plus the session id. Do not resolve `Location`
+against the host root: in v1.0 the media server leaves its `/_mm/switch`
+prefix out of `Location` (a known issue, see
+[ingest.md](../../contracts/plugin/v1/ingest.md#session-url)), so plain
+RFC 3986 resolution gives `https://matrix.example.org/whip/9f2c4e1a…`, which
+does not reach the media server.
 
 The session URL is a capability: anyone who has it can end the broadcast.
 `DELETE` and `PATCH` need no key, so do not send the key there, and do not log
@@ -364,7 +372,10 @@ numbers.
 
 State event, state key `""`: this room is a MatrixMedia room run by
 `mm_server_url`. `event_namespaces.bot_user_id` names the server's bot, the
-only sender to trust for `dev.matrixmedia.stream`.
+only sender to trust for `dev.matrixmedia.stream`. Believe it only when the
+room marker's sender is a room admin (power level at least what changing
+`m.room.power_levels` needs): in most rooms moderators can send this event
+too.
 
 ```json
 {"version": 2, "enabled": true, "mm_server_url": "https://matrix.example.org",
@@ -388,9 +399,11 @@ Timeline event after a completed donation:
 ```
 
 While a server runs its legacy event contract (the default during the
-namespace migration), donations are written under the legacy event name only.
-See [`contracts/events/README.md`](../../contracts/events/README.md) before
-you depend on this event.
+namespace migration), donations are written under the legacy event name
+`com.matrixmedia.donation` only, with the same content. Accept both names,
+check the sender of both, and deduplicate on `donation_id`. See
+[`contracts/events/README.md`](../../contracts/events/README.md) before you
+depend on this event.
 
 ### Rules for every event
 

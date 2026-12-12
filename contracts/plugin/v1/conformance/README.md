@@ -37,13 +37,15 @@ response bodies or session URLs either.
 Use a throwaway test creator and a throwaway room the creator has joined: a
 full run starts and ends a broadcast there ([Side effects](#side-effects)).
 
-- **Today: the primary stream key.** In the dashboard, open My Defaults →
+- **On any server with WHIP ingest: the primary stream key.** In the
+  dashboard, open My Defaults →
   "Stream key (encoder ingest)", create the key, set the test room as its
   default room, and copy the key (it is shown once). Or call `POST /_mm/client/v1/creator/me/ingest-key`
   with `{"default_room_id": "!test-room:example.com"}` as that creator
   ([keys.md](../keys.md#primary-stream-key-live)).
-- **Once the server runs the mm-core release that contains V080: a labelled
-  key.** Create one with scope `ingest.publish` and the test room as its
+- **On a server release that contains migration V080 (on `development` now,
+  not yet in a tagged release): a labelled key.** Create one with scope
+  `ingest.publish` and the test room as its
   default room (dashboard labelled keys, or `POST
   /_mm/client/v1/creator/me/keys`). Prefer it: revoke it after the run without
   touching the creator's primary key.

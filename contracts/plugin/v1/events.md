@@ -15,7 +15,7 @@ Matrix Client-Server API plus these schemas.
 | --- | --- | --- |
 | `dev.matrixmedia.stream` | State, state key `""` | `contracts/events/dev.matrixmedia.stream.json` |
 | `dev.matrixmedia.room_config` | State, state key `""` | `contracts/events/dev.matrixmedia.room_config.json` |
-| `dev.matrixmedia.donation` | Timeline | `contracts/events/dev.matrixmedia.donation.json` |
+| `dev.matrixmedia.donation` | Timeline | `contracts/events/dev.matrixmedia.donation.json`. Default servers write it as `com.matrixmedia.donation` today: [accept both](#names-during-the-namespace-rename) |
 
 These are the `event_kinds` that `plugin-capabilities` reports
 ([keys.md](keys.md#capabilities)). The other schemas in `contracts/events/`
@@ -28,7 +28,8 @@ send them.
 
 The contract names are the `dev.matrixmedia.*` names above. Match the event
 type as a whole string. Legacy `com.matrixmedia.*` mirrors may still appear
-during the namespace rename; plugins must not depend on them.
+during the namespace rename; plugins must not depend on them, with one
+exception: donations (below).
 
 What a server writes today depends on its legacy event contract setting
 (`contracts/events/README.md`, "What the server writes"):
@@ -40,8 +41,11 @@ What a server writes today depends on its legacy event contract setting
 - `dev.matrixmedia.room_config` has no other name; no setting changes it.
 - **`dev.matrixmedia.donation` is written only once the operator has retired
   the legacy contract.** While it is active (today's default), the server
-  sends each donation once, under its legacy name only, so a v1 plugin sees
-  no `dev.matrixmedia.donation` on that server.
+  sends each donation once, under its legacy name `com.matrixmedia.donation`
+  only, so a plugin that reads only `dev.matrixmedia.donation` sees no
+  donations on that server. A plugin that reads donations therefore accepts
+  both names. The content is the same under either name; apply the same
+  sender check to both and deduplicate on `donation_id`.
 
 A plugin can tell which case applies from the `event_namespaces.write` field
 in the room's `dev.matrixmedia.room_config` (or in the server's
@@ -60,10 +64,15 @@ it.
 - **Check the sender.** Any room member can send a timeline event of any
   type, so a `dev.matrixmedia.donation` from anyone but the MatrixMedia bot
   is not a donation. The bot's user id is in `event_namespaces.bot_user_id`
-  (room marker or auth answer). For state, the server also requires power
-  level 100 for `dev.matrixmedia.stream` and `dev.matrixmedia.room_config`
-  in rooms where its bot has the power to set that (setting
-  `matrix.pin_event_power_levels`, on by default).
+  (room marker or auth answer). Trust a room marker's `bot_user_id` only
+  when the marker's sender is a room admin (power level at least what
+  changing `m.room.power_levels` needs), or use a bot id you were configured
+  with. A server can also require power level 100 for
+  `dev.matrixmedia.stream` and `dev.matrixmedia.room_config` in rooms where
+  its bot has the power to set that (setting
+  `matrix.pin_event_power_levels`), but that setting is off by default, so in
+  most rooms any member at the room's `state_default` level (usually
+  moderators) can send these state events.
 - **State is not truth for long.** Matrix state is the last thing written,
   not proof that it is still true. Reconcile through the REST API before you
   act on it ([Staleness](#staleness-and-reconciling)).
@@ -141,8 +150,9 @@ A timeline event sent by the server's bot after a donation succeeds:
 `currency`; for Lightning (`currency: "sats"`) it is an approximate USD-cent
 value, as the schema says. The bot also sends
 a human-readable `m.room.message` notice; read the event, not the notice.
-Deduplicate on `donation_id`. See [Names during the namespace
-rename](#names-during-the-namespace-rename) for when this name is on the
+Deduplicate on `donation_id`. Accept the legacy name
+`com.matrixmedia.donation` too: see [Names during the namespace
+rename](#names-during-the-namespace-rename) for when each name is on the
 wire.
 
 ## End-to-end encrypted rooms

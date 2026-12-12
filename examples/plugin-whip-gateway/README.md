@@ -7,8 +7,10 @@ server over WHIP (RFC 9725) with a creator's ingest key.
 The normative rules are in the plugin contract:
 [`contracts/plugin/v1/ingest.md`](../../contracts/plugin/v1/ingest.md) and
 [`contracts/plugin/v1/keys.md`](../../contracts/plugin/v1/keys.md). Requires a
-MatrixMedia server with plugin contract v1.0 for labelled keys; the creator's
-primary stream key works on any server with WHIP ingest.
+MatrixMedia server with plugin contract v1.0 (the server release that
+contains migration V080: on `development` now, not yet in a tagged release)
+for labelled keys; the creator's primary stream key works on any server with
+WHIP ingest.
 
 ## How it works
 
@@ -186,13 +188,18 @@ LOOP=1 ./feed.sh rtmp
 
 ## Session URL detail
 
-The server answers `Location: /whip/<session-id>`, relative to the media
-server's root. A standard install publishes the media server under the
-`/_mm/switch` path prefix, so a plain RFC 3986 resolution
-(`https://matrix.example.org/whip/<id>`) misses it. The gateway builds the
-session URL as `MM_WHIP_URL` + `/<session-id>` instead (`sessionURL` in
-`main.go`). If the `DELETE` fails anyway, the server still ends the broadcast
-a few seconds after the gateway closes the connection.
+The contract's rule is: session URL = `{switch}` + `Location`, where
+`{switch}` is the media server's base URL with its path prefix
+([ingest.md](../../contracts/plugin/v1/ingest.md#session-url)). The server
+answers `Location: /whip/<session-id>`, so with
+`MM_WHIP_URL=https://matrix.example.org/_mm/switch/whip` that is
+`https://matrix.example.org/_mm/switch/whip/<session-id>`. The gateway builds
+the same URL as `MM_WHIP_URL` + `/<session-id>` (`sessionURL` in `main.go`);
+the two rules are equivalent. Do not resolve `Location` per RFC 3986 against
+the host (`https://matrix.example.org/whip/<id>`): in v1.0 the media server
+leaves its `/_mm/switch` prefix out of `Location`, a known issue, and that
+URL misses it. If the `DELETE` fails anyway, the server still ends the
+broadcast a few seconds after the gateway closes the connection.
 
 ## Check your setup without media
 

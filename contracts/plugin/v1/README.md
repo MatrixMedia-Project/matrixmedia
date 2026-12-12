@@ -10,16 +10,19 @@ Version: **`plugin-contract v1.0`**
 A MatrixMedia plugin is a separate program that talks to a MatrixMedia
 server over HTTP, WHIP or Matrix: an RTMP-to-WHIP bridge, a phone encoder, a
 chat bot, a go-live poster. It never links into mm-core or mm-switch, so a
-crash, a slow plugin or a hostile one degrades that plugin, never the
-broadcast. This directory is the contract such a program builds against: what
-it may call, what it gets back, and what it must never do.
+crash, a slow plugin or a hostile one cannot take down the server or anyone
+else's broadcast. An ingest plugin is the publisher of its own broadcast, so
+when it crashes that broadcast ends (the switch notices within seconds,
+[ingest.md](ingest.md#ending-and-updating-a-session)). This directory is the
+contract such a program builds against: what it may call, what it gets back,
+and what it must never do.
 
 ## Files
 
 | File | Status | Covers |
 | --- | --- | --- |
 | [ingest.md](ingest.md) | Normative | Class A: WHIP publish to mm-switch, error table, encoder profile, key rules at the edge |
-| [keys.md](keys.md) | Normative | The primary stream key (live today) and labelled scoped keys (ship with the mm-core release that contains migration V080) |
+| [keys.md](keys.md) | Normative | The primary stream key and labelled scoped keys |
 | [events.md](events.md) | Normative | Class C: the `dev.matrixmedia.*` Matrix events a plugin reads, and how to read them safely |
 | [widget.md](widget.md) | Normative | Class B (embed only): the `<mm-stream>` element and the dual-codec rule for switch viewers |
 | [webhooks.md](webhooks.md) | STUB | Class E outbound webhooks: not built; lands with Phase 6a |
@@ -31,15 +34,18 @@ it may call, what it gets back, and what it must never do.
 | Class | What it is | In v1.0 |
 | --- | --- | --- |
 | A | Ingest gateways and publishers (OBS, bridges, encoders) | Yes: [ingest.md](ingest.md), [keys.md](keys.md), conformance script |
-| B | Viewer extensions and overlays | The `<mm-stream>` embed only ([widget.md](widget.md)). The first-party OBS overlay token (`/_mm/client/v1/creator/me/overlay-token`) exists in `contracts/api/mm_api_v1.yaml` but is not part of this pack |
+| B | Viewer extensions and overlays | The `<mm-stream>` embed only ([widget.md](widget.md)), and not listed in `plugin-capabilities` `classes`, which is `["A", "C"]`: the embed is a web page calling the client API and needs no server-side plugin surface. `B` is listed once plugin overlays ship. The first-party OBS overlay token (`/_mm/client/v1/creator/me/overlay-token`) exists in `contracts/api/mm_api_v1.yaml` but is not part of this pack |
 | C | Chat and bot integrations over Matrix | Yes: [events.md](events.md). No MatrixMedia API is involved; the contract is Matrix plus the event schemas |
 | D | Server-side processors (job API) | No. Not designed into v1 |
 | E | Analytics and webhook consumers | No. [webhooks.md](webhooks.md) is a stub; `analytics.read` keys can be minted but authenticate nothing yet ([keys.md](keys.md)) |
 
-Once the mm-core release containing V080 ships, `GET
-/_mm/client/v1/plugin-capabilities` answers the same facts in machine-readable
-form (`contract_version`, `classes`, `scopes`, `event_kinds`, `limits`); see
-[keys.md](keys.md#capabilities).
+`GET /_mm/client/v1/plugin-capabilities` answers the same facts in
+machine-readable form (`contract_version`, `classes`, `scopes`,
+`event_kinds`, `limits`); see [keys.md](keys.md#capabilities).
+
+Labelled keys and `plugin-capabilities` are available from the server release
+that contains migration V080: on the `development` branch now, not yet in a
+tagged release. The primary stream key and WHIP ingest predate them.
 
 ## Normative sources
 
@@ -53,7 +59,7 @@ The prose in this pack is derived. The normative sources are:
     routes, status codes, the resolve-to-edge error mapping, ICE timeouts;
   - `crates/mm-db/src/ingest_db.rs`: key format (`KEY_PREFIX`), hashing,
     resolve semantics of the primary key;
-  - once V080 ships, `crates/mm-db/src/creator_keys.rs`
+  - `crates/mm-db/src/creator_keys.rs`
     (`KNOWN_SCOPES`, `MAX_ACTIVE_KEYS_PER_CREATOR`) and
     `PLUGIN_CONTRACT_VERSION` in `crates/mm-api/src/creator.rs`, which must
     equal the version at the top of this file.
@@ -80,9 +86,9 @@ The pack is versioned as a whole: `plugin-contract v<major>.<minor>`.
   (`contracts/plugin/v2/`); v1 stays readable for the deprecation window.
 
 There is no version negotiation on the wire. A plugin that needs a later
-minor version checks `contract_version` from `plugin-capabilities` (once
-shipped) and refuses to start when it is too old: fail at setup, never
-mid-show.
+minor version checks `contract_version` from `plugin-capabilities` and
+refuses to start when it is too old (or when the route answers `404`: the
+server predates labelled keys): fail at setup, never mid-show.
 
 ## Rules for every plugin
 

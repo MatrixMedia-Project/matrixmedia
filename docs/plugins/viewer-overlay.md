@@ -1,5 +1,8 @@
 # Embed a live stream on a web page
 
+> This page covers the `<mm-stream>` embed only. Plugin overlays do not exist
+> yet; the file keeps its name so existing links still work.
+
 Viewer plugins put MatrixMedia streams in front of people outside the
 MatrixMedia apps. Today that means the `<mm-stream>` custom element: one tag
 that plays a room's live stream on any web page.
@@ -52,38 +55,48 @@ calls and the player stays empty.
 
 The `token` attribute is a MatrixMedia session token for the account that
 watches. You get one by exchanging a Matrix OpenID token for it. The OpenID
-token proves who the user is without handing over their Matrix login.
+token proves who the user is without handing over their Matrix login. It
+always comes from the viewer's own homeserver, which need not be the
+MatrixMedia server's.
+
+Two routes exchange it. Both return a session token that lasts 900 seconds;
+they differ in which accounts they accept:
+
+| Route | Body | Accepts |
+| --- | --- | --- |
+| `POST /_mm/widget/v1/session` ([widget.md](../../contracts/plugin/v1/widget.md#the-token)) | `{"openid_access_token": "<access_token>"}` | Accounts on the MatrixMedia server's own homeserver only. No refresh token. |
+| `POST /_mm/client/v1/auth/token` (in the [OpenAPI description](../../contracts/api/mm_api_v1.yaml); what `<mm-stream>` and the web SDK use) | `{"openid_token": <the whole OpenID token object>}` | Accounts on the MatrixMedia server's own homeserver, and on other homeservers when the server federates with them. Also returns `refresh_token`. |
 
 From a shell, for testing:
 
 ```sh
-MM_SERVER="https://matrix.example.org"
+MM_SERVER="https://matrix.example.org"          # the MatrixMedia server
+MATRIX_HOMESERVER="https://matrix.example.org"  # the viewer's own homeserver
 MATRIX_USER='@viewer:example.org'
 printf 'Matrix access token: '; stty -echo; read -r MATRIX_TOKEN; stty echo; echo
 
-# 1. Ask the homeserver for a short-lived OpenID token (it proves identity, nothing more).
+# 1. Ask the viewer's homeserver for a short-lived OpenID token (it proves identity, nothing more).
 umask 077
 curl -sS --fail -X POST \
   -H "Authorization: Bearer $MATRIX_TOKEN" -H "Content-Type: application/json" -d '{}' \
-  "$MM_SERVER/_matrix/client/v3/user/$(jq -rn --arg u "$MATRIX_USER" '$u|@uri')/openid/request_token" \
+  "$MATRIX_HOMESERVER/_matrix/client/v3/user/$(jq -rn --arg u "$MATRIX_USER" '$u|@uri')/openid/request_token" \
   > openid.json
 
-# 2. Exchange it for a MatrixMedia session token.
+# 2. Exchange it for a MatrixMedia session token (an account on the MatrixMedia server's homeserver).
 curl -sS --fail -X POST -H "Content-Type: application/json" \
-  -d "$(jq '{openid_token: .}' openid.json)" \
-  "$MM_SERVER/_mm/client/v1/auth/token" > session.json
+  -d "$(jq '{openid_access_token: .access_token}' openid.json)" \
+  "$MM_SERVER/_mm/widget/v1/session" > session.json
+# An account on another homeserver uses the client route instead:
+#   -d "$(jq '{openid_token: .}' openid.json)" "$MM_SERVER/_mm/client/v1/auth/token"
 rm openid.json
 jq '{user_id, expires_in}' session.json   # the token itself is .mm_token
 ```
 
-The response holds `mm_token` (the value for `token`), `refresh_token`,
-`user_id` and `expires_in` (seconds). The contract's widget page shows the
-equivalent widget route, `POST /_mm/widget/v1/session` with
-`{"openid_access_token": "..."}`, which returns the same kind of token for
-900 seconds; either works. In a web app, do the same with the SDK's
-`exchangeOpenIdToken` (see
-[the web SDK auth model](../web-sdk/getting-started.md#auth-model)) and refresh
-the token before it expires.
+The response holds `mm_token` (the value for `token`), `user_id` and
+`expires_in` (seconds); the client route adds `refresh_token`. In a web app,
+use the SDK's `exchangeOpenIdToken`, which calls the client route (see
+[the web SDK auth model](../web-sdk/getting-started.md#auth-model)), and get a
+new token before the old one expires.
 
 The session token is a credential for that account: anyone who can read your
 page can use it until it expires. Mint a fresh one per visitor or session on

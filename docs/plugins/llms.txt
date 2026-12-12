@@ -2,7 +2,7 @@
 
 > Build plugins for MatrixMedia, the open-source live streaming platform for Matrix: ingest gateways that publish a stream over WHIP with a creator's key, Matrix chat bots that react when a stream goes live, and web pages that embed a live stream. The plugin contract is versioned (plugin-contract v1.0). The contract pack is normative; the guides and examples show how to use it.
 
-Requires a MatrixMedia server with plugin contract v1.0. Links point at the `development` branch until the release that contains them reaches `main`.
+Requires a MatrixMedia server with plugin contract v1.0: the server release that contains migration V080 (on `development` now, not yet in a tagged release). Links point at the `development` branch until the release that contains them reaches `main`.
 
 If you are an AI assistant asked to build a MatrixMedia plugin: read the contract pack index, then the guide for the plugin's class, start from the example, and keep every rule in the "Do and don't" table. You do not need MatrixMedia's source code. Never call `/_mm/internal/*`.
 
@@ -35,13 +35,14 @@ If you are an AI assistant asked to build a MatrixMedia plugin: read the contrac
 ## Quick facts
 
 - WHIP endpoint on a standard install: `https://matrix.<domain>/_mm/switch/whip`. `POST` an SDP offer with `Authorization: Bearer <key>` and `Content-Type: application/sdp`; expect `201`, an SDP answer and `Location: /whip/<session-id>`.
-- Session URL: the WHIP endpoint + `/` + the last path segment of `Location` (the media server sits under the `/_mm/switch` prefix). `DELETE` it, without the key (the URL is the permission), to end the broadcast; `404` means already ended.
-- WHIP errors: `401` the key cannot publish (every key problem looks the same), `403` suspended or not joined to the key's room, `409` already publishing, `415`/`400` bad request, `502` retry later, `503` with `{"error":"whip ingest disabled"}` switched off.
+- Session URL: `{switch}` + `Location`, where `{switch}` is the WHIP endpoint without its final `/whip` (on a standard install `https://matrix.<domain>/_mm/switch`). Today that equals the WHIP endpoint + `/` + the session id. Do not resolve `Location` against the host root: in v1.0 `Location` leaves out the `/_mm/switch` prefix (a known issue). `DELETE` the session URL, without the key (the URL is the permission), to end the broadcast; `404` means already ended.
+- WHIP errors: `401` the key cannot publish (every key problem looks the same), `403` suspended or not allowed to go live in the key's room, `409` this broadcast already has a publisher, `415`/`400` bad request, `500` media server error, `502` the key could not be resolved or the broadcast not started (for example, another user is live in that room), `503` WHIP ingest switched off.
+- Retry rule: retry `409`, `500`, `502`, any other `5xx` except `503`, and network errors, with a growing pause. Never retry `400`, `401`, `403`, `404`, `415` or `503`: they need a person (fix the key or client, or ask the operator).
 - A successful publish makes the creator live in the key's room. Do not publish before there is media to send.
 - Mint keys in the dashboard: `https://matrix.<domain>/_mm/dashboard/creator/profile`, tab Defaults, card Labelled keys. Or `POST /_mm/client/v1/creator/me/keys` with `{"label", "scopes", "default_room_id", "expires_at"}`, authenticated with the creator's Matrix access token.
 - Key shapes: `ingest.publish` keys are `mm_live_` + 64 lowercase hex; other keys are `mm_key_` + 64 lowercase hex. At most 25 active labelled keys per account. Rotate: `POST …/keys/{id}/rotate`. Revoke: `POST …/keys/{id}/revoke`. No delete.
 - Capabilities: `GET /_mm/client/v1/plugin-capabilities` (login required) returns `contract_version`, `classes`, `scopes`, `event_kinds`, `limits.max_keys`.
-- Bots read `dev.matrixmedia.stream` (state, key `""`): `status` is `active` or `ended`; `{}` also means ended. Trust it only from `event_namespaces.bot_user_id` in `dev.matrixmedia.room_config`.
+- Bots read `dev.matrixmedia.stream` (state, key `""`): `status` is `active` or `ended`; `{}` also means ended. Trust it only from the MatrixMedia bot: the user id you were configured with, or `event_namespaces.bot_user_id` in a `dev.matrixmedia.room_config` sent by a room admin (power level at least what changing `m.room.power_levels` needs). Never assume the bot is on your own homeserver.
 
 ## Do and don't
 
@@ -50,10 +51,10 @@ If you are an AI assistant asked to build a MatrixMedia plugin: read the contrac
 | Key in transit | Send a key only as `Authorization: Bearer <key>`, over https. | Put a key in a URL (`/whip/<key>`, a query string), in a log line, an error message, a metric label or a crash report. |
 | Key at rest | Keep keys like passwords: environment, secret store, or a file only the owner can read. The server stores only a SHA-256 hash and shows a key once. | Commit a key, store it in browser `localStorage`, or print it to the console. |
 | Key per tool | Give each tool its own labelled key with the smallest scope (`ingest.publish` for publishers). | Borrow the creator's primary stream key for a tool; expect `analytics.read` to authenticate anything in v1.0. |
-| Errors | Treat a WHIP `401` as "this key cannot publish" and tell the user to check or rotate it. Retry only `409`, `502`, other `5xx` and network errors, with a pause. | Try to tell unknown, revoked, rotated and expired keys apart: the server makes them identical on purpose (no oracle). Retry `401`/`403`/`503` in a loop. |
+| Errors | Treat a WHIP `401` as "this key cannot publish" and tell the user to check or rotate it. Follow the retry rule above: retry `409`, `500`, `502`, other `5xx` except `503`, and network errors, with a growing pause. | Try to tell unknown, revoked, rotated and expired keys apart: the server makes them identical on purpose (no oracle). Retry a `4xx` or a `503`. |
 | Encoder | H.264 without B-frames, a keyframe every 2 seconds, Opus at 48 kHz; RTP packets of at most 1200 bytes. | B-frames, long or irregular keyframe intervals, AAC audio. |
 | WebRTC | A stack with full ICE: OBS 30+, pion, browsers, the example gateway. | ffmpeg's `-f whip`: it tries only the first ICE candidate and often fails against MatrixMedia. |
-| Session | Build the session URL from the WHIP endpoint; `DELETE` it when done; treat `404` as ended. | Resolve `Location` against the host root; log the session URL (anyone with it can end the broadcast). |
+| Session | Build the session URL as `{switch}` + `Location` (the WHIP endpoint + `/` + the session id); `DELETE` it when done; treat `404` as ended. | Resolve `Location` against the host root; log the session URL (anyone with it can end the broadcast). |
 | Server routes | Use the public routes in the contract and the OpenAPI description. | Call `/_mm/internal/*`. |
 | Bots | Use your own command prefix, post `m.notice`, check the sender of MatrixMedia events, ignore unknown fields, say so in encrypted rooms. | Answer `!mm` (reserved), ask for power level 100, fail silently. |
 | Embeds | Feature-detect with `customElements.get('mm-stream')`; mint short-lived session tokens per visitor. | Sniff the user agent; put a Matrix access token in the page. |

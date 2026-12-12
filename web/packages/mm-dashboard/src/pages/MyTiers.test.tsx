@@ -73,8 +73,8 @@ describe('MyTiers badge editor', () => {
 describe('MyTiers fee and terms', () => {
   it('platformFeeLabel formats the stored fraction', () => {
     expect(platformFeeLabel(0)).toBe('No platform fee');
-    expect(platformFeeLabel(0.07)).toBe('Platform fee: 7% of each payment');
-    expect(platformFeeLabel(0.125)).toBe('Platform fee: 12.5% of each payment');
+    expect(platformFeeLabel(0.07)).toBe('Platform fee: 7%');
+    expect(platformFeeLabel(0.125)).toBe('Platform fee: 12.5%');
   });
 
   it('says there is no platform fee when the fee is 0', async () => {
@@ -87,7 +87,7 @@ describe('MyTiers fee and terms', () => {
     m.listMyTiers.mockResolvedValue([own({ id: 'p1', is_platform_default: true, creator_user_id: null })]);
     m.getCreatorProfile.mockResolvedValue(profile(0.07));
     render(<MyTiers />);
-    expect(await screen.findByText('Platform fee: 7% of each payment')).toBeTruthy();
+    expect(await screen.findByText('Platform fee: 7%')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Adopt' })).toBeTruthy();
   });
 

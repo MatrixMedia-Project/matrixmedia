@@ -55,6 +55,7 @@ POST /_mm/client/v1/rooms/{room_id}/stream-permissions/claim
 GET /_mm/client/v1/feed
 POST /_mm/client/v1/feed/seen
 # Monetization
+GET /_mm/client/v1/legal
 POST /_mm/client/v1/donations
 GET /_mm/client/v1/streams/{stream_id}/donations
 POST /_mm/client/v1/creator/onboard

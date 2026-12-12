@@ -28,9 +28,10 @@ not turn Stripe Tax on yet, so no tax is added to the price shown.
 From your account you can see each subscription's price, next renewal
 date and receipts, and you can:
 
-- **Cancel** — access continues to the end of the paid period.
-- **Resume** — undo a pending cancellation before the period ends, or
-  start again afterwards.
+- **Cancel** — stops the subscription and its access immediately. No
+  partial refund is issued for the unused part of the period.
+- **Resume** — after a subscription has ended, start a new subscription
+  on the same tier through a new checkout.
 - **Change tier** — the price difference is prorated by Stripe.
 
 ## Refunds and disputes

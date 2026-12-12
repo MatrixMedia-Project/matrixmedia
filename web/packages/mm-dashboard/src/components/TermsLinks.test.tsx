@@ -41,6 +41,17 @@ describe('TermsLinks', () => {
     expect(container.innerHTML).toBe('');
   });
 
+  it('renders no link for a hostile URL', async () => {
+    m.getLegalLinks.mockResolvedValue({ creator_terms_url: 'javascript:alert(1)', subscriber_terms_url: null });
+    const { container } = render(<TermsLinks show={['creator', 'subscriber']} />);
+    await waitFor(() => expect(m.getLegalLinks).toHaveBeenCalledTimes(1));
+    await m.getLegalLinks.mock.results[0]?.value;
+    await act(async () => {});
+    expect(m.getLegalLinks).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(container.innerHTML).toBe('');
+  });
+
   it('renders nothing when the request fails', async () => {
     m.getLegalLinks.mockRejectedValue(new api.CreatorApiError(404, 'HTTP 404'));
     const { container } = render(<TermsLinks show={['creator', 'subscriber']} />);

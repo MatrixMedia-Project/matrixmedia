@@ -3,15 +3,22 @@ import {
   listMyTiers,
   adoptPlatformTier,
   updateMyTierBadge,
+  getCreatorProfile,
   type CreatorTier,
 } from '../api/CreatorApiClient';
 import { PageHeader } from '../components/PageHeader';
 import { DataTable } from '../components/studio/DataTable';
 import { StatusPill } from '../components/studio/StatusPill';
+import { TermsLinks } from '../components/TermsLinks';
 
 function formatPrice(cents: number, currency: string): string {
   const symbol = currency.toLowerCase() === 'usd' ? '$' : currency;
   return `${symbol}${(cents / 100).toFixed(2)}`;
+}
+
+export function platformFeeLabel(feePct: number): string {
+  if (feePct <= 0) return 'No platform fee';
+  return `Platform fee: ${Number((feePct * 100).toFixed(2))}% of each payment`;
 }
 
 export function MyTiers() {
@@ -20,6 +27,7 @@ export function MyTiers() {
   const [error, setError] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [message, setMessage] = useState('');
+  const [feePct, setFeePct] = useState<number | null>(null);
   const [badgeDraft, setBadgeDraft] = useState<Record<string, string>>({});
 
   async function refresh() {
@@ -35,6 +43,20 @@ export function MyTiers() {
 
   useEffect(() => {
     void refresh();
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    getCreatorProfile()
+      .then((p) => {
+        if (!cancelled) setFeePct(p.platform_fee_pct);
+      })
+      .catch(() => {
+        /* the fee line is optional (e.g. creator not onboarded yet) */
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   async function onAdopt(id: string) {
@@ -74,6 +96,12 @@ export function MyTiers() {
         title="My Tiers"
         description="Subscription tiers offered to your viewers. Platform defaults are shown for any tier level you haven't customized — adopt one to make it editable."
       />
+      {feePct !== null && (
+        <p className="cc-sub" data-testid="platform-fee">
+          {platformFeeLabel(feePct)}
+        </p>
+      )}
+      <TermsLinks show={['creator', 'subscriber']} />
 
       {error && (
         <div className="card" style={{ color: 'var(--mm-color-error)', marginBottom: 'var(--mm-space-md)' }}>

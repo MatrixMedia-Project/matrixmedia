@@ -36,13 +36,17 @@ use axum::{
     Router,
     extract::{Form, Path, State},
     http::StatusCode,
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2::Sha256;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+    time::Duration,
+};
 use tracing::{error, info, warn};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -177,7 +181,9 @@ async fn create_account(
     Form(params): Form<HashMap<String, String>>,
 ) -> impl IntoResponse {
     // Capture metadata[*] pairs so we can echo them back in the webhook.
-    let metadata = extract_metadata(&params);
+    let metadata: HashMap<String, String> = extract_bracketed(&params, "metadata[")
+        .into_iter()
+        .collect();
 
     let acct_id = format!("acct_fake{}", short_id());
     let now = unix_now();
@@ -283,8 +289,8 @@ async fn create_account_link(
 async fn create_checkout_session(
     State(state): State<Arc<AppState>>,
     Form(params): Form<HashMap<String, String>>,
-) -> impl IntoResponse {
-    let metadata = extract_metadata(&params);
+) -> Response {
+    let metadata = extract_bracketed(&params, "metadata[");
     let mode = params
         .get("mode")
         .cloned()
@@ -293,6 +299,15 @@ async fn create_checkout_session(
     let cancel_url = params.get("cancel_url").cloned();
 
     let is_subscription = mode == "subscription";
+    if is_subscription && !params.contains_key("line_items[0][price]") {
+        return errors::stripe_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            Some("parameter_missing"),
+            "Missing required param: line_items[0][price].".to_string(),
+            Some("line_items[0][price]"),
+        );
+    }
     let session_id = format!("cs_fake{}", short_id());
     let now = unix_now();
 
@@ -376,13 +391,69 @@ async fn create_checkout_session(
     });
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(state2.webhook_delay_ms)).await;
-        let event = build_event("checkout.session.completed", session_for_webhook);
-        if let Err(e) = send_signed_webhook(&state2, &event).await {
-            error!(error = %e, "failed to send checkout.session.completed webhook");
+        let completed = build_event("checkout.session.completed", session_for_webhook);
+        let Some(sub_id) = subscription_id else {
+            if let Err(e) = send_signed_webhook(&state2, &completed).await {
+                error!(error = %e, "failed to send checkout.session.completed webhook");
+            }
+            return;
+        };
+        let mut events = vec![completed];
+        match checkout_subscription(&sub_id, &params, unix_now()) {
+            Ok(sub) => {
+                let inserted = state2.store.lock().unwrap().insert_new(sub.clone());
+                if let Err(e) = inserted {
+                    error!(error = %e, sub_id = %sub_id, "failed to store checkout subscription");
+                }
+                let invoice_id = format!("in_fake{}", short_id());
+                events.push(build_event(
+                    "invoice.paid",
+                    subscriptions::invoice_json(&sub, &invoice_id, unix_now()),
+                ));
+                events.push(build_event(
+                    "customer.subscription.updated",
+                    subscriptions::subscription_json(&sub),
+                ));
+            }
+            Err(_) => error!(sub_id = %sub_id, "subscription checkout lost its price"),
         }
+        send_in_order(&state2, &events).await;
     });
 
-    (StatusCode::OK, axum::Json(session_response))
+    (StatusCode::OK, axum::Json(session_response)).into_response()
+}
+
+/// The subscription a subscription-mode checkout creates. Fails with the 400
+/// Stripe gives when the price is missing.
+fn checkout_subscription(
+    sub_id: &str,
+    params: &HashMap<String, String>,
+    now: i64,
+) -> Result<store::FakeSubscription, Response> {
+    let Some(price) = params.get("line_items[0][price]") else {
+        return Err(errors::stripe_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            Some("parameter_missing"),
+            "Missing required param: line_items[0][price].".to_string(),
+            Some("line_items[0][price]"),
+        ));
+    };
+    Ok(store::FakeSubscription {
+        id: sub_id.to_string(),
+        customer: format!("cus_fake{}", short_id()),
+        status: store::FakeStatus::Active,
+        price_id: price.clone(),
+        item_id: format!("si_fake{}", short_id()),
+        created: now,
+        current_period_start: now,
+        current_period_end: now + store::PERIOD_SECS,
+        cancel_at_period_end: false,
+        canceled_at: None,
+        ended_at: None,
+        metadata: extract_bracketed(params, "subscription_data[metadata]["),
+        renew: true,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -454,6 +525,20 @@ fn build_event(event_type: &str, object: Value) -> Value {
         "request": { "id": null, "idempotency_key": null },
         "type": event_type,
     })
+}
+
+/// Send each event in turn, waiting for each delivery to finish. A failed
+/// delivery is logged and does not stop the rest. Never sleeps.
+async fn send_in_order(state: &AppState, events: &[Value]) {
+    for event in events {
+        if let Err(e) = send_signed_webhook(state, event).await {
+            error!(
+                error = %e,
+                event_type = %event.get("type").and_then(|v| v.as_str()).unwrap_or("?"),
+                "failed to send webhook"
+            );
+        }
+    }
 }
 
 async fn send_signed_webhook(
@@ -642,12 +727,12 @@ fn short_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..16].to_string()
 }
 
-/// Stripe form encoding uses `metadata[key]=value` pairs. Lift those into a
-/// JSON object.
-fn extract_metadata(params: &HashMap<String, String>) -> HashMap<String, String> {
-    let mut out = HashMap::new();
+/// Stripe form encoding uses `prefix` + `key]` pairs, e.g. `metadata[key]=value`.
+/// Lift those into a map keyed by `key`.
+fn extract_bracketed(params: &HashMap<String, String>, prefix: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
     for (k, v) in params {
-        if let Some(inner) = k.strip_prefix("metadata[")
+        if let Some(inner) = k.strip_prefix(prefix)
             && let Some(key) = inner.strip_suffix(']')
         {
             out.insert(key.to_string(), v.clone());
@@ -659,6 +744,28 @@ fn extract_metadata(params: &HashMap<String, String>) -> HashMap<String, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkout_subscription_is_renewable() {
+        let params: HashMap<String, String> = [
+            ("line_items[0][price]", "price_tierA"),
+            ("subscription_data[metadata][tier_id]", "tierA"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let Ok(s) = checkout_subscription("sub_fakeX", &params, 1_000_000) else {
+            panic!("expected Ok");
+        };
+        assert!(s.renew);
+        assert_eq!(s.status, store::FakeStatus::Active);
+        assert_eq!(s.price_id, "price_tierA");
+        assert_eq!(
+            (s.current_period_start, s.current_period_end),
+            (1_000_000, 3_592_000)
+        );
+        assert_eq!(s.metadata["tier_id"], "tierA");
+    }
 
     #[test]
     fn callback_scheme_agrees_with_the_client_local_rule() {

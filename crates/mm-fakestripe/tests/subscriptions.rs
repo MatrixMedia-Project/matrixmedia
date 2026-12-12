@@ -138,3 +138,89 @@ async fn unknown_subscription_is_resource_missing() {
         other => panic!("expected a Stripe API error, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn subscription_checkout_stores_and_announces_in_mm_core_order() {
+    let rx = common::webhook_receiver().await;
+    let fake = common::spawn_fake(&[("MM_FAKESTRIPE_WEBHOOK_URL", &rx.url)]).await;
+    let http = reqwest::Client::new();
+    let url = format!("{}/v1/checkout/sessions", fake.base);
+    let r = http
+        .post(&url)
+        .form(&[
+            ("mode", "subscription"),
+            ("success_url", "https://example.test/ok"),
+            ("cancel_url", "https://example.test/no"),
+            ("metadata[subscription_id]", "s-9"),
+            ("line_items[0][price]", "price_tierA"),
+            ("line_items[0][quantity]", "1"),
+            ("subscription_data[metadata][tier_id]", "tierA"),
+            (
+                "subscription_data[transfer_data][destination]",
+                "acct_fakeX",
+            ),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while rx.events.lock().unwrap().len() < 3 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let ev = rx.events.lock().unwrap().clone();
+    let types: Vec<_> = ev.iter().map(|e| e.type_).collect();
+    assert_eq!(
+        types,
+        vec![
+            stripe::EventType::CheckoutSessionCompleted,
+            stripe::EventType::InvoicePaid,
+            stripe::EventType::CustomerSubscriptionUpdated
+        ]
+    );
+    let stripe::EventObject::CheckoutSession(s) = &ev[0].data.object else {
+        panic!()
+    };
+    let sub_id = s.subscription.as_ref().unwrap().id().as_str().to_owned();
+    let stripe::EventObject::Invoice(inv) = &ev[1].data.object else {
+        panic!()
+    };
+    assert_eq!(inv.subscription.as_ref().unwrap().id().as_str(), sub_id);
+    assert!(
+        inv.hosted_invoice_url
+            .as_deref()
+            .unwrap()
+            .starts_with("https://fake-stripe.local/invoices/in_fake")
+    );
+    let stripe::EventObject::Subscription(upd) = &ev[2].data.object else {
+        panic!()
+    };
+    assert_eq!(upd.current_period_end - upd.current_period_start, 2_592_000);
+    let got = common::retrieve(&fake, &sub_id).await;
+    assert_eq!(
+        got.items.data[0].price.as_ref().unwrap().id.as_str(),
+        "price_tierA"
+    );
+    assert_eq!(
+        got.metadata.get("tier_id").map(String::as_str),
+        Some("tierA")
+    );
+    assert_eq!(got.current_period_end, upd.current_period_end);
+
+    // a subscription checkout without a price is rejected up front
+    let r = http
+        .post(&url)
+        .form(&[
+            ("mode", "subscription"),
+            ("success_url", "https://example.test/ok"),
+            ("cancel_url", "https://example.test/no"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "parameter_missing");
+    assert_eq!(body["error"]["param"], "line_items[0][price]");
+}

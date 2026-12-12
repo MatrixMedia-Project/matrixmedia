@@ -245,12 +245,14 @@ pub enum BotInviteOutcome {
 ///      `/transactions` round-trip — Synapse never has to push the
 ///      `m.room.member: invite` event to mm-core for auto-join, because
 ///      mm-core joins inline.
-///   4. PUT `m.room.power_levels` with the bot at 100 so no human admin
-///      (default PL 100) can kick or demote it. The room creator does
-///      this with their own bearer (still holds default PL 100 — equal
-///      requirements on `state_default` are satisfied by "greater or
-///      equal" in the spec; this side of the comparison is gated by
-///      `actor.PL >= state_default`, not strict-greater).
+///   4. PUT `m.room.power_levels` with the bot at 100, as the user (their
+///      bearer). Before room version 12, no other user at 100 can then kick
+///      or demote the bot. From room version 12 (MSC4289) the room's creators
+///      outrank every power level: a person who created the room can always
+///      kick or demote the bot, and nothing written here changes that. A bot
+///      that is itself a creator (it created the room, or is in
+///      `additional_creators`) already outranks everyone and is never written
+///      into `users`; the homeserver refuses a creator there.
 ///
 /// Returns [`BotInviteOutcome::AlreadyMember`] only when steps 2 *and* 3
 /// both reported "already" — i.e. nothing changed.
@@ -390,7 +392,7 @@ pub async fn ensure_bot_in_room_cfg(
         }
     };
 
-    // 4) Promote bot to PL=100 so no human admin can kick it. Best-effort.
+    // 4) List the bot at PL 100 (step 4 above, including the room-v12 limits). Best-effort.
     if let Err(e) = promote_bot_to_pl100(&client, base, &user_token, &room_enc, &bot_user_id).await
     {
         tracing::warn!(
@@ -408,9 +410,37 @@ pub async fn ensure_bot_in_room_cfg(
     }
 }
 
-/// Read the room's current `m.room.power_levels`, merge the bot in at PL=100
-/// (only if it's not already >= 100), and PUT the result back. No-op when
-/// the bot is already at 100 or higher.
+/// What to PUT so the bot is listed at 100, or `None` when it already holds
+/// 100: it is a room-v12 creator (never written into `users`; the homeserver
+/// refuses it) or is listed at 100 or more. `users_default` is deliberately
+/// not counted: any user at 100 can lower it.
+pub(crate) fn bot_promotion(
+    power_levels: &Value,
+    create: &Value,
+    bot_user_id: &str,
+) -> Result<Option<Value>, String> {
+    let power = mm_matrix::client::RoomPower::from_raw(power_levels, create)
+        .map_err(|e| format!("parse power_levels: {e}"))?;
+    if power.privileged_creators.iter().any(|c| c == bot_user_id)
+        || power
+            .levels
+            .users
+            .get(bot_user_id)
+            .is_some_and(|l| *l >= 100)
+    {
+        return Ok(None);
+    }
+    let mut content = power_levels.clone();
+    if !content.get("users").is_some_and(Value::is_object) {
+        content["users"] = json!({});
+    }
+    content["users"][bot_user_id] = json!(100);
+    Ok(Some(content))
+}
+
+/// Read the room's power levels and create event and, unless [`bot_promotion`]
+/// says the bot already holds 100 (listed at 100 or more, or a room-v12
+/// creator), PUT the bot in at 100.
 async fn promote_bot_to_pl100(
     client: &reqwest::Client,
     base: &str,
@@ -433,24 +463,29 @@ async fn promote_bot_to_pl100(
         .await
         .map_err(|e| format!("parse power_levels: {e}"))?;
 
-    // Make sure `.users` is an object so we can insert into it.
-    let users = content
-        .get_mut("users")
-        .and_then(|v| v.as_object_mut())
-        .map(|m| m.clone());
-    let mut users = match users {
-        Some(m) => m,
-        None => serde_json::Map::new(),
-    };
-    let current_bot_pl = users
-        .get(bot_user_id)
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
-    if current_bot_pl >= 100 {
-        return Ok(()); // already promoted
+    let create_url = format!("{base}/_matrix/client/v3/rooms/{room_enc}/state/m.room.create/");
+    let create_resp = client
+        .get(&create_url)
+        .query(&[("format", "event")])
+        .bearer_auth(user_token)
+        .send()
+        .await
+        .map_err(|e| format!("GET create event: {e}"))?;
+    if !create_resp.status().is_success() {
+        return Err(format!(
+            "GET create event returned {}",
+            create_resp.status()
+        ));
     }
-    users.insert(bot_user_id.to_string(), json!(100));
-    content["users"] = Value::Object(users);
+    let create: Value = create_resp
+        .json()
+        .await
+        .map_err(|e| format!("parse create event: {e}"))?;
+
+    match bot_promotion(&content, &create, bot_user_id)? {
+        None => return Ok(()),
+        Some(c) => content = c,
+    }
 
     let put_url = format!("{base}/_matrix/client/v3/rooms/{room_enc}/state/m.room.power_levels");
     let put_resp = client
@@ -600,4 +635,61 @@ pub(crate) async fn load_mm_config(
         },
         None => default,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BOT: &str = "@mmbot:x";
+
+    fn create(sender: &str, version: &str, additional: &[&str]) -> Value {
+        json!({"sender": sender, "content": {"room_version": version, "additional_creators": additional}})
+    }
+
+    #[test]
+    fn before_v12_the_bot_is_listed_at_100_and_everything_else_kept() {
+        let c = create("@alice:x", "10", &[]);
+        let out = bot_promotion(&json!({"users": {"@alice:x": 100}, "ban": 50}), &c, BOT)
+            .unwrap()
+            .unwrap();
+        assert_eq!(out["users"], json!({"@alice:x": 100, BOT: 100}));
+        assert_eq!(out["ban"], 50);
+        assert_eq!(bot_promotion(&out, &c, BOT), Ok(None));
+        // users_default alone does not count: any user at 100 can lower it.
+        let out = bot_promotion(&json!({"users_default": 100}), &c, BOT)
+            .unwrap()
+            .unwrap();
+        assert_eq!(out["users"], json!({BOT: 100}));
+    }
+
+    #[test]
+    fn a_v12_creator_bot_is_never_written_into_users() {
+        let pl = json!({"users": {"@alice:x": 50}});
+        assert_eq!(bot_promotion(&pl, &create(BOT, "12", &[]), BOT), Ok(None));
+        assert_eq!(
+            bot_promotion(&pl, &create("@alice:x", "12", &[BOT]), BOT),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn in_a_v12_room_a_human_created_the_bot_is_listed_and_the_creator_is_not() {
+        let out = bot_promotion(&json!({"users": {}}), &create("@alice:x", "12", &[]), BOT)
+            .unwrap()
+            .unwrap();
+        assert_eq!(out["users"], json!({BOT: 100}));
+    }
+
+    #[test]
+    fn a_content_only_create_body_cannot_name_the_sender() {
+        // A homeserver ignoring format=event: the sender is unknown, so the promotion is
+        // attempted; if the bot is the creator the homeserver refuses it (logged, as today).
+        assert!(
+            bot_promotion(&json!({"users": {}}), &json!({"room_version": "12"}), BOT)
+                .unwrap()
+                .is_some()
+        );
+        assert!(bot_promotion(&json!("x"), &json!({}), BOT).is_err());
+    }
 }

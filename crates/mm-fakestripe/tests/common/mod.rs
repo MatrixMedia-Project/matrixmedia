@@ -62,5 +62,94 @@ pub async fn spawn_fake(env: &[(&str, &str)]) -> Fake {
     }
 
     let client = stripe::Client::from_url(format!("{base}/").as_str(), "sk_test_fake");
-    Fake { base, client, child }
+    Fake {
+        base,
+        client,
+        child,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Webhook receiver + subscription helpers
+// ---------------------------------------------------------------------------
+
+use axum::{Router, body::Bytes, extract::State, http::HeaderMap, http::StatusCode, routing::post};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU16, AtomicUsize, Ordering},
+};
+
+/// A local webhook sink that verifies every delivery with async-stripe.
+pub struct Receiver {
+    pub url: String,
+    /// Every POST seen, verified or not.
+    pub attempts: Arc<AtomicUsize>,
+    /// HTTP status the sink answers with (default 200).
+    pub status: Arc<AtomicU16>,
+    /// Verified events, recorded only when the answered status is 2xx.
+    pub events: Arc<Mutex<Vec<stripe::Event>>>,
+}
+
+#[derive(Clone)]
+struct RxState {
+    attempts: Arc<AtomicUsize>,
+    status: Arc<AtomicU16>,
+    events: Arc<Mutex<Vec<stripe::Event>>>,
+}
+
+async fn receive(State(st): State<RxState>, headers: HeaderMap, body: Bytes) -> StatusCode {
+    st.attempts.fetch_add(1, Ordering::SeqCst);
+    let sig = headers
+        .get("stripe-signature")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let body = String::from_utf8_lossy(&body);
+    let event = match stripe::Webhook::construct_event(&body, sig, SECRET) {
+        Ok(e) => e,
+        Err(_) => return StatusCode::BAD_REQUEST,
+    };
+    let status = st.status.load(Ordering::SeqCst);
+    if (200..300).contains(&status) {
+        st.events.lock().unwrap().push(event);
+    }
+    StatusCode::from_u16(status).unwrap_or(StatusCode::OK)
+}
+
+pub async fn webhook_receiver() -> Receiver {
+    let st = RxState {
+        attempts: Arc::new(AtomicUsize::new(0)),
+        status: Arc::new(AtomicU16::new(200)),
+        events: Arc::new(Mutex::new(Vec::new())),
+    };
+    let app = Router::new()
+        .route("/", post(receive))
+        .with_state(st.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    Receiver {
+        url,
+        attempts: st.attempts,
+        status: st.status,
+        events: st.events,
+    }
+}
+
+/// POST `/_mm/seed_subscription` with a JSON body.
+pub async fn seed(f: &Fake, body: serde_json::Value) -> reqwest::Response {
+    reqwest::Client::new()
+        .post(format!("{}/_mm/seed_subscription", f.base))
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+}
+
+/// Retrieve a subscription through async-stripe's own client.
+pub async fn retrieve(f: &Fake, id: &str) -> stripe::Subscription {
+    stripe::Subscription::retrieve(&f.client, &id.parse().unwrap(), &[])
+        .await
+        .unwrap()
 }

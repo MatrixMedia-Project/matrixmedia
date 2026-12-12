@@ -34,4 +34,5 @@ bitcoin = { version = "0.32", default-features = false, features = ["std"] }
 # `cargo test --all` doesn't surface "multiple TLS implementations".
 stripe = { package = "async-stripe", version = "0.41", default-features = false, features = ["runtime-tokio-hyper-rustls", "checkout", "connect", "webhook-events"] }
 mm-payment = { workspace = true }
+mm-api = { workspace = true }
 tempfile = { workspace = true }

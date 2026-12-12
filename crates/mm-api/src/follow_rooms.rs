@@ -65,15 +65,15 @@ pub(crate) async fn follower_tier_level(
     Ok(level)
 }
 
-/// The createRoom body for a follow room. Bot is PL 100; everyone else
-/// needs PL 50 to send, invite, kick or ban — followers are read-only.
+/// The createRoom body for a follow room, made by the bot. Everyone else needs PL 50 to
+/// send, invite, kick or ban: followers are read-only. `users` is left out on purpose.
+/// The homeserver's generated map gives the creator (the bot) 100 before room version 12.
+/// From version 12 (MSC4289) the creator outranks every level and must not be listed:
+/// Synapse answers 400 "Creator user ... must not appear in content.users", and an
+/// override `users` key replaces the generated map whole.
 /// History visibility comes from the streamer's preference: `shared`
 /// (new followers can read past notices, the default) or `joined`.
-fn follow_room_body(
-    bot_user_id: &str,
-    follower_user_id: &str,
-    history_visible: bool,
-) -> serde_json::Value {
+fn follow_room_body(follower_user_id: &str, history_visible: bool) -> serde_json::Value {
     serde_json::json!({
         "visibility": "private",
         "preset": "private_chat",
@@ -101,8 +101,7 @@ fn follow_room_body(
             "redact": 50,
             "events_default": 50,
             "state_default": 50,
-            "users_default": 0,
-            "users": { bot_user_id: 100 }
+            "users_default": 0
         }
     })
 }
@@ -133,11 +132,7 @@ pub async fn ensure_follow_room(
         .await
         .unwrap_or(true);
     let room_id = hs
-        .create_room(&follow_room_body(
-            hs.bot_user_id(),
-            follower_user_id,
-            history_visible,
-        ))
+        .create_room(&follow_room_body(follower_user_id, history_visible))
         .await?;
     db.upsert_follow_room(follower_user_id, creator_user_id, &room_id)
         .await?;
@@ -312,7 +307,8 @@ pub fn spawn_notify_go_live(
 
 #[cfg(test)]
 mod tests {
-    use super::tier_allows;
+    use super::{follow_room_body, tier_allows};
+    use serde_json::json;
 
     #[test]
     fn everyone_reaches_everyone() {
@@ -326,5 +322,22 @@ mod tests {
         assert!(tier_allows(2, 2));
         assert!(!tier_allows(1, 2));
         assert!(!tier_allows(0, 1));
+    }
+
+    #[test]
+    fn the_follow_room_body_leaves_users_to_the_homeserver() {
+        let body = follow_room_body("@fan:x", true);
+        let over = &body["power_level_content_override"];
+        assert_eq!(
+            *over,
+            json!({
+                "ban": 50, "kick": 50, "invite": 50, "redact": 50,
+                "events_default": 50, "state_default": 50, "users_default": 0
+            })
+        );
+        // The override's `users` would replace the homeserver's generated map, and from
+        // room version 12 a listed creator is rejected.
+        assert!(over.get("users").is_none());
+        assert_eq!(body["invite"], json!(["@fan:x"]));
     }
 }

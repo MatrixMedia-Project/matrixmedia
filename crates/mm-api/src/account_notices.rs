@@ -24,7 +24,8 @@ use crate::client::CreditNotice;
 
 /// The createRoom body for a streamer's account room: a direct chat with the bot, the
 /// streamer invited, and history visible from the invite on, so a streamer who accepts
-/// later still reads what was sent before.
+/// later still reads what was sent before. No power-level override: the homeserver gives
+/// its creator (the bot) 100 before room version 12, and creator power from 12.
 pub fn account_room_body(user_id: &str) -> serde_json::Value {
     serde_json::json!({
         "preset": "private_chat",
@@ -142,5 +143,15 @@ impl CreditNotifier for BotNotifier {
             .await
             .map(|_event_id| ())
             .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_account_room_body_leaves_power_levels_to_the_homeserver() {
+        let body = super::account_room_body("@s:x");
+        assert!(body.get("power_level_content_override").is_none());
+        assert_eq!(body["preset"], "private_chat");
     }
 }

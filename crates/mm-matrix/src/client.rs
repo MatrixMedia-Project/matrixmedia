@@ -871,6 +871,21 @@ impl HomeserverClient {
         room_id: &str,
     ) -> Result<RoomPower, mm_core::error::MMError> {
         let levels = self.get_power_levels(room_id).await?;
+        let create = self.get_create_event(room_id).await?;
+        Ok(RoomPower {
+            levels,
+            privileged_creators: privileged_creators(&create),
+        })
+    }
+
+    /// Fetch the whole `m.room.create` event (`?format=event`, so its
+    /// sender comes back too).
+    ///
+    /// `GET /_matrix/client/v3/rooms/{room_id}/state/m.room.create/`
+    pub async fn get_create_event(
+        &self,
+        room_id: &str,
+    ) -> Result<serde_json::Value, mm_core::error::MMError> {
         let url = format!(
             "{}/_matrix/client/v3/rooms/{}/state/m.room.create/",
             self.homeserver_url, room_id
@@ -893,12 +908,8 @@ impl HomeserverClient {
                 "get create event returned {status}: {body}"
             )));
         }
-        let create: serde_json::Value = resp.json().await.map_err(|e| {
+        resp.json().await.map_err(|e| {
             mm_core::error::MMError::Homeserver(format!("get create event parse failed: {e}"))
-        })?;
-        Ok(RoomPower {
-            levels,
-            privileged_creators: privileged_creators(&create),
         })
     }
 
@@ -956,14 +967,31 @@ impl HomeserverClient {
         })
     }
 
-    /// Check whether the bot has a power level >= 50 (required for state events).
+    /// Whether the bot reaches `state_default` (its listed level, else
+    /// `users_default`; a room-v12 creator always does).
+    ///
+    /// Reads the create event as well as the power levels, so a failed read
+    /// of either is an error, not a lack of power.
     pub async fn bot_has_state_power(
         &self,
         room_id: &str,
     ) -> Result<bool, mm_core::error::MMError> {
-        let pls = self.get_power_levels(room_id).await?;
-        let bot_pl = pls.users.get(&self.bot_user_id).copied().unwrap_or(0);
-        Ok(bot_pl >= pls.state_default)
+        let p = self.get_room_power(room_id).await?;
+        Ok(p.level_of(&self.bot_user_id) >= p.levels.state_default)
+    }
+
+    /// Whether the bot may send a state event of `event_type` (the
+    /// event's own level, else `state_default`; a room-v12 creator always
+    /// may).
+    pub async fn bot_can_send_state(
+        &self,
+        room_id: &str,
+        event_type: &str,
+    ) -> Result<bool, mm_core::error::MMError> {
+        Ok(self
+            .get_room_power(room_id)
+            .await?
+            .can_send_state(&self.bot_user_id, event_type))
     }
 
     /// Read a room state event's raw content as the bot.
@@ -1812,5 +1840,89 @@ mod tests {
         assert_eq!(power.privileged_creators, vec!["@owner:x"]);
         assert_eq!(power.level_of("@owner:x"), i64::MAX);
         assert_eq!(power.level_of("@bot:x"), 100);
+    }
+
+    /// Mounts the power-levels and create GETs for `!r` (bot `@bot:x`,
+    /// token `tok`).
+    async fn room_stub(
+        pl: serde_json::Value,
+        create: serde_json::Value,
+    ) -> (MockServer, HomeserverClient) {
+        room_stub_status(pl, 200, create).await
+    }
+
+    async fn room_stub_status(
+        pl: serde_json::Value,
+        create_status: u16,
+        create: serde_json::Value,
+    ) -> (MockServer, HomeserverClient) {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/_matrix/client/v3/rooms/!r/state/m.room.power_levels/",
+            ))
+            .and(header("authorization", "Bearer tok"))
+            .and(query_param("user_id", "@bot:x"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(pl))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/_matrix/client/v3/rooms/!r/state/m.room.create/"))
+            .and(header("authorization", "Bearer tok"))
+            .and(query_param("user_id", "@bot:x"))
+            .and(query_param("format", "event"))
+            .respond_with(ResponseTemplate::new(create_status).set_body_json(create))
+            .mount(&server)
+            .await;
+        let client = HomeserverClient::new(server.uri(), "tok".into(), "@bot:x".into());
+        (server, client)
+    }
+
+    #[tokio::test]
+    async fn bot_state_power_counts_a_v12_creator_and_users_default() {
+        let v =
+            |sender: &str, ver: &str| json!({"sender": sender, "content": {"room_version": ver}});
+        // v12, the bot created the room: never listed, infinite power.
+        let (_s, c) = room_stub(
+            json!({"users": {"@alice:x": 100}, "state_default": 50}),
+            v("@bot:x", "12"),
+        )
+        .await;
+        assert!(c.bot_has_state_power("!r").await.unwrap());
+        // v10, bot unlisted, users_default 50 (false before this change).
+        let (_s, c) = room_stub(json!({"users_default": 50}), v("@alice:x", "10")).await;
+        assert!(c.bot_has_state_power("!r").await.unwrap());
+        // v10, bot at 0; v12, a person created it and the bot is unlisted.
+        let (_s, c) = room_stub(json!({"users": {"@bot:x": 0}}), v("@alice:x", "10")).await;
+        assert!(!c.bot_has_state_power("!r").await.unwrap());
+        let (_s, c) = room_stub(json!({"users": {}}), v("@alice:x", "12")).await;
+        assert!(!c.bot_has_state_power("!r").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn bot_can_send_state_uses_the_event_level() {
+        let (_s, c) = room_stub(
+            json!({"users": {"@bot:x": 50}, "events": {"dev.matrixmedia.room_config": 100}}),
+            json!({"sender": "@alice:x", "content": {"room_version": "10"}}),
+        )
+        .await;
+        assert!(
+            !c.bot_can_send_state("!r", "dev.matrixmedia.room_config")
+                .await
+                .unwrap()
+        );
+        assert!(c.bot_can_send_state("!r", "m.room.topic").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_failed_create_read_is_an_error_not_a_lack_of_power() {
+        let (_s, c) = room_stub_status(
+            json!({"users": {"@bot:x": 100}}),
+            502,
+            json!({"errcode": "M_UNKNOWN"}),
+        )
+        .await;
+        assert!(c.bot_has_state_power("!r").await.is_err());
+        assert!(c.bot_can_send_state("!r", "m.room.topic").await.is_err());
     }
 }

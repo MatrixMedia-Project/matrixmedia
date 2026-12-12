@@ -60,6 +60,10 @@ struct AppState {
     webhook_delay_ms: u64,
     http: reqwest::Client,
     store: std::sync::Mutex<store::Store>,
+    /// Held across "read the row, send its subscription webhook, commit" so a
+    /// delayed update event and a renewal cannot interleave and leave mm-core
+    /// with a different period than the fake. Never held with `store`.
+    webhook_order: tokio::sync::Mutex<()>,
 }
 
 #[tokio::main]
@@ -126,6 +130,7 @@ async fn main() {
             .build()
             .expect("reqwest client"),
         store: std::sync::Mutex::new(store),
+        webhook_order: tokio::sync::Mutex::new(()),
     };
     let state = Arc::new(state);
     renewal::spawn_renewal_loop(state.clone(), renew_every);

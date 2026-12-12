@@ -105,10 +105,59 @@ fn declared_size(b: &[u8], kind: BadgeImageKind) -> Option<(u32, u32)> {
             }
             Some((be32(b, 16)?, be32(b, 20)?))
         }
-        // The logical screen descriptor, little-endian.
-        BadgeImageKind::Gif => Some((le16(b, 6)?, le16(b, 8)?)),
+        BadgeImageKind::Gif => gif_size(b),
         BadgeImageKind::Webp => webp_size(b),
         BadgeImageKind::Jpeg => jpeg_size(b),
+    }
+}
+
+/// The logical screen size, once every frame has been found to lie inside it: some
+/// decoders grow the canvas to fit a frame, or size their buffer by the frame.
+/// Walks every block to the trailer; each step moves forward, so the walk is linear.
+fn gif_size(b: &[u8]) -> Option<(u32, u32)> {
+    let (w, h) = (le16(b, 6)?, le16(b, 8)?);
+    // The logical screen descriptor (7 bytes after the 6-byte header), then the global
+    // colour table if its flag is set.
+    let mut i = 13 + colour_table_len(*b.get(10)?);
+    loop {
+        match *b.get(i)? {
+            // Extension: a label byte, then data sub-blocks.
+            0x21 => i = skip_sub_blocks(b, i + 2)?,
+            // Image descriptor: left, top, width, height, flags.
+            0x2C => {
+                let (left, top) = (le16(b, i + 1)?, le16(b, i + 3)?);
+                let (fw, fh) = (le16(b, i + 5)?, le16(b, i + 7)?);
+                if fw == 0 || fh == 0 || left + fw > w || top + fh > h {
+                    return None;
+                }
+                i += 10 + colour_table_len(*b.get(i + 9)?);
+                // The LZW minimum code size, then the image data sub-blocks.
+                b.get(i)?;
+                i = skip_sub_blocks(b, i + 1)?;
+            }
+            0x3B => return Some((w, h)),
+            _ => return None,
+        }
+    }
+}
+
+/// Bytes in the colour table a GIF flags byte announces: 3 x 2^(N+1) when bit 7 is set.
+fn colour_table_len(flags: u8) -> usize {
+    if flags & 0x80 == 0 {
+        0
+    } else {
+        3 << ((flags & 0x07) + 1)
+    }
+}
+
+/// The offset just past the zero-length block that ends the sub-blocks starting at `i`.
+fn skip_sub_blocks(b: &[u8], mut i: usize) -> Option<usize> {
+    loop {
+        let len = usize::from(*b.get(i)?);
+        i += 1 + len;
+        if len == 0 {
+            return Some(i);
+        }
     }
 }
 
@@ -240,12 +289,36 @@ mod tests {
         png_sized(64, 64, len)
     }
 
-    fn gif(w: u32, h: u32) -> Vec<u8> {
-        let mut v = b"GIF89a".to_vec();
-        v.extend_from_slice(&(w as u16).to_le_bytes());
-        v.extend_from_slice(&(h as u16).to_le_bytes());
-        v.extend_from_slice(&[0, 0, 0]);
+    /// A GIF image descriptor at `(left, top)` of `w`x`h`, with no local colour table,
+    /// then an LZW code size and one data sub-block.
+    fn gif_frame(left: u16, top: u16, w: u16, h: u16) -> Vec<u8> {
+        let mut v = vec![0x2C];
+        for n in [left, top, w, h] {
+            v.extend_from_slice(&n.to_le_bytes());
+        }
+        v.extend_from_slice(&[0x00, 0x02, 0x02, 0x44, 0x01, 0x00]);
         v
+    }
+
+    /// A GIF89a with a `w`x`h` screen and a 2-colour global table, then each frame behind
+    /// a graphic control extension, then the trailer.
+    fn gif_frames(w: u16, h: u16, frames: &[Vec<u8>]) -> Vec<u8> {
+        let mut v = b"GIF89a".to_vec();
+        v.extend_from_slice(&w.to_le_bytes());
+        v.extend_from_slice(&h.to_le_bytes());
+        v.extend_from_slice(&[0x80, 0, 0, 0, 0, 0, 255, 255, 255]);
+        for f in frames {
+            v.extend_from_slice(&[0x21, 0xF9, 0x04, 0, 0, 0, 0, 0x00]);
+            v.extend_from_slice(f);
+        }
+        v.push(0x3B);
+        v
+    }
+
+    /// One frame filling the whole screen.
+    fn gif(w: u32, h: u32) -> Vec<u8> {
+        let (w, h) = (w as u16, h as u16);
+        gif_frames(w, h, &[gif_frame(0, 0, w, h)])
     }
 
     /// A JFIF APP0 segment, then a baseline frame header.
@@ -297,10 +370,10 @@ mod tests {
             classify_badge_image(&jpeg(16, 16)),
             Ok(BadgeImageKind::Jpeg)
         );
-        assert_eq!(
-            classify_badge_image(b"GIF87a\x01\x00\x01\x00"),
-            Ok(BadgeImageKind::Gif)
-        );
+        let mut gif87 = b"GIF87a\x01\x00\x01\x00\x00\x00\x00".to_vec();
+        gif87.extend_from_slice(&gif_frame(0, 0, 1, 1));
+        gif87.push(0x3B);
+        assert_eq!(classify_badge_image(&gif87), Ok(BadgeImageKind::Gif));
         assert_eq!(classify_badge_image(&gif(1, 1)), Ok(BadgeImageKind::Gif));
         assert_eq!(
             classify_badge_image(&webp_lossy(16, 16)),
@@ -419,6 +492,99 @@ mod tests {
                 "{c:?}"
             );
         }
+    }
+    #[test]
+    fn every_gif_frame_must_lie_inside_the_screen() {
+        // A 1x1 screen passes the 512 cap; its frame must not be what a decoder sizes by.
+        assert_eq!(
+            classify_badge_image(&gif_frames(1, 1, &[gif_frame(0, 0, 65_535, 65_535)])),
+            Err(BadgeImageError::Unsupported)
+        );
+        for (what, frame) in [
+            ("pushed off the right edge", gif_frame(40, 0, 32, 32)),
+            ("pushed off the bottom edge", gif_frame(0, 40, 32, 32)),
+            ("0 wide", gif_frame(0, 0, 0, 32)),
+            ("0 high", gif_frame(0, 0, 32, 0)),
+        ] {
+            let bytes = gif_frames(64, 64, &[gif_frame(0, 0, 64, 64), frame]);
+            assert_eq!(
+                classify_badge_image(&bytes),
+                Err(BadgeImageError::Unsupported),
+                "{what}"
+            );
+        }
+
+        // Frames inside the screen (one touching the far corner), a frame with a local
+        // colour table, and a comment extension of two sub-blocks.
+        let mut local_table = gif_frame(8, 8, 16, 16);
+        local_table[9] = 0x81;
+        local_table.splice(10..10, [0x7F; 12]);
+        let mut many = gif_frames(
+            64,
+            64,
+            &[
+                gif_frame(0, 0, 64, 64),
+                gif_frame(10, 10, 20, 20),
+                gif_frame(32, 32, 32, 32),
+                local_table,
+            ],
+        );
+        let trailer = many.len() - 1;
+        many.splice(trailer..trailer, *b"\x21\xFE\x02hi\x01!\x00");
+        assert_eq!(classify_badge_image(&many), Ok(BadgeImageKind::Gif));
+
+        // Every cut of it, and a stray byte where a block should start, are unreadable.
+        for cut in 6..many.len() {
+            assert_eq!(
+                classify_badge_image(&many[..cut]),
+                Err(BadgeImageError::Unsupported),
+                "cut at {cut}"
+            );
+        }
+        let mut stray = many.clone();
+        *stray.last_mut().unwrap() = 0x00;
+        assert_eq!(
+            classify_badge_image(&stray),
+            Err(BadgeImageError::Unsupported)
+        );
+    }
+    #[test]
+    fn a_huffman_table_is_not_read_as_the_frame_header() {
+        /// A DHT segment whose first four code counts are `first`, with as many symbols
+        /// as the counts add up to. Read as a frame header, those counts would be the
+        /// height and width.
+        fn dht(first: [u8; 4]) -> Vec<u8> {
+            let mut counts = [0u8; 16];
+            counts[..4].copy_from_slice(&first);
+            let symbols: usize = counts.iter().map(|&c| usize::from(c)).sum();
+            let mut v = vec![0xFF, 0xC4];
+            v.extend_from_slice(&((3 + 16 + symbols) as u16).to_be_bytes());
+            v.push(0x00);
+            v.extend_from_slice(&counts);
+            v.resize(v.len() + symbols, 0);
+            v
+        }
+        /// `jpeg(w, h)` with `segment` just before its frame header.
+        fn jpeg_after(segment: &[u8], w: u32, h: u32) -> Vec<u8> {
+            let mut v = jpeg(w, h);
+            v.splice(20..20, segment.iter().copied());
+            v
+        }
+
+        // Would read as 4096x4096; the real frame is 1000x1000.
+        assert_eq!(
+            classify_badge_image(&jpeg_after(&dht([0x10, 0, 0x10, 0]), 1000, 1000)),
+            Err(BadgeImageError::DimensionsTooLarge)
+        );
+        // Would read as 16x16: taking the table for the frame header would accept this.
+        assert_eq!(
+            classify_badge_image(&jpeg_after(&dht([0, 16, 0, 16]), 1000, 1000)),
+            Err(BadgeImageError::DimensionsTooLarge)
+        );
+        assert_eq!(
+            classify_badge_image(&jpeg_after(&dht([0, 16, 0, 16]), 16, 16)),
+            Ok(BadgeImageKind::Jpeg)
+        );
     }
     #[test]
     fn size_is_checked_first_and_capped_at_256_kib() {

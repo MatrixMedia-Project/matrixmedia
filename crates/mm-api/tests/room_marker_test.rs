@@ -78,6 +78,23 @@ impl Harness {
         );
     }
 
+    fn levels(&self, room: &str, pl: serde_json::Value) {
+        self.stub.answer_get(
+            &format!("{room}/state/m.room.power_levels/"),
+            StatusCode::OK,
+            pl,
+        );
+    }
+
+    fn created(&self, room: &str, sender: &str, version: &str, additional: &[&str]) {
+        self.stub.answer_get(
+            &format!("{room}/state/m.room.create/"),
+            StatusCode::OK,
+            json!({ "type": "m.room.create", "state_key": "", "sender": sender,
+                    "content": { "room_version": version, "additional_creators": additional } }),
+        );
+    }
+
     async fn ensure(&self, room: &str, enabled: bool) -> MarkerOutcome {
         ensure_room_marker(
             &self.ctx(),
@@ -299,4 +316,86 @@ async fn the_backfill_reports_unreadable_power_levels_separately() {
     .unwrap();
     assert_eq!((r.no_power, r.unreadable), (0, 1));
     assert_eq!(r.unreadable_rooms, vec!["!broken:example.org".to_string()]);
+}
+
+#[tokio::test]
+async fn in_a_v12_room_the_bot_created_the_pin_lands_and_users_stay_unchanged() {
+    let mut h = Harness::new().await;
+    h.config.matrix.pin_event_power_levels = true;
+    let room = "!v12bot:example.org";
+    h.created(room, BOT, "12", &[]);
+    h.levels(
+        room,
+        json!({ "users": { "@alice:example.org": 50 }, "state_default": 50 }),
+    );
+    assert!(matches!(
+        h.ensure(room, true).await,
+        MarkerOutcome::Written(_)
+    ));
+    let pl = h.stub.state_puts("m.room.power_levels");
+    assert_eq!(pl.len(), 1);
+    assert_eq!(pl[0].body["users"], json!({ "@alice:example.org": 50 }));
+    assert_eq!(pl[0].body["events"][MARKER], 100);
+}
+
+#[tokio::test]
+async fn the_backfill_judges_each_room_by_creator_power_and_the_markers_own_level() {
+    let h = Harness::new().await;
+    h.stub.answer_get(
+        "/joined_rooms",
+        StatusCode::OK,
+        json!({ "joined_rooms": [
+        "!v12bot:example.org", "!v12human:example.org", "!v12co:example.org", "!pinned:example.org"] }),
+    );
+    h.created("!v12bot:example.org", BOT, "12", &[]);
+    h.levels("!v12bot:example.org", json!({ "users": {} }));
+    h.created("!v12human:example.org", "@alice:example.org", "12", &[]);
+    h.levels("!v12human:example.org", json!({ "users": {} }));
+    h.created("!v12co:example.org", "@alice:example.org", "12", &[BOT]);
+    h.levels("!v12co:example.org", json!({ "users": {} }));
+    // Stub default create (v10): 50 meets state_default but not the marker's pinned 100.
+    h.levels(
+        "!pinned:example.org",
+        json!({ "users": { BOT: 50 }, "state_default": 50, "events": { MARKER: 100 } }),
+    );
+    let ctx = h.ctx();
+    let ns = h.namespaces();
+    let r = backfill(&ctx, &h.config, &ns, true, Duration::ZERO, |_| async {
+        true
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        (r.eligible, r.to_write, r.no_power, r.unreadable),
+        (4, 2, 2, 0)
+    );
+    assert_eq!(
+        r.no_power_rooms,
+        vec![
+            "!v12human:example.org".to_string(),
+            "!pinned:example.org".to_string()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_unreadable_create_event_fails_the_pin_and_the_next_check_retries() {
+    let mut h = Harness::new().await;
+    h.config.matrix.pin_event_power_levels = true;
+    let room = "!nocreate:example.org";
+    h.power(room, 100);
+    h.stub.answer_get(
+        &format!("{room}/state/m.room.create/"),
+        StatusCode::BAD_GATEWAY,
+        json!({ "errcode": "M_UNKNOWN" }),
+    );
+    assert!(matches!(
+        h.ensure(room, true).await,
+        MarkerOutcome::Written(_)
+    ));
+    assert!(h.stub.state_puts("m.room.power_levels").is_empty());
+    assert_eq!(h.db.get_room_marker_pin(room).await.unwrap(), None);
+    h.created(room, "@alice:example.org", "10", &[]); // later answers win
+    assert_eq!(h.ensure(room, true).await, MarkerOutcome::Unchanged);
+    assert_eq!(h.stub.state_puts("m.room.power_levels").len(), 1);
 }

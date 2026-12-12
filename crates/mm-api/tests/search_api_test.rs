@@ -169,6 +169,9 @@ async fn start_with(per_minute: u32, tweak: impl FnOnce(&mut Config)) -> Option<
         moderation_report_limiter: mm_api::rate_limit::SignupRateLimiter::new(10),
         permissions_cache: Arc::new(moka::future::Cache::builder().max_capacity(10).build()),
         trending_engine: Some(trending),
+        media_storage: std::sync::Arc::new(mm_core::media::LocalStorage::new(
+            std::env::temp_dir().join("mm-test-media"),
+        )),
     });
 
     let auth = AuthConfig {

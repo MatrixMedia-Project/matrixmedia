@@ -3,6 +3,7 @@
 //! These helpers check feature flags and extract optional state components,
 //! returning well-typed errors when a precondition is not met.
 
+use mm_core::config::Config;
 use mm_core::error::{ErrorCode, MMError};
 use mm_db::Database;
 
@@ -33,8 +34,19 @@ pub(crate) fn require_donations(state: &SharedState) -> Result<(), MMError> {
 
 /// Guard: returns 501 if subscriptions specifically are disabled.
 pub(crate) fn require_subscriptions(state: &SharedState) -> Result<(), MMError> {
-    require_monetization(state)?;
-    if !state.config().monetization.subscriptions_enabled {
+    require_subscriptions_cfg(&state.config())
+}
+
+/// [`require_subscriptions`] on a config snapshot, for handlers whose state is not
+/// [`SharedState`].
+pub(crate) fn require_subscriptions_cfg(cfg: &Config) -> Result<(), MMError> {
+    if !cfg.monetization.enabled {
+        return Err(MMError::api(
+            ErrorCode::MonetizationDisabled,
+            "Monetization is not enabled",
+        ));
+    }
+    if !cfg.monetization.subscriptions_enabled {
         return Err(MMError::api(
             ErrorCode::SubscriptionsDisabled,
             "Subscriptions are not enabled",

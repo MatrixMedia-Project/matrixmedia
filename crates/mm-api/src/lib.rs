@@ -46,6 +46,7 @@ pub mod monetization;
 pub mod overlay;
 pub mod badges;
 pub mod badge_image;
+pub mod badge_media;
 pub mod subs_reconcile;
 pub mod caption_tracker;
 pub mod mp4_tracker;
@@ -137,6 +138,13 @@ pub fn client_router(state: SharedState) -> Router {
         .nest("/_mm/client/v1", overlay::routes(state.clone()))
         // Twitch P0 #6: chat badges (derived) + tier-badge opt-out.
         .nest("/_mm/client/v1", badges::routes(state.clone()))
+        // Tier badge images: the creator's upload, and the public GET the apps load (they
+        // accept a badge image only from this server's host, so it lives under the client
+        // prefix every edge already routes to mm-core).
+        .nest(
+            "/_mm/client/v1",
+            badge_media::routes(badge_media::BadgeMedia::from_state(&state)),
+        )
         // Federated catalogue sync (F3; allow-list gated inside)
         .nest("/_mm/federation/v1", federation_catalog::routes(state.clone()))
         // E3: content moderation — reporter endpoint (authenticated client)

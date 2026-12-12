@@ -1,10 +1,11 @@
 //! A recording stub homeserver for the Matrix-write tests.
 //!
 //! It answers the calls mm-core makes on the start, resume and end paths
-//! (state PUTs, timeline sends, the bot-invite sequence, power levels,
-//! account data, room creation) and records every request with its path, query and body, plus
-//! the event id it handed back, so a test can tell which write a stored id
-//! belongs to.
+//! (state PUTs, timeline sends, the bot-invite sequence, power levels and
+//! the create event (by default a v10 room a person created, so no
+//! privileged creators), account data, room creation) and records every
+//! request with its path, query and body, plus the event id it handed back,
+//! so a test can tell which write a stored id belongs to.
 
 #![allow(dead_code)]
 
@@ -224,6 +225,13 @@ async fn handle(State(stub): State<Arc<StubHomeserver>>, req: Request<Body>) -> 
             None if path.contains("/state/m.room.power_levels") => {
                 axum::Json(json!({ "users": {} })).into_response()
             }
+            None if path.contains("/state/m.room.create") => axum::Json(json!({
+                "type": "m.room.create",
+                "state_key": "",
+                "sender": "@creator:stub.example.org",
+                "content": { "room_version": "10" }
+            }))
+            .into_response(),
             None => (
                 StatusCode::NOT_FOUND,
                 axum::Json(json!({ "errcode": "M_NOT_FOUND", "error": "not found" })),

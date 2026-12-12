@@ -27,6 +27,7 @@
 
 mod errors;
 mod store;
+mod subscriptions;
 
 use axum::{
     Router,
@@ -43,12 +44,12 @@ use tracing::{error, info, warn};
 
 type HmacSha256 = Hmac<Sha256>;
 
-#[derive(Clone)]
 struct AppState {
     webhook_url: String,
     webhook_secret: String,
     webhook_delay_ms: u64,
     http: reqwest::Client,
+    store: std::sync::Mutex<store::Store>,
 }
 
 #[tokio::main]
@@ -84,6 +85,7 @@ async fn main() {
             .timeout(Duration::from_secs(10))
             .build()
             .expect("reqwest client"),
+        store: std::sync::Mutex::new(store::Store::open(None).expect("open store")),
     };
 
     let app = Router::new()
@@ -93,6 +95,14 @@ async fn main() {
         .route("/v1/accounts/{id}", get(retrieve_account))
         .route("/v1/account_links", post(create_account_link))
         .route("/v1/checkout/sessions", post(create_checkout_session))
+        .route(
+            "/v1/subscriptions/{id}",
+            get(subscriptions::retrieve_subscription),
+        )
+        .route(
+            "/_mm/seed_subscription",
+            post(subscriptions::seed_subscription),
+        )
         .route(
             "/_mm/cancel_subscription/{sub_id}",
             post(simulate_subscription_cancelled),

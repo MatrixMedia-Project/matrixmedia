@@ -82,6 +82,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fee itself. Creators who already have a profile keep the fee stored on it;
   lowering it is the operator's call.
 
+### Breaking (library API)
+- `mm_matrix::feed_indexer::MemberResolver::power_levels` is replaced by
+  `room_power` (returns `RoomPower`), and `has_state_default_power` takes a
+  `&RoomPower`. `mm_api::room_marker::pin_levels` takes the bot's level instead
+  of its user id. `mm_matrix::client::PowerLevelsContent` gains `events`.
+
 ### Fixed
 - **A public channel the bot has not joined is now searchable.** The channel
   sync read each listed room's encryption as the bot, and Synapse answers that
@@ -100,6 +106,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of `m.room.power_levels`, so the chat badges route gave them no `creator`
   badge and their subscribers no tier badge, and stream-info edits refused
   them as room managers. The server now reads the `m.room.create` event too.
+- **The bot's power in room version 12 rooms.** Matrix leaves a v12 room's
+  creators out of `m.room.power_levels`, and four checks read only that map.
+  They now read `m.room.create` too:
+  - the bot-join power warning, the room marker backfill and power-level
+    pinning count a bot that created the room (or is an additional creator);
+  - the feed sender check accepts a room creator;
+  - the bot is never written into `users` where it is a creator, which the
+    homeserver refuses.
+
+  Follow rooms are created again on homeservers whose new rooms are v12
+  (Synapse's default): the createRoom request no longer lists the bot in
+  `users`, which Synapse rejected with 400. In a v12 room a person created,
+  that creator can always kick or demote the bot. Also fixed:
+  - the backfill checks the marker's own level;
+  - `users_default` counts for the bot;
+  - integer-string power levels (rooms before v10) are read.
+
+  Reading the create event adds one Synapse GET to pin checks, bot promotion
+  and each feed event in rooms created before v12.
 - **The credit rules can be switched on from `.env`.** mm-core reads
   `MM_BILLING_ENABLED` and `MM_LADDER_MODE` only from its environment, and the
   compose template never passed them, so billing stayed off whatever `.env`

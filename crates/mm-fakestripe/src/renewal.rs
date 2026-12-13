@@ -1,6 +1,7 @@
-//! Pure renewal rules for fake subscriptions. No I/O; `now` is a parameter.
-//! The sweeper applies the result (a cancel goes through
-//! `subscriptions::cancel_stored`, the single cancel block).
+//! Renewal for fake subscriptions: the pure rules (`now` is a parameter, no
+//! I/O) and the sweeper task that applies them, which does I/O (store writes,
+//! signed webhooks). A cancel goes through `subscriptions::cancel_at`, the
+//! single cancel change.
 
 use crate::store::{FakeStatus, FakeSubscription, PERIOD_SECS};
 use crate::{AppState, build_event, send_signed_webhook, short_id, subscriptions, unix_now};
@@ -146,10 +147,7 @@ async fn renew_one(
 
 async fn end_one(state: &AppState, snapshot: FakeSubscription, ended_at: i64) {
     let mut ended = snapshot.clone();
-    ended.status = FakeStatus::Canceled;
-    ended.cancel_at_period_end = false;
-    ended.canceled_at = Some(ended_at);
-    ended.ended_at = Some(ended_at);
+    subscriptions::cancel_at(&mut ended, ended_at);
     let event = build_event(
         "customer.subscription.deleted",
         subscriptions::subscription_json(&ended),

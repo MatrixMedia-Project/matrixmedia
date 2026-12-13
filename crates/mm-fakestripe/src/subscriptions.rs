@@ -1,5 +1,6 @@
-//! Subscription JSON (shaped so async-stripe deserialises it), the seed route
-//! and `GET /v1/subscriptions/{id}`.
+//! The stateful subscription routes: JSON shaped so async-stripe deserialises
+//! it, seed, retrieve, update (`cancel_at_period_end`, price swap, metadata),
+//! cancel, and the webhook sends they trigger.
 
 use crate::{
     AppState,
@@ -214,6 +215,10 @@ struct UpdateParams {
     metadata: BTreeMap<String, String>,
 }
 
+#[allow(
+    clippy::result_large_err,
+    reason = "the error is axum's `Response`, built and returned once per request"
+)]
 fn parse_update(form: Vec<(String, String)>) -> Result<UpdateParams, Response> {
     let mut p = UpdateParams::default();
     for (key, value) in form {
@@ -328,6 +333,16 @@ pub async fn update_subscription(
 // Cancel (DELETE /v1/subscriptions/{id}, the test hook, the period-end sweep)
 // ---------------------------------------------------------------------------
 
+/// The cancel change itself, shared by `cancel_stored` and the sweeper's
+/// webhook payload: `canceled`, `canceled_at` and `ended_at` set, any pending
+/// period-end cancel cleared.
+pub(crate) fn cancel_at(sub: &mut FakeSubscription, at: i64) {
+    sub.status = FakeStatus::Canceled;
+    sub.cancel_at_period_end = false;
+    sub.canceled_at = Some(at);
+    sub.ended_at = Some(at);
+}
+
 /// Cancel a stored subscription now: `canceled`, `canceled_at` and `ended_at`
 /// set, any pending period-end cancel cleared. Returns the stored row and
 /// whether this call changed it (`false` if it was already canceled, in which
@@ -341,10 +356,7 @@ pub(crate) fn cancel_stored(
         if sub.status == FakeStatus::Canceled {
             return (sub.clone(), false);
         }
-        sub.status = FakeStatus::Canceled;
-        sub.cancel_at_period_end = false;
-        sub.canceled_at = Some(now);
-        sub.ended_at = Some(now);
+        cancel_at(sub, now);
         (sub.clone(), true)
     })
 }

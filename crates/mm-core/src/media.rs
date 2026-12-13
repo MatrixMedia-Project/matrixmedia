@@ -808,7 +808,7 @@ mod tests {
 
         #[tokio::test]
         #[ignore] // Needs an S3 server: `just dev-s3`, then
-        // `cargo test -p mm-core --features s3 -- --ignored s3_integration`
+                  // `cargo test -p mm-core --features s3 -- --ignored s3_integration`
         async fn test_s3_storage_crud() {
             let config = test_config();
 

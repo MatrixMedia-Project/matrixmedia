@@ -13,8 +13,8 @@
 //! `contracts/api/generated/mm_api_gen.yaml` (via the `mm-openapi` bin) and
 //! coexists with the hand-written `contracts/api/mm_api_v1.yaml`.
 
-use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{Modify, OpenApi};
+use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 
 #[derive(OpenApi)]
 #[openapi(

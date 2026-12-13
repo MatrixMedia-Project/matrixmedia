@@ -43,6 +43,7 @@ fn status_for_code(code: ErrorCode) -> StatusCode {
         ErrorCode::TierTooLow => StatusCode::PAYMENT_REQUIRED,
         ErrorCode::SubscriptionsDisabled => StatusCode::NOT_IMPLEMENTED,
         ErrorCode::TierLimitReached => StatusCode::CONFLICT,
+        ErrorCode::AlreadySubscribed => StatusCode::CONFLICT,
         // 402, like TierTooLow: the remedy is paying, and clients already route 402 to
         // a money-shaped UI.
         ErrorCode::BalanceTooLow => StatusCode::PAYMENT_REQUIRED,

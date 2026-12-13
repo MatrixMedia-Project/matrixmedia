@@ -1,0 +1,734 @@
+//! A repeat `POST /subscriptions` never answers 500.
+//!
+//! V025's unique index holds one subscription row per (subscriber, creator,
+//! room scope) across EVERY status. A live row (`active` / `past_due`) turns
+//! a repeat subscribe into a 409 `MM_ALREADY_SUBSCRIBED`; an `incomplete`
+//! (abandoned checkout), `cancelled` or `expired` row is reused: same id, a
+//! fresh checkout. Signed webhooks then still find the reused row.
+//!
+//! A real AppState + Postgres, with a stand-in "stripe" provider and the mock
+//! provider registered; skipped without `MM_DATABASE_URL` like the other DB
+//! tests (`just test-db` runs them).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+
+use async_trait::async_trait;
+use hmac::{Hmac, Mac};
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+use sha2::Sha256;
+use sqlx::PgPool;
+use tokio::sync::{Barrier, Mutex};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use mm_api::middleware::{AuthConfig, tier_gate};
+use mm_api::settings_service::{BootOptions, SettingsService};
+use mm_api::state::{AppState, SharedState};
+use mm_core::cache::TokenCache;
+use mm_core::config::Config;
+use mm_core::config_handle::ConfigHandle;
+use mm_core::metrics::Metrics;
+use mm_core::permissions::TierPermissions;
+use mm_db::PgDatabase;
+use mm_db::test_support::require_or_try_pool;
+use mm_matrix::appservice::AppserviceHandler;
+use mm_matrix::client::HomeserverClient;
+use mm_payment::PaymentProviderRegistry;
+use mm_payment::mock::MockProvider;
+use mm_payment::provider::{
+    CheckoutRequest, CheckoutResponse, OnboardingRequest, OnboardingResponse, PaymentError,
+    PaymentProvider, WebhookEvent,
+};
+use mm_sfu::CircuitBreakerAdapter;
+use mm_sfu::livekit::LiveKitAdapter;
+
+const JWT_KEY: &str = "jwt-key-0123456789abcdefghijklmnopqrstuvwxyzABCDEF";
+const WEBHOOK_SECRET: &str = "whsec_test_0123456789abcdef0123456789abcdef";
+/// Nothing listens on the discard port, so no outbound call reaches a real service.
+const DEAD: &str = "http://127.0.0.1:9";
+
+/// Every test in this binary holds this for its whole body. The migration
+/// runner re-applies DDL, and DDL racing queries on the same tables in one
+/// binary is the known 40P01 deadlock; serialising the file rules it out.
+fn file_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+async fn ensure_migrations(pool: &PgPool) {
+    static APPLIED: OnceLock<Mutex<bool>> = OnceLock::new();
+    let mut applied = APPLIED.get_or_init(|| Mutex::new(false)).lock().await;
+    if !*applied {
+        mm_db::run_pg_migrations(pool).await.expect("migrations");
+        *applied = true;
+    }
+}
+
+/// Stands in for Stripe under the provider name `create_subscription` picks
+/// for a non-sandbox viewer. Hands out unique `cs_test_*` session ids and
+/// records each checkout's metadata. With a gate, every checkout waits for
+/// the others at a barrier, which lines up racing requests.
+struct StubStripe {
+    gate: Option<Arc<Barrier>>,
+    seen: Arc<StdMutex<Vec<HashMap<String, String>>>>,
+}
+
+#[async_trait]
+impl PaymentProvider for StubStripe {
+    fn name(&self) -> &str {
+        "stripe"
+    }
+
+    async fn health_check(&self) -> Result<(), PaymentError> {
+        Ok(())
+    }
+
+    async fn create_connected_account(
+        &self,
+        _req: OnboardingRequest,
+    ) -> Result<OnboardingResponse, PaymentError> {
+        Err(PaymentError::Unavailable("not used by these tests".into()))
+    }
+
+    async fn check_onboarding_status(&self, _account_id: &str) -> Result<bool, PaymentError> {
+        Ok(true)
+    }
+
+    async fn create_checkout(&self, req: CheckoutRequest) -> Result<CheckoutResponse, PaymentError> {
+        if let Some(gate) = &self.gate {
+            gate.wait().await;
+        }
+        self.seen.lock().unwrap().push(req.metadata);
+        let session_id = format!("cs_test_{}", Uuid::new_v4().simple());
+        Ok(CheckoutResponse {
+            checkout_url: format!("https://checkout.example/{session_id}"),
+            session_id,
+        })
+    }
+
+    async fn verify_webhook(
+        &self,
+        _payload: &[u8],
+        _signature: &str,
+    ) -> Result<WebhookEvent, PaymentError> {
+        Err(PaymentError::WebhookInvalid("not used by these tests".into()))
+    }
+}
+
+struct Server {
+    base: String,
+    pool: PgPool,
+    /// Metadata of every checkout the stand-in Stripe created.
+    checkouts: Arc<StdMutex<Vec<HashMap<String, String>>>>,
+}
+
+async fn start(gate: Option<Arc<Barrier>>) -> Option<Server> {
+    let pool = require_or_try_pool().await?;
+    ensure_migrations(&pool).await;
+    let database_url = std::env::var("MM_DATABASE_URL").expect("require_or_try_pool saw it");
+    let db = PgDatabase::new(&database_url).await.expect("database");
+
+    let mut config = Config::default();
+    config.matrix.homeserver_url = DEAD.into();
+    config.sfu.livekit_url = Some(DEAD.into());
+    // Boot the settings service with the plain config the other AppState tests
+    // use (it imports its base config into the shared database), then switch
+    // subscriptions on in this state's own handle.
+    let settings = SettingsService::boot(
+        db.pool().clone(),
+        config.clone(),
+        None,
+        BootOptions::for_tests(),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("settings boot");
+    config.monetization.enabled = true;
+    config.monetization.subscriptions_enabled = true;
+    config.monetization.webhook_signing_secret = WEBHOOK_SECRET.into();
+    config.server.public_url = Some("https://mm.example".into());
+
+    let checkouts = Arc::new(StdMutex::new(Vec::new()));
+    let mut payments = PaymentProviderRegistry::new();
+    payments.register(Arc::new(StubStripe {
+        gate,
+        seen: checkouts.clone(),
+    }));
+    payments.register(Arc::new(MockProvider::new()));
+
+    let hs_client = HomeserverClient::new(DEAD.into(), String::new(), "@bot:example.org".into());
+    let signup_pool = db.pool().clone();
+    let state: SharedState = Arc::new(AppState {
+        sfu: Box::new(CircuitBreakerAdapter::new(LiveKitAdapter::new(
+            DEAD.into(),
+            "key".into(),
+            "secret".into(),
+            None,
+        ))),
+        appservice_handler: AppserviceHandler::new(hs_client.clone()),
+        hs_client,
+        db: Box::new(db),
+        token_cache: TokenCache::default(),
+        config_handle: ConfigHandle::new(config),
+        settings,
+        metrics: Metrics::new(),
+        started_at: std::time::Instant::now(),
+        pg_pool: Some(pool.clone()),
+        stripe_client: None,
+        payment_registry: Some(Arc::new(payments)),
+        lnurl_client: mm_payment::lnurl::LnurlPayClient::new(),
+        entitlement_service: None,
+        redis: None,
+        ad_engine: None,
+        switch_pool: None,
+        broadcast_servers: Arc::new(mm_api::broadcast_servers::SnapshotCell::new()),
+        ad_switches: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        signup_limiter: mm_api::rate_limit::LiveQuotaLimiter::new(5),
+        signup_avail_limiter: mm_api::rate_limit::SignupRateLimiter::new(60),
+        synapse_admin: Arc::new(mm_core::synapse_admin::SynapseAdminClient::new(
+            DEAD,
+            String::new(),
+        )),
+        signup_pool,
+        announcement_cache: Arc::new(moka::future::Cache::builder().max_capacity(1).build()),
+        feed_cache: Arc::new(moka::future::Cache::builder().max_capacity(10).build()),
+        feed_limiter: mm_api::rate_limit::SignupRateLimiter::new(1800),
+        search_limiter: mm_api::rate_limit::LiveQuotaLimiter::per_minute(60),
+        moderation_report_limiter: mm_api::rate_limit::SignupRateLimiter::new(10),
+        permissions_cache: Arc::new(tier_gate::new_permissions_cache()),
+        trending_engine: None,
+        media_storage: std::sync::Arc::new(mm_core::media::LocalStorage::new(
+            std::env::temp_dir().join("mm-test-media"),
+        )),
+    });
+
+    let auth = AuthConfig {
+        jwt_signing_key: JWT_KEY.into(),
+        admin_token: String::new(),
+        hs_token: String::new(),
+        matrix_homeserver_url: String::new(),
+    };
+    let router = mm_api::client_router(state.clone()).layer(axum::Extension(auth));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    Some(Server {
+        base: format!("http://{addr}"),
+        pool,
+        checkouts,
+    })
+}
+
+/// Fresh ids per test, so tests sharing the database never see each other's rows.
+struct Fixture {
+    creator: String,
+    subscriber: String,
+    room: String,
+}
+
+fn fixture(tag: &str) -> Fixture {
+    let n = Uuid::new_v4().simple().to_string();
+    Fixture {
+        creator: format!("@rs_creator_{tag}_{n}:s"),
+        subscriber: format!("@rs_viewer_{tag}_{n}:s"),
+        room: format!("!rs_{tag}_{n}:s"),
+    }
+}
+
+/// An onboarded creator with one paid tier scoped to the fixture's room.
+async fn onboarded_creator_with_tier(pool: &PgPool, f: &Fixture) -> Uuid {
+    sqlx::query(
+        "INSERT INTO mm_creator_profiles
+            (user_id, display_name, stripe_account_id, onboarding_complete, platform_fee_pct)
+         VALUES ($1, 'Repeat test creator', 'acct_test_repeat', true, 0)",
+    )
+    .bind(&f.creator)
+    .execute(pool)
+    .await
+    .expect("creator profile");
+    sqlx::query_scalar(
+        "INSERT INTO mm_subscription_tiers
+            (creator_user_id, room_id, tier_level, name, price_cents, currency,
+             perks_json, permissions, is_active)
+         VALUES ($1, $2, 1, 'Supporter', 500, 'usd', '[]'::jsonb, $3, true)
+         RETURNING id",
+    )
+    .bind(&f.creator)
+    .bind(&f.room)
+    .bind(serde_json::to_value(TierPermissions::full_size_user_default()).unwrap())
+    .fetch_one(pool)
+    .await
+    .expect("paid tier")
+}
+
+async fn cleanup(pool: &PgPool, f: &Fixture) {
+    for (sql, who) in [
+        ("DELETE FROM mm_subscriptions WHERE creator_user_id = $1", &f.creator),
+        ("DELETE FROM mm_subscription_tiers WHERE creator_user_id = $1", &f.creator),
+        ("DELETE FROM mm_creator_profiles WHERE user_id = $1", &f.creator),
+        ("DELETE FROM mm_mock_users WHERE user_id = $1", &f.subscriber),
+    ] {
+        sqlx::query(sql).bind(who).execute(pool).await.expect(sql);
+    }
+}
+
+/// Puts the fixture's viewer in the payments sandbox (V047).
+async fn sandbox(pool: &PgPool, f: &Fixture, auto_settle: bool) {
+    sqlx::query(
+        "INSERT INTO mm_mock_users (user_id, enabled, auto_settle, updated_by)
+         VALUES ($1, true, $2, 'subscribe_repeat_test')
+         ON CONFLICT (user_id) DO UPDATE SET enabled = true, auto_settle = EXCLUDED.auto_settle",
+    )
+    .bind(&f.subscriber)
+    .bind(auto_settle)
+    .execute(pool)
+    .await
+    .expect("sandbox viewer");
+}
+
+/// A row the test writes directly, standing in for an earlier subscription.
+async fn seed_row(pool: &PgPool, f: &Fixture, tier: Uuid, status: &str, stripe_id: &str) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO mm_subscriptions
+            (subscriber_user_id, creator_user_id, room_id, tier_id, status,
+             stripe_subscription_id, current_period_end, cancelled_at,
+             last_invoice_id, last_invoice_url)
+         VALUES ($1, $2, $3, $4, $5, $6, now() + interval '30 days',
+                 CASE WHEN $5 = 'cancelled' THEN now() END,
+                 'in_test_old', 'https://invoice.stripe.com/i/old')
+         RETURNING id",
+    )
+    .bind(&f.subscriber)
+    .bind(&f.creator)
+    .bind(&f.room)
+    .bind(tier)
+    .bind(status)
+    .bind(stripe_id)
+    .fetch_one(pool)
+    .await
+    .expect("seed subscription")
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct Row {
+    id: Uuid,
+    status: String,
+    stripe_subscription_id: Option<String>,
+    is_mock: bool,
+    cancelled_at: Option<chrono::DateTime<chrono::Utc>>,
+    cancel_at_period_end: bool,
+    last_invoice_id: Option<String>,
+}
+
+/// The fixture's subscription rows (there must only ever be one).
+async fn rows(pool: &PgPool, f: &Fixture) -> Vec<Row> {
+    sqlx::query_as(
+        "SELECT id, status, stripe_subscription_id, is_mock, cancelled_at,
+                cancel_at_period_end, last_invoice_id
+         FROM mm_subscriptions WHERE subscriber_user_id = $1 AND creator_user_id = $2",
+    )
+    .bind(&f.subscriber)
+    .bind(&f.creator)
+    .fetch_all(pool)
+    .await
+    .expect("subscription rows")
+}
+
+async fn only_row(pool: &PgPool, f: &Fixture) -> Row {
+    let mut all = rows(pool, f).await;
+    assert_eq!(all.len(), 1, "exactly one subscription row: {all:?}");
+    all.pop().unwrap()
+}
+
+fn token(user: &str) -> String {
+    mm_core::auth::issue_session_token(user, JWT_KEY).unwrap().0
+}
+
+async fn subscribe(s: &Server, f: &Fixture, tier: Uuid) -> (StatusCode, Value) {
+    let res = reqwest::Client::new()
+        .post(format!("{}/_mm/client/v1/subscriptions", s.base))
+        .bearer_auth(token(&f.subscriber))
+        .json(&json!({ "tier_id": tier, "room_id": f.room }))
+        .send()
+        .await
+        .expect("subscribe request");
+    let status = res.status();
+    (status, res.json().await.unwrap_or(Value::Null))
+}
+
+async fn cancel(s: &Server, f: &Fixture, id: Uuid) {
+    let res = reqwest::Client::new()
+        .delete(format!("{}/_mm/client/v1/subscriptions/{id}", s.base))
+        .bearer_auth(token(&f.subscriber))
+        .send()
+        .await
+        .expect("cancel request");
+    assert_eq!(res.status(), StatusCode::NO_CONTENT, "cancel accepted");
+}
+
+fn sub_id(body: &Value) -> Uuid {
+    body["subscription_id"]
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .unwrap_or_else(|| panic!("subscription_id in {body}"))
+}
+
+/// POST a Stripe event to the webhook, signed the way Stripe signs it.
+async fn send_webhook(s: &Server, event_type: &str, object: Value) {
+    let now = chrono::Utc::now().timestamp();
+    let payload = json!({
+        "id": format!("evt_test_{}", Uuid::new_v4().simple()),
+        "object": "event",
+        "api_version": "2024-11-20.acacia",
+        "created": now,
+        "data": { "object": object },
+        "livemode": false,
+        "pending_webhooks": 0,
+        "request": { "id": null, "idempotency_key": null },
+        "type": event_type,
+    })
+    .to_string();
+    let mut mac = Hmac::<Sha256>::new_from_slice(WEBHOOK_SECRET.as_bytes()).unwrap();
+    mac.update(format!("{now}.{payload}").as_bytes());
+    let signature = format!("t={now},v1={}", hex::encode(mac.finalize().into_bytes()));
+    let res = reqwest::Client::new()
+        .post(format!("{}/_mm/webhooks/stripe", s.base))
+        .header("Content-Type", "application/json")
+        .header("Stripe-Signature", signature)
+        .body(payload)
+        .send()
+        .await
+        .expect("webhook request");
+    assert_eq!(res.status(), StatusCode::OK, "webhook accepted");
+}
+
+/// A completed subscription-mode Checkout Session (the fields async-stripe
+/// requires; the shape mm-fakestripe emits), carrying the metadata
+/// `create_subscription` gave it and created `age_secs` ago.
+fn checkout_completed(
+    session_id: &str,
+    stripe_sub_id: &str,
+    subscription_id: Uuid,
+    age_secs: i64,
+) -> Value {
+    let created = chrono::Utc::now().timestamp() - age_secs;
+    json!({
+        "id": session_id,
+        "object": "checkout.session",
+        "mode": "subscription",
+        "url": null,
+        "status": "complete",
+        "payment_status": "paid",
+        "payment_intent": null,
+        "subscription": stripe_sub_id,
+        "created": created,
+        "expires_at": created + 1800,
+        "livemode": false,
+        "payment_method_types": ["card"],
+        "currency": "usd",
+        "metadata": { "subscription_id": subscription_id.to_string() },
+        "success_url": "https://example.org/ok",
+        "cancel_url": "https://example.org/cancel",
+        "automatic_tax": { "enabled": false, "liability": null, "status": null },
+        "custom_fields": [],
+        "custom_text": {
+            "after_submit": null,
+            "shipping_address": null,
+            "submit": null,
+            "terms_of_service_acceptance": null
+        },
+        "shipping_options": [],
+    })
+}
+
+/// The `customer.subscription.deleted` object (the fields async-stripe requires).
+fn subscription_deleted(stripe_sub_id: &str) -> Value {
+    let now = chrono::Utc::now().timestamp();
+    json!({
+        "id": stripe_sub_id,
+        "object": "subscription",
+        "automatic_tax": { "enabled": false, "liability": null, "status": null },
+        "billing_cycle_anchor": now - 3600,
+        "cancel_at_period_end": false,
+        "canceled_at": now,
+        "created": now - 3600,
+        "currency": "usd",
+        "current_period_start": now - 3600,
+        "current_period_end": now + 86400,
+        "customer": "cus_test",
+        "items": { "object": "list", "data": [], "has_more": false, "url": "/v1/subscription_items" },
+        "livemode": false,
+        "metadata": {},
+        "start_date": now - 3600,
+        "status": "canceled",
+    })
+}
+
+#[tokio::test]
+async fn live_subscription_refuses_a_repeat_subscribe_with_409() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else { return };
+    let f = fixture("live");
+    let tier = onboarded_creator_with_tier(&s.pool, &f).await;
+
+    for status in ["active", "past_due"] {
+        let stripe_id = format!("sub_test_{}", Uuid::new_v4().simple());
+        let id = seed_row(&s.pool, &f, tier, status, &stripe_id).await;
+
+        let (code, body) = subscribe(&s, &f, tier).await;
+        assert_eq!(code, StatusCode::CONFLICT, "{status}: repeat subscribe is a 409: {body}");
+        assert_eq!(body["error"], "MM_ALREADY_SUBSCRIBED", "{status}: {body}");
+
+        // Refused before the provider call, and the live row is untouched.
+        assert!(s.checkouts.lock().unwrap().is_empty(), "{status}: no checkout created");
+        let row = only_row(&s.pool, &f).await;
+        assert_eq!((row.id, row.status.as_str()), (id, status));
+        assert_eq!(row.stripe_subscription_id.as_deref(), Some(stripe_id.as_str()));
+        sqlx::query("DELETE FROM mm_subscriptions WHERE id = $1")
+            .bind(id)
+            .execute(&s.pool)
+            .await
+            .unwrap();
+    }
+
+    // A pending cancellation says to resume instead.
+    let id = seed_row(&s.pool, &f, tier, "active", "sub_test_pending").await;
+    sqlx::query("UPDATE mm_subscriptions SET cancel_at_period_end = true WHERE id = $1")
+        .bind(id)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let (code, body) = subscribe(&s, &f, tier).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["message"].as_str().unwrap_or_default().contains("resume"),
+        "pending-cancel 409 points at resume: {body}"
+    );
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
+async fn subscribe_cancel_subscribe_reuses_the_row_with_a_fresh_checkout() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else { return };
+    let f = fixture("cancel");
+    let tier = onboarded_creator_with_tier(&s.pool, &f).await;
+
+    // First subscribe: a new incomplete row keyed by its checkout session.
+    let (code, body) = subscribe(&s, &f, tier).await;
+    assert_eq!(code, StatusCode::OK, "first subscribe: {body}");
+    let id = sub_id(&body);
+    let first = only_row(&s.pool, &f).await;
+    assert_eq!(first.status, "incomplete");
+    let session_1 = first.stripe_subscription_id.clone().unwrap();
+
+    // Checkout completes; then a receipt arrives and the viewer cancels.
+    let stripe_1 = format!("sub_test_{}", Uuid::new_v4().simple());
+    send_webhook(&s, "checkout.session.completed", checkout_completed(&session_1, &stripe_1, id, 0)).await;
+    sqlx::query("UPDATE mm_subscriptions SET last_invoice_id = 'in_test_1' WHERE id = $1")
+        .bind(id)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(only_row(&s.pool, &f).await.status, "active");
+    cancel(&s, &f, id).await;
+    assert_eq!(only_row(&s.pool, &f).await.status, "cancelled");
+
+    // Subscribe again: the same row, a fresh checkout, nothing left over.
+    let (code, body) = subscribe(&s, &f, tier).await;
+    assert_eq!(code, StatusCode::OK, "subscribe after cancel: {body}");
+    assert_eq!(sub_id(&body), id, "the subscription id is stable");
+    assert_eq!(body["is_mock"], false);
+    let again = only_row(&s.pool, &f).await;
+    let session_2 = again.stripe_subscription_id.clone().unwrap();
+    assert_eq!(again.status, "incomplete");
+    assert_ne!(session_2, session_1, "a fresh checkout session");
+    assert!(session_2.starts_with("cs_test_"));
+    assert_eq!(again.cancelled_at, None);
+    assert!(!again.cancel_at_period_end);
+    assert_eq!(again.last_invoice_id, None, "the old receipt cannot reach this row");
+    {
+        let seen = s.checkouts.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1]["subscription_id"], id.to_string(), "checkout names the row");
+    }
+
+    // The webhooks still find the reused row.
+    let stripe_2 = format!("sub_test_{}", Uuid::new_v4().simple());
+    send_webhook(&s, "checkout.session.completed", checkout_completed(&session_2, &stripe_2, id, 0)).await;
+    let active = only_row(&s.pool, &f).await;
+    assert_eq!(active.status, "active");
+    assert_eq!(active.stripe_subscription_id.as_deref(), Some(stripe_2.as_str()));
+    // Reconcile picks it up again (it selects `LIKE 'sub_%'` rows).
+    assert!(stripe_2.starts_with("sub_"));
+
+    // A late deletion of the OLD Stripe subscription leaves the new one alone.
+    send_webhook(&s, "customer.subscription.deleted", subscription_deleted(&stripe_1)).await;
+    assert_eq!(only_row(&s.pool, &f).await.status, "active");
+    // While a deletion of the new one still lands on it.
+    send_webhook(&s, "customer.subscription.deleted", subscription_deleted(&stripe_2)).await;
+    assert_eq!(only_row(&s.pool, &f).await.status, "cancelled");
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
+async fn abandoned_checkout_gets_a_fresh_checkout_and_either_session_activates() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else { return };
+    let f = fixture("incomplete");
+    let tier = onboarded_creator_with_tier(&s.pool, &f).await;
+
+    let (code, body) = subscribe(&s, &f, tier).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let id = sub_id(&body);
+    let session_1 = only_row(&s.pool, &f).await.stripe_subscription_id.unwrap();
+
+    // The viewer closed the checkout tab and taps subscribe again.
+    let (code, body) = subscribe(&s, &f, tier).await;
+    assert_eq!(code, StatusCode::OK, "subscribe over an abandoned checkout: {body}");
+    assert_eq!(sub_id(&body), id);
+    let row = only_row(&s.pool, &f).await;
+    let session_2 = row.stripe_subscription_id.clone().unwrap();
+    assert_eq!(row.status, "incomplete");
+    assert_ne!(session_2, session_1);
+
+    // A long-finished session (past the checkout lifetime) is not trusted to
+    // activate the row by its metadata.
+    send_webhook(
+        &s,
+        "checkout.session.completed",
+        checkout_completed(&session_1, "sub_test_stale", id, 2 * 24 * 3600),
+    )
+    .await;
+    assert_eq!(only_row(&s.pool, &f).await.status, "incomplete");
+
+    // The OLD tab is paid after all: its session names the row, so it activates.
+    let stripe_1 = format!("sub_test_{}", Uuid::new_v4().simple());
+    send_webhook(&s, "checkout.session.completed", checkout_completed(&session_1, &stripe_1, id, 60)).await;
+    let row = only_row(&s.pool, &f).await;
+    assert_eq!(row.status, "active", "the earlier session still activates the reused row");
+    assert_eq!(row.stripe_subscription_id.as_deref(), Some(stripe_1.as_str()));
+
+    // And now the row is live: another subscribe is a 409.
+    let (code, body) = subscribe(&s, &f, tier).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{body}");
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
+async fn sandbox_rows_are_tagged_for_the_provider_of_each_checkout() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else { return };
+    let f = fixture("sandbox");
+    let tier = onboarded_creator_with_tier(&s.pool, &f).await;
+
+    // A sandboxed viewer's first subscribe goes to the mock provider.
+    sandbox(&s.pool, &f, false).await;
+    let (code, body) = subscribe(&s, &f, tier).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["is_mock"], true);
+    let id = sub_id(&body);
+    let row = only_row(&s.pool, &f).await;
+    assert!(row.is_mock);
+    assert!(row.stripe_subscription_id.unwrap().starts_with("mock_"));
+
+    // Repeat over the abandoned mock checkout: same row, still mock.
+    let (code, body) = subscribe(&s, &f, tier).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!((sub_id(&body), body["is_mock"].clone()), (id, json!(true)));
+    assert!(only_row(&s.pool, &f).await.is_mock);
+
+    // Out of the sandbox: the same row is reused for a REAL checkout and
+    // loses the mock tag.
+    sqlx::query("DELETE FROM mm_mock_users WHERE user_id = $1")
+        .bind(&f.subscriber)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let (code, body) = subscribe(&s, &f, tier).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!((sub_id(&body), body["is_mock"].clone()), (id, json!(false)));
+    let row = only_row(&s.pool, &f).await;
+    assert!(!row.is_mock, "a real checkout is never tagged mock");
+    assert!(row.stripe_subscription_id.unwrap().starts_with("cs_test_"));
+    cleanup(&s.pool, &f).await;
+
+    // A real, cancelled row reused by a sandboxed viewer with auto_settle:
+    // tagged mock on reuse, so the mock settle (which requires is_mock)
+    // activates it in place.
+    let f = fixture("sandbox_settle");
+    let tier = onboarded_creator_with_tier(&s.pool, &f).await;
+    let id = seed_row(&s.pool, &f, tier, "cancelled", "sub_test_real_old").await;
+    sandbox(&s.pool, &f, true).await;
+    let (code, body) = subscribe(&s, &f, tier).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!((sub_id(&body), body["is_mock"].clone()), (id, json!(true)));
+    let row = only_row(&s.pool, &f).await;
+    assert_eq!(row.status, "active", "auto-settled in place");
+    assert!(row.is_mock);
+    assert_eq!(row.last_invoice_id, None);
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
+async fn resume_after_the_end_restarts_on_the_same_row() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else { return };
+    let f = fixture("resume");
+    let tier = onboarded_creator_with_tier(&s.pool, &f).await;
+
+    for ended in ["cancelled", "expired"] {
+        let id = seed_row(&s.pool, &f, tier, ended, "sub_test_ended").await;
+        let res = reqwest::Client::new()
+            .post(format!("{}/_mm/client/v1/subscriptions/{id}/resume", s.base))
+            .bearer_auth(token(&f.subscriber))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "{ended}: resume accepted");
+        let body: Value = res.json().await.unwrap();
+        assert_eq!(sub_id(&body), id, "{ended}: resume keeps the subscription id");
+        assert!(body["checkout_url"].as_str().is_some(), "{ended}: {body}");
+        let row = only_row(&s.pool, &f).await;
+        assert_eq!(row.status, "incomplete", "{ended}");
+        assert!(row.stripe_subscription_id.unwrap().starts_with("cs_test_"));
+        sqlx::query("DELETE FROM mm_subscriptions WHERE id = $1")
+            .bind(id)
+            .execute(&s.pool)
+            .await
+            .unwrap();
+    }
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
+async fn racing_first_subscribes_get_one_row_and_a_409_never_a_500() {
+    let _file = file_lock().lock().await;
+    // Both requests pass the "no row yet" lookup, then meet at the provider
+    // call, so both reach the INSERT: only the unique index can stop one.
+    let gate = Arc::new(Barrier::new(2));
+    let Some(s) = start(Some(gate)).await else { return };
+    let f = fixture("race");
+    let tier = onboarded_creator_with_tier(&s.pool, &f).await;
+
+    let (a, b) = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        async { tokio::join!(subscribe(&s, &f, tier), subscribe(&s, &f, tier)) },
+    )
+    .await
+    .expect("both subscribes reached the provider and returned");
+    let mut codes = [a.0, b.0];
+    codes.sort();
+    assert_eq!(
+        codes,
+        [StatusCode::OK, StatusCode::CONFLICT],
+        "one wins, one is a 409: {a:?} / {b:?}"
+    );
+    let loser = if a.0 == StatusCode::CONFLICT { &a.1 } else { &b.1 };
+    assert_eq!(loser["error"], "MM_ALREADY_SUBSCRIBED", "{loser}");
+    let winner = if a.0 == StatusCode::OK { &a.1 } else { &b.1 };
+    assert_eq!(only_row(&s.pool, &f).await.id, sub_id(winner));
+    cleanup(&s.pool, &f).await;
+}

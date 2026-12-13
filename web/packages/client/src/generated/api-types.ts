@@ -1438,7 +1438,11 @@ export interface paths {
          *     is meant to emit a Matrix `dev.matrixmedia.subscription_proof` state event
          *     (not sent by the server today).
          *
-         *     Only one active subscription per creator per viewer.
+         *     A viewer holds at most one subscription per creator per room scope.
+         *     While it is `active` or `past_due`, a repeat call is refused with 409
+         *     `MM_ALREADY_SUBSCRIBED`. Once it is `incomplete` (an abandoned checkout),
+         *     `cancelled` or `expired`, a repeat call reuses it: a fresh checkout on the
+         *     same `subscription_id`.
          *
          *     **Rate limit:** 5 requests per minute per user.
          */
@@ -1484,9 +1488,10 @@ export interface paths {
          * Resume a subscription
          * @description With a pending cancellation (`cancel_at_period_end`), clears the
          *     flag at Stripe and locally — access never lapses. When the
-         *     subscription already ended, starts a fresh one on the same tier
+         *     subscription already ended, starts a fresh checkout on the same tier
          *     through the standard web checkout and returns its `checkout_url`
-         *     (purchases are web-checkout only; there is no store billing).
+         *     (purchases are web-checkout only; there is no store billing). The
+         *     subscription keeps its `subscription_id`.
          */
         post: operations["resumeSubscription"];
         delete?: never;
@@ -1709,7 +1714,7 @@ export interface components {
          * @description Machine-readable error code.
          * @enum {string}
          */
-        ErrorCode: "MM_NOT_FOUND" | "MM_STREAM_ACTIVE" | "MM_STREAM_ENDED" | "MM_ROOM_FULL" | "MM_RATE_LIMITED" | "MM_SFU_UNAVAILABLE" | "MM_HOMESERVER_UNREACHABLE" | "MM_FORBIDDEN" | "MM_FEATURE_DISABLED" | "MM_INTERNAL" | "MM_MONETIZATION_DISABLED" | "MM_CREATOR_NOT_ONBOARDED" | "MM_INVALID_AMOUNT" | "MM_PAYMENT_FAILED" | "MM_WEBHOOK_INVALID" | "MM_INVALID_TOKEN" | "MM_INSUFFICIENT_TIER" | "MM_CONTENT_GATED" | "MM_PAYMENT_REQUIRED" | "MM_PERMISSION_DENIED" | "MM_TIER_TOO_LOW" | "MM_SUBSCRIPTIONS_DISABLED" | "MM_TIER_LIMIT_REACHED" | "MM_BALANCE_TOO_LOW" | "MM_INVALID_PAYMENT_PROVIDER" | "MM_INVALID_LIGHTNING_ADDRESS" | "MM_INVALID_REQUEST" | "MM_AD_CONFLICT" | "M_HONEYPOT_FILLED" | "M_USERNAME_RESERVED" | "M_LIMIT_EXCEEDED" | "M_USERNAME_INVALID" | "M_USERNAME_TAKEN" | "MM_SETTINGS_READ_ONLY" | "MM_SETTINGS_NO_KEY" | "MM_SETTINGS_INVALID" | "MM_SETTINGS_CONFLICT" | "MM_SETTINGS_LOCKOUT" | "MM_SETTINGS_REENTER_SECRETS" | "MM_AD_UPLOAD_REJECTED" | "MM_AD_UPLOAD_TIMEOUT";
+        ErrorCode: "MM_NOT_FOUND" | "MM_STREAM_ACTIVE" | "MM_STREAM_ENDED" | "MM_ROOM_FULL" | "MM_RATE_LIMITED" | "MM_SFU_UNAVAILABLE" | "MM_HOMESERVER_UNREACHABLE" | "MM_FORBIDDEN" | "MM_FEATURE_DISABLED" | "MM_INTERNAL" | "MM_MONETIZATION_DISABLED" | "MM_CREATOR_NOT_ONBOARDED" | "MM_INVALID_AMOUNT" | "MM_PAYMENT_FAILED" | "MM_WEBHOOK_INVALID" | "MM_INVALID_TOKEN" | "MM_INSUFFICIENT_TIER" | "MM_CONTENT_GATED" | "MM_PAYMENT_REQUIRED" | "MM_PERMISSION_DENIED" | "MM_TIER_TOO_LOW" | "MM_SUBSCRIPTIONS_DISABLED" | "MM_TIER_LIMIT_REACHED" | "MM_ALREADY_SUBSCRIBED" | "MM_BALANCE_TOO_LOW" | "MM_INVALID_PAYMENT_PROVIDER" | "MM_INVALID_LIGHTNING_ADDRESS" | "MM_INVALID_REQUEST" | "MM_AD_CONFLICT" | "M_HONEYPOT_FILLED" | "M_USERNAME_RESERVED" | "M_LIMIT_EXCEEDED" | "M_USERNAME_INVALID" | "M_USERNAME_TAKEN" | "MM_SETTINGS_READ_ONLY" | "MM_SETTINGS_NO_KEY" | "MM_SETTINGS_INVALID" | "MM_SETTINGS_CONFLICT" | "MM_SETTINGS_LOCKOUT" | "MM_SETTINGS_REENTER_SECRETS" | "MM_AD_UPLOAD_REJECTED" | "MM_AD_UPLOAD_TIMEOUT";
         OpenIdToken: {
             /** @description OpenID access token issued by the Matrix homeserver. */
             access_token: string;
@@ -4953,7 +4958,10 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
-            /** @description Already subscribed to this creator. */
+            /**
+             * @description `MM_ALREADY_SUBSCRIBED`: the viewer already has a live (`active` or
+             *     `past_due`) subscription to this creator in this room scope.
+             */
             409: {
                 headers: {
                     [name: string]: unknown;

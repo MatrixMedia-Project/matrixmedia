@@ -1102,6 +1102,9 @@ async fn donation_succeeded_side_effects(state: &SharedState, donation: &Donatio
     }
 }
 
+/// A Stripe Checkout Session expires at most 24 h after it is created.
+const CHECKOUT_SESSION_MAX_AGE_SECS: i64 = 24 * 3600;
+
 /// Handle checkout.session.completed when the session is in subscription mode.
 ///
 /// The subscription row was inserted at POST /subscriptions with
@@ -1138,7 +1141,7 @@ async fn handle_subscription_checkout_completed(
         .as_ref()
         .and_then(|m| m.get("mm_room_id").cloned());
 
-    let result = sqlx::query_as::<_, SubscriptionChangeRow>(
+    let mut result = sqlx::query_as::<_, SubscriptionChangeRow>(
         "UPDATE mm_subscriptions
          SET status = 'active',
              stripe_subscription_id = $1,
@@ -1155,6 +1158,63 @@ async fn handle_subscription_checkout_completed(
     .fetch_optional(pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
+
+    // A repeat subscribe reuses the row and stores only its NEWEST session
+    // id. An older session of the same row can still complete (a second open
+    // checkout tab, or this webhook arriving after the viewer re-subscribed);
+    // it names the row in its metadata, so activate by id rather than leave a
+    // paid checkout without access. Still only from 'incomplete'. This
+    // webhook only settles the real provider (the mock provider never sends
+    // one), so the row is real money from here on: is_mock goes false.
+    //
+    // Only for a session young enough to still be completing: a checkout
+    // session lives at most 24 h. Stripe may deliver an event twice, and a
+    // late duplicate of a long-finished session must not re-activate a row
+    // that has since been cancelled and re-subscribed.
+    let metadata_row_id = session
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("subscription_id"))
+        .and_then(|id| Uuid::parse_str(id).ok());
+    if result.is_none()
+        && let Some(row_id) = metadata_row_id
+    {
+        let session_age_secs = chrono::Utc::now().timestamp() - session.created;
+        if session_age_secs > CHECKOUT_SESSION_MAX_AGE_SECS {
+            tracing::info!(
+                session_id,
+                subscription_id = %row_id,
+                session_age_secs,
+                "Checkout session is past the checkout lifetime; not activating its row by id"
+            );
+        } else {
+            result = sqlx::query_as::<_, SubscriptionChangeRow>(
+                "UPDATE mm_subscriptions
+                 SET status = 'active',
+                     stripe_subscription_id = $1,
+                     current_period_end = $2,
+                     room_id = COALESCE(room_id, $4),
+                     is_mock = false,
+                     updated_at = now()
+                 WHERE id = $3 AND status = 'incomplete'
+                 RETURNING id, subscriber_user_id, creator_user_id, room_id",
+            )
+            .bind(&new_sub_id)
+            .bind(period_end)
+            .bind(row_id)
+            .bind(metadata_room_id.as_deref())
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| MMError::Database(e.to_string()))?;
+            if result.is_some() {
+                tracing::info!(
+                    session_id,
+                    subscription_id = %row_id,
+                    "Activated a reused subscription row from an earlier checkout session"
+                );
+            }
+        }
+    }
 
     if let Some(row) = result {
         tracing::info!(
@@ -2069,8 +2129,45 @@ pub struct CreateSubscriptionResponse {
     pub is_mock: bool,
 }
 
+/// The subscriber's row for one (creator, room scope), whatever its status.
+#[derive(Debug, sqlx::FromRow)]
+struct ExistingSubRow {
+    id: Uuid,
+    status: String,
+    cancel_at_period_end: bool,
+}
+
+/// Statuses that still hold (or are about to regain) access: a repeat
+/// subscribe is refused while the row is in one of them. The entitlement
+/// query decides actual access; this only decides "subscribe again or not".
+fn is_live_subscription_status(status: &str) -> bool {
+    matches!(status, "active" | "past_due")
+}
+
+fn already_subscribed(cancel_at_period_end: bool) -> MMError {
+    MMError::api(
+        ErrorCode::AlreadySubscribed,
+        if cancel_at_period_end {
+            "Already subscribed to this creator; the subscription is pending cancellation, resume it instead"
+        } else {
+            "Already subscribed to this creator"
+        },
+    )
+}
+
+fn is_unique_violation(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .is_some_and(|d| d.is_unique_violation())
+}
+
 /// Subscribe to a creator's tier. Creates a Stripe Checkout session in
 /// subscription mode and returns the checkout URL.
+///
+/// A viewer has at most one subscription row per (creator, room scope).
+/// While it is live (`active` / `past_due`) a repeat subscribe is a 409
+/// `MM_ALREADY_SUBSCRIBED`. Once it is `incomplete` (an abandoned checkout),
+/// `cancelled` or `expired`, the same row is reused with a fresh checkout,
+/// keeping its id.
 pub async fn create_subscription(
     auth: AuthUser,
     State(state): State<SharedState>,
@@ -2139,8 +2236,34 @@ pub async fn create_subscription(
         .await
         .unwrap_or(false);
 
-    // Generate subscription ID and build metadata.
-    let subscription_id = Uuid::new_v4();
+    // One row per (subscriber, creator, room scope): V025's unique index
+    // covers EVERY status, so a repeat subscribe must never INSERT blindly.
+    // Looked up BEFORE the provider call, so a refusal leaves no checkout
+    // session behind.
+    let existing = sqlx::query_as::<_, ExistingSubRow>(
+        "SELECT id, status, cancel_at_period_end
+         FROM mm_subscriptions
+         WHERE subscriber_user_id = $1
+           AND creator_user_id = $2
+           AND COALESCE(room_id, '') = COALESCE($3, '')",
+    )
+    .bind(user_id)
+    .bind(creator_user_id)
+    .bind(req.room_id.as_deref())
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
+    if let Some(row) = &existing
+        && is_live_subscription_status(&row.status)
+    {
+        return Err(already_subscribed(row.cancel_at_period_end).into());
+    }
+
+    // An ended or never-completed row (incomplete / cancelled / expired) is
+    // reused: same id, fresh checkout. The id is stable so the checkout
+    // metadata, the return pages and the mock settle path all name the row
+    // the viewer already has.
+    let subscription_id = existing.as_ref().map_or_else(Uuid::new_v4, |row| row.id);
     let mut metadata = std::collections::HashMap::with_capacity(5);
     metadata.insert("subscription_id".to_owned(), subscription_id.to_string());
     metadata.insert("subscriber_user_id".to_owned(), user_id.to_owned());
@@ -2193,28 +2316,74 @@ pub async fn create_subscription(
         .await
         .map_err(|e| MMError::Stripe(e.to_string()))?;
 
-    // Insert subscription row in PG (status: incomplete, awaiting checkout).
-    // current_period_end is set to 1 month from now; it will be updated
-    // by the webhook when Stripe confirms the subscription.
+    // The row waits in status 'incomplete' for the checkout. current_period_end
+    // is a placeholder 1 month out; the webhook (or mock settle) sets the
+    // real one when the checkout completes.
     let period_end = chrono::Utc::now() + chrono::Duration::days(30);
-    sqlx::query(
-        "INSERT INTO mm_subscriptions
-            (id, subscriber_user_id, creator_user_id, room_id, tier_id, status,
-             stripe_subscription_id, current_period_end, created_at, is_mock)
-         VALUES ($1, $2, $3, $4, $5, 'incomplete', $6, $7, now(), $8)",
-    )
-    .bind(subscription_id)
-    .bind(user_id)
-    .bind(creator_user_id)
-    .bind(req.room_id.as_deref())
-    .bind(tier.id)
-    .bind(&checkout_resp.session_id)
-    .bind(period_end)
-    // V047: tagged at WRITE time; mock rows must never reach real disbursement.
-    .bind(mock_user)
-    .execute(pool)
-    .await
-    .map_err(|e| MMError::Database(e.to_string()))?;
+    if existing.is_some() {
+        // Reuse. Everything that described the previous attempt is reset:
+        // the new checkout session id (the webhook matches on it), the tier
+        // asked for now, and is_mock in BOTH directions (V047 tags at write
+        // time; the provider of THIS checkout decides). The old receipt goes
+        // too: a late refund of the old invoice must not find this row through
+        // handle_charge_revoked's last_invoice_id fallback.
+        //
+        // Guarded on the reusable statuses: if a concurrent checkout made the
+        // row live since the lookup above, that is a 409, not an overwrite.
+        let reused = sqlx::query_scalar::<_, Uuid>(
+            "UPDATE mm_subscriptions
+             SET tier_id = $2,
+                 status = 'incomplete',
+                 stripe_subscription_id = $3,
+                 current_period_end = $4,
+                 is_mock = $5,
+                 cancelled_at = NULL,
+                 cancel_at_period_end = false,
+                 last_invoice_id = NULL,
+                 last_invoice_url = NULL,
+                 updated_at = now()
+             WHERE id = $1 AND status IN ('incomplete', 'cancelled', 'expired')
+             RETURNING id",
+        )
+        .bind(subscription_id)
+        .bind(tier.id)
+        .bind(&checkout_resp.session_id)
+        .bind(period_end)
+        .bind(mock_user)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?;
+        if reused.is_none() {
+            return Err(already_subscribed(false).into());
+        }
+    } else {
+        sqlx::query(
+            "INSERT INTO mm_subscriptions
+                (id, subscriber_user_id, creator_user_id, room_id, tier_id, status,
+                 stripe_subscription_id, current_period_end, created_at, is_mock)
+             VALUES ($1, $2, $3, $4, $5, 'incomplete', $6, $7, now(), $8)",
+        )
+        .bind(subscription_id)
+        .bind(user_id)
+        .bind(creator_user_id)
+        .bind(req.room_id.as_deref())
+        .bind(tier.id)
+        .bind(&checkout_resp.session_id)
+        .bind(period_end)
+        // V047: tagged at WRITE time; mock rows must never reach real disbursement.
+        .bind(mock_user)
+        .execute(pool)
+        .await
+        // Two first subscribes racing past the lookup: the loser hits the
+        // V025 unique index. That is the same answer as a live row, never 500.
+        .map_err(|e| {
+            if is_unique_violation(&e) {
+                already_subscribed(false)
+            } else {
+                MMError::Database(e.to_string())
+            }
+        })?;
+    }
 
     // Sandbox auto_settle (V047+settle): same instant-completion path as
     // donations. Flag-read failure → manual settle only (fail closed).
@@ -2431,7 +2600,8 @@ pub async fn resume_subscription(
     }
 
     // Ended: start again on the same tier via the standard create path —
-    // a new checkout, a new row (history stays on the old one).
+    // a new checkout on the SAME row (create_subscription reuses an ended
+    // row, so the subscription id the client holds stays valid).
     let created = create_subscription(
         auth,
         State(state),

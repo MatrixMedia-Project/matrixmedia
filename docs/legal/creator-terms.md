@@ -58,5 +58,12 @@ Card payments for subscriptions and donations go through the web
 checkout. The iOS and Android apps open that checkout in a browser: there
 is no in-app purchase, and no app-store account is charged.
 
-Lightning tips work differently and are described separately.
-<!-- OWNER: Lightning tips wording -->
+Lightning tips do not use the web checkout. When the creator has set a
+Lightning Address, a tip goes straight from the viewer's wallet to the
+creator's wallet: the operator never holds it and takes no share.
+
+When the creator has not set a Lightning Address, tips work only if the
+operator has turned on its own LNbits wallet service. Those tips are paid
+into a Lightning wallet the operator runs, so the operator holds them, and
+how they reach the creator is set by the operator's agreement with the
+creator.

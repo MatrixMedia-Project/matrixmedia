@@ -296,8 +296,46 @@ pub fn https_public_base(public_url: Option<&str>) -> Option<&str> {
         .map(|u| u.trim_end_matches('/'))
 }
 
+/// The path of a stored badge image under `server.public_url`, up to its object name.
+pub const BADGE_URL_PATH: &str = "/_mm/client/v1/media/badges/";
+
 pub fn badge_public_url(base: &str, name: &str) -> String {
-    format!("{base}/_mm/client/v1/media/badges/{name}")
+    format!("{base}{BADGE_URL_PATH}{name}")
+}
+
+/// `server.public_url` parsed with `url::Url`, trailing `/` trimmed first. The one parser
+/// for it: the upload builds badge URLs from it, and tier `badge_url` writes read this
+/// server's host and base path from it. `None` when unset or unparsable.
+pub fn parse_public_url(public_url: Option<&str>) -> Option<url::Url> {
+    url::Url::parse(public_url?.trim_end_matches('/')).ok()
+}
+
+/// Whether a tier may carry `badge_url` as far as this server's own host is concerned. The
+/// apps load a badge from any path or port on that host (Synapse's media included), so
+/// there only an uploaded badge image passes: the path `{base path}{BADGE_URL_PATH}{name}`
+/// with a valid object name, and no query or fragment. The host is compared ignoring ASCII
+/// case; the port and the scheme are ignored. Any other host passes, and so does every URL
+/// when `public_url` is unparsable or has no host.
+pub fn badge_url_allowed_on_this_host(badge_url: &url::Url, public_url: Option<&str>) -> bool {
+    let Some(public) = parse_public_url(public_url) else {
+        return true;
+    };
+    let Some(own) = public.host_str().filter(|h| !h.is_empty()) else {
+        return true;
+    };
+    if !badge_url
+        .host_str()
+        .is_some_and(|h| h.eq_ignore_ascii_case(own))
+    {
+        return true;
+    }
+    let prefix = format!("{}{BADGE_URL_PATH}", public.path().trim_end_matches('/'));
+    badge_url.query().is_none()
+        && badge_url.fragment().is_none()
+        && badge_url
+            .path()
+            .strip_prefix(prefix.as_str())
+            .is_some_and(|name| parse_badge_object_name(name).is_some())
 }
 
 #[cfg(test)]

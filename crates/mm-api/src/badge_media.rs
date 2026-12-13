@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::badge_image::{
     BADGE_KEY_PREFIX, BadgeImageError, MAX_BADGE_IMAGE_BYTES, badge_object_name, badge_public_url,
-    classify_badge_image, https_public_base, parse_badge_object_name,
+    classify_badge_image, https_public_base, parse_badge_object_name, parse_public_url,
 };
 use crate::error::ApiError;
 use crate::guards::require_subscriptions_cfg;
@@ -113,7 +113,7 @@ fn too_large() -> MMError {
 /// No host means the URL points nowhere; userinfo, a query or a fragment would end up in
 /// every stored badge URL.
 fn badge_url_base(public_url: Option<&str>) -> Option<String> {
-    let url = url::Url::parse(https_public_base(public_url)?).ok()?;
+    let url = parse_public_url(https_public_base(public_url))?;
     let plain = url.scheme() == "https"
         && url.host_str().is_some_and(|h| !h.is_empty())
         && url.username().is_empty()
@@ -268,4 +268,32 @@ async fn get_badge_image(
         bytes,
     )
         .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::monetization::validate_badge_url;
+
+    /// The dashboard's Save sends a tier's stored badge_url back through the tier update,
+    /// so the URL an upload stores must pass the badge_url check.
+    #[test]
+    fn an_uploaded_badge_url_passes_the_badge_url_check() {
+        let name = format!("{}.gif", "0f".repeat(32));
+        for public_url in [
+            "https://mm.example",
+            "https://mm.example/",
+            "https://mm.example:8443",
+            "https://mm.example/base",
+            "https://mm.example/base/",
+            "https://MM.Example:443/base/",
+        ] {
+            let base = badge_url_base(Some(public_url)).expect(public_url);
+            let url = badge_public_url(&base, &name);
+            assert!(
+                validate_badge_url(&url, Some(public_url)).is_ok(),
+                "{public_url} -> {url}"
+            );
+        }
+    }
 }

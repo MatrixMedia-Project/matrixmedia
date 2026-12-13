@@ -1,0 +1,417 @@
+//! A recording stub of the Stripe API for the webhook and subscription tests.
+//!
+//! It answers the calls mm-core makes with `stripe::Client` (subscription
+//! retrieve / update / cancel, invoice and charge retrieve) from objects a
+//! test puts in it, in the JSON shapes async-stripe accepts, and records
+//! every request (method, path, form body). A test can make the next
+//! requests fail with a Stripe 500, or answer late.
+
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{Request, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde_json::{Value, json};
+
+#[derive(Debug, Clone)]
+struct StubSubscription {
+    status: String,
+    cancel_at_period_end: bool,
+    current_period_end: i64,
+    price_id: String,
+    canceled_at: Option<i64>,
+}
+
+#[derive(Default)]
+struct Inner {
+    subscriptions: Mutex<HashMap<String, StubSubscription>>,
+    /// Invoice id -> its subscription id.
+    invoices: Mutex<HashMap<String, String>>,
+    /// Charge id -> its invoice id.
+    charges: Mutex<HashMap<String, String>>,
+    fail_next: Mutex<usize>,
+    delay_next: Mutex<Option<u64>>,
+    requests: Mutex<Vec<(String, String, String)>>,
+}
+
+pub struct StubStripeApi {
+    inner: Arc<Inner>,
+    base: String,
+}
+
+impl StubStripeApi {
+    /// Start a stub on an ephemeral port.
+    pub async fn start() -> StubStripeApi {
+        let inner = Arc::new(Inner::default());
+        let app = axum::Router::new()
+            .fallback(handle)
+            .with_state(inner.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub stripe");
+        let addr = listener.local_addr().expect("stub stripe addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        StubStripeApi {
+            inner,
+            base: format!("http://{addr}/"),
+        }
+    }
+
+    /// The base for `stripe::Client::from_url`; it ends in `/`.
+    pub fn base(&self) -> String {
+        self.base.clone()
+    }
+
+    pub fn put_subscription(
+        &self,
+        id: &str,
+        status: &str,
+        cancel_at_period_end: bool,
+        current_period_end: i64,
+        price_id: &str,
+    ) {
+        self.inner.subscriptions.lock().unwrap().insert(
+            id.to_string(),
+            StubSubscription {
+                status: status.to_string(),
+                cancel_at_period_end,
+                current_period_end,
+                price_id: price_id.to_string(),
+                canceled_at: None,
+            },
+        );
+    }
+
+    pub fn put_invoice(&self, id: &str, subscription: &str) {
+        self.inner
+            .invoices
+            .lock()
+            .unwrap()
+            .insert(id.to_string(), subscription.to_string());
+    }
+
+    pub fn put_charge(&self, id: &str, invoice: &str) {
+        self.inner
+            .charges
+            .lock()
+            .unwrap()
+            .insert(id.to_string(), invoice.to_string());
+    }
+
+    /// The next `n` requests answer 500 with a Stripe `api_error` body.
+    pub fn fail_next(&self, n: usize) {
+        *self.inner.fail_next.lock().unwrap() = n;
+    }
+
+    /// The next request is answered after `ms` milliseconds.
+    pub fn delay_next(&self, ms: u64) {
+        *self.inner.delay_next.lock().unwrap() = Some(ms);
+    }
+
+    /// Every request so far: (method, path, form body).
+    pub fn requests(&self) -> Vec<(String, String, String)> {
+        self.inner.requests.lock().unwrap().clone()
+    }
+
+    /// The stored status of a subscription the test put in.
+    pub fn subscription_status(&self, id: &str) -> String {
+        self.inner
+            .subscriptions
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|s| s.status.clone())
+            .unwrap_or_else(|| panic!("stub has no subscription {id}"))
+    }
+}
+
+fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+/// Shaped like mm-fakestripe's `subscription_json`.
+fn subscription_json(id: &str, sub: &StubSubscription) -> Value {
+    let created = sub.current_period_end - 30 * 86400;
+    json!({
+        "id": id,
+        "object": "subscription",
+        "automatic_tax": { "enabled": false, "liability": null },
+        "billing_cycle_anchor": created,
+        "cancel_at_period_end": sub.cancel_at_period_end,
+        "cancel_at": if sub.cancel_at_period_end { json!(sub.current_period_end) } else { Value::Null },
+        "canceled_at": sub.canceled_at,
+        "ended_at": sub.canceled_at,
+        "collection_method": "charge_automatically",
+        "created": created,
+        "currency": "usd",
+        "current_period_start": created,
+        "current_period_end": sub.current_period_end,
+        "customer": "cus_test",
+        "items": {
+            "object": "list",
+            "data": [{
+                "id": format!("si_{}", id.trim_start_matches("sub_")),
+                "object": "subscription_item",
+                "created": created,
+                "quantity": 1,
+                "subscription": id,
+                "tax_rates": [],
+                "price": {
+                    "id": sub.price_id,
+                    "object": "price",
+                    "active": true,
+                    "currency": "usd",
+                    "livemode": false,
+                    "type": "recurring",
+                },
+            }],
+            "has_more": false,
+            "url": format!("/v1/subscription_items?subscription={id}"),
+        },
+        "livemode": false,
+        "metadata": {},
+        "start_date": created,
+        "status": sub.status,
+    })
+}
+
+/// Shaped like mm-fakestripe's `invoice_json`.
+fn invoice_json(id: &str, subscription: &str) -> Value {
+    let now = now();
+    json!({
+        "id": id,
+        "object": "invoice",
+        "customer": "cus_test",
+        "subscription": subscription,
+        "status": "paid",
+        "paid": true,
+        "currency": "usd",
+        "created": now,
+        "livemode": false,
+        "hosted_invoice_url": format!("https://stub-stripe.local/invoices/{id}"),
+        "period_start": now - 30 * 86400,
+        "period_end": now,
+    })
+}
+
+/// Shaped like the `charge_refunded` fixture in `subs_lifecycle_test.rs`.
+fn charge_json(id: &str, invoice: &str) -> Value {
+    json!({
+        "id": id,
+        "object": "charge",
+        "amount": 500,
+        "amount_captured": 500,
+        "amount_refunded": 500,
+        "currency": "usd",
+        "customer": "cus_test",
+        "invoice": invoice,
+        "livemode": false,
+        "paid": true,
+        "refunded": true,
+        "status": "succeeded",
+        "balance_transaction": "txn_test",
+        "billing_details": { "address": { "city": null, "country": null, "line1": null, "line2": null, "postal_code": null, "state": null }, "email": null, "name": null, "phone": null },
+        "calculated_statement_descriptor": null,
+        "captured": true,
+        "description": null,
+        "disputed": false,
+        "failure_code": null,
+        "failure_message": null,
+        "fraud_details": {},
+        "metadata": {},
+        "outcome": null,
+        "payment_intent": null,
+        "payment_method": "pm_test",
+        "payment_method_details": { "type": "card", "card": { "brand": "visa", "last4": "4242", "exp_month": 12, "exp_year": 2030, "country": "US", "funding": "credit" } },
+        "receipt_url": null,
+        "source": null,
+        "statement_descriptor": null,
+        "statement_descriptor_suffix": null,
+        "created": now(),
+    })
+}
+
+fn stripe_error(status: StatusCode, error: Value) -> Response {
+    (status, axum::Json(json!({ "error": error }))).into_response()
+}
+
+fn no_such(kind: &str, id: &str) -> Response {
+    stripe_error(
+        StatusCode::NOT_FOUND,
+        json!({
+            "type": "invalid_request_error",
+            "code": "resource_missing",
+            "message": format!("No such {kind}: '{id}'"),
+        }),
+    )
+}
+
+async fn handle(State(stub): State<Arc<Inner>>, req: Request<Body>) -> Response {
+    let method = req.method().to_string();
+    let path = req.uri().path().to_string();
+    let bytes = axum::body::to_bytes(req.into_body(), 1_000_000)
+        .await
+        .unwrap_or_default();
+    let form = String::from_utf8_lossy(&bytes).into_owned();
+    stub.requests
+        .lock()
+        .unwrap()
+        .push((method.clone(), path.clone(), form.clone()));
+
+    let delay = stub.delay_next.lock().unwrap().take();
+    if let Some(ms) = delay {
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+    }
+    {
+        let mut left = stub.fail_next.lock().unwrap();
+        if *left > 0 {
+            *left -= 1;
+            return stripe_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "type": "api_error", "message": "stub failure" }),
+            );
+        }
+    }
+
+    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    match (method.as_str(), segments.as_slice()) {
+        ("GET" | "POST" | "DELETE", ["v1", "subscriptions", id]) => {
+            let mut subs = stub.subscriptions.lock().unwrap();
+            let Some(sub) = subs.get_mut(*id) else {
+                return no_such("subscription", id);
+            };
+            if method == "POST" {
+                let field = url::form_urlencoded::parse(form.as_bytes())
+                    .find(|(k, _)| k == "cancel_at_period_end")
+                    .map(|(_, v)| v.into_owned());
+                if let Some(v) = field {
+                    sub.cancel_at_period_end = v == "true";
+                }
+            } else if method == "DELETE" {
+                sub.status = "canceled".to_string();
+                sub.cancel_at_period_end = false;
+                sub.canceled_at = Some(now());
+            }
+            axum::Json(subscription_json(id, sub)).into_response()
+        }
+        ("GET", ["v1", "invoices", id]) => match stub.invoices.lock().unwrap().get(*id) {
+            Some(subscription) => axum::Json(invoice_json(id, subscription)).into_response(),
+            None => no_such("invoice", id),
+        },
+        ("GET", ["v1", "charges", id]) => match stub.charges.lock().unwrap().get(*id) {
+            Some(invoice) => axum::Json(charge_json(id, invoice)).into_response(),
+            None => no_such("charge", id),
+        },
+        _ => stripe_error(
+            StatusCode::NOT_FOUND,
+            json!({
+                "type": "invalid_request_error",
+                "message": format!("Unrecognized request URL ({method}: {path})"),
+            }),
+        ),
+    }
+}
+
+/// async-stripe deserialises strictly: each shape the stub answers with must
+/// parse into its `stripe::` type, or the client reports a JSON error.
+#[test]
+fn stub_shapes_parse_into_stripe_types() {
+    let sub = StubSubscription {
+        status: "past_due".into(),
+        cancel_at_period_end: true,
+        current_period_end: 1_700_000_000,
+        price_id: "price_test".into(),
+        canceled_at: Some(1_699_000_000),
+    };
+    let parsed: stripe::Subscription =
+        serde_json::from_value(subscription_json("sub_test_shape", &sub)).expect("subscription");
+    assert_eq!(parsed.status, stripe::SubscriptionStatus::PastDue);
+    assert!(parsed.cancel_at_period_end);
+    assert_eq!(parsed.current_period_end, 1_700_000_000);
+    let price = parsed.items.data[0].price.as_ref().expect("item price");
+    assert_eq!(price.id.as_str(), "price_test");
+
+    let invoice: stripe::Invoice =
+        serde_json::from_value(invoice_json("in_test_shape", "sub_test_shape")).expect("invoice");
+    let invoice_sub = invoice.subscription.as_ref().expect("invoice subscription");
+    assert_eq!(invoice_sub.id().as_str(), "sub_test_shape");
+
+    let charge: stripe::Charge =
+        serde_json::from_value(charge_json("ch_test_shape", "in_test_shape")).expect("charge");
+    let charge_invoice = charge.invoice.as_ref().expect("charge invoice");
+    assert_eq!(charge_invoice.id().as_str(), "in_test_shape");
+}
+
+/// The answers go through a real `stripe::Client`: objects parse, an unknown
+/// id is a Stripe 404 (`resource_missing`), `fail_next` is a Stripe 500, and
+/// the form field of an update lands.
+#[tokio::test]
+async fn stub_answers_through_the_stripe_client() {
+    let stub = StubStripeApi::start().await;
+    let client = stripe::Client::from_url(stub.base().as_str(), "sk_test_stub");
+    stub.put_subscription("sub_test_rt", "active", false, 1_700_000_000, "price_rt");
+    stub.put_invoice("in_test_rt", "sub_test_rt");
+    stub.put_charge("ch_test_rt", "in_test_rt");
+    let sid: stripe::SubscriptionId = "sub_test_rt".parse().unwrap();
+
+    let sub = stripe::Subscription::retrieve(&client, &sid, &[])
+        .await
+        .expect("retrieve");
+    assert_eq!(sub.status, stripe::SubscriptionStatus::Active);
+    let invoice = stripe::Invoice::retrieve(&client, &"in_test_rt".parse().unwrap(), &[])
+        .await
+        .expect("invoice");
+    assert_eq!(invoice.id.as_str(), "in_test_rt");
+    let charge = stripe::Charge::retrieve(&client, &"ch_test_rt".parse().unwrap(), &[])
+        .await
+        .expect("charge");
+    assert_eq!(charge.id.as_str(), "ch_test_rt");
+
+    let missing: stripe::SubscriptionId = "sub_test_missing".parse().unwrap();
+    match stripe::Subscription::retrieve(&client, &missing, &[]).await {
+        Err(stripe::StripeError::Stripe(req)) => {
+            assert_eq!(req.http_status, 404);
+            assert_eq!(req.code, Some(stripe::ErrorCode::ResourceMissing));
+        }
+        other => panic!("unknown id: expected a Stripe 404, got {other:?}"),
+    }
+
+    stub.fail_next(1);
+    match stripe::Subscription::retrieve(&client, &sid, &[]).await {
+        Err(stripe::StripeError::Stripe(req)) => assert_eq!(req.http_status, 500),
+        other => panic!("fail_next: expected a Stripe 500, got {other:?}"),
+    }
+
+    let params = stripe::UpdateSubscription {
+        cancel_at_period_end: Some(true),
+        ..Default::default()
+    };
+    let updated = stripe::Subscription::update(&client, &sid, params)
+        .await
+        .expect("update");
+    assert!(updated.cancel_at_period_end);
+    let canceled =
+        stripe::Subscription::cancel(&client, &sid, stripe::CancelSubscription::default())
+            .await
+            .expect("cancel");
+    assert_eq!(canceled.status, stripe::SubscriptionStatus::Canceled);
+    assert_eq!(stub.subscription_status("sub_test_rt"), "canceled");
+
+    let reqs = stub.requests();
+    let gets = reqs
+        .iter()
+        .filter(|(m, p, _)| m == "GET" && p == "/v1/subscriptions/sub_test_rt")
+        .count();
+    assert_eq!(gets, 2, "one ok and one failed retrieve: {reqs:?}");
+    assert!(
+        reqs.iter()
+            .any(|(m, _, body)| m == "POST" && body.contains("cancel_at_period_end=true")),
+        "the update's form body is recorded: {reqs:?}"
+    );
+}

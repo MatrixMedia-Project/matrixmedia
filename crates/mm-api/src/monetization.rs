@@ -9,6 +9,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::ApiError;
@@ -943,60 +944,228 @@ pub async fn stripe_webhook(
         )
     })?;
 
-    // Dedup: check if we already processed this event.
     let event_id = event.id.as_str();
     let event_type_str = event.type_.to_string();
-    let is_new = db.record_webhook_event(event_id, &event_type_str).await?;
-    if !is_new {
-        tracing::debug!(event_id = %event_id, "Duplicate webhook event, ignoring");
-        return Ok(axum::http::StatusCode::OK);
-    }
+
+    // A bounded number of deliveries process at once; a delivery that waits
+    // too long for a slot is told to come back.
+    let Ok(Ok(_permit)) =
+        tokio::time::timeout(WEBHOOK_PERMIT_WAIT, WEBHOOK_PERMITS.acquire()).await
+    else {
+        tracing::warn!(event_id = %event_id, "No webhook slot free; asking Stripe to retry");
+        return Ok(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    };
+
+    // Claim the event for the whole of processing. Only a processed event
+    // (or one that failed for good) leaves a log row, so a delivery that
+    // fails on an error that can pass is redelivered and run again.
+    let pool = pg_pool(&state)?;
+    let claim = match claim_webhook_event(pool, event_id).await {
+        Ok(WebhookClaim::Held(claim)) => claim,
+        Ok(WebhookClaim::InFlight) => {
+            tracing::info!(event_id = %event_id, "Webhook event in flight elsewhere; asking Stripe to retry");
+            return Ok(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        }
+        Ok(WebhookClaim::Done) => {
+            tracing::debug!(event_id = %event_id, "Duplicate webhook event, ignoring");
+            return Ok(axum::http::StatusCode::OK);
+        }
+        Err(e) => {
+            tracing::error!(event_id = %event_id, error = %e, "Webhook claim failed; asking Stripe to retry");
+            return Ok(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        }
+    };
 
     state.metrics.stripe_webhook_received_total.inc();
 
     // Route by event type.
-    let result = match event.type_ {
-        stripe::EventType::CheckoutSessionCompleted => {
-            handle_checkout_completed(&state, db, &event).await
+    let outcome = tokio::time::timeout(WEBHOOK_PROCESSING_TIMEOUT, async {
+        match event.type_ {
+            stripe::EventType::CheckoutSessionCompleted => {
+                handle_checkout_completed(&state, &event).await
+            }
+            stripe::EventType::AccountUpdated => handle_account_updated(&state, db, &event).await,
+            stripe::EventType::CustomerSubscriptionDeleted => {
+                handle_subscription_deleted(&state, &event).await
+            }
+            stripe::EventType::CustomerSubscriptionUpdated => {
+                handle_subscription_updated(&state, &event).await
+            }
+            stripe::EventType::InvoicePaymentFailed => {
+                handle_invoice_payment_failed(&state, &event).await
+            }
+            stripe::EventType::InvoicePaid => handle_invoice_paid(&state, &event).await,
+            stripe::EventType::ChargeDisputeCreated => {
+                handle_charge_revoked(&state, &event, "dispute").await
+            }
+            stripe::EventType::ChargeRefunded => {
+                handle_charge_revoked(&state, &event, "refund").await
+            }
+            other => {
+                tracing::info!(event_type = %other, "Unhandled Stripe event type");
+                Ok(())
+            }
         }
-        stripe::EventType::AccountUpdated => handle_account_updated(&state, db, &event).await,
-        stripe::EventType::CustomerSubscriptionDeleted => {
-            handle_subscription_deleted(&state, &event).await
+    })
+    .await;
+
+    // A timeout counts as an error that can pass.
+    let (error, retry) = match outcome {
+        Ok(Ok(())) => return Ok(commit_webhook_claim(claim, event_id, &event_type_str).await),
+        Ok(Err(e)) => {
+            let retry = is_retryable_webhook_error(&e);
+            (e.to_string(), retry)
         }
-        stripe::EventType::CustomerSubscriptionUpdated => {
-            handle_subscription_updated(&state, &event).await
-        }
-        stripe::EventType::InvoicePaymentFailed => {
-            handle_invoice_payment_failed(&state, &event).await
-        }
-        stripe::EventType::InvoicePaid => handle_invoice_paid(&state, &event).await,
-        stripe::EventType::ChargeDisputeCreated => {
-            handle_charge_revoked(&state, &event, "dispute").await
-        }
-        stripe::EventType::ChargeRefunded => {
-            handle_charge_revoked(&state, &event, "refund").await
-        }
-        other => {
-            tracing::info!(event_type = %other, "Unhandled Stripe event type");
-            Ok(())
-        }
+        Err(_) => (
+            format!(
+                "processing took longer than {} s",
+                WEBHOOK_PROCESSING_TIMEOUT.as_secs()
+            ),
+            true,
+        ),
     };
-
-    if let Err(e) = result {
-        state.metrics.stripe_webhook_failed_total.inc();
-        tracing::error!(event_id = %event_id, error = %e, "Webhook processing failed");
-        // Still return 200 so Stripe doesn't retry.
-        // We log the error and increment the failure counter.
+    state.metrics.stripe_webhook_failed_total.inc();
+    if retry {
+        tracing::error!(event_id = %event_id, error = %error, "Webhook processing failed");
+        // Nothing is recorded: the rollback releases the claim, and Stripe's
+        // redelivery runs the event again.
+        if let Err(e) = claim.rollback().await {
+            tracing::warn!(event_id = %event_id, error = %e, "Webhook claim rollback failed");
+        }
+        return Ok(axum::http::StatusCode::SERVICE_UNAVAILABLE);
     }
+    tracing::error!(
+        event_id = %event_id,
+        error = %error,
+        "Webhook processing failed (permanent, not retried)"
+    );
+    Ok(commit_webhook_claim(claim, event_id, &event_type_str).await)
+}
 
-    Ok(axum::http::StatusCode::OK)
+/// Webhook deliveries processed at once. Each holds a pooled connection (its
+/// claim) for the whole of processing, so this bounds the share of the pool
+/// webhooks can take from the handlers they run.
+const WEBHOOK_SLOTS: usize = 4;
+/// How long a delivery waits for a free slot before it answers 503.
+const WEBHOOK_PERMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Processing that takes longer rolls the claim back and answers 503.
+const WEBHOOK_PROCESSING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+static WEBHOOK_PERMITS: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(WEBHOOK_SLOTS));
+
+enum WebhookClaim {
+    /// This delivery holds the event's lock (inside the transaction) and runs it.
+    Held(sqlx::Transaction<'static, sqlx::Postgres>),
+    /// Another delivery of the same event holds the lock right now.
+    InFlight,
+    /// The event was processed, or failed for good, before.
+    Done,
+}
+
+/// Take the event's advisory lock without waiting: a duplicate must never
+/// wait while it holds a pooled connection the handler it waits for may need.
+async fn claim_webhook_event(pool: &PgPool, event_id: &str) -> Result<WebhookClaim, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtext($1))")
+        .bind(event_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if !locked {
+        tx.rollback().await?;
+        return Ok(WebhookClaim::InFlight);
+    }
+    let done: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM mm_webhook_log WHERE stripe_event_id = $1)",
+    )
+    .bind(event_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if done {
+        tx.rollback().await?;
+        return Ok(WebhookClaim::Done);
+    }
+    Ok(WebhookClaim::Held(tx))
+}
+
+/// Record the event as handled and release its claim: 200, or 503 when the
+/// record did not land (Stripe then redelivers, and the handlers are safe to
+/// run again).
+async fn commit_webhook_claim(
+    mut claim: sqlx::Transaction<'static, sqlx::Postgres>,
+    event_id: &str,
+    event_type: &str,
+) -> axum::http::StatusCode {
+    let recorded = async {
+        sqlx::query("INSERT INTO mm_webhook_log (stripe_event_id, event_type) VALUES ($1, $2)")
+            .bind(event_id)
+            .bind(event_type)
+            .execute(&mut *claim)
+            .await?;
+        claim.commit().await
+    }
+    .await;
+    match recorded {
+        Ok(()) => axum::http::StatusCode::OK,
+        Err(e) => {
+            tracing::error!(event_id = %event_id, error = %e, "Webhook log commit failed; asking Stripe to retry");
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        }
+    }
+}
+
+/// A handler error that can pass (a database, Stripe, Redis or homeserver
+/// hiccup) is worth Stripe's retry. Everything else (a payload of the wrong
+/// shape, an id that does not parse, Stripe's own 4xx answer) fails the same
+/// way every time.
+fn is_retryable_webhook_error(e: &MMError) -> bool {
+    matches!(
+        e,
+        MMError::Database(_) | MMError::Stripe(_) | MMError::Redis(_) | MMError::Homeserver(_)
+    )
+}
+
+/// Classify a Stripe API error where the call is made. Stripe's own 4xx
+/// answer (except 429) will be the same next time: it becomes the API's
+/// 402 `MM_PAYMENT_FAILED`, which a webhook records as permanent. A 5xx, a
+/// 429, and network, timeout and parse errors become `MMError::Stripe`,
+/// which a webhook retries.
+fn stripe_call_error(e: stripe::StripeError) -> MMError {
+    if let stripe::StripeError::Stripe(req) = &e
+        && (400..500).contains(&req.http_status)
+        && req.http_status != 429
+    {
+        tracing::warn!(http_status = req.http_status, error = %e, "Stripe refused the call");
+        return MMError::api(ErrorCode::PaymentFailed, "Payment processing failed");
+    }
+    MMError::Stripe(e.to_string())
+}
+
+/// Stripe's current state of `stripe_sub_id`, read when there is a Stripe
+/// client and the id is a real `sub_` id; `None` otherwise.
+async fn current_stripe_subscription(
+    state: &SharedState,
+    stripe_sub_id: &str,
+) -> Result<Option<stripe::Subscription>, MMError> {
+    let Some(client) = &state.stripe_client else {
+        return Ok(None);
+    };
+    if !stripe_sub_id.starts_with("sub_") {
+        return Ok(None);
+    }
+    let sid: stripe::SubscriptionId = stripe_sub_id
+        .parse()
+        .map_err(|_| MMError::Internal(format!("Invalid subscription id {stripe_sub_id}")))?;
+    stripe::Subscription::retrieve(client, &sid, &[])
+        .await
+        .map(Some)
+        .map_err(stripe_call_error)
 }
 
 /// Handle checkout.session.completed: update donation OR subscription status
 /// to active/succeeded depending on the session mode.
 async fn handle_checkout_completed(
     state: &SharedState,
-    db: &dyn Database,
     event: &stripe::Event,
 ) -> Result<(), MMError> {
     let session = match &event.data.object {
@@ -1025,20 +1194,39 @@ async fn handle_checkout_completed(
         .as_ref()
         .map(|pi| pi.id().as_str().to_owned());
 
-    // Update donation status to succeeded.
-    let donation = db
-        .update_donation_status(
-            session_id,
-            DonationStatus::Succeeded,
-            payment_intent_id.as_deref(),
-        )
-        .await?;
+    // Update donation status to succeeded. Only the delivery that moves it
+    // there runs the side effects, so a replayed event does not repeat them.
+    let donation =
+        succeed_donation_once(pg_pool(state)?, session_id, payment_intent_id.as_deref()).await?;
 
     if let Some(donation) = donation {
         donation_succeeded_side_effects(state, &donation).await;
     }
 
     Ok(())
+}
+
+/// Move the checkout's donation from `pending` to `succeeded`. The row comes
+/// back only from the update that made the move, so a replay neither repeats
+/// the side effects nor revives a refunded or failed donation.
+async fn succeed_donation_once(
+    pool: &PgPool,
+    session_id: &str,
+    payment_intent_id: Option<&str>,
+) -> Result<Option<Donation>, MMError> {
+    sqlx::query_as::<_, Donation>(
+        "UPDATE mm_donations
+         SET status = 'succeeded', stripe_payment_intent_id = COALESCE($2, stripe_payment_intent_id)
+         WHERE stripe_session_id = $1 AND status = 'pending'
+         RETURNING id, stream_id, donor_user_id, recipient_user_id, amount_cents,
+                   currency, message, tier, pin_duration_secs, stripe_session_id,
+                   stripe_payment_intent_id, status, idempotency_key, created_at, bolt11, payment_hash, is_mock",
+    )
+    .bind(session_id)
+    .bind(payment_intent_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))
 }
 
 /// The real entitlement path for a succeeded donation: metrics + the Matrix
@@ -1308,6 +1496,11 @@ async fn handle_subscription_deleted(
 /// goes `past_due`; access continues to period end + grace in the
 /// entitlement query while Stripe retries. The invoice is recorded as the
 /// newest receipt either way.
+///
+/// With a Stripe client the row is synced from Stripe's current
+/// subscription instead, and the invoice is recorded only while Stripe says
+/// `past_due` or `unpaid`: a failure arriving after the later paid invoice
+/// must not leave a paid row `past_due`.
 async fn handle_invoice_payment_failed(
     state: &SharedState,
     event: &stripe::Event,
@@ -1322,6 +1515,16 @@ async fn handle_invoice_payment_failed(
         Ok(p) => p,
         Err(_) => return Ok(()),
     };
+    if let Some(current) = current_stripe_subscription(state, &stripe_sub_id).await? {
+        sync_subscription_row(state, pool, &current).await?;
+        if matches!(
+            current.status,
+            stripe::SubscriptionStatus::PastDue | stripe::SubscriptionStatus::Unpaid
+        ) {
+            record_invoice(pool, &stripe_sub_id, invoice).await?;
+        }
+        return Ok(());
+    }
     let row = sqlx::query_as::<_, SubscriptionChangeRow>(
         "UPDATE mm_subscriptions
          SET status = 'past_due',
@@ -1345,7 +1548,9 @@ async fn handle_invoice_payment_failed(
 }
 
 /// A paid invoice is the receipt (TWITCH-73) and revives a past_due
-/// subscription back to active with its new period end.
+/// subscription back to active with its new period end. With a Stripe
+/// client the row is synced from Stripe's current subscription instead,
+/// then the receipt is recorded.
 async fn handle_invoice_paid(
     state: &SharedState,
     event: &stripe::Event,
@@ -1360,6 +1565,10 @@ async fn handle_invoice_paid(
         Ok(p) => p,
         Err(_) => return Ok(()),
     };
+    if let Some(current) = current_stripe_subscription(state, &stripe_sub_id).await? {
+        sync_subscription_row(state, pool, &current).await?;
+        return record_invoice(pool, &stripe_sub_id, invoice).await;
+    }
     let row = sqlx::query_as::<_, SubscriptionChangeRow>(
         "UPDATE mm_subscriptions
          SET status = 'active',
@@ -1380,23 +1589,35 @@ async fn handle_invoice_paid(
         subscription_changed(state, &row).await;
     } else {
         // Still record the receipt on an already-active row.
-        sqlx::query(
-            "UPDATE mm_subscriptions SET last_invoice_id = $2, last_invoice_url = $3, updated_at = now()
-             WHERE stripe_subscription_id = $1",
-        )
-        .bind(&stripe_sub_id)
-        .bind(invoice.id.as_str())
-        .bind(invoice.hosted_invoice_url.as_deref())
-        .execute(pool)
-        .await
-        .map_err(|e| MMError::Database(e.to_string()))?;
+        record_invoice(pool, &stripe_sub_id, invoice).await?;
     }
+    Ok(())
+}
+
+/// Record `invoice` as the subscription's newest receipt.
+async fn record_invoice(
+    pool: &PgPool,
+    stripe_sub_id: &str,
+    invoice: &stripe::Invoice,
+) -> Result<(), MMError> {
+    sqlx::query(
+        "UPDATE mm_subscriptions SET last_invoice_id = $2, last_invoice_url = $3, updated_at = now()
+         WHERE stripe_subscription_id = $1",
+    )
+    .bind(stripe_sub_id)
+    .bind(invoice.id.as_str())
+    .bind(invoice.hosted_invoice_url.as_deref())
+    .execute(pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
     Ok(())
 }
 
 /// customer.subscription.updated: keep the local row in lockstep with
 /// Stripe — status, period end, pending-cancellation flag, and tier
 /// (matched by the tier's stripe_price_id; proration is Stripe's side).
+/// With a Stripe client the row follows Stripe's current subscription, not
+/// the payload, so a late or replayed event cannot roll it back.
 async fn handle_subscription_updated(
     state: &SharedState,
     event: &stripe::Event,
@@ -1410,6 +1631,19 @@ async fn handle_subscription_updated(
         Ok(p) => p,
         Err(_) => return Ok(()),
     };
+    match current_stripe_subscription(state, sub.id.as_str()).await? {
+        Some(current) => sync_subscription_row(state, pool, &current).await,
+        None => sync_subscription_row(state, pool, sub).await,
+    }
+}
+
+/// Set the local row from `sub`: status, period end, pending-cancellation
+/// flag and tier (by the first item's price). A cancelled row stays cancelled.
+async fn sync_subscription_row(
+    state: &SharedState,
+    pool: &PgPool,
+    sub: &stripe::Subscription,
+) -> Result<(), MMError> {
     let status = match sub.status {
         stripe::SubscriptionStatus::Active => "active",
         stripe::SubscriptionStatus::PastDue => "past_due",
@@ -3465,6 +3699,34 @@ async fn lnbits_webhook(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Stripe's own 4xx answers are permanent (402 to API callers); a 429,
+    /// a 5xx and a transport failure are worth a retry.
+    #[test]
+    fn stripe_call_errors_are_classified_by_status() {
+        let answered = |http_status: u16| {
+            stripe_call_error(stripe::StripeError::Stripe(stripe::RequestError {
+                http_status,
+                ..Default::default()
+            }))
+        };
+        for permanent in [400, 402, 404] {
+            let e = answered(permanent);
+            assert!(
+                matches!(e, MMError::Api { code: ErrorCode::PaymentFailed, .. }),
+                "{permanent}: {e:?}"
+            );
+            assert!(!is_retryable_webhook_error(&e), "{permanent}");
+        }
+        for retryable in [429, 500, 503] {
+            let e = answered(retryable);
+            assert!(matches!(e, MMError::Stripe(_)), "{retryable}: {e:?}");
+            assert!(is_retryable_webhook_error(&e), "{retryable}");
+        }
+        let e = stripe_call_error(stripe::StripeError::Timeout);
+        assert!(is_retryable_webhook_error(&e), "{e:?}");
+        assert!(!is_retryable_webhook_error(&MMError::Internal("bad payload".into())));
+    }
 
     /// `server.public_url` in the badge_url tests.
     const PUBLIC_URL: Option<&str> = Some("https://mm.example");

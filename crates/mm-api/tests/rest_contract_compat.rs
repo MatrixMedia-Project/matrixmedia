@@ -309,9 +309,26 @@ fn surface(doc: &Value) -> Surface {
     out
 }
 
+/// The error envelope's `error` field (`{"error": "MM_...", "message": ...}`)
+/// may gain codes: every shipped client reads it as a plain string and falls
+/// back on a code it does not know (Android `MMCoreException.errorCode`, iOS
+/// `MMCoreError.errorCode`, the web SDK's `FROM_SERVER` map). A new code is
+/// only sent where it is new, in place of an answer that was already an
+/// error. Every other response enum stays strict.
+fn is_error_code_growth(key: &str, gained: &[&Value]) -> bool {
+    key.ends_with(" body.error")
+        && gained.iter().all(|v| {
+            v.as_str().is_some_and(|code| {
+                (code.starts_with("MM_") || code.starts_with("M_"))
+                    && code.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+            })
+        })
+}
+
 /// An enum change that breaks a shipped client: a request (or parameter)
 /// loses an accepted value or gains a restriction; a response may now carry a
-/// value the client was never built for.
+/// value the client was never built for (except a new error code, see
+/// [`is_error_code_growth`]).
 fn enum_break(key: &str, old: &str, new: &str) -> Option<String> {
     let (o, n) = (enum_part(old), enum_part(new));
     let request = key.starts_with("param ") || key.starts_with("request ");
@@ -322,7 +339,7 @@ fn enum_break(key: &str, old: &str, new: &str) -> Option<String> {
             let gained: Vec<&Value> = n.iter().filter(|v| !o.contains(v)).collect();
             if request && !lost.is_empty() {
                 Some(format!("request enum lost values {lost:?}: {key}"))
-            } else if !request && !gained.is_empty() {
+            } else if !request && !gained.is_empty() && !is_error_code_growth(key, &gained) {
                 Some(format!("response enum gained values {gained:?}: {key}"))
             } else {
                 None
@@ -604,6 +621,26 @@ fn the_comparator_catches_each_kind_of_break() {
     fine["components"]["schemas"]["Req"]["properties"]["media"]["enum"] =
         serde_json::json!(["audio", "video", "screen"]);
     assert!(breaking_changes(&base_enum, &surface(&fine)).is_empty());
+
+    // The error envelope's `error` may gain a server error code; any other
+    // value there (or any other field gaining one) still breaks.
+    let mut errors = base_doc.clone();
+    errors["components"]["schemas"]["Resp"]["properties"]["error"] =
+        serde_json::json!({ "type": "string", "enum": ["MM_NOT_FOUND"] });
+    let base_err = surface(&errors);
+    let mut new_code = errors.clone();
+    new_code["components"]["schemas"]["Resp"]["properties"]["error"]["enum"] =
+        serde_json::json!(["MM_NOT_FOUND", "MM_ALREADY_SUBSCRIBED"]);
+    assert!(breaking_changes(&base_err, &surface(&new_code)).is_empty());
+    let mut odd_value = errors.clone();
+    odd_value["components"]["schemas"]["Resp"]["properties"]["error"]["enum"] =
+        serde_json::json!(["MM_NOT_FOUND", "not-a-code"]);
+    assert!(
+        breaking_changes(&base_err, &surface(&odd_value))
+            .iter()
+            .any(|x| x.starts_with("response enum gained values")),
+        "a non-code value in `error` still breaks"
+    );
 
     // Additive changes pass.
     let p = mutate(&|d| {

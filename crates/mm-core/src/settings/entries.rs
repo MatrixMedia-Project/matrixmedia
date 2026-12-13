@@ -437,7 +437,8 @@ pub(super) fn all() -> Vec<SettingDef> {
 }
 
 const NO_CONSUMER: &str = "no code reads this field";
-const UNUSED_STORAGE: &str = "only builds the storage object at startup, which no route uses yet";
+const UNUSED_STORAGE: &str =
+    "read once at startup to build the storage object; a change needs a restart";
 
 pub(super) const EXCLUDED: &[Excluded] = &[
     Excluded { key: "sfu.timeout_seconds", reason: NO_CONSUMER },

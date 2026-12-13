@@ -67,6 +67,8 @@ async fn start() -> Option<Server> {
     config.monetization.enabled = true;
     config.monetization.subscriptions_enabled = true;
     config.monetization.webhook_signing_secret = WEBHOOK_SECRET.into();
+    // Tier badge_url writes check same-host URLs against this host.
+    config.server.public_url = Some("https://mm.example".into());
 
     let hs_client = HomeserverClient::new(DEAD.into(), String::new(), "@bot:example.org".into());
     let signup_pool = db.pool().clone();
@@ -543,10 +545,30 @@ async fn tier_update_takes_only_https_or_empty_badge_url() {
         "refused write left the row alone"
     );
 
-    let good = "https://mm.example/_mm/client/v1/media/badges/a.png";
+    // On this server's host only an uploaded badge image is accepted.
+    let res =
+        put(json!({"badge_url": "https://mm.example/_matrix/media/v3/download/mm.example/x"}))
+            .await
+            .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["error"], "MM_INVALID_REQUEST");
+    assert_eq!(
+        body["message"],
+        "Badge images on this server must be uploaded with the badge upload."
+    );
+    assert_eq!(tier_badge(&s.pool, tier).await, None);
+
+    let good = format!(
+        "https://mm.example/_mm/client/v1/media/badges/{}.png",
+        "ab".repeat(32)
+    );
     let res = put(json!({"badge_url": good})).await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
-    assert_eq!(tier_badge(&s.pool, tier).await.as_deref(), Some(good));
+    assert_eq!(
+        tier_badge(&s.pool, tier).await.as_deref(),
+        Some(good.as_str())
+    );
 
     let res = put(json!({"badge_url": ""})).await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);

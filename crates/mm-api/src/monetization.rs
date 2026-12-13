@@ -1547,6 +1547,11 @@ pub const NOT_YOUR_TIER: &str =
 /// The longest badge URL a tier may carry, in characters.
 const BADGE_URL_MAX_CHARS: usize = 2048;
 
+/// What a tier write is told when its badge_url is on this server's host but is not the
+/// URL of an uploaded badge image.
+const BADGE_NOT_UPLOADED_HERE: &str =
+    "Badge images on this server must be uploaded with the badge upload.";
+
 /// Refuses a tier whose owner is not `user_id` (platform defaults have no owner).
 pub(crate) fn ensure_tier_owner(owner: Option<&str>, user_id: &str) -> Result<(), MMError> {
     if owner == Some(user_id) {
@@ -1557,8 +1562,10 @@ pub(crate) fn ensure_tier_owner(owner: Option<&str>, user_id: &str) -> Result<()
 }
 
 /// A tier's chat badge URL on a write: empty (clears the badge) or an `https://` URL
-/// of at most 2048 characters. Existing rows are not re-checked.
-pub(crate) fn validate_badge_url(raw: &str) -> Result<(), MMError> {
+/// of at most 2048 characters. On the host of `public_url` (`server.public_url`) it must
+/// be an uploaded badge image ([`crate::badge_image::badge_url_allowed_on_this_host`]).
+/// Existing rows are not re-checked.
+pub(crate) fn validate_badge_url(raw: &str, public_url: Option<&str>) -> Result<(), MMError> {
     if raw.is_empty() {
         return Ok(());
     }
@@ -1568,19 +1575,24 @@ pub(crate) fn validate_badge_url(raw: &str) -> Result<(), MMError> {
             "badge_url is longer than 2048 characters",
         ));
     }
-    let ok = raw.starts_with("https://")
-        && !raw.chars().any(|c| c.is_whitespace() || c.is_control())
-        && url::Url::parse(raw)
-            .map(|u| u.host_str().is_some_and(|h| !h.is_empty()))
-            .unwrap_or(false);
-    if ok {
-        Ok(())
-    } else {
-        Err(MMError::api(
+    let url = url::Url::parse(raw).ok().filter(|u| {
+        raw.starts_with("https://")
+            && !raw.chars().any(|c| c.is_whitespace() || c.is_control())
+            && u.host_str().is_some_and(|h| !h.is_empty())
+    });
+    let Some(url) = url else {
+        return Err(MMError::api(
             ErrorCode::InvalidRequest,
             "badge_url must be an https:// URL, or empty to clear the badge",
-        ))
+        ));
+    };
+    if !crate::badge_image::badge_url_allowed_on_this_host(&url, public_url) {
+        return Err(MMError::api(
+            ErrorCode::InvalidRequest,
+            BADGE_NOT_UPLOADED_HERE,
+        ));
     }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -1601,7 +1613,8 @@ pub struct CreateTierRequest {
     pub permissions: Option<TierPermissions>,
     /// Chat badge image URL for subscribers of this tier (V005 column;
     /// surfaced by the badges endpoint and the tiers event). An https:// URL
-    /// (at most 2048 characters); anything else is refused with 400.
+    /// (at most 2048 characters); anything else is refused with 400. On this
+    /// server's own host only an uploaded badge image's URL is accepted.
     pub badge_url: Option<String>,
 }
 
@@ -1636,7 +1649,7 @@ pub async fn create_tier(
 ) -> Result<Json<TierResponse>, ApiError> {
     require_subscriptions(&state)?;
     if let Some(u) = req.badge_url.as_deref() {
-        validate_badge_url(u)?;
+        validate_badge_url(u, state.config().server.public_url.as_deref())?;
     }
     let db = db(&state);
     let user_id = auth.user_id.0.as_str();
@@ -1814,6 +1827,7 @@ pub struct UpdateTierRequest {
     /// the existing blob untouched.
     pub permissions: Option<TierPermissions>,
     /// Replace the chat badge image URL: an https:// URL, or "" to clear. Omitted = leave untouched.
+    /// On this server's own host only an uploaded badge image's URL is accepted.
     pub badge_url: Option<String>,
 }
 
@@ -1828,7 +1842,7 @@ pub async fn update_tier(
 ) -> Result<Json<TierResponse>, ApiError> {
     require_subscriptions(&state)?;
     if let Some(u) = req.badge_url.as_deref() {
-        validate_badge_url(u)?;
+        validate_badge_url(u, state.config().server.public_url.as_deref())?;
     }
     let pool = pg_pool(&state)?;
     let user_id = auth.user_id.0.as_str();
@@ -3265,14 +3279,22 @@ async fn lnbits_webhook(
 mod tests {
     use super::*;
 
+    /// `server.public_url` in the badge_url tests.
+    const PUBLIC_URL: Option<&str> = Some("https://mm.example");
+
+    /// A valid badge object name: 64 lowercase hex digits and an extension.
+    fn badge_name() -> String {
+        format!("{}.png", "ab".repeat(32))
+    }
+
     #[test]
     fn badge_url_accepts_empty_or_https_only() {
-        for ok in [
-            "",
-            "https://mm.example/_mm/client/v1/media/badges/a.png",
-            "https://cdn.example:8443/b.gif?v=1",
-        ] {
-            assert!(validate_badge_url(ok).is_ok(), "{ok:?}");
+        let uploaded = format!(
+            "https://mm.example/_mm/client/v1/media/badges/{}",
+            badge_name()
+        );
+        for ok in ["", uploaded.as_str(), "https://cdn.example:8443/b.gif?v=1"] {
+            assert!(validate_badge_url(ok, PUBLIC_URL).is_ok(), "{ok:?}");
         }
         for bad in [
             "http://mm.example/a.png",
@@ -3286,7 +3308,7 @@ mod tests {
             "//mm.example/a.png",
             "a.png",
         ] {
-            let e = validate_badge_url(bad).unwrap_err();
+            let e = validate_badge_url(bad, PUBLIC_URL).unwrap_err();
             assert!(
                 matches!(
                     e,
@@ -3303,8 +3325,61 @@ mod tests {
     #[test]
     fn badge_url_is_capped_at_2048_chars() {
         let base = "https://mm.example/"; // 19 chars
-        assert!(validate_badge_url(&format!("{base}{}", "a".repeat(2048 - 19))).is_ok());
-        assert!(validate_badge_url(&format!("{base}{}", "a".repeat(2049 - 19))).is_err());
+        assert!(validate_badge_url(&format!("{base}{}", "a".repeat(2048 - 19)), None).is_ok());
+        assert!(validate_badge_url(&format!("{base}{}", "a".repeat(2049 - 19)), None).is_err());
+    }
+
+    /// The apps load a badge from any path or port on this server's host, Synapse's media
+    /// included, so there only an uploaded badge image may be a tier's badge_url.
+    #[test]
+    fn badge_url_on_this_servers_host_must_be_an_uploaded_badge() {
+        let badge = format!("/_mm/client/v1/media/badges/{}", badge_name());
+        let synapse = "/_matrix/media/v3/download/mm.example/abc";
+        let refused = |url: &str, public_url: Option<&str>| {
+            matches!(
+                validate_badge_url(url, public_url),
+                Err(MMError::Api { code: ErrorCode::InvalidRequest, message, .. })
+                    if message == BADGE_NOT_UPLOADED_HERE
+            )
+        };
+
+        for url in [
+            format!("https://mm.example{badge}"),
+            // Foreign hosts, one of them only ending like ours.
+            format!("https://cdn.example{synapse}"),
+            format!("https://notmm.example{synapse}"),
+        ] {
+            assert!(validate_badge_url(&url, PUBLIC_URL).is_ok(), "{url}");
+        }
+        for url in [
+            format!("https://mm.example{synapse}"),
+            format!("https://mm.example:8448{synapse}"),
+            format!("https://mm.example:443{synapse}"),
+            format!("https://MM.Example{synapse}"),
+            format!("https://mm.example{badge}?x=1"),
+            format!("https://mm.example{badge}?"),
+            format!("https://mm.example{badge}#x"),
+            "https://mm.example/_mm/client/v1/media/badges/a.png".to_owned(),
+            format!("https://mm.example/_mm/client/v1/media/badges/../../../..{synapse}"),
+        ] {
+            assert!(refused(&url, PUBLIC_URL), "{url}");
+        }
+
+        // Under a public_url with a path, uploaded badges live below that path.
+        let under_path = format!("https://mm.example/mm{badge}");
+        assert!(validate_badge_url(&under_path, Some("https://mm.example/mm/")).is_ok());
+        let at_root = format!("https://mm.example{badge}");
+        assert!(refused(&at_root, Some("https://mm.example/mm")));
+        // public_url's scheme does not matter.
+        let other = format!("https://mm.example{synapse}");
+        assert!(refused(&other, Some("http://mm.example")));
+        // Without a public_url host there is no same-host rule.
+        for public_url in [None, Some(""), Some("not a url"), Some("mailto:x")] {
+            assert!(
+                validate_badge_url(&other, public_url).is_ok(),
+                "{public_url:?}"
+            );
+        }
     }
 
     #[test]

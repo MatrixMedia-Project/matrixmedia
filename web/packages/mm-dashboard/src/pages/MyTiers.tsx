@@ -4,6 +4,8 @@ import {
   adoptPlatformTier,
   updateMyTierBadge,
   getCreatorProfile,
+  uploadMyTierBadgeImage,
+  BADGE_IMAGE_MAX_BYTES,
   type CreatorTier,
 } from '../api/CreatorApiClient';
 import { PageHeader } from '../components/PageHeader';
@@ -73,9 +75,34 @@ export function MyTiers() {
     }
   }
 
+  async function onUploadBadge(t: CreatorTier, file: File) {
+    setMessage('');
+    setError('');
+    if (file.size > BADGE_IMAGE_MAX_BYTES) {
+      setError('The image is larger than 256 KiB.');
+      return;
+    }
+    setBusyId(t.id);
+    try {
+      await uploadMyTierBadgeImage(t.id, file);
+      setMessage('Badge image uploaded.');
+      setBadgeDraft((d) => {
+        const next = { ...d };
+        delete next[t.id];
+        return next;
+      });
+      await refresh();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Badge upload failed');
+    } finally {
+      setBusyId(null);
+    }
+  }
+
   async function onSaveBadge(t: CreatorTier) {
     setBusyId(t.id);
     setMessage('');
+    setError('');
     try {
       const url = (badgeDraft[t.id] ?? t.badge_url ?? '').trim();
       await updateMyTierBadge(t.id, url === '' ? '' : url);
@@ -138,6 +165,18 @@ export function MyTiers() {
               )}
               {!t.is_platform_default && (
                 <div className="tier-badge-edit">
+                  <input
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp,image/gif"
+                    aria-label={`Badge image for ${t.name}`}
+                    disabled={busyId === t.id}
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = '';
+                      if (f) void onUploadBadge(t, f);
+                    }}
+                  />
+                  <div className="cc-sub">PNG, JPEG, WebP or GIF, up to 256 KiB.</div>
                   <input
                     aria-label={`Badge URL for ${t.name}`}
                     placeholder="https://…/badge.png"

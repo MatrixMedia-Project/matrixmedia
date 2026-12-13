@@ -160,6 +160,9 @@ services:
       # so mm-core can write nothing the public web root serves. mm-media-worker converts these
       # files and publishes the result into web/ads/r/ itself.
       MM_ADS_MEDIA_DIR: /mm-ad-media
+      # Media storage (tier badge images) on the mm-data volume. The default `data/media` is
+      # relative and lands here only because the image has no WORKDIR.
+      MM_STORAGE_LOCAL_PATH: /data/media
     volumes:
       - mm-data:/data
       - ${MM_ROOT:-/opt/mm}/ad-media/incoming:/mm-ad-media/incoming

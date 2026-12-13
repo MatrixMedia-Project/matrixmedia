@@ -121,28 +121,39 @@ fn gif_size(b: &[u8]) -> Option<(u32, u32)> {
     let mut i = 13 + colour_table_len(*b.get(10)?);
     loop {
         match *b.get(i)? {
-            // Extension: a label byte, then data sub-blocks. Decoders read two kinds by a
-            // fixed layout whatever their length bytes say (Skia, Firefox), so those must
-            // carry exactly that layout or the two walks would see different blocks.
+            // Extension: a label byte, then data sub-blocks. Only the canonical layout is
+            // accepted. Decoders differ in how they read a block that strays from it (some
+            // size a block by its expected layout rather than its length byte, some read on
+            // past an empty sub-block), so a non-canonical block could lead a decoder to a
+            // frame this walk never sees. Hence plain text (which no badge needs) and any
+            // extension whose first sub-block is empty are refused outright.
             0x21 => {
-                i = match *b.get(i + 1)? {
-                    // Graphic control: one 4-byte block, then the terminator.
+                let label = *b.get(i + 1)?;
+                if label == 0x01 || *b.get(i + 2)? == 0 {
+                    return None;
+                }
+                i = match label {
+                    // Graphic control: exactly one 4-byte block, then the terminator.
                     0xF9 => {
                         if *b.get(i + 2)? != 4 || *b.get(i + 7)? != 0 {
                             return None;
                         }
                         i + 8
                     }
-                    // Looping application extensions: data sub-blocks of at least 3 bytes.
-                    // Other ids (XMP's magic trailer walks as 1- and 2-byte blocks) are
-                    // read generically.
+                    // Looping application extensions: exactly the loop-count sub-block
+                    // `03 01 lo hi`, then the terminator.
                     0xFF if b
                         .get(i + 2..i + 14)
                         .is_some_and(|id| id == b"\x0BNETSCAPE2.0" || id == b"\x0BANIMEXTS1.0") =>
                     {
-                        skip_sub_blocks(b, i + 14, 3)?
+                        if !matches!(b.get(i + 14..i + 19)?, [3, 1, _, _, 0]) {
+                            return None;
+                        }
+                        i + 19
                     }
-                    _ => skip_sub_blocks(b, i + 2, 1)?,
+                    // Comments, other application ids (XMP's magic trailer walks as 1- and
+                    // 2-byte sub-blocks) and unknown labels: the plain sub-block walk.
+                    _ => skip_sub_blocks(b, i + 2)?,
                 }
             }
             // Image descriptor: left, top, width, height, flags.
@@ -155,7 +166,7 @@ fn gif_size(b: &[u8]) -> Option<(u32, u32)> {
                 i += 10 + colour_table_len(*b.get(i + 9)?);
                 // The LZW minimum code size, then the image data sub-blocks.
                 b.get(i)?;
-                i = skip_sub_blocks(b, i + 1, 1)?;
+                i = skip_sub_blocks(b, i + 1)?;
             }
             0x3B => return Some((w, h)),
             _ => return None,
@@ -173,16 +184,12 @@ fn colour_table_len(flags: u8) -> usize {
 }
 
 /// The offset just past the zero-length block that ends the sub-blocks starting at `i`.
-/// `None` if a data sub-block is shorter than `shortest` bytes.
-fn skip_sub_blocks(b: &[u8], mut i: usize, shortest: usize) -> Option<usize> {
+fn skip_sub_blocks(b: &[u8], mut i: usize) -> Option<usize> {
     loop {
         let len = usize::from(*b.get(i)?);
         i += 1 + len;
         if len == 0 {
             return Some(i);
-        }
-        if len < shortest {
-            return None;
         }
     }
 }
@@ -345,6 +352,28 @@ mod tests {
     fn gif(w: u32, h: u32) -> Vec<u8> {
         let (w, h) = (w as u16, h as u16);
         gif_frames(w, h, &[gif_frame(0, 0, w, h)])
+    }
+
+    /// A GIF89a with a 1x1 screen and no colour table, then `blocks`, then the trailer.
+    fn gif_1x1(blocks: &[u8]) -> Vec<u8> {
+        let mut v = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
+        v.extend_from_slice(blocks);
+        v.push(0x3B);
+        v
+    }
+
+    /// `gif_1x1` with `ext`, then a comment whose one 48-byte sub-block ends in a
+    /// terminator, a 65535x65535 frame and a trailer. A reader that takes one more length
+    /// byte from `ext` than a plain sub-block walk does reads the comment's `0x21` as a
+    /// 33-byte sub-block, which ends just before that terminator, and so finds the frame.
+    fn frame_hidden_after(ext: &[u8]) -> Vec<u8> {
+        let mut blocks = ext.to_vec();
+        blocks.extend_from_slice(&[0x21, 0xFE, 0x30]);
+        blocks.extend_from_slice(&[0x41; 31]);
+        blocks.push(0x00);
+        blocks.extend_from_slice(&gif_frame(0, 0, 65_535, 65_535));
+        blocks.extend_from_slice(&[0x3B, 0x00]);
+        gif_1x1(&blocks)
     }
 
     /// A JFIF APP0 segment, then a baseline frame header.
@@ -638,19 +667,12 @@ mod tests {
         }
     }
     #[test]
-    fn gif_extensions_are_read_the_way_decoders_read_them() {
-        // A 1x1 screen with no colour table, then `blocks`, then the trailer.
-        fn gif_1x1(blocks: &[u8]) -> Vec<u8> {
-            let mut v = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
-            v.extend_from_slice(blocks);
-            v.push(0x3B);
-            v
-        }
+    fn gif_extensions_must_be_canonical() {
         let big = gif_frame(0, 0, 65_535, 65_535);
 
-        // The reported file: a graphic control block of length 1. Decoders read 4 bytes
-        // whatever the length says, then find a 65535x65535 frame; a generic sub-block walk
-        // sees one frameless 1x1 screen.
+        // A graphic control block of length 1. A decoder that reads the block as 4 bytes
+        // whatever its length says finds a 65535x65535 frame; a sub-block walk sees one
+        // frameless 1x1 screen.
         let poc: [u8; 37] = [
             0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x21,
             0xF9, 0x01, 0x00, 0x11, 0x00, 0x00, 0x00, 0x2C, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF,
@@ -661,8 +683,9 @@ mod tests {
             Err(BadgeImageError::Unsupported)
         );
 
-        // A graphic control block of length 0: decoders read 4 bytes (`21 FE 11 00`), take
-        // the next `00` as its end, and find the frame; the generic walk sees a comment.
+        // A graphic control block of length 0. A decoder that reads it as 4 bytes anyway
+        // (`21 FE 11 00`) and takes the next `00` as its end finds the frame; a sub-block
+        // walk sees an empty extension, then a comment.
         let mut gce_0 = vec![
             0x21,
             0xF9,
@@ -680,8 +703,9 @@ mod tests {
             Err(BadgeImageError::Unsupported)
         );
 
-        // Looping extensions: decoders read each data sub-block as at least 3 bytes, so a
-        // 1- or 2-byte one swallows the generic walk's next length byte.
+        // Looping extensions with a 1- or 2-byte data sub-block. A decoder that reads the
+        // loop-count sub-block as at least 3 bytes swallows the sub-block walk's next
+        // length byte, then finds the frame.
         for id in [b"NETSCAPE2.0", b"ANIMEXTS1.0"] {
             for n in [1u8, 2] {
                 let pad = usize::from(3 - n);
@@ -704,7 +728,7 @@ mod tests {
 
         // What encoders write is still accepted: a loop extension (03 01 count 00) before
         // a frame, and an XMP packet whose magic trailer walks as 2-, 1- and 254-byte
-        // sub-blocks (other application ids keep the generic walk).
+        // sub-blocks (other application ids keep the plain sub-block walk).
         let mut looping = gif(16, 16);
         let mut ext = vec![0x21, 0xFF, 0x0B];
         ext.extend_from_slice(b"NETSCAPE2.0");
@@ -721,6 +745,136 @@ mod tests {
         ext.push(0x00);
         xmp.splice(19..19, ext);
         assert_eq!(classify_badge_image(&xmp), Ok(BadgeImageKind::Gif));
+
+        // A GIF with no frames shows nothing; its screen is still capped.
+        assert_eq!(classify_badge_image(&gif_1x1(&[])), Ok(BadgeImageKind::Gif));
+    }
+    #[test]
+    fn an_empty_looping_sub_block_cannot_hide_a_frame() {
+        // A looping extension whose first data sub-block is empty, then a comment. A
+        // decoder that skips the empty block and reads the next byte as another sub-block
+        // length, not as the terminator, takes the comment's `0x21` for a 33-byte block and
+        // finds the 65535x65535 frame inside the comment; a sub-block walk sees one
+        // frameless 1x1 screen.
+        let mut poc = vec![
+            0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        ];
+        poc.extend_from_slice(b"\x21\xFF\x0BNETSCAPE2.0\x00");
+        poc.extend_from_slice(&[0x21, 0xFE, 0x30]);
+        poc.extend_from_slice(&[0x41; 31]);
+        poc.extend_from_slice(&[
+            0x00, 0x2C, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x02, 0x02, 0x44,
+            0x01, 0x00, 0x3B,
+        ]);
+        poc.extend_from_slice(&[0x00, 0x3B]);
+        assert_eq!(poc.len(), 81);
+        assert_eq!(poc, frame_hidden_after(b"\x21\xFF\x0BNETSCAPE2.0\x00"));
+
+        for id in [b"NETSCAPE2.0", b"ANIMEXTS1.0"] {
+            poc[16..27].copy_from_slice(id);
+            assert_eq!(
+                classify_badge_image(&poc),
+                Err(BadgeImageError::Unsupported),
+                "{}",
+                String::from_utf8_lossy(id)
+            );
+            // With the canonical loop-count sub-block there, every reader sees the comment
+            // as a comment: a frameless 1x1 screen, accepted.
+            let mut canonical = poc.clone();
+            canonical.splice(27..28, [0x03, 0x01, 0x00, 0x00, 0x00]);
+            assert_eq!(
+                classify_badge_image(&canonical),
+                Ok(BadgeImageKind::Gif),
+                "{}",
+                String::from_utf8_lossy(id)
+            );
+        }
+    }
+    #[test]
+    fn gif_looping_extensions_must_be_exactly_the_loop_count() {
+        /// `21 FF 0B <id>`, then `tail`, then a 1x1 frame.
+        fn looping(id: &[u8; 11], tail: &[u8]) -> Vec<u8> {
+            let mut blocks = vec![0x21, 0xFF, 0x0B];
+            blocks.extend_from_slice(id);
+            blocks.extend_from_slice(tail);
+            blocks.extend_from_slice(&gif_frame(0, 0, 1, 1));
+            gif_1x1(&blocks)
+        }
+        for id in [b"NETSCAPE2.0", b"ANIMEXTS1.0"] {
+            let name = String::from_utf8_lossy(id);
+            for count in [[0x00, 0x00], [0x05, 0x00], [0xFF, 0xFF]] {
+                let tail = [0x03, 0x01, count[0], count[1], 0x00];
+                assert_eq!(
+                    classify_badge_image(&looping(id, &tail)),
+                    Ok(BadgeImageKind::Gif),
+                    "{name} {tail:02X?}"
+                );
+            }
+            // Each is a well-formed sub-block sequence that a plain walk would accept.
+            let refused: [(&str, &[u8]); 5] = [
+                ("no data sub-block", &[0x00]),
+                ("sub-block id 2", &[0x03, 0x02, 0x00, 0x00, 0x00]),
+                (
+                    "a 5-byte sub-block",
+                    &[0x05, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00],
+                ),
+                (
+                    "an 8-byte sub-block",
+                    &[0x08, 0x01, 0, 0, 0, 0, 0, 0, 0, 0x00],
+                ),
+                (
+                    "a second sub-block",
+                    &[0x03, 0x01, 0x00, 0x00, 0x03, 0x01, 0x00, 0x00, 0x00],
+                ),
+            ];
+            for (what, tail) in refused {
+                assert_eq!(
+                    classify_badge_image(&looping(id, tail)),
+                    Err(BadgeImageError::Unsupported),
+                    "{name} with {what}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn gif_extensions_with_an_empty_first_sub_block_are_refused() {
+        // Comment, application and an unknown label.
+        for label in [0xFE, 0xFF, 0xAB] {
+            let empty = [0x21, label, 0x00];
+            let mut before_frame = empty.to_vec();
+            before_frame.extend_from_slice(&gif_frame(0, 0, 1, 1));
+            assert_eq!(
+                classify_badge_image(&gif_1x1(&before_frame)),
+                Err(BadgeImageError::Unsupported),
+                "{label:#04X} before a frame"
+            );
+            assert_eq!(
+                classify_badge_image(&frame_hidden_after(&empty)),
+                Err(BadgeImageError::Unsupported),
+                "{label:#04X} before a hidden frame"
+            );
+
+            // The same extension with a non-empty first sub-block is accepted.
+            let mut non_empty = vec![0x21, label, 0x02, b'h', b'i', 0x00];
+            non_empty.extend_from_slice(&gif_frame(0, 0, 1, 1));
+            assert_eq!(
+                classify_badge_image(&gif_1x1(&non_empty)),
+                Ok(BadgeImageKind::Gif),
+                "{label:#04X} with a 2-byte first sub-block"
+            );
+        }
+    }
+    #[test]
+    fn gif_plain_text_extensions_are_refused() {
+        // A well-formed plain text extension (a 12-byte header block, one text sub-block,
+        // the terminator) before a frame.
+        let mut blocks = vec![0x21, 0x01, 0x0C, 0, 0, 0, 0, 1, 0, 1, 0, 1, 1, 0, 1];
+        blocks.extend_from_slice(&[0x02, b'h', b'i', 0x00]);
+        blocks.extend_from_slice(&gif_frame(0, 0, 1, 1));
+        assert_eq!(
+            classify_badge_image(&gif_1x1(&blocks)),
+            Err(BadgeImageError::Unsupported)
+        );
     }
     #[test]
     fn size_is_checked_first_and_capped_at_256_kib() {

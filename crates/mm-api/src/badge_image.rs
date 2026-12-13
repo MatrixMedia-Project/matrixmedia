@@ -125,11 +125,12 @@ fn gif_size(b: &[u8]) -> Option<(u32, u32)> {
             // accepted. Decoders differ in how they read a block that strays from it (some
             // size a block by its expected layout rather than its length byte, some read on
             // past an empty sub-block), so a non-canonical block could lead a decoder to a
-            // frame this walk never sees. Hence plain text (which no badge needs) and any
-            // extension whose first sub-block is empty are refused outright.
+            // frame this walk never sees. Hence only graphic control, comment and application
+            // extensions are read; plain text (which no badge needs) and every other label are
+            // refused, and so is any extension whose first sub-block is empty.
             0x21 => {
                 let label = *b.get(i + 1)?;
-                if label == 0x01 || *b.get(i + 2)? == 0 {
+                if *b.get(i + 2)? == 0 {
                     return None;
                 }
                 i = match label {
@@ -140,6 +141,8 @@ fn gif_size(b: &[u8]) -> Option<(u32, u32)> {
                         }
                         i + 8
                     }
+                    // Application extensions: the first block is the 11-byte identifier.
+                    0xFF if *b.get(i + 2)? != 0x0B => return None,
                     // Looping application extensions: exactly the loop-count sub-block
                     // `03 01 lo hi`, then the terminator.
                     0xFF if b
@@ -151,9 +154,11 @@ fn gif_size(b: &[u8]) -> Option<(u32, u32)> {
                         }
                         i + 19
                     }
-                    // Comments, other application ids (XMP's magic trailer walks as 1- and
-                    // 2-byte sub-blocks) and unknown labels: the plain sub-block walk.
-                    _ => skip_sub_blocks(b, i + 2)?,
+                    // Comments and other application ids (XMP's magic trailer walks as 1- and
+                    // 2-byte sub-blocks): the plain sub-block walk.
+                    0xFE | 0xFF => skip_sub_blocks(b, i + 2)?,
+                    // Plain text and unknown labels.
+                    _ => return None,
                 }
             }
             // Image descriptor: left, top, width, height, flags.
@@ -400,10 +405,12 @@ mod tests {
         v
     }
 
-    /// `gif_1x1` with `ext`, then a comment whose one 48-byte sub-block ends in a
-    /// terminator, a 65535x65535 frame and a trailer. A reader that takes one more length
-    /// byte from `ext` than a plain sub-block walk does reads the comment's `0x21` as a
-    /// 33-byte sub-block, which ends just before that terminator, and so finds the frame.
+    /// `gif_1x1` with `ext`, then a comment `21 FE 30`: its one 48-byte sub-block holds 31
+    /// filler bytes, a `00`, a 15-byte 65535x65535 frame and a `3B`, and the comment's own
+    /// `00` terminator follows. A plain sub-block walk finds no frame. A reader that takes
+    /// one more length byte from `ext` than that walk reads the comment's `21` as a 33-byte
+    /// sub-block (`FE 30` and the filler), takes the `00` after it as the end of `ext`, and
+    /// so finds the frame.
     fn frame_hidden_after(ext: &[u8]) -> Vec<u8> {
         let mut blocks = ext.to_vec();
         blocks.extend_from_slice(&[0x21, 0xFE, 0x30]);
@@ -892,15 +899,72 @@ mod tests {
                 "{label:#04X} before a hidden frame"
             );
 
-            // The same extension with a non-empty first sub-block is accepted.
+            // With a non-empty first sub-block only the comment is accepted: an application
+            // extension starts with an 11-byte identifier block, and unknown labels are refused.
             let mut non_empty = vec![0x21, label, 0x02, b'h', b'i', 0x00];
             non_empty.extend_from_slice(&gif_frame(0, 0, 1, 1));
+            let expected = if label == 0xFE {
+                Ok(BadgeImageKind::Gif)
+            } else {
+                Err(BadgeImageError::Unsupported)
+            };
             assert_eq!(
                 classify_badge_image(&gif_1x1(&non_empty)),
-                Ok(BadgeImageKind::Gif),
+                expected,
                 "{label:#04X} with a 2-byte first sub-block"
             );
         }
+    }
+    #[test]
+    fn gif_extension_labels_other_than_f9_fe_ff_are_refused() {
+        // Every other label, each with a well-formed sub-block (`02 h i`, then the
+        // terminator) before a frame: a plain sub-block walk would accept every one.
+        for label in (0..=0xFFu8).filter(|l| !matches!(l, 0xF9 | 0xFE | 0xFF)) {
+            let mut blocks = vec![0x21, label, 0x02, b'h', b'i', 0x00];
+            blocks.extend_from_slice(&gif_frame(0, 0, 1, 1));
+            assert_eq!(
+                classify_badge_image(&gif_1x1(&blocks)),
+                Err(BadgeImageError::Unsupported),
+                "{label:#04X}"
+            );
+        }
+        // The three labels that are read, each as encoders write it.
+        let read: [&[u8]; 3] = [
+            &[0x21, 0xF9, 0x04, 0, 0, 0, 0, 0x00],
+            &[0x21, 0xFE, 0x02, b'h', b'i', 0x00],
+            b"\x21\xFF\x0BNETSCAPE2.0\x03\x01\x00\x00\x00",
+        ];
+        for ext in read {
+            let mut blocks = ext.to_vec();
+            blocks.extend_from_slice(&gif_frame(0, 0, 1, 1));
+            assert_eq!(
+                classify_badge_image(&gif_1x1(&blocks)),
+                Ok(BadgeImageKind::Gif),
+                "{ext:02X?}"
+            );
+        }
+    }
+    #[test]
+    fn gif_application_extensions_must_start_with_an_11_byte_identifier() {
+        // `21 FF`, a first block of another size, then the terminator, before a frame.
+        for size in [0x01u8, 0x02, 0x0A, 0x0C, 0xFF] {
+            let mut blocks = vec![0x21, 0xFF, size];
+            blocks.resize(blocks.len() + usize::from(size), b'A');
+            blocks.push(0x00);
+            blocks.extend_from_slice(&gif_frame(0, 0, 1, 1));
+            assert_eq!(
+                classify_badge_image(&gif_1x1(&blocks)),
+                Err(BadgeImageError::Unsupported),
+                "first block of {size} bytes"
+            );
+        }
+        // An 11-byte identifier no decoder knows, then data sub-blocks: the plain walk.
+        let mut other_app = b"\x21\xFF\x0BEXAMPLEAPP1\x02hi\x00".to_vec();
+        other_app.extend_from_slice(&gif_frame(0, 0, 1, 1));
+        assert_eq!(
+            classify_badge_image(&gif_1x1(&other_app)),
+            Ok(BadgeImageKind::Gif)
+        );
     }
     #[test]
     fn gif_plain_text_extensions_are_refused() {

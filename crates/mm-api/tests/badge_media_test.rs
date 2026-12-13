@@ -54,6 +54,8 @@ async fn fx() -> Option<Fx> {
 }
 
 async fn fx_with(cfg: impl FnOnce(&mut Config), per_hour: u32) -> Option<Fx> {
+    // Before any request: see `logs`.
+    logs();
     let pool = require_or_try_pool().await?;
     {
         let _g = lock().lock().await;
@@ -295,17 +297,27 @@ impl std::io::Write for Capture {
     }
 }
 
+/// Everything this test binary logs. The subscriber is process-wide and `fx_with` installs
+/// it before any request: a subscriber scoped to one test misses events whose callsite a
+/// parallel test reached first.
+fn logs() -> Arc<std::sync::Mutex<Vec<u8>>> {
+    static LOGS: OnceLock<Arc<std::sync::Mutex<Vec<u8>>>> = OnceLock::new();
+    LOGS.get_or_init(|| {
+        let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Capture(buf.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).expect("one global subscriber");
+        buf
+    })
+    .clone()
+}
+
 #[tokio::test]
 async fn every_upload_logs_who_stored_which_object() {
     let Some(f) = fx().await else { return };
-    let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let sink = Capture(buf.clone());
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || sink.clone())
-        .finish();
-    let _log = tracing::subscriber::set_default(subscriber);
-
     let me = user("log");
     let (a, b) = (
         tier(&f.pool, Some(&me)).await,
@@ -318,10 +330,11 @@ async fn every_upload_logs_who_stored_which_object() {
         assert_eq!(st, StatusCode::OK, "{v}");
     }
 
-    let log = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    let log = String::from_utf8(logs().lock().unwrap().clone()).unwrap();
+    let who = format!("user={me} ");
     let lines: Vec<&str> = log
         .lines()
-        .filter(|l| l.contains("badge image stored"))
+        .filter(|l| l.contains("badge image stored") && l.contains(&who))
         .collect();
     assert_eq!(lines.len(), 2, "{log}");
     let name = badge_object_name(&bytes, BadgeImageKind::Png);
@@ -334,9 +347,9 @@ async fn every_upload_logs_who_stored_which_object() {
         ] {
             assert!(line.contains(&field), "{field} missing from {line}");
         }
+        // A JWT starts `eyJ` (base64 of `{"`).
+        assert!(!line.contains("eyJ"), "a token in {line}");
     }
-    // A JWT starts `eyJ` (base64 of `{"`).
-    assert!(!log.contains("eyJ"), "a token reached the log: {log}");
 }
 
 #[tokio::test]

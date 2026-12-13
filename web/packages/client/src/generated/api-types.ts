@@ -1346,6 +1346,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/_mm/client/v1/creator/tiers/{tier_id}/badge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Upload a tier's badge image
+         * @description Stores the image on this server and sets the tier's `badge_url` to this
+         *     server's URL for it. Only the tier's creator may upload.
+         *
+         *     Limits: PNG, JPEG, WebP or GIF only (never SVG; judged by the file's own
+         *     bytes, not its name or declared type); at most 262144 bytes (256 KiB); at
+         *     most 512x512 pixels; 30 uploads per creator per hour. Send one multipart
+         *     field named `file`.
+         *
+         *     400 messages: "The badge image must be a PNG, JPEG, WebP or GIF file.",
+         *     "The badge image is larger than 256 KiB." and "Badge images can be at most
+         *     512x512 pixels." (an empty file or a missing `file` field is 400 too).
+         *     501 when subscriptions are off or `server.public_url` is not a plain https URL.
+         */
+        post: operations["uploadTierBadgeImage"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/media/badges/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Fetch a tier badge image
+         * @description Public; no authentication. The URL names the image by its content hash, so it is served as immutable.
+         */
+        get: operations["getBadgeImage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/_mm/client/v1/creators/{creator_id}/tiers": {
         parameters: {
             query?: never;
@@ -2260,7 +2311,7 @@ export interface components {
             currency: string;
             tier_level: number;
             perks?: string[];
-            /** Format: uri */
+            /** @description Chat badge image: an https URL, or an empty string when cleared. Apps show it only when its host is this server's host. */
             badge_url?: string | null;
             is_active: boolean;
         };
@@ -2271,7 +2322,7 @@ export interface components {
             price_cents: number;
             tier_level: number;
             perks?: string[];
-            /** Format: uri */
+            /** @description An https:// URL. Anything else is refused with 400 MM_INVALID_REQUEST. Upload an image with POST /creator/tiers/{tier_id}/badge to get one on this server. */
             badge_url?: string;
         };
         CreateSubscriptionRequest: {
@@ -4724,7 +4775,7 @@ export interface operations {
                     name?: string;
                     description?: string;
                     perks?: string[];
-                    /** Format: uri */
+                    /** @description An https:// URL, lowercase, at most 2048 characters. Empty string clears the badge; omit to leave it unchanged. Anything else is refused with 400 MM_INVALID_REQUEST. Upload an image with POST /creator/tiers/{tier_id}/badge to get one on this server. */
                     badge_url?: string;
                 };
             };
@@ -4739,6 +4790,7 @@ export interface operations {
                     "application/json": components["schemas"]["SubscriptionTier"];
                 };
             };
+            400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["NotFound"];
         };
@@ -4764,6 +4816,69 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    uploadTierBadgeImage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tier_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": {
+                    /** Format: binary */
+                    file: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Stored; the tier's badge_url is updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        badge_url: string;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            429: components["responses"]["RateLimited"];
+            501: components["responses"]["MonetizationDisabled"];
+        };
+    };
+    getBadgeImage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 64 lowercase hex characters plus .png, .jpg, .webp or .gif */
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The image. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/png": string;
+                    "image/jpeg": string;
+                    "image/webp": string;
+                    "image/gif": string;
+                };
+            };
             404: components["responses"]["NotFound"];
         };
     };

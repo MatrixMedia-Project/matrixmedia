@@ -16,13 +16,13 @@ use axum::extract::multipart::MultipartRejection;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
 use axum::{Json, Router};
 use mm_core::config_handle::ConfigHandle;
-use mm_core::error::{ErrorCode, MMError};
+use mm_core::error::{ErrorCode, ErrorResponse, MMError};
 use mm_core::media::MediaStorage;
 use serde::Serialize;
 use sqlx::PgPool;
+use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::badge_image::{
@@ -63,20 +63,41 @@ impl BadgeMedia {
     }
 }
 
-/// Mounted under `/_mm/client/v1`.
-pub fn routes(m: BadgeMedia) -> Router {
-    Router::new()
-        .route("/creator/tiers/{tier_id}/badge", post(upload_tier_badge))
-        .route("/media/badges/{name}", get(get_badge_image))
+fn api_router() -> utoipa_axum::router::OpenApiRouter<BadgeMedia> {
+    use utoipa_axum::router::OpenApiRouter;
+    use utoipa_axum::routes;
+
+    OpenApiRouter::new()
+        .routes(routes!(upload_tier_badge))
+        .routes(routes!(get_badge_image))
         // Overrides the listener-wide 1 MiB limit (as fleet_boot_report does). The GET has no
         // body, so the limit does nothing there.
         .layer(DefaultBodyLimit::max(BADGE_UPLOAD_BODY_LIMIT))
-        .with_state(m)
 }
 
-#[derive(Debug, Serialize)]
+/// Mounted under `/_mm/client/v1`.
+pub fn routes(m: BadgeMedia) -> Router {
+    api_router().with_state(m).into()
+}
+
+/// The generated paths, nested at `/_mm/client/v1` by `openapi.rs`.
+pub fn openapi_fragment() -> utoipa::openapi::OpenApi {
+    api_router().split_for_parts().1
+}
+
+#[derive(Debug, Serialize, ToSchema)]
 pub struct BadgeUploadResponse {
+    /// This server's own URL for the stored image, now set as the tier's `badge_url`.
     pub badge_url: String,
+}
+
+/// The multipart body of the upload: one field named `file`.
+#[derive(ToSchema)]
+#[allow(dead_code)]
+pub struct BadgeUploadForm {
+    /// The image: PNG, JPEG, WebP or GIF.
+    #[schema(value_type = String, format = Binary)]
+    file: Vec<u8>,
 }
 
 fn invalid(message: &str) -> MMError {
@@ -102,8 +123,26 @@ fn badge_url_base(public_url: Option<&str>) -> Option<String> {
     plain.then(|| url.as_str().trim_end_matches('/').to_owned())
 }
 
-/// Upload a tier's badge image. The steps run in this order on purpose: the feature gates,
-/// then the tier owner, then the size and rate limits, and only then is the body read.
+/// Upload a tier's badge image.
+///
+/// The steps run in this order on purpose: the feature gates, then the tier owner, then the
+/// size and rate limits, and only then is the body read.
+#[utoipa::path(
+    post,
+    path = "/creator/tiers/{tier_id}/badge",
+    tag = "monetization-creator",
+    params(("tier_id" = Uuid, Path, description = "The creator's own tier")),
+    request_body(content = BadgeUploadForm, content_type = "multipart/form-data"),
+    responses(
+        (status = 200, description = "Stored; the tier's badge_url is now this server's URL for the image", body = BadgeUploadResponse),
+        (status = 400, description = "No `file` field; the file is empty; larger than 256 KiB (\"The badge image is larger than 256 KiB.\"); not a PNG, JPEG, WebP or GIF (\"The badge image must be a PNG, JPEG, WebP or GIF file.\"); or wider or taller than 512 pixels (\"Badge images can be at most 512\u{d7}512 pixels.\")", body = ErrorResponse),
+        (status = 401, description = "Missing JWT, or not the tier's owner (MM_FORBIDDEN, the same answer as PUT /creator/tiers/{tier_id})", body = ErrorResponse),
+        (status = 404, description = "Tier not found", body = ErrorResponse),
+        (status = 429, description = "More than 30 uploads per creator per hour", body = ErrorResponse),
+        (status = 501, description = "Subscriptions off, or server.public_url is not a plain https URL", body = ErrorResponse),
+    ),
+    security(("mm_jwt" = [])),
+)]
 async fn upload_tier_badge(
     auth: AuthUser,
     State(m): State<BadgeMedia>,
@@ -189,6 +228,17 @@ async fn upload_tier_badge(
 }
 
 /// Serve a stored badge image. Public: no auth, no monetization switch.
+#[utoipa::path(
+    get,
+    path = "/media/badges/{name}",
+    tag = "monetization-viewer",
+    params(("name" = String, Path, description = "64 lowercase hex characters plus .png, .jpg, .webp or .gif", pattern = r"^[0-9a-f]{64}\.(png|jpg|webp|gif)$")),
+    responses(
+        (status = 200, description = "The image; Content-Type image/png, image/jpeg, image/webp or image/gif; immutable", content(("image/png"), ("image/jpeg"), ("image/webp"), ("image/gif"))),
+        (status = 404, description = "No such badge image", body = ErrorResponse),
+    ),
+    security(()),
+)]
 async fn get_badge_image(
     State(m): State<BadgeMedia>,
     Path(name): Path<String>,

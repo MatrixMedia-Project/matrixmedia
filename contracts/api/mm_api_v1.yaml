@@ -188,6 +188,7 @@ components:
         - MM_TIER_TOO_LOW
         - MM_SUBSCRIPTIONS_DISABLED
         - MM_TIER_LIMIT_REACHED
+        - MM_ALREADY_SUBSCRIBED
         - MM_BALANCE_TOO_LOW
         - MM_INVALID_PAYMENT_PROVIDER
         - MM_INVALID_LIGHTNING_ADDRESS
@@ -4271,7 +4272,11 @@ paths:
         is meant to emit a Matrix `dev.matrixmedia.subscription_proof` state event
         (not sent by the server today).
 
-        Only one active subscription per creator per viewer.
+        A viewer holds at most one subscription per creator per room scope.
+        While it is `active` or `past_due`, a repeat call is refused with 409
+        `MM_ALREADY_SUBSCRIBED`. Once it is `incomplete` (an abandoned checkout),
+        `cancelled` or `expired`, a repeat call reuses it: a fresh checkout on the
+        same `subscription_id`.
 
         **Rate limit:** 5 requests per minute per user.
       security:
@@ -4294,7 +4299,9 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
         "409":
-          description: Already subscribed to this creator.
+          description: |
+            `MM_ALREADY_SUBSCRIBED`: the viewer already has a live (`active` or
+            `past_due`) subscription to this creator in this room scope.
           content:
             application/json:
               schema:
@@ -4358,9 +4365,10 @@ paths:
       description: |
         With a pending cancellation (`cancel_at_period_end`), clears the
         flag at Stripe and locally — access never lapses. When the
-        subscription already ended, starts a fresh one on the same tier
+        subscription already ended, starts a fresh checkout on the same tier
         through the standard web checkout and returns its `checkout_url`
-        (purchases are web-checkout only; there is no store billing).
+        (purchases are web-checkout only; there is no store billing). The
+        subscription keeps its `subscription_id`.
       security:
         - mm_jwt: []
       parameters:

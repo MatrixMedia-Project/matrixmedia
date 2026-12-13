@@ -60,6 +60,11 @@ pub enum ErrorCode {
     SubscriptionsDisabled,
     #[serde(rename = "MM_TIER_LIMIT_REACHED")]
     TierLimitReached,
+    /// The viewer already holds a live (`active` or `past_due`) subscription
+    /// to this creator in this room scope. Manage it (cancel, resume, change
+    /// tier) instead of subscribing again.
+    #[serde(rename = "MM_ALREADY_SUBSCRIBED")]
+    AlreadySubscribed,
     /// The broadcaster's balance does not cover this broadcast, and the demotion
     /// ladder has restricted it (design §17.4) — e.g. recording refused while the
     /// broadcast is on `reduce_quality`. Distinct from `PaymentFailed`, which means a

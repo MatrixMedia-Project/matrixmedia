@@ -94,6 +94,8 @@ const FROM_SERVER: Record<ServerErrorCode, ErrorCode> = {
   MM_STREAM_ACTIVE: "unknown",
   MM_ROOM_FULL: "unknown",
   MM_TIER_LIMIT_REACHED: "unknown",
+  // A live subscription to this creator already exists; manage it, don't retry.
+  MM_ALREADY_SUBSCRIBED: "unknown",
   M_USERNAME_RESERVED: "unknown",
   M_USERNAME_TAKEN: "unknown",
   MM_SFU_UNAVAILABLE: "unknown",

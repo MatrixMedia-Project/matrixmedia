@@ -1362,12 +1362,12 @@ export interface paths {
          *
          *     Limits: PNG, JPEG, WebP or GIF only (never SVG; judged by the file's own
          *     bytes, not its name or declared type); at most 262144 bytes (256 KiB); at
-         *     most 512x512 pixels; 30 uploads per creator per hour. Send one multipart
+         *     most 512×512 pixels; 30 uploads per creator per hour. Send one multipart
          *     field named `file`.
          *
          *     400 messages: "The badge image must be a PNG, JPEG, WebP or GIF file.",
          *     "The badge image is larger than 256 KiB." and "Badge images can be at most
-         *     512x512 pixels." (an empty file or a missing `file` field is 400 too).
+         *     512×512 pixels." (an empty file or a missing `file` field is 400 too).
          *     501 when subscriptions are off or `server.public_url` is not a plain https URL.
          */
         post: operations["uploadTierBadgeImage"];
@@ -2311,7 +2311,7 @@ export interface components {
             currency: string;
             tier_level: number;
             perks?: string[];
-            /** @description Chat badge image: an https URL, or an empty string when cleared. Apps show it only when its host is this server's host. */
+            /** @description Chat badge image: an https URL, or an empty string when cleared. Apps show it only when its host is this server's host. Rows written before this rule may hold other values. */
             badge_url?: string | null;
             is_active: boolean;
         };
@@ -2322,7 +2322,7 @@ export interface components {
             price_cents: number;
             tier_level: number;
             perks?: string[];
-            /** @description An https:// URL. Anything else is refused with 400 MM_INVALID_REQUEST. Upload an image with POST /creator/tiers/{tier_id}/badge to get one on this server. */
+            /** @description A URL starting with a lowercase `https://`, at most 2048 characters. Anything else is refused with 400 MM_INVALID_REQUEST. On this server's own host (any port) only an uploaded badge image is accepted: the path `/_mm/client/v1/media/badges/{name}` under `server.public_url`, with no query or fragment; any other URL there is refused with 400 MM_INVALID_REQUEST. Upload an image with POST /creator/tiers/{tier_id}/badge to get one on this server. */
             badge_url?: string;
         };
         CreateSubscriptionRequest: {
@@ -4775,7 +4775,7 @@ export interface operations {
                     name?: string;
                     description?: string;
                     perks?: string[];
-                    /** @description An https:// URL, lowercase, at most 2048 characters. Empty string clears the badge; omit to leave it unchanged. Anything else is refused with 400 MM_INVALID_REQUEST. Upload an image with POST /creator/tiers/{tier_id}/badge to get one on this server. */
+                    /** @description A URL starting with a lowercase `https://`, at most 2048 characters. Empty string clears the badge; omit to leave it unchanged. Anything else is refused with 400 MM_INVALID_REQUEST. On this server's own host (any port) only an uploaded badge image is accepted: the path `/_mm/client/v1/media/badges/{name}` under `server.public_url`, with no query or fragment; any other URL there is refused with 400 MM_INVALID_REQUEST. Upload an image with POST /creator/tiers/{tier_id}/badge to get one on this server. */
                     badge_url?: string;
                 };
             };

@@ -281,6 +281,64 @@ async fn the_same_image_twice_is_stored_once() {
     assert_eq!(std::fs::metadata(&stored).unwrap().ino(), inode);
 }
 
+/// A log writer that keeps everything written to it.
+#[derive(Clone)]
+struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Capture {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn every_upload_logs_who_stored_which_object() {
+    let Some(f) = fx().await else { return };
+    let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Capture(buf.clone());
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || sink.clone())
+        .finish();
+    let _log = tracing::subscriber::set_default(subscriber);
+
+    let me = user("log");
+    let (a, b) = (
+        tier(&f.pool, Some(&me)).await,
+        tier(&f.pool, Some(&me)).await,
+    );
+    let bytes = png(77);
+    // The second upload finds the object already stored; it is logged all the same.
+    for t in [a, b] {
+        let (st, v) = upload(&f, t, &me, &bytes).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+
+    let log = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    let lines: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("badge image stored"))
+        .collect();
+    assert_eq!(lines.len(), 2, "{log}");
+    let name = badge_object_name(&bytes, BadgeImageKind::Png);
+    for (line, t) in lines.iter().zip([a, b]) {
+        for field in [
+            format!("user={me}"),
+            format!("tier_id={t}"),
+            format!("object={name}"),
+            "bytes=77".to_owned(),
+        ] {
+            assert!(line.contains(&field), "{field} missing from {line}");
+        }
+    }
+    // A JWT starts `eyJ` (base64 of `{"`).
+    assert!(!log.contains("eyJ"), "a token reached the log: {log}");
+}
+
 #[tokio::test]
 async fn only_the_tier_owner_may_upload() {
     let Some(f) = fx().await else { return };

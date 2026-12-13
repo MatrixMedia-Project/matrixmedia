@@ -263,6 +263,37 @@ async fn onboarded_creator_with_tier(pool: &PgPool, f: &Fixture) -> Uuid {
     .expect("paid tier")
 }
 
+/// A second, pricier tier in the same room.
+async fn second_tier(pool: &PgPool, f: &Fixture) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO mm_subscription_tiers
+            (creator_user_id, room_id, tier_level, name, price_cents, currency,
+             perks_json, permissions, is_active)
+         VALUES ($1, $2, 2, 'Superfan', 900, 'usd', '[]'::jsonb, $3, true)
+         RETURNING id",
+    )
+    .bind(&f.creator)
+    .bind(&f.room)
+    .bind(serde_json::to_value(TierPermissions::full_size_user_default()).unwrap())
+    .fetch_one(pool)
+    .await
+    .expect("second tier")
+}
+
+async fn row_tier(pool: &PgPool, id: Uuid) -> Uuid {
+    sqlx::query_scalar("SELECT tier_id FROM mm_subscriptions WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("row tier")
+}
+
+/// The metadata `create_subscription` gave the `n`th checkout (as recorded
+/// by the stand-in Stripe), as the session object carries it back.
+fn checkout_metadata(s: &Server, n: usize) -> Value {
+    serde_json::to_value(&s.checkouts.lock().unwrap()[n]).unwrap()
+}
+
 async fn cleanup(pool: &PgPool, f: &Fixture) {
     for (sql, who) in [
         ("DELETE FROM mm_subscriptions WHERE creator_user_id = $1", &f.creator),
@@ -405,14 +436,9 @@ async fn send_webhook(s: &Server, event_type: &str, object: Value) {
 }
 
 /// A completed subscription-mode Checkout Session (the fields async-stripe
-/// requires; the shape mm-fakestripe emits), carrying the metadata
-/// `create_subscription` gave it and created `age_secs` ago.
-fn checkout_completed(
-    session_id: &str,
-    stripe_sub_id: &str,
-    subscription_id: Uuid,
-    age_secs: i64,
-) -> Value {
+/// requires; the shape mm-fakestripe emits), carrying `metadata` and created
+/// `age_secs` ago.
+fn checkout_completed(session_id: &str, stripe_sub_id: &str, metadata: Value, age_secs: i64) -> Value {
     let created = chrono::Utc::now().timestamp() - age_secs;
     json!({
         "id": session_id,
@@ -428,7 +454,7 @@ fn checkout_completed(
         "livemode": false,
         "payment_method_types": ["card"],
         "currency": "usd",
-        "metadata": { "subscription_id": subscription_id.to_string() },
+        "metadata": metadata,
         "success_url": "https://example.org/ok",
         "cancel_url": "https://example.org/cancel",
         "automatic_tax": { "enabled": false, "liability": null, "status": null },
@@ -526,7 +552,7 @@ async fn subscribe_cancel_subscribe_reuses_the_row_with_a_fresh_checkout() {
 
     // Checkout completes; then a receipt arrives and the viewer cancels.
     let stripe_1 = format!("sub_test_{}", Uuid::new_v4().simple());
-    send_webhook(&s, "checkout.session.completed", checkout_completed(&session_1, &stripe_1, id, 0)).await;
+    send_webhook(&s, "checkout.session.completed", checkout_completed(&session_1, &stripe_1, checkout_metadata(&s, 0), 0)).await;
     sqlx::query("UPDATE mm_subscriptions SET last_invoice_id = 'in_test_1' WHERE id = $1")
         .bind(id)
         .execute(&s.pool)
@@ -557,7 +583,7 @@ async fn subscribe_cancel_subscribe_reuses_the_row_with_a_fresh_checkout() {
 
     // The webhooks still find the reused row.
     let stripe_2 = format!("sub_test_{}", Uuid::new_v4().simple());
-    send_webhook(&s, "checkout.session.completed", checkout_completed(&session_2, &stripe_2, id, 0)).await;
+    send_webhook(&s, "checkout.session.completed", checkout_completed(&session_2, &stripe_2, checkout_metadata(&s, 1), 0)).await;
     let active = only_row(&s.pool, &f).await;
     assert_eq!(active.status, "active");
     assert_eq!(active.stripe_subscription_id.as_deref(), Some(stripe_2.as_str()));
@@ -578,20 +604,23 @@ async fn abandoned_checkout_gets_a_fresh_checkout_and_either_session_activates()
     let _file = file_lock().lock().await;
     let Some(s) = start(None).await else { return };
     let f = fixture("incomplete");
-    let tier = onboarded_creator_with_tier(&s.pool, &f).await;
+    let cheap = onboarded_creator_with_tier(&s.pool, &f).await;
+    let pricey = second_tier(&s.pool, &f).await;
 
-    let (code, body) = subscribe(&s, &f, tier).await;
+    let (code, body) = subscribe(&s, &f, cheap).await;
     assert_eq!(code, StatusCode::OK, "{body}");
     let id = sub_id(&body);
     let session_1 = only_row(&s.pool, &f).await.stripe_subscription_id.unwrap();
 
-    // The viewer closed the checkout tab and taps subscribe again.
-    let (code, body) = subscribe(&s, &f, tier).await;
+    // The viewer closed the checkout tab and subscribes again, to the
+    // pricier tier this time.
+    let (code, body) = subscribe(&s, &f, pricey).await;
     assert_eq!(code, StatusCode::OK, "subscribe over an abandoned checkout: {body}");
     assert_eq!(sub_id(&body), id);
     let row = only_row(&s.pool, &f).await;
     let session_2 = row.stripe_subscription_id.clone().unwrap();
     assert_eq!(row.status, "incomplete");
+    assert_eq!(row_tier(&s.pool, id).await, pricey);
     assert_ne!(session_2, session_1);
 
     // A long-finished session (past the checkout lifetime) is not trusted to
@@ -599,20 +628,48 @@ async fn abandoned_checkout_gets_a_fresh_checkout_and_either_session_activates()
     send_webhook(
         &s,
         "checkout.session.completed",
-        checkout_completed(&session_1, "sub_test_stale", id, 2 * 24 * 3600),
+        checkout_completed(&session_1, "sub_test_stale", checkout_metadata(&s, 0), 2 * 24 * 3600),
     )
     .await;
     assert_eq!(only_row(&s.pool, &f).await.status, "incomplete");
 
-    // The OLD tab is paid after all: its session names the row, so it activates.
+    // Nor is a session whose metadata names the row but no tier.
+    send_webhook(
+        &s,
+        "checkout.session.completed",
+        checkout_completed(&session_1, "sub_test_no_tier", json!({ "subscription_id": id.to_string() }), 60),
+    )
+    .await;
+    assert_eq!(only_row(&s.pool, &f).await.status, "incomplete");
+
+    // The OLD (cheap) tab is paid after all: its session names the row, so it
+    // activates, at the tier THAT checkout was for, not the pricier one the
+    // row was re-pointed at.
     let stripe_1 = format!("sub_test_{}", Uuid::new_v4().simple());
-    send_webhook(&s, "checkout.session.completed", checkout_completed(&session_1, &stripe_1, id, 60)).await;
+    send_webhook(
+        &s,
+        "checkout.session.completed",
+        checkout_completed(&session_1, &stripe_1, checkout_metadata(&s, 0), 60),
+    )
+    .await;
     let row = only_row(&s.pool, &f).await;
     assert_eq!(row.status, "active", "the earlier session still activates the reused row");
     assert_eq!(row.stripe_subscription_id.as_deref(), Some(stripe_1.as_str()));
+    assert_eq!(row_tier(&s.pool, id).await, cheap, "the paid checkout's tier, not the newest");
+
+    // The newer session completing later changes nothing.
+    send_webhook(
+        &s,
+        "checkout.session.completed",
+        checkout_completed(&session_2, "sub_test_second", checkout_metadata(&s, 1), 30),
+    )
+    .await;
+    let row = only_row(&s.pool, &f).await;
+    assert_eq!(row.stripe_subscription_id.as_deref(), Some(stripe_1.as_str()));
+    assert_eq!(row_tier(&s.pool, id).await, cheap);
 
     // And now the row is live: another subscribe is a 409.
-    let (code, body) = subscribe(&s, &f, tier).await;
+    let (code, body) = subscribe(&s, &f, cheap).await;
     assert_eq!(code, StatusCode::CONFLICT, "{body}");
     cleanup(&s.pool, &f).await;
 }

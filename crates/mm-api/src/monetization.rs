@@ -1171,16 +1171,31 @@ async fn handle_subscription_checkout_completed(
     // session lives at most 24 h. Stripe may deliver an event twice, and a
     // late duplicate of a long-finished session must not re-activate a row
     // that has since been cancelled and re-subscribed.
-    let metadata_row_id = session
-        .metadata
-        .as_ref()
-        .and_then(|m| m.get("subscription_id"))
-        .and_then(|id| Uuid::parse_str(id).ok());
+    //
+    // The row's tier_id is the NEWEST request's tier, so activation by id
+    // takes the tier from this session's own metadata: paying an older
+    // checkout for a cheaper tier must not unlock the pricier one asked for
+    // later. A session without a readable tier_id is not activated by id.
+    let metadata_uuid = |key: &str| {
+        session
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get(key))
+            .and_then(|id| Uuid::parse_str(id).ok())
+    };
+    let metadata_row_id = metadata_uuid("subscription_id");
+    let metadata_tier_id = metadata_uuid("tier_id");
     if result.is_none()
         && let Some(row_id) = metadata_row_id
     {
         let session_age_secs = chrono::Utc::now().timestamp() - session.created;
-        if session_age_secs > CHECKOUT_SESSION_MAX_AGE_SECS {
+        if metadata_tier_id.is_none() {
+            tracing::warn!(
+                session_id,
+                subscription_id = %row_id,
+                "Checkout session names a row but no tier; not activating it by id"
+            );
+        } else if session_age_secs > CHECKOUT_SESSION_MAX_AGE_SECS {
             tracing::info!(
                 session_id,
                 subscription_id = %row_id,
@@ -1194,6 +1209,7 @@ async fn handle_subscription_checkout_completed(
                      stripe_subscription_id = $1,
                      current_period_end = $2,
                      room_id = COALESCE(room_id, $4),
+                     tier_id = $5,
                      is_mock = false,
                      updated_at = now()
                  WHERE id = $3 AND status = 'incomplete'
@@ -1203,6 +1219,7 @@ async fn handle_subscription_checkout_completed(
             .bind(period_end)
             .bind(row_id)
             .bind(metadata_room_id.as_deref())
+            .bind(metadata_tier_id)
             .fetch_optional(pool)
             .await
             .map_err(|e| MMError::Database(e.to_string()))?;

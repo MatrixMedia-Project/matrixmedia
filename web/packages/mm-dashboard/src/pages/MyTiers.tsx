@@ -176,7 +176,9 @@ export function MyTiers() {
                       if (f) void onUploadBadge(t, f);
                     }}
                   />
-                  <div className="cc-sub">PNG, JPEG, WebP or GIF, up to 256 KiB.</div>
+                  <div className="cc-sub">
+                    PNG, JPEG, WebP or GIF, up to 256 KiB and 512×512 pixels.
+                  </div>
                   <input
                     aria-label={`Badge URL for ${t.name}`}
                     placeholder="https://…/badge.png"
@@ -186,6 +188,7 @@ export function MyTiers() {
                     }
                     className="tier-badge-input"
                   />
+                  <div className="cc-sub">Only images uploaded here show in the apps.</div>
                   <button
                     className="btn btn-sm"
                     onClick={() => onSaveBadge(t)}

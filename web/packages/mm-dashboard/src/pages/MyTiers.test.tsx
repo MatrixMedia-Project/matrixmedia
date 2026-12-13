@@ -66,6 +66,15 @@ describe('MyTiers badge editor', () => {
     expect(m.updateMyTierBadge).toHaveBeenCalledWith('t1', 'https://x/new.png');
   });
 
+  it('states the upload limits and that only uploaded images show in the apps', async () => {
+    m.listMyTiers.mockResolvedValue([own()]);
+    render(<MyTiers />);
+    expect(
+      await screen.findByText('PNG, JPEG, WebP or GIF, up to 256 KiB and 512×512 pixels.'),
+    ).toBeTruthy();
+    expect(screen.getByText('Only images uploaded here show in the apps.')).toBeTruthy();
+  });
+
   it('shows no editor for platform default tiers', async () => {
     m.listMyTiers.mockResolvedValue([
       own({ id: 'p1', is_platform_default: true, creator_user_id: null }),

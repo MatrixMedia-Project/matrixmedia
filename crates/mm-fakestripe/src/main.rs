@@ -23,9 +23,9 @@
 //! On checkout creation, the fake fires `checkout.session.completed` back to
 //! `MM_FAKESTRIPE_WEBHOOK_URL` after a short delay, signed with
 //! `MM_FAKESTRIPE_WEBHOOK_SECRET` using the standard Stripe HMAC-SHA256 format.
-//! A subscription-mode checkout also stores the subscription and then sends, in
-//! order, `customer.subscription.created`, `invoice.paid` and
-//! `customer.subscription.updated`. An update sends `customer.subscription.updated`,
+//! A subscription-mode checkout also stores the subscription, and the events go
+//! out in this order: `checkout.session.completed`, `invoice.paid`,
+//! `customer.subscription.updated` (never `customer.subscription.created`). An update sends `customer.subscription.updated`,
 //! a cancel `customer.subscription.deleted`.
 //!
 //! On account creation, the fake fires an `account.updated` event (with

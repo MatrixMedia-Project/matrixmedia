@@ -1367,16 +1367,6 @@ impl Database for SqliteDatabase {
         ))
     }
 
-    async fn record_webhook_event(
-        &self,
-        _stripe_event_id: &str,
-        _event_type: &str,
-    ) -> Result<bool, MMError> {
-        Err(MMError::Internal(
-            "Monetization not available in SQLite mode".into(),
-        ))
-    }
-
     #[allow(clippy::too_many_arguments)]
     async fn create_tier(
         &self,

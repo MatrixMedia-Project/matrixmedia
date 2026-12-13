@@ -1197,17 +1197,6 @@ pub trait Database: Send + Sync + 'static {
     ) -> Result<Vec<Donation>, MMError>;
 
     // ===================================================================
-    // Monetization: Webhook Dedup
-    // ===================================================================
-
-    /// Attempt to insert a webhook event ID. Returns true if new.
-    async fn record_webhook_event(
-        &self,
-        stripe_event_id: &str,
-        event_type: &str,
-    ) -> Result<bool, MMError>;
-
-    // ===================================================================
     // Monetization: Subscription Tiers
     // ===================================================================
 

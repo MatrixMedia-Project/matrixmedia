@@ -10,11 +10,17 @@ vi.mock('../api/CreatorApiClient', async (importOriginal) => {
     updateMyTierBadge: vi.fn(),
     getCreatorProfile: vi.fn(),
     getLegalLinks: vi.fn(),
+    uploadMyTierBadgeImage: vi.fn(),
   };
 });
 
 import * as api from '../api/CreatorApiClient';
-import type { CreatorProfile, CreatorTier } from '../api/CreatorApiClient';
+import {
+  CreatorApiError,
+  BADGE_IMAGE_MAX_BYTES,
+  type CreatorProfile,
+  type CreatorTier,
+} from '../api/CreatorApiClient';
 import { MyTiers, platformFeeLabel } from './MyTiers';
 
 const m = vi.mocked(api);
@@ -67,6 +73,65 @@ describe('MyTiers badge editor', () => {
     render(<MyTiers />);
     expect(await screen.findByRole('button', { name: 'Adopt' })).toBeTruthy();
     expect(screen.queryByLabelText('Badge URL for Gold')).toBeNull();
+  });
+
+  const chooseFile = (file: File) =>
+    fireEvent.change(screen.getByLabelText('Badge image for Gold'), { target: { files: [file] } });
+  const png = () => new File([new Uint8Array([0x89, 0x50])], 'b.png', { type: 'image/png' });
+
+  it('uploads a chosen image and shows the new badge', async () => {
+    const url = 'https://mm.example/_mm/client/v1/media/badges/ab.png';
+    m.listMyTiers.mockResolvedValueOnce([own()]).mockResolvedValueOnce([own({ badge_url: url })]);
+    m.uploadMyTierBadgeImage.mockResolvedValue({ badge_url: url });
+    render(<MyTiers />);
+    await screen.findByLabelText('Badge image for Gold');
+    const file = png();
+    chooseFile(file);
+    expect(await screen.findByText('Badge image uploaded.')).toBeTruthy();
+    expect(m.uploadMyTierBadgeImage).toHaveBeenCalledWith('t1', file);
+    const img = await screen.findByAltText('Gold badge');
+    expect((img as HTMLImageElement).src).toBe(url);
+  });
+
+  it('refuses an image over 256 KiB without uploading', async () => {
+    m.listMyTiers.mockResolvedValue([own()]);
+    render(<MyTiers />);
+    await screen.findByLabelText('Badge image for Gold');
+    expect(BADGE_IMAGE_MAX_BYTES).toBe(262_144);
+    chooseFile(new File([new Uint8Array(262_145)], 'big.png', { type: 'image/png' }));
+    expect(await screen.findByText('The image is larger than 256 KiB.')).toBeTruthy();
+    expect(m.uploadMyTierBadgeImage).not.toHaveBeenCalled();
+  });
+
+  it("shows the server's message when the upload is refused", async () => {
+    m.listMyTiers.mockResolvedValue([own()]);
+    m.uploadMyTierBadgeImage.mockRejectedValue(
+      new CreatorApiError(400, 'The badge image must be a PNG, JPEG, WebP or GIF file.', 'MM_INVALID_REQUEST'),
+    );
+    render(<MyTiers />);
+    await screen.findByLabelText('Badge image for Gold');
+    chooseFile(png());
+    expect(
+      await screen.findByText('The badge image must be a PNG, JPEG, WebP or GIF file.'),
+    ).toBeTruthy();
+  });
+
+  it("shows the server's message when a badge URL is refused", async () => {
+    m.listMyTiers.mockResolvedValue([own()]);
+    m.updateMyTierBadge.mockRejectedValue(
+      new CreatorApiError(
+        400,
+        'badge_url must be an https:// URL, or empty to clear the badge',
+        'MM_INVALID_REQUEST',
+      ),
+    );
+    render(<MyTiers />);
+    const input = await screen.findByLabelText('Badge URL for Gold');
+    fireEvent.change(input, { target: { value: 'http://x/a.png' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(
+      await screen.findByText('badge_url must be an https:// URL, or empty to clear the badge'),
+    ).toBeTruthy();
   });
 });
 

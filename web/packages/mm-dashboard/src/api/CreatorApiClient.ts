@@ -424,14 +424,31 @@ export interface CreatorTier {
   active: boolean;
 }
 
-/** Set (or clear, with null) a tier's chat badge image via the tier API. */
+/** Set a tier's chat badge image URL (https only), or clear it with ''. */
 export function updateMyTierBadge(
   tierId: string,
-  badgeUrl: string | null,
+  badgeUrl: string,
 ): Promise<unknown> {
   return clientRequest(`/creator/tiers/${encodeURIComponent(tierId)}`, {
     method: 'PUT',
     body: JSON.stringify({ badge_url: badgeUrl }),
+  });
+}
+
+/** The server refuses a tier badge image larger than this (256 KiB). */
+export const BADGE_IMAGE_MAX_BYTES = 262_144;
+
+/** Upload a PNG, JPEG, WebP or GIF as the tier's badge; returns the hosted URL. */
+export function uploadMyTierBadgeImage(
+  tierId: string,
+  file: File,
+): Promise<{ badge_url: string }> {
+  const form = new FormData();
+  form.append('file', file);
+  // A FormData body gets no JSON Content-Type, so the browser sets the boundary.
+  return clientRequest(`/creator/tiers/${encodeURIComponent(tierId)}/badge`, {
+    method: 'POST',
+    body: form,
   });
 }
 

@@ -1152,5 +1152,5 @@ a.link:hover {
 .ov-kind { display: block; }
 /* MyTiers chat badge editor (TWITCH-65). */
 .tier-badge-img { width: 20px; height: 20px; object-fit: contain; }
-.tier-badge-edit { display: flex; gap: 0.25rem; margin-top: 0.25rem; }
+.tier-badge-edit { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem; margin-top: 0.25rem; }
 .tier-badge-input { width: 170px; }

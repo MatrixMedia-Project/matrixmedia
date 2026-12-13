@@ -6,7 +6,7 @@ info:
 
     GENERATED SPEC — produced from the Axum handlers and serde DTOs in `crates/mm-api` by `cargo run -p mm-api --bin mm-openapi`. Do not edit by hand.
 
-    Coverage: client streams/recordings module and `GET /discover/search` so far; remaining modules are converted incrementally (the hand-written `mm_api_v1.yaml` still documents the rest).
+    Coverage: client streams/recordings module, `GET /discover/search` and the tier badge image routes so far; remaining modules are converted incrementally (the hand-written `mm_api_v1.yaml` still documents the rest).
 
     **Authentication:**
     - Client API endpoints require a Bearer MM JWT obtained via `/auth/token`.
@@ -87,6 +87,68 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /_mm/client/v1/creator/tiers/{tier_id}/badge:
+    post:
+      tags:
+      - monetization-creator
+      summary: Upload a tier's badge image.
+      description: |-
+        The steps run in this order on purpose: the feature gates, then the tier owner, then the
+        size and rate limits, and only then is the body read.
+      operationId: upload_tier_badge
+      parameters:
+      - name: tier_id
+        in: path
+        description: The creator's own tier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/BadgeUploadForm'
+        required: true
+      responses:
+        '200':
+          description: Stored; the tier's badge_url is now this server's URL for the image
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BadgeUploadResponse'
+        '400':
+          description: No `file` field; the file is empty; larger than 256 KiB ("The badge image is larger than 256 KiB."); not a PNG, JPEG, WebP or GIF ("The badge image must be a PNG, JPEG, WebP or GIF file."); or wider or taller than 512 pixels ("Badge images can be at most 512×512 pixels.")
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing JWT, or not the tier's owner (MM_FORBIDDEN, the same answer as PUT /creator/tiers/{tier_id})
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Tier not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: More than 30 uploads per creator per hour
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: Subscriptions off, or server.public_url is not a plain https URL
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+      security:
+      - mm_jwt: []
   /_mm/client/v1/credits:
     get:
       tags:
@@ -203,6 +265,36 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
       security:
       - mm_jwt: []
+  /_mm/client/v1/media/badges/{name}:
+    get:
+      tags:
+      - monetization-viewer
+      summary: 'Serve a stored badge image. Public: no auth, no monetization switch.'
+      operationId: get_badge_image
+      parameters:
+      - name: name
+        in: path
+        description: 64 lowercase hex characters plus .png, .jpg, .webp or .gif
+        required: true
+        schema:
+          type: string
+          pattern: ^[0-9a-f]{64}\.(png|jpg|webp|gif)$
+      responses:
+        '200':
+          description: The image; Content-Type image/png, image/jpeg, image/webp or image/gif; immutable
+          content:
+            image/png: {}
+            image/jpeg: {}
+            image/webp: {}
+            image/gif: {}
+        '404':
+          description: No such badge image
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+      security:
+      - {}
   /_mm/client/v1/recordings/{id}/captions/rerun:
     post:
       tags:
@@ -2258,6 +2350,24 @@ components:
           type: string
         user_id:
           type: string
+    BadgeUploadForm:
+      type: object
+      description: 'The multipart body of the upload: one field named `file`.'
+      required:
+      - file
+      properties:
+        file:
+          type: string
+          format: binary
+          description: 'The image: PNG, JPEG, WebP or GIF.'
+    BadgeUploadResponse:
+      type: object
+      required:
+      - badge_url
+      properties:
+        badge_url:
+          type: string
+          description: This server's own URL for the stored image, now set as the tier's `badge_url`.
     CaptionOverride:
       type: string
       description: |-

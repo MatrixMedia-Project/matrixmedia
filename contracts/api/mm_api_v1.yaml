@@ -1139,8 +1139,11 @@ components:
             type: string
         badge_url:
           type: string
-          format: uri
           nullable: true
+          maxLength: 2048
+          description: >-
+            Chat badge image: an https URL, or an empty string when cleared. Apps show
+            it only when its host is this server's host.
         is_active:
           type: boolean
 
@@ -1172,7 +1175,11 @@ components:
             type: string
         badge_url:
           type: string
-          format: uri
+          maxLength: 2048
+          description: >-
+            An https:// URL. Anything else is refused with 400 MM_INVALID_REQUEST.
+            Upload an image with POST /creator/tiers/{tier_id}/badge to get one on
+            this server.
 
     CreateSubscriptionRequest:
       type: object
@@ -4064,7 +4071,12 @@ paths:
                     type: string
                 badge_url:
                   type: string
-                  format: uri
+                  maxLength: 2048
+                  description: >-
+                    An https:// URL, lowercase, at most 2048 characters. Empty string
+                    clears the badge; omit to leave it unchanged. Anything else is
+                    refused with 400 MM_INVALID_REQUEST. Upload an image with
+                    POST /creator/tiers/{tier_id}/badge to get one on this server.
       responses:
         "200":
           description: Tier updated.
@@ -4072,6 +4084,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SubscriptionTier"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -4101,6 +4115,106 @@ paths:
                 $ref: "#/components/schemas/OkResponse"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /_mm/client/v1/creator/tiers/{tier_id}/badge:
+    post:
+      operationId: uploadTierBadgeImage
+      tags: [monetization-creator]
+      summary: Upload a tier's badge image
+      description: |
+        Stores the image on this server and sets the tier's `badge_url` to this
+        server's URL for it. Only the tier's creator may upload.
+
+        Limits: PNG, JPEG, WebP or GIF only (never SVG; judged by the file's own
+        bytes, not its name or declared type); at most 262144 bytes (256 KiB); at
+        most 512x512 pixels; 30 uploads per creator per hour. Send one multipart
+        field named `file`.
+
+        400 messages: "The badge image must be a PNG, JPEG, WebP or GIF file.",
+        "The badge image is larger than 256 KiB." and "Badge images can be at most
+        512x512 pixels." (an empty file or a missing `file` field is 400 too).
+        501 when subscriptions are off or `server.public_url` is not a plain https URL.
+      security:
+        - mm_jwt: []
+      parameters:
+        - name: tier_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+      responses:
+        "200":
+          description: Stored; the tier's badge_url is updated.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [badge_url]
+                properties:
+                  badge_url:
+                    type: string
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "501":
+          $ref: "#/components/responses/MonetizationDisabled"
+
+  /_mm/client/v1/media/badges/{name}:
+    get:
+      operationId: getBadgeImage
+      tags: [monetization-viewer]
+      summary: Fetch a tier badge image
+      description: >-
+        Public; no authentication. The URL names the image by its content hash, so
+        it is served as immutable.
+      security: []
+      parameters:
+        - name: name
+          in: path
+          required: true
+          description: 64 lowercase hex characters plus .png, .jpg, .webp or .gif
+          schema:
+            type: string
+            pattern: '^[0-9a-f]{64}\.(png|jpg|webp|gif)$'
+      responses:
+        "200":
+          description: The image.
+          content:
+            image/png:
+              schema:
+                type: string
+                format: binary
+            image/jpeg:
+              schema:
+                type: string
+                format: binary
+            image/webp:
+              schema:
+                type: string
+                format: binary
+            image/gif:
+              schema:
+                type: string
+                format: binary
         "404":
           $ref: "#/components/responses/NotFound"
 

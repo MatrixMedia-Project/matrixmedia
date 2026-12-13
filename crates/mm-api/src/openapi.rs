@@ -13,8 +13,8 @@
 //! `contracts/api/generated/mm_api_gen.yaml` (via the `mm-openapi` bin) and
 //! coexists with the hand-written `contracts/api/mm_api_v1.yaml`.
 
-use utoipa::{Modify, OpenApi};
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
+use utoipa::{Modify, OpenApi};
 
 #[derive(OpenApi)]
 #[openapi(
@@ -25,7 +25,7 @@ ecosystem. It installs as a sidecar next to any Matrix homeserver and provides l
 audio/video streaming, VoD, and screen sharing.\n\n\
 GENERATED SPEC — produced from the Axum handlers and serde DTOs in `crates/mm-api` by \
 `cargo run -p mm-api --bin mm-openapi`. Do not edit by hand.\n\n\
-Coverage: client streams/recordings module and `GET /discover/search` so far; remaining modules are converted \
+Coverage: client streams/recordings module, `GET /discover/search` and the tier badge image routes so far; remaining modules are converted \
 incrementally (the hand-written `mm_api_v1.yaml` still documents the rest).\n\n\
 **Authentication:**\n\
 - Client API endpoints require a Bearer MM JWT obtained via `/auth/token`.\n\
@@ -108,6 +108,8 @@ pub fn api_doc() -> utoipa::openapi::OpenApi {
         .nest("/_mm/client/v1", crate::client::openapi_fragment())
         // Discovery: `GET /discover/search` so far — mounted at /_mm/client/v1 too.
         .nest("/_mm/client/v1", crate::discovery::openapi_fragment())
+        // Tier badge image upload and serve — mounted at /_mm/client/v1 too.
+        .nest("/_mm/client/v1", crate::badge_media::openapi_fragment())
         // S1 viewer proxy (FR-346) — mounted at /_mm/fleet/v1 in `client_router`.
         .nest("/_mm/fleet/v1", crate::switch_proxy::openapi_fragment())
 }
@@ -167,6 +169,29 @@ mod tests {
         assert!(components.schemas.contains_key("CreditNotice"));
         // Security schemes ported from the hand-written header.
         assert!(components.security_schemes.contains_key("mm_jwt"));
+    }
+
+    #[test]
+    fn badge_image_routes_are_in_the_spec() {
+        let doc = api_doc();
+        let p = &doc.paths.paths;
+        assert!(
+            p.get("/_mm/client/v1/creator/tiers/{tier_id}/badge")
+                .is_some_and(|i| i.post.is_some()),
+            "upload route missing; the dashboard posts to this exact path"
+        );
+        assert!(
+            p.get("/_mm/client/v1/media/badges/{name}")
+                .is_some_and(|i| i.get.is_some()),
+            "serve route missing; badge_url points at this exact path"
+        );
+        assert!(
+            doc.components
+                .as_ref()
+                .unwrap()
+                .schemas
+                .contains_key("BadgeUploadResponse")
+        );
     }
 
     #[test]

@@ -8,14 +8,13 @@
 //!   - `POST /v1/account_links`         → create an onboarding link
 //!   - `GET  /v1/accounts/{id}`         → retrieve an account
 //!   - `POST /v1/checkout/sessions`     → create a checkout session and
-//!                                        schedule a signed webhook back to mm-core
-//!   - `GET|POST|DELETE /v1/subscriptions/{id}`
-//!                                      → retrieve, update (cancel_at_period_end) or
-//!                                        cancel a stateful subscription
-//!   - `POST /_mm/seed_subscription`    → adopt an existing subscription (fake-only,
-//!                                        sends no webhook)
+//!     schedule a signed webhook back to mm-core
+//!   - `GET|POST|DELETE /v1/subscriptions/{id}` → retrieve, update
+//!     (`cancel_at_period_end`) or cancel a stateful subscription
+//!   - `POST /_mm/seed_subscription` → adopt an existing subscription (fake-only,
+//!     sends no webhook)
 //!   - `POST /_mm/cancel_subscription/{id}` → simulate a cancellation webhook
-//!   - anything else                    → Stripe-shaped 404 (`resource_missing`)
+//!   - anything else → Stripe-shaped 404 (`resource_missing`)
 //!
 //! On checkout creation, the fake fires a `checkout.session.completed` event back to
 //! `MM_FAKESTRIPE_WEBHOOK_URL` after a short delay, signed with

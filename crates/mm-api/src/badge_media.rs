@@ -205,6 +205,14 @@ async fn upload_tier_badge(
     if !m.storage.exists(&key).await? {
         m.storage.put(&key, &bytes, kind.content_type()).await?;
     }
+    // The record of who stored (or re-used) an object, for a takedown.
+    tracing::info!(
+        user = %caller,
+        tier_id = %tier_id,
+        object = %name,
+        bytes = bytes.len(),
+        "badge image stored"
+    );
 
     // Always this server's own URL, never `MediaStorage::public_url`: the apps refuse a badge
     // image from any other host, a CDN's included.

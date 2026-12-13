@@ -236,13 +236,26 @@ All configuration uses environment variables with the `MM_` prefix. Secrets supp
 | Variable | Default | Required | Description |
 |---|---|---|---|
 | `MM_STORAGE_BACKEND` | `local` | No | Storage backend: `local` or `s3` |
-| `MM_STORAGE_LOCAL_PATH` | `./data/media` | No | Local filesystem path (when backend=local) |
+| `MM_STORAGE_LOCAL_PATH` | `./data/media` | No | Local filesystem path (when backend=local). Tier badge images live here, so it must persist; the compose template pins it to `/data/media` on the `mm-data` volume |
 | `MM_STORAGE_S3_ENDPOINT` | (none) | If s3 | S3-compatible endpoint URL (e.g., `https://<account>.r2.cloudflarestorage.com`, or `http://localhost:9000` for the dev store) |
 | `MM_STORAGE_S3_BUCKET` | (none) | If s3 | S3 bucket name |
 | `MM_STORAGE_S3_REGION` | `us-east-1` | No | AWS region |
 | `MM_STORAGE_S3_ACCESS_KEY` | (none) | If s3 | S3 access key. Supports `_FROM_FILE`. |
 | `MM_STORAGE_S3_SECRET_KEY` | (none) | If s3 | S3 secret key. Supports `_FROM_FILE`. |
 | `MM_STORAGE_S3_PATH_STYLE` | `false` | No | Use path-style addressing (required for most self-hosted stores — SeaweedFS, MinIO, Garage) |
+
+Tier badge images are stored under `badges/` in this storage and served by mm-core at
+`{server.public_url}/_mm/client/v1/media/badges/<name>`. A tier stores that absolute URL, so
+after a `server.public_url` change creators must re-upload their badges.
+
+With the `s3` backend, the access key also needs `s3:ListBucket` on the bucket. Without it, S3
+answers 403 instead of 404 for a missing key, and every badge upload fails with 500.
+
+**Taking a badge image down.** Delete `badges/<name>` from `MM_STORAGE_LOCAL_PATH` (or from the
+S3 bucket); mm-core then answers 404 for it. mm-core logs every upload at `info` as
+`badge image stored`, with the uploader's user id, the tier id, the object name and its size,
+so the log names who uploaded an image. Clients may keep a cached copy: the image is served
+as immutable.
 
 ### CDN
 

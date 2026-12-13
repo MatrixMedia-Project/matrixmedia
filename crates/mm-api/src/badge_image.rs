@@ -121,8 +121,30 @@ fn gif_size(b: &[u8]) -> Option<(u32, u32)> {
     let mut i = 13 + colour_table_len(*b.get(10)?);
     loop {
         match *b.get(i)? {
-            // Extension: a label byte, then data sub-blocks.
-            0x21 => i = skip_sub_blocks(b, i + 2)?,
+            // Extension: a label byte, then data sub-blocks. Decoders read two kinds by a
+            // fixed layout whatever their length bytes say (Skia, Firefox), so those must
+            // carry exactly that layout or the two walks would see different blocks.
+            0x21 => {
+                i = match *b.get(i + 1)? {
+                    // Graphic control: one 4-byte block, then the terminator.
+                    0xF9 => {
+                        if *b.get(i + 2)? != 4 || *b.get(i + 7)? != 0 {
+                            return None;
+                        }
+                        i + 8
+                    }
+                    // Looping application extensions: data sub-blocks of at least 3 bytes.
+                    // Other ids (XMP's magic trailer walks as 1- and 2-byte blocks) are
+                    // read generically.
+                    0xFF if b
+                        .get(i + 2..i + 14)
+                        .is_some_and(|id| id == b"\x0BNETSCAPE2.0" || id == b"\x0BANIMEXTS1.0") =>
+                    {
+                        skip_sub_blocks(b, i + 14, 3)?
+                    }
+                    _ => skip_sub_blocks(b, i + 2, 1)?,
+                }
+            }
             // Image descriptor: left, top, width, height, flags.
             0x2C => {
                 let (left, top) = (le16(b, i + 1)?, le16(b, i + 3)?);
@@ -133,7 +155,7 @@ fn gif_size(b: &[u8]) -> Option<(u32, u32)> {
                 i += 10 + colour_table_len(*b.get(i + 9)?);
                 // The LZW minimum code size, then the image data sub-blocks.
                 b.get(i)?;
-                i = skip_sub_blocks(b, i + 1)?;
+                i = skip_sub_blocks(b, i + 1, 1)?;
             }
             0x3B => return Some((w, h)),
             _ => return None,
@@ -151,12 +173,16 @@ fn colour_table_len(flags: u8) -> usize {
 }
 
 /// The offset just past the zero-length block that ends the sub-blocks starting at `i`.
-fn skip_sub_blocks(b: &[u8], mut i: usize) -> Option<usize> {
+/// `None` if a data sub-block is shorter than `shortest` bytes.
+fn skip_sub_blocks(b: &[u8], mut i: usize, shortest: usize) -> Option<usize> {
     loop {
         let len = usize::from(*b.get(i)?);
         i += 1 + len;
         if len == 0 {
             return Some(i);
+        }
+        if len < shortest {
+            return None;
         }
     }
 }
@@ -503,6 +529,8 @@ mod tests {
         for (what, frame) in [
             ("pushed off the right edge", gif_frame(40, 0, 32, 32)),
             ("pushed off the bottom edge", gif_frame(0, 40, 32, 32)),
+            ("one pixel past the right edge", gif_frame(33, 0, 32, 32)),
+            ("one pixel past the bottom edge", gif_frame(0, 33, 32, 32)),
             ("0 wide", gif_frame(0, 0, 0, 32)),
             ("0 high", gif_frame(0, 0, 32, 0)),
         ] {
@@ -549,7 +577,7 @@ mod tests {
         );
     }
     #[test]
-    fn a_huffman_table_is_not_read_as_the_frame_header() {
+    fn dht_jpg_and_dac_segments_are_not_read_as_the_frame_header() {
         /// A DHT segment whose first four code counts are `first`, with as many symbols
         /// as the counts add up to. Read as a frame header, those counts would be the
         /// height and width.
@@ -585,6 +613,114 @@ mod tests {
             classify_badge_image(&jpeg_after(&dht([0, 16, 0, 16]), 16, 16)),
             Ok(BadgeImageKind::Jpeg)
         );
+
+        /// A `marker` segment whose payload, read as a frame header, says `w`x`h`.
+        fn posing_as_frame(marker: u8, w: u16, h: u16) -> Vec<u8> {
+            let mut v = vec![0xFF, marker, 0x00, 0x08, 0x08];
+            v.extend_from_slice(&h.to_be_bytes());
+            v.extend_from_slice(&w.to_be_bytes());
+            v.push(0x00);
+            v
+        }
+        // JPG (reserved) and DAC (arithmetic coding conditioning) sit in the frame-header
+        // range too. Read as 16x16, either would let the real 1000x1000 frame through.
+        for marker in [0xC8, 0xCC] {
+            assert_eq!(
+                classify_badge_image(&jpeg_after(&posing_as_frame(marker, 16, 16), 1000, 1000)),
+                Err(BadgeImageError::DimensionsTooLarge),
+                "{marker:#X}"
+            );
+            assert_eq!(
+                classify_badge_image(&jpeg_after(&posing_as_frame(marker, 16, 16), 16, 16)),
+                Ok(BadgeImageKind::Jpeg),
+                "{marker:#X}"
+            );
+        }
+    }
+    #[test]
+    fn gif_extensions_are_read_the_way_decoders_read_them() {
+        // A 1x1 screen with no colour table, then `blocks`, then the trailer.
+        fn gif_1x1(blocks: &[u8]) -> Vec<u8> {
+            let mut v = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
+            v.extend_from_slice(blocks);
+            v.push(0x3B);
+            v
+        }
+        let big = gif_frame(0, 0, 65_535, 65_535);
+
+        // The reported file: a graphic control block of length 1. Decoders read 4 bytes
+        // whatever the length says, then find a 65535x65535 frame; a generic sub-block walk
+        // sees one frameless 1x1 screen.
+        let poc: [u8; 37] = [
+            0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x21,
+            0xF9, 0x01, 0x00, 0x11, 0x00, 0x00, 0x00, 0x2C, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF,
+            0xFF, 0xFF, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3B,
+        ];
+        assert_eq!(
+            classify_badge_image(&poc),
+            Err(BadgeImageError::Unsupported)
+        );
+
+        // A graphic control block of length 0: decoders read 4 bytes (`21 FE 11 00`), take
+        // the next `00` as its end, and find the frame; the generic walk sees a comment.
+        let mut gce_0 = vec![
+            0x21,
+            0xF9,
+            0x00,
+            0x21,
+            0xFE,
+            (2 + big.len()) as u8,
+            0x00,
+            0x00,
+        ];
+        gce_0.extend_from_slice(&big);
+        gce_0.push(0x00);
+        assert_eq!(
+            classify_badge_image(&gif_1x1(&gce_0)),
+            Err(BadgeImageError::Unsupported)
+        );
+
+        // Looping extensions: decoders read each data sub-block as at least 3 bytes, so a
+        // 1- or 2-byte one swallows the generic walk's next length byte.
+        for id in [b"NETSCAPE2.0", b"ANIMEXTS1.0"] {
+            for n in [1u8, 2] {
+                let pad = usize::from(3 - n);
+                let mut ext = vec![0x21, 0xFF, 0x0B];
+                ext.extend_from_slice(id);
+                ext.push(n);
+                ext.resize(ext.len() + usize::from(n), 0xAA);
+                ext.push((pad + big.len()) as u8);
+                ext.resize(ext.len() + pad, 0x00);
+                ext.extend_from_slice(&big);
+                ext.push(0x00);
+                assert_eq!(
+                    classify_badge_image(&gif_1x1(&ext)),
+                    Err(BadgeImageError::Unsupported),
+                    "{} with a {n}-byte sub-block",
+                    String::from_utf8_lossy(id)
+                );
+            }
+        }
+
+        // What encoders write is still accepted: a loop extension (03 01 count 00) before
+        // a frame, and an XMP packet whose magic trailer walks as 2-, 1- and 254-byte
+        // sub-blocks (other application ids keep the generic walk).
+        let mut looping = gif(16, 16);
+        let mut ext = vec![0x21, 0xFF, 0x0B];
+        ext.extend_from_slice(b"NETSCAPE2.0");
+        ext.extend_from_slice(&[0x03, 0x01, 0x00, 0x00, 0x00]);
+        looping.splice(19..19, ext);
+        assert_eq!(classify_badge_image(&looping), Ok(BadgeImageKind::Gif));
+
+        let mut xmp = gif(16, 16);
+        let mut ext = vec![0x21, 0xFF, 0x0B];
+        ext.extend_from_slice(b"XMP DataXMP");
+        ext.extend_from_slice(&[0x02, b'<', b'x']);
+        ext.push(0x01);
+        ext.extend((0..=255u8).rev());
+        ext.push(0x00);
+        xmp.splice(19..19, ext);
+        assert_eq!(classify_badge_image(&xmp), Ok(BadgeImageKind::Gif));
     }
     #[test]
     fn size_is_checked_first_and_capped_at_256_kib() {

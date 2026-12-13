@@ -121,6 +121,25 @@ async fn seed_adopts_a_cancelled_row() {
 }
 
 #[tokio::test]
+async fn wrong_method_on_a_known_path_is_a_stripe_error() {
+    let fake = common::spawn_fake(&[]).await;
+    // Decoding through async-stripe only yields `StripeError::Stripe` when the
+    // body is a Stripe error object; an empty 405 would be a JSON decode error.
+    let err = fake
+        .client
+        .get::<serde_json::Value>("/checkout/sessions")
+        .await
+        .unwrap_err();
+    match err {
+        stripe::StripeError::Stripe(e) => {
+            assert_eq!(e.http_status, 404);
+            assert_eq!(e.code, None);
+        }
+        other => panic!("expected a Stripe API error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn unknown_subscription_is_resource_missing() {
     let fake = common::spawn_fake(&[]).await;
     let err = stripe::Subscription::retrieve(&fake.client, &"sub_nope".parse().unwrap(), &[])
@@ -246,6 +265,10 @@ fn updated_sub(ev: &stripe::Event) -> &stripe::Subscription {
     s
 }
 
+#[allow(
+    clippy::field_reassign_with_default,
+    reason = "mirrors mm-core's construction of the request params on purpose"
+)]
 #[tokio::test]
 async fn update_paths_mm_core_uses() {
     let rx = common::webhook_receiver().await;
@@ -312,6 +335,10 @@ async fn update_paths_mm_core_uses() {
     );
 }
 
+#[allow(
+    clippy::field_reassign_with_default,
+    reason = "mirrors mm-core's construction of the request params on purpose"
+)]
 #[tokio::test]
 async fn update_rejects_what_the_fake_does_not_implement() {
     let rx = common::webhook_receiver().await;

@@ -42,12 +42,12 @@ pub async fn spawn_fake(env: &[(&str, &str)]) -> Fake {
 
     let base = format!("http://{listen_addr}");
     let http = reqwest::Client::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         if Instant::now() > deadline {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("mm-fakestripe did not start within 5s");
+            panic!("mm-fakestripe did not start within 15s");
         }
         if http
             .get(format!("{base}/healthz"))

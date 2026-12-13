@@ -13,12 +13,20 @@
 //!     (`cancel_at_period_end`) or cancel a stateful subscription
 //!   - `POST /_mm/seed_subscription` → adopt an existing subscription (fake-only,
 //!     sends no webhook)
-//!   - `POST /_mm/cancel_subscription/{id}` → simulate a cancellation webhook
-//!   - anything else → Stripe-shaped 404 (`resource_missing`)
+//!   - `POST /_mm/cancel_subscription/{sub_id}` → cancel a stored subscription
+//!     (an already-canceled one is left as is) and send `customer.subscription.deleted`;
+//!     an id the store does not know gets a synthetic deleted event instead
+//!   - anything else → Stripe-shaped 404 with no `code` (`Unrecognized request URL`);
+//!     a wrong method on a known path gets the same body. Only an unknown
+//!     subscription id gets `resource_missing`
 //!
-//! On checkout creation, the fake fires a `checkout.session.completed` event back to
+//! On checkout creation, the fake fires `checkout.session.completed` back to
 //! `MM_FAKESTRIPE_WEBHOOK_URL` after a short delay, signed with
 //! `MM_FAKESTRIPE_WEBHOOK_SECRET` using the standard Stripe HMAC-SHA256 format.
+//! A subscription-mode checkout also stores the subscription and then sends, in
+//! order, `customer.subscription.created`, `invoice.paid` and
+//! `customer.subscription.updated`. An update sends `customer.subscription.updated`,
+//! a cancel `customer.subscription.deleted`.
 //!
 //! On account creation, the fake fires an `account.updated` event (with
 //! `charges_enabled=true`) so creator onboarding flips to `complete`.
@@ -32,13 +40,14 @@
 //!                                   ended, default 60000
 //!   MM_FAKESTRIPE_STATE_FILE        optional path; subscriptions persist there and
 //!                                   survive restarts. A corrupt or unwritable file
-//!                                   stops startup. Unset = memory-only.
+//!                                   stops startup. Unset or empty = memory-only.
 //!
 //! Renewal: every interval the sweeper renews an `active`/`past_due` subscription
 //! whose period ended (cancelling it instead if `cancel_at_period_end`); seeded
 //! subscriptions whose period had already lapsed are adopted frozen (`renew = false`).
 //!
-//! All fake IDs are `acct_fakeXXX`, `cs_fakeXXX`, `pi_fakeXXX`, `evt_fakeXXX`.
+//! All fake IDs are `acct_fakeXXX`, `cs_fakeXXX`, `pi_fakeXXX`, `evt_fakeXXX`,
+//! `sub_fakeXXX`, `si_fakeXXX`, `in_fakeXXX`, `cus_fakeXXX`.
 
 mod errors;
 mod renewal;
@@ -72,7 +81,9 @@ struct AppState {
     store: std::sync::Mutex<store::Store>,
     /// Held across "read the row, send its subscription webhook, commit" so a
     /// delayed update event and a renewal cannot interleave and leave mm-core
-    /// with a different period than the fake. Never held with `store`.
+    /// with a different period than the fake. `store` (a std mutex) is never
+    /// held while acquiring this lock, nor across an await; the sweeper does
+    /// take `store` while holding `webhook_order`.
     webhook_order: tokio::sync::Mutex<()>,
 }
 
@@ -173,6 +184,9 @@ async fn main() {
         .route("/.well-known/lnurlp/{name}", get(fake_lnurl_metadata))
         .route("/_mm/fakeln/cb/{name}", get(fake_lnurl_callback))
         .fallback(errors::unrecognized_url)
+        // axum 0.8's `fallback` does not cover a known path hit with the wrong
+        // method (it would be an empty 405).
+        .method_not_allowed_fallback(errors::unrecognized_url)
         .with_state(state.clone());
 
     let listener = tokio::net::TcpListener::bind(&listen)
@@ -455,6 +469,10 @@ async fn create_checkout_session(
 
 /// The subscription a subscription-mode checkout creates. Fails with the 400
 /// Stripe gives when the price is missing.
+#[allow(
+    clippy::result_large_err,
+    reason = "the error is axum's `Response`, built and returned once per request"
+)]
 fn checkout_subscription(
     sub_id: &str,
     params: &HashMap<String, String>,
@@ -487,13 +505,16 @@ fn checkout_subscription(
 }
 
 // ---------------------------------------------------------------------------
-// POST /v1/_mm/cancel_subscription/{sub_id}
+// POST /_mm/cancel_subscription/{sub_id}
 // ---------------------------------------------------------------------------
 //
 // This is NOT a real Stripe endpoint — it's an admin hook the test harness
 // uses to trigger a `customer.subscription.deleted` webhook without touching
-// mm-core's cancel endpoint. Useful for testing the webhook-driven cancel
-// path end-to-end.
+// mm-core's cancel endpoint. A stored subscription is canceled in the store
+// and announced with its stored shape; if it is already canceled the event is
+// still sent, with no state change. An id the store does not know gets a
+// synthetic deleted event. Useful for testing the webhook-driven cancel path
+// end-to-end.
 
 async fn simulate_subscription_cancelled(
     State(state): State<Arc<AppState>>,
@@ -593,14 +614,21 @@ where
         let event_type = event.get("type").and_then(|v| v.as_str()).unwrap_or("?");
         error!(error = %e, event_type, "failed to send webhook");
         if i == 0 {
+            // Checkout-session and invoice events carry the id under
+            // `subscription`; a subscription object carries it as `id`.
             let sub_id = event
                 .pointer("/data/object/subscription")
+                .or_else(|| event.pointer("/data/object/id"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("?");
-            error!(
-                sub_id,
-                "first webhook not delivered; skipping the rest of the sequence"
-            );
+            if events.len() > 1 {
+                error!(
+                    sub_id,
+                    "first webhook not delivered; skipping the rest of the sequence"
+                );
+            } else {
+                error!(sub_id, "webhook not delivered");
+            }
             return;
         }
     }

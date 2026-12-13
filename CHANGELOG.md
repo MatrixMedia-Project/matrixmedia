@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Tier badge images, uploaded to and served by mm-core.** A creator uploads
+  a tier's badge with `POST /_mm/client/v1/creator/tiers/{tier_id}/badge` (one
+  multipart field `file`: PNG, JPEG, WebP or GIF, judged by its bytes and never
+  SVG; at most 256 KiB and 512×512 pixels; 30 uploads per creator per hour), and
+  the tier's `badge_url` becomes mm-core's own URL for it.
+  `GET /_mm/client/v1/media/badges/{name}` serves the image without auth, as
+  immutable. The upload needs subscriptions on and an https `server.public_url`
+  (501 otherwise); the dashboard's My Tiers page offers it. Each upload logs
+  `badge image stored` with the uploader's user id. The compose template pins
+  `MM_STORAGE_LOCAL_PATH` to `/data/media` on the `mm-data` volume, where the
+  images must persist.
 - **Labelled scoped creator keys (V080) and plugin capabilities.** Besides the
   single primary stream key, a creator can mint up to 25 active labelled keys
   (`GET/POST /creator/me/keys`, `POST /creator/me/keys/{id}/rotate`,
@@ -72,6 +83,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   required request field fails the build.
 
 ### Changed
+- **Tier `badge_url` writes are checked.** `POST /creator/tiers` and
+  `PUT /creator/tiers/{tier_id}` answer 400 `MM_INVALID_REQUEST` for a
+  `badge_url` that is neither `""` (clears the badge) nor a URL starting with a
+  lowercase `https://` of at most 2048 characters. On mm-core's own host (the
+  host of `server.public_url`, any port) only an uploaded badge image's URL is
+  accepted, with no query or fragment: the apps load a badge from any path on
+  that host, Synapse's media included. Rows written before are not re-checked.
+- The chat badge cache TTL drops from 60 s to 30 s, so a new subscription or
+  badge shows within 30 s, and the cache holds at most 2048 entries.
 - **The platform fee now defaults to 0: creators keep everything.**
   `monetization.platform_fee_pct` (`MM_MONETIZATION_PLATFORM_FEE_PCT`, Helm
   `platformFeePct`) stays available for operators who want to charge a fee

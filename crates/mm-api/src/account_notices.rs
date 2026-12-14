@@ -146,10 +146,12 @@ pub fn disconnect_notice(
 pub struct SubscriberNotifier {
     /// Delivers one message to one user; startup uses the bot's [`BotNotifier`].
     pub sender: std::sync::Arc<dyn CreditNotifier>,
-    /// How long one webhook delivery keeps STARTING messages. It stays well under the
-    /// webhook's processing timeout, so that timeout never cancels a message in flight
-    /// (one the homeserver may already have taken, which the retry would send again);
-    /// what is left is sent by Stripe's redelivery.
+    /// How long one webhook delivery spends on messages: none is started after it, and
+    /// one still unanswered at its end is cut off and left for the retry. It stays well
+    /// under the webhook's processing timeout, so that timeout never cancels the
+    /// delivery's work; what is left is sent by Stripe's redelivery. A message cut off
+    /// after the homeserver took it is sent again by the retry: the bot's send has no
+    /// transaction id of the caller's to make that idempotent.
     pub send_budget: std::time::Duration,
 }
 

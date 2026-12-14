@@ -3033,7 +3033,8 @@ async fn deauthorized_notices_stop_starting_at_the_send_budget() {
         delay: std::time::Duration::from_millis(300),
         sent: std::sync::Mutex::new(Vec::new()),
     });
-    // Two messages fit in the budget; the third is not started.
+    // One message fits in the budget; the next is cut off at its end, and the
+    // rest are not started.
     let notices = SubscriberNotifier {
         sender: slow.clone(),
         send_budget: std::time::Duration::from_millis(500),
@@ -3104,6 +3105,98 @@ async fn deauthorized_notices_stop_starting_at_the_send_budget() {
     assert_eq!(sent, expected, "each subscriber exactly once");
     assert_eq!(marked().await, rows.len());
     assert_eq!(log_rows(&s.pool, &event).await, 1);
+    cleanup(&s.pool, &f, &[&event]).await;
+}
+
+/// Never answers for `hang` while it is set, like a homeserver that hangs;
+/// every other message is accepted at once.
+#[derive(Default)]
+struct HangingNotifier {
+    hang: std::sync::Mutex<Option<String>>,
+    sent: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl CreditNotifier for HangingNotifier {
+    async fn send(&self, user_id: &str, _text: &str) -> Result<(), String> {
+        if self.hang.lock().unwrap().as_deref() == Some(user_id) {
+            tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+        }
+        self.sent.lock().unwrap().push(user_id.to_string());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_hung_disconnect_notice_is_cut_off_at_the_send_budget() {
+    let _file = file_lock().lock().await;
+    let hanging = Arc::new(HangingNotifier::default());
+    let notices = SubscriberNotifier {
+        sender: hanging.clone(),
+        send_budget: std::time::Duration::from_secs(1),
+    };
+    let Some(s) = start_with(None, Some(notices)).await else {
+        return;
+    };
+    let f = fixture("cdeauthhang");
+    let acct = direct_creator(&s, &f).await;
+    let tier = tier_at(&s.pool, &f, 1, "Gold").await;
+    let (sub_a, sub_b) = (format!("{}_a", f.subscriber), format!("{}_b", f.subscriber));
+    let end = "2027-01-15T00:00:00Z";
+    let a = sub_row(
+        &s.pool,
+        &f,
+        &sub_a,
+        tier,
+        "active",
+        &new_id("sub"),
+        Some(&acct),
+        end,
+    )
+    .await;
+    let b = sub_row(
+        &s.pool,
+        &f,
+        &sub_b,
+        tier,
+        "active",
+        &new_id("sub"),
+        Some(&acct),
+        end,
+    )
+    .await;
+    *hanging.hang.lock().unwrap() = Some(sub_a.clone());
+    let event = new_id("evt_deauth_hang");
+    let deliver = || {
+        send_connect_event(
+            &s,
+            &acct,
+            &event,
+            "account.application.deauthorized",
+            application_object(),
+        )
+    };
+
+    let started = std::time::Instant::now();
+    assert_eq!(deliver().await, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "the hung send held the delivery for {:?}",
+        started.elapsed()
+    );
+    assert!(!notice_sent(&s.pool, a).await, "left for the retry");
+    assert!(
+        !notice_sent(&s.pool, b).await,
+        "not started past the budget"
+    );
+
+    // The homeserver answers again: the redelivery sends both, once each.
+    *hanging.hang.lock().unwrap() = None;
+    assert_eq!(deliver().await, StatusCode::OK);
+    let mut sent = hanging.sent.lock().unwrap().clone();
+    sent.sort();
+    assert_eq!(sent, vec![sub_a, sub_b]);
+    assert!(notice_sent(&s.pool, a).await && notice_sent(&s.pool, b).await);
     cleanup(&s.pool, &f, &[&event]).await;
 }
 

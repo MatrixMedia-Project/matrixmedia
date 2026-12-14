@@ -1302,10 +1302,10 @@ const WEBHOOK_SLOTS: usize = 4;
 const WEBHOOK_PERMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Processing that takes longer rolls the claim back and answers 503.
 const WEBHOOK_PROCESSING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-/// How long one delivery of `account.application.deauthorized` keeps starting
-/// disconnect notices ([`crate::account_notices::SubscriberNotifier::send_budget`]).
-/// The rest of the processing timeout is left for the message in flight and
-/// its mark.
+/// How long one delivery of `account.application.deauthorized` spends on
+/// disconnect notices ([`crate::account_notices::SubscriberNotifier::send_budget`]):
+/// none is started after it, and one still unanswered at its end is cut off.
+/// The rest of the processing timeout is left for the marks.
 pub(crate) const DISCONNECT_NOTICE_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
 const _: () =
     assert!(DISCONNECT_NOTICE_BUDGET.as_secs() + 5 <= WEBHOOK_PROCESSING_TIMEOUT.as_secs());
@@ -2713,9 +2713,10 @@ struct DisconnectNoticeRow {
 /// [`handle_account_deauthorized`]).
 ///
 /// Every row it could not settle is left unmarked and makes the event fail
-/// with an error Stripe retries: a notice the bot could not send, a row
-/// another writer holds right now, and the rows not started before the
-/// notifier's `send_budget` ran out.
+/// with an error Stripe retries: a notice the bot could not send (or that had
+/// no answer by the end of the notifier's `send_budget`, where it is cut
+/// off), a row another writer holds right now, and the rows not started
+/// before the budget ran out.
 async fn notify_disconnected_subscribers(
     state: &SharedState,
     pool: &PgPool,
@@ -2808,7 +2809,17 @@ async fn notify_disconnected_subscribers(
                 &row.creator_user_id,
                 row.current_period_end,
             );
-            if let Err(e) = notifier.sender.send(&row.subscriber_user_id, &text).await {
+            // Never past the budget: a send the homeserver does not answer is
+            // cut off here and retried with the event, rather than cancelled
+            // by the webhook's processing timeout along with the rest.
+            let left = notifier.send_budget.saturating_sub(started.elapsed());
+            let sent =
+                tokio::time::timeout(left, notifier.sender.send(&row.subscriber_user_id, &text))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err("no answer before the notice budget ran out".to_string())
+                    });
+            if let Err(e) = sent {
                 tracing::warn!(
                     subscription_id = %row.id,
                     error = %e,

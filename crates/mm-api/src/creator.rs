@@ -156,7 +156,7 @@ async fn get_my_status(
     }))
 }
 
-/// Demo-mode helper: create a Stripe Express Connect account against
+/// Demo-mode helper: create a Stripe Connect account (the server mode's type) against
 /// whatever `MM_STRIPE_API_BASE` points at (on the demo server this is
 /// `mm-fakestripe`), then upsert it onto the user's `mm_creator_profiles`
 /// row with `onboarding_complete = true`. Returns the new account id.
@@ -173,8 +173,14 @@ async fn ensure_demo_stripe_account(
         .as_ref()
         .ok_or_else(|| MMError::api(ErrorCode::MonetizationDisabled, "Stripe client not configured"))?;
 
+    let mode = crate::stripe_accounts::server_charge_mode(state);
+    if mode == mm_payment::provider::ChargeMode::Destination {
+        crate::stripe_accounts::warn_destination_mode();
+    }
     let mut params = stripe::CreateAccount::new();
-    params.type_ = Some(stripe::AccountType::Express);
+    params.type_ = Some(mm_payment::stripe::connect::stripe_account_type(
+        mm_payment::provider::ConnectAccountType::for_mode(mode),
+    ));
     params.metadata = Some(std::collections::HashMap::from([
         ("mm_user_id".to_string(), user_id.to_string()),
         ("mm_demo_mode".to_string(), "true".to_string()),
@@ -192,16 +198,19 @@ async fn ensure_demo_stripe_account(
     // column's own default.
     sqlx::query(
         "INSERT INTO mm_creator_profiles
-            (user_id, display_name, stripe_account_id, onboarding_complete, platform_fee_pct)
-         VALUES ($1, $1, $2, true, $3)
+            (user_id, display_name, stripe_account_id, stripe_connect_mode,
+             onboarding_complete, platform_fee_pct)
+         VALUES ($1, $1, $2, $4, true, $3)
          ON CONFLICT (user_id) DO UPDATE
             SET stripe_account_id = EXCLUDED.stripe_account_id,
+                stripe_connect_mode = EXCLUDED.stripe_connect_mode,
                 onboarding_complete = true,
                 updated_at = now()",
     )
     .bind(user_id)
     .bind(&account_id)
     .bind(state.config().monetization.platform_fee_pct)
+    .bind(mode.as_str())
     .execute(pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;

@@ -64,7 +64,7 @@ impl PaymentProvider for MockProvider {
         req: OnboardingRequest,
     ) -> Result<OnboardingResponse, PaymentError> {
         Ok(OnboardingResponse {
-            account_id: self.next_id(),
+            account_id: req.existing_account_id.clone().unwrap_or_else(|| self.next_id()),
             onboarding_url: format!("https://mock.example.com/onboard?user={}", req.user_id),
         })
     }
@@ -120,6 +120,8 @@ mod tests {
                 user_id: "@alice:example.com".into(),
                 return_url: "http://localhost".into(),
                 refresh_url: "http://localhost".into(),
+                account_type: crate::provider::ConnectAccountType::Standard,
+                existing_account_id: None,
             })
             .await
             .unwrap();

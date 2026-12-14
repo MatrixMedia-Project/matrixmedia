@@ -192,6 +192,8 @@ mod tests {
             user_id: "@alice:example.com".into(),
             return_url: "http://localhost".into(),
             refresh_url: "http://localhost".into(),
+            account_type: crate::provider::ConnectAccountType::Standard,
+            existing_account_id: None,
         }).await.unwrap();
         assert!(resp.account_id.starts_with("ln_"));
         assert!(resp.onboarding_url.is_empty());

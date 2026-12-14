@@ -19,7 +19,9 @@ pub struct CreatorPaymentAccount {
     /// The connected account sales go to now (`None` before onboarding).
     pub account_id: Option<String>,
     /// How `account_id` was connected. A NULL stored mode on a connected
-    /// account is a pre-direct account, so it reads as `Destination`.
+    /// account is a pre-direct account, so it reads as `Destination`; a
+    /// profile with no account at all reads as `Destination` too. Code that
+    /// creates a NEW account must use [`server_charge_mode`], never this field.
     pub mode: ChargeMode,
     /// An account being connected to replace the current one, not yet active.
     pub pending_account_id: Option<String>,
@@ -77,7 +79,7 @@ pub async fn creator_by_account(
     let row = sqlx::query(&format!(
         "SELECT {COLUMNS} FROM mm_creator_profiles
           WHERE stripe_account_id = $1 OR stripe_account_pending_id = $1
-          ORDER BY (stripe_account_id = $1) DESC
+          ORDER BY COALESCE(stripe_account_id = $1, false) DESC
           LIMIT 1"
     ))
     .bind(account_id)
@@ -118,4 +120,61 @@ pub fn server_charge_mode(state: &AppState) -> ChargeMode {
         tracing::warn!(value = raw, "unknown stripe_connect_mode; using direct");
         ChargeMode::Direct
     })
+}
+
+/// Log that an account is being created in destination mode. Called on every
+/// onboarding that creates one (the startup log alone is easy to miss).
+pub fn warn_destination_mode() {
+    tracing::warn!(
+        "Stripe destination mode: creators' money passes through this operator's Stripe account"
+    );
+}
+
+/// Make `account_id` the creator's current account: store its mode, clear a
+/// deauthorization, and reset `onboarding_complete` (a new account cannot take
+/// charges until Stripe says so).
+pub async fn set_current_account(
+    pool: &PgPool,
+    user_id: &str,
+    account_id: &str,
+    mode: ChargeMode,
+) -> Result<(), MMError> {
+    sqlx::query(
+        "UPDATE mm_creator_profiles
+            SET stripe_account_id = $2, stripe_connect_mode = $3,
+                stripe_deauthorized_at = NULL, onboarding_complete = false,
+                updated_at = now()
+          WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .bind(account_id)
+    .bind(mode.as_str())
+    .execute(pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
+    Ok(())
+}
+
+/// Store `account_id` as the account being connected in place of the current
+/// one. The current account keeps taking money until the pending one is
+/// promoted (see `monetization::handle_account_updated`).
+pub async fn set_pending_account(
+    pool: &PgPool,
+    user_id: &str,
+    account_id: &str,
+    mode: ChargeMode,
+) -> Result<(), MMError> {
+    sqlx::query(
+        "UPDATE mm_creator_profiles
+            SET stripe_account_pending_id = $2, stripe_pending_mode = $3,
+                updated_at = now()
+          WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .bind(account_id)
+    .bind(mode.as_str())
+    .execute(pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
+    Ok(())
 }

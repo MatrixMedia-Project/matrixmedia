@@ -20,13 +20,16 @@ use crate::guards::{
 use crate::middleware::{AuthUser, tier_gate};
 use crate::return_pages::{self, CheckoutKind};
 use crate::state::SharedState;
+use crate::stripe_accounts;
 use mm_core::error::{ErrorCode, MMError};
 use mm_core::permissions::TierPermissions;
 use mm_core::types::StreamId;
-use mm_db::Database;
 use mm_db::models::{Donation, DonationStatus};
 use mm_payment::donations::{calculate_fees, tier_for_amount};
-use mm_payment::provider::{CheckoutMode, CheckoutRequest, CheckoutResponse, OnboardingRequest};
+use mm_payment::provider::{
+    ChargeMode, CheckoutMode, CheckoutRequest, CheckoutResponse, ConnectAccountType,
+    OnboardingRequest,
+};
 use mm_payment::subscriptions;
 
 // ---------------------------------------------------------------------------
@@ -35,7 +38,13 @@ use mm_payment::subscriptions;
 
 #[derive(Debug, Deserialize)]
 pub struct CreatorOnboardRequest {
+    /// Used when the creator has no profile yet; falls back to their MXID.
+    #[serde(default)]
     pub display_name: String,
+    /// Connect a NEW Stripe account in place of the current one. The current
+    /// account keeps taking money until the new one can charge.
+    #[serde(default)]
+    pub reconnect: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -44,10 +53,14 @@ pub struct CreatorOnboardResponse {
     pub onboarding_url: String,
 }
 
-/// Start Stripe Connect onboarding for the authenticated user.
+/// Start (or resume) Stripe Connect onboarding for the authenticated user.
 ///
-/// Creates a Stripe Express connected account, saves the stripe_account_id to
-/// mm_creator_profiles, and returns the Stripe-hosted onboarding URL.
+/// The account type follows the server's charge mode when a new account is
+/// created (Standard in direct mode, Express in destination mode). An existing
+/// account is reused: a repeat call only issues a fresh onboarding link for it,
+/// or for the pending account of an unfinished reconnect. `reconnect` creates
+/// a new account as *pending*; `handle_account_updated` promotes it once it can
+/// charge.
 pub async fn creator_onboard(
     auth: AuthUser,
     State(state): State<SharedState>,
@@ -55,6 +68,7 @@ pub async fn creator_onboard(
 ) -> Result<Json<CreatorOnboardResponse>, ApiError> {
     require_monetization(&state)?;
     let db = db(&state);
+    let pool = pg_pool(&state)?;
     let registry = payment_registry(&state)?;
     let cfg = state.config();
 
@@ -66,71 +80,80 @@ pub async fn creator_onboard(
         .as_deref()
         .unwrap_or("https://10.0.0.105:6167");
 
-    // Check if profile already exists with a stripe account (idempotent).
-    if let Some(existing) = db.get_creator_profile(user_id).await?
-        && existing.stripe_account_id.is_some()
-    {
-        // Already onboarded or in progress -- create a fresh onboarding link.
-        let onboard_resp = registry
-            .onboard(
-                "stripe",
-                OnboardingRequest {
-                    user_id: user_id.to_string(),
-                    return_url: return_pages::onboarding_return_url(base_url),
-                    refresh_url: return_pages::onboarding_refresh_url(base_url),
-                },
-            )
-            .await
-            .map_err(|e| MMError::Stripe(e.to_string()))?;
+    let stored = stripe_accounts::creator_payment_account(pool, user_id).await?;
+    let server_mode = stripe_accounts::server_charge_mode(&state);
 
-        return Ok(Json(CreatorOnboardResponse {
-            creator_id: existing.id,
-            onboarding_url: onboard_resp.onboarding_url,
-        }));
+    // What to do (spec 6.2): link an existing account, or create one as the
+    // current or the pending account.
+    enum Plan {
+        LinkExisting(String),
+        CreateCurrent,
+        CreatePending,
     }
-
-    // Create or upsert creator profile in PG.
-    let profile = db
-        .create_creator_profile(
-            user_id,
-            &req.display_name,
-            cfg.monetization.platform_fee_pct,
-        )
-        .await?;
-
-    // Public catalogue (V070, C1): creator entry. Best-effort.
-    {
-        let pool = crate::guards::catalogue_pool(&state);
-        let entry = mm_db::models::CatalogueEntry {
-            origin_server: cfg.matrix.server_name.clone(),
-            kind: "creator".to_string(),
-            resource_id: user_id.to_string(),
-            room_id: None,
-            host_user_id: Some(user_id.to_string()),
-            title: Some(req.display_name.clone()),
-            category_slug: None,
-            tags: Vec::new(),
-            language: None,
-            content_rating: "general".to_string(),
-            min_tier_level: None,
-            status: "available".to_string(),
-            thumbnail_hint: None,
-            viewer_count: 0,
-            provenance: "local".to_string(),
-            updated_at: chrono::Utc::now(),
-        };
-        if let Err(e) = mm_db::catalog_db::upsert_entry(pool, &entry).await {
-            tracing::warn!(user_id, error = %e, "catalogue creator upsert failed");
+    let plan = match stored.as_ref().and_then(|a| a.account_id.as_ref().map(|c| (a, c))) {
+        None => Plan::CreateCurrent,
+        Some(_) if req.reconnect => Plan::CreatePending,
+        Some((acct, _)) if acct.deauthorized => Plan::CreateCurrent,
+        Some((acct, current)) => {
+            Plan::LinkExisting(acct.pending_account_id.clone().unwrap_or_else(|| current.clone()))
         }
-    }
+    };
 
-    // Create Stripe Express connected account via payment registry.
-    let base_url = cfg
-        .server
-        .public_url
-        .as_deref()
-        .unwrap_or("https://localhost:6167");
-    let registry = payment_registry(&state)?;
+    let creator_id = match &plan {
+        Plan::LinkExisting(_) | Plan::CreatePending => {
+            db.get_creator_profile(user_id)
+                .await?
+                .ok_or_else(|| MMError::Internal("creator profile vanished".to_string()))?
+                .id
+        }
+        Plan::CreateCurrent => {
+            // Create or upsert creator profile in PG.
+            let display_name = if req.display_name.is_empty() {
+                user_id
+            } else {
+                req.display_name.as_str()
+            };
+            let profile = db
+                .create_creator_profile(user_id, display_name, cfg.monetization.platform_fee_pct)
+                .await?;
+
+            // Public catalogue (V070, C1): creator entry. Best-effort.
+            let entry = mm_db::models::CatalogueEntry {
+                origin_server: cfg.matrix.server_name.clone(),
+                kind: "creator".to_string(),
+                resource_id: user_id.to_string(),
+                room_id: None,
+                host_user_id: Some(user_id.to_string()),
+                title: Some(display_name.to_string()),
+                category_slug: None,
+                tags: Vec::new(),
+                language: None,
+                content_rating: "general".to_string(),
+                min_tier_level: None,
+                status: "available".to_string(),
+                thumbnail_hint: None,
+                viewer_count: 0,
+                provenance: "local".to_string(),
+                updated_at: chrono::Utc::now(),
+            };
+            if let Err(e) =
+                mm_db::catalog_db::upsert_entry(crate::guards::catalogue_pool(&state), &entry).await
+            {
+                tracing::warn!(user_id, error = %e, "catalogue creator upsert failed");
+            }
+            profile.id
+        }
+    };
+
+    let (account_type, existing_account_id) = match &plan {
+        Plan::LinkExisting(id) => (ConnectAccountType::for_mode(server_mode), Some(id.clone())),
+        Plan::CreateCurrent | Plan::CreatePending => {
+            if server_mode == ChargeMode::Destination {
+                stripe_accounts::warn_destination_mode();
+            }
+            (ConnectAccountType::for_mode(server_mode), None)
+        }
+    };
 
     let onboard_resp = registry
         .onboard(
@@ -139,19 +162,39 @@ pub async fn creator_onboard(
                 user_id: user_id.to_string(),
                 return_url: return_pages::onboarding_return_url(base_url),
                 refresh_url: return_pages::onboarding_refresh_url(base_url),
+                account_type,
+                existing_account_id,
             },
         )
         .await
         .map_err(|e| MMError::Stripe(e.to_string()))?;
 
-    // Save stripe_account_id to the creator profile.
-    db.set_creator_stripe_account(user_id, &onboard_resp.account_id)
-        .await?;
-
-    state.metrics.creator_onboarding_total.inc();
+    match plan {
+        Plan::LinkExisting(_) => {}
+        Plan::CreateCurrent => {
+            stripe_accounts::set_current_account(
+                pool,
+                user_id,
+                &onboard_resp.account_id,
+                server_mode,
+            )
+            .await?;
+            state.metrics.creator_onboarding_total.inc();
+        }
+        Plan::CreatePending => {
+            stripe_accounts::set_pending_account(
+                pool,
+                user_id,
+                &onboard_resp.account_id,
+                server_mode,
+            )
+            .await?;
+            state.metrics.creator_onboarding_total.inc();
+        }
+    }
 
     Ok(Json(CreatorOnboardResponse {
-        creator_id: profile.id,
+        creator_id,
         onboarding_url: onboard_resp.onboarding_url,
     }))
 }
@@ -918,8 +961,6 @@ pub async fn stripe_webhook(
         );
     }
 
-    let db = db(&state);
-
     // Extract Stripe-Signature header.
     let sig = headers
         .get("Stripe-Signature")
@@ -984,7 +1025,14 @@ pub async fn stripe_webhook(
             stripe::EventType::CheckoutSessionCompleted => {
                 handle_checkout_completed(&state, &event).await
             }
-            stripe::EventType::AccountUpdated => handle_account_updated(&state, db, &event).await,
+            stripe::EventType::AccountUpdated => match &event.data.object {
+                stripe::EventObject::Account(account) => {
+                    handle_account_updated(&state, account, event.account.as_deref()).await
+                }
+                _ => Err(MMError::Internal(
+                    "Expected Account in account.updated".to_string(),
+                )),
+            },
             stripe::EventType::CustomerSubscriptionDeleted => {
                 handle_subscription_deleted(&state, &event).await
             }
@@ -1883,30 +1931,77 @@ async fn subscription_changed(state: &SharedState, row: &SubscriptionChangeRow) 
     .await;
 }
 
-/// Handle account.updated: update creator onboarding status.
-async fn handle_account_updated(
+/// Handle account.updated for a creator's connected account.
+///
+/// `event_account` is the event's `account` (the Connect endpoint's; `None` on
+/// the platform endpoint). When set it must be the account the object
+/// describes. The creator is found by current or pending account:
+/// * the current account sets `onboarding_complete` to `charges_enabled`, both
+///   ways;
+/// * a pending account that can charge replaces the current one.
+pub(crate) async fn handle_account_updated(
     state: &SharedState,
-    db: &dyn Database,
-    event: &stripe::Event,
+    account: &stripe::Account,
+    event_account: Option<&str>,
 ) -> Result<(), MMError> {
-    let account = match &event.data.object {
-        stripe::EventObject::Account(a) => a,
-        _ => {
-            return Err(MMError::Internal(
-                "Expected Account in account.updated".to_string(),
-            ));
-        }
+    let account_id = account.id.as_str();
+    if let Some(from) = event_account
+        && from != account_id
+    {
+        tracing::warn!(
+            event_account = %from,
+            row_id = %account_id,
+            "Stripe event account does not own the row"
+        );
+        return Ok(());
+    }
+    let charges_enabled = account.charges_enabled.unwrap_or(false);
+    let pool = pg_pool(state)?;
+    let Some(creator) = stripe_accounts::creator_by_account(pool, account_id).await? else {
+        return Ok(());
     };
 
-    let account_id = account.id.as_str();
-    let charges_enabled = account.charges_enabled.unwrap_or(false);
-
-    if charges_enabled {
-        db.set_creator_onboarding_complete(account_id, true).await?;
-        state.metrics.creator_onboarding_total.inc();
+    if creator.account_id.as_deref() == Some(account_id) {
+        let changed = sqlx::query(
+            "UPDATE mm_creator_profiles
+                SET onboarding_complete = $2, updated_at = now()
+              WHERE user_id = $1 AND stripe_account_id = $3
+                AND onboarding_complete IS DISTINCT FROM $2",
+        )
+        .bind(&creator.user_id)
+        .bind(charges_enabled)
+        .bind(account_id)
+        .execute(pool)
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?
+        .rows_affected();
+        if charges_enabled && changed > 0 {
+            state.metrics.creator_onboarding_total.inc();
+            tracing::info!(
+                stripe_account_id = %account_id,
+                "Creator onboarding completed (charges_enabled)"
+            );
+        }
+    } else if creator.pending_account_id.as_deref() == Some(account_id) && charges_enabled {
+        sqlx::query(
+            "UPDATE mm_creator_profiles
+                SET stripe_account_id = stripe_account_pending_id,
+                    stripe_connect_mode = stripe_pending_mode,
+                    stripe_account_pending_id = NULL,
+                    stripe_pending_mode = NULL,
+                    stripe_deauthorized_at = NULL,
+                    onboarding_complete = true,
+                    updated_at = now()
+              WHERE user_id = $1 AND stripe_account_pending_id = $2",
+        )
+        .bind(&creator.user_id)
+        .bind(account_id)
+        .execute(pool)
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?;
         tracing::info!(
             stripe_account_id = %account_id,
-            "Creator onboarding completed (charges_enabled)"
+            "Pending Stripe account promoted to current (charges_enabled)"
         );
     }
 

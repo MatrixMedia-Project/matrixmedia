@@ -568,12 +568,6 @@ class MMApiClient {
     return _request('GET', '/creator/profile');
   }
 
-  /// Check Lightning payment status.
-  Future<bool> checkLightningPayment(String paymentHash) async {
-    final data = await _request('GET', '/payments/lightning/$paymentHash');
-    return data['paid'] == true;
-  }
-
   /// Submit a Lightning payment proof — the BOLT11 preimage the donor's
   /// wallet returns when settlement completes. Server hashes it
   /// (SHA-256) and compares to the payment_hash extracted from the

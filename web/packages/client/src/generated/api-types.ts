@@ -1189,14 +1189,24 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Start Stripe Connect onboarding
-         * @description Creates a Stripe Connect Express account for the authenticated user and returns
-         *     a Stripe-hosted onboarding URL. The creator completes identity verification,
-         *     bank account setup, and tax info on Stripe. An `account.updated` webhook marks
-         *     onboarding as complete.
+         * Start or resume Stripe Connect onboarding
+         * @description Returns a Stripe-hosted onboarding URL for the authenticated user. The creator
+         *     completes identity verification, bank account setup, and tax info on Stripe. An
+         *     `account.updated` webhook marks onboarding as complete.
          *
-         *     Idempotent: if the creator already has a profile, returns the existing profile
-         *     with a fresh onboarding URL (if not yet complete).
+         *     What happens depends on the creator's stored Stripe account:
+         *
+         *     | Creator's state | Result |
+         *     |---|---|
+         *     | No account | A new account is created in the server's mode (`MM_STRIPE_CONNECT_MODE`): `direct` creates a Standard account, `destination` an Express account. |
+         *     | A connected account | A fresh onboarding link for the same account; no new account. |
+         *     | A pending replacement account (see `reconnect`) | A fresh link for the pending account. |
+         *     | A disconnected (deauthorized) account | A new account is created and becomes the current one. |
+         *     | Any account, and `reconnect: true` | A new PENDING account is created. It becomes the current account when Stripe enables its charges; until then the current account keeps working. |
+         *
+         *     `display_name` is optional: an existing profile keeps its stored name, and a new
+         *     profile without one uses the creator's Matrix user id. The response shape is the
+         *     same in every case.
          *
          *     **Rate limit:** 3 requests per hour per user.
          */
@@ -1261,7 +1271,13 @@ export interface paths {
         /**
          * Create a donation (tip)
          * @description Creates a donation to the host of the specified stream. Returns a Stripe
-         *     Checkout URL for payment. On successful payment, Stripe fires a
+         *     Checkout URL for payment, or, with `payment_provider: "lightning"`, a
+         *     BOLT11 invoice from the creator's own wallet. Lightning requires the
+         *     creator to have set a Lightning Address: there is no operator wallet to
+         *     fall back to, and a creator without one is refused with `412`. For a
+         *     Stripe tip, the Checkout Session is created on the creator's own Stripe
+         *     account when the creator connected in `direct` mode, and carries no tax.
+         *     On successful payment, Stripe fires a
          *     `checkout.session.completed` webhook which records the donation and emits
          *     a Matrix donation event for the overlay (`com.matrixmedia.donation` while
          *     the legacy contract is active, `dev.matrixmedia.donation` after; ADR-0011).
@@ -1565,8 +1581,11 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Stripe webhook handler
-         * @description Receives and processes Stripe webhook events. Signature verified using the
+         * Stripe webhook handler (the operator's own account)
+         * @description Receives and processes Stripe webhook events from the operator's own Stripe
+         *     account: destination-mode creators and objects on the platform account. Events
+         *     from creators' connected accounts arrive on `/_mm/webhooks/stripe/connect`.
+         *     Signature verified using the
          *     `stripe` crate's built-in `Webhook::construct_event`. Idempotent via
          *     `mm_webhook_log` table (dedup on `event.id`).
          *
@@ -1581,6 +1600,47 @@ export interface paths {
          *     **No MM auth required** -- verification via Stripe-Signature header.
          */
         post: operations["stripeWebhook"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/webhooks/stripe/connect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Stripe Connect webhook handler (creators' connected accounts)
+         * @description Receives Stripe Connect events from creators' connected accounts, used by
+         *     `direct`-mode creators. Signed with its own secret,
+         *     `MM_STRIPE_CONNECT_WEBHOOK_SECRET` (`monetization.connect_webhook_signing_secret`),
+         *     which is required whenever monetization uses Stripe and demo mode is off. Same
+         *     verification, de-duplication (`mm_webhook_log`) and retry behaviour as
+         *     `/_mm/webhooks/stripe`.
+         *
+         *     Create both webhook endpoints through the Stripe API with
+         *     `api_version=2023-10-16`, the version the server's Stripe library parses. On this
+         *     endpoint, set `connect=true` and register the events below.
+         *
+         *     Handled events: `checkout.session.completed`, `customer.subscription.updated`,
+         *     `customer.subscription.deleted`, `invoice.paid`, `invoice.payment_failed`,
+         *     `charge.refunded`, `charge.dispute.created`, `account.updated`,
+         *     `account.application.deauthorized`.
+         *
+         *     Every event must carry the connected account it came from; an event without one
+         *     is recorded and ignored. An event only changes data that belongs to that
+         *     account: a mismatch with the stored account is logged, recorded and answered
+         *     `200` as a permanent no-op.
+         *
+         *     **No MM auth required** -- verification via Stripe-Signature header.
+         */
+        post: operations["stripeConnectWebhook"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2214,8 +2274,13 @@ export interface components {
             events: components["schemas"]["MatrixEvent"][];
         };
         CreatorOnboardRequest: {
-            /** @description Creator display name shown to viewers. */
-            display_name: string;
+            /** @description Creator display name shown to viewers. Optional: when omitted, an existing profile keeps its stored name and a new one gets the creator's Matrix user id. */
+            display_name?: string;
+            /**
+             * @description Connect a NEW Stripe account in place of the current one. The new account is pending and becomes current when Stripe enables its charges; the current account keeps taking payments meanwhile.
+             * @default false
+             */
+            reconnect: boolean;
         };
         CreatorOnboardResponse: {
             /**
@@ -2229,6 +2294,24 @@ export interface components {
              */
             onboarding_url: string;
         };
+        /** @description The creator's Stripe connection. Present on `GET /creator/profile` once the creator has started onboarding. */
+        CreatorStripeStatus: {
+            /** @description An account is stored and has not been deauthorized. */
+            connected: boolean;
+            /**
+             * @description The account's mode while connected, else `null`.
+             * @enum {string|null}
+             */
+            mode: "direct" | "destination" | null;
+            /** @description Stripe has enabled charges on the current account. */
+            charges_enabled: boolean;
+            /** @description Stripe Tax is ready on a direct creator's account (subscriptions collect tax; tips never do). `false` for destination accounts and when Stripe's tax settings could not be read in time. */
+            tax_collection_active: boolean;
+            /** @description A replacement account is being connected. */
+            reconnect_pending: boolean;
+            /** @description The creator revoked MatrixMedia's access at Stripe. */
+            disconnected: boolean;
+        };
         CreatorProfile: {
             /** Format: uuid */
             id: string;
@@ -2236,6 +2319,12 @@ export interface components {
             display_name: string;
             /** @description Whether Stripe Connect onboarding is finished (charges_enabled). */
             onboarding_complete: boolean;
+            stripe?: components["schemas"]["CreatorStripeStatus"];
+            /**
+             * @description The mode (`MM_STRIPE_CONNECT_MODE`) a creator who connects Stripe now would get. Returned by `GET /creator/profile` only.
+             * @enum {string}
+             */
+            server_mode?: "direct" | "destination";
             /**
              * Format: double
              * @description Optional platform fee as a fraction (0.10 = 10%). Defaults to 0: creators keep everything unless the operator sets a fee.
@@ -2266,13 +2355,15 @@ export interface components {
         /**
          * @description Lightning invoice metadata returned for
          *     `payment_provider == "lightning"`. Sufficient for the client to render
-         *     a QR + poll payment status. Mirrors mm-api's `LightningInvoice` serde
+         *     a QR and pay from a wallet. The invoice is requested from the creator's
+         *     own wallet through their Lightning Address, and the server offers no
+         *     status endpoint for it. Mirrors mm-api's `LightningInvoice` serde
          *     struct (`crates/mm-api/src/monetization.rs`).
          */
         LightningInvoice: {
             /** @description BOLT11 invoice string (e.g. `lnbc500m1...`). */
             bolt11: string;
-            /** @description Payment hash (hex), used for status polling. */
+            /** @description Payment hash (hex) of the invoice. */
             payment_hash: string;
             /** @description QR code as `data:image/svg+xml;base64,...`. */
             qr_data_url?: string | null;
@@ -4610,7 +4701,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Onboarding URL created (or profile already complete). */
+            /** @description Onboarding URL created (a fresh link for an existing account, or a link for a new one). */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -4719,6 +4810,26 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["CreatorNotOnboarded"];
             404: components["responses"]["StreamNotFound"];
+            /**
+             * @description The creator cannot take this kind of payment yet: they have not
+             *     completed Stripe onboarding, or (for `payment_provider: "lightning"`)
+             *     they have not added a Lightning Address.
+             */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "error": "MM_CREATOR_NOT_ONBOARDED",
+                     *       "message": "This creator can't receive Lightning payments yet: they haven't added a Lightning Address.",
+                     *       "retry_after_ms": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             429: components["responses"]["RateLimited"];
             501: components["responses"]["MonetizationDisabled"];
         };
@@ -5160,6 +5271,54 @@ export interface operations {
         };
         responses: {
             /** @description Webhook processed (or duplicate skipped). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid signature or malformed payload. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "error": "MM_WEBHOOK_INVALID",
+                     *       "message": "Invalid Stripe webhook signature.",
+                     *       "retry_after_ms": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Temporary failure, empty body; Stripe redelivers the event. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    stripeConnectWebhook: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Stripe webhook signature header. */
+                "Stripe-Signature": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description Webhook processed (or duplicate skipped, or ignored). */
             200: {
                 headers: {
                     [name: string]: unknown;

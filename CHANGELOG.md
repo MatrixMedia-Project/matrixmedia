@@ -8,6 +8,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Direct Stripe charges: creators are the seller (default).** A creator who
+  connects Stripe now gets a Standard account of their own, and their tips and
+  subscriptions are charged on that account: Checkout Session, Customer,
+  Subscription and refunds all live there, the charge carries the creator's
+  name, the creator pays Stripe's fees and handles refunds, disputes and tax,
+  and the operator never holds the money. Subscriptions collect tax through
+  Stripe Tax when the creator has it active; tips never carry tax. The optional
+  platform fee is sent only when it is above zero. Older creators (Express
+  accounts) keep working in `destination` mode.
+  - `POST /creator/onboard`: `display_name` is optional and `reconnect: true`
+    connects a replacement account that takes over when Stripe enables its
+    charges. An existing account gets a fresh link for itself; a disconnected
+    one gets a new account.
+  - `GET /creator/profile` adds `stripe` (`connected`, `mode`,
+    `charges_enabled`, `tax_collection_active`, `reconnect_pending`,
+    `disconnected`) and `server_mode`; the admin creators list adds
+    `stripe_connect_mode`.
+  - New webhook `POST /_mm/webhooks/stripe/connect` for creators' connected
+    accounts (events: `checkout.session.completed`,
+    `customer.subscription.updated`, `customer.subscription.deleted`,
+    `invoice.paid`, `invoice.payment_failed`, `charge.refunded`,
+    `charge.dispute.created`, `account.updated`,
+    `account.application.deauthorized`). An event only changes data of its own
+    account. When a creator disconnects, each subscriber gets a message and
+    keeps access to the end of the paid period.
+  - Settings `MM_STRIPE_CONNECT_MODE` (`direct` default, or `destination`; live;
+    read only when a creator connects) and `MM_STRIPE_CONNECT_WEBHOOK_SECRET`
+    (restart; required when monetization uses Stripe and demo mode is off:
+    mm-core does not start without it).
+  - **Upgrade note:** New creators get Standard accounts and direct charges by
+    default. Add the Connect webhook endpoint
+    (`/_mm/webhooks/stripe/connect`, API version 2023-10-16) and set
+    `MM_STRIPE_CONNECT_WEBHOOK_SECRET`, or set
+    `MM_STRIPE_CONNECT_MODE=destination`. Lightning tips and paywalls now
+    require the creator's own Lightning Address.
+  - Creator and subscriber terms drafts, the API contract and the deployment
+    guide describe direct mode.
 - **Tier badge images, uploaded to and served by mm-core.** A creator uploads
   a tier's badge with `POST /_mm/client/v1/creator/tiers/{tier_id}/badge` (one
   multipart field `file`: PNG, JPEG, WebP or GIF, judged by its bytes and never
@@ -83,6 +120,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   required request field fails the build.
 
 ### Changed
+- **Creator Lightning payments go only to the creator's own Lightning Address.**
+  A Lightning tip or paywall payment for a creator with no address is refused
+  with 412 `MM_CREATOR_NOT_ONBOARDED` ("This creator can't receive Lightning
+  payments yet: they haven't added a Lightning Address."); there is no operator
+  wallet fallback. Removed: `GET /_mm/client/v1/payments/lightning/{hash}`, the
+  LNbits webhook, and the Flutter SDK's `checkLightningPayment`. mm-core no
+  longer uses LNbits for creator payments; the demo compose profile still ships
+  an LNbits container, which no tip or paywall reads.
 - **Tier `badge_url` writes are checked.** `POST /creator/tiers` and
   `PUT /creator/tiers/{tier_id}` answer 400 `MM_INVALID_REQUEST` for a
   `badge_url` that is neither `""` (clears the badge) nor a URL starting with a

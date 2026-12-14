@@ -102,7 +102,7 @@ fi
 # they are still written as the values mm-core falls back to when it cannot use the
 # stored ones: in safe mode (the break-glass MM_SETTINGS_SAFE_MODE=1, or automatic when a
 # stored value is invalid) and for a stored secret it cannot decrypt. MM_DEMO_MODE
-# keeps one .env-only job: it selects the compose demo profile (mm-fakestripe, LNbits),
+# keeps one .env-only job: it selects the compose demo profile (mm-fakestripe; LNbits too, which no longer backs tips),
 # and --demo also sets MM_ALLOW_MOCK and MM_STRIPE_API_BASE, which the dashboard cannot
 # edit and which stay .env-managed.
 if [ -f "$MM_ROOT/.env" ]; then

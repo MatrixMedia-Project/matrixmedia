@@ -1,8 +1,13 @@
-# LNbits (demo-profile Lightning)
+# LNbits (demo profile)
 
-LNbits ships in the `demo` compose profile only (`MM_DEMO_MODE=true` in `.env`):
-it backs demo-mode Lightning tips with a `FakeWallet` funding source. Real-money
-production does not run it. Image pin: `LNBITS_IMAGE` in
+LNbits ships in the `demo` compose profile only (`MM_DEMO_MODE=true` in `.env`),
+with a `FakeWallet` funding source. mm-core no longer uses LNbits for creator
+payments: Lightning tips and paywall payments are requested from the creator's
+own Lightning Address (LNURL-pay) and go wallet to wallet, and a creator without
+an address is refused. So the demo's Lightning tips do not depend on this
+container, and nothing in the tip or paywall path reads the LNbits keys. The
+container and its `monetization.lnbits_*` settings remain for the Settings
+"test connection" check only. Real-money production does not run it. Image pin: `LNBITS_IMAGE` in
 [`versions.env`](../versions.env) — the maintained `lnbits/lnbits` repo, semver
 tag (the old `lnbitsdocker/lnbits` repo is abandoned since 2021).
 
@@ -30,7 +35,9 @@ Run on the host as root, with the stack already up in demo mode:
    `monetization.lnbits_invoice_key` and `monetization.lnbits_admin_key`,
    **Save**, then **Apply & restart** (same flow as
    [settings.md](settings.md#lnbits-keys-stored-as-placeholder)).
-5. Verify: Settings shows both keys as *Set*; a demo tip completes end to end.
+5. Verify: Settings shows both keys as *Set*, and its LNbits connection test passes.
+   (A Lightning tip does not go through LNbits: it needs the creator's own Lightning
+   Address.)
 
 ## Starting over (fresh volume again)
 

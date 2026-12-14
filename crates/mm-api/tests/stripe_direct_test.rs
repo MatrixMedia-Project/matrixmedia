@@ -3419,3 +3419,27 @@ async fn profile_stripe_status_for_destination_pending_and_unconnected() {
     assert_eq!(tax_settings_reads(&stub), 0, "no Stripe call for these");
     cleanup(&s.pool, &f3, &[]).await;
 }
+
+#[tokio::test]
+async fn profile_answers_when_the_tax_read_stalls() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("pslow");
+    let acct = direct_creator(&s, &f).await;
+    stub.set_tax_settings(Some(&acct), "active", Some("exclusive"));
+    stub.delay_next(8_000);
+
+    let started = std::time::Instant::now();
+    let body = get_profile(&s, &f).await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(6),
+        "profile waited {:?} for Stripe",
+        started.elapsed()
+    );
+    assert_eq!(body["stripe"]["tax_collection_active"], json!(false));
+    assert_eq!(body["stripe"]["mode"], json!("direct"));
+    cleanup(&s.pool, &f, &[]).await;
+}

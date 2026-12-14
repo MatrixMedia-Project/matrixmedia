@@ -50,6 +50,11 @@ struct Inner {
     requests_with_account: Mutex<Vec<(String, String, Option<String>)>>,
     /// Price id -> the account it was created on.
     prices: Mutex<HashMap<String, Option<String>>>,
+    /// (account, `Idempotency-Key`) -> the price id the first create with
+    /// that key answered; a repeat answers the same id, as Stripe does.
+    price_keys: Mutex<HashMap<(Option<String>, String), String>>,
+    /// Path and `Idempotency-Key` of every request that carried one.
+    idempotency_keys: Mutex<Vec<(String, String)>>,
     /// Account -> (status, tax_behavior) answered by `GET /v1/tax/settings`.
     tax_settings: Mutex<HashMap<Option<String>, TaxAnswer>>,
 }
@@ -192,6 +197,10 @@ impl StubStripeApi {
     }
 
     /// Every request so far: (method, path, form body).
+    pub fn idempotency_keys(&self) -> Vec<(String, String)> {
+        self.inner.idempotency_keys.lock().unwrap().clone()
+    }
+
     pub fn requests(&self) -> Vec<(String, String, String)> {
         self.inner.requests.lock().unwrap().clone()
     }
@@ -418,6 +427,17 @@ async fn handle(State(stub): State<Arc<Inner>>, req: Request<Body>) -> Response 
         .get("stripe-account")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    let idempotency_key = req
+        .headers()
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    if let Some(key) = &idempotency_key {
+        stub.idempotency_keys
+            .lock()
+            .unwrap()
+            .push((path.clone(), key.clone()));
+    }
     let bytes = axum::body::to_bytes(req.into_body(), 1_000_000)
         .await
         .unwrap_or_default();
@@ -517,7 +537,22 @@ async fn handle(State(stub): State<Arc<Inner>>, req: Request<Body>) -> Response 
             axum::Json(checkout_session_json(&format!("cs_stub{n}"))).into_response()
         }
         ("POST", ["v1", "prices"]) => {
+            if let Some(key) = &idempotency_key
+                && let Some(id) = stub
+                    .price_keys
+                    .lock()
+                    .unwrap()
+                    .get(&(account.clone(), key.clone()))
+            {
+                return axum::Json(price_json(id, &form)).into_response();
+            }
             let id = format!("price_stub{}", next_id(&stub));
+            if let Some(key) = idempotency_key {
+                stub.price_keys
+                    .lock()
+                    .unwrap()
+                    .insert((account.clone(), key), id.clone());
+            }
             stub.prices.lock().unwrap().insert(id.clone(), account);
             axum::Json(price_json(&id, &form)).into_response()
         }

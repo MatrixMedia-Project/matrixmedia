@@ -2,11 +2,13 @@
 //!
 //! An `active` subscription keeps its access to the end of the period
 //! already paid: Stripe is told to cancel at period end and the row records
-//! the pending cancel; a second cancel changes nothing. A `past_due` one
-//! ends at once, at Stripe and locally, and an `incomplete` one (never paid)
-//! ends at once with no Stripe call. When Stripe fails, the answer is 402
-//! and the row is unchanged. A real AppState + Postgres and a stub Stripe
-//! API; skipped without `MM_DATABASE_URL` like the other DB tests.
+//! the pending cancel; a second cancel changes nothing. An `active` one that
+//! Stripe has already ended (404, or `canceled`) ends at once locally. A
+//! `past_due` one ends at once, at Stripe and locally, and an `incomplete`
+//! one (never paid) ends at once with no Stripe call. When Stripe fails, the
+//! answer is 402 and the row is unchanged. A real AppState + Postgres and a
+//! stub Stripe API; skipped without `MM_DATABASE_URL` like the other DB
+//! tests.
 
 #[path = "support/stub_stripe_api.rs"]
 mod stub_stripe_api;
@@ -265,6 +267,11 @@ fn assert_paid(p: &TierPermissions, when: &str) {
     assert!(p.can_join_live, "{when}: can_join_live");
 }
 
+fn assert_unpaid(p: &TierPermissions, when: &str) {
+    assert!(!p.can_watch_recordings, "{when}: can_watch_recordings");
+    assert!(!p.can_join_live, "{when}: can_join_live");
+}
+
 /// The subscriber's `DELETE /subscriptions/{id}`: its status and body.
 async fn cancel(s: &Server, f: &Fixture, id: Uuid) -> (StatusCode, Value) {
     let (token, _) = mm_core::auth::issue_session_token(&f.subscriber, JWT_KEY).unwrap();
@@ -371,16 +378,96 @@ async fn cancel_changes_nothing_when_stripe_fails() {
     let sub_c = new_id("sub_test");
     stub.put_subscription(&sub_c, "active", false, period_end(), &new_id("price_test"));
     let id = subscription(&s.pool, &f, tier, "active", &sub_c, false).await;
-    stub.fail_next(1);
+
+    // The read of Stripe's state fails, then the update fails.
+    for method in ["GET", "POST"] {
+        stub.fail_next_on(method, 1);
+
+        let (code, body) = cancel(&s, &f, id).await;
+
+        assert_eq!(code, StatusCode::PAYMENT_REQUIRED, "{method} fails: {body}");
+        assert_eq!(body["error"], "MM_PAYMENT_FAILED", "{method} fails: {body}");
+        let after = row(&s.pool, id).await;
+        assert_eq!(after.status, "active", "{method} fails");
+        assert!(
+            !after.cancel_at_period_end,
+            "{method} fails: no pending cancel recorded"
+        );
+        assert_eq!(after.cancelled_at, None, "{method} fails");
+    }
+    assert_eq!(
+        stub_calls(&stub, "POST", &sub_c),
+        1,
+        "the update was tried once, after the read passed: {:?}",
+        stub.requests()
+    );
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
+async fn cancel_active_row_already_canceled_at_stripe_ends_it_locally() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("ended_at_stripe");
+    let tier = paid_tier(&s.pool, &f).await;
+    let sub_e = new_id("sub_test");
+    stub.put_subscription(
+        &sub_e,
+        "canceled",
+        false,
+        period_end(),
+        &new_id("price_test"),
+    );
+    let id = subscription(&s.pool, &f, tier, "active", &sub_e, false).await;
+    assert_paid(&perms(&s, &f).await, "while the row says active");
 
     let (code, body) = cancel(&s, &f, id).await;
 
-    assert_eq!(code, StatusCode::PAYMENT_REQUIRED, "{body}");
-    assert_eq!(body["error"], "MM_PAYMENT_FAILED", "{body}");
+    assert_eq!(code, StatusCode::NO_CONTENT, "{body}");
     let after = row(&s.pool, id).await;
-    assert_eq!(after.status, "active");
-    assert!(!after.cancel_at_period_end, "no pending cancel recorded");
-    assert_eq!(after.cancelled_at, None);
+    assert_eq!(after.status, "cancelled", "Stripe already ended it");
+    assert!(after.cancelled_at.is_some());
+    assert!(!after.cancel_at_period_end);
+    assert_eq!(
+        stub_calls(&stub, "POST", &sub_e),
+        0,
+        "nothing to update at Stripe: {:?}",
+        stub.requests()
+    );
+    assert_unpaid(&perms(&s, &f).await, "right after the cancel");
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
+async fn cancel_active_row_stripe_no_longer_has_ends_it_locally() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("gone");
+    let tier = paid_tier(&s.pool, &f).await;
+    // The stub has no such subscription: every call for it is a 404.
+    let sub_g = new_id("sub_test");
+    let id = subscription(&s.pool, &f, tier, "active", &sub_g, false).await;
+    assert_paid(&perms(&s, &f).await, "while the row says active");
+
+    let (code, body) = cancel(&s, &f, id).await;
+
+    assert_eq!(code, StatusCode::NO_CONTENT, "{body}");
+    let after = row(&s.pool, id).await;
+    assert_eq!(after.status, "cancelled", "Stripe no longer has it");
+    assert!(after.cancelled_at.is_some());
+    assert_eq!(
+        stub_calls(&stub, "POST", &sub_g),
+        0,
+        "nothing to update at Stripe: {:?}",
+        stub.requests()
+    );
+    assert_unpaid(&perms(&s, &f).await, "right after the cancel");
     cleanup(&s.pool, &f).await;
 }
 

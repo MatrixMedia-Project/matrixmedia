@@ -81,6 +81,16 @@ service_block() {
   env_block="$(sed -n '/^cat > "\$MM_ROOT\/.env" <<EOF$/,/^EOF$/p' "$DEPLOY_ROOT/install.sh")"
   [[ "$env_block" == *'MM_MONETIZATION_ENABLED=$PAYMENTS'* ]] || false
 }
+@test "install.sh warns by name when the Stripe keys are set but the Connect secret is not" {
+  warnblock="$(grep -F 'MM_STRIPE_CONNECT_WEBHOOK_SECRET is not' "$DEPLOY_ROOT/install.sh")"
+  [[ "$warnblock" == *'warn "payments stay off'* ]] || false
+  [[ "$warnblock" == *'mm-core will not start'* ]] || false
+  # the guard: payments off, both Stripe keys present, Connect secret empty
+  grep -qF 'if [ "$PAYMENTS" = false ] && [ -n "${MM_STRIPE_SECRET_KEY:-}" ] && [ -n "${MM_STRIPE_WEBHOOK_SECRET:-}" ] && [ -z "${MM_STRIPE_CONNECT_WEBHOOK_SECRET:-}" ]' "$DEPLOY_ROOT/install.sh"
+  # the old message stays for the no-keys case, and the warning prints no values
+  grep -q 'payments are off (no Stripe keys given)' "$DEPLOY_ROOT/install.sh"
+  [[ "$warnblock" != *'${MM_STRIPE'* ]] || false
+}
 @test "install.sh --demo gives mm-fakestripe throwaway test keys" {
   demo="$(sed -n '/^if \[ "\$DEMO" = true \]; then$/,/^fi$/p' "$DEPLOY_ROOT/install.sh")"
   [[ "$demo" == *'MM_STRIPE_SECRET_KEY:=sk_test_demo_'* ]] || false

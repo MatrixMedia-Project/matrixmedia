@@ -226,7 +226,9 @@ chmod 600 "$MM_ROOT/admin.credentials"
 # the run wrote, bootstrap included.
 enforce_secret_perms
 assert_secret_perms
-[ "$PAYMENTS" = false ] && log "payments are off (no Stripe keys given). To take payments: Operator Console → System → Settings → Monetization, enter the Stripe secret key and the two webhook secrets (own account and Connect), turn payments on, then Apply & restart."
+if [ "$PAYMENTS" = false ] && [ -n "${MM_STRIPE_SECRET_KEY:-}" ] && [ -n "${MM_STRIPE_WEBHOOK_SECRET:-}" ] && [ -z "${MM_STRIPE_CONNECT_WEBHOOK_SECRET:-}" ]; then
+  warn "payments stay off: the Stripe keys are set but MM_STRIPE_CONNECT_WEBHOOK_SECRET is not. mm-core will not start with Stripe on and that secret missing. Create the Connect webhook endpoint (/_mm/webhooks/stripe/connect, api_version 2023-10-16), set MM_STRIPE_CONNECT_WEBHOOK_SECRET (at least 32 characters) in the environment and re-run the installer, or enter it in Operator Console → System → Settings → Monetization."
+elif [ "$PAYMENTS" = false ]; then log "payments are off (no Stripe keys given). To take payments: Operator Console → System → Settings → Monetization, enter the Stripe secret key and the two webhook secrets (own account and Connect), turn payments on, then Apply & restart."; fi
 [ "$MM_TEMP_MODE" = "true" ] && warn "TEMP install: expect a browser certificate warning; this server cannot federate and its identity is disposable."
 # Not the bare https://matrix.$DOMAIN: that is the public front page (seed_landing above);
 # owners sign in at the Operator Console.

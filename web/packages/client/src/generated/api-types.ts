@@ -1434,7 +1434,7 @@ export interface paths {
          * Subscribe to a creator's tier
          * @description Creates a Stripe Checkout Session for a subscription to the specified tier.
          *     Returns a Checkout URL. On successful payment, Stripe fires a
-         *     `customer.subscription.created` webhook which records the subscription and
+         *     `checkout.session.completed` webhook which activates the subscription and
          *     is meant to emit a Matrix `dev.matrixmedia.subscription_proof` state event
          *     (not sent by the server today).
          *
@@ -1442,7 +1442,9 @@ export interface paths {
          *     While it is `active` or `past_due`, a repeat call is refused with 409
          *     `MM_ALREADY_SUBSCRIBED`. Once it is `incomplete` (an abandoned checkout),
          *     `cancelled` or `expired`, a repeat call reuses it: a fresh checkout on the
-         *     same `subscription_id`.
+         *     same `subscription_id`. An `active` subscription with a pending cancel
+         *     whose `current_period_end` has passed counts as ended and is reused the
+         *     same way.
          *
          *     **Rate limit:** 5 requests per minute per user.
          */
@@ -1465,9 +1467,18 @@ export interface paths {
         post?: never;
         /**
          * Cancel a subscription
-         * @description Cancels the subscription at the end of the current billing period. Access
-         *     continues until `current_period_end`. Calls Stripe to cancel the underlying
-         *     billing subscription.
+         * @description Behavior depends on the subscription status:
+         *
+         *     - `active`: ends at the end of the current billing period. Stripe is told
+         *       to stop renewing, and access continues until `current_period_end`.
+         *     - `active` with a cancel already pending: a no-op.
+         *     - `past_due` (a renewal payment failed) and `incomplete`: end at once
+         *       (at Stripe too for `past_due`).
+         *     - `cancelled` or `expired`: refused with 400 `MM_INVALID_AMOUNT`
+         *       ("Subscription already cancelled").
+         *
+         *     A pending cancel whose period has passed counts as ended. If Stripe
+         *     fails, nothing changes and the call answers 402 `MM_PAYMENT_FAILED`.
          */
         delete: operations["cancelSubscription"];
         options?: never;
@@ -1559,8 +1570,12 @@ export interface paths {
          *     `mm_webhook_log` table (dedup on `event.id`).
          *
          *     Handled events: `account.updated`, `checkout.session.completed`,
-         *     `customer.subscription.created`, `customer.subscription.updated`,
-         *     `customer.subscription.deleted`, `invoice.payment_failed`.
+         *     `customer.subscription.updated`, `customer.subscription.deleted`,
+         *     `invoice.paid`, `invoice.payment_failed`, `charge.refunded`,
+         *     `charge.dispute.created`.
+         *
+         *     A temporary failure answers 503 and Stripe redelivers; a permanent one is
+         *     recorded and answered 200.
          *
          *     **No MM auth required** -- verification via Stripe-Signature header.
          */
@@ -4994,7 +5009,43 @@ export interface operations {
                     "application/json": components["schemas"]["SubscriptionDetails"];
                 };
             };
+            /** @description Cancellation recorded; access continues to `current_period_end`. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /**
+             * @description Already ended (`MM_INVALID_AMOUNT`, "Subscription already cancelled"),
+             *     or the subscription changed while cancelling (`MM_INVALID_REQUEST`,
+             *     try again).
+             */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "error": "MM_INVALID_AMOUNT",
+                     *       "message": "Subscription already cancelled",
+                     *       "retry_after_ms": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             401: components["responses"]["Unauthorized"];
+            /** @description `MM_PAYMENT_FAILED`: Stripe failed; nothing was changed. */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             404: components["responses"]["NotFound"];
         };
     };
@@ -5129,6 +5180,13 @@ export interface operations {
                      */
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
+            };
+            /** @description Temporary failure, empty body; Stripe redelivers the event. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

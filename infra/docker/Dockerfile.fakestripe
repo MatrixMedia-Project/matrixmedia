@@ -10,6 +10,12 @@
 #     -e MM_FAKESTRIPE_WEBHOOK_URL=http://mm-core:6167/_mm/webhooks/stripe \
 #     -e MM_FAKESTRIPE_WEBHOOK_SECRET=whsec_xxx \
 #     argiad/mm-fakestripe:0.1.0
+#
+# Optional (events about creators' own connected accounts): add
+#   -e MM_FAKESTRIPE_CONNECT_WEBHOOK_URL=http://mm-core:6167/_mm/webhooks/stripe/connect
+#   -e MM_FAKESTRIPE_CONNECT_WEBHOOK_SECRET=whsec_yyy
+# Unset, those events go to MM_FAKESTRIPE_WEBHOOK_URL under the platform secret
+# (still carrying `account`).
 
 # ---------------------------------------------------------------------------
 # Stage 1: Build

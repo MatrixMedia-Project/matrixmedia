@@ -345,6 +345,10 @@ run_mm_switch() {
 
 run_fakestripe() {
   load_secrets
+  # Optional: MM_FAKESTRIPE_CONNECT_WEBHOOK_URL / MM_FAKESTRIPE_CONNECT_WEBHOOK_SECRET
+  # route events about creators' own (connected) accounts to the Connect
+  # endpoint. Unset, the fake sends them to the platform URL under the platform
+  # secret (they still carry `account`).
   export MM_FAKESTRIPE_LISTEN=127.0.0.1:8787 \
     MM_FAKESTRIPE_WEBHOOK_URL=http://127.0.0.1:6167/_mm/webhooks/stripe \
     MM_FAKESTRIPE_WEBHOOK_SECRET=$MM_STRIPE_WEBHOOK_SECRET \

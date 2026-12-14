@@ -1,0 +1,679 @@
+//! A subscriber's cancel (`DELETE /subscriptions/{id}`).
+//!
+//! An `active` subscription keeps its access to the end of the period
+//! already paid: Stripe is told to cancel at period end and the row records
+//! the pending cancel; a second cancel changes nothing. A `past_due` one
+//! ends at once, at Stripe and locally, and an `incomplete` one (never paid)
+//! ends at once with no Stripe call. When Stripe fails, the answer is 402
+//! and the row is unchanged. A real AppState + Postgres and a stub Stripe
+//! API; skipped without `MM_DATABASE_URL` like the other DB tests.
+
+#[path = "support/stub_stripe_api.rs"]
+mod stub_stripe_api;
+
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+
+use reqwest::StatusCode;
+use serde_json::Value;
+use sqlx::PgPool;
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use mm_api::middleware::{AuthConfig, tier_gate};
+use mm_api::settings_service::{BootOptions, SettingsService};
+use mm_api::state::{AppState, SharedState};
+use mm_core::cache::TokenCache;
+use mm_core::config::Config;
+use mm_core::config_handle::ConfigHandle;
+use mm_core::metrics::Metrics;
+use mm_core::permissions::TierPermissions;
+use mm_db::PgDatabase;
+use mm_db::test_support::require_or_try_pool;
+use mm_matrix::appservice::AppserviceHandler;
+use mm_matrix::client::HomeserverClient;
+use mm_sfu::CircuitBreakerAdapter;
+use mm_sfu::livekit::LiveKitAdapter;
+use stub_stripe_api::StubStripeApi;
+
+const JWT_KEY: &str = "jwt-key-0123456789abcdefghijklmnopqrstuvwxyzABCDEF";
+/// Nothing listens on the discard port, so no outbound call reaches a real service.
+const DEAD: &str = "http://127.0.0.1:9";
+
+/// Every test in this binary holds this for its whole body. The migration
+/// runner re-applies DDL, and DDL racing queries on the same tables in one
+/// binary is the known 40P01 deadlock; serialising the file rules it out.
+fn file_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+async fn ensure_migrations(pool: &PgPool) {
+    static APPLIED: OnceLock<Mutex<bool>> = OnceLock::new();
+    let mut applied = APPLIED.get_or_init(|| Mutex::new(false)).lock().await;
+    if !*applied {
+        mm_db::run_pg_migrations(pool).await.expect("migrations");
+        *applied = true;
+    }
+}
+
+struct Server {
+    base: String,
+    state: SharedState,
+    pool: PgPool,
+}
+
+/// A real AppState with monetization on. With `stripe`, its Stripe client
+/// talks to that stub; without, the state has no Stripe client.
+async fn start(stripe: Option<&StubStripeApi>) -> Option<Server> {
+    let pool = require_or_try_pool().await?;
+    ensure_migrations(&pool).await;
+    let database_url = std::env::var("MM_DATABASE_URL").expect("require_or_try_pool saw it");
+    let db = PgDatabase::new(&database_url).await.expect("database");
+
+    let mut config = Config::default();
+    config.matrix.homeserver_url = DEAD.into();
+    config.sfu.livekit_url = Some(DEAD.into());
+    // The settings service imports its base config into the shared database and overlays
+    // whatever rows are already there, so the first test binary to boot decides every
+    // later one's config. Boot it with the plain config the other AppState tests use (so
+    // nothing monetized is imported for them), and give the state its own handle, so a
+    // stored `monetization.enabled = false` cannot switch these routes off.
+    let settings = SettingsService::boot(
+        db.pool().clone(),
+        config.clone(),
+        None,
+        BootOptions::for_tests(),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("settings boot");
+    config.monetization.enabled = true;
+    config.monetization.subscriptions_enabled = true;
+    config.server.public_url = Some("https://mm.example".into());
+
+    let hs_client = HomeserverClient::new(DEAD.into(), String::new(), "@bot:example.org".into());
+    let signup_pool = db.pool().clone();
+    let state: SharedState = Arc::new(AppState {
+        sfu: Box::new(CircuitBreakerAdapter::new(LiveKitAdapter::new(
+            DEAD.into(),
+            "key".into(),
+            "secret".into(),
+            None,
+        ))),
+        appservice_handler: AppserviceHandler::new(hs_client.clone()),
+        hs_client,
+        db: Box::new(db),
+        token_cache: TokenCache::default(),
+        config_handle: ConfigHandle::new(config),
+        settings,
+        metrics: Metrics::new(),
+        started_at: std::time::Instant::now(),
+        pg_pool: Some(pool.clone()),
+        stripe_client: stripe.map(|s| stripe::Client::from_url(s.base().as_str(), "sk_test_stub")),
+        payment_registry: None,
+        lnurl_client: mm_payment::lnurl::LnurlPayClient::new(),
+        entitlement_service: None,
+        redis: None,
+        ad_engine: None,
+        switch_pool: None,
+        broadcast_servers: Arc::new(mm_api::broadcast_servers::SnapshotCell::new()),
+        ad_switches: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        signup_limiter: mm_api::rate_limit::LiveQuotaLimiter::new(5),
+        signup_avail_limiter: mm_api::rate_limit::SignupRateLimiter::new(60),
+        synapse_admin: Arc::new(mm_core::synapse_admin::SynapseAdminClient::new(
+            DEAD,
+            String::new(),
+        )),
+        signup_pool,
+        announcement_cache: Arc::new(moka::future::Cache::builder().max_capacity(1).build()),
+        feed_cache: Arc::new(moka::future::Cache::builder().max_capacity(10).build()),
+        feed_limiter: mm_api::rate_limit::SignupRateLimiter::new(1800),
+        search_limiter: mm_api::rate_limit::LiveQuotaLimiter::per_minute(60),
+        moderation_report_limiter: mm_api::rate_limit::SignupRateLimiter::new(10),
+        // Built as startup.rs builds it: the 60 s TTL is what makes a stale entry visible.
+        permissions_cache: Arc::new(tier_gate::new_permissions_cache()),
+        trending_engine: None,
+        media_storage: std::sync::Arc::new(mm_core::media::LocalStorage::new(
+            std::env::temp_dir().join("mm-test-media"),
+        )),
+    });
+
+    let auth = AuthConfig {
+        jwt_signing_key: JWT_KEY.into(),
+        admin_token: String::new(),
+        hs_token: String::new(),
+        matrix_homeserver_url: String::new(),
+    };
+    let router = mm_api::client_router(state.clone()).layer(axum::Extension(auth));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    Some(Server {
+        base: format!("http://{addr}"),
+        state,
+        pool,
+    })
+}
+
+/// Fresh ids per test, so tests sharing the database never see each other's rows.
+struct Fixture {
+    creator: String,
+    subscriber: String,
+    room: String,
+}
+
+fn fixture(tag: &str) -> Fixture {
+    let n = Uuid::new_v4().simple().to_string();
+    Fixture {
+        creator: format!("@cp_creator_{tag}_{n}:s"),
+        subscriber: format!("@cp_viewer_{tag}_{n}:s"),
+        room: format!("!cp_{tag}_{n}:s"),
+    }
+}
+
+/// Drops the fixture's subscriptions and tiers.
+async fn cleanup(pool: &PgPool, f: &Fixture) {
+    sqlx::query("DELETE FROM mm_subscriptions WHERE creator_user_id = $1")
+        .bind(&f.creator)
+        .execute(pool)
+        .await
+        .expect("cleanup subs");
+    sqlx::query("DELETE FROM mm_subscription_tiers WHERE creator_user_id = $1")
+        .bind(&f.creator)
+        .execute(pool)
+        .await
+        .expect("cleanup tiers");
+}
+
+/// A paid tier whose permissions include `can_watch_recordings` and
+/// `can_join_live`, scoped to the fixture's room.
+async fn paid_tier(pool: &PgPool, f: &Fixture) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO mm_subscription_tiers
+            (creator_user_id, room_id, tier_level, name, price_cents, currency,
+             perks_json, permissions, is_active)
+         VALUES ($1, $2, 1, 'Supporter', 500, 'usd', '[]'::jsonb, $3, true)
+         RETURNING id",
+    )
+    .bind(&f.creator)
+    .bind(&f.room)
+    .bind(serde_json::to_value(TierPermissions::full_size_user_default()).unwrap())
+    .fetch_one(pool)
+    .await
+    .expect("create paid tier")
+}
+
+/// A row in `status` in the fixture's room, keyed to Stripe by `stripe_id`,
+/// tagged `is_mock` or not, with its period ending in 20 days.
+async fn subscription(
+    pool: &PgPool,
+    f: &Fixture,
+    tier_id: Uuid,
+    status: &str,
+    stripe_id: &str,
+    is_mock: bool,
+) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO mm_subscriptions
+            (subscriber_user_id, creator_user_id, room_id, tier_id, status,
+             stripe_subscription_id, current_period_end, is_mock)
+         VALUES ($1, $2, $3, $4, $5, $6, now() + interval '20 days', $7)
+         RETURNING id",
+    )
+    .bind(&f.subscriber)
+    .bind(&f.creator)
+    .bind(&f.room)
+    .bind(tier_id)
+    .bind(status)
+    .bind(stripe_id)
+    .bind(is_mock)
+    .fetch_one(pool)
+    .await
+    .expect("create subscription")
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct Row {
+    status: String,
+    cancel_at_period_end: bool,
+    cancelled_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+async fn row(pool: &PgPool, id: Uuid) -> Row {
+    sqlx::query_as(
+        "SELECT status, cancel_at_period_end, cancelled_at FROM mm_subscriptions WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .expect("subscription row")
+}
+
+/// The gate's answer for the fixture's subscriber in its room, through the
+/// cache, as handlers read it.
+async fn perms(s: &Server, f: &Fixture) -> TierPermissions {
+    tier_gate::effective_permissions(&s.state, &f.subscriber, &f.creator, &f.room)
+        .await
+        .ok()
+        .expect("effective_permissions")
+}
+
+fn assert_paid(p: &TierPermissions, when: &str) {
+    assert!(p.can_watch_recordings, "{when}: can_watch_recordings");
+    assert!(p.can_join_live, "{when}: can_join_live");
+}
+
+/// The subscriber's `DELETE /subscriptions/{id}`: its status and body.
+async fn cancel(s: &Server, f: &Fixture, id: Uuid) -> (StatusCode, Value) {
+    let (token, _) = mm_core::auth::issue_session_token(&f.subscriber, JWT_KEY).unwrap();
+    let res = reqwest::Client::new()
+        .delete(format!("{}/_mm/client/v1/subscriptions/{id}", s.base))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("cancel request");
+    let status = res.status();
+    (status, res.json().await.unwrap_or(Value::Null))
+}
+
+/// A Stripe-shaped id unique to this run: `<prefix>_<uuid>`.
+fn new_id(prefix: &str) -> String {
+    format!("{prefix}_{}", Uuid::new_v4().simple())
+}
+
+fn period_end() -> i64 {
+    chrono::Utc::now().timestamp() + 20 * 86400
+}
+
+/// How many `method` requests the stub saw for subscription `id`.
+fn stub_calls(stub: &StubStripeApi, method: &str, id: &str) -> usize {
+    let path = format!("/v1/subscriptions/{id}");
+    stub.requests()
+        .iter()
+        .filter(|(m, p, _)| m == method && *p == path)
+        .count()
+}
+
+#[tokio::test]
+async fn cancel_sets_pending_at_stripe_and_keeps_access() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("pending");
+    let tier = paid_tier(&s.pool, &f).await;
+    let sub_c = new_id("sub_test");
+    stub.put_subscription(&sub_c, "active", false, period_end(), &new_id("price_test"));
+    let id = subscription(&s.pool, &f, tier, "active", &sub_c, false).await;
+    assert_paid(&perms(&s, &f).await, "while subscribed");
+
+    let (code, body) = cancel(&s, &f, id).await;
+
+    assert_eq!(code, StatusCode::NO_CONTENT, "cancel accepted: {body}");
+    let path = format!("/v1/subscriptions/{sub_c}");
+    assert!(
+        stub.requests().iter().any(|(m, p, form)| m == "POST"
+            && *p == path
+            && form.contains("cancel_at_period_end=true")),
+        "Stripe was told to cancel at period end: {:?}",
+        stub.requests()
+    );
+    let after = row(&s.pool, id).await;
+    assert_eq!(after.status, "active", "the paid period goes on");
+    assert!(after.cancel_at_period_end, "the cancel is pending");
+    assert_eq!(after.cancelled_at, None);
+    assert_paid(&perms(&s, &f).await, "right after the cancel");
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
+async fn second_cancel_is_a_no_op() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("twice");
+    let tier = paid_tier(&s.pool, &f).await;
+    let sub_c = new_id("sub_test");
+    stub.put_subscription(&sub_c, "active", false, period_end(), &new_id("price_test"));
+    let id = subscription(&s.pool, &f, tier, "active", &sub_c, false).await;
+
+    let (first, body) = cancel(&s, &f, id).await;
+    assert_eq!(first, StatusCode::NO_CONTENT, "first cancel: {body}");
+    let (second, body) = cancel(&s, &f, id).await;
+    assert_eq!(second, StatusCode::NO_CONTENT, "second cancel: {body}");
+
+    assert_eq!(
+        stub_calls(&stub, "POST", &sub_c),
+        1,
+        "Stripe was told once: {:?}",
+        stub.requests()
+    );
+    let after = row(&s.pool, id).await;
+    assert_eq!(after.status, "active");
+    assert!(after.cancel_at_period_end);
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
+async fn cancel_changes_nothing_when_stripe_fails() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("fails");
+    let tier = paid_tier(&s.pool, &f).await;
+    let sub_c = new_id("sub_test");
+    stub.put_subscription(&sub_c, "active", false, period_end(), &new_id("price_test"));
+    let id = subscription(&s.pool, &f, tier, "active", &sub_c, false).await;
+    stub.fail_next(1);
+
+    let (code, body) = cancel(&s, &f, id).await;
+
+    assert_eq!(code, StatusCode::PAYMENT_REQUIRED, "{body}");
+    assert_eq!(body["error"], "MM_PAYMENT_FAILED", "{body}");
+    let after = row(&s.pool, id).await;
+    assert_eq!(after.status, "active");
+    assert!(!after.cancel_at_period_end, "no pending cancel recorded");
+    assert_eq!(after.cancelled_at, None);
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
+async fn cancel_past_due_ends_at_once_and_at_stripe() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("past_due");
+    let tier = paid_tier(&s.pool, &f).await;
+    let sub_p = new_id("sub_test");
+    stub.put_subscription(
+        &sub_p,
+        "past_due",
+        false,
+        period_end(),
+        &new_id("price_test"),
+    );
+    let id = subscription(&s.pool, &f, tier, "past_due", &sub_p, false).await;
+
+    let (code, body) = cancel(&s, &f, id).await;
+
+    assert_eq!(code, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(row(&s.pool, id).await.status, "cancelled");
+    assert_eq!(
+        stub.subscription_status(&sub_p),
+        "canceled",
+        "billing stopped at Stripe"
+    );
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
+async fn cancel_incomplete_ends_at_once() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("incomplete");
+    let tier = paid_tier(&s.pool, &f).await;
+    let id = subscription(&s.pool, &f, tier, "incomplete", &new_id("cs_test"), false).await;
+
+    let (code, body) = cancel(&s, &f, id).await;
+
+    assert_eq!(code, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(row(&s.pool, id).await.status, "cancelled");
+    assert!(
+        stub.requests().is_empty(),
+        "nothing asked of Stripe: {:?}",
+        stub.requests()
+    );
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
+async fn cancel_mock_row_sets_pending_locally() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else {
+        return;
+    };
+    let f = fixture("mock");
+    let tier = paid_tier(&s.pool, &f).await;
+    let id = subscription(&s.pool, &f, tier, "active", &new_id("mock"), true).await;
+
+    let (code, body) = cancel(&s, &f, id).await;
+
+    assert_eq!(code, StatusCode::NO_CONTENT, "{body}");
+    let after = row(&s.pool, id).await;
+    assert_eq!(after.status, "active");
+    assert!(after.cancel_at_period_end);
+    assert_eq!(after.cancelled_at, None);
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
+async fn cancel_past_due_already_canceled_at_stripe_skips_the_delete() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("gone_at_stripe");
+    let tier = paid_tier(&s.pool, &f).await;
+    let sub_x = new_id("sub_test");
+    stub.put_subscription(
+        &sub_x,
+        "canceled",
+        false,
+        period_end(),
+        &new_id("price_test"),
+    );
+    let id = subscription(&s.pool, &f, tier, "past_due", &sub_x, false).await;
+
+    let (code, body) = cancel(&s, &f, id).await;
+
+    assert_eq!(code, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(row(&s.pool, id).await.status, "cancelled");
+    assert_eq!(stub_calls(&stub, "GET", &sub_x), 1, "Stripe was asked");
+    assert_eq!(
+        stub_calls(&stub, "DELETE", &sub_x),
+        0,
+        "nothing left to cancel at Stripe: {:?}",
+        stub.requests()
+    );
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
+async fn cancel_past_due_changes_nothing_when_the_stripe_delete_fails() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("delete_fails");
+    let tier = paid_tier(&s.pool, &f).await;
+    let sub_y = new_id("sub_test");
+    stub.put_subscription(
+        &sub_y,
+        "past_due",
+        false,
+        period_end(),
+        &new_id("price_test"),
+    );
+    let id = subscription(&s.pool, &f, tier, "past_due", &sub_y, false).await;
+    stub.fail_next_on("DELETE", 1);
+
+    let (code, body) = cancel(&s, &f, id).await;
+
+    assert_eq!(code, StatusCode::PAYMENT_REQUIRED, "{body}");
+    assert_eq!(body["error"], "MM_PAYMENT_FAILED", "{body}");
+    assert_eq!(
+        stub_calls(&stub, "DELETE", &sub_y),
+        1,
+        "the cancel was tried"
+    );
+    let after = row(&s.pool, id).await;
+    assert_eq!(after.status, "past_due", "the row is unchanged");
+    assert_eq!(after.cancelled_at, None);
+    assert_eq!(stub.subscription_status(&sub_y), "past_due");
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
+async fn another_user_cannot_end_a_lapsed_pending_cancel() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else {
+        return;
+    };
+    let f = fixture("stranger");
+    let tier = paid_tier(&s.pool, &f).await;
+    // The subscriber's pending cancel, whose period ended a minute ago.
+    let id = subscription(&s.pool, &f, tier, "active", &new_id("sub_test"), false).await;
+    sqlx::query(
+        "UPDATE mm_subscriptions
+         SET cancel_at_period_end = true, current_period_end = now() - interval '1 minute'
+         WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&s.pool)
+    .await
+    .unwrap();
+    let stranger = format!("@cp_stranger_{}:s", Uuid::new_v4().simple());
+    let (token, _) = mm_core::auth::issue_session_token(&stranger, JWT_KEY).unwrap();
+    let url = format!("{}/_mm/client/v1/subscriptions/{id}", s.base);
+    let client = reqwest::Client::new();
+
+    // The ownership refusal is `MM_FORBIDDEN`, which the API answers with
+    // HTTP 401 (`error.rs` maps `ErrorCode::Forbidden` there).
+    for (route, req) in [
+        ("cancel", client.delete(&url)),
+        ("resume", client.post(format!("{url}/resume"))),
+    ] {
+        let res = req.bearer_auth(&token).send().await.expect("request");
+        let status = res.status();
+        let body: Value = res.json().await.unwrap_or(Value::Null);
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "{route} by another user: {body}"
+        );
+        assert_eq!(body["error"], "MM_FORBIDDEN", "{route}: {body}");
+        assert_eq!(body["message"], "Not your subscription", "{route}: {body}");
+    }
+
+    let after = row(&s.pool, id).await;
+    assert_eq!(after.status, "active", "only the owner's request ends it");
+    assert!(after.cancel_at_period_end);
+    assert_eq!(after.cancelled_at, None);
+    cleanup(&s.pool, &f).await;
+}
+
+/// Cancels the fixture's `past_due` row while, inside the window the slow
+/// Stripe call opens, `meanwhile` changes the row by SQL (as a webhook
+/// would). Returns the cancel's status and body.
+async fn cancel_while_changed(
+    s: &Server,
+    f: &Fixture,
+    stub: &StubStripeApi,
+    id: Uuid,
+    meanwhile: &str,
+) -> (StatusCode, Value) {
+    // The retrieve before the Stripe cancel answers after 500 ms.
+    stub.delay_next(500);
+    let change = async {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        sqlx::query(meanwhile)
+            .bind(id)
+            .execute(&s.pool)
+            .await
+            .expect("change the row meanwhile");
+    };
+    let (answer, ()) = tokio::join!(cancel(s, f, id), change);
+    answer
+}
+
+#[tokio::test]
+async fn cancel_past_due_that_was_settled_meanwhile_answers_400_and_keeps_it_active() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("settled_meanwhile");
+    let tier = paid_tier(&s.pool, &f).await;
+    let sub_s = new_id("sub_test");
+    stub.put_subscription(
+        &sub_s,
+        "past_due",
+        false,
+        period_end(),
+        &new_id("price_test"),
+    );
+    let id = subscription(&s.pool, &f, tier, "past_due", &sub_s, false).await;
+
+    let (code, body) = cancel_while_changed(
+        &s,
+        &f,
+        &stub,
+        id,
+        "UPDATE mm_subscriptions SET status = 'active' WHERE id = $1",
+    )
+    .await;
+
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "MM_INVALID_REQUEST", "{body}");
+    let after = row(&s.pool, id).await;
+    assert_eq!(after.status, "active", "the settled row is not cancelled");
+    assert_eq!(after.cancelled_at, None);
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
+async fn cancel_past_due_that_was_cancelled_meanwhile_answers_204_and_keeps_cancelled_at() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("cancelled_meanwhile");
+    let tier = paid_tier(&s.pool, &f).await;
+    let sub_s = new_id("sub_test");
+    stub.put_subscription(
+        &sub_s,
+        "past_due",
+        false,
+        period_end(),
+        &new_id("price_test"),
+    );
+    let id = subscription(&s.pool, &f, tier, "past_due", &sub_s, false).await;
+
+    let (code, body) = cancel_while_changed(
+        &s,
+        &f,
+        &stub,
+        id,
+        "UPDATE mm_subscriptions
+         SET status = 'cancelled', cancelled_at = '2026-01-01T00:00:00Z'
+         WHERE id = $1",
+    )
+    .await;
+
+    assert_eq!(code, StatusCode::NO_CONTENT, "already ended: {body}");
+    let after = row(&s.pool, id).await;
+    assert_eq!(after.status, "cancelled");
+    let ended: chrono::DateTime<chrono::Utc> = "2026-01-01T00:00:00Z".parse().unwrap();
+    assert_eq!(
+        after.cancelled_at,
+        Some(ended),
+        "the first end's time is kept"
+    );
+    cleanup(&s.pool, &f).await;
+}

@@ -400,7 +400,7 @@ async fn stripe_cancel_webhook_revokes_a_room_scoped_subscription_at_once() {
 }
 
 #[tokio::test]
-async fn subscriber_cancel_revokes_every_room_of_a_creator_wide_subscription() {
+async fn subscriber_cancel_keeps_every_room_until_period_end() {
     let Some(s) = start().await else { return };
     let f = fixture("cancel_wide");
     let tier = paid_tier(&s.pool, &f.creator, None).await;
@@ -420,6 +420,46 @@ async fn subscriber_cancel_revokes_every_room_of_a_creator_wide_subscription() {
         .expect("cancel request");
     assert_eq!(res.status(), StatusCode::NO_CONTENT, "cancel accepted");
 
+    // The cancel is pending: access lasts to the end of the period paid for.
+    let pending: bool =
+        sqlx::query_scalar("SELECT cancel_at_period_end FROM mm_subscriptions WHERE id = $1")
+            .bind(sub_id)
+            .fetch_one(&s.pool)
+            .await
+            .expect("subscription row");
+    assert!(pending, "cancel_at_period_end recorded");
+    for room in &f.rooms {
+        assert_paid(
+            &perms(&s, &f, room).await,
+            &format!("{room} right after cancel"),
+        );
+    }
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
+async fn subscriber_cancel_of_a_past_due_subscription_revokes_every_room() {
+    let Some(s) = start().await else { return };
+    let f = fixture("cancel_past_due");
+    let tier = paid_tier(&s.pool, &f.creator, None).await;
+    // Not a `sub_*` id, so the handler skips the Stripe API and only updates the row.
+    // past_due keeps access within its grace after the (future) period end.
+    let sub_id = subscription(&s.pool, &f, None, tier, "past_due", "cs_test_past_due").await;
+
+    for room in &f.rooms {
+        assert_paid(&perms(&s, &f, room).await, "while past_due");
+    }
+
+    let (token, _) = mm_core::auth::issue_session_token(&f.subscriber, JWT_KEY).unwrap();
+    let res = reqwest::Client::new()
+        .delete(format!("{}/_mm/client/v1/subscriptions/{sub_id}", s.base))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("cancel request");
+    assert_eq!(res.status(), StatusCode::NO_CONTENT, "cancel accepted");
+
+    // A past_due subscription ends at once.
     for room in &f.rooms {
         assert_unpaid(
             &perms(&s, &f, room).await,

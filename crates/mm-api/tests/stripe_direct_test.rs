@@ -21,6 +21,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use mm_api::account_notices::SubscriberNotifier;
 use mm_api::middleware::{AuthConfig, tier_gate};
 use mm_api::settings_service::{BootOptions, SettingsService};
 use mm_api::state::{AppState, SharedState};
@@ -78,7 +79,7 @@ async fn start(stripe: Option<&StubStripeApi>) -> Option<Server> {
 /// `start`, with `notifier` as the state's subscriber notifier.
 async fn start_with(
     stripe: Option<&StubStripeApi>,
-    notifier: Option<Arc<dyn CreditNotifier>>,
+    notifier: Option<SubscriberNotifier>,
 ) -> Option<Server> {
     let pool = require_or_try_pool().await?;
     ensure_migrations(&pool).await;
@@ -2493,7 +2494,7 @@ async fn connect_account_updated_needs_an_owned_matching_account() {
 async fn deauthorized_marks_creator_and_dms_each_subscriber_once() {
     let _file = file_lock().lock().await;
     let notifier = Arc::new(RecordingNotifier::default());
-    let Some(s) = start_with(None, Some(notifier.clone())).await else {
+    let Some(s) = start_with(None, Some(SubscriberNotifier::new(notifier.clone()))).await else {
         return;
     };
     let f = fixture("cdeauth");
@@ -2611,7 +2612,7 @@ impl CreditNotifier for RefusingNotifier {
 async fn deauthorized_dm_failure_is_retried_without_resending() {
     let _file = file_lock().lock().await;
     let notifier = Arc::new(RefusingNotifier::default());
-    let Some(s) = start_with(None, Some(notifier.clone())).await else {
+    let Some(s) = start_with(None, Some(SubscriberNotifier::new(notifier.clone()))).await else {
         return;
     };
     let f = fixture("cdeauthretry");
@@ -2681,6 +2682,183 @@ async fn deauthorized_dm_failure_is_retried_without_resending() {
 }
 
 #[tokio::test]
+async fn deauthorized_notice_waits_for_a_row_another_writer_holds() {
+    let _file = file_lock().lock().await;
+    let notifier = Arc::new(RecordingNotifier::default());
+    let Some(s) = start_with(None, Some(SubscriberNotifier::new(notifier.clone()))).await else {
+        return;
+    };
+    let f = fixture("cdeauthheld");
+    let acct = direct_creator(&s, &f).await;
+    let tier = tier_at(&s.pool, &f, 1, "Gold").await;
+    let (sub_a, sub_b) = (format!("{}_a", f.subscriber), format!("{}_b", f.subscriber));
+    let a = sub_row(
+        &s.pool,
+        &f,
+        &sub_a,
+        tier,
+        "active",
+        &new_id("sub"),
+        Some(&acct),
+        "2027-01-15T00:00:00Z",
+    )
+    .await;
+    let b = sub_row(
+        &s.pool,
+        &f,
+        &sub_b,
+        tier,
+        "active",
+        &new_id("sub"),
+        Some(&acct),
+        "2027-01-16T00:00:00Z",
+    )
+    .await;
+    let event = new_id("evt_deauth_held");
+    let deliver = || {
+        send_connect_event(
+            &s,
+            &acct,
+            &event,
+            "account.application.deauthorized",
+            application_object(),
+        )
+    };
+
+    // Another writer (a sync, a cancel) holds B's row while the event runs. It
+    // has its own connection: the test pool's two are the server's.
+    let url = std::env::var("MM_DATABASE_URL").expect("database url");
+    let mut conn = <sqlx::PgConnection as sqlx::Connection>::connect(&url)
+        .await
+        .expect("other writer's connection");
+    let mut other = sqlx::Connection::begin(&mut conn)
+        .await
+        .expect("other writer");
+    sqlx::query("SELECT id FROM mm_subscriptions WHERE id = $1 FOR UPDATE")
+        .bind(b)
+        .execute(&mut *other)
+        .await
+        .expect("lock B");
+    assert_eq!(
+        deliver().await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a held row is retried, not dropped"
+    );
+    assert_eq!(log_rows(&s.pool, &event).await, 0);
+    assert!(notice_sent(&s.pool, a).await);
+    assert!(!notice_sent(&s.pool, b).await);
+    other.rollback().await.expect("release B");
+
+    assert_eq!(deliver().await, StatusCode::OK, "Stripe's redelivery");
+    assert!(notice_sent(&s.pool, b).await);
+    let recipients: Vec<String> = notifier
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(user, _)| user.clone())
+        .collect();
+    assert_eq!(recipients, vec![sub_a, sub_b], "one notice each");
+    cleanup(&s.pool, &f, &[&event]).await;
+}
+
+/// Takes `delay` to accept each message, like a slow homeserver.
+struct SlowNotifier {
+    delay: std::time::Duration,
+    sent: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl CreditNotifier for SlowNotifier {
+    async fn send(&self, user_id: &str, _text: &str) -> Result<(), String> {
+        tokio::time::sleep(self.delay).await;
+        self.sent.lock().unwrap().push(user_id.to_string());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn deauthorized_notices_stop_starting_at_the_send_budget() {
+    let _file = file_lock().lock().await;
+    let slow = Arc::new(SlowNotifier {
+        delay: std::time::Duration::from_millis(300),
+        sent: std::sync::Mutex::new(Vec::new()),
+    });
+    // Two messages fit in the budget; the third is not started.
+    let notices = SubscriberNotifier {
+        sender: slow.clone(),
+        send_budget: std::time::Duration::from_millis(500),
+    };
+    let Some(s) = start_with(None, Some(notices)).await else {
+        return;
+    };
+    let f = fixture("cdeauthbudget");
+    let acct = direct_creator(&s, &f).await;
+    let tier = tier_at(&s.pool, &f, 1, "Gold").await;
+    let mut rows = Vec::new();
+    for n in 0..4 {
+        let subscriber = format!("{}_{n}", f.subscriber);
+        let id = sub_row(
+            &s.pool,
+            &f,
+            &subscriber,
+            tier,
+            "active",
+            &new_id("sub"),
+            Some(&acct),
+            "2027-01-15T00:00:00Z",
+        )
+        .await;
+        rows.push((subscriber, id));
+    }
+    let event = new_id("evt_deauth_budget");
+    let deliver = || {
+        send_connect_event(
+            &s,
+            &acct,
+            &event,
+            "account.application.deauthorized",
+            application_object(),
+        )
+    };
+    let marked = || async {
+        let mut n = 0;
+        for (_, id) in &rows {
+            n += usize::from(notice_sent(&s.pool, *id).await);
+        }
+        n
+    };
+
+    assert_eq!(
+        deliver().await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "out of budget: the rest is left for the retry"
+    );
+    let first = slow.sent.lock().unwrap().len();
+    assert!(
+        (1..rows.len()).contains(&first),
+        "stopped early: {first} sent"
+    );
+    assert_eq!(marked().await, first, "only what was sent is marked");
+    assert_eq!(log_rows(&s.pool, &event).await, 0);
+
+    // Stripe redelivers until every notice is out.
+    let mut deliveries = 1;
+    while deliver().await != StatusCode::OK {
+        deliveries += 1;
+        assert!(deliveries <= rows.len(), "the redeliveries make progress");
+    }
+    let mut sent = slow.sent.lock().unwrap().clone();
+    sent.sort();
+    let mut expected: Vec<String> = rows.iter().map(|(user, _)| user.clone()).collect();
+    expected.sort();
+    assert_eq!(sent, expected, "each subscriber exactly once");
+    assert_eq!(marked().await, rows.len());
+    assert_eq!(log_rows(&s.pool, &event).await, 1);
+    cleanup(&s.pool, &f, &[&event]).await;
+}
+
+#[tokio::test]
 async fn deauthorized_without_a_notifier_still_marks_rows() {
     let _file = file_lock().lock().await;
     let Some(s) = start(None).await else {
@@ -2710,7 +2888,7 @@ async fn deauthorized_without_a_notifier_still_marks_rows() {
 async fn deauthorized_on_the_platform_endpoint_is_ignored() {
     let _file = file_lock().lock().await;
     let notifier = Arc::new(RecordingNotifier::default());
-    let Some(s) = start_with(None, Some(notifier.clone())).await else {
+    let Some(s) = start_with(None, Some(SubscriberNotifier::new(notifier.clone()))).await else {
         return;
     };
     let f = fixture("cdeauthplat");
@@ -2785,7 +2963,7 @@ async fn deauthorized_pending_account_leaves_the_current_one_working() {
 async fn deauthorized_old_account_still_notifies_its_subscribers() {
     let _file = file_lock().lock().await;
     let notifier = Arc::new(RecordingNotifier::default());
-    let Some(s) = start_with(None, Some(notifier.clone())).await else {
+    let Some(s) = start_with(None, Some(SubscriberNotifier::new(notifier.clone()))).await else {
         return;
     };
     let f = fixture("cdeauthold");
@@ -2835,7 +3013,7 @@ async fn deauthorized_unknown_account_is_a_logged_no_op() {
     let _file = file_lock().lock().await;
     let _logs = captured_logs();
     let notifier = Arc::new(RecordingNotifier::default());
-    let Some(s) = start_with(None, Some(notifier.clone())).await else {
+    let Some(s) = start_with(None, Some(SubscriberNotifier::new(notifier.clone()))).await else {
         return;
     };
     let unknown = new_id("acct_nobody");

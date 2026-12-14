@@ -141,6 +141,29 @@ pub fn disconnect_notice(
     )
 }
 
+/// How the server tells subscribers things (today: a creator's Stripe disconnect).
+#[derive(Clone)]
+pub struct SubscriberNotifier {
+    /// Delivers one message to one user; startup uses the bot's [`BotNotifier`].
+    pub sender: std::sync::Arc<dyn CreditNotifier>,
+    /// How long one webhook delivery keeps STARTING messages. It stays well under the
+    /// webhook's processing timeout, so that timeout never cancels a message in flight
+    /// (one the homeserver may already have taken, which the retry would send again);
+    /// what is left is sent by Stripe's redelivery.
+    pub send_budget: std::time::Duration,
+}
+
+impl SubscriberNotifier {
+    /// `sender` with the standard budget
+    /// ([`crate::monetization::DISCONNECT_NOTICE_BUDGET`]).
+    pub fn new(sender: std::sync::Arc<dyn CreditNotifier>) -> Self {
+        Self {
+            sender,
+            send_budget: crate::monetization::DISCONNECT_NOTICE_BUDGET,
+        }
+    }
+}
+
 /// Delivers credit notices into each streamer's account room, as the bot.
 #[derive(Clone)]
 pub struct BotNotifier {

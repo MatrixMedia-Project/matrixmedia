@@ -3885,8 +3885,8 @@ paths:
         |---|---|
         | No account | A new account is created in the server's mode (`MM_STRIPE_CONNECT_MODE`): `direct` creates a Standard account, `destination` an Express account. |
         | A connected account | A fresh onboarding link for the same account; no new account. |
-        | A pending replacement account (see `reconnect`) | A fresh link for the pending account. |
-        | A disconnected (deauthorized) account | A new account is created and becomes the current one. |
+        | A pending replacement account (see `reconnect`), whether or not the current one is disconnected | A fresh link for the pending account. |
+        | A disconnected (deauthorized) account and no pending one | A new account is created and becomes the current one. |
         | Any account, and `reconnect: true` | A new PENDING account is created. It becomes the current account when Stripe enables its charges; until then the current account keeps working. |
 
         `display_name` is optional: an existing profile keeps its stored name, and a new

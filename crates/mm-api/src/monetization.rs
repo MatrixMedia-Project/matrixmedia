@@ -90,8 +90,10 @@ pub async fn creator_onboard(
     let stored = stripe_accounts::creator_payment_account(pool, user_id).await?;
     let server_mode = stripe_accounts::server_charge_mode(&state);
 
-    // What to do (spec 6.2): link an existing account, or create one as the
-    // current or the pending account.
+    // What to do: link an account the creator already has (the pending one
+    // first, as it is the newer), or create one as the current or the pending
+    // account. A disconnected current account gets a new one, unless a
+    // pending account is still being set up: that one is finished instead.
     enum Plan {
         LinkExisting(String),
         CreateCurrent,
@@ -100,7 +102,10 @@ pub async fn creator_onboard(
     let plan = match stored.as_ref().and_then(|a| a.account_id.as_ref().map(|c| (a, c))) {
         None => Plan::CreateCurrent,
         Some(_) if req.reconnect => Plan::CreatePending,
-        Some((acct, _)) if acct.deauthorized => Plan::CreateCurrent,
+        Some((acct, _)) if acct.deauthorized => match &acct.pending_account_id {
+            Some(pending) => Plan::LinkExisting(pending.clone()),
+            None => Plan::CreateCurrent,
+        },
         Some((acct, current)) => {
             Plan::LinkExisting(acct.pending_account_id.clone().unwrap_or_else(|| current.clone()))
         }

@@ -952,6 +952,18 @@ pub struct MonetizationConfig {
     #[serde(default, skip_serializing)]
     pub webhook_signing_secret: String,
 
+    /// Stripe Connect webhook signing secret (the endpoint that receives events from
+    /// creators' connected accounts). **Set via `MM_STRIPE_CONNECT_WEBHOOK_SECRET` env var.**
+    #[serde(default, skip_serializing)]
+    pub connect_webhook_signing_secret: String,
+
+    /// Which Stripe account type a creator is connected with: `"direct"` (default; the
+    /// creator's own Standard account holds every object of their sales) or
+    /// `"destination"` (legacy; the operator's account takes the payment and transfers it
+    /// on). Read only when a creator connects Stripe. **Set via `MM_STRIPE_CONNECT_MODE`.**
+    #[serde(default = "default_stripe_connect_mode")]
+    pub stripe_connect_mode: String,
+
     /// Stripe API base URL. Defaults to `https://api.stripe.com/`.
     /// Override via `MM_STRIPE_API_BASE` env var to point at a fake/test server
     /// (e.g. `http://mm-fakestripe:8787/` for in-cluster integration testing).
@@ -999,7 +1011,8 @@ pub struct MonetizationConfig {
 redacting_debug!(MonetizationConfig {
     enabled, donations_enabled, subscriptions_enabled, min_donation_cents, max_donation_cents,
     platform_fee_pct, creator_terms_url, subscriber_terms_url, #[secret] postgres_url, #[secret] stripe_secret_key,
-    #[secret] stripe_publishable_key, #[secret] webhook_signing_secret, stripe_api_base,
+    #[secret] stripe_publishable_key, #[secret] webhook_signing_secret,
+    #[secret] connect_webhook_signing_secret, stripe_connect_mode, stripe_api_base,
     #[secret] redis_url, lnbits_enabled, lnbits_url, #[secret] lnbits_invoice_key,
     #[secret] lnbits_admin_key, demo_mode, mock_users,
 });
@@ -1019,6 +1032,8 @@ impl Default for MonetizationConfig {
             stripe_secret_key: String::new(),
             stripe_publishable_key: String::new(),
             webhook_signing_secret: String::new(),
+            connect_webhook_signing_secret: String::new(),
+            stripe_connect_mode: default_stripe_connect_mode(),
             stripe_api_base: default_stripe_api_base(),
             redis_url: String::new(),
             lnbits_enabled: false,
@@ -1029,6 +1044,10 @@ impl Default for MonetizationConfig {
             mock_users: Vec::new(),
         }
     }
+}
+
+fn default_stripe_connect_mode() -> String {
+    "direct".to_string()
 }
 
 fn default_stripe_api_base() -> String {
@@ -1102,6 +1121,27 @@ impl MonetizationConfig {
         }
         if self.webhook_signing_secret.is_empty() {
             return Err("MM_STRIPE_WEBHOOK_SECRET required when monetization enabled".into());
+        }
+        if !matches!(self.stripe_connect_mode.as_str(), "direct" | "destination") {
+            return Err(format!(
+                "stripe_connect_mode must be \"direct\" or \"destination\", got {:?}",
+                self.stripe_connect_mode
+            ));
+        }
+        // The Connect endpoint is how events from creators' own accounts arrive; without
+        // its secret they could not be verified. Demo mode (fake Stripe) has no Connect.
+        if !self.demo_mode {
+            if self.connect_webhook_signing_secret.is_empty() {
+                return Err(
+                    "MM_STRIPE_CONNECT_WEBHOOK_SECRET required when monetization uses Stripe"
+                        .into(),
+                );
+            }
+            if self.connect_webhook_signing_secret.len() < 32 {
+                return Err(
+                    "MM_STRIPE_CONNECT_WEBHOOK_SECRET must be at least 32 characters".into(),
+                );
+            }
         }
         if self.platform_fee_pct < 0.0 || self.platform_fee_pct > 0.50 {
             return Err("platform_fee_pct must be 0.0-0.50".into());
@@ -1731,6 +1771,14 @@ impl Config {
         if let Some(v) = read_env_or_file("MM_STRIPE_WEBHOOK_SECRET") {
             info!("Config override: MM_STRIPE_WEBHOOK_SECRET");
             self.monetization.webhook_signing_secret = v;
+        }
+        if let Some(v) = read_env_or_file("MM_STRIPE_CONNECT_WEBHOOK_SECRET") {
+            info!("Config override: MM_STRIPE_CONNECT_WEBHOOK_SECRET");
+            self.monetization.connect_webhook_signing_secret = v;
+        }
+        if let Ok(v) = std::env::var("MM_STRIPE_CONNECT_MODE") {
+            info!("Config override: MM_STRIPE_CONNECT_MODE = {v}");
+            self.monetization.stripe_connect_mode = v;
         }
         if let Ok(v) = std::env::var("MM_STRIPE_API_BASE") {
             info!("Config override: MM_STRIPE_API_BASE = {v}");
@@ -3076,6 +3124,7 @@ max_bitrate = 1000000
             postgres_url: String::new(),
             stripe_secret_key: "sk_test_xxx".into(),
             webhook_signing_secret: "whsec_xxx".into(),
+            connect_webhook_signing_secret: "whsec_connect_0123456789abcdef0123456789".into(),
             ..Default::default()
         };
         let err = cfg.validate().unwrap_err();
@@ -3089,6 +3138,7 @@ max_bitrate = 1000000
             postgres_url: "postgres://localhost/mm".into(),
             stripe_secret_key: String::new(),
             webhook_signing_secret: "whsec_xxx".into(),
+            connect_webhook_signing_secret: "whsec_connect_0123456789abcdef0123456789".into(),
             ..Default::default()
         };
         let err = cfg.validate().unwrap_err();
@@ -3108,6 +3158,51 @@ max_bitrate = 1000000
         assert!(err.contains("MM_STRIPE_WEBHOOK_SECRET"), "got: {err}");
     }
 
+    /// A monetized config that passes every rule, for the connect-mode tests.
+    fn connect_ready() -> MonetizationConfig {
+        MonetizationConfig {
+            enabled: true,
+            postgres_url: "postgres://localhost/mm".into(),
+            stripe_secret_key: "sk_test_x".into(),
+            webhook_signing_secret: "whsec_xxx".into(),
+            connect_webhook_signing_secret: "whsec_connect_0123456789abcdef0123456789".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn connect_mode_defaults_to_direct() {
+        assert_eq!(MonetizationConfig::default().stripe_connect_mode, "direct");
+    }
+
+    #[test]
+    fn connect_mode_rejects_unknown_value() {
+        let mut cfg = connect_ready();
+        assert!(cfg.validate().is_ok());
+        cfg.stripe_connect_mode = "destination".into();
+        assert!(cfg.validate().is_ok());
+        cfg.stripe_connect_mode = "platform".into();
+        let err = cfg.validate().unwrap_err();
+        assert!(err.contains("stripe_connect_mode"), "got: {err}");
+    }
+
+    #[test]
+    fn connect_secret_required_with_stripe() {
+        let mut cfg = connect_ready();
+        cfg.connect_webhook_signing_secret = String::new();
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            err.contains("MM_STRIPE_CONNECT_WEBHOOK_SECRET required when monetization uses Stripe"),
+            "got: {err}"
+        );
+        cfg.connect_webhook_signing_secret = "short".into();
+        let err = cfg.validate().unwrap_err();
+        assert!(err.contains("at least 32 characters"), "got: {err}");
+        cfg.demo_mode = true;
+        cfg.connect_webhook_signing_secret = String::new();
+        assert!(cfg.validate().is_ok(), "demo mode has no Connect endpoint");
+    }
+
     #[test]
     fn test_live_stripe_key_rejects_demo_mode() {
         let cfg = MonetizationConfig {
@@ -3115,6 +3210,7 @@ max_bitrate = 1000000
             postgres_url: "postgres://localhost/mm".into(),
             stripe_secret_key: "sk_live_realkey".into(),
             webhook_signing_secret: "whsec_xxx".into(),
+            connect_webhook_signing_secret: "whsec_connect_0123456789abcdef0123456789".into(),
             demo_mode: true,
             ..Default::default()
         };
@@ -3129,6 +3225,7 @@ max_bitrate = 1000000
             postgres_url: "postgres://localhost/mm".into(),
             stripe_secret_key: "sk_live_realkey".into(),
             webhook_signing_secret: "whsec_xxx".into(),
+            connect_webhook_signing_secret: "whsec_connect_0123456789abcdef0123456789".into(),
             stripe_api_base: "http://mm-fakestripe:8787/".into(),
             ..Default::default()
         };
@@ -3143,6 +3240,7 @@ max_bitrate = 1000000
             postgres_url: "postgres://localhost/mm".into(),
             stripe_secret_key: "sk_live_realkey".into(),
             webhook_signing_secret: "whsec_xxx".into(),
+            connect_webhook_signing_secret: "whsec_connect_0123456789abcdef0123456789".into(),
             // stripe_api_base defaults to https://api.stripe.com/, demo_mode false
             ..Default::default()
         };
@@ -3157,6 +3255,7 @@ max_bitrate = 1000000
             postgres_url: "postgres://localhost/mm".into(),
             stripe_secret_key: "sk_test_fakestripe".into(),
             webhook_signing_secret: "whsec_xxx".into(),
+            connect_webhook_signing_secret: "whsec_connect_0123456789abcdef0123456789".into(),
             stripe_api_base: "http://mm-fakestripe:8787/".into(),
             demo_mode: true,
             ..Default::default()
@@ -3170,6 +3269,7 @@ max_bitrate = 1000000
             postgres_url: "postgres://localhost/mm".into(),
             stripe_secret_key: key.into(),
             webhook_signing_secret: "whsec_xxx".into(),
+            connect_webhook_signing_secret: "whsec_connect_0123456789abcdef0123456789".into(),
             ..Default::default()
         }
     }
@@ -3270,6 +3370,7 @@ max_bitrate = 1000000
             postgres_url: "postgres://localhost/mm".into(),
             stripe_secret_key: "sk_test_xxx".into(),
             webhook_signing_secret: "whsec_xxx".into(),
+            connect_webhook_signing_secret: "whsec_connect_0123456789abcdef0123456789".into(),
             ..Default::default()
         };
 
@@ -3301,6 +3402,7 @@ max_bitrate = 1000000
             postgres_url: "postgres://localhost/mm".into(),
             stripe_secret_key: "sk_test_xxx".into(),
             webhook_signing_secret: "whsec_xxx".into(),
+            connect_webhook_signing_secret: "whsec_connect_0123456789abcdef0123456789".into(),
             min_donation_cents: 5000,
             max_donation_cents: 1000,
             ..Default::default()
@@ -3327,6 +3429,8 @@ max_bitrate = 1000000
             stripe_secret_key: "sk_test_xxx".into(),
             stripe_publishable_key: "pk_test_xxx".into(),
             webhook_signing_secret: "whsec_xxx".into(),
+            connect_webhook_signing_secret: "whsec_connect_0123456789abcdef0123456789".into(),
+            stripe_connect_mode: default_stripe_connect_mode(),
             stripe_api_base: default_stripe_api_base(),
             redis_url: String::new(),
             lnbits_enabled: false,
@@ -3396,6 +3500,8 @@ max_bitrate = 1000000
         config.monetization.postgres_url = "postgres://localhost/mm".into();
         config.monetization.stripe_secret_key = "sk_test_x".into();
         config.monetization.webhook_signing_secret = "whsec_x".into();
+        config.monetization.connect_webhook_signing_secret =
+            "whsec_connect_0123456789abcdef0123456789".into();
         assert!(config.monetization.validate().is_ok());
         let w = config.warnings();
         assert!(w.len() == 1 && w[0].contains("Redis URL has no authentication credentials"), "{w:?}");

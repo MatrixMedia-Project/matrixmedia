@@ -29,6 +29,51 @@ pub enum PaymentError {
     Internal(String),
 }
 
+/// Whose Stripe account holds the objects of a creator's sales.
+///
+/// `Direct`: the creator's own Standard connected account; the operator's
+/// account holds nothing. `Destination`: the operator's account takes the
+/// payment and transfers it on (legacy; a creator keeps the mode they
+/// onboarded with).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChargeMode {
+    Destination,
+    Direct,
+}
+
+impl ChargeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChargeMode::Destination => "destination",
+            ChargeMode::Direct => "direct",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<ChargeMode> {
+        match s {
+            "destination" => Some(ChargeMode::Destination),
+            "direct" => Some(ChargeMode::Direct),
+            _ => None,
+        }
+    }
+}
+
+/// The Stripe Connect account type a charge mode onboards creators with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectAccountType {
+    Standard,
+    Express,
+}
+
+impl ConnectAccountType {
+    pub fn for_mode(mode: ChargeMode) -> Self {
+        match mode {
+            ChargeMode::Direct => ConnectAccountType::Standard,
+            ChargeMode::Destination => ConnectAccountType::Express,
+        }
+    }
+}
+
 /// Request to create a checkout session (donation or subscription).
 #[derive(Debug, Clone)]
 pub struct CheckoutRequest {

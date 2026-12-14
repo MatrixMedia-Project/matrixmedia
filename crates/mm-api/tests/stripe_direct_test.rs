@@ -1,0 +1,410 @@
+//! Stripe direct charges: charge mode, per-account rows, tier prices.
+//!
+//! Signed webhooks and API calls against a real AppState + Postgres and a
+//! stub Stripe API; skipped without `MM_DATABASE_URL` like the other DB tests.
+//! The harness (`start`, `fixture`, `cleanup`, `send_event`) is shared by the
+//! tests below; each test uses fresh ids and removes only its own rows.
+#![allow(dead_code)]
+
+#[path = "support/stub_stripe_api.rs"]
+mod stub_stripe_api;
+
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+
+use hmac::{Hmac, Mac};
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+use sha2::Sha256;
+use sqlx::PgPool;
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use mm_api::middleware::{AuthConfig, tier_gate};
+use mm_api::settings_service::{BootOptions, SettingsService};
+use mm_api::state::{AppState, SharedState};
+use mm_api::stripe_accounts;
+use mm_core::cache::TokenCache;
+use mm_core::config::Config;
+use mm_core::config_handle::ConfigHandle;
+use mm_core::metrics::Metrics;
+use mm_core::permissions::TierPermissions;
+use mm_db::PgDatabase;
+use mm_db::test_support::require_or_try_pool;
+use mm_matrix::appservice::AppserviceHandler;
+use mm_matrix::client::HomeserverClient;
+use mm_payment::provider::ChargeMode;
+use mm_sfu::CircuitBreakerAdapter;
+use mm_sfu::livekit::LiveKitAdapter;
+use stub_stripe_api::StubStripeApi;
+
+const CONNECT_WEBHOOK_SECRET: &str = "whsec_connect_0123456789abcdef0123456789abcdef";
+const JWT_KEY: &str = "jwt-key-0123456789abcdefghijklmnopqrstuvwxyzABCDEF";
+const WEBHOOK_SECRET: &str = "whsec_test_0123456789abcdef0123456789abcdef";
+/// Nothing listens on the discard port, so no outbound call reaches a real service.
+const DEAD: &str = "http://127.0.0.1:9";
+
+/// Every test in this binary holds this for its whole body. The migration
+/// runner re-applies DDL, and DDL racing queries on the same tables in one
+/// binary is the known 40P01 deadlock; serialising the file rules it out.
+fn file_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+async fn ensure_migrations(pool: &PgPool) {
+    static APPLIED: OnceLock<Mutex<bool>> = OnceLock::new();
+    let mut applied = APPLIED.get_or_init(|| Mutex::new(false)).lock().await;
+    if !*applied {
+        mm_db::run_pg_migrations(pool).await.expect("migrations");
+        *applied = true;
+    }
+}
+
+struct Server {
+    base: String,
+    state: SharedState,
+    pool: PgPool,
+}
+
+/// A real AppState with monetization on. With `stripe`, its Stripe client
+/// talks to that stub; without, the state has no Stripe client.
+async fn start(stripe: Option<&StubStripeApi>) -> Option<Server> {
+    let pool = require_or_try_pool().await?;
+    ensure_migrations(&pool).await;
+    let database_url = std::env::var("MM_DATABASE_URL").expect("require_or_try_pool saw it");
+    let db = PgDatabase::new(&database_url).await.expect("database");
+
+    let mut config = Config::default();
+    config.matrix.homeserver_url = DEAD.into();
+    config.sfu.livekit_url = Some(DEAD.into());
+    // The settings service imports its base config into the shared database and overlays
+    // whatever rows are already there, so the first test binary to boot decides every
+    // later one's config. Boot it with the plain config the other AppState tests use (so
+    // nothing monetized is imported for them), and give the state its own handle, so a
+    // stored `monetization.enabled = false` cannot switch these routes off.
+    let settings = SettingsService::boot(
+        db.pool().clone(),
+        config.clone(),
+        None,
+        BootOptions::for_tests(),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("settings boot");
+    config.monetization.enabled = true;
+    config.monetization.subscriptions_enabled = true;
+    config.monetization.webhook_signing_secret = WEBHOOK_SECRET.into();
+    config.monetization.connect_webhook_signing_secret = CONNECT_WEBHOOK_SECRET.into();
+    config.server.public_url = Some("https://mm.example".into());
+
+    let hs_client = HomeserverClient::new(DEAD.into(), String::new(), "@bot:example.org".into());
+    let signup_pool = db.pool().clone();
+    let state: SharedState = Arc::new(AppState {
+        sfu: Box::new(CircuitBreakerAdapter::new(LiveKitAdapter::new(
+            DEAD.into(),
+            "key".into(),
+            "secret".into(),
+            None,
+        ))),
+        appservice_handler: AppserviceHandler::new(hs_client.clone()),
+        hs_client,
+        db: Box::new(db),
+        token_cache: TokenCache::default(),
+        config_handle: ConfigHandle::new(config),
+        settings,
+        metrics: Metrics::new(),
+        started_at: std::time::Instant::now(),
+        pg_pool: Some(pool.clone()),
+        stripe_client: stripe.map(|s| stripe::Client::from_url(s.base().as_str(), "sk_test_stub")),
+        payment_registry: None,
+        lnurl_client: mm_payment::lnurl::LnurlPayClient::new(),
+        entitlement_service: None,
+        redis: None,
+        ad_engine: None,
+        switch_pool: None,
+        broadcast_servers: Arc::new(mm_api::broadcast_servers::SnapshotCell::new()),
+        ad_switches: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        signup_limiter: mm_api::rate_limit::LiveQuotaLimiter::new(5),
+        signup_avail_limiter: mm_api::rate_limit::SignupRateLimiter::new(60),
+        synapse_admin: Arc::new(mm_core::synapse_admin::SynapseAdminClient::new(
+            DEAD,
+            String::new(),
+        )),
+        signup_pool,
+        announcement_cache: Arc::new(moka::future::Cache::builder().max_capacity(1).build()),
+        feed_cache: Arc::new(moka::future::Cache::builder().max_capacity(10).build()),
+        feed_limiter: mm_api::rate_limit::SignupRateLimiter::new(1800),
+        search_limiter: mm_api::rate_limit::LiveQuotaLimiter::per_minute(60),
+        moderation_report_limiter: mm_api::rate_limit::SignupRateLimiter::new(10),
+        // Built as startup.rs builds it: the 60 s TTL is what makes a stale entry visible.
+        permissions_cache: Arc::new(tier_gate::new_permissions_cache()),
+        trending_engine: None,
+        media_storage: std::sync::Arc::new(mm_core::media::LocalStorage::new(
+            std::env::temp_dir().join("mm-test-media"),
+        )),
+    });
+
+    let auth = AuthConfig {
+        jwt_signing_key: JWT_KEY.into(),
+        admin_token: String::new(),
+        hs_token: String::new(),
+        matrix_homeserver_url: String::new(),
+    };
+    let router = mm_api::client_router(state.clone()).layer(axum::Extension(auth));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    Some(Server {
+        base: format!("http://{addr}"),
+        state,
+        pool,
+    })
+}
+
+/// Fresh ids per test, so tests sharing the database never see each other's rows.
+struct Fixture {
+    creator: String,
+    subscriber: String,
+    room: String,
+}
+
+fn fixture(tag: &str) -> Fixture {
+    let n = Uuid::new_v4().simple().to_string();
+    Fixture {
+        creator: format!("@sd_creator_{tag}_{n}:s"),
+        subscriber: format!("@sd_viewer_{tag}_{n}:s"),
+        room: format!("!sd_{tag}_{n}:s"),
+    }
+}
+
+/// Drops the fixture's creator profile, subscriptions, donations and tiers
+/// (a tier's `mm_tier_prices` rows go with it), and the `mm_webhook_log` rows
+/// of `events`.
+async fn cleanup(pool: &PgPool, f: &Fixture, events: &[&str]) {
+    for sql in [
+        "DELETE FROM mm_subscriptions WHERE creator_user_id = $1",
+        "DELETE FROM mm_donations WHERE recipient_user_id = $1",
+        "DELETE FROM mm_subscription_tiers WHERE creator_user_id = $1",
+        "DELETE FROM mm_creator_profiles WHERE user_id = $1",
+    ] {
+        sqlx::query(sql)
+            .bind(&f.creator)
+            .execute(pool)
+            .await
+            .expect("cleanup fixture rows");
+    }
+    sqlx::query("DELETE FROM mm_webhook_log WHERE stripe_event_id = ANY($1)")
+        .bind(events)
+        .execute(pool)
+        .await
+        .expect("cleanup webhook log");
+}
+
+/// A creator profile for the fixture. `account` is the current account and
+/// `mode` its stored mode (`None` = NULL, as before direct charges);
+/// `pending` the account being connected in its place.
+async fn creator_profile(
+    pool: &PgPool,
+    f: &Fixture,
+    account: Option<&str>,
+    mode: Option<&str>,
+    pending: Option<(&str, &str)>,
+) {
+    sqlx::query(
+        "INSERT INTO mm_creator_profiles
+            (user_id, display_name, stripe_account_id, stripe_connect_mode,
+             stripe_account_pending_id, stripe_pending_mode, onboarding_complete)
+         VALUES ($1, 'Creator', $2, $3, $4, $5, $2 IS NOT NULL)",
+    )
+    .bind(&f.creator)
+    .bind(account)
+    .bind(mode)
+    .bind(pending.map(|p| p.0))
+    .bind(pending.map(|p| p.1))
+    .execute(pool)
+    .await
+    .expect("create creator profile");
+}
+
+/// A paid tier in the fixture's room, with `price` as its legacy
+/// `stripe_price_id` when given.
+async fn tier_with_price(pool: &PgPool, f: &Fixture, price: Option<&str>) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO mm_subscription_tiers
+            (creator_user_id, room_id, tier_level, name, price_cents, currency,
+             perks_json, permissions, is_active, stripe_price_id)
+         VALUES ($1, $2, 1, 'Supporter', 500, 'usd', '[]'::jsonb, $3, true, $4)
+         RETURNING id",
+    )
+    .bind(&f.creator)
+    .bind(&f.room)
+    .bind(serde_json::to_value(TierPermissions::full_size_user_default()).unwrap())
+    .bind(price)
+    .fetch_one(pool)
+    .await
+    .expect("create tier")
+}
+
+/// POST a Stripe event with id `event_id` to the webhook, signed the way
+/// Stripe signs it, and return the status it answered.
+async fn send_event(s: &Server, event_id: &str, event_type: &str, object: Value) -> StatusCode {
+    let now = chrono::Utc::now().timestamp();
+    let payload = json!({
+        "id": event_id,
+        "object": "event",
+        "api_version": "2024-11-20.acacia",
+        "created": now,
+        "data": { "object": object },
+        "livemode": false,
+        "pending_webhooks": 0,
+        "request": { "id": null, "idempotency_key": null },
+        "type": event_type,
+    })
+    .to_string();
+    let mut mac = Hmac::<Sha256>::new_from_slice(WEBHOOK_SECRET.as_bytes()).unwrap();
+    mac.update(format!("{now}.{payload}").as_bytes());
+    let signature = format!("t={now},v1={}", hex::encode(mac.finalize().into_bytes()));
+
+    reqwest::Client::new()
+        .post(format!("{}/_mm/webhooks/stripe", s.base))
+        .header("Content-Type", "application/json")
+        .header("Stripe-Signature", signature)
+        .body(payload)
+        .send()
+        .await
+        .expect("webhook request")
+        .status()
+}
+
+/// A Stripe-shaped id unique to this run: `<prefix>_<uuid>`.
+fn new_id(prefix: &str) -> String {
+    format!("{prefix}_{}", Uuid::new_v4().simple())
+}
+
+#[tokio::test]
+async fn migration_backfills_destination_and_tier_prices() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else {
+        return;
+    };
+    let f = fixture("mig");
+    let account = new_id("acct_t1");
+    let price = new_id("price_t1");
+    creator_profile(&s.pool, &f, Some(&account), None, None).await;
+    let tier = tier_with_price(&s.pool, &f, Some(&price)).await;
+
+    // The runner applies a migration once and `start` already ran it, so run the
+    // file again over the rows a pre-direct database holds. It must be re-runnable.
+    let sql = include_str!("../../mm-db/migrations/V081__stripe_direct_charges.sql");
+    for _ in 0..2 {
+        sqlx::raw_sql(sql)
+            .execute(&s.pool)
+            .await
+            .expect("V081 re-runs cleanly");
+    }
+
+    let mode: Option<String> = sqlx::query_scalar(
+        "SELECT stripe_connect_mode FROM mm_creator_profiles WHERE user_id = $1",
+    )
+    .bind(&f.creator)
+    .fetch_one(&s.pool)
+    .await
+    .expect("mode");
+    assert_eq!(mode.as_deref(), Some("destination"));
+    let prices: Vec<(Option<String>, String)> = sqlx::query_as(
+        "SELECT stripe_account_id, stripe_price_id FROM mm_tier_prices WHERE tier_id = $1",
+    )
+    .bind(tier)
+    .fetch_all(&s.pool)
+    .await
+    .expect("tier prices");
+    assert_eq!(prices, vec![(None, price)]);
+    cleanup(&s.pool, &f, &[]).await;
+}
+
+#[tokio::test]
+async fn creator_by_account_finds_pending_account() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else {
+        return;
+    };
+    let f = fixture("pend");
+    let old = new_id("acct_old");
+    let new = new_id("acct_new");
+    creator_profile(
+        &s.pool,
+        &f,
+        Some(&old),
+        Some("direct"),
+        Some((&new, "direct")),
+    )
+    .await;
+
+    let by_new = stripe_accounts::creator_by_account(&s.pool, &new)
+        .await
+        .expect("query")
+        .expect("pending account is found");
+    assert_eq!(by_new.user_id, f.creator);
+    assert_eq!(by_new.pending_account_id.as_deref(), Some(new.as_str()));
+    assert_eq!(by_new.pending_mode, Some(ChargeMode::Direct));
+    assert_eq!(by_new.account_id.as_deref(), Some(old.as_str()));
+
+    let by_old = stripe_accounts::creator_by_account(&s.pool, &old)
+        .await
+        .unwrap()
+        .expect("current account is found");
+    assert_eq!(by_old.user_id, f.creator);
+    assert!(
+        stripe_accounts::creator_by_account(&s.pool, "acct_nobody_here")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let acct = stripe_accounts::creator_payment_account(&s.pool, &f.creator)
+        .await
+        .unwrap()
+        .expect("profile");
+    assert_eq!(acct.mode, ChargeMode::Direct);
+    assert!(!acct.deauthorized);
+    cleanup(&s.pool, &f, &[]).await;
+}
+
+/// A NULL stored mode on a connected account reads as Destination.
+#[tokio::test]
+async fn null_mode_with_an_account_reads_as_destination() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else {
+        return;
+    };
+    let f = fixture("nullmode");
+    creator_profile(&s.pool, &f, Some(&new_id("acct_legacy")), None, None).await;
+    let acct = stripe_accounts::creator_payment_account(&s.pool, &f.creator)
+        .await
+        .unwrap()
+        .expect("profile");
+    assert_eq!(acct.mode, ChargeMode::Destination);
+    cleanup(&s.pool, &f, &[]).await;
+}
+
+#[tokio::test]
+async fn stripe_client_for_and_server_charge_mode() {
+    let _file = file_lock().lock().await;
+    let none = start(None).await;
+    let Some(s) = none else {
+        return;
+    };
+    assert!(stripe_accounts::stripe_client_for(&s.state, None).is_none());
+    assert!(stripe_accounts::stripe_client_for(&s.state, Some("acct_x")).is_none());
+    assert_eq!(
+        stripe_accounts::server_charge_mode(&s.state),
+        ChargeMode::Direct
+    );
+
+    let stub = StubStripeApi::start().await;
+    let s = start(Some(&stub)).await.expect("db available");
+    assert!(stripe_accounts::stripe_client_for(&s.state, None).is_some());
+    assert!(stripe_accounts::stripe_client_for(&s.state, Some("acct_x")).is_some());
+}

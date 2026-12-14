@@ -588,7 +588,7 @@ class MMStreamConfig {
 }
 
 // ---------------------------------------------------------------------------
-// Lightning Network types (Phase 10 — LNBits)
+// Lightning Network types
 // ---------------------------------------------------------------------------
 
 /// Lightning invoice for a donation.

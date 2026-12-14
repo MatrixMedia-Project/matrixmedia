@@ -904,13 +904,21 @@ components:
 
     CreatorOnboardRequest:
       type: object
-      required:
-        - display_name
       properties:
         display_name:
           type: string
           maxLength: 256
-          description: Creator display name shown to viewers.
+          description: >-
+            Creator display name shown to viewers. Optional: when omitted, an
+            existing profile keeps its stored name and a new one gets the
+            creator's Matrix user id.
+        reconnect:
+          type: boolean
+          default: false
+          description: >-
+            Connect a NEW Stripe account in place of the current one. The new
+            account is pending and becomes current when Stripe enables its
+            charges; the current account keeps taking payments meanwhile.
 
     CreatorOnboardResponse:
       type: object
@@ -926,6 +934,42 @@ components:
           type: string
           format: uri
           description: Stripe Connect onboarding URL. Redirect the creator here.
+
+    CreatorStripeStatus:
+      type: object
+      description: >-
+        The creator's Stripe connection. Present on `GET /creator/profile`
+        once the creator has started onboarding.
+      required:
+        - connected
+        - mode
+        - charges_enabled
+        - tax_collection_active
+        - reconnect_pending
+        - disconnected
+      properties:
+        connected:
+          type: boolean
+          description: An account is stored and has not been deauthorized.
+        mode:
+          type: [string, "null"]
+          enum: [direct, destination, null]
+          description: The account's mode while connected, else `null`.
+        charges_enabled:
+          type: boolean
+          description: Stripe has enabled charges on the current account.
+        tax_collection_active:
+          type: boolean
+          description: >-
+            Stripe Tax is ready on a direct creator's account (subscriptions
+            collect tax; tips never do). `false` for destination accounts and
+            when Stripe's tax settings could not be read in time.
+        reconnect_pending:
+          type: boolean
+          description: A replacement account is being connected.
+        disconnected:
+          type: boolean
+          description: The creator revoked MatrixMedia's access at Stripe.
 
     CreatorProfile:
       type: object
@@ -947,6 +991,14 @@ components:
         onboarding_complete:
           type: boolean
           description: Whether Stripe Connect onboarding is finished (charges_enabled).
+        stripe:
+          $ref: "#/components/schemas/CreatorStripeStatus"
+        server_mode:
+          type: string
+          enum: [direct, destination]
+          description: >-
+            The mode (`MM_STRIPE_CONNECT_MODE`) a creator who connects Stripe
+            now would get. Returned by `GET /creator/profile` only.
         platform_fee_pct:
           type: number
           format: double
@@ -999,7 +1051,9 @@ components:
       description: |
         Lightning invoice metadata returned for
         `payment_provider == "lightning"`. Sufficient for the client to render
-        a QR + poll payment status. Mirrors mm-api's `LightningInvoice` serde
+        a QR and pay from a wallet. The invoice is requested from the creator's
+        own wallet through their Lightning Address, and the server offers no
+        status endpoint for it. Mirrors mm-api's `LightningInvoice` serde
         struct (`crates/mm-api/src/monetization.rs`).
       required:
         - bolt11
@@ -1010,7 +1064,7 @@ components:
           description: BOLT11 invoice string (e.g. `lnbc500m1...`).
         payment_hash:
           type: string
-          description: Payment hash (hex), used for status polling.
+          description: Payment hash (hex) of the invoice.
         qr_data_url:
           type: ["string", "null"]
           description: QR code as `data:image/svg+xml;base64,...`.
@@ -3817,15 +3871,25 @@ paths:
     post:
       operationId: creatorOnboard
       tags: [monetization-creator]
-      summary: Start Stripe Connect onboarding
+      summary: Start or resume Stripe Connect onboarding
       description: |
-        Creates a Stripe Connect Express account for the authenticated user and returns
-        a Stripe-hosted onboarding URL. The creator completes identity verification,
-        bank account setup, and tax info on Stripe. An `account.updated` webhook marks
-        onboarding as complete.
+        Returns a Stripe-hosted onboarding URL for the authenticated user. The creator
+        completes identity verification, bank account setup, and tax info on Stripe. An
+        `account.updated` webhook marks onboarding as complete.
 
-        Idempotent: if the creator already has a profile, returns the existing profile
-        with a fresh onboarding URL (if not yet complete).
+        What happens depends on the creator's stored Stripe account:
+
+        | Creator's state | Result |
+        |---|---|
+        | No account | A new account is created in the server's mode (`MM_STRIPE_CONNECT_MODE`): `direct` creates a Standard account, `destination` an Express account. |
+        | A connected account | A fresh onboarding link for the same account; no new account. |
+        | A pending replacement account (see `reconnect`) | A fresh link for the pending account. |
+        | A disconnected (deauthorized) account | A new account is created and becomes the current one. |
+        | Any account, and `reconnect: true` | A new PENDING account is created. It becomes the current account when Stripe enables its charges; until then the current account keeps working. |
+
+        `display_name` is optional: an existing profile keeps its stored name, and a new
+        profile without one uses the creator's Matrix user id. The response shape is the
+        same in every case.
 
         **Rate limit:** 3 requests per hour per user.
       security:
@@ -3838,7 +3902,7 @@ paths:
               $ref: "#/components/schemas/CreatorOnboardRequest"
       responses:
         "200":
-          description: Onboarding URL created (or profile already complete).
+          description: Onboarding URL created (a fresh link for an existing account, or a link for a new one).
           content:
             application/json:
               schema:
@@ -3911,7 +3975,13 @@ paths:
       summary: Create a donation (tip)
       description: |
         Creates a donation to the host of the specified stream. Returns a Stripe
-        Checkout URL for payment. On successful payment, Stripe fires a
+        Checkout URL for payment, or, with `payment_provider: "lightning"`, a
+        BOLT11 invoice from the creator's own wallet. Lightning requires the
+        creator to have set a Lightning Address: there is no operator wallet to
+        fall back to, and a creator without one is refused with `412`. For a
+        Stripe tip, the Checkout Session is created on the creator's own Stripe
+        account when the creator connected in `direct` mode, and carries no tax.
+        On successful payment, Stripe fires a
         `checkout.session.completed` webhook which records the donation and emits
         a Matrix donation event for the overlay (`com.matrixmedia.donation` while
         the legacy contract is active, `dev.matrixmedia.donation` after; ADR-0011).
@@ -3956,6 +4026,19 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/CreatorNotOnboarded"
+        "412":
+          description: |
+            The creator cannot take this kind of payment yet: they have not
+            completed Stripe onboarding, or (for `payment_provider: "lightning"`)
+            they have not added a Lightning Address.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: MM_CREATOR_NOT_ONBOARDED
+                message: "This creator can't receive Lightning payments yet: they haven't added a Lightning Address."
+                retry_after_ms: null
         "404":
           $ref: "#/components/responses/StreamNotFound"
         "429":
@@ -4524,9 +4607,12 @@ paths:
     post:
       operationId: stripeWebhook
       tags: [monetization-webhook]
-      summary: Stripe webhook handler
+      summary: Stripe webhook handler (the operator's own account)
       description: |
-        Receives and processes Stripe webhook events. Signature verified using the
+        Receives and processes Stripe webhook events from the operator's own Stripe
+        account: destination-mode creators and objects on the platform account. Events
+        from creators' connected accounts arrive on `/_mm/webhooks/stripe/connect`.
+        Signature verified using the
         `stripe` crate's built-in `Webhook::construct_event`. Idempotent via
         `mm_webhook_log` table (dedup on `event.id`).
 
@@ -4556,6 +4642,64 @@ paths:
       responses:
         "200":
           description: Webhook processed (or duplicate skipped).
+        "400":
+          description: Invalid signature or malformed payload.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: MM_WEBHOOK_INVALID
+                message: "Invalid Stripe webhook signature."
+                retry_after_ms: null
+        "503":
+          description: Temporary failure, empty body; Stripe redelivers the event.
+
+  /_mm/webhooks/stripe/connect:
+    post:
+      operationId: stripeConnectWebhook
+      tags: [monetization-webhook]
+      summary: Stripe Connect webhook handler (creators' connected accounts)
+      description: |
+        Receives Stripe Connect events from creators' connected accounts, used by
+        `direct`-mode creators. Signed with its own secret,
+        `MM_STRIPE_CONNECT_WEBHOOK_SECRET` (`monetization.connect_webhook_signing_secret`),
+        which is required whenever monetization uses Stripe and demo mode is off. Same
+        verification, de-duplication (`mm_webhook_log`) and retry behaviour as
+        `/_mm/webhooks/stripe`.
+
+        Create both webhook endpoints through the Stripe API with
+        `api_version=2023-10-16`, the version the server's Stripe library parses. On this
+        endpoint, set `connect=true` and register the events below.
+
+        Handled events: `checkout.session.completed`, `customer.subscription.updated`,
+        `customer.subscription.deleted`, `invoice.paid`, `invoice.payment_failed`,
+        `charge.refunded`, `charge.dispute.created`, `account.updated`,
+        `account.application.deauthorized`.
+
+        Every event must carry the connected account it came from; an event without one
+        is recorded and ignored. An event only changes data that belongs to that
+        account: a mismatch with the stored account is logged, recorded and answered
+        `200` as a permanent no-op.
+
+        **No MM auth required** -- verification via Stripe-Signature header.
+      parameters:
+        - name: Stripe-Signature
+          in: header
+          required: true
+          description: Stripe webhook signature header.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: Raw Stripe event payload.
+      responses:
+        "200":
+          description: Webhook processed (or duplicate skipped, or ignored).
         "400":
           description: Invalid signature or malformed payload.
           content:

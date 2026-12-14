@@ -13,15 +13,21 @@ continues briefly while the payment is retried, then ends.
 
 ## Who you pay
 
-Payments are processed by Stripe on the operator's Stripe account. Stripe
-passes the amount, less any platform fee the operator has set (none by
-default), to the creator.
+You buy from the creator. Card payments are processed by Stripe on the
+creator's own Stripe account: the charge, receipt and statement line
+carry the creator's name, and the money goes to the creator, not to the
+operator. The operator sets no platform fee by default; if it sets one,
+Stripe takes it from the creator's payment. Tips (donations) are paid the
+same way. A Lightning tip goes from your wallet to the creator's own
+Lightning Address.
 
 ## Taxes
 
-The intended default is Stripe Tax, which adds any sales tax or VAT due
-where you live and shows it at checkout before you pay. This release does
-not turn Stripe Tax on yet, so no tax is added to the price shown.
+Because you buy from the creator, tax on a subscription is the
+creator's to collect. When the creator has turned on Stripe Tax in their
+own Stripe settings, it adds any sales tax or VAT due where you live and
+shows it at checkout before you pay. Otherwise no tax is added to the
+price shown. Tips carry no tax at checkout.
 
 ## Managing your subscription
 
@@ -37,9 +43,15 @@ date and receipts, and you can:
 
 ## Refunds and disputes
 
-Refunds and disputes are handled by the operator through Stripe. When a
-payment is fully refunded or disputed, access ends and the subscription
-stops renewing.
+Refunds and disputes are handled by the creator on their Stripe account;
+the operator does not hold your payment. When a payment is fully
+refunded or disputed, access ends and the subscription stops renewing.
+
+If the creator disconnects their payments from MatrixMedia, you get a
+message saying so. Your access through MatrixMedia ends on the last day
+of the period you paid for. Stripe keeps billing you on the creator's
+account until you cancel there: use the link in your Stripe receipt, or
+ask the creator.
 Statutory refund and withdrawal rights in your country are not affected
 by these terms.
 

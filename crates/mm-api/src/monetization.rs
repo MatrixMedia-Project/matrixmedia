@@ -1697,65 +1697,73 @@ async fn sync_subscription_row(
     Ok(())
 }
 
-/// A dispute or a refund on a subscription payment revokes access at once
-/// (acceptance: <60 s from the webhook — this handler *is* the webhook, and
-/// it invalidates both entitlement caches before returning).
+/// A dispute, or a full refund, of a subscription payment revokes access at
+/// once (acceptance: <60 s from the webhook — this handler *is* the webhook,
+/// and it invalidates both entitlement caches before returning) and ends the
+/// subscription at Stripe, so it is not billed again. A partial refund
+/// changes nothing.
 async fn handle_charge_revoked(
     state: &SharedState,
     event: &stripe::Event,
     kind: &str,
 ) -> Result<(), MMError> {
-    // Resolve charge -> invoice -> subscription. The payload's invoice is
-    // an id; with a Stripe client we can walk it, without one we can only
-    // log (the mock provider never emits charge events).
-    let invoice_id: Option<String> = match &event.data.object {
-        stripe::EventObject::Dispute(d) => d.charge.id().as_str().to_owned().into(),
-        stripe::EventObject::Charge(c) => c.invoice.as_ref().map(|i| i.id().as_str().to_owned()),
-        _ => None,
-    };
-    let stripe_sub_id = match (&invoice_id, &state.stripe_client) {
-        (Some(_), Some(client)) => {
-            // Dispute carries the charge id, refund carries the invoice id;
-            // both walks end at an invoice whose subscription we read.
-            let inv_id = invoice_id.clone().unwrap();
-            let invoice = if inv_id.starts_with("ch_") {
-                let charge = stripe::Charge::retrieve(client, &inv_id.parse().map_err(|_| MMError::Stripe("bad charge id".into()))?, &[])
-                    .await
-                    .map_err(|e| MMError::Stripe(e.to_string()))?;
-                match charge.invoice {
-                    Some(inv) => stripe::Invoice::retrieve(client, &inv.id().parse().map_err(|_| MMError::Stripe("bad invoice id".into()))?, &[])
-                        .await
-                        .map_err(|e| MMError::Stripe(e.to_string()))?,
-                    None => return Ok(()),
-                }
-            } else {
-                stripe::Invoice::retrieve(client, &inv_id.parse().map_err(|_| MMError::Stripe("bad invoice id".into()))?, &[])
-                    .await
-                    .map_err(|e| MMError::Stripe(e.to_string()))?
-            };
-            invoice_subscription_id(&invoice)
+    // A refund carries the charge, which names the invoice it paid; a
+    // dispute carries only the disputed charge's id.
+    let (invoice_id, charge_id) = match &event.data.object {
+        stripe::EventObject::Dispute(d) => (None, Some(d.charge.id())),
+        stripe::EventObject::Charge(c) if !c.refunded => {
+            tracing::info!(
+                charge_id = %c.id,
+                amount_refunded = c.amount_refunded,
+                "Partial refund; access and billing unchanged"
+            );
+            return Ok(());
         }
-        _ => None,
+        stripe::EventObject::Charge(c) => (c.invoice.as_ref().map(|i| i.id()), None),
+        _ => (None, None),
     };
     let pool = match pg_pool(state) {
         Ok(p) => p,
         Err(_) => return Ok(()),
     };
-    // No-walk fallback: a refund's charge names its invoice, and invoice
-    // webhooks keep last_invoice_id current — match the subscription by it.
-    let stripe_sub_id = match stripe_sub_id {
-        Some(id) => Some(id),
-        None => match &invoice_id {
-            Some(inv) if inv.starts_with("in_") => sqlx::query_scalar(
-                "SELECT stripe_subscription_id FROM mm_subscriptions WHERE last_invoice_id = $1",
-            )
-            .bind(inv)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| MMError::Database(e.to_string()))?
-            .flatten(),
-            _ => None,
-        },
+    // The refunded invoice is matched against the receipt the row recorded
+    // (invoice webhooks keep last_invoice_id current) with no API call, so
+    // this resolves against a Stripe without invoice or charge routes too.
+    let recorded: Option<String> = match &invoice_id {
+        Some(inv) => sqlx::query_scalar(
+            "SELECT stripe_subscription_id FROM mm_subscriptions WHERE last_invoice_id = $1",
+        )
+        .bind(inv.as_str())
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?
+        .flatten(),
+        None => None,
+    };
+    // Otherwise walk charge -> invoice -> subscription through the client.
+    let stripe_sub_id = match (recorded, &state.stripe_client) {
+        (Some(id), _) => Some(id),
+        (None, Some(client)) => {
+            let invoice_id = match (invoice_id, charge_id) {
+                (Some(inv), _) => Some(inv),
+                (None, Some(ch)) => stripe::Charge::retrieve(client, &ch, &[])
+                    .await
+                    .map_err(stripe_call_error)?
+                    .invoice
+                    .map(|i| i.id()),
+                (None, None) => None,
+            };
+            match invoice_id {
+                Some(inv) => {
+                    let invoice = stripe::Invoice::retrieve(client, &inv, &[])
+                        .await
+                        .map_err(stripe_call_error)?;
+                    invoice_subscription_id(&invoice)
+                }
+                None => None,
+            }
+        }
+        (None, None) => None,
     };
     let Some(stripe_sub_id) = stripe_sub_id else {
         tracing::warn!(kind, "charge event without a resolvable subscription; nothing revoked");
@@ -1776,7 +1784,50 @@ async fn handle_charge_revoked(
         state.metrics.subscriptions_active.dec();
         subscription_changed(state, &row).await;
     }
-    Ok(())
+    // Keyed on the resolved id, not on the UPDATE returning a row: the
+    // redelivery after a failed cancel finds the row already cancelled and
+    // still cancels at Stripe.
+    cancel_at_stripe_now(state, &stripe_sub_id).await
+}
+
+/// End `stripe_sub_id` at Stripe now, so it is never billed again. Without a
+/// Stripe client, or for an id that is not a real `sub_` id (a mock row),
+/// there is nothing to end. A subscription Stripe already ended, or no
+/// longer has (404), counts as ended.
+async fn cancel_at_stripe_now(state: &SharedState, stripe_sub_id: &str) -> Result<(), MMError> {
+    let Some(client) = &state.stripe_client else {
+        return Ok(());
+    };
+    if !stripe_sub_id.starts_with("sub_") {
+        return Ok(());
+    }
+    let sid: stripe::SubscriptionId = stripe_sub_id
+        .parse()
+        .map_err(|_| MMError::Internal(format!("Invalid subscription id {stripe_sub_id}")))?;
+    let gone = |e: &stripe::StripeError| matches!(e, stripe::StripeError::Stripe(req) if req.http_status == 404);
+    match stripe::Subscription::retrieve(client, &sid, &[]).await {
+        Ok(sub) if sub.status == stripe::SubscriptionStatus::Canceled => return Ok(()),
+        Ok(_) => {}
+        Err(e) if gone(&e) => {
+            tracing::info!(
+                stripe_subscription_id = stripe_sub_id,
+                "Stripe no longer has the subscription; nothing to cancel"
+            );
+            return Ok(());
+        }
+        Err(e) => return Err(stripe_call_error(e)),
+    }
+    match stripe::Subscription::cancel(client, &sid, stripe::CancelSubscription::default()).await {
+        Ok(_) => {
+            tracing::info!(
+                stripe_subscription_id = stripe_sub_id,
+                "Stripe subscription cancelled now"
+            );
+            Ok(())
+        }
+        Err(e) if gone(&e) => Ok(()),
+        Err(e) => Err(stripe_call_error(e)),
+    }
 }
 
 fn invoice_subscription_id(invoice: &stripe::Invoice) -> Option<String> {

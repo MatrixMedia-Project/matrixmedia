@@ -530,6 +530,7 @@ pub async fn run(
     // recorded for the operator report. Runs only make sense with a pool.
     if shared_state.pg_pool.is_some() {
         mm_api::subs_reconcile::spawn(shared_state.clone());
+        mm_api::monetization::spawn_lapsed_cancellation_sweep(shared_state.clone());
     }
 
     // Re-attach MP4 transcode pollers to rows orphaned by a restart

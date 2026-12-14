@@ -1442,9 +1442,9 @@ export interface paths {
          *     While it is `active` or `past_due`, a repeat call is refused with 409
          *     `MM_ALREADY_SUBSCRIBED`. Once it is `incomplete` (an abandoned checkout),
          *     `cancelled` or `expired`, a repeat call reuses it: a fresh checkout on the
-         *     same `subscription_id`. An `active` subscription with a pending cancel
-         *     whose `current_period_end` has passed counts as ended and is reused the
-         *     same way.
+         *     same `subscription_id`. An `active` or `past_due` subscription with a
+         *     pending cancel whose `current_period_end` has passed counts as ended and
+         *     is reused the same way.
          *
          *     **Rate limit:** 5 requests per minute per user.
          */
@@ -1471,6 +1471,7 @@ export interface paths {
          *
          *     - `active`: ends at the end of the current billing period. Stripe is told
          *       to stop renewing, and access continues until `current_period_end`.
+         *       If Stripe has already ended the subscription, it ends at once.
          *     - `active` with a cancel already pending: a no-op.
          *     - `past_due` (a renewal payment failed) and `incomplete`: end at once
          *       (at Stripe too for `past_due`).

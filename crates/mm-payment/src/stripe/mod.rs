@@ -71,15 +71,8 @@ impl PaymentProvider for StripeProvider {
         &self,
         req: CheckoutRequest,
     ) -> Result<CheckoutResponse, PaymentError> {
-        match req.charge_mode {
-            crate::provider::ChargeMode::Destination => {
-                checkout::create_checkout_session(&self.client, req).await
-            }
-            crate::provider::ChargeMode::Direct => {
-                let client = checkout::direct_client(&self.client, &req)?;
-                checkout::create_checkout_session(&client, req).await
-            }
-        }
+        // The charge mode picks the account inside the checkout path.
+        checkout::create_checkout_session(&self.client, req).await
     }
 
     async fn verify_webhook(

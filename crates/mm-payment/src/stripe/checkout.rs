@@ -2,23 +2,28 @@
 
 use crate::provider::{ChargeMode, CheckoutMode, CheckoutRequest, CheckoutResponse, PaymentError};
 
-/// Create a Stripe Checkout Session.
+/// Create a Stripe Checkout Session, given the platform client.
 ///
 /// For donations: mode = "payment" with transfer_data to creator's connected account.
 /// For subscriptions: mode = "subscription", also a destination charge: transfer_data
 /// to the creator's connected account, minus application_fee_percent.
 ///
 /// In `ChargeMode::Direct` the session is created ON the creator's account:
-/// `client` must already carry the `Stripe-Account` header (see
-/// [`direct_client`]), and the request has no `transfer_data`.
-pub async fn create_checkout_session(
-    client: &stripe::Client,
+/// this function adds the `Stripe-Account` header itself ([`direct_client`]),
+/// so a direct request is never sent without it, and the request has no
+/// `transfer_data`.
+pub(crate) async fn create_checkout_session(
+    platform: &stripe::Client,
     req: CheckoutRequest,
 ) -> Result<CheckoutResponse, PaymentError> {
+    let client = match req.charge_mode {
+        ChargeMode::Destination => platform.clone(),
+        ChargeMode::Direct => direct_client(platform, &req)?,
+    };
     let params = build_params(&req)?;
 
     // Create the session
-    let session = stripe::CheckoutSession::create(client, params)
+    let session = stripe::CheckoutSession::create(&client, params)
         .await
         .map_err(|e| {
             PaymentError::PaymentFailed(format!("Stripe checkout creation failed: {e}"))
@@ -36,7 +41,7 @@ pub async fn create_checkout_session(
 
 /// The client for a direct charge: `platform` with the creator's account in
 /// the `Stripe-Account` header, so the session lives on that account.
-pub fn direct_client(
+fn direct_client(
     platform: &stripe::Client,
     req: &CheckoutRequest,
 ) -> Result<stripe::Client, PaymentError> {
@@ -229,6 +234,81 @@ mod tests {
             price_id: None,
             charge_mode: mode,
             ..subscription_request()
+        }
+    }
+
+    /// A one-request Stripe stand-in: answers the next request with a
+    /// checkout session and hands back that request's header lines.
+    async fn one_request_stripe() -> (String, tokio::sync::oneshot::Receiver<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/", listener.local_addr().unwrap());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 4096];
+            let head_end = loop {
+                let n = conn.read(&mut buf).await.unwrap();
+                seen.extend_from_slice(&buf[..n]);
+                if let Some(i) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break i;
+                }
+            };
+            let head = String::from_utf8_lossy(&seen[..head_end]).to_lowercase();
+            let body = serde_json::json!({
+                "id": "cs_test_1",
+                "object": "checkout.session",
+                "url": "https://checkout.stripe.test/cs_test_1",
+                "automatic_tax": { "enabled": false, "liability": null, "status": null },
+                "created": 1_700_000_000,
+                "custom_fields": [],
+                "custom_text": {
+                    "after_submit": null, "shipping_address": null,
+                    "submit": null, "terms_of_service_acceptance": null,
+                },
+                "expires_at": 1_700_086_400,
+                "livemode": false,
+                "metadata": {},
+                "mode": "payment",
+                "payment_method_types": ["card"],
+                "payment_status": "unpaid",
+                "shipping_options": [],
+                "status": "open",
+            })
+            .to_string();
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            conn.write_all(answer.as_bytes()).await.unwrap();
+            let _ = tx.send(head);
+        });
+        (base, rx)
+    }
+
+    /// Given the platform client, a direct charge's session is still created
+    /// on the creator's account, and a destination charge's on the platform.
+    #[tokio::test]
+    async fn the_session_goes_to_the_account_its_charge_mode_names() {
+        for (mode, header) in [
+            (
+                ChargeMode::Direct,
+                Some("stripe-account: acct_1creatortest"),
+            ),
+            (ChargeMode::Destination, None),
+        ] {
+            let (base, head) = one_request_stripe().await;
+            let platform = stripe::Client::from_url(base.as_str(), "sk_test_platform");
+            let session = create_checkout_session(&platform, tip_request(mode, None))
+                .await
+                .expect("session");
+            assert_eq!(session.session_id, "cs_test_1");
+            let head = head.await.expect("request seen");
+            match header {
+                Some(line) => assert!(head.lines().any(|l| l.trim() == line), "{mode:?}: {head}"),
+                None => assert!(!head.contains("stripe-account"), "{mode:?}: {head}"),
+            }
         }
     }
 

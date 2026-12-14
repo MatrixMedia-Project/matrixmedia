@@ -4,7 +4,7 @@
 //! single cancel change.
 
 use crate::store::{FakeStatus, FakeSubscription, PERIOD_SECS};
-use crate::{AppState, build_event, send_signed_webhook, short_id, subscriptions, unix_now};
+use crate::{AppState, build_event_in, send_signed_webhook, short_id, subscriptions, unix_now};
 use std::{sync::Arc, time::Duration};
 use tracing::{error, info, warn};
 
@@ -159,11 +159,13 @@ async fn renew_one(
 /// flag is cleared.
 async fn deliver_renewal_events(state: &AppState, sub: &FakeSubscription, now: i64) {
     if sub.status != FakeStatus::Canceled {
-        let updated = build_event(
+        let updated = build_event_in(
+            sub.account.as_deref(),
             "customer.subscription.updated",
             subscriptions::subscription_json(sub),
         );
-        let invoice = build_event(
+        let invoice = build_event_in(
+            sub.account.as_deref(),
             "invoice.paid",
             subscriptions::invoice_json(sub, &format!("in_fake{}", short_id()), now),
         );
@@ -188,7 +190,8 @@ async fn deliver_renewal_events(state: &AppState, sub: &FakeSubscription, now: i
 async fn end_one(state: &AppState, snapshot: FakeSubscription, ended_at: i64) {
     let mut ended = snapshot.clone();
     subscriptions::cancel_at(&mut ended, ended_at);
-    let event = build_event(
+    let event = build_event_in(
+        snapshot.account.as_deref(),
         "customer.subscription.deleted",
         subscriptions::subscription_json(&ended),
     );
@@ -196,7 +199,7 @@ async fn end_one(state: &AppState, snapshot: FakeSubscription, ended_at: i64) {
         warn!(id = %snapshot.id, error = %e, "period-end cancel not delivered; will retry");
         return;
     }
-    match subscriptions::cancel_stored(state, &snapshot.id, ended_at) {
+    match subscriptions::cancel_stored(state, &snapshot.id, snapshot.account.as_deref(), ended_at) {
         Ok(Some(_)) => info!(id = %snapshot.id, "subscription ended at period end"),
         Ok(None) => {}
         Err(e) => error!(id = %snapshot.id, error = %e, "period-end cancel not saved; will retry"),
@@ -224,6 +227,7 @@ mod tests {
             metadata: Default::default(),
             renew: true,
             pending_renewal_events: false,
+            account: None,
         }
     }
 

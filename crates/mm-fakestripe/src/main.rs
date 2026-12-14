@@ -37,6 +37,9 @@
 //!   MM_FAKESTRIPE_LISTEN            e.g. "0.0.0.0:8787"
 //!   MM_FAKESTRIPE_WEBHOOK_URL       e.g. "http://mm-core:6167/_mm/webhooks/stripe"
 //!   MM_FAKESTRIPE_WEBHOOK_SECRET    the same whsec_* mm-core is configured with
+//!   MM_FAKESTRIPE_CONNECT_WEBHOOK_URL    optional; e.g.
+//!                                   "http://mm-core:6167/_mm/webhooks/stripe/connect"
+//!   MM_FAKESTRIPE_CONNECT_WEBHOOK_SECRET the Connect whsec_* mm-core is configured with
 //!   MM_FAKESTRIPE_WEBHOOK_DELAY_MS  default 500
 //!   MM_FAKESTRIPE_RENEW_INTERVAL_MS how often due subscriptions are renewed or
 //!                                   ended, default 60000
@@ -48,6 +51,21 @@
 //! whose period ended (cancelling it instead if `cancel_at_period_end`); seeded
 //! subscriptions whose period had already lapsed are adopted frozen (`renew = false`).
 //!
+//! Connected accounts: a `Stripe-Account: acct_...` header selects a namespace.
+//! Subscriptions and prices live in the namespace they were created in (no
+//! header is the platform account); another namespace gets `resource_missing`.
+//! A Standard account (`type=standard`) reports its controller. Prices are
+//! created with `POST /v1/prices` (`Idempotency-Key` honoured per namespace);
+//! a subscription checkout on a connected account refuses a price it does not
+//! hold. `GET /v1/tax/settings` is per namespace (set it with
+//! `POST /_mm/tax_settings`). Events about a connected object, and every
+//! `account.*` event, carry a top-level `account` and go to
+//! `MM_FAKESTRIPE_CONNECT_WEBHOOK_URL`, signed with
+//! `MM_FAKESTRIPE_CONNECT_WEBHOOK_SECRET`; when that URL is unset they go to
+//! the platform URL under the platform secret, still carrying `account`.
+//! `POST /_mm/deauthorize` (form `account`) sends
+//! `account.application.deauthorized`.
+//!
 //! All fake IDs are `acct_fakeXXX`, `cs_fakeXXX`, `pi_fakeXXX`, `evt_fakeXXX`,
 //! `sub_fakeXXX`, `si_fakeXXX`, `in_fakeXXX`, `cus_fakeXXX`.
 
@@ -58,8 +76,9 @@ mod subscriptions;
 
 use axum::{
     Router,
+    body::Bytes,
     extract::{Form, Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -78,6 +97,10 @@ type HmacSha256 = Hmac<Sha256>;
 struct AppState {
     webhook_url: String,
     webhook_secret: String,
+    /// Where events about connected accounts go. `None` sends them to the
+    /// platform URL under the platform secret.
+    connect_webhook_url: Option<String>,
+    connect_webhook_secret: String,
     webhook_delay_ms: u64,
     http: reqwest::Client,
     store: std::sync::Mutex<store::Store>,
@@ -107,6 +130,17 @@ async fn main() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(500);
+
+    let connect_webhook_url = std::env::var("MM_FAKESTRIPE_CONNECT_WEBHOOK_URL")
+        .ok()
+        .filter(|u| !u.is_empty());
+    let connect_webhook_secret =
+        std::env::var("MM_FAKESTRIPE_CONNECT_WEBHOOK_SECRET").unwrap_or_default();
+    if connect_webhook_url.is_some() && connect_webhook_secret.is_empty() {
+        warn!(
+            "MM_FAKESTRIPE_CONNECT_WEBHOOK_SECRET is empty — Connect webhooks will be rejected by mm-core"
+        );
+    }
 
     if webhook_secret.is_empty() {
         warn!(
@@ -147,6 +181,8 @@ async fn main() {
     let state = AppState {
         webhook_url: webhook_url.clone(),
         webhook_secret,
+        connect_webhook_url,
+        connect_webhook_secret,
         webhook_delay_ms,
         http: reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
@@ -164,6 +200,8 @@ async fn main() {
         .route("/v1/accounts", post(create_account))
         .route("/v1/accounts/{id}", get(retrieve_account))
         .route("/v1/account_links", post(create_account_link))
+        .route("/v1/prices", post(create_price))
+        .route("/v1/tax/settings", get(retrieve_tax_settings))
         .route("/v1/checkout/sessions", post(create_checkout_session))
         .route(
             "/v1/subscriptions/{id}",
@@ -180,6 +218,8 @@ async fn main() {
             post(simulate_subscription_cancelled),
         )
         .route("/_mm/charge_refunded", post(simulate_charge_refunded))
+        .route("/_mm/deauthorize", post(simulate_deauthorize))
+        .route("/_mm/tax_settings", post(set_tax_settings))
         // -------- LNURL-pay (LUD-06 + LUD-16) mock --------
         // Lets the LNURL-pay client (mm-payment::lnurl) resolve a Lightning
         // Address like `alice@localhost:8787` against this server during
@@ -226,29 +266,37 @@ async fn healthz() -> &'static str {
 async fn create_account(
     State(state): State<Arc<AppState>>,
     Form(params): Form<HashMap<String, String>>,
-) -> impl IntoResponse {
+) -> Response {
     // Capture metadata[*] pairs so we can echo them back in the webhook.
     let metadata: HashMap<String, String> = extract_bracketed(&params, "metadata[")
         .into_iter()
         .collect();
+    let account_type = params
+        .get("type")
+        .cloned()
+        .unwrap_or_else(|| "express".to_string());
+    let controller = account_controller(&account_type, &params);
 
     let acct_id = format!("acct_fake{}", short_id());
     let now = unix_now();
 
-    let account_json = json!({
-        "id": acct_id,
-        "object": "account",
-        "type": "express",
-        "charges_enabled": true,
-        "payouts_enabled": true,
-        "details_submitted": true,
-        "country": "US",
-        "default_currency": "usd",
-        "created": now,
-        "deleted": false,
-        "email": null,
-        "metadata": metadata,
-    });
+    let stored = state
+        .store
+        .lock()
+        .unwrap()
+        .insert_account(store::FakeAccount {
+            id: acct_id.clone(),
+            account_type,
+            controller,
+            created: now,
+        });
+    if let Err(e) = stored {
+        return subscriptions::state_write_failed(e);
+    }
+    let account_json = {
+        let guard = state.store.lock().unwrap();
+        account_object(guard.account(&acct_id).expect("just stored"), &metadata)
+    };
 
     info!(acct_id = %acct_id, "created fake account");
 
@@ -258,13 +306,72 @@ async fn create_account(
     let acct_for_webhook = account_json.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(state2.webhook_delay_ms)).await;
-        let event = build_event("account.updated", acct_for_webhook);
+        let event = build_event_in(Some(&acct_id), "account.updated", acct_for_webhook);
         if let Err(e) = send_signed_webhook(&state2, &event).await {
             error!(error = %e, "failed to send account.updated webhook");
         }
     });
 
-    (StatusCode::OK, axum::Json(account_json))
+    (StatusCode::OK, axum::Json(account_json)).into_response()
+}
+
+/// The controller an account is created with. A Standard account always gets
+/// the values Stripe reports for one; otherwise the request's
+/// `controller[...]` parameters are echoed back as a nested object.
+fn account_controller(account_type: &str, params: &HashMap<String, String>) -> Option<Value> {
+    if account_type == "standard" {
+        return Some(json!({
+            "type": "account",
+            "is_controller": false,
+            "losses": { "payments": "stripe" },
+            "fees": { "payer": "account" },
+            "requirement_collection": "stripe",
+            "stripe_dashboard": { "type": "full" },
+        }));
+    }
+    let mut root = serde_json::Map::new();
+    for (key, value) in params {
+        let Some(path) = key.strip_prefix("controller[") else {
+            continue;
+        };
+        let parts: Vec<&str> = path.trim_end_matches(']').split("][").collect();
+        let mut cur = &mut root;
+        for (i, part) in parts.iter().enumerate() {
+            if i + 1 == parts.len() {
+                cur.insert((*part).to_string(), Value::String(value.clone()));
+            } else {
+                let next = cur
+                    .entry((*part).to_string())
+                    .or_insert_with(|| Value::Object(Default::default()));
+                let Some(obj) = next.as_object_mut() else {
+                    break;
+                };
+                cur = obj;
+            }
+        }
+    }
+    (!root.is_empty()).then_some(Value::Object(root))
+}
+
+fn account_object(acct: &store::FakeAccount, metadata: &HashMap<String, String>) -> Value {
+    let mut v = json!({
+        "id": acct.id,
+        "object": "account",
+        "type": acct.account_type,
+        "charges_enabled": true,
+        "payouts_enabled": true,
+        "details_submitted": true,
+        "country": "US",
+        "default_currency": "usd",
+        "created": acct.created,
+        "deleted": false,
+        "email": null,
+        "metadata": metadata,
+    });
+    if let Some(c) = &acct.controller {
+        v["controller"] = c.clone();
+    }
+    v
 }
 
 // ---------------------------------------------------------------------------
@@ -272,27 +379,31 @@ async fn create_account(
 // ---------------------------------------------------------------------------
 //
 // mm-payment::stripe::connect::check_onboarding_status reads `charges_enabled`.
-// Return the same shape as POST /v1/accounts with charges_enabled=true.
+// A known account comes back as created; an unknown id gets the Express shape
+// with charges_enabled=true.
 
 async fn retrieve_account(
-    State(_state): State<Arc<AppState>>,
+    State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let now = unix_now();
-    let account_json = json!({
-        "id": id,
-        "object": "account",
-        "type": "express",
-        "charges_enabled": true,
-        "payouts_enabled": true,
-        "details_submitted": true,
-        "country": "US",
-        "default_currency": "usd",
-        "created": now,
-        "deleted": false,
-        "email": null,
-        "metadata": {},
-    });
+    let known = state.store.lock().unwrap().account(&id).cloned();
+    let account_json = match known {
+        Some(acct) => account_object(&acct, &HashMap::new()),
+        None => json!({
+            "id": id,
+            "object": "account",
+            "type": "express",
+            "charges_enabled": true,
+            "payouts_enabled": true,
+            "details_submitted": true,
+            "country": "US",
+            "default_currency": "usd",
+            "created": unix_now(),
+            "deleted": false,
+            "email": null,
+            "metadata": {},
+        }),
+    };
     (StatusCode::OK, axum::Json(account_json))
 }
 
@@ -335,6 +446,7 @@ async fn create_account_link(
 
 async fn create_checkout_session(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Form(params): Form<HashMap<String, String>>,
 ) -> Response {
     let metadata = extract_bracketed(&params, "metadata[");
@@ -355,6 +467,30 @@ async fn create_checkout_session(
             Some("line_items[0][price]"),
         );
     }
+    let account = namespace(&headers);
+    // A connected account only knows the prices made on it.
+    if is_subscription
+        && let (Some(_), Some(price)) = (&account, params.get("line_items[0][price]"))
+        && state
+            .store
+            .lock()
+            .unwrap()
+            .price_in(price, account.as_deref())
+            .is_none()
+    {
+        return errors::stripe_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            Some("resource_missing"),
+            format!("No such price: '{price}'"),
+            Some("line_items[0][price]"),
+        );
+    }
+    let automatic_tax = json!({
+        "enabled": params.get("automatic_tax[enabled]").map(String::as_str) == Some("true"),
+        "liability": null,
+        "status": null,
+    });
     let session_id = format!("cs_fake{}", short_id());
     let now = unix_now();
 
@@ -389,7 +525,7 @@ async fn create_checkout_session(
         "metadata": metadata.clone(),
         "success_url": success_url,
         "cancel_url": cancel_url,
-        "automatic_tax": { "enabled": false, "liability": null, "status": null },
+        "automatic_tax": automatic_tax,
         "custom_fields": [],
         "custom_text": {
             "after_submit": null,
@@ -426,7 +562,7 @@ async fn create_checkout_session(
         "metadata": metadata,
         "success_url": success_url,
         "cancel_url": cancel_url,
-        "automatic_tax": { "enabled": false, "liability": null, "status": null },
+        "automatic_tax": automatic_tax,
         "custom_fields": [],
         "custom_text": {
             "after_submit": null,
@@ -438,7 +574,11 @@ async fn create_checkout_session(
     });
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(state2.webhook_delay_ms)).await;
-        let completed = build_event("checkout.session.completed", session_for_webhook);
+        let completed = build_event_in(
+            account.as_deref(),
+            "checkout.session.completed",
+            session_for_webhook,
+        );
         let Some(sub_id) = subscription_id else {
             if let Err(e) = send_signed_webhook(&state2, &completed).await {
                 error!(error = %e, "failed to send checkout.session.completed webhook");
@@ -446,18 +586,20 @@ async fn create_checkout_session(
             return;
         };
         let mut events = vec![completed];
-        match checkout_subscription(&sub_id, &params, unix_now()) {
+        match checkout_subscription(&sub_id, &params, account.clone(), unix_now()) {
             Ok(sub) => {
                 let inserted = state2.store.lock().unwrap().insert_new(sub.clone());
                 if let Err(e) = inserted {
                     error!(error = %e, sub_id = %sub_id, "failed to store checkout subscription");
                 }
                 let invoice_id = format!("in_fake{}", short_id());
-                events.push(build_event(
+                events.push(build_event_in(
+                    account.as_deref(),
                     "invoice.paid",
                     subscriptions::invoice_json(&sub, &invoice_id, unix_now()),
                 ));
-                events.push(build_event(
+                events.push(build_event_in(
+                    account.as_deref(),
                     "customer.subscription.updated",
                     subscriptions::subscription_json(&sub),
                 ));
@@ -479,6 +621,7 @@ async fn create_checkout_session(
 fn checkout_subscription(
     sub_id: &str,
     params: &HashMap<String, String>,
+    account: Option<String>,
     now: i64,
 ) -> Result<store::FakeSubscription, Response> {
     let Some(price) = params.get("line_items[0][price]") else {
@@ -505,7 +648,211 @@ fn checkout_subscription(
         metadata: extract_bracketed(params, "subscription_data[metadata]["),
         renew: true,
         pending_renewal_events: false,
+        account,
     })
+}
+
+// ---------------------------------------------------------------------------
+// POST /v1/prices
+// ---------------------------------------------------------------------------
+//
+// A recurring Price in the namespace `Stripe-Account` selects. A repeated
+// `Idempotency-Key` in the same namespace returns the price made the first
+// time, as Stripe does.
+
+async fn create_price(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(params): Form<HashMap<String, String>>,
+) -> Response {
+    let missing = |param: &str| {
+        errors::stripe_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            Some("parameter_missing"),
+            format!("Missing required param: {param}."),
+            Some(param),
+        )
+    };
+    let Some(unit_amount) = params.get("unit_amount") else {
+        return missing("unit_amount");
+    };
+    let Ok(unit_amount) = unit_amount.parse::<i64>() else {
+        return errors::stripe_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            None,
+            format!("Invalid integer: {unit_amount}"),
+            Some("unit_amount"),
+        );
+    };
+    let Some(currency) = params.get("currency") else {
+        return missing("currency");
+    };
+    let price = store::FakePrice {
+        id: format!("price_fake{}", short_id()),
+        account: namespace(&headers),
+        product: format!("prod_fake{}", short_id()),
+        unit_amount,
+        currency: currency.to_lowercase(),
+        interval: params
+            .get("recurring[interval]")
+            .cloned()
+            .unwrap_or_else(|| "month".to_string()),
+        created: unix_now(),
+        idempotency_key: headers
+            .get("idempotency-key")
+            .and_then(|v| v.to_str().ok())
+            .filter(|k| !k.is_empty())
+            .map(str::to_string),
+    };
+    let stored = state.store.lock().unwrap().insert_price(price);
+    match stored {
+        Ok(price) => {
+            info!(price_id = %price.id, account = ?price.account, "fake price");
+            axum::Json(price_json(&price)).into_response()
+        }
+        Err(e) => subscriptions::state_write_failed(e),
+    }
+}
+
+fn price_json(p: &store::FakePrice) -> Value {
+    json!({
+        "id": p.id,
+        "object": "price",
+        "active": true,
+        "billing_scheme": "per_unit",
+        "created": p.created,
+        "currency": p.currency,
+        "livemode": false,
+        "lookup_key": null,
+        "metadata": {},
+        "nickname": null,
+        "product": p.product,
+        "recurring": {
+            "interval": p.interval,
+            "interval_count": 1,
+            "usage_type": "licensed",
+            "aggregate_usage": null,
+            "trial_period_days": null,
+        },
+        "tax_behavior": "unspecified",
+        "tiers_mode": null,
+        "transform_quantity": null,
+        "type": "recurring",
+        "unit_amount": p.unit_amount,
+        "unit_amount_decimal": p.unit_amount.to_string(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// GET /v1/tax/settings and POST /_mm/tax_settings
+// ---------------------------------------------------------------------------
+
+async fn retrieve_tax_settings(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let t = state
+        .store
+        .lock()
+        .unwrap()
+        .tax_settings(namespace(&headers).as_deref());
+    axum::Json(json!({
+        "object": "tax.settings",
+        "status": t.status,
+        "status_details": {},
+        "defaults": { "tax_behavior": t.tax_behavior, "tax_code": null },
+        "head_office": null,
+        "livemode": false,
+    }))
+    .into_response()
+}
+
+/// Fake-only: set a namespace's tax settings. Form: `account` (optional,
+/// default the platform), `status` (`pending` or `active`, default `active`),
+/// `tax_behavior` (empty or absent for none).
+async fn set_tax_settings(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    let params = form_params(&body);
+    let status = params
+        .get("status")
+        .cloned()
+        .unwrap_or_else(|| "active".to_string());
+    if !["pending", "active"].contains(&status.as_str()) {
+        return hook_bad_request("status must be pending or active");
+    }
+    let tax_behavior = params
+        .get("tax_behavior")
+        .filter(|b| !b.is_empty())
+        .cloned();
+    let account = params.get("account").filter(|a| !a.is_empty());
+    let res = state.store.lock().unwrap().set_tax_settings(
+        account.map(String::as_str),
+        store::FakeTaxSettings {
+            status,
+            tax_behavior,
+        },
+    );
+    match res {
+        Ok(()) => axum::Json(json!({"ok": true})).into_response(),
+        Err(e) => subscriptions::state_write_failed(e),
+    }
+}
+
+/// Decode an `application/x-www-form-urlencoded` body. The admin hooks take
+/// their form optionally, so they read the raw body instead of `Form`.
+pub(crate) fn form_params(body: &[u8]) -> HashMap<String, String> {
+    reqwest::Url::parse(&format!(
+        "http://fake.invalid/?{}",
+        String::from_utf8_lossy(body)
+    ))
+    .map(|u| u.query_pairs().into_owned().collect())
+    .unwrap_or_default()
+}
+
+fn hook_bad_request(msg: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        axum::Json(json!({"error": {"type": "invalid_request_error", "message": msg}})),
+    )
+        .into_response()
+}
+
+/// The namespace a request selects with `Stripe-Account`; `None` is the
+/// platform account.
+pub(crate) fn namespace(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("stripe-account")
+        .and_then(|v| v.to_str().ok())
+        .filter(|a| !a.is_empty())
+        .map(str::to_string)
+}
+
+// ---------------------------------------------------------------------------
+// POST /_mm/deauthorize
+// ---------------------------------------------------------------------------
+//
+// Not a real Stripe route: sends `account.application.deauthorized` for the
+// form field `account`, as Stripe does when a creator disconnects the app.
+
+async fn simulate_deauthorize(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    let params = form_params(&body);
+    let Some(account) = params.get("account").filter(|a| a.starts_with("acct_")) else {
+        return hook_bad_request("account is required and must start with acct_");
+    };
+    let event = build_event_in(
+        Some(account),
+        "account.application.deauthorized",
+        json!({"id": "ca_fake", "object": "application", "name": "MatrixMedia"}),
+    );
+    match send_signed_webhook(&state, &event).await {
+        Ok(()) => axum::Json(json!({"sent": true})).into_response(),
+        Err(e) => {
+            warn!(account = %account, error = %e, "account.application.deauthorized not delivered");
+            (
+                StatusCode::BAD_GATEWAY,
+                axum::Json(json!({"sent": false, "error": e.to_string()})),
+            )
+                .into_response()
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -523,11 +870,25 @@ fn checkout_subscription(
 async fn simulate_subscription_cancelled(
     State(state): State<Arc<AppState>>,
     Path(sub_id): Path<String>,
+    body: Bytes,
 ) -> Response {
     let now = unix_now();
+    let params = form_params(&body);
+    let given = params.get("account").filter(|a| !a.is_empty());
+    // Without an `account` the stored row's own namespace is used; with one,
+    // the row must live there, or the id counts as unknown.
+    let namespace = match given {
+        Some(a) => Some(a.clone()),
+        None => state
+            .store
+            .lock()
+            .unwrap()
+            .get(&sub_id)
+            .and_then(|s| s.account.clone()),
+    };
     // A stored subscription is canceled for real (an already-canceled one is
     // left as is) and announced with its stored shape.
-    match subscriptions::cancel_stored(&state, &sub_id, now) {
+    match subscriptions::cancel_stored(&state, &sub_id, namespace.as_deref(), now) {
         Ok(Some((sub, _))) => {
             info!(sub_id = %sub_id, "simulating customer.subscription.deleted webhook");
             subscriptions::spawn_deleted_webhook(&state, &sub);
@@ -565,7 +926,11 @@ async fn simulate_subscription_cancelled(
     let state2 = state.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(state2.webhook_delay_ms)).await;
-        let event = build_event("customer.subscription.deleted", sub_object);
+        let event = build_event_in(
+            namespace.as_deref(),
+            "customer.subscription.deleted",
+            sub_object,
+        );
         if let Err(e) = send_signed_webhook(&state2, &event).await {
             error!(error = %e, "failed to send customer.subscription.deleted webhook");
         }
@@ -584,10 +949,8 @@ async fn simulate_subscription_cancelled(
 // `refunded` only when the whole amount was refunded. Answers 200 with
 // `{"sent": true, "charge": "ch_fake..."}`, or 502 when delivery failed.
 
-async fn simulate_charge_refunded(
-    State(state): State<Arc<AppState>>,
-    Form(params): Form<HashMap<String, String>>,
-) -> Response {
+async fn simulate_charge_refunded(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    let params = form_params(&body);
     let bad = |msg: &str| {
         (
             StatusCode::BAD_REQUEST,
@@ -611,7 +974,8 @@ async fn simulate_charge_refunded(
     };
     let charge = charge_json(invoice, amount, amount_refunded);
     let charge_id = charge["id"].clone();
-    let event = build_event("charge.refunded", charge);
+    let account = params.get("account").filter(|a| !a.is_empty());
+    let event = build_event_in(account.map(String::as_str), "charge.refunded", charge);
     match send_signed_webhook(&state, &event).await {
         Ok(()) => axum::Json(json!({"sent": true, "charge": charge_id})).into_response(),
         Err(e) => {
@@ -665,6 +1029,16 @@ fn charge_json(invoice: &str, amount: i64, amount_refunded: i64) -> Value {
 // ---------------------------------------------------------------------------
 // Webhook plumbing
 // ---------------------------------------------------------------------------
+
+/// An event about an object in namespace `account` (`None`: the platform
+/// account). A connected event carries a top-level `account`.
+fn build_event_in(account: Option<&str>, event_type: &str, object: Value) -> Value {
+    let mut event = build_event(event_type, object);
+    if let Some(a) = account {
+        event["account"] = Value::String(a.to_string());
+    }
+    event
+}
 
 fn build_event(event_type: &str, object: Value) -> Value {
     json!({
@@ -735,14 +1109,23 @@ async fn send_signed_webhook(
     let ts = unix_now();
     let signed_payload = format!("{}.{}", ts, payload);
 
-    let mut mac = HmacSha256::new_from_slice(state.webhook_secret.as_bytes())
+    // An event with a top-level `account` is about a connected account and
+    // goes to the Connect endpoint when one is configured; otherwise (and for
+    // platform events) to the platform endpoint.
+    let (url, secret) = match (&state.connect_webhook_url, event.get("account")) {
+        (Some(connect_url), Some(Value::String(_))) => {
+            (connect_url.as_str(), state.connect_webhook_secret.as_str())
+        }
+        _ => (state.webhook_url.as_str(), state.webhook_secret.as_str()),
+    };
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
         .map_err(|e| format!("HMAC key error: {e}"))?;
     mac.update(signed_payload.as_bytes());
     let sig = hex::encode(mac.finalize().into_bytes());
     let header = format!("t={ts},v1={sig}");
 
     info!(
-        url = %state.webhook_url,
+        url = %url,
         event_type = %event.get("type").and_then(|v| v.as_str()).unwrap_or("?"),
         event_id = %event.get("id").and_then(|v| v.as_str()).unwrap_or("?"),
         "sending signed webhook"
@@ -750,7 +1133,7 @@ async fn send_signed_webhook(
 
     let res = state
         .http
-        .post(&state.webhook_url)
+        .post(url)
         .header("Content-Type", "application/json")
         .header("Stripe-Signature", header)
         .body(payload)
@@ -817,9 +1200,8 @@ async fn fake_lnurl_metadata(
     let _ = uri;
 
     let callback = format!("{scheme}://{host}/_mm/fakeln/cb/{name}");
-    let metadata_array = format!(
-        r#"[["text/plain","Sats for {name}"],["text/identifier","{name}@{host}"]]"#
-    );
+    let metadata_array =
+        format!(r#"[["text/plain","Sats for {name}"],["text/identifier","{name}@{host}"]]"#);
 
     let body = json!({
         "callback": callback,
@@ -988,7 +1370,7 @@ mod tests {
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-        let Ok(s) = checkout_subscription("sub_fakeX", &params, 1_000_000) else {
+        let Ok(s) = checkout_subscription("sub_fakeX", &params, None, 1_000_000) else {
             panic!("expected Ok");
         };
         assert!(s.renew);

@@ -13,7 +13,7 @@ use axum::{
     Json,
     body::Bytes,
     extract::{Form, Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use serde::Deserialize;
@@ -108,9 +108,16 @@ pub(crate) fn state_write_failed(e: impl std::fmt::Display) -> Response {
 
 pub async fn retrieve_subscription(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    let found = state.store.lock().unwrap().get(&id).cloned();
+    let account = crate::namespace(&headers);
+    let found = state
+        .store
+        .lock()
+        .unwrap()
+        .get_in(&id, account.as_deref())
+        .cloned();
     match found {
         Some(sub) => (StatusCode::OK, Json(subscription_json(&sub))).into_response(),
         None => no_such_subscription(&id),
@@ -133,6 +140,9 @@ struct SeedBody {
     cancel_at_period_end: bool,
     canceled_at: Option<i64>,
     renew: Option<bool>,
+    /// The connected account the subscription lives on; absent is the
+    /// platform account.
+    account: Option<String>,
     #[serde(default)]
     metadata: BTreeMap<String, String>,
 }
@@ -184,6 +194,7 @@ pub async fn seed_subscription(State(state): State<Arc<AppState>>, body: Bytes) 
         metadata: b.metadata,
         renew: b.renew.unwrap_or(b.current_period_end > now),
         pending_renewal_events: false,
+        account: b.account.filter(|a| !a.is_empty()),
     };
     let out = subscription_json(&sub);
     let res = state.store.lock().unwrap().insert_new(sub);
@@ -266,42 +277,48 @@ fn parse_update(form: Vec<(String, String)>) -> Result<UpdateParams, Response> {
 
 pub async fn update_subscription(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Form(form): Form<Vec<(String, String)>>,
 ) -> Response {
+    let account = crate::namespace(&headers);
     let p = match parse_update(form) {
         Ok(p) => p,
         Err(resp) => return resp,
     };
     // Validate, apply and detect a change under one lock hold.
-    let res = state.store.lock().unwrap().update(&id, |sub| {
-        if sub.status == FakeStatus::Canceled {
-            return Err(invalid(
-                format!("A canceled subscription can only update its metadata: '{id}'"),
-                None,
-            ));
-        }
-        if let Some(item) = &p.item_id
-            && *item != sub.item_id
-        {
-            return Err(stripe_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                Some("resource_missing"),
-                format!("No such subscription_item: '{item}'"),
-                Some("items[0][id]"),
-            ));
-        }
-        let before = sub.clone();
-        if let Some(c) = p.cancel_at_period_end {
-            sub.cancel_at_period_end = c;
-        }
-        if let Some(price) = &p.price {
-            sub.price_id = price.clone();
-        }
-        sub.metadata.extend(p.metadata.clone());
-        Ok((*sub != before, sub.clone()))
-    });
+    let res = state
+        .store
+        .lock()
+        .unwrap()
+        .update_in(&id, account.as_deref(), |sub| {
+            if sub.status == FakeStatus::Canceled {
+                return Err(invalid(
+                    format!("A canceled subscription can only update its metadata: '{id}'"),
+                    None,
+                ));
+            }
+            if let Some(item) = &p.item_id
+                && *item != sub.item_id
+            {
+                return Err(stripe_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    Some("resource_missing"),
+                    format!("No such subscription_item: '{item}'"),
+                    Some("items[0][id]"),
+                ));
+            }
+            let before = sub.clone();
+            if let Some(c) = p.cancel_at_period_end {
+                sub.cancel_at_period_end = c;
+            }
+            if let Some(price) = &p.price {
+                sub.price_id = price.clone();
+            }
+            sub.metadata.extend(p.metadata.clone());
+            Ok((*sub != before, sub.clone()))
+        });
     match res {
         Ok(Some(Ok((changed, sub)))) => {
             if changed {
@@ -315,7 +332,8 @@ pub async fn update_subscription(
                     // moved the period since this request.
                     let current = state2.store.lock().unwrap().get(&id).cloned();
                     let Some(current) = current else { return };
-                    let event = crate::build_event(
+                    let event = crate::build_event_in(
+                        current.account.as_deref(),
                         "customer.subscription.updated",
                         subscription_json(&current),
                     );
@@ -351,9 +369,10 @@ pub(crate) fn cancel_at(sub: &mut FakeSubscription, at: i64) {
 pub(crate) fn cancel_stored(
     state: &AppState,
     id: &str,
+    account: Option<&str>,
     now: i64,
 ) -> Result<Option<(FakeSubscription, bool)>, crate::store::StoreError> {
-    state.store.lock().unwrap().update(id, |sub| {
+    state.store.lock().unwrap().update_in(id, account, |sub| {
         if sub.status == FakeStatus::Canceled {
             return (sub.clone(), false);
         }
@@ -365,7 +384,11 @@ pub(crate) fn cancel_stored(
 /// Send `customer.subscription.deleted` for `sub` after the webhook delay.
 pub(crate) fn spawn_deleted_webhook(state: &Arc<AppState>, sub: &FakeSubscription) {
     let state = state.clone();
-    let event = crate::build_event("customer.subscription.deleted", subscription_json(sub));
+    let event = crate::build_event_in(
+        sub.account.as_deref(),
+        "customer.subscription.deleted",
+        subscription_json(sub),
+    );
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(state.webhook_delay_ms)).await;
         crate::send_in_order(&state, &[event]).await;
@@ -384,9 +407,11 @@ pub(crate) fn no_such_subscription(id: &str) -> Response {
 
 pub async fn cancel_subscription(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    match cancel_stored(&state, &id, unix_now()) {
+    let account = crate::namespace(&headers);
+    match cancel_stored(&state, &id, account.as_deref(), unix_now()) {
         Ok(Some((sub, changed))) => {
             if changed {
                 spawn_deleted_webhook(&state, &sub);

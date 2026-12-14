@@ -55,6 +55,57 @@ pub struct FakeSubscription {
     /// Absent in older state files means `false`.
     #[serde(default)]
     pub pending_renewal_events: bool,
+    /// The connected account the subscription lives on; `None` is the
+    /// platform account. Absent in older state files means `None`.
+    #[serde(default)]
+    pub account: Option<String>,
+}
+
+/// A Price created through `POST /v1/prices`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FakePrice {
+    pub id: String,
+    /// `None` is the platform account.
+    #[serde(default)]
+    pub account: Option<String>,
+    pub product: String,
+    pub unit_amount: i64,
+    pub currency: String,
+    pub interval: String,
+    pub created: i64,
+    /// The `Idempotency-Key` the price was created with, if any.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+/// An account made through `POST /v1/accounts`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FakeAccount {
+    pub id: String,
+    pub account_type: String,
+    pub controller: Option<serde_json::Value>,
+    pub created: i64,
+}
+
+/// Tax settings of one namespace.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FakeTaxSettings {
+    pub status: String,
+    pub tax_behavior: Option<String>,
+}
+
+/// Everything the store keeps and persists.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Data {
+    #[serde(default)]
+    subscriptions: BTreeMap<String, FakeSubscription>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    prices: BTreeMap<String, FakePrice>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    accounts: BTreeMap<String, FakeAccount>,
+    /// Keyed by account id; the platform namespace is the empty string.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    tax_settings: BTreeMap<String, FakeTaxSettings>,
 }
 
 #[derive(Debug)]
@@ -79,18 +130,19 @@ impl std::error::Error for StoreError {}
 #[derive(Serialize, Deserialize)]
 struct StateFile {
     version: u32,
-    subscriptions: BTreeMap<String, FakeSubscription>,
+    #[serde(flatten)]
+    data: Data,
 }
 
 pub struct Store {
     path: Option<PathBuf>,
-    subs: BTreeMap<String, FakeSubscription>,
+    data: Data,
 }
 
-fn write_atomic(path: &Path, subs: &BTreeMap<String, FakeSubscription>) -> Result<(), StoreError> {
+fn write_atomic(path: &Path, data: &Data) -> Result<(), StoreError> {
     let body = serde_json::to_vec(&StateFile {
         version: FORMAT_VERSION,
-        subscriptions: subs.clone(),
+        data: data.clone(),
     })
     .map_err(StoreError::Corrupt)?;
     let mut tmp = path.as_os_str().to_owned();
@@ -113,44 +165,50 @@ impl Store {
     /// loaded (a corrupt one is an error and is left untouched) and the file is
     /// written once before returning, proving the location is writable.
     pub fn open(path: Option<PathBuf>) -> Result<Store, StoreError> {
-        let mut subs = BTreeMap::new();
+        let mut data = Data::default();
         if let Some(p) = &path {
             match std::fs::read(p) {
                 Ok(bytes) => {
                     let st: StateFile =
                         serde_json::from_slice(&bytes).map_err(StoreError::Corrupt)?;
-                    subs = st.subscriptions;
+                    data = st.data;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(StoreError::Io(e)),
             }
-            write_atomic(p, &subs)?;
+            write_atomic(p, &data)?;
         }
-        Ok(Store { path, subs })
+        Ok(Store { path, data })
     }
 
     pub fn get(&self, id: &str) -> Option<&FakeSubscription> {
-        self.subs.get(id)
+        self.data.subscriptions.get(id)
+    }
+
+    /// The subscription, only if it lives in namespace `account` (`None` is
+    /// the platform account).
+    pub fn get_in(&self, id: &str, account: Option<&str>) -> Option<&FakeSubscription> {
+        self.get(id).filter(|s| s.account.as_deref() == account)
     }
 
     pub fn all(&self) -> impl Iterator<Item = &FakeSubscription> {
-        self.subs.values()
+        self.data.subscriptions.values()
     }
 
-    fn commit(&mut self, next: BTreeMap<String, FakeSubscription>) -> Result<(), StoreError> {
+    fn commit(&mut self, next: Data) -> Result<(), StoreError> {
         if let Some(p) = &self.path {
             write_atomic(p, &next)?;
         }
-        self.subs = next;
+        self.data = next;
         Ok(())
     }
 
     pub fn insert_new(&mut self, sub: FakeSubscription) -> Result<(), StoreError> {
-        if self.subs.contains_key(&sub.id) {
+        if self.data.subscriptions.contains_key(&sub.id) {
             return Err(StoreError::AlreadyExists(sub.id));
         }
-        let mut next = self.subs.clone();
-        next.insert(sub.id.clone(), sub);
+        let mut next = self.data.clone();
+        next.subscriptions.insert(sub.id.clone(), sub);
         self.commit(next)
     }
 
@@ -162,13 +220,86 @@ impl Store {
         id: &str,
         f: impl FnOnce(&mut FakeSubscription) -> R,
     ) -> Result<Option<R>, StoreError> {
-        let mut next = self.subs.clone();
-        let Some(sub) = next.get_mut(id) else {
+        let mut next = self.data.clone();
+        let Some(sub) = next.subscriptions.get_mut(id) else {
             return Ok(None);
         };
         let r = f(sub);
         self.commit(next)?;
         Ok(Some(r))
+    }
+
+    /// Like `update`, but an id that lives in another namespace is unknown.
+    pub fn update_in<R>(
+        &mut self,
+        id: &str,
+        account: Option<&str>,
+        f: impl FnOnce(&mut FakeSubscription) -> R,
+    ) -> Result<Option<R>, StoreError> {
+        if self.get_in(id, account).is_none() {
+            return Ok(None);
+        }
+        self.update(id, f)
+    }
+
+    pub fn price_in(&self, id: &str, account: Option<&str>) -> Option<&FakePrice> {
+        self.data
+            .prices
+            .get(id)
+            .filter(|p| p.account.as_deref() == account)
+    }
+
+    /// Store `price`, unless its namespace already holds a price made with the
+    /// same idempotency key: then that price is returned and nothing is
+    /// stored. Returns the price now on record.
+    pub fn insert_price(&mut self, price: FakePrice) -> Result<FakePrice, StoreError> {
+        if let Some(key) = &price.idempotency_key
+            && let Some(existing) = self
+                .data
+                .prices
+                .values()
+                .find(|p| p.account == price.account && p.idempotency_key.as_ref() == Some(key))
+        {
+            return Ok(existing.clone());
+        }
+        let mut next = self.data.clone();
+        next.prices.insert(price.id.clone(), price.clone());
+        self.commit(next)?;
+        Ok(price)
+    }
+
+    pub fn account(&self, id: &str) -> Option<&FakeAccount> {
+        self.data.accounts.get(id)
+    }
+
+    pub fn insert_account(&mut self, account: FakeAccount) -> Result<(), StoreError> {
+        let mut next = self.data.clone();
+        next.accounts.insert(account.id.clone(), account);
+        self.commit(next)
+    }
+
+    /// Tax settings of a namespace; the default is `pending` with no
+    /// `tax_behavior`.
+    pub fn tax_settings(&self, account: Option<&str>) -> FakeTaxSettings {
+        self.data
+            .tax_settings
+            .get(account.unwrap_or(""))
+            .cloned()
+            .unwrap_or(FakeTaxSettings {
+                status: "pending".into(),
+                tax_behavior: None,
+            })
+    }
+
+    pub fn set_tax_settings(
+        &mut self,
+        account: Option<&str>,
+        settings: FakeTaxSettings,
+    ) -> Result<(), StoreError> {
+        let mut next = self.data.clone();
+        next.tax_settings
+            .insert(account.unwrap_or("").to_string(), settings);
+        self.commit(next)
     }
 }
 
@@ -192,6 +323,7 @@ mod tests {
             metadata: Default::default(),
             renew: true,
             pending_renewal_events: false,
+            account: None,
         }
     }
 

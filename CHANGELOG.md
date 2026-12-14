@@ -49,6 +49,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     re-running makes mm-core refuse to start until the secret is set.
     Lightning tips and paywalls now require the creator's own Lightning
     Address.
+  - Demo payments: the compose demo profile and the all-in-one image send the
+    fake Stripe's events about creators' accounts to the Connect endpoint,
+    signed with the Connect secret, so direct-mode tips and subscriptions
+    complete. An all-in-one volume from before gets a Connect secret on its
+    next start.
   - Creator and subscriber terms drafts, the API contract and the deployment
     guide describe direct mode.
 - **Tier badge images, uploaded to and served by mm-core.** A creator uploads

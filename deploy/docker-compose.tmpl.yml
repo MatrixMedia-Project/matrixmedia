@@ -434,13 +434,14 @@ services:
       MM_FAKESTRIPE_LISTEN: 0.0.0.0:8787
       MM_FAKESTRIPE_WEBHOOK_URL: http://mm-core:6167/_mm/webhooks/stripe
       MM_FAKESTRIPE_WEBHOOK_SECRET: ${MM_STRIPE_WEBHOOK_SECRET}
-      # Optional: Connect endpoint for events about creators' own (connected)
-      # accounts. When MM_FAKESTRIPE_CONNECT_WEBHOOK_URL is unset the fake sends
+      # Events about creators' own (connected) accounts go to mm-core's Connect
+      # endpoint, signed with the Connect secret mm-core checks there; a direct-mode
+      # tip or subscription completes only through it. The URL is set only when the
+      # secret is: with no secret in .env (an install from before it) the fake sends
       # those events to the platform URL above, signed with the platform secret
-      # (they still carry `account`), so a stack without the Connect secret keeps
-      # completing onboarding. Set both to route them to the Connect endpoint:
-      # MM_FAKESTRIPE_CONNECT_WEBHOOK_URL: http://mm-core:6167/_mm/webhooks/stripe/connect
-      # MM_FAKESTRIPE_CONNECT_WEBHOOK_SECRET: ${MM_STRIPE_CONNECT_WEBHOOK_SECRET}
+      # (they still carry `account`), so onboarding still completes.
+      MM_FAKESTRIPE_CONNECT_WEBHOOK_URL: ${MM_STRIPE_CONNECT_WEBHOOK_SECRET:+http://mm-core:6167/_mm/webhooks/stripe/connect}
+      MM_FAKESTRIPE_CONNECT_WEBHOOK_SECRET: ${MM_STRIPE_CONNECT_WEBHOOK_SECRET:-}
       MM_FAKESTRIPE_WEBHOOK_DELAY_MS: '500'
       MM_FAKESTRIPE_STATE_FILE: /var/lib/mm-fakestripe/state.json
       RUST_LOG: mm_fakestripe=info

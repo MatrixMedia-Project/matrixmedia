@@ -27,6 +27,69 @@ fakestripe_svc() { sed -n '/^  mm-fakestripe:/,/^  [a-z-]*:$/p' "$DEPLOY_ROOT/do
   awk '/install -d -o fakestripe/{a=NR} /^USER fakestripe/{u=NR} END{exit !(a && u && a<u)}' "$df"
 }
 
+# ── Connect events ───────────────────────────────────────────────────────────
+# Events about creators' own (connected) accounts must reach mm-core's Connect endpoint,
+# signed with the secret mm-core checks there; sent anywhere else they are refused and a
+# direct-mode tip or subscription never completes.
+
+mm_core_svc() { sed -n '/^  mm-core:/,/^  [a-z-]*:$/p' "$DEPLOY_ROOT/docker-compose.tmpl.yml"; }
+
+@test "compose: the demo fake sends Connect events to mm-core's Connect endpoint with mm-core's secret" {
+  svc="$(fakestripe_svc)"
+  # Demo profile only: a real-money install never runs the fake.
+  grep -qE '^\s+profiles: \["demo"\]$' <<<"$svc"
+  # The URL is set only with a secret, so a stack whose .env has none keeps the fake's
+  # platform-URL fallback instead of posting unsigned Connect events.
+  grep -qE '^\s+MM_FAKESTRIPE_CONNECT_WEBHOOK_URL: \$\{MM_STRIPE_CONNECT_WEBHOOK_SECRET:\+http://mm-core:6167/_mm/webhooks/stripe/connect\}$' <<<"$svc"
+  fake_secret="$(sed -nE 's/^ +MM_FAKESTRIPE_CONNECT_WEBHOOK_SECRET: (.+)$/\1/p' <<<"$svc")"
+  core_secret="$(mm_core_svc | sed -nE 's/^ +MM_STRIPE_CONNECT_WEBHOOK_SECRET: (.+)$/\1/p')"
+  [ "$fake_secret" = '${MM_STRIPE_CONNECT_WEBHOOK_SECRET:-}' ]
+  [ "$core_secret" = "$fake_secret" ]
+}
+
+ALLINONE="$DEPLOY_ROOT/../infra/docker/allinone/mm-allinone.sh"
+
+# _allinone CODE -- run CODE in bash with mm-allinone.sh's functions (everything above its
+# dispatch), its data dir in the test's temp dir, and a gosu stand-in that prints the
+# environment a process wrapper would exec its program with.
+_allinone() {
+  mkdir -p "$MM_ROOT/bin" "$MM_ROOT/data/mm-core"
+  printf '#!/bin/sh\nenv\n' >"$MM_ROOT/bin/gosu"
+  chmod +x "$MM_ROOT/bin/gosu"
+  PATH="$MM_ROOT/bin:$PATH" bash -c '
+    eval "$(sed "/^case \${1:-start} in/,\$d" "$1")"
+    DATA=$2/data SECRETS=$2/data/secrets.env
+    eval "$3"' _ "$ALLINONE" "$MM_ROOT" "$1"
+}
+
+@test "all-in-one: the first start, and the next start of an older volume, generate a Connect secret" {
+  run _allinone 'ensure_secrets 2>/dev/null; sed -n "s/^MM_STRIPE_CONNECT_WEBHOOK_SECRET=//p" "$SECRETS"'
+  [ "$status" -eq 0 ]
+  [ "${#output}" -ge 32 ]
+  # A volume from before the secret existed gets one; a second start keeps it.
+  printf 'MM_STRIPE_WEBHOOK_SECRET=whsec_old\n' >"$MM_ROOT/data/secrets.env"
+  run _allinone 'ensure_secrets; first=$(grep "^MM_STRIPE_CONNECT_WEBHOOK_SECRET=" "$SECRETS")
+    ensure_secrets; [ "$(grep "^MM_STRIPE_CONNECT_WEBHOOK_SECRET=" "$SECRETS")" = "$first" ]
+    grep -c "^MM_STRIPE_CONNECT_WEBHOOK_SECRET=whsec_" "$SECRETS"'
+  [ "$status" -eq 0 ]
+  [ "$output" = 1 ]
+  grep -qx 'MM_STRIPE_WEBHOOK_SECRET=whsec_old' "$MM_ROOT/data/secrets.env"
+}
+
+@test "all-in-one: the fake posts Connect events to mm-core with the Connect secret mm-core gets" {
+  _allinone 'ensure_secrets 2>/dev/null'
+  run _allinone 'run_fakestripe'
+  [ "$status" -eq 0 ]
+  grep -qx 'MM_FAKESTRIPE_CONNECT_WEBHOOK_URL=http://127.0.0.1:6167/_mm/webhooks/stripe/connect' <<<"$output"
+  fake_secret="$(sed -n 's/^MM_FAKESTRIPE_CONNECT_WEBHOOK_SECRET=//p' <<<"$output")"
+  run _allinone 'MM_SYNAPSE_ADMIN_TOKEN=t MM_PUBLIC_URL=http://h:8008 MM_SERVER_NAME=h
+    MM_DEMO_MODE=true; http_ok() { :; }; run_mm_core'
+  [ "$status" -eq 0 ]
+  core_secret="$(sed -n 's/^MM_STRIPE_CONNECT_WEBHOOK_SECRET=//p' <<<"$output")"
+  [ "${#core_secret}" -ge 32 ]
+  [ "$fake_secret" = "$core_secret" ]
+}
+
 # ── fakestripe-seed ──────────────────────────────────────────────────────────
 # docker stand-in, switching on the container name ($3 of `exec -i <name> ...`): mm-core's
 # Postgres prints two seed lines, the fake answers 409 for sub_fakeB and STUB_CODE (201) else.

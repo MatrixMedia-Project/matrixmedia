@@ -87,7 +87,12 @@ ensure_server_name() {
 }
 
 ensure_secrets() {
-  [ -s "$SECRETS" ] && return 0
+  if [ -s "$SECRETS" ]; then
+    # Added after the first images shipped: a volume from before gets one on its next start.
+    grep -q '^MM_STRIPE_CONNECT_WEBHOOK_SECRET=' "$SECRETS" ||
+      echo "MM_STRIPE_CONNECT_WEBHOOK_SECRET=whsec_$(gen 24)" >>"$SECRETS"
+    return 0
+  fi
   local user=${MM_ADMIN_USER:-admin}
   [[ $user =~ ^[a-z0-9._=-]+$ ]] || die "MM_ADMIN_USER must be a Matrix localpart (a-z 0-9 . _ = -)"
   log "first start: generating secrets into $SECRETS"
@@ -110,6 +115,7 @@ ensure_secrets() {
       echo "MM_SWITCH_AUTH_SECRET=$(gen 32)"
       echo "MM_SIGNUP_IP_HASH_PEPPER=$(gen 32)"
       echo "MM_STRIPE_WEBHOOK_SECRET=whsec_$(gen 24)"
+      echo "MM_STRIPE_CONNECT_WEBHOOK_SECRET=whsec_$(gen 24)"
       echo "LK_API_KEY=API$(gen 6)"
       echo "LK_API_SECRET=$(gen 32)"
       echo "MM_ADMIN_USER=$user"
@@ -345,13 +351,14 @@ run_mm_switch() {
 
 run_fakestripe() {
   load_secrets
-  # Optional: MM_FAKESTRIPE_CONNECT_WEBHOOK_URL / MM_FAKESTRIPE_CONNECT_WEBHOOK_SECRET
-  # route events about creators' own (connected) accounts to the Connect
-  # endpoint. Unset, the fake sends them to the platform URL under the platform
-  # secret (they still carry `account`).
+  # Events about creators' own (connected) accounts go to mm-core's Connect endpoint,
+  # signed with the Connect secret mm-core checks there: a direct-mode tip or
+  # subscription completes only through it.
   export MM_FAKESTRIPE_LISTEN=127.0.0.1:8787 \
     MM_FAKESTRIPE_WEBHOOK_URL=http://127.0.0.1:6167/_mm/webhooks/stripe \
     MM_FAKESTRIPE_WEBHOOK_SECRET=$MM_STRIPE_WEBHOOK_SECRET \
+    MM_FAKESTRIPE_CONNECT_WEBHOOK_URL=http://127.0.0.1:6167/_mm/webhooks/stripe/connect \
+    MM_FAKESTRIPE_CONNECT_WEBHOOK_SECRET=$MM_STRIPE_CONNECT_WEBHOOK_SECRET \
     MM_FAKESTRIPE_WEBHOOK_DELAY_MS=500 \
     RUST_LOG=mm_fakestripe=info
   exec gosu mm mm-fakestripe
@@ -402,6 +409,7 @@ run_mm_core() {
     MM_MONETIZATION_SUBSCRIPTIONS_ENABLED=$monetization \
     MM_STRIPE_SECRET_KEY=sk_test_allinone_fakestripe \
     MM_STRIPE_WEBHOOK_SECRET \
+    MM_STRIPE_CONNECT_WEBHOOK_SECRET \
     MM_STRIPE_API_BASE=http://127.0.0.1:8787/ \
     MM_ALLOW_MOCK=true \
     MM_FEDERATION_ENABLED=false \

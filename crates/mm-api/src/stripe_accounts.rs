@@ -182,8 +182,19 @@ pub async fn set_pending_account(
 
 /// The price id a tier gets when no Stripe client exists (mock provider) or a
 /// destination-mode create failed: `price_` and the 32 hex digits of its id.
-fn synthetic_price_id(tier_id: uuid::Uuid) -> String {
+/// A subscription created while the tier had it keeps it after a real price
+/// replaced it, so the subscription sync and the reconcile still accept it.
+pub(crate) fn synthetic_price_id(tier_id: uuid::Uuid) -> String {
     format!("price_{}", tier_id.simple())
+}
+
+/// The tier a synthetic price id was made for ([`synthetic_price_id`]), if
+/// `id` is one.
+pub(crate) fn synthetic_price_tier(id: &str) -> Option<uuid::Uuid> {
+    if !is_synthetic_price_id(id) {
+        return None;
+    }
+    uuid::Uuid::parse_str(&id["price_".len()..]).ok()
 }
 
 /// Whether `id` is a synthetic placeholder: `price_` + exactly 32 lowercase hex.

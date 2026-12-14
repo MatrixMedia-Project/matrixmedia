@@ -95,6 +95,7 @@ pub fn compare(
 #[derive(sqlx::FromRow)]
 struct LocalSub {
     id: Uuid,
+    tier_id: Uuid,
     status: String,
     current_period_end: chrono::DateTime<chrono::Utc>,
     stripe_subscription_id: String,
@@ -159,7 +160,7 @@ async fn run_inner(
         ));
     }
     let rows = sqlx::query_as::<_, LocalSub>(
-        "SELECT s.id, s.status, s.current_period_end, s.stripe_subscription_id,
+        "SELECT s.id, s.tier_id, s.status, s.current_period_end, s.stripe_subscription_id,
                 s.stripe_account_id, p.stripe_price_id
          FROM mm_subscriptions s
          JOIN mm_subscription_tiers t ON t.id = s.tier_id
@@ -180,6 +181,25 @@ async fn run_inner(
 
     let clients = |account: Option<&str>| crate::stripe_accounts::stripe_client_for(state, account);
     Ok((rows.len(), check_rows(&clients, &rows).await))
+}
+
+/// The price the row's tier is sold at on the row's account, as Stripe may
+/// show it: the stored one, or the tier's synthetic id when that is what
+/// `stripe_sub` carries (a subscription from before the tier got a real
+/// price keeps its placeholder).
+fn tier_price(row: &LocalSub, stripe_sub: &stripe::Subscription) -> Option<String> {
+    let synthetic = crate::stripe_accounts::synthetic_price_id(row.tier_id);
+    let carried = stripe_sub
+        .items
+        .data
+        .first()
+        .and_then(|i| i.price.as_ref())
+        .map(|p| p.id.as_str());
+    if carried == Some(synthetic.as_str()) {
+        Some(synthetic)
+    } else {
+        row.stripe_price_id.clone()
+    }
 }
 
 /// Compares each row with Stripe, on the row's own account (`client_for`
@@ -223,7 +243,7 @@ async fn check_rows(
                     row.id,
                     &row.status,
                     row.current_period_end,
-                    row.stripe_price_id.as_deref(),
+                    tier_price(row, &stripe_sub).as_deref(),
                     &stripe_sub,
                 ));
             }
@@ -316,11 +336,33 @@ mod tests {
         assert!(clean.is_empty(), "matching rows produce no drift: {clean:?}");
     }
 
+    #[test]
+    fn the_tier_synthetic_price_stands_for_the_tier() {
+        let tier = Uuid::new_v4();
+        let row = LocalSub {
+            id: Uuid::nil(),
+            tier_id: tier,
+            status: "active".into(),
+            current_period_end: chrono::Utc::now(),
+            stripe_subscription_id: "sub_1".into(),
+            stripe_account_id: None,
+            stripe_price_id: Some("price_real".into()),
+        };
+        let active = stripe::SubscriptionStatus::Active;
+        let synthetic = format!("price_{}", tier.simple());
+        let price = |carried: &str| tier_price(&row, &stripe_sub(active, 1700000000, carried));
+        assert_eq!(price(&synthetic), Some(synthetic.clone()));
+        assert_eq!(price("price_other").as_deref(), Some("price_real"));
+        let another_tier = format!("price_{}", Uuid::new_v4().simple());
+        assert_eq!(price(&another_tier).as_deref(), Some("price_real"));
+    }
+
     #[tokio::test]
     async fn an_unparsable_id_is_one_mismatch_and_the_run_goes_on() {
         let dead = stripe::Client::from_url("http://127.0.0.1:9/", "sk_test_dead");
         let row = |sid: &str| LocalSub {
             id: Uuid::nil(),
+            tier_id: Uuid::nil(),
             status: "active".into(),
             current_period_end: chrono::Utc::now(),
             stripe_subscription_id: sid.into(),

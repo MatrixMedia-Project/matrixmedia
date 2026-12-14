@@ -149,6 +149,7 @@ fn test_donation(user: &str, stream: &str, mock: bool) -> Donation {
         bolt11: None,
         payment_hash: None,
         is_mock: mock,
+        stripe_account_id: None,
     }
 }
 
@@ -292,6 +293,9 @@ async fn donation_decode_roundtrips_all_columns() {
     let mut d = test_donation(&fresh_user("decode"), &stream, true);
     d.bolt11 = Some("lnmock1sandbox500habcdef0123456789pp".to_owned());
     d.payment_hash = Some("ab".repeat(32));
+    // A direct charge's account goes in with the row itself, before any
+    // webhook for its checkout session can look for it.
+    d.stripe_account_id = Some(format!("acct_decode{}", uuid::Uuid::new_v4().simple()));
     db.create_donation(&d).await.expect("insert");
     let back = db
         .get_donation(d.id)
@@ -301,6 +305,7 @@ async fn donation_decode_roundtrips_all_columns() {
     assert_eq!(back.bolt11, d.bolt11);
     assert_eq!(back.payment_hash, d.payment_hash);
     assert!(back.is_mock);
+    assert_eq!(back.stripe_account_id, d.stripe_account_id);
 
     // update_donation_status RETURNING must decode too (Stripe webhook path).
     let updated = db
@@ -314,6 +319,7 @@ async fn donation_decode_roundtrips_all_columns() {
         .expect("row updated");
     assert_eq!(updated.status, "succeeded");
     assert_eq!(updated.bolt11, d.bolt11);
+    assert_eq!(updated.stripe_account_id, d.stripe_account_id);
 }
 
 #[tokio::test]

@@ -338,8 +338,9 @@ impl MonetizationDb for PgMonetizationDb {
             "INSERT INTO mm_donations
                 (id, stream_id, donor_user_id, recipient_user_id, amount_cents,
                  currency, message, tier, pin_duration_secs, stripe_session_id,
-                 status, idempotency_key, bolt11, payment_hash, is_mock)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+                 status, idempotency_key, bolt11, payment_hash, is_mock,
+                 stripe_account_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
         )
         .bind(donation.id)
         .bind(&donation.stream_id)
@@ -356,6 +357,7 @@ impl MonetizationDb for PgMonetizationDb {
         .bind(&donation.bolt11)
         .bind(&donation.payment_hash)
         .bind(donation.is_mock)
+        .bind(&donation.stripe_account_id)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
@@ -366,7 +368,8 @@ impl MonetizationDb for PgMonetizationDb {
         sqlx::query_as::<_, Donation>(
             "SELECT id, stream_id, donor_user_id, recipient_user_id, amount_cents,
                     currency, message, tier, pin_duration_secs, stripe_session_id,
-                    stripe_payment_intent_id, status, idempotency_key, created_at, bolt11, payment_hash, is_mock
+                    stripe_payment_intent_id, status, idempotency_key, created_at, bolt11, payment_hash, is_mock,
+                    stripe_account_id
              FROM mm_donations WHERE id = $1",
         )
         .bind(donation_id)
@@ -389,7 +392,8 @@ impl MonetizationDb for PgMonetizationDb {
              WHERE stripe_session_id = $3
              RETURNING id, stream_id, donor_user_id, recipient_user_id, amount_cents,
                        currency, message, tier, pin_duration_secs, stripe_session_id,
-                       stripe_payment_intent_id, status, idempotency_key, created_at, bolt11, payment_hash, is_mock",
+                       stripe_payment_intent_id, status, idempotency_key, created_at, bolt11, payment_hash, is_mock,
+                       stripe_account_id",
         )
         .bind(status.as_str())
         .bind(payment_intent_id)
@@ -409,7 +413,8 @@ impl MonetizationDb for PgMonetizationDb {
             sqlx::query_as::<_, Donation>(
                 "SELECT id, stream_id, donor_user_id, recipient_user_id, amount_cents,
                         currency, message, tier, pin_duration_secs, stripe_session_id,
-                        stripe_payment_intent_id, status, idempotency_key, created_at, bolt11, payment_hash, is_mock
+                        stripe_payment_intent_id, status, idempotency_key, created_at, bolt11, payment_hash, is_mock,
+                        stripe_account_id
                  FROM mm_donations
                  WHERE stream_id = $1 AND status = 'succeeded' AND created_at > $2
                  ORDER BY created_at DESC LIMIT $3",
@@ -423,7 +428,8 @@ impl MonetizationDb for PgMonetizationDb {
             sqlx::query_as::<_, Donation>(
                 "SELECT id, stream_id, donor_user_id, recipient_user_id, amount_cents,
                         currency, message, tier, pin_duration_secs, stripe_session_id,
-                        stripe_payment_intent_id, status, idempotency_key, created_at, bolt11, payment_hash, is_mock
+                        stripe_payment_intent_id, status, idempotency_key, created_at, bolt11, payment_hash, is_mock,
+                        stripe_account_id
                  FROM mm_donations
                  WHERE stream_id = $1 AND status = 'succeeded'
                  ORDER BY created_at DESC LIMIT $2",

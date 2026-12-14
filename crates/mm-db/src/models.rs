@@ -695,6 +695,12 @@ pub struct Donation {
     /// never reach real disbursement; clients badge them, never hide them.
     #[serde(default)]
     pub is_mock: bool,
+    /// The Stripe account the tip's checkout session lives on: the creator's
+    /// own account for a direct charge, `None` for the platform account.
+    /// Written with the row, so a webhook for the session never finds the
+    /// row without it.
+    #[serde(default)]
+    pub stripe_account_id: Option<String>,
 }
 
 /// Donation status enum (string representation for DB).

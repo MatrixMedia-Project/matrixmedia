@@ -6,6 +6,7 @@ import {
 } from '../api/CreatorApiClient';
 import { MyDefaults } from './MyDefaults';
 import { PageHeader } from '../components/PageHeader';
+import { StripeConnectCard } from '../components/StripeConnectCard';
 
 /**
  * Creator self-service profile page (M1.LN.8).
@@ -121,6 +122,10 @@ export function MyProfile() {
             <div className="card" style={{ marginBottom: 'var(--mm-space-md)' }}>
               {message}
             </div>
+          )}
+
+          {profile?.stripe && profile.server_mode && (
+            <StripeConnectCard stripe={profile.stripe} serverMode={profile.server_mode} />
           )}
 
           <form

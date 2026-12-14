@@ -481,6 +481,8 @@ export interface DonationListResponse {
 export interface CreatorProfile {
   user_id: string;
   stripe_account_id: string | null;
+  /** How the creator's Stripe account is connected; null when not connected. */
+  stripe_connect_mode: 'direct' | 'destination' | null;
   onboarding_complete: boolean;
   platform_fee_pct: number;
   display_name: string | null;

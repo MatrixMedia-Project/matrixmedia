@@ -3298,3 +3298,124 @@ async fn reused_direct_row_goes_back_to_the_platform() {
     assert_eq!(row_account(&s.pool, id).await, None);
     cleanup(&s.pool, &f, &[]).await;
 }
+
+// ---------------------------------------------------------------------------
+// GET /creator/profile: Stripe status
+// ---------------------------------------------------------------------------
+
+/// GET /creator/profile as the fixture's creator.
+async fn get_profile(s: &Server, f: &Fixture) -> Value {
+    let res = reqwest::Client::new()
+        .get(format!("{}/_mm/client/v1/creator/profile", s.base))
+        .bearer_auth(token(&f.creator))
+        .send()
+        .await
+        .expect("profile request");
+    assert_eq!(res.status(), StatusCode::OK);
+    res.json().await.expect("profile json")
+}
+
+fn tax_settings_reads(stub: &StubStripeApi) -> usize {
+    stub.requests()
+        .into_iter()
+        .filter(|(m, p, _)| m == "GET" && p == "/v1/tax/settings")
+        .count()
+}
+
+#[tokio::test]
+async fn profile_reports_stripe_status() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("pstat");
+    let acct = direct_creator(&s, &f).await;
+    stub.set_tax_settings(Some(&acct), "active", Some("exclusive"));
+
+    let body = get_profile(&s, &f).await;
+    assert_eq!(body["server_mode"], json!("direct"));
+    assert_eq!(
+        body["stripe"],
+        json!({
+            "connected": true,
+            "mode": "direct",
+            "charges_enabled": true,
+            "tax_collection_active": true,
+            "reconnect_pending": false,
+            "disconnected": false,
+        })
+    );
+    assert_eq!(tax_settings_reads(&stub), 1, "one tax read per load");
+
+    stub.set_tax_settings(Some(&acct), "pending", None);
+    let body = get_profile(&s, &f).await;
+    assert_eq!(body["stripe"]["tax_collection_active"], json!(false));
+    cleanup(&s.pool, &f, &[]).await;
+}
+
+#[tokio::test]
+async fn profile_stripe_status_for_destination_pending_and_unconnected() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+
+    // Destination creator with a reconnect in progress: no Stripe call.
+    let f = fixture("pdest");
+    creator_profile(
+        &s.pool,
+        &f,
+        Some(&new_id("acct_e")),
+        Some("destination"),
+        Some((&new_id("acct_new"), "direct")),
+    )
+    .await;
+    let body = get_profile(&s, &f).await;
+    assert_eq!(
+        body["stripe"],
+        json!({
+            "connected": true,
+            "mode": "destination",
+            "charges_enabled": true,
+            "tax_collection_active": false,
+            "reconnect_pending": true,
+            "disconnected": false,
+        })
+    );
+    cleanup(&s.pool, &f, &[]).await;
+
+    // No account at all.
+    let f2 = fixture("pnone");
+    creator_profile(&s.pool, &f2, None, None, None).await;
+    let body = get_profile(&s, &f2).await;
+    assert_eq!(
+        body["stripe"],
+        json!({
+            "connected": false,
+            "mode": null,
+            "charges_enabled": false,
+            "tax_collection_active": false,
+            "reconnect_pending": false,
+            "disconnected": false,
+        })
+    );
+    cleanup(&s.pool, &f2, &[]).await;
+
+    // Deauthorized direct creator: not connected, disconnected, no tax read.
+    let f3 = fixture("pdeau");
+    let _acct = direct_creator(&s, &f3).await;
+    sqlx::query("UPDATE mm_creator_profiles SET stripe_deauthorized_at = now() WHERE user_id = $1")
+        .bind(&f3.creator)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let body = get_profile(&s, &f3).await;
+    assert_eq!(body["stripe"]["connected"], json!(false));
+    assert_eq!(body["stripe"]["mode"], json!(null));
+    assert_eq!(body["stripe"]["disconnected"], json!(true));
+    assert_eq!(body["stripe"]["tax_collection_active"], json!(false));
+    assert_eq!(tax_settings_reads(&stub), 0, "no Stripe call for these");
+    cleanup(&s.pool, &f3, &[]).await;
+}

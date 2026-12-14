@@ -2356,6 +2356,47 @@ async fn connect_checkout_completed_activates_direct_sub() {
 }
 
 #[tokio::test]
+async fn activation_by_metadata_keeps_the_row_tier_for_another_creators_tier() {
+    let _file = file_lock().lock().await;
+    captured_logs();
+    let Some(s) = start(None).await else {
+        return;
+    };
+    let f = fixture("cacttier");
+    let acct = direct_creator(&s, &f).await;
+    let tier = tier_at(&s.pool, &f, 1, "Gold").await;
+    let other = fixture("cacttier_other");
+    let foreign = tier_at(&s.pool, &other, 5, "Not theirs").await;
+    // The row waits for a newer checkout; this older session names it by id.
+    let id = incomplete_row(&s.pool, &f, tier, &new_id("cs_newer"), Some(&acct)).await;
+    let (session, sub, event) = (new_id("cs_older"), new_id("sub"), new_id("evt_cacttier"));
+
+    // A creator controls the metadata on sessions of their own account.
+    let metadata = json!({ "subscription_id": id.to_string(), "tier_id": foreign.to_string() });
+    let status = send_connect_event(
+        &s,
+        &acct,
+        &event,
+        "checkout.session.completed",
+        subscription_checkout(&session, &sub, metadata),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, stripe_id, ..) = row_state(&s.pool, id).await;
+    assert_eq!(status, "active", "the payment still counts");
+    assert_eq!(stripe_id.as_deref(), Some(sub.as_str()));
+    let tier_now: Uuid = sqlx::query_scalar("SELECT tier_id FROM mm_subscriptions WHERE id = $1")
+        .bind(id)
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(tier_now, tier, "never another creator's tier");
+    assert!(logged(&[&id.to_string(), "not the row's creator's"]));
+    cleanup(&s.pool, &f, &[&event]).await;
+    cleanup(&s.pool, &other, &[]).await;
+}
+
+#[tokio::test]
 async fn connect_event_from_other_account_changes_nothing() {
     let _file = file_lock().lock().await;
     let _logs = captured_logs();

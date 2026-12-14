@@ -38,7 +38,8 @@ use mm_payment::subscriptions;
 
 #[derive(Debug, Deserialize)]
 pub struct CreatorOnboardRequest {
-    /// Used when the creator has no profile yet; falls back to their MXID.
+    /// Optional. When omitted, an existing profile keeps its stored name and a
+    /// new one gets the creator's MXID.
     #[serde(default)]
     pub display_name: String,
     /// Connect a NEW Stripe account in place of the current one. The current
@@ -108,10 +109,19 @@ pub async fn creator_onboard(
         }
         Plan::CreateCurrent => {
             // Create or upsert creator profile in PG.
-            let display_name = if req.display_name.is_empty() {
-                user_id
+            // An omitted name keeps the stored one; only a brand-new profile
+            // falls back to the MXID.
+            let stored_name = if req.display_name.is_empty() {
+                db.get_creator_profile(user_id)
+                    .await?
+                    .map(|p| p.display_name)
             } else {
+                None
+            };
+            let display_name = if !req.display_name.is_empty() {
                 req.display_name.as_str()
+            } else {
+                stored_name.as_deref().unwrap_or(user_id)
             };
             let profile = db
                 .create_creator_profile(user_id, display_name, cfg.monetization.platform_fee_pct)

@@ -319,7 +319,9 @@ pub async fn ensure_tier_price_for(
     .map_err(|e| MMError::Database(e.to_string()))?;
     if account.is_none() {
         // The platform price is still mirrored in the tier's own column, which
-        // the subscription sync and change-tier paths read.
+        // the tier API responses and the sandbox checkout read. The
+        // subscription sync, change tier and the reconcile read
+        // `mm_tier_prices`.
         sqlx::query("UPDATE mm_subscription_tiers SET stripe_price_id = $1 WHERE id = $2")
             .bind(&price_id)
             .bind(tier_id)

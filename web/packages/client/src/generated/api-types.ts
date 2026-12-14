@@ -1617,8 +1617,10 @@ export interface paths {
         put?: never;
         /**
          * Stripe Connect webhook handler (creators' connected accounts)
-         * @description Receives Stripe Connect events from creators' connected accounts, used by
-         *     `direct`-mode creators. Signed with its own secret,
+         * @description Receives Stripe Connect events from creators' connected accounts, in both modes:
+         *     every creator's account events (`account.updated`,
+         *     `account.application.deauthorized`), Express creators' included, and for
+         *     `direct`-mode creators every event about their sales. Signed with its own secret,
          *     `MM_STRIPE_CONNECT_WEBHOOK_SECRET` (`monetization.connect_webhook_signing_secret`),
          *     which is required whenever monetization uses Stripe and demo mode is off. Same
          *     verification, de-duplication (`mm_webhook_log`) and retry behaviour as

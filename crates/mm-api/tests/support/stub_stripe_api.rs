@@ -27,6 +27,9 @@ struct StubSubscription {
     canceled_at: Option<i64>,
     /// The connected account the object lives on; `None` = the platform account.
     account: Option<String>,
+    /// Answered as `latest_invoice`; `None` leaves the field out, as
+    /// mm-fakestripe does.
+    latest_invoice: Option<String>,
 }
 
 /// (status, tax_behavior) answered by `GET /v1/tax/settings`.
@@ -128,8 +131,21 @@ impl StubStripeApi {
                 price_id: price_id.to_string(),
                 canceled_at: None,
                 account: account.map(str::to_string),
+                latest_invoice: None,
             },
         );
+    }
+
+    /// Name `invoice` as the latest invoice of subscription `id`, as Stripe
+    /// does once the subscription has generated it.
+    pub fn set_latest_invoice(&self, id: &str, invoice: &str) {
+        self.inner
+            .subscriptions
+            .lock()
+            .unwrap()
+            .get_mut(id)
+            .unwrap_or_else(|| panic!("stub has no subscription {id}"))
+            .latest_invoice = Some(invoice.to_string());
     }
 
     /// An invoice on the platform account.
@@ -227,10 +243,11 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-/// Shaped like mm-fakestripe's `subscription_json`.
+/// Shaped like mm-fakestripe's `subscription_json`, plus `latest_invoice`
+/// when the test set one.
 fn subscription_json(id: &str, sub: &StubSubscription) -> Value {
     let created = sub.current_period_end - 30 * 86400;
-    json!({
+    let mut json = json!({
         "id": id,
         "object": "subscription",
         "automatic_tax": { "enabled": false, "liability": null },
@@ -270,7 +287,11 @@ fn subscription_json(id: &str, sub: &StubSubscription) -> Value {
         "metadata": {},
         "start_date": created,
         "status": sub.status,
-    })
+    });
+    if let Some(invoice) = &sub.latest_invoice {
+        json["latest_invoice"] = json!(invoice);
+    }
+    json
 }
 
 /// Shaped like mm-fakestripe's `invoice_json`.
@@ -587,6 +608,7 @@ fn stub_shapes_parse_into_stripe_types() {
         price_id: "price_test".into(),
         canceled_at: Some(1_699_000_000),
         account: None,
+        latest_invoice: None,
     };
     let parsed: stripe::Subscription =
         serde_json::from_value(subscription_json("sub_test_shape", &sub)).expect("subscription");
@@ -595,6 +617,17 @@ fn stub_shapes_parse_into_stripe_types() {
     assert_eq!(parsed.current_period_end, 1_700_000_000);
     let price = parsed.items.data[0].price.as_ref().expect("item price");
     assert_eq!(price.id.as_str(), "price_test");
+    assert!(parsed.latest_invoice.is_none());
+
+    let with_latest = StubSubscription {
+        latest_invoice: Some("in_test_latest".into()),
+        ..sub
+    };
+    let parsed: stripe::Subscription =
+        serde_json::from_value(subscription_json("sub_test_shape", &with_latest))
+            .expect("subscription with latest_invoice");
+    let latest = parsed.latest_invoice.as_ref().expect("latest_invoice");
+    assert_eq!(latest.id().as_str(), "in_test_latest");
 
     let invoice: stripe::Invoice =
         serde_json::from_value(invoice_json("in_test_shape", "sub_test_shape")).expect("invoice");

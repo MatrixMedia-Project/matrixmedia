@@ -5,8 +5,10 @@
 //! changes nothing. The subscription is found by the refunded invoice the
 //! row recorded first (no API call), otherwise by walking charge → invoice
 //! → subscription. A Stripe cancel that fails is run again on Stripe's
-//! redelivery. Signed webhooks against a real AppState + Postgres and a stub
-//! Stripe API; skipped without `MM_DATABASE_URL` like the other DB tests.
+//! redelivery. That receipt is recorded only from Stripe's latest invoice,
+//! so a late or retried older invoice event cannot replace it.
+//! Signed webhooks against a real AppState + Postgres and a stub Stripe API;
+//! skipped without `MM_DATABASE_URL` like the other DB tests.
 
 #[path = "support/stub_stripe_api.rs"]
 mod stub_stripe_api;
@@ -389,6 +391,41 @@ fn charge(invoice_id: &str, refunded: bool, amount_refunded: i64) -> Value {
     })
 }
 
+/// The hosted page of invoice `invoice_id`, distinct per invoice.
+fn invoice_url(invoice_id: &str) -> String {
+    format!("https://invoice.stripe.com/i/{invoice_id}")
+}
+
+/// An invoice object (`invoice.paid`, `invoice.payment_failed`): invoice
+/// `invoice_id` of subscription `sub`, in `status`.
+fn invoice(sub: &str, invoice_id: &str, status: &str) -> Value {
+    json!({
+        "id": invoice_id,
+        "object": "invoice",
+        "amount_due": 500,
+        "amount_paid": if status == "paid" { 500 } else { 0 },
+        "currency": "usd",
+        "customer": "cus_test",
+        "hosted_invoice_url": invoice_url(invoice_id),
+        "livemode": false,
+        "status": status,
+        "subscription": sub,
+        "created": chrono::Utc::now().timestamp(),
+    })
+}
+
+/// The receipt the row recorded: (`last_invoice_id`, `last_invoice_url`).
+async fn receipt(pool: &PgPool, stripe_id: &str) -> (Option<String>, Option<String>) {
+    sqlx::query_as(
+        "SELECT last_invoice_id, last_invoice_url FROM mm_subscriptions
+         WHERE stripe_subscription_id = $1",
+    )
+    .bind(stripe_id)
+    .fetch_one(pool)
+    .await
+    .expect("subscription receipt")
+}
+
 /// A `charge.dispute.created` object: a dispute of charge `charge_id`.
 fn dispute(charge_id: &str) -> Value {
     json!({
@@ -657,6 +694,135 @@ async fn refund_of_a_subscription_stripe_no_longer_has_is_recorded() {
         stub_calls(&stub, "DELETE", &sub_gone),
         0,
         "nothing to cancel"
+    );
+    cleanup(&s.pool, &f, &[&event]).await;
+}
+
+#[tokio::test]
+async fn older_invoice_paid_after_the_newer_one_keeps_the_newer_receipt() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("late_paid");
+    let tier = paid_tier(&s.pool, &f).await;
+    let sub_l = new_id("sub_test");
+    let in_old = new_id("in_test_old");
+    let in_new = new_id("in_test_new");
+    subscription(&s.pool, &f, tier, &sub_l, None).await;
+    // The subscription renewed: Stripe's latest invoice is the new one.
+    stub.put_subscription(&sub_l, "active", false, period_end(), &new_id("price_test"));
+    stub.set_latest_invoice(&sub_l, &in_new);
+
+    let newer = send_webhook(&s, "invoice.paid", invoice(&sub_l, &in_new, "paid")).await;
+    assert_eq!(
+        receipt(&s.pool, &sub_l).await,
+        (Some(in_new.clone()), Some(invoice_url(&in_new))),
+        "the latest invoice is the receipt"
+    );
+
+    // A retry of the previous period's invoice.paid arrives late.
+    let older = new_event_id();
+    let status = send_event(&s, &older, "invoice.paid", invoice(&sub_l, &in_old, "paid")).await;
+    assert_eq!(status, StatusCode::OK, "an older invoice is acknowledged");
+    assert_eq!(
+        log_rows(&s.pool, &older).await,
+        1,
+        "and recorded as handled"
+    );
+    assert_eq!(
+        s.state.metrics.stripe_webhook_failed_total.get(),
+        0,
+        "an older invoice is not a failure"
+    );
+    assert_eq!(
+        receipt(&s.pool, &sub_l).await,
+        (Some(in_new.clone()), Some(invoice_url(&in_new))),
+        "the older invoice does not replace the newer receipt"
+    );
+    assert_eq!(sub_status(&s.pool, &sub_l).await, "active");
+
+    // The refund of the newest payment still resolves through the receipt.
+    let refund = send_webhook(&s, "charge.refunded", charge(&in_new, true, 500)).await;
+    assert_eq!(sub_status(&s.pool, &sub_l).await, "cancelled");
+    assert_eq!(stub.subscription_status(&sub_l), "canceled");
+    assert_eq!(
+        invoice_gets(&stub),
+        0,
+        "the subscription was found by the recorded receipt: {:?}",
+        stub.requests()
+    );
+    cleanup(&s.pool, &f, &[&newer, &older, &refund]).await;
+}
+
+#[tokio::test]
+async fn latest_invoice_paid_replaces_the_previous_receipt() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("latest_paid");
+    let tier = paid_tier(&s.pool, &f).await;
+    let sub_l = new_id("sub_test");
+    let in_old = new_id("in_test_old");
+    let in_new = new_id("in_test_new");
+    // Last period's receipt is recorded; the renewal invoice is Stripe's latest.
+    subscription(&s.pool, &f, tier, &sub_l, Some(&in_old)).await;
+    stub.put_subscription(&sub_l, "active", false, period_end(), &new_id("price_test"));
+    stub.set_latest_invoice(&sub_l, &in_new);
+
+    let event = send_webhook(&s, "invoice.paid", invoice(&sub_l, &in_new, "paid")).await;
+
+    assert_eq!(
+        receipt(&s.pool, &sub_l).await,
+        (Some(in_new.clone()), Some(invoice_url(&in_new))),
+        "the latest invoice is recorded"
+    );
+    assert_eq!(sub_status(&s.pool, &sub_l).await, "active");
+    cleanup(&s.pool, &f, &[&event]).await;
+}
+
+#[tokio::test]
+async fn older_failed_invoice_keeps_the_newer_receipt() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("late_failed");
+    let tier = paid_tier(&s.pool, &f).await;
+    let sub_l = new_id("sub_test");
+    let in_old = new_id("in_test_old");
+    let in_new = new_id("in_test_new");
+    // Stripe is retrying the newest invoice; the row already records it.
+    subscription(&s.pool, &f, tier, &sub_l, Some(&in_new)).await;
+    stub.put_subscription(
+        &sub_l,
+        "past_due",
+        false,
+        period_end(),
+        &new_id("price_test"),
+    );
+    stub.set_latest_invoice(&sub_l, &in_new);
+
+    let event = send_webhook(
+        &s,
+        "invoice.payment_failed",
+        invoice(&sub_l, &in_old, "open"),
+    )
+    .await;
+
+    assert_eq!(
+        sub_status(&s.pool, &sub_l).await,
+        "past_due",
+        "synced from Stripe"
+    );
+    assert_eq!(
+        receipt(&s.pool, &sub_l).await.0,
+        Some(in_new),
+        "an older failed invoice does not replace the newer receipt"
     );
     cleanup(&s.pool, &f, &[&event]).await;
 }

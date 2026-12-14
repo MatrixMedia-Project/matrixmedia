@@ -239,6 +239,9 @@ pub async fn run(
     // 7c. Monetization: Stripe (conditional)
     // ---------------------------------------------------------------
     // The PG pool is shared from PgDatabase -- no separate connection needed.
+    // Each Stripe webhook in flight holds two of its connections: size the
+    // webhook slots for this pool, so a burst cannot starve API traffic.
+    mm_api::monetization::init_webhook_slots(db.pool().options().get_max_connections());
     let signup_pool = db.pool().clone();
     let pg_pool_clone = db.pool().clone();
     let (pg_pool, stripe_client, payment_registry, entitlement_service) =

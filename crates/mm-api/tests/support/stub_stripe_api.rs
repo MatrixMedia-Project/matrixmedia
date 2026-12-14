@@ -4,7 +4,8 @@
 //! retrieve / update / cancel, invoice and charge retrieve) from objects a
 //! test puts in it, in the JSON shapes async-stripe accepts, and records
 //! every request (method, path, form body). A test can make the next
-//! requests fail with a Stripe 500, or answer late.
+//! requests (of any method, or of one method) fail with a Stripe 500, or
+//! answer late.
 
 #![allow(dead_code)]
 
@@ -34,6 +35,8 @@ struct Inner {
     /// Charge id -> its invoice id.
     charges: Mutex<HashMap<String, String>>,
     fail_next: Mutex<usize>,
+    /// HTTP method -> how many of its next requests fail.
+    fail_next_on: Mutex<HashMap<String, usize>>,
     delay_next: Mutex<Option<u64>>,
     requests: Mutex<Vec<(String, String, String)>>,
 }
@@ -107,6 +110,16 @@ impl StubStripeApi {
     /// The next `n` requests answer 500 with a Stripe `api_error` body.
     pub fn fail_next(&self, n: usize) {
         *self.inner.fail_next.lock().unwrap() = n;
+    }
+
+    /// The next `n` requests with HTTP `method` answer 500 like `fail_next`;
+    /// requests with other methods are answered as usual.
+    pub fn fail_next_on(&self, method: &str, n: usize) {
+        self.inner
+            .fail_next_on
+            .lock()
+            .unwrap()
+            .insert(method.to_string(), n);
     }
 
     /// The next request is answered after `ms` milliseconds.
@@ -271,6 +284,18 @@ async fn handle(State(stub): State<Arc<Inner>>, req: Request<Body>) -> Response 
     {
         let mut left = stub.fail_next.lock().unwrap();
         if *left > 0 {
+            *left -= 1;
+            return stripe_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "type": "api_error", "message": "stub failure" }),
+            );
+        }
+    }
+    {
+        let mut by_method = stub.fail_next_on.lock().unwrap();
+        if let Some(left) = by_method.get_mut(method.as_str())
+            && *left > 0
+        {
             *left -= 1;
             return stripe_error(
                 StatusCode::INTERNAL_SERVER_ERROR,

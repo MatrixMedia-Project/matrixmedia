@@ -4,7 +4,9 @@
 //! room scope) across EVERY status. A live row (`active` / `past_due`) turns
 //! a repeat subscribe into a 409 `MM_ALREADY_SUBSCRIBED`; an `incomplete`
 //! (abandoned checkout), `cancelled` or `expired` row is reused: same id, a
-//! fresh checkout. Signed webhooks then still find the reused row.
+//! fresh checkout. Signed webhooks then still find the reused row. A row
+//! whose pending cancel has reached its period end has ended, and is reused
+//! too.
 //!
 //! A real AppState + Postgres, with a stand-in "stripe" provider and the mock
 //! provider registered; skipped without `MM_DATABASE_URL` like the other DB
@@ -560,7 +562,30 @@ async fn subscribe_cancel_subscribe_reuses_the_row_with_a_fresh_checkout() {
         .unwrap();
     assert_eq!(only_row(&s.pool, &f).await.status, "active");
     cancel(&s, &f, id).await;
-    assert_eq!(only_row(&s.pool, &f).await.status, "cancelled");
+    // The cancel waits for the end of the paid period.
+    let pending = only_row(&s.pool, &f).await;
+    assert_eq!(pending.status, "active");
+    assert!(pending.cancel_at_period_end, "the cancel is pending");
+
+    // While the period lasts, subscribing again points at resume.
+    let (code, body) = subscribe(&s, &f, tier).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("resume it instead"),
+        "pending-cancel 409 points at resume: {body}"
+    );
+
+    // The period ends.
+    sqlx::query(
+        "UPDATE mm_subscriptions SET current_period_end = now() - interval '1 minute' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&s.pool)
+    .await
+    .unwrap();
 
     // Subscribe again: the same row, a fresh checkout, nothing left over.
     let (code, body) = subscribe(&s, &f, tier).await;
@@ -757,6 +782,76 @@ async fn resume_after_the_end_restarts_on_the_same_row() {
             .await
             .unwrap();
     }
+    cleanup(&s.pool, &f).await;
+}
+
+/// A sandboxed, auto-settling viewer whose `active` mock row has a pending
+/// cancel whose period ended a minute ago. No Stripe deletion event ever
+/// comes for a mock row. Returns the tier and the row id.
+async fn lapsed_pending_cancel(s: &Server, f: &Fixture) -> (Uuid, Uuid) {
+    let tier = onboarded_creator_with_tier(&s.pool, f).await;
+    sandbox(&s.pool, f, true).await;
+    let id = seed_row(&s.pool, f, tier, "active", "mock_lapsed").await;
+    sqlx::query(
+        "UPDATE mm_subscriptions
+         SET cancel_at_period_end = true, current_period_end = now() - interval '1 minute'
+         WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&s.pool)
+    .await
+    .unwrap();
+    (tier, id)
+}
+
+#[tokio::test]
+async fn lapsed_pending_cancel_lets_the_viewer_subscribe_again() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else { return };
+    let f = fixture("lapsed");
+    let (tier, id) = lapsed_pending_cancel(&s, &f).await;
+
+    let (code, body) = subscribe(&s, &f, tier).await;
+
+    assert_eq!(
+        code,
+        StatusCode::OK,
+        "the ended subscription does not block: {body}"
+    );
+    assert_eq!(sub_id(&body), id, "the subscription id is stable");
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
+async fn resume_after_a_lapsed_pending_cancel_starts_a_checkout() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else { return };
+    let f = fixture("lapsed_resume");
+    let (_, id) = lapsed_pending_cancel(&s, &f).await;
+
+    let res = reqwest::Client::new()
+        .post(format!(
+            "{}/_mm/client/v1/subscriptions/{id}/resume",
+            s.base
+        ))
+        .bearer_auth(token(&f.subscriber))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(res.status(), StatusCode::OK, "resume accepted");
+    let body: Value = res.json().await.unwrap();
+    assert!(
+        body["checkout_url"].as_str().is_some(),
+        "an ended subscription restarts through a checkout: {body}"
+    );
+    assert_eq!(sub_id(&body), id, "resume keeps the subscription id");
+    let row = only_row(&s.pool, &f).await;
+    assert_eq!(row.id, id);
+    assert!(
+        matches!(row.status.as_str(), "incomplete" | "active"),
+        "a fresh checkout on the same row (auto-settled here): {row:?}"
+    );
     cleanup(&s.pool, &f).await;
 }
 

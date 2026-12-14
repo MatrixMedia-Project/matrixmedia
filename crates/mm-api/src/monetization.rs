@@ -2462,6 +2462,34 @@ fn is_unique_violation(e: &sqlx::Error) -> bool {
         .is_some_and(|d| d.is_unique_violation())
 }
 
+/// A pending cancel whose period is over has ended: the row becomes
+/// `cancelled` as of its period end. Stripe also ends a real subscription
+/// then (its `customer.subscription.deleted` finds nothing left to change),
+/// but a mock or no-client row never gets that event, and without this would
+/// stay `active`, refusing every new subscribe, for good. Run before a route
+/// decides anything from the row's status.
+async fn end_lapsed_cancellation(
+    state: &SharedState,
+    pool: &sqlx::PgPool,
+    subscription_id: Uuid,
+) -> Result<(), MMError> {
+    let ended = sqlx::query_as::<_, SubscriptionChangeRow>(
+        "UPDATE mm_subscriptions
+         SET status = 'cancelled', cancelled_at = current_period_end, updated_at = now()
+         WHERE id = $1 AND status IN ('active','past_due') AND cancel_at_period_end
+           AND current_period_end <= now()
+         RETURNING id, subscriber_user_id, creator_user_id, room_id",
+    )
+    .bind(subscription_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
+    if let Some(row) = ended {
+        subscription_changed(state, &row).await;
+    }
+    Ok(())
+}
+
 /// Subscribe to a creator's tier. Creates a Stripe Checkout session in
 /// subscription mode and returns the checkout URL.
 ///
@@ -2542,7 +2570,7 @@ pub async fn create_subscription(
     // covers EVERY status, so a repeat subscribe must never INSERT blindly.
     // Looked up BEFORE the provider call, so a refusal leaves no checkout
     // session behind.
-    let existing = sqlx::query_as::<_, ExistingSubRow>(
+    let mut existing = sqlx::query_as::<_, ExistingSubRow>(
         "SELECT id, status, cancel_at_period_end
          FROM mm_subscriptions
          WHERE subscriber_user_id = $1
@@ -2555,6 +2583,16 @@ pub async fn create_subscription(
     .fetch_optional(pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
+    if let Some(row) = &mut existing {
+        // A pending cancel past its period end has ended, so it no longer
+        // blocks a new subscribe.
+        end_lapsed_cancellation(&state, pool, row.id).await?;
+        row.status = sqlx::query_scalar("SELECT status FROM mm_subscriptions WHERE id = $1")
+            .bind(row.id)
+            .fetch_one(pool)
+            .await
+            .map_err(|e| MMError::Database(e.to_string()))?;
+    }
     if let Some(row) = &existing
         && is_live_subscription_status(&row.status)
     {
@@ -2627,8 +2665,8 @@ pub async fn create_subscription(
         // the new checkout session id (the webhook matches on it), the tier
         // asked for now, and is_mock in BOTH directions (V047 tags at write
         // time; the provider of THIS checkout decides). The old receipt goes
-        // too: a late refund of the old invoice must not find this row through
-        // handle_charge_revoked's last_invoice_id fallback.
+        // too: a late refund of the old invoice must not find this row by its
+        // last_invoice_id, the first match handle_charge_revoked tries.
         //
         // Guarded on the reusable statuses: if a concurrent checkout made the
         // row live since the lookup above, that is a 409, not an overwrite.
@@ -2710,10 +2748,22 @@ pub async fn create_subscription(
 // DELETE /subscriptions/{id} -- Cancel subscription
 // ---------------------------------------------------------------------------
 
-/// Cancel an active subscription.
+/// Cancel the caller's subscription.
 ///
-/// Updates DB status to 'cancelled'. The Stripe subscription will be cancelled
-/// at period end so the user retains access until the current billing cycle.
+/// - `active`: access lasts to the end of the period already paid. Stripe is
+///   told to cancel at period end (for a real `sub_` id, when there is a
+///   Stripe client), then the row records the pending cancel
+///   (`cancel_at_period_end`); its status stays `active` until the period
+///   ends. A second cancel while one is pending changes nothing. Resume
+///   undoes it.
+/// - `past_due`: ends now, at Stripe and locally (`cancelled`).
+/// - `incomplete` (never paid): ends now, with no Stripe call.
+///   For both, if a webhook changes the row while the cancel runs: already
+///   ended is 204 (its end time kept); otherwise 400, try again.
+/// - `cancelled` or `expired`: 400, it has already ended.
+///
+/// If Stripe refuses the call or cannot be reached, the answer is 402
+/// `MM_PAYMENT_FAILED` and nothing changes locally.
 pub async fn cancel_subscription(
     auth: AuthUser,
     State(state): State<SharedState>,
@@ -2722,76 +2772,86 @@ pub async fn cancel_subscription(
     require_subscriptions(&state)?;
     let pool = pg_pool(&state)?;
     let user_id = auth.user_id.0.as_str();
+    let sub = load_owned_sub(&state, pool, subscription_id, user_id).await?;
 
-    // Fetch and verify ownership (include stripe_subscription_id for API cancel).
-    let sub = sqlx::query_as::<_, SubscriptionRow>(
-        "SELECT subscriber_user_id, status, stripe_subscription_id
-         FROM mm_subscriptions
-         WHERE id = $1",
-    )
-    .bind(subscription_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| MMError::Database(e.to_string()))?
-    .ok_or_else(|| MMError::api(ErrorCode::NotFound, "Subscription not found"))?;
-
-    if sub.subscriber_user_id != user_id {
-        return Err(MMError::api(ErrorCode::Forbidden, "Not your subscription").into());
-    }
-
-    if sub.status == "cancelled" {
-        return Err(
-            MMError::api(ErrorCode::InvalidAmount, "Subscription already cancelled").into(),
-        );
-    }
-
-    // Cancel the subscription via Stripe API before updating the DB.
-    // The stripe_subscription_id must start with "sub_" to be a real
-    // Stripe subscription (vs. a checkout session ID or synthetic ID).
-    if let Some(ref stripe_sub_id) = sub.stripe_subscription_id {
-        if stripe_sub_id.starts_with("sub_") {
-            if let Some(ref stripe_client) = state.stripe_client {
-                let sub_id: stripe::SubscriptionId = stripe_sub_id
-                    .parse()
-                    .map_err(|_| MMError::Stripe("Invalid subscription ID format".to_string()))?;
-                match stripe::Subscription::cancel(
-                    stripe_client,
-                    &sub_id,
-                    stripe::CancelSubscription::default(),
-                )
-                .await
-                {
-                    Ok(_) => {
-                        tracing::info!(
-                            subscription_id = %subscription_id,
-                            stripe_sub_id = %stripe_sub_id,
-                            "Stripe subscription cancelled via API"
-                        );
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            subscription_id = %subscription_id,
-                            stripe_sub_id = %stripe_sub_id,
-                            error = %e,
-                            "Failed to cancel Stripe subscription (proceeding with DB update)"
-                        );
+    match sub.status.as_str() {
+        "active" if sub.cancel_at_period_end => {}
+        "active" => {
+            if let (Some(stripe_id), Some(client)) =
+                (&sub.stripe_subscription_id, &state.stripe_client)
+                && stripe_id.starts_with("sub_")
+            {
+                let sid: stripe::SubscriptionId = stripe_id.parse().map_err(|_| {
+                    MMError::Internal(format!("Invalid subscription id {stripe_id}"))
+                })?;
+                let params = stripe::UpdateSubscription {
+                    cancel_at_period_end: Some(true),
+                    ..Default::default()
+                };
+                stripe::Subscription::update(client, &sid, params)
+                    .await
+                    .map_err(stripe_call_error)?;
+            }
+            let pending = sqlx::query_as::<_, SubscriptionChangeRow>(
+                "UPDATE mm_subscriptions SET cancel_at_period_end = true, updated_at = now()
+                 WHERE id = $1 AND status = 'active'
+                 RETURNING id, subscriber_user_id, creator_user_id, room_id",
+            )
+            .bind(subscription_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| MMError::Database(e.to_string()))?;
+            if let Some(row) = pending {
+                subscription_changed(&state, &row).await;
+            }
+        }
+        "past_due" | "incomplete" => {
+            // A past_due row's stored period end may be stale while Stripe
+            // still retries the open invoice, so it ends now, at Stripe too.
+            if sub.status == "past_due"
+                && let Some(stripe_id) = &sub.stripe_subscription_id
+            {
+                cancel_at_stripe_now(&state, stripe_id).await?;
+            }
+            // Guarded on the status read above: a webhook can settle or end
+            // the row between that read and this write.
+            let cancelled = sqlx::query_as::<_, SubscriptionChangeRow>(
+                "UPDATE mm_subscriptions SET status = 'cancelled', cancelled_at = now(), updated_at = now()
+                 WHERE id = $1 AND status = $2
+                 RETURNING id, subscriber_user_id, creator_user_id, room_id",
+            )
+            .bind(subscription_id)
+            .bind(&sub.status)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| MMError::Database(e.to_string()))?;
+            match cancelled {
+                Some(row) => subscription_changed(&state, &row).await,
+                None => {
+                    let current: Option<String> =
+                        sqlx::query_scalar("SELECT status FROM mm_subscriptions WHERE id = $1")
+                            .bind(subscription_id)
+                            .fetch_optional(pool)
+                            .await
+                            .map_err(|e| MMError::Database(e.to_string()))?;
+                    // Ended meanwhile: nothing left to do, and its end time stays.
+                    if !matches!(current.as_deref(), Some("cancelled" | "expired")) {
+                        return Err(MMError::api(
+                            ErrorCode::InvalidRequest,
+                            "Subscription changed while cancelling; try again",
+                        )
+                        .into());
                     }
                 }
             }
         }
+        // cancelled, expired: already ended.
+        _ => {
+            return Err(
+                MMError::api(ErrorCode::InvalidAmount, "Subscription already cancelled").into(),
+            );
+        }
     }
-
-    let cancelled = sqlx::query_as::<_, SubscriptionChangeRow>(
-        "UPDATE mm_subscriptions SET status = 'cancelled', cancelled_at = now(), updated_at = now()
-         WHERE id = $1
-         RETURNING id, subscriber_user_id, creator_user_id, room_id",
-    )
-    .bind(subscription_id)
-    .fetch_one(pool)
-    .await
-    .map_err(|e| MMError::Database(e.to_string()))?;
-
-    subscription_changed(&state, &cancelled).await;
 
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
@@ -2812,25 +2872,34 @@ struct OwnedSubRow {
     stripe_subscription_id: Option<String>,
 }
 
+/// The caller's subscription: 404 when there is none, 403 when it is someone
+/// else's. Once ownership is checked, a pending cancel past its period end is
+/// ended (`end_lapsed_cancellation`) and the row read again, so the status
+/// returned is current.
 async fn load_owned_sub(
+    state: &SharedState,
     pool: &sqlx::PgPool,
     subscription_id: Uuid,
     user_id: &str,
 ) -> Result<OwnedSubRow, ApiError> {
-    let sub = sqlx::query_as::<_, OwnedSubRow>(
-        "SELECT subscriber_user_id, creator_user_id, room_id, tier_id, status,
-                cancel_at_period_end, stripe_subscription_id
-         FROM mm_subscriptions WHERE id = $1",
-    )
-    .bind(subscription_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| MMError::Database(e.to_string()))?
-    .ok_or_else(|| MMError::api(ErrorCode::NotFound, "Subscription not found"))?;
+    let read = || async {
+        sqlx::query_as::<_, OwnedSubRow>(
+            "SELECT subscriber_user_id, creator_user_id, room_id, tier_id, status,
+                    cancel_at_period_end, stripe_subscription_id
+             FROM mm_subscriptions WHERE id = $1",
+        )
+        .bind(subscription_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?
+        .ok_or_else(|| MMError::api(ErrorCode::NotFound, "Subscription not found"))
+    };
+    let sub = read().await?;
     if sub.subscriber_user_id != user_id {
         return Err(MMError::api(ErrorCode::Forbidden, "Not your subscription").into());
     }
-    Ok(sub)
+    end_lapsed_cancellation(state, pool, subscription_id).await?;
+    Ok(read().await?)
 }
 
 #[derive(Debug, Serialize)]
@@ -2853,7 +2922,7 @@ pub async fn resume_subscription(
     require_subscriptions(&state)?;
     let pool = pg_pool(&state)?;
     let user_id = auth.user_id.0.as_str();
-    let sub = load_owned_sub(pool, subscription_id, user_id).await?;
+    let sub = load_owned_sub(&state, pool, subscription_id, user_id).await?;
 
     if matches!(sub.status.as_str(), "active" | "past_due") {
         if !sub.cancel_at_period_end {
@@ -2937,7 +3006,7 @@ pub async fn change_subscription_tier(
     require_subscriptions(&state)?;
     let pool = pg_pool(&state)?;
     let user_id = auth.user_id.0.as_str();
-    let sub = load_owned_sub(pool, subscription_id, user_id).await?;
+    let sub = load_owned_sub(&state, pool, subscription_id, user_id).await?;
     if !matches!(sub.status.as_str(), "active" | "past_due") {
         return Err(MMError::api(
             ErrorCode::InvalidRequest,
@@ -3172,13 +3241,6 @@ struct TierRow {
     badge_url: Option<String>,
     is_active: bool,
     created_at: chrono::DateTime<chrono::Utc>,
-}
-
-#[derive(Debug, sqlx::FromRow)]
-struct SubscriptionRow {
-    subscriber_user_id: String,
-    status: String,
-    stripe_subscription_id: Option<String>,
 }
 
 #[derive(Debug, sqlx::FromRow)]

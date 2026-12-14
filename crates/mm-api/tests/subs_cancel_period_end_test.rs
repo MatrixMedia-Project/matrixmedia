@@ -16,8 +16,10 @@ mod stub_stripe_api;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
+use hmac::{Hmac, Mac};
 use reqwest::StatusCode;
-use serde_json::Value;
+use serde_json::{Value, json};
+use sha2::Sha256;
 use sqlx::PgPool;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -39,6 +41,7 @@ use mm_sfu::CircuitBreakerAdapter;
 use mm_sfu::livekit::LiveKitAdapter;
 use stub_stripe_api::StubStripeApi;
 
+const WEBHOOK_SECRET: &str = "whsec_test_0123456789abcdef0123456789abcdef";
 const JWT_KEY: &str = "jwt-key-0123456789abcdefghijklmnopqrstuvwxyzABCDEF";
 /// Nothing listens on the discard port, so no outbound call reaches a real service.
 const DEAD: &str = "http://127.0.0.1:9";
@@ -93,6 +96,7 @@ async fn start(stripe: Option<&StubStripeApi>) -> Option<Server> {
     .expect("settings boot");
     config.monetization.enabled = true;
     config.monetization.subscriptions_enabled = true;
+    config.monetization.webhook_signing_secret = WEBHOOK_SECRET.into();
     config.server.public_url = Some("https://mm.example".into());
 
     let hs_client = HomeserverClient::new(DEAD.into(), String::new(), "@bot:example.org".into());
@@ -762,6 +766,242 @@ async fn cancel_past_due_that_was_cancelled_meanwhile_answers_204_and_keeps_canc
         after.cancelled_at,
         Some(ended),
         "the first end's time is kept"
+    );
+    cleanup(&s.pool, &f).await;
+}
+
+/// Marks the row a pending cancel whose period ended an hour ago.
+async fn lapse(pool: &PgPool, id: Uuid) {
+    sqlx::query(
+        "UPDATE mm_subscriptions
+         SET cancel_at_period_end = true, current_period_end = now() - interval '1 hour'
+         WHERE id = $1",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .expect("lapse the row");
+}
+
+async fn period_end_of(pool: &PgPool, id: Uuid) -> chrono::DateTime<chrono::Utc> {
+    sqlx::query_scalar("SELECT current_period_end FROM mm_subscriptions WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("period end")
+}
+
+/// The subscriber's `GET /subscriptions` body.
+async fn list(s: &Server, subscriber: &str) -> Value {
+    let (token, _) = mm_core::auth::issue_session_token(subscriber, JWT_KEY).unwrap();
+    let res = reqwest::Client::new()
+        .get(format!("{}/_mm/client/v1/subscriptions", s.base))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("list request");
+    assert_eq!(res.status(), StatusCode::OK, "list answered");
+    res.json().await.expect("list body")
+}
+
+#[tokio::test]
+async fn the_sweep_ends_every_lapsed_pending_cancel() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else {
+        return;
+    };
+    let (f1, f2, f3) = (fixture("sweep1"), fixture("sweep2"), fixture("sweep3"));
+    let (t1, t2, t3) = (
+        paid_tier(&s.pool, &f1).await,
+        paid_tier(&s.pool, &f2).await,
+        paid_tier(&s.pool, &f3).await,
+    );
+    let mock = subscription(&s.pool, &f1, t1, "active", &new_id("mock"), true).await;
+    let real = subscription(&s.pool, &f2, t2, "active", &new_id("sub_test"), false).await;
+    let not_due = subscription(&s.pool, &f3, t3, "active", &new_id("mock"), true).await;
+    lapse(&s.pool, mock).await;
+    lapse(&s.pool, real).await;
+    // Pending, but its period still has 20 days to run.
+    sqlx::query("UPDATE mm_subscriptions SET cancel_at_period_end = true WHERE id = $1")
+        .bind(not_due)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+
+    // Scoped to one subscriber: only that subscriber's row ends.
+    let ended =
+        mm_api::monetization::end_lapsed_cancellations(&s.state, &s.pool, Some(&f1.subscriber))
+            .await
+            .expect("scoped sweep");
+    assert_eq!(ended, 1, "only the named subscriber's row");
+    assert_eq!(row(&s.pool, mock).await.status, "cancelled");
+    assert_eq!(
+        row(&s.pool, real).await.status,
+        "active",
+        "others wait for the full sweep"
+    );
+
+    // The full sweep takes the rest. Other tests' rows may be lapsed too, so
+    // the count is a floor; the rows' states are the exact check.
+    let ended = mm_api::monetization::end_lapsed_cancellations(&s.state, &s.pool, None)
+        .await
+        .expect("sweep");
+    assert!(ended >= 1, "the real row ended: {ended}");
+    for (id, name) in [(mock, "mock"), (real, "real")] {
+        let r = row(&s.pool, id).await;
+        assert_eq!(r.status, "cancelled", "{name} row");
+        assert_eq!(
+            r.cancelled_at,
+            Some(period_end_of(&s.pool, id).await),
+            "{name}: cancelled as of its period end"
+        );
+    }
+    let r = row(&s.pool, not_due).await;
+    assert_eq!(
+        r.status, "active",
+        "a pending cancel not yet due is left alone"
+    );
+    assert!(r.cancel_at_period_end);
+    assert_eq!(r.cancelled_at, None);
+    for f in [&f1, &f2, &f3] {
+        cleanup(&s.pool, f).await;
+    }
+}
+
+#[tokio::test]
+async fn the_list_shows_a_lapsed_cancel_as_cancelled() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else {
+        return;
+    };
+    let f = fixture("list");
+    let tier = paid_tier(&s.pool, &f).await;
+    let id = subscription(&s.pool, &f, tier, "active", &new_id("mock"), true).await;
+    lapse(&s.pool, id).await;
+
+    let body = list(&s, &f.subscriber).await;
+
+    let subs = body["subscriptions"].as_array().expect("subscriptions");
+    assert_eq!(subs.len(), 1, "{body}");
+    assert_eq!(subs[0]["status"], "cancelled", "{body}");
+    assert_eq!(
+        row(&s.pool, id).await.status,
+        "cancelled",
+        "the row itself ended"
+    );
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
+async fn creator_counts_skip_a_lapsed_cancel() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else {
+        return;
+    };
+    let f = fixture("counts");
+    let tier = paid_tier(&s.pool, &f).await;
+    let id = subscription(&s.pool, &f, tier, "active", &new_id("mock"), true).await;
+    let (token, _) = mm_core::auth::issue_session_token(&f.creator, JWT_KEY).unwrap();
+    let earnings = || async {
+        let res = reqwest::Client::new()
+            .get(format!("{}/_mm/client/v1/creator/me/earnings", s.base))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("earnings request");
+        assert_eq!(res.status(), StatusCode::OK, "earnings answered");
+        res.json::<Value>().await.expect("earnings body")
+    };
+
+    let before = earnings().await;
+    assert_eq!(before["subscribers_active"], 1, "{before}");
+    assert_eq!(before["mrr_cents"], 500, "{before}");
+
+    lapse(&s.pool, id).await;
+    mm_api::monetization::end_lapsed_cancellations(&s.state, &s.pool, None)
+        .await
+        .expect("sweep");
+
+    let after = earnings().await;
+    assert_eq!(after["subscribers_active"], 0, "{after}");
+    assert_eq!(after["mrr_cents"], 0, "{after}");
+    cleanup(&s.pool, &f).await;
+}
+
+/// POST a signed `customer.subscription.deleted` for `stripe_sub_id`.
+async fn send_subscription_deleted(s: &Server, stripe_sub_id: &str) -> StatusCode {
+    let now = chrono::Utc::now().timestamp();
+    let payload = json!({
+        "id": format!("evt_test_{}", Uuid::new_v4().simple()),
+        "object": "event",
+        "api_version": "2024-11-20.acacia",
+        "created": now,
+        "data": { "object": {
+            "id": stripe_sub_id,
+            "object": "subscription",
+            "automatic_tax": { "enabled": false, "liability": null, "status": null },
+            "billing_cycle_anchor": now - 3600,
+            "cancel_at_period_end": true,
+            "canceled_at": now,
+            "created": now - 3600,
+            "currency": "usd",
+            "current_period_start": now - 3600,
+            "current_period_end": now,
+            "customer": "cus_test",
+            "items": { "object": "list", "data": [], "has_more": false, "url": "/v1/subscription_items" },
+            "livemode": false,
+            "metadata": {},
+            "start_date": now - 3600,
+            "status": "canceled",
+        } },
+        "livemode": false,
+        "pending_webhooks": 0,
+        "request": { "id": null, "idempotency_key": null },
+        "type": "customer.subscription.deleted",
+    })
+    .to_string();
+    let mut mac = Hmac::<Sha256>::new_from_slice(WEBHOOK_SECRET.as_bytes()).unwrap();
+    mac.update(format!("{now}.{payload}").as_bytes());
+    let signature = format!("t={now},v1={}", hex::encode(mac.finalize().into_bytes()));
+    reqwest::Client::new()
+        .post(format!("{}/_mm/webhooks/stripe", s.base))
+        .header("Content-Type", "application/json")
+        .header("Stripe-Signature", signature)
+        .body(payload)
+        .send()
+        .await
+        .expect("webhook request")
+        .status()
+}
+
+#[tokio::test]
+async fn stripe_deleted_after_the_sweep_is_a_no_op() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else {
+        return;
+    };
+    let f = fixture("deleted");
+    let tier = paid_tier(&s.pool, &f).await;
+    let stripe_id = new_id("sub_test");
+    let id = subscription(&s.pool, &f, tier, "active", &stripe_id, false).await;
+    lapse(&s.pool, id).await;
+    mm_api::monetization::end_lapsed_cancellations(&s.state, &s.pool, Some(&f.subscriber))
+        .await
+        .expect("sweep");
+    let ended = row(&s.pool, id).await;
+    assert_eq!(ended.status, "cancelled");
+    let at = ended.cancelled_at.expect("cancelled_at set by the sweep");
+    assert_eq!(at, period_end_of(&s.pool, id).await);
+
+    let code = send_subscription_deleted(&s, &stripe_id).await;
+
+    assert_eq!(code, StatusCode::OK, "Stripe's event is accepted");
+    let after = row(&s.pool, id).await;
+    assert_eq!(after.status, "cancelled");
+    assert_eq!(
+        after.cancelled_at,
+        Some(at),
+        "cancelled_at stays the period end"
     );
     cleanup(&s.pool, &f).await;
 }

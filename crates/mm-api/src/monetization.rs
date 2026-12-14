@@ -3491,32 +3491,79 @@ fn is_unique_violation(e: &sqlx::Error) -> bool {
         .is_some_and(|d| d.is_unique_violation())
 }
 
-/// A pending cancel whose period is over has ended: the row becomes
-/// `cancelled` as of its period end. Stripe also ends a real subscription
-/// then (its `customer.subscription.deleted` finds nothing left to change),
-/// but a mock or no-client row never gets that event, and without this would
-/// stay `active`, refusing every new subscribe, for good. Run before a route
-/// decides anything from the row's status.
+/// Ends every pending cancel whose period is over, as of its period end, and
+/// returns how many rows it ended: all of them, or with `subscriber` only that
+/// user's. Stripe also ends a real subscription then (its
+/// `customer.subscription.deleted` finds nothing left to change), but a mock or
+/// no-client row never gets that event, and without this would stay `active`:
+/// refusing every new subscribe, and counted in lists and earnings, for good.
+/// Access never depended on it (the gates read `current_period_end`).
+pub async fn end_lapsed_cancellations(
+    state: &SharedState,
+    pool: &sqlx::PgPool,
+    subscriber: Option<&str>,
+) -> Result<usize, MMError> {
+    end_lapsed(state, pool, subscriber, None).await
+}
+
+/// The one row `subscription_id`; run before a route decides anything from
+/// the row's status.
 async fn end_lapsed_cancellation(
     state: &SharedState,
     pool: &sqlx::PgPool,
     subscription_id: Uuid,
 ) -> Result<(), MMError> {
+    end_lapsed(state, pool, None, Some(subscription_id)).await?;
+    Ok(())
+}
+
+/// The shared UPDATE: lapsed pending cancels, narrowed by `subscriber` and/or
+/// `subscription_id` when given.
+async fn end_lapsed(
+    state: &SharedState,
+    pool: &sqlx::PgPool,
+    subscriber: Option<&str>,
+    subscription_id: Option<Uuid>,
+) -> Result<usize, MMError> {
     let ended = sqlx::query_as::<_, SubscriptionChangeRow>(
         "UPDATE mm_subscriptions
          SET status = 'cancelled', cancelled_at = current_period_end, updated_at = now()
-         WHERE id = $1 AND status IN ('active','past_due') AND cancel_at_period_end
+         WHERE status IN ('active','past_due') AND cancel_at_period_end
            AND current_period_end <= now()
+           AND ($1::text IS NULL OR subscriber_user_id = $1)
+           AND ($2::uuid IS NULL OR id = $2)
          RETURNING id, subscriber_user_id, creator_user_id, room_id",
     )
+    .bind(subscriber)
     .bind(subscription_id)
-    .fetch_optional(pool)
+    .fetch_all(pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
-    if let Some(row) = ended {
-        subscription_changed(state, &row).await;
+    for row in &ended {
+        subscription_changed(state, row).await;
     }
-    Ok(())
+    Ok(ended.len())
+}
+
+/// Every 5 minutes, ends the lapsed pending cancels (see
+/// [`end_lapsed_cancellations`]). A failed pass is logged and the next one
+/// tries again.
+pub fn spawn_lapsed_cancellation_sweep(state: SharedState) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let Some(pool) = state.pg_pool.as_ref() else {
+                continue;
+            };
+            match end_lapsed_cancellations(&state, pool, None).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(ended = n, "ended lapsed pending cancellations"),
+                Err(e) => tracing::warn!(error = %e, "lapsed cancellation sweep failed"),
+            }
+        }
+    });
 }
 
 /// Subscribe to a creator's tier. Creates a Stripe Checkout session in
@@ -4269,6 +4316,9 @@ pub async fn list_subscriptions(
     require_subscriptions(&state)?;
     let pool = pg_pool(&state)?;
     let user_id = auth.user_id.0.as_str();
+
+    // A pending cancel past its period end reads `cancelled`, not `active`.
+    end_lapsed_cancellations(&state, pool, Some(user_id)).await?;
 
     let rows = sqlx::query_as::<_, SubscriptionWithTierRow>(
         "SELECT s.id, s.creator_user_id, s.tier_id, s.status,

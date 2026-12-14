@@ -262,6 +262,11 @@ pub async fn run(
             }
 
             info!("Monetization enabled -- using shared PG pool");
+            if config.monetization.stripe_connect_mode == "destination" {
+                tracing::warn!(
+                    "Stripe destination mode: creators' money passes through this operator's Stripe account"
+                );
+            }
 
             // Create Stripe client (honoring MM_STRIPE_API_BASE for test/fake servers)
             let stripe_api_base = config.monetization.stripe_api_base.as_str();

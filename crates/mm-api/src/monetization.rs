@@ -1116,8 +1116,8 @@ async fn commit_webhook_claim(
 
 /// A handler error that can pass (a database, Stripe, Redis or homeserver
 /// hiccup) is worth Stripe's retry. Everything else (a payload of the wrong
-/// shape, an id that does not parse, Stripe's own 4xx answer) fails the same
-/// way every time.
+/// shape, an id that does not parse, Stripe's own 4xx answer other than 401,
+/// 403 and 429: see `stripe_call_error`) fails the same way every time.
 fn is_retryable_webhook_error(e: &MMError) -> bool {
     matches!(
         e,
@@ -1125,20 +1125,36 @@ fn is_retryable_webhook_error(e: &MMError) -> bool {
     )
 }
 
-/// Classify a Stripe API error where the call is made. Stripe's own 4xx
-/// answer (except 429) will be the same next time: it becomes the API's
-/// 402 `MM_PAYMENT_FAILED`, which a webhook records as permanent. A 5xx, a
-/// 429, and network, timeout and parse errors become `MMError::Stripe`,
-/// which a webhook retries.
+/// Classify a Stripe API error where the call is made.
+///
+/// Permanent: the API's 402 `MM_PAYMENT_FAILED`, which a webhook records.
+/// - Stripe's own 4xx answer, except 401, 403 and 429: it will be the same
+///   next time.
+/// - A request mm-core cannot build (`QueryStringSerialize`,
+///   `UnsupportedVersion`): it fails the same way every time.
+///
+/// Retried by a webhook: `MMError::Stripe`, the same 402 to API callers.
+/// - A 401 or 403: a rolled or restricted key, which an operator can fix.
+///   Recording it would drop the event for good (after a full refund,
+///   Stripe would go on billing a subscription that has ended here).
+/// - A 429, a 5xx, network and timeout errors.
+/// - `JSONSerialize`: async-stripe also reports a non-2xx answer whose body
+///   is not Stripe's error JSON this way (a proxy's 502 page, an empty 5xx),
+///   and drops the status, so it cannot be told apart from a passing outage.
 fn stripe_call_error(e: stripe::StripeError) -> MMError {
-    if let stripe::StripeError::Stripe(req) = &e
-        && (400..500).contains(&req.http_status)
-        && req.http_status != 429
-    {
-        tracing::warn!(http_status = req.http_status, error = %e, "Stripe refused the call");
-        return MMError::api(ErrorCode::PaymentFailed, "Payment processing failed");
+    match &e {
+        stripe::StripeError::Stripe(req)
+            if (400..500).contains(&req.http_status)
+                && !matches!(req.http_status, 401 | 403 | 429) =>
+        {
+            tracing::warn!(http_status = req.http_status, error = %e, "Stripe refused the call");
+        }
+        stripe::StripeError::QueryStringSerialize(_) | stripe::StripeError::UnsupportedVersion => {
+            tracing::warn!(error = %e, "Stripe call could not be made");
+        }
+        _ => return MMError::Stripe(e.to_string()),
     }
-    MMError::Stripe(e.to_string())
+    MMError::api(ErrorCode::PaymentFailed, "Payment processing failed")
 }
 
 /// Stripe's current state of `stripe_sub_id`, read when there is a Stripe
@@ -3844,25 +3860,36 @@ async fn lnbits_webhook(
 mod tests {
     use super::*;
 
-    /// Stripe's own 4xx answers are permanent (402 to API callers); a 429,
-    /// a 5xx and a transport failure are worth a retry.
-    #[test]
-    fn stripe_call_errors_are_classified_by_status() {
+    /// Stripe's own 4xx answers are permanent (402 to API callers), except
+    /// a 429 and an auth refusal (401, 403: a rolled or restricted key that
+    /// an operator can fix); those, a 5xx and a transport failure are worth
+    /// a retry. A request mm-core cannot build fails the same way every
+    /// time: permanent.
+    #[tokio::test]
+    async fn stripe_call_errors_are_classified_by_status() {
         let answered = |http_status: u16| {
             stripe_call_error(stripe::StripeError::Stripe(stripe::RequestError {
                 http_status,
                 ..Default::default()
             }))
         };
-        for permanent in [400, 402, 404] {
-            let e = answered(permanent);
+        let assert_permanent = |e: MMError, what: &str| {
             assert!(
-                matches!(e, MMError::Api { code: ErrorCode::PaymentFailed, .. }),
-                "{permanent}: {e:?}"
+                matches!(
+                    e,
+                    MMError::Api {
+                        code: ErrorCode::PaymentFailed,
+                        ..
+                    }
+                ),
+                "{what}: {e:?}"
             );
-            assert!(!is_retryable_webhook_error(&e), "{permanent}");
+            assert!(!is_retryable_webhook_error(&e), "{what}");
+        };
+        for permanent in [400, 402, 404] {
+            assert_permanent(answered(permanent), &permanent.to_string());
         }
-        for retryable in [429, 500, 503] {
+        for retryable in [401, 403, 429, 500, 503] {
             let e = answered(retryable);
             assert!(matches!(e, MMError::Stripe(_)), "{retryable}: {e:?}");
             assert!(is_retryable_webhook_error(&e), "{retryable}");
@@ -3870,6 +3897,50 @@ mod tests {
         let e = stripe_call_error(stripe::StripeError::Timeout);
         assert!(is_retryable_webhook_error(&e), "{e:?}");
         assert!(!is_retryable_webhook_error(&MMError::Internal("bad payload".into())));
+
+        assert_permanent(
+            stripe_call_error(stripe::StripeError::UnsupportedVersion),
+            "UnsupportedVersion",
+        );
+        // A form that is not a map or struct cannot be encoded; the client
+        // fails before sending anything (nothing listens on port 9).
+        let client = stripe::Client::from_url("http://127.0.0.1:9/", "sk_test_unbuildable");
+        let unbuildable = client
+            .post_form::<serde_json::Value, _>("subscriptions/sub_test", 5_u32)
+            .await
+            .expect_err("a bare number is no form");
+        assert!(
+            matches!(unbuildable, stripe::StripeError::QueryStringSerialize(_)),
+            "{unbuildable:?}"
+        );
+        assert_permanent(stripe_call_error(unbuildable), "QueryStringSerialize");
+    }
+
+    /// A proxy in front of Stripe can answer a 5xx with a page that is not
+    /// Stripe's error JSON. async-stripe reports that as `JSONSerialize`
+    /// (the status is lost), and it is worth a retry like any other 5xx.
+    #[tokio::test]
+    async fn a_gateway_error_page_is_retryable() {
+        let app = axum::Router::new().fallback(|| async {
+            (
+                axum::http::StatusCode::BAD_GATEWAY,
+                "<html><body>502 Bad Gateway</body></html>",
+            )
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = stripe::Client::from_url(format!("http://{addr}/").as_str(), "sk_test_gw");
+        let sid: stripe::SubscriptionId = "sub_test_gateway".parse().unwrap();
+
+        let e = stripe::Subscription::retrieve(&client, &sid, &[])
+            .await
+            .expect_err("a gateway page is no subscription");
+
+        assert!(matches!(e, stripe::StripeError::JSONSerialize(_)), "{e:?}");
+        let e = stripe_call_error(e);
+        assert!(matches!(e, MMError::Stripe(_)), "{e:?}");
+        assert!(is_retryable_webhook_error(&e));
     }
 
     /// `server.public_url` in the badge_url tests.

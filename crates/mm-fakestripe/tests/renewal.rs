@@ -1,4 +1,5 @@
-//! The renewal sweeper: a period moves only after mm-core answers 2xx.
+//! The renewal sweeper: a renewal is saved before its webhooks are sent, and
+//! they are re-sent until mm-core answers 2xx.
 
 mod common;
 
@@ -31,7 +32,7 @@ where
 }
 
 #[tokio::test]
-async fn renewal_waits_for_mm_core_then_rolls_the_period() {
+async fn renewal_is_saved_at_once_and_its_events_are_re_sent_until_mm_core_accepts() {
     let rx = common::webhook_receiver().await;
     rx.status.store(503, Ordering::SeqCst);
     let fake = spawn(&rx).await;
@@ -44,27 +45,16 @@ async fn renewal_waits_for_mm_core_then_rolls_the_period() {
     .await;
     assert_eq!(r.status(), 201);
 
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    assert!(rx.attempts.load(Ordering::SeqCst) >= 2);
-    assert_eq!(
-        common::retrieve(&fake, "sub_fakeRenew")
-            .await
-            .current_period_end,
-        end
-    );
-
-    rx.status.store(200, Ordering::SeqCst);
-    wait_for(|| async {
-        common::retrieve(&fake, "sub_fakeRenew")
-            .await
-            .current_period_end
-            == end + PERIOD
-    })
-    .await;
+    // mm-core refuses every delivery: the sweeper keeps trying, the period
+    // stays rolled
+    wait_for(|| async { rx.attempts.load(Ordering::SeqCst) >= 2 }).await;
     let got = common::retrieve(&fake, "sub_fakeRenew").await;
+    assert_eq!(got.current_period_end, end + PERIOD);
     assert_eq!(got.current_period_start, end);
     assert_eq!(got.status, stripe::SubscriptionStatus::Active);
+    assert!(rx.events.lock().unwrap().is_empty());
 
+    rx.status.store(200, Ordering::SeqCst);
     wait_for(|| async { rx.events.lock().unwrap().len() >= 2 }).await;
     let ev = rx.events.lock().unwrap().clone();
     let types: Vec<_> = ev.iter().map(|e| e.type_).collect();
@@ -80,6 +70,91 @@ async fn renewal_waits_for_mm_core_then_rolls_the_period() {
     };
     assert_eq!(upd.current_period_end, end + PERIOD);
 
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(rx.events.lock().unwrap().len(), 2);
+}
+
+fn pending_flag(state_file: &std::path::Path, id: &str) -> bool {
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(state_file).unwrap()).unwrap();
+    v["subscriptions"][id]["pending_renewal_events"]
+        .as_bool()
+        .unwrap_or(false)
+}
+
+#[tokio::test]
+async fn renewal_is_saved_before_its_webhook_is_sent() {
+    let rx = common::webhook_receiver().await;
+    rx.status.store(500, Ordering::SeqCst);
+    let dir = tempfile::tempdir().unwrap();
+    let state_file = dir.path().join("state.json");
+    let fake = common::spawn_fake(&[
+        ("MM_FAKESTRIPE_WEBHOOK_URL", &rx.url),
+        ("MM_FAKESTRIPE_RENEW_INTERVAL_MS", "100"),
+        ("MM_FAKESTRIPE_STATE_FILE", state_file.to_str().unwrap()),
+    ])
+    .await;
+    let end = common::unix_now() - 10;
+    let r = common::seed(
+        &fake,
+        json!({"id":"sub_fakeSaved","customer":"cus_fakeS","price":"price_tierA",
+            "status":"active","current_period_end":end,"renew":true}),
+    )
+    .await;
+    assert_eq!(r.status(), 201);
+
+    // mm-core answers 500, yet the rolled period is stored and flagged: what
+    // mm-core reads back when it re-fetches the subscription is the new one
+    wait_for(|| async {
+        common::retrieve(&fake, "sub_fakeSaved")
+            .await
+            .current_period_end
+            == end + PERIOD
+    })
+    .await;
+    assert!(rx.attempts.load(Ordering::SeqCst) >= 1);
+    assert!(pending_flag(&state_file, "sub_fakeSaved"));
+    assert!(rx.events.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn flagged_renewal_events_are_resent_and_the_flag_cleared() {
+    let rx = common::webhook_receiver().await;
+    rx.status.store(500, Ordering::SeqCst);
+    let dir = tempfile::tempdir().unwrap();
+    let state_file = dir.path().join("state.json");
+    let fake = common::spawn_fake(&[
+        ("MM_FAKESTRIPE_WEBHOOK_URL", &rx.url),
+        ("MM_FAKESTRIPE_RENEW_INTERVAL_MS", "100"),
+        ("MM_FAKESTRIPE_STATE_FILE", state_file.to_str().unwrap()),
+    ])
+    .await;
+    let end = common::unix_now() - 10;
+    let r = common::seed(
+        &fake,
+        json!({"id":"sub_fakeResend","customer":"cus_fakeR","price":"price_tierA",
+            "status":"active","current_period_end":end,"renew":true}),
+    )
+    .await;
+    assert_eq!(r.status(), 201);
+    wait_for(|| async { pending_flag(&state_file, "sub_fakeResend") }).await;
+
+    rx.status.store(200, Ordering::SeqCst);
+    wait_for(|| async { rx.events.lock().unwrap().len() >= 2 }).await;
+    wait_for(|| async { !pending_flag(&state_file, "sub_fakeResend") }).await;
+    let ev = rx.events.lock().unwrap().clone();
+    assert_eq!(ev[0].type_, stripe::EventType::CustomerSubscriptionUpdated);
+    assert_eq!(ev[1].type_, stripe::EventType::InvoicePaid);
+    let stripe::EventObject::Subscription(upd) = &ev[0].data.object else {
+        panic!()
+    };
+    assert_eq!(upd.current_period_end, end + PERIOD);
+    let stripe::EventObject::Invoice(inv) = &ev[1].data.object else {
+        panic!()
+    };
+    assert!(inv.id.as_str().starts_with("in_fake"));
+    assert_eq!(inv.period_end, Some(end + PERIOD));
+
+    // delivered once, not again
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(rx.events.lock().unwrap().len(), 2);
 }
@@ -206,7 +281,7 @@ fn types_of(h: &Held, t: &str) -> Vec<serde_json::Value> {
 }
 
 #[tokio::test]
-async fn a_change_during_the_send_declines_the_commit_and_the_next_tick_renews_fresh() {
+async fn a_change_during_the_send_is_kept_and_announced_after_the_renewal() {
     let (url, h) = held_receiver().await;
     let fake = common::spawn_fake(&[
         ("MM_FAKESTRIPE_WEBHOOK_URL", &url),
@@ -223,7 +298,13 @@ async fn a_change_during_the_send_declines_the_commit_and_the_next_tick_renews_f
     assert_eq!(r.status(), 201);
     wait_for(|| async { h.attempts.load(Ordering::SeqCst) >= 1 }).await;
 
-    // the sweeper's send is in flight with price_tierA; change the row now
+    // the renewal is saved while its send is in flight; change the row now
+    assert_eq!(
+        common::retrieve(&fake, "sub_fakeRace")
+            .await
+            .current_period_end,
+        end + PERIOD
+    );
     let r = reqwest::Client::new()
         .post(format!("{}/v1/subscriptions/sub_fakeRace", fake.base))
         .form(&[("metadata[note]", "changed")])
@@ -233,21 +314,13 @@ async fn a_change_during_the_send_declines_the_commit_and_the_next_tick_renews_f
     assert_eq!(r.status(), 200);
     h.hold.store(false, Ordering::SeqCst);
 
-    wait_for(|| async {
-        common::retrieve(&fake, "sub_fakeRace")
-            .await
-            .current_period_end
-            == end + PERIOD
-    })
-    .await;
+    wait_for(|| async { types_of(&h, "customer.subscription.updated").len() >= 2 }).await;
     tokio::time::sleep(Duration::from_millis(400)).await;
-    // exactly one committed renewal: one invoice, and the last updated event
-    // carries the fresh row
+    // exactly one renewal: one invoice, and the last updated event carries
+    // the change
     assert_eq!(types_of(&h, "invoice.paid").len(), 1);
-    // stale send, the POST's own event, then the fresh renewal; a commit of
-    // the stale row would leave only two and lose the note
     let updated = types_of(&h, "customer.subscription.updated");
-    assert_eq!(updated.len(), 3);
+    assert_eq!(updated.len(), 2);
     let last = updated.last().unwrap();
     assert_eq!(last["data"]["object"]["current_period_end"], end + PERIOD);
     assert_eq!(last["data"]["object"]["metadata"]["note"], "changed");
@@ -281,8 +354,9 @@ async fn a_subscription_cancelled_during_the_send_is_not_resurrected() {
     tokio::time::sleep(Duration::from_millis(700)).await;
     let got = common::retrieve(&fake, "sub_fakeGone").await;
     assert_eq!(got.status, stripe::SubscriptionStatus::Canceled);
-    assert_eq!(got.current_period_end, end);
-    assert!(types_of(&h, "invoice.paid").is_empty());
+    // one renewal only; the in-flight one finishes, nothing renews again
+    assert_eq!(types_of(&h, "invoice.paid").len(), 1);
+    assert_eq!(types_of(&h, "customer.subscription.updated").len(), 1);
 }
 
 #[tokio::test]

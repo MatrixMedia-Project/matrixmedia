@@ -59,18 +59,35 @@ pub fn spawn_renewal_loop(state: Arc<AppState>, every: Duration) {
     });
 }
 
-/// One sweep. A change is committed only after mm-core answered the webhook
-/// with 2xx; otherwise the row is untouched and the next tick tries again.
-/// The store lock is never held across a send.
+/// One sweep: first re-send the webhooks of renewals that were saved but not
+/// delivered, then renew what is due. A renewal is saved before its webhooks go
+/// out, because mm-core reads the subscription back from this fake when it
+/// gets them. The store lock is never held across a send.
 async fn renew_due_once(state: &AppState, now: i64) {
-    let due: Vec<String> = {
+    let (pending, due): (Vec<String>, Vec<String>) = {
         let store = state.store.lock().unwrap();
-        store
-            .all()
-            .filter(|s| renewal_due(s, now).is_some())
-            .map(|s| s.id.clone())
-            .collect()
+        (
+            store
+                .all()
+                .filter(|s| s.pending_renewal_events)
+                .map(|s| s.id.clone())
+                .collect(),
+            store
+                .all()
+                .filter(|s| renewal_due(s, now).is_some())
+                .map(|s| s.id.clone())
+                .collect(),
+        )
     };
+    for id in pending {
+        let _order = state.webhook_order.lock().await;
+        let Some(sub) = state.store.lock().unwrap().get(&id).cloned() else {
+            continue;
+        };
+        if sub.pending_renewal_events {
+            deliver_renewal_events(state, &sub, now).await;
+        }
+    }
     for id in due {
         // Serialise with delayed update events, then decide from the row as it
         // is now (it may have changed while waiting for the lock).
@@ -98,6 +115,9 @@ async fn renew_due_once(state: &AppState, now: i64) {
     }
 }
 
+/// Save the rolled period, then send its webhooks. The row is stored flagged
+/// `pending_renewal_events` and the flag is cleared only once both events were
+/// delivered, so a failed send (or a crash) is re-sent by the next sweep.
 async fn renew_one(
     state: &AppState,
     snapshot: FakeSubscription,
@@ -109,17 +129,10 @@ async fn renew_one(
     rolled.status = FakeStatus::Active;
     rolled.current_period_start = new_start;
     rolled.current_period_end = new_end;
-    let event = build_event(
-        "customer.subscription.updated",
-        subscriptions::subscription_json(&rolled),
-    );
-    if let Err(e) = send_signed_webhook(state, &event).await {
-        warn!(id = %snapshot.id, error = %e, "renewal not delivered; will retry");
-        return;
-    }
+    rolled.pending_renewal_events = true;
     let committed = state.store.lock().unwrap().update(&snapshot.id, |sub| {
         // Any change since the snapshot (price, pending cancel, cancel, ...)
-        // means the webhook carried a stale row: decline, the next tick
+        // means the sweep decided from a stale row: decline, the next tick
         // renews from the fresh one.
         if *sub != snapshot {
             return None;
@@ -136,12 +149,39 @@ async fn renew_one(
         }
     };
     info!(id = %sub.id, new_end, "subscription renewed");
-    let invoice = build_event(
-        "invoice.paid",
-        subscriptions::invoice_json(&sub, &format!("in_fake{}", short_id()), now),
-    );
-    if let Err(e) = send_signed_webhook(state, &invoice).await {
-        error!(id = %sub.id, error = %e, "failed to send invoice.paid");
+    deliver_renewal_events(state, &sub, now).await;
+}
+
+/// Send `customer.subscription.updated` then `invoice.paid` for `sub` as it is
+/// stored, and clear its `pending_renewal_events` flag if both were delivered.
+/// A failed send leaves the flag set (the next sweep tries again). Callers hold
+/// `webhook_order`. A cancelled row has already announced its end: only the
+/// flag is cleared.
+async fn deliver_renewal_events(state: &AppState, sub: &FakeSubscription, now: i64) {
+    if sub.status != FakeStatus::Canceled {
+        let updated = build_event(
+            "customer.subscription.updated",
+            subscriptions::subscription_json(sub),
+        );
+        let invoice = build_event(
+            "invoice.paid",
+            subscriptions::invoice_json(sub, &format!("in_fake{}", short_id()), now),
+        );
+        for event in [updated, invoice] {
+            if let Err(e) = send_signed_webhook(state, &event).await {
+                warn!(id = %sub.id, event_type = %event["type"], error = %e,
+                    "renewal event not delivered; will re-send");
+                return;
+            }
+        }
+    }
+    if let Err(e) = state
+        .store
+        .lock()
+        .unwrap()
+        .update(&sub.id, |s| s.pending_renewal_events = false)
+    {
+        error!(id = %sub.id, error = %e, "renewal flag not cleared; will re-send");
     }
 }
 
@@ -183,6 +223,7 @@ mod tests {
             ended_at: None,
             metadata: Default::default(),
             renew: true,
+            pending_renewal_events: false,
         }
     }
 

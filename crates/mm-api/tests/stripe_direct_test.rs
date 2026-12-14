@@ -786,3 +786,34 @@ async fn deauthorized_creator_onboard_creates_new_account() {
     assert!(url_of(&body).contains(&account), "{body}");
     cleanup(&s.pool, &f, &[]).await;
 }
+
+#[tokio::test]
+async fn onboard_without_display_name_keeps_the_stored_name() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("keepname");
+    set_connect_mode(&s, "direct");
+    creator_profile(&s.pool, &f, Some(&new_id("acct_old")), Some("direct"), None).await;
+    sqlx::query(
+        "UPDATE mm_creator_profiles SET display_name = 'X', stripe_deauthorized_at = now()
+          WHERE user_id = $1",
+    )
+    .bind(&f.creator)
+    .execute(&s.pool)
+    .await
+    .unwrap();
+
+    let (status, body) = onboard(&s, &f, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let name: String =
+        sqlx::query_scalar("SELECT display_name FROM mm_creator_profiles WHERE user_id = $1")
+            .bind(&f.creator)
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+    assert_eq!(name, "X");
+    cleanup(&s.pool, &f, &[]).await;
+}

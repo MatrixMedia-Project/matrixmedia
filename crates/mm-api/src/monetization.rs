@@ -1233,6 +1233,13 @@ const WEBHOOK_SLOTS: usize = 4;
 const WEBHOOK_PERMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Processing that takes longer rolls the claim back and answers 503.
 const WEBHOOK_PROCESSING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long one delivery of `account.application.deauthorized` keeps starting
+/// disconnect notices ([`crate::account_notices::SubscriberNotifier::send_budget`]).
+/// The rest of the processing timeout is left for the message in flight and
+/// its mark.
+pub(crate) const DISCONNECT_NOTICE_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+const _: () =
+    assert!(DISCONNECT_NOTICE_BUDGET.as_secs() + 5 <= WEBHOOK_PROCESSING_TIMEOUT.as_secs());
 
 static WEBHOOK_PERMITS: std::sync::LazyLock<tokio::sync::Semaphore> =
     std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(WEBHOOK_SLOTS));
@@ -2555,6 +2562,11 @@ struct DisconnectNoticeRow {
 /// Send the disconnect notice for every live, not yet told subscription on
 /// `account_id`, marking each row once its notice is sent (see
 /// [`handle_account_deauthorized`]).
+///
+/// Every row it could not settle is left unmarked and makes the event fail
+/// with an error Stripe retries: a notice the bot could not send, a row
+/// another writer holds right now, and the rows not started before the
+/// notifier's `send_budget` ran out.
 async fn notify_disconnected_subscribers(
     state: &SharedState,
     pool: &PgPool,
@@ -2577,7 +2589,7 @@ async fn notify_disconnected_subscribers(
     if rows.is_empty() {
         return Ok(());
     }
-    let notifier = state.subscriber_notifier.as_deref();
+    let notifier = state.subscriber_notifier.as_ref();
     if notifier.is_none() {
         tracing::warn!(
             stripe_account_id = %account_id,
@@ -2586,8 +2598,20 @@ async fn notify_disconnected_subscribers(
         );
     }
 
-    let mut unsent = 0usize;
-    for row in rows {
+    let started = std::time::Instant::now();
+    let total = rows.len();
+    let mut failed = 0usize;
+    let mut held = 0usize;
+    let mut not_started = 0usize;
+    for (n, row) in rows.into_iter().enumerate() {
+        // Stop starting messages before the webhook's processing timeout
+        // could cancel one in flight; the redelivery sends the rest.
+        if let Some(notifier) = notifier
+            && started.elapsed() >= notifier.send_budget
+        {
+            not_started = total - n;
+            break;
+        }
         // The row stays locked while its notice goes out, so a concurrent
         // delivery skips it instead of sending it a second time. The mark is
         // committed per row, outside the event's claim: a later failure (and
@@ -2606,6 +2630,24 @@ async fn notify_disconnected_subscribers(
         .await
         .map_err(|e| MMError::Database(e.to_string()))?;
         if due.is_none() {
+            // Told already, or locked right now by another writer: a sibling
+            // delivery sending it, but just as well a sync or a cancel of the
+            // row. A row still unmarked is left for the retry, never dropped.
+            let unmarked: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM mm_subscriptions
+                                 WHERE id = $1 AND disconnect_notice_sent_at IS NULL)",
+            )
+            .bind(row.id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| MMError::Database(e.to_string()))?;
+            if unmarked {
+                tracing::info!(
+                    subscription_id = %row.id,
+                    "Subscription row held by another writer; its disconnect notice waits for the retry"
+                );
+                held += 1;
+            }
             continue;
         }
         if let Some(notifier) = notifier {
@@ -2614,13 +2656,13 @@ async fn notify_disconnected_subscribers(
                 &row.creator_user_id,
                 row.current_period_end,
             );
-            if let Err(e) = notifier.send(&row.subscriber_user_id, &text).await {
+            if let Err(e) = notifier.sender.send(&row.subscriber_user_id, &text).await {
                 tracing::warn!(
                     subscription_id = %row.id,
                     error = %e,
                     "Disconnect notice not sent; the event will be retried for it"
                 );
-                unsent += 1;
+                failed += 1;
                 continue;
             }
         }
@@ -2634,9 +2676,11 @@ async fn notify_disconnected_subscribers(
             .map_err(|e| MMError::Database(e.to_string()))?;
         tracing::info!(subscription_id = %row.id, "Disconnect notice sent");
     }
-    if unsent > 0 {
+    let left = failed + held + not_started;
+    if left > 0 {
         return Err(MMError::Homeserver(format!(
-            "{unsent} disconnect notice(s) not sent"
+            "{left} disconnect notice(s) left for the retry: {failed} not sent, \
+             {held} held by another writer, {not_started} not started in time"
         )));
     }
     Ok(())

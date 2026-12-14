@@ -447,10 +447,9 @@ pub async fn run(
     // The bot's DMs to subscribers (a creator's Stripe disconnect notice), sent
     // into the same account room the credit notices use.
     let subscriber_notifier = pg_pool.clone().map(|pool| {
-        Arc::new(mm_api::account_notices::BotNotifier::new(
-            pool,
-            hs_client.clone(),
-        )) as Arc<dyn mm_fleet::credit_notices::CreditNotifier>
+        mm_api::account_notices::SubscriberNotifier::new(Arc::new(
+            mm_api::account_notices::BotNotifier::new(pool, hs_client.clone()),
+        ))
     });
 
     let shared_state = Arc::new(AppState {

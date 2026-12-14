@@ -136,7 +136,7 @@ pub struct AppState {
     /// creator disconnected their Stripe account. Startup sets
     /// [`crate::account_notices::BotNotifier`]; `None` without Postgres. With
     /// `None` a notice is skipped with a WARN.
-    pub subscriber_notifier: Option<Arc<dyn mm_fleet::credit_notices::CreditNotifier>>,
+    pub subscriber_notifier: Option<crate::account_notices::SubscriberNotifier>,
 }
 
 impl AppState {

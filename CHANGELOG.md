@@ -40,9 +40,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Upgrade note:** New creators get Standard accounts and direct charges by
     default. Add the Connect webhook endpoint
     (`/_mm/webhooks/stripe/connect`, API version 2023-10-16) and set
-    `MM_STRIPE_CONNECT_WEBHOOK_SECRET`, or set
-    `MM_STRIPE_CONNECT_MODE=destination`. Lightning tips and paywalls now
-    require the creator's own Lightning Address.
+    `MM_STRIPE_CONNECT_WEBHOOK_SECRET`: it is required in both modes, and
+    mm-core does not start without it when Stripe is on and demo mode is off.
+    `MM_STRIPE_CONNECT_MODE` (default `direct`; `destination` keeps creators'
+    money passing through the operator's account) only chooses which account
+    type new creators get. Re-running the installer without the Connect secret
+    turns payments off (it logs a warning), and upgrading the images without
+    re-running makes mm-core refuse to start until the secret is set.
+    Lightning tips and paywalls now require the creator's own Lightning
+    Address.
   - Creator and subscriber terms drafts, the API contract and the deployment
     guide describe direct mode.
 - **Tier badge images, uploaded to and served by mm-core.** A creator uploads

@@ -1271,3 +1271,392 @@ async fn tax_only_for_subscriptions_when_active() {
     drop_stream(&s, &stream).await;
     cleanup(&s.pool, &f, &[]).await;
 }
+
+// ---------------------------------------------------------------------------
+// Subscription lifecycle on the row's own account
+// ---------------------------------------------------------------------------
+
+/// A tier at `tier_level` in the fixture's room (no legacy price).
+async fn tier_at(pool: &PgPool, f: &Fixture, level: i32, name: &str) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO mm_subscription_tiers
+            (creator_user_id, room_id, tier_level, name, price_cents, currency,
+             perks_json, permissions, is_active)
+         VALUES ($1, $2, $3, $4, 500, 'usd', '[]'::jsonb, $5, true)
+         RETURNING id",
+    )
+    .bind(&f.creator)
+    .bind(&f.room)
+    .bind(level)
+    .bind(name)
+    .bind(serde_json::to_value(TierPermissions::full_size_user_default()).unwrap())
+    .fetch_one(pool)
+    .await
+    .expect("create tier")
+}
+
+async fn put_tier_price(pool: &PgPool, tier: Uuid, account: Option<&str>, price: &str) {
+    sqlx::query(
+        "INSERT INTO mm_tier_prices (tier_id, stripe_account_id, stripe_price_id)
+         VALUES ($1, $2, $3)",
+    )
+    .bind(tier)
+    .bind(account)
+    .bind(price)
+    .execute(pool)
+    .await
+    .expect("tier price");
+}
+
+/// An active subscription row of the fixture's subscriber on `account`.
+async fn sub_row_on(
+    pool: &PgPool,
+    f: &Fixture,
+    tier: Uuid,
+    stripe_sub: &str,
+    account: Option<&str>,
+) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO mm_subscriptions
+            (subscriber_user_id, creator_user_id, room_id, tier_id, status,
+             stripe_subscription_id, current_period_end, stripe_account_id)
+         VALUES ($1, $2, $3, $4, 'active', $5, now() + interval '20 days', $6)
+         RETURNING id",
+    )
+    .bind(&f.subscriber)
+    .bind(&f.creator)
+    .bind(&f.room)
+    .bind(tier)
+    .bind(stripe_sub)
+    .bind(account)
+    .fetch_one(pool)
+    .await
+    .expect("subscription row")
+}
+
+async fn cancel_sub(s: &Server, user: &str, id: Uuid) -> StatusCode {
+    reqwest::Client::new()
+        .delete(format!("{}/_mm/client/v1/subscriptions/{id}", s.base))
+        .bearer_auth(token(user))
+        .send()
+        .await
+        .expect("cancel request")
+        .status()
+}
+
+/// The requests the stub saw about subscription `sub`, as (method, account).
+fn sub_requests(stub: &StubStripeApi, sub: &str) -> Vec<(String, Option<String>)> {
+    let path = format!("/v1/subscriptions/{sub}");
+    stub.requests_with_account()
+        .into_iter()
+        .filter(|(_, p, _)| *p == path)
+        .map(|(m, _, a)| (m, a))
+        .collect()
+}
+
+fn period_end() -> i64 {
+    chrono::Utc::now().timestamp() + 20 * 86_400
+}
+
+#[tokio::test]
+async fn direct_cancel_uses_creator_account() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("dcancel");
+    let acct = direct_creator(&s, &f).await;
+    let tier = tier_at(&s.pool, &f, 1, "Gold").await;
+    let sub = new_id("sub");
+    let id = sub_row_on(&s.pool, &f, tier, &sub, Some(&acct)).await;
+    stub.put_subscription_in(Some(&acct), &sub, "active", false, period_end(), "price_x");
+
+    assert_eq!(
+        cancel_sub(&s, &f.subscriber, id).await,
+        StatusCode::NO_CONTENT
+    );
+    let seen = sub_requests(&stub, &sub);
+    let a = Some(acct.clone());
+    assert_eq!(
+        seen,
+        vec![("GET".to_string(), a.clone()), ("POST".to_string(), a)]
+    );
+    cleanup(&s.pool, &f, &[]).await;
+}
+
+#[tokio::test]
+async fn destination_row_after_setting_flip_uses_platform() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("dflip");
+    let acct = new_id("acct_x");
+    express_creator(&s, &f, &acct).await;
+    let tier = tier_at(&s.pool, &f, 1, "Gold").await;
+    let sub = new_id("sub");
+    let id = sub_row_on(&s.pool, &f, tier, &sub, None).await;
+    stub.put_subscription(&sub, "active", false, period_end(), "price_x");
+    set_connect_mode(&s, "direct");
+
+    assert_eq!(
+        cancel_sub(&s, &f.subscriber, id).await,
+        StatusCode::NO_CONTENT
+    );
+    let seen = sub_requests(&stub, &sub);
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(seen.iter().all(|(_, a)| a.is_none()), "{seen:?}");
+    cleanup(&s.pool, &f, &[]).await;
+}
+
+async fn change_tier(s: &Server, user: &str, id: Uuid, tier: Uuid) -> (StatusCode, Value) {
+    post_as(
+        s,
+        user,
+        &format!("/subscriptions/{id}/change-tier"),
+        json!({ "tier_id": tier }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn direct_change_tier_creates_target_price_on_row_account() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("dchg");
+    let acct = direct_creator(&s, &f).await;
+    let t1 = tier_at(&s.pool, &f, 1, "Gold").await;
+    let t2 = tier_at(&s.pool, &f, 2, "Platinum").await;
+    put_tier_price(&s.pool, t1, Some(&acct), "price_old").await;
+    let sub = new_id("sub");
+    let id = sub_row_on(&s.pool, &f, t1, &sub, Some(&acct)).await;
+    stub.put_subscription_in(
+        Some(&acct),
+        &sub,
+        "active",
+        false,
+        period_end(),
+        "price_old",
+    );
+
+    let (status, body) = change_tier(&s, &f.subscriber, id, t2).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(price_posts(&stub), vec![Some(acct.clone())]);
+    let prices = tier_prices(&s.pool, t2).await;
+    assert_eq!(prices.len(), 1, "{prices:?}");
+    assert_eq!(prices[0].0.as_deref(), Some(acct.as_str()));
+    let updates: Vec<String> = stub
+        .requests()
+        .into_iter()
+        .filter(|(m, p, _)| m == "POST" && *p == format!("/v1/subscriptions/{sub}"))
+        .map(|(_, _, form)| form)
+        .collect();
+    assert_eq!(updates.len(), 1, "{updates:?}");
+    assert!(
+        form_has(&updates[0], "items[0][price]", &prices[0].1),
+        "{}",
+        updates[0]
+    );
+    assert!(
+        sub_requests(&stub, &sub)
+            .iter()
+            .all(|(_, a)| a.as_deref() == Some(acct.as_str()))
+    );
+    cleanup(&s.pool, &f, &[]).await;
+}
+
+#[tokio::test]
+async fn old_account_sub_can_change_tier_after_reconnect() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("dold");
+    // The creator reconnected: their current account is acct_new, but the
+    // subscription was made on the platform (destination) account.
+    let acct_new = direct_creator(&s, &f).await;
+    let t1 = tier_at(&s.pool, &f, 1, "Gold").await;
+    let t2 = tier_at(&s.pool, &f, 2, "Platinum").await;
+    let sub = new_id("sub");
+    let id = sub_row_on(&s.pool, &f, t1, &sub, None).await;
+    stub.put_subscription(&sub, "active", false, period_end(), "price_old");
+
+    let (status, body) = change_tier(&s, &f.subscriber, id, t2).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(price_posts(&stub), vec![None]);
+    let prices = tier_prices(&s.pool, t2).await;
+    assert_eq!(prices.len(), 1, "{prices:?}");
+    assert_eq!(prices[0].0, None, "price must not be on {acct_new}");
+    assert!(
+        sub_requests(&stub, &sub).iter().all(|(_, a)| a.is_none()),
+        "{:?}",
+        sub_requests(&stub, &sub)
+    );
+    cleanup(&s.pool, &f, &[]).await;
+}
+
+#[tokio::test]
+async fn reconcile_checks_direct_rows_on_their_account() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("drec");
+    let acct = direct_creator(&s, &f).await;
+    let t1 = tier_at(&s.pool, &f, 1, "Gold").await;
+    let t2 = tier_at(&s.pool, &f, 2, "Platinum").await;
+    put_tier_price(&s.pool, t1, Some(&acct), "price_direct").await;
+    put_tier_price(&s.pool, t2, None, "price_platform").await;
+    let end = period_end();
+    let direct_sub = new_id("sub");
+    let direct_id = sub_row_on(&s.pool, &f, t1, &direct_sub, Some(&acct)).await;
+    let dest_sub = new_id("sub");
+    let dest_f = Fixture {
+        subscriber: format!("{}_b", f.subscriber),
+        ..fixture("drec")
+    };
+    let dest_id = sqlx::query_scalar::<_, Uuid>(
+        "INSERT INTO mm_subscriptions
+            (subscriber_user_id, creator_user_id, room_id, tier_id, status,
+             stripe_subscription_id, current_period_end)
+         VALUES ($1, $2, $3, $4, 'active', $5, to_timestamp($6))
+         RETURNING id",
+    )
+    .bind(&dest_f.subscriber)
+    .bind(&f.creator)
+    .bind(&f.room)
+    .bind(t2)
+    .bind(&dest_sub)
+    .bind(end as f64)
+    .fetch_one(&s.pool)
+    .await
+    .expect("destination row");
+    sqlx::query("UPDATE mm_subscriptions SET current_period_end = to_timestamp($2) WHERE id = $1")
+        .bind(direct_id)
+        .bind(end as f64)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    stub.put_subscription_in(
+        Some(&acct),
+        &direct_sub,
+        "active",
+        false,
+        end,
+        "price_direct",
+    );
+    stub.put_subscription(&dest_sub, "active", false, end, "price_platform");
+
+    let Ok(run) = mm_api::subs_reconcile::run_once(&s.state).await else {
+        panic!("reconcile run failed");
+    };
+    let mismatches: Value =
+        sqlx::query_scalar("SELECT mismatches FROM mm_subscription_reconcile_runs WHERE id = $1")
+            .bind(run)
+            .fetch_one(&s.pool)
+            .await
+            .expect("run row");
+    let mine: Vec<&Value> = mismatches
+        .as_array()
+        .expect("array")
+        .iter()
+        .filter(|m| {
+            let id = m["subscription_id"].as_str().unwrap_or_default();
+            id == direct_id.to_string() || id == dest_id.to_string()
+        })
+        .collect();
+    assert!(mine.is_empty(), "{mine:?}");
+    assert_eq!(
+        sub_requests(&stub, &direct_sub),
+        vec![("GET".to_string(), Some(acct.clone()))]
+    );
+    assert_eq!(
+        sub_requests(&stub, &dest_sub),
+        vec![("GET".to_string(), None)]
+    );
+    sqlx::query("DELETE FROM mm_subscription_reconcile_runs WHERE id = $1")
+        .bind(run)
+        .execute(&s.pool)
+        .await
+        .ok();
+    cleanup(&s.pool, &f, &[]).await;
+}
+
+#[tokio::test]
+async fn sync_maps_price_through_tier_prices() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("dsync");
+    let acct = direct_creator(&s, &f).await;
+    let t1 = tier_at(&s.pool, &f, 1, "Gold").await;
+    let t2 = tier_at(&s.pool, &f, 2, "Platinum").await;
+    put_tier_price(&s.pool, t1, Some(&acct), "price_t1_d").await;
+    put_tier_price(&s.pool, t2, Some(&acct), "price_t2_d").await;
+    let sub = new_id("sub");
+    sub_row_on(&s.pool, &f, t1, &sub, Some(&acct)).await;
+    stub.put_subscription_in(
+        Some(&acct),
+        &sub,
+        "active",
+        false,
+        period_end(),
+        "price_t2_d",
+    );
+    let tier_of = || async {
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT tier_id FROM mm_subscriptions WHERE stripe_subscription_id = $1",
+        )
+        .bind(&sub)
+        .fetch_one(&s.pool)
+        .await
+        .expect("row")
+    };
+    let event = new_id("evt");
+    let object = json!({
+        "id": sub, "object": "subscription", "status": "active",
+        "automatic_tax": { "enabled": false, "liability": null, "status": null },
+        "billing_cycle_anchor": 1_700_000_000, "cancel_at_period_end": false,
+        "created": 1_700_000_000, "currency": "usd", "current_period_start": 1_700_000_000,
+        "current_period_end": period_end(), "customer": "cus_x",
+        "items": { "object": "list", "data": [], "has_more": false, "url": "/v1/subscription_items" },
+        "livemode": false, "metadata": {}, "start_date": 1_700_000_000,
+    });
+    assert_eq!(
+        send_event(&s, &event, "customer.subscription.updated", object.clone()).await,
+        StatusCode::OK
+    );
+    assert_eq!(tier_of().await, t2);
+    assert!(
+        sub_requests(&stub, &sub)
+            .iter()
+            .all(|(_, a)| a.as_deref() == Some(acct.as_str()))
+    );
+
+    // A price no tier owns on this account (an orphan duplicate) leaves the
+    // tier as it is.
+    stub.put_subscription_in(
+        Some(&acct),
+        &sub,
+        "active",
+        false,
+        period_end(),
+        "price_orphan",
+    );
+    let event2 = new_id("evt");
+    assert_eq!(
+        send_event(&s, &event2, "customer.subscription.updated", object).await,
+        StatusCode::OK
+    );
+    assert_eq!(tier_of().await, t2);
+    cleanup(&s.pool, &f, &[&event, &event2]).await;
+}

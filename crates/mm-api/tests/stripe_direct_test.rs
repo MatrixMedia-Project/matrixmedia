@@ -1777,6 +1777,133 @@ async fn reconcile_reports_an_orphan_price_on_a_direct_row() {
     cleanup(&s.pool, &f, &[]).await;
 }
 
+/// The placeholder price a tier had before a real one replaced it.
+fn synthetic_price(tier: Uuid) -> String {
+    format!("price_{}", tier.simple())
+}
+
+/// A destination creator (Express account) for the fixture.
+async fn destination_creator(s: &Server, f: &Fixture) {
+    creator_profile(
+        &s.pool,
+        f,
+        Some(&new_id("acct_e")),
+        Some("destination"),
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn sync_maps_a_replaced_synthetic_price_to_its_tier() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("dsynth");
+    destination_creator(&s, &f).await;
+    let t1 = tier_at(&s.pool, &f, 1, "Gold").await;
+    let t2 = tier_at(&s.pool, &f, 2, "Platinum").await;
+    // Both tiers' placeholders were since replaced by real platform prices.
+    put_tier_price(&s.pool, t1, None, &new_id("price")).await;
+    put_tier_price(&s.pool, t2, None, &new_id("price")).await;
+    let other = fixture("dsynth_other");
+    destination_creator(&s, &other).await;
+    let foreign = tier_at(&s.pool, &other, 3, "Elsewhere").await;
+    let sub = new_id("sub");
+    let id = sub_row_on(&s.pool, &f, t1, &sub, None).await;
+    let tier_of = || async {
+        sqlx::query_scalar::<_, Uuid>("SELECT tier_id FROM mm_subscriptions WHERE id = $1")
+            .bind(id)
+            .fetch_one(&s.pool)
+            .await
+            .expect("row")
+    };
+    let mut events = Vec::new();
+    let mut sync = |price: String| {
+        stub.put_subscription(&sub, "active", false, period_end(), &price);
+        let event = new_id("evt_synth");
+        events.push(event.clone());
+        let s = &s;
+        let sub = sub.clone();
+        async move {
+            send_event(
+                s,
+                &event,
+                "customer.subscription.updated",
+                subscription_object(&sub, "active", false),
+            )
+            .await
+        }
+    };
+
+    // A subscription still carrying the old placeholder of another of the
+    // creator's tiers follows that tier.
+    assert_eq!(sync(synthetic_price(t2)).await, StatusCode::OK);
+    assert_eq!(tier_of().await, t2);
+    // Another creator's tier is never taken from a placeholder.
+    assert_eq!(sync(synthetic_price(foreign)).await, StatusCode::OK);
+    assert_eq!(tier_of().await, t2);
+
+    let events: Vec<&str> = events.iter().map(String::as_str).collect();
+    cleanup(&s.pool, &f, &events).await;
+    cleanup(&s.pool, &other, &[]).await;
+}
+
+#[tokio::test]
+async fn reconcile_accepts_the_replaced_synthetic_price_of_the_row_tier() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("dsynthrec");
+    destination_creator(&s, &f).await;
+    let t1 = tier_at(&s.pool, &f, 1, "Gold").await;
+    put_tier_price(&s.pool, t1, None, &new_id("price")).await;
+    let end = period_end();
+    let sub = new_id("sub");
+    let id = sub_row_on(&s.pool, &f, t1, &sub, None).await;
+    // Oldest first, so this run checks it whatever else the database holds.
+    sqlx::query(
+        "UPDATE mm_subscriptions
+            SET current_period_end = to_timestamp($2), updated_at = '2000-01-01'
+          WHERE id = $1",
+    )
+    .bind(id)
+    .bind(end as f64)
+    .execute(&s.pool)
+    .await
+    .unwrap();
+    // Subscribed while the tier still had its placeholder price.
+    stub.put_subscription(&sub, "active", false, end, &synthetic_price(t1));
+
+    let Ok(run) = mm_api::subs_reconcile::run_once(&s.state).await else {
+        panic!("reconcile run failed");
+    };
+    let mismatches: Value =
+        sqlx::query_scalar("SELECT mismatches FROM mm_subscription_reconcile_runs WHERE id = $1")
+            .bind(run)
+            .fetch_one(&s.pool)
+            .await
+            .expect("run row");
+    sqlx::query("DELETE FROM mm_subscription_reconcile_runs WHERE id = $1")
+        .bind(run)
+        .execute(&s.pool)
+        .await
+        .ok();
+    assert_eq!(sub_requests(&stub, &sub).len(), 1, "the row was checked");
+    let mine: Vec<&Value> = mismatches
+        .as_array()
+        .expect("array")
+        .iter()
+        .filter(|m| m["subscription_id"].as_str() == Some(id.to_string().as_str()))
+        .collect();
+    assert!(mine.is_empty(), "{mine:?}");
+    cleanup(&s.pool, &f, &[]).await;
+}
+
 #[tokio::test]
 async fn concurrent_first_price_creates_share_one_idempotency_key() {
     let _file = file_lock().lock().await;

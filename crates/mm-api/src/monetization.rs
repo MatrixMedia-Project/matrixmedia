@@ -2169,8 +2169,10 @@ async fn handle_subscription_updated(
 
 /// Set the local row from `sub`: status, period end, pending-cancellation
 /// flag and tier (by the first item's price, looked up in `mm_tier_prices` on
-/// the row's `account`). A price that maps to no tier leaves the tier as it
-/// is. A cancelled row stays cancelled. Only a row on `account` is changed.
+/// the row's `account`; a synthetic price id, kept by a subscription from
+/// before its tier got a real price, names its tier when that tier is the
+/// row's creator's). A price that maps to no tier leaves the tier as it is.
+/// A cancelled row stays cancelled. Only a row on `account` is changed.
 async fn sync_subscription_row(
     state: &SharedState,
     pool: &PgPool,
@@ -2207,6 +2209,21 @@ async fn sync_subscription_row(
             .fetch_optional(pool)
             .await
             .map_err(|e| MMError::Database(e.to_string()))?;
+            let tier = match (tier, crate::stripe_accounts::synthetic_price_tier(pid)) {
+                (None, Some(synthetic)) => sqlx::query_scalar(
+                    "SELECT t.id FROM mm_subscription_tiers t
+                       JOIN mm_subscriptions s ON s.creator_user_id = t.creator_user_id
+                      WHERE t.id = $1 AND s.stripe_subscription_id = $2
+                        AND s.stripe_account_id IS NOT DISTINCT FROM $3::text",
+                )
+                .bind(synthetic)
+                .bind(sub.id.as_str())
+                .bind(account)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| MMError::Database(e.to_string()))?,
+                (tier, _) => tier,
+            };
             if tier.is_none() {
                 tracing::warn!(
                     stripe_subscription_id = %sub.id,

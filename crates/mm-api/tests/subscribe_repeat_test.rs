@@ -785,13 +785,14 @@ async fn resume_after_the_end_restarts_on_the_same_row() {
     cleanup(&s.pool, &f).await;
 }
 
-/// A sandboxed, auto-settling viewer whose `active` mock row has a pending
-/// cancel whose period ended a minute ago. No Stripe deletion event ever
-/// comes for a mock row. Returns the tier and the row id.
-async fn lapsed_pending_cancel(s: &Server, f: &Fixture) -> (Uuid, Uuid) {
+/// A sandboxed, auto-settling viewer whose mock row in `status` (`active`
+/// or `past_due`) has a pending cancel whose period ended a minute ago. No
+/// Stripe deletion event ever comes for a mock row. Returns the tier and the
+/// row id.
+async fn lapsed_pending_cancel(s: &Server, f: &Fixture, status: &str) -> (Uuid, Uuid) {
     let tier = onboarded_creator_with_tier(&s.pool, f).await;
     sandbox(&s.pool, f, true).await;
-    let id = seed_row(&s.pool, f, tier, "active", "mock_lapsed").await;
+    let id = seed_row(&s.pool, f, tier, status, "mock_lapsed").await;
     sqlx::query(
         "UPDATE mm_subscriptions
          SET cancel_at_period_end = true, current_period_end = now() - interval '1 minute'
@@ -809,7 +810,7 @@ async fn lapsed_pending_cancel_lets_the_viewer_subscribe_again() {
     let _file = file_lock().lock().await;
     let Some(s) = start(None).await else { return };
     let f = fixture("lapsed");
-    let (tier, id) = lapsed_pending_cancel(&s, &f).await;
+    let (tier, id) = lapsed_pending_cancel(&s, &f, "active").await;
 
     let (code, body) = subscribe(&s, &f, tier).await;
 
@@ -823,11 +824,76 @@ async fn lapsed_pending_cancel_lets_the_viewer_subscribe_again() {
 }
 
 #[tokio::test]
+async fn lapsed_pending_past_due_lets_the_viewer_subscribe_again() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else { return };
+    let f = fixture("lapsed_past_due");
+    let (tier, id) = lapsed_pending_cancel(&s, &f, "past_due").await;
+
+    let (code, body) = subscribe(&s, &f, tier).await;
+
+    assert_eq!(
+        code,
+        StatusCode::OK,
+        "the ended subscription does not block: {body}"
+    );
+    assert_eq!(sub_id(&body), id, "the subscription id is stable");
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
+async fn late_deleted_for_the_old_subscription_does_not_touch_a_reused_row() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else { return };
+    let f = fixture("late_deleted");
+    let tier = onboarded_creator_with_tier(&s.pool, &f).await;
+    // A real subscription whose pending cancel reached its period end.
+    let sub_old = format!("sub_test_{}", Uuid::new_v4().simple());
+    let id = seed_row(&s.pool, &f, tier, "active", &sub_old).await;
+    sqlx::query(
+        "UPDATE mm_subscriptions
+         SET cancel_at_period_end = true, current_period_end = now() - interval '1 minute'
+         WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&s.pool)
+    .await
+    .unwrap();
+
+    // A new subscribe reuses the row before Stripe's deletion event arrives.
+    let (code, body) = subscribe(&s, &f, tier).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(sub_id(&body), id, "the row is reused");
+    let reused = only_row(&s.pool, &f).await;
+    assert_eq!(reused.status, "incomplete", "a fresh checkout: {reused:?}");
+    let session = reused.stripe_subscription_id.clone().unwrap();
+    assert_ne!(session, sub_old, "the old Stripe id is gone from the row");
+    assert!(session.starts_with("cs_test_"), "{session}");
+
+    send_webhook(
+        &s,
+        "customer.subscription.deleted",
+        subscription_deleted(&sub_old),
+    )
+    .await;
+
+    let after = only_row(&s.pool, &f).await;
+    assert_eq!(
+        after.status, reused.status,
+        "the late event left the row alone"
+    );
+    assert_eq!(after.stripe_subscription_id, reused.stripe_subscription_id);
+    assert_eq!(after.cancelled_at, reused.cancelled_at);
+    assert_eq!(after.cancel_at_period_end, reused.cancel_at_period_end);
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
 async fn resume_after_a_lapsed_pending_cancel_starts_a_checkout() {
     let _file = file_lock().lock().await;
     let Some(s) = start(None).await else { return };
     let f = fixture("lapsed_resume");
-    let (_, id) = lapsed_pending_cancel(&s, &f).await;
+    let (_, id) = lapsed_pending_cancel(&s, &f, "active").await;
 
     let res = reqwest::Client::new()
         .post(format!(

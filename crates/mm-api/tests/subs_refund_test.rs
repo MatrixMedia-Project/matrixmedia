@@ -448,6 +448,44 @@ async fn full_refund_revokes_and_cancels_at_stripe() {
 }
 
 #[tokio::test]
+async fn refund_during_a_pending_cancel_revokes_and_cancels_at_stripe_now() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("pending");
+    let tier = paid_tier(&s.pool, &f).await;
+    let sub_r = new_id("sub_test");
+    let in_r = new_id("in_test");
+    // The viewer already cancelled: access runs to the period end, at
+    // Stripe and locally.
+    subscription(&s.pool, &f, tier, &sub_r, Some(&in_r)).await;
+    sqlx::query(
+        "UPDATE mm_subscriptions SET cancel_at_period_end = true
+         WHERE stripe_subscription_id = $1",
+    )
+    .bind(&sub_r)
+    .execute(&s.pool)
+    .await
+    .expect("pending cancel");
+    stub.put_subscription(&sub_r, "active", true, period_end(), &new_id("price_test"));
+    assert_paid(&perms(&s, &f).await, "while the cancel is pending");
+
+    let event = send_webhook(&s, "charge.refunded", charge(&in_r, true, 500)).await;
+
+    assert_eq!(sub_status(&s.pool, &sub_r).await, "cancelled");
+    assert_unpaid(&perms(&s, &f).await, "right after the refund");
+    assert_eq!(
+        stub.subscription_status(&sub_r),
+        "canceled",
+        "Stripe ends it now, not at the period end"
+    );
+    assert_eq!(stub_calls(&stub, "DELETE", &sub_r), 1);
+    cleanup(&s.pool, &f, &[&event]).await;
+}
+
+#[tokio::test]
 async fn partial_refund_changes_nothing() {
     let _file = file_lock().lock().await;
     let stub = StubStripeApi::start().await;

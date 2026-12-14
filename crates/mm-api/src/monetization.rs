@@ -276,9 +276,27 @@ impl CreatorProfileResponse {
     }
 }
 
-/// How long `GET /creator/profile` waits for Stripe's tax settings before it
-/// answers with tax reported off, so a slow Stripe never blocks the profile.
-const PROFILE_TAX_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+/// How long `GET /creator/profile` and a subscribe wait for Stripe's tax
+/// settings before they go on with tax off, so a slow Stripe never blocks
+/// them.
+const TAX_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// [`stripe_accounts::creator_tax_active`] bounded by [`TAX_READ_TIMEOUT`]: a
+/// read that takes longer counts as tax off, with a WARN.
+async fn creator_tax_active_bounded(state: &SharedState, account: &str) -> bool {
+    match tokio::time::timeout(
+        TAX_READ_TIMEOUT,
+        stripe_accounts::creator_tax_active(state, account),
+    )
+    .await
+    {
+        Ok(active) => active,
+        Err(_) => {
+            tracing::warn!(account = %account, "Stripe tax settings read timed out; tax is off");
+            false
+        }
+    }
+}
 
 /// Return the creator profile for the authenticated user.
 pub async fn get_creator_profile(
@@ -301,20 +319,7 @@ pub async fn get_creator_profile(
         let connected = account.account_id.is_some() && !account.deauthorized;
         let direct = connected && account.mode == ChargeMode::Direct;
         let tax_collection_active = match (&account.account_id, direct) {
-            (Some(id), true) => {
-                match tokio::time::timeout(
-                    PROFILE_TAX_READ_TIMEOUT,
-                    stripe_accounts::creator_tax_active(&state, id),
-                )
-                .await
-                {
-                    Ok(active) => active,
-                    Err(_) => {
-                        tracing::warn!(account = %id, "Stripe tax settings read timed out; reporting tax off");
-                        false
-                    }
-                }
-            }
+            (Some(id), true) => creator_tax_active_bounded(&state, id).await,
             _ => false,
         };
         resp.stripe = Some(CreatorStripeStatus {
@@ -3575,7 +3580,7 @@ pub async fn create_subscription(
         )
     };
     let automatic_tax = match direct_account.as_deref() {
-        Some(account) => crate::stripe_accounts::creator_tax_active(&state, account).await,
+        Some(account) => creator_tax_active_bounded(&state, account).await,
         None => false,
     };
 

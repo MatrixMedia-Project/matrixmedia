@@ -95,6 +95,7 @@ async fn start(stripe: Option<&StubStripeApi>) -> Option<Server> {
     .expect("settings boot");
     config.monetization.enabled = true;
     config.monetization.subscriptions_enabled = true;
+    config.monetization.donations_enabled = true;
     config.monetization.webhook_signing_secret = WEBHOOK_SECRET.into();
     config.monetization.connect_webhook_signing_secret = CONNECT_WEBHOOK_SECRET.into();
     config.server.public_url = Some("https://mm.example".into());
@@ -118,7 +119,17 @@ async fn start(stripe: Option<&StubStripeApi>) -> Option<Server> {
         started_at: std::time::Instant::now(),
         pg_pool: Some(pool.clone()),
         stripe_client: stripe.map(|s| stripe::Client::from_url(s.base().as_str(), "sk_test_stub")),
-        payment_registry: None,
+        // With a stub, a real StripeProvider points at it (as startup builds it from
+        // `stripe_api_base`), so onboarding and checkout reach the stub.
+        payment_registry: stripe.map(|s| {
+            let mut registry = mm_payment::PaymentProviderRegistry::new();
+            registry.register(Arc::new(mm_payment::stripe::StripeProvider::with_api_base(
+                s.base().as_str(),
+                "sk_test_stub",
+                WEBHOOK_SECRET,
+            )));
+            Arc::new(registry)
+        }),
         lnurl_client: mm_payment::lnurl::LnurlPayClient::new(),
         entitlement_service: None,
         redis: None,
@@ -407,4 +418,371 @@ async fn stripe_client_for_and_server_charge_mode() {
     let s = start(Some(&stub)).await.expect("db available");
     assert!(stripe_accounts::stripe_client_for(&s.state, None).is_some());
     assert!(stripe_accounts::stripe_client_for(&s.state, Some("acct_x")).is_some());
+}
+
+// ---------------------------------------------------------------------------
+// Onboarding by mode, re-onboard, staged reconnect
+// ---------------------------------------------------------------------------
+
+fn token(user: &str) -> String {
+    mm_core::auth::issue_session_token(user, JWT_KEY).unwrap().0
+}
+
+/// Set `monetization.stripe_connect_mode` the way the live setting lands: in the
+/// config `server_charge_mode` reads.
+fn set_connect_mode(s: &Server, mode: &str) {
+    let mut cfg = (*s.state.config()).clone();
+    cfg.monetization.stripe_connect_mode = mode.into();
+    s.state.config_handle.store(cfg);
+}
+
+/// POST /creator/onboard as the fixture's creator.
+async fn onboard(s: &Server, f: &Fixture, body: Value) -> (StatusCode, Value) {
+    let res = reqwest::Client::new()
+        .post(format!("{}/_mm/client/v1/creator/onboard", s.base))
+        .bearer_auth(token(&f.creator))
+        .json(&body)
+        .send()
+        .await
+        .expect("onboard request");
+    let status = res.status();
+    (status, res.json().await.unwrap_or(Value::Null))
+}
+
+fn account_posts(stub: &StubStripeApi) -> Vec<String> {
+    stub.requests()
+        .into_iter()
+        .filter(|(m, p, _)| m == "POST" && p == "/v1/accounts")
+        .map(|(_, _, form)| form)
+        .collect()
+}
+
+fn form_has(form: &str, key: &str, value: &str) -> bool {
+    url::form_urlencoded::parse(form.as_bytes()).any(|(k, v)| k == key && v == value)
+}
+
+async fn profile_cols(
+    pool: &PgPool,
+    f: &Fixture,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    bool,
+    bool,
+) {
+    sqlx::query_as(
+        "SELECT stripe_account_id, stripe_connect_mode, stripe_account_pending_id,
+                stripe_pending_mode, onboarding_complete, stripe_deauthorized_at IS NOT NULL
+           FROM mm_creator_profiles WHERE user_id = $1",
+    )
+    .bind(&f.creator)
+    .fetch_one(pool)
+    .await
+    .expect("profile columns")
+}
+
+fn url_of(body: &Value) -> String {
+    body["onboarding_url"]
+        .as_str()
+        .unwrap_or_else(|| panic!("onboarding_url in {body}"))
+        .to_string()
+}
+
+fn account_object(id: &str, charges_enabled: bool) -> Value {
+    json!({
+        "id": id,
+        "object": "account",
+        "charges_enabled": charges_enabled,
+        "details_submitted": charges_enabled,
+        "payouts_enabled": charges_enabled,
+        "livemode": false,
+        "metadata": {},
+    })
+}
+
+#[tokio::test]
+async fn onboard_direct_creates_standard_account() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("odirect");
+    set_connect_mode(&s, "direct");
+
+    let (status, body) = onboard(&s, &f, json!({ "display_name": "Direct Creator" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let posts = account_posts(&stub);
+    assert_eq!(posts.len(), 1, "one account created: {posts:?}");
+    assert!(form_has(&posts[0], "type", "standard"), "{}", posts[0]);
+    let (account, mode, pending, _, complete, _) = profile_cols(&s.pool, &f).await;
+    let account = account.expect("account saved");
+    assert!(account.starts_with("acct_stub"), "{account}");
+    assert_eq!(mode.as_deref(), Some("direct"));
+    assert!(pending.is_none());
+    assert!(!complete);
+    assert!(url_of(&body).contains(&account), "{body}");
+    cleanup(&s.pool, &f, &[]).await;
+}
+
+#[tokio::test]
+async fn onboard_destination_creates_express_account() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("odest");
+    set_connect_mode(&s, "destination");
+    assert_eq!(
+        stripe_accounts::server_charge_mode(&s.state),
+        ChargeMode::Destination
+    );
+
+    let (status, body) = onboard(&s, &f, json!({ "display_name": "Dest Creator" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let posts = account_posts(&stub);
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    assert!(form_has(&posts[0], "type", "express"), "{}", posts[0]);
+    let (account, mode, ..) = profile_cols(&s.pool, &f).await;
+    assert!(account.is_some());
+    assert_eq!(mode.as_deref(), Some("destination"));
+    cleanup(&s.pool, &f, &[]).await;
+}
+
+#[tokio::test]
+async fn re_onboard_reuses_account() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("reuse");
+    set_connect_mode(&s, "direct");
+
+    let (_, first) = onboard(&s, &f, json!({ "display_name": "Reuse" })).await;
+    let (status, second) = onboard(&s, &f, json!({ "display_name": "Reuse" })).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+
+    assert_eq!(account_posts(&stub).len(), 1, "no second account");
+    let (account, ..) = profile_cols(&s.pool, &f).await;
+    let account = account.unwrap();
+    assert!(url_of(&first).contains(&account), "{first}");
+    assert!(url_of(&second).contains(&account), "{second}");
+    cleanup(&s.pool, &f, &[]).await;
+}
+
+/// An Express creator (onboarded before direct charges) with money flowing.
+async fn express_creator(s: &Server, f: &Fixture, account: &str) {
+    creator_profile(&s.pool, f, Some(account), Some("destination"), None).await;
+}
+
+#[tokio::test]
+async fn reconnect_creates_pending_and_keeps_current() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("recon");
+    set_connect_mode(&s, "direct");
+    let old = new_id("acct_old");
+    express_creator(&s, &f, &old).await;
+
+    let (status, body) = onboard(
+        &s,
+        &f,
+        json!({ "display_name": "Recon", "reconnect": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let posts = account_posts(&stub);
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    assert!(form_has(&posts[0], "type", "standard"), "{}", posts[0]);
+    let (account, mode, pending, pending_mode, complete, _) = profile_cols(&s.pool, &f).await;
+    assert_eq!(account.as_deref(), Some(old.as_str()), "current unchanged");
+    assert_eq!(mode.as_deref(), Some("destination"));
+    let pending = pending.expect("pending account");
+    assert!(pending.starts_with("acct_stub"), "{pending}");
+    assert_eq!(pending_mode.as_deref(), Some("direct"));
+    assert!(complete, "the old account keeps taking money");
+    assert!(url_of(&body).contains(&pending), "{body}");
+    cleanup(&s.pool, &f, &[]).await;
+}
+
+#[tokio::test]
+async fn abandoned_reconnect_keeps_taking_tips() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("abandon");
+    set_connect_mode(&s, "direct");
+    let old = new_id("acct_old");
+    express_creator(&s, &f, &old).await;
+    let (_, first) = onboard(
+        &s,
+        &f,
+        json!({ "display_name": "Abandon", "reconnect": true }),
+    )
+    .await;
+    // No account.updated ever arrives for the new account.
+
+    let acct = stripe_accounts::creator_payment_account(&s.pool, &f.creator)
+        .await
+        .unwrap()
+        .expect("profile");
+    assert_eq!(acct.account_id.as_deref(), Some(old.as_str()));
+    assert_eq!(acct.mode, ChargeMode::Destination);
+    assert!(acct.onboarding_complete);
+    let pending = acct.pending_account_id.clone().expect("pending");
+
+    // A tip still goes through on the old account.
+    let host = mm_core::types::UserId(f.creator.clone());
+    let room = s
+        .state
+        .db
+        .get_or_create_room(&mm_core::types::RoomId(f.room.clone()))
+        .await
+        .expect("room");
+    let stream = s
+        .state
+        .db
+        .create_stream(room.id, &host, Some("Tips"), "audio", None, None, "core")
+        .await
+        .expect("stream");
+    let res = reqwest::Client::new()
+        .post(format!("{}/_mm/client/v1/donations", s.base))
+        .bearer_auth(token(&f.subscriber))
+        .json(&json!({
+            "stream_id": stream.id,
+            "amount_cents": 500,
+            "payment_provider": "stripe",
+        }))
+        .send()
+        .await
+        .expect("donation request");
+    let status = res.status();
+    let donation: Value = res.json().await.unwrap_or(Value::Null);
+    assert_eq!(status, StatusCode::OK, "{donation}");
+
+    // A plain re-onboard hands out the pending account's link, creating nothing.
+    let (status, again) = onboard(&s, &f, json!({ "display_name": "Abandon" })).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert!(url_of(&again).contains(&pending), "{again}");
+    assert!(url_of(&first).contains(&pending), "{first}");
+    assert_eq!(account_posts(&stub).len(), 1);
+    sqlx::query("DELETE FROM mm_streams WHERE id = $1")
+        .bind(&stream.id)
+        .execute(&s.pool)
+        .await
+        .ok();
+    cleanup(&s.pool, &f, &[]).await;
+}
+
+#[tokio::test]
+async fn account_updated_promotes_pending() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else {
+        return;
+    };
+    let f = fixture("promote");
+    let old = new_id("acct_old");
+    let new = new_id("acct_new");
+    creator_profile(
+        &s.pool,
+        &f,
+        Some(&old),
+        Some("destination"),
+        Some((&new, "direct")),
+    )
+    .await;
+    sqlx::query("UPDATE mm_creator_profiles SET stripe_deauthorized_at = now() WHERE user_id = $1")
+        .bind(&f.creator)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let evt = new_id("evt_promote");
+
+    // Not yet able to charge: nothing moves.
+    let status = send_event(&s, &evt, "account.updated", account_object(&new, false)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (account, _, pending, ..) = profile_cols(&s.pool, &f).await;
+    assert_eq!(account.as_deref(), Some(old.as_str()));
+    assert_eq!(pending.as_deref(), Some(new.as_str()));
+
+    let evt2 = new_id("evt_promote2");
+    let status = send_event(&s, &evt2, "account.updated", account_object(&new, true)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (account, mode, pending, pending_mode, complete, deauthorized) =
+        profile_cols(&s.pool, &f).await;
+    assert_eq!(account.as_deref(), Some(new.as_str()));
+    assert_eq!(mode.as_deref(), Some("direct"));
+    assert!(pending.is_none());
+    assert!(pending_mode.is_none());
+    assert!(complete);
+    assert!(!deauthorized);
+    cleanup(&s.pool, &f, &[&evt, &evt2]).await;
+}
+
+#[tokio::test]
+async fn account_updated_clears_onboarding_when_charges_disabled() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else {
+        return;
+    };
+    let f = fixture("disable");
+    let account = new_id("acct_cur");
+    creator_profile(&s.pool, &f, Some(&account), Some("direct"), None).await;
+    let evt = new_id("evt_disable");
+
+    let status = send_event(&s, &evt, "account.updated", account_object(&account, false)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (current, _, _, _, complete, _) = profile_cols(&s.pool, &f).await;
+    assert_eq!(current.as_deref(), Some(account.as_str()));
+    assert!(!complete, "charges disabled clears onboarding_complete");
+
+    let evt2 = new_id("evt_reenable");
+    send_event(&s, &evt2, "account.updated", account_object(&account, true)).await;
+    let (.., complete, _) = profile_cols(&s.pool, &f).await;
+    assert!(complete, "and charges enabled sets it again");
+    cleanup(&s.pool, &f, &[&evt, &evt2]).await;
+}
+
+#[tokio::test]
+async fn deauthorized_creator_onboard_creates_new_account() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("deauth");
+    set_connect_mode(&s, "direct");
+    let old = new_id("acct_old");
+    creator_profile(&s.pool, &f, Some(&old), Some("direct"), None).await;
+    sqlx::query("UPDATE mm_creator_profiles SET stripe_deauthorized_at = now() WHERE user_id = $1")
+        .bind(&f.creator)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+
+    let (status, body) = onboard(&s, &f, json!({ "display_name": "Deauth" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    assert_eq!(account_posts(&stub).len(), 1);
+    let (account, mode, pending, _, _, deauthorized) = profile_cols(&s.pool, &f).await;
+    let account = account.unwrap();
+    assert_ne!(account, old);
+    assert!(account.starts_with("acct_stub"));
+    assert_eq!(mode.as_deref(), Some("direct"));
+    assert!(pending.is_none());
+    assert!(!deauthorized, "stripe_deauthorized_at cleared");
+    assert!(url_of(&body).contains(&account), "{body}");
+    cleanup(&s.pool, &f, &[]).await;
 }

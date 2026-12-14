@@ -108,6 +108,11 @@ pub struct OnboardingRequest {
     pub user_id: String,
     pub return_url: String,
     pub refresh_url: String,
+    /// The account type to create (ignored when `existing_account_id` is set).
+    pub account_type: ConnectAccountType,
+    /// When set, no account is created: the provider only issues an
+    /// onboarding link for this account.
+    pub existing_account_id: Option<String>,
 }
 
 /// Response from onboarding.

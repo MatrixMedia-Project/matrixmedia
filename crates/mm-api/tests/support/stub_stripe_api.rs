@@ -25,20 +25,26 @@ struct StubSubscription {
     current_period_end: i64,
     price_id: String,
     canceled_at: Option<i64>,
+    /// The connected account the object lives on; `None` = the platform account.
+    account: Option<String>,
 }
 
 #[derive(Default)]
 struct Inner {
     subscriptions: Mutex<HashMap<String, StubSubscription>>,
-    /// Invoice id -> its subscription id.
-    invoices: Mutex<HashMap<String, String>>,
-    /// Charge id -> its invoice id.
-    charges: Mutex<HashMap<String, String>>,
+    /// Invoice id -> (its account, its subscription id).
+    invoices: Mutex<HashMap<String, (Option<String>, String)>>,
+    /// Charge id -> (its account, its invoice id).
+    charges: Mutex<HashMap<String, (Option<String>, String)>>,
+    /// Counter behind the `acct_stub<n>` / `cs_stub<n>` ids.
+    next_id: Mutex<u32>,
     fail_next: Mutex<usize>,
     /// HTTP method -> how many of its next requests fail.
     fail_next_on: Mutex<HashMap<String, usize>>,
     delay_next: Mutex<Option<u64>>,
     requests: Mutex<Vec<(String, String, String)>>,
+    /// Method, path and `Stripe-Account` header of every request.
+    requests_with_account: Mutex<Vec<(String, String, Option<String>)>>,
 }
 
 pub struct StubStripeApi {
@@ -71,8 +77,30 @@ impl StubStripeApi {
         self.base.clone()
     }
 
+    /// A subscription on the platform account.
     pub fn put_subscription(
         &self,
+        id: &str,
+        status: &str,
+        cancel_at_period_end: bool,
+        current_period_end: i64,
+        price_id: &str,
+    ) {
+        self.put_subscription_in(
+            None,
+            id,
+            status,
+            cancel_at_period_end,
+            current_period_end,
+            price_id,
+        );
+    }
+
+    /// A subscription on `account` (`None` = the platform account). A request
+    /// whose `Stripe-Account` header differs gets 404 `resource_missing`.
+    pub fn put_subscription_in(
+        &self,
+        account: Option<&str>,
         id: &str,
         status: &str,
         cancel_at_period_end: bool,
@@ -87,24 +115,33 @@ impl StubStripeApi {
                 current_period_end,
                 price_id: price_id.to_string(),
                 canceled_at: None,
+                account: account.map(str::to_string),
             },
         );
     }
 
+    /// An invoice on the platform account.
     pub fn put_invoice(&self, id: &str, subscription: &str) {
-        self.inner
-            .invoices
-            .lock()
-            .unwrap()
-            .insert(id.to_string(), subscription.to_string());
+        self.put_invoice_in(None, id, subscription);
     }
 
+    pub fn put_invoice_in(&self, account: Option<&str>, id: &str, subscription: &str) {
+        self.inner.invoices.lock().unwrap().insert(
+            id.to_string(),
+            (account.map(str::to_string), subscription.to_string()),
+        );
+    }
+
+    /// A charge on the platform account.
     pub fn put_charge(&self, id: &str, invoice: &str) {
-        self.inner
-            .charges
-            .lock()
-            .unwrap()
-            .insert(id.to_string(), invoice.to_string());
+        self.put_charge_in(None, id, invoice);
+    }
+
+    pub fn put_charge_in(&self, account: Option<&str>, id: &str, invoice: &str) {
+        self.inner.charges.lock().unwrap().insert(
+            id.to_string(),
+            (account.map(str::to_string), invoice.to_string()),
+        );
     }
 
     /// The next `n` requests answer 500 with a Stripe `api_error` body.
@@ -130,6 +167,12 @@ impl StubStripeApi {
     /// Every request so far: (method, path, form body).
     pub fn requests(&self) -> Vec<(String, String, String)> {
         self.inner.requests.lock().unwrap().clone()
+    }
+
+    /// Every request so far with its `Stripe-Account` header:
+    /// (method, path, account).
+    pub fn requests_with_account(&self) -> Vec<(String, String, Option<String>)> {
+        self.inner.requests_with_account.lock().unwrap().clone()
     }
 
     /// The stored status of a subscription the test put in.
@@ -250,6 +293,57 @@ fn charge_json(id: &str, invoice: &str) -> Value {
     })
 }
 
+fn next_id(stub: &Inner) -> u32 {
+    let mut n = stub.next_id.lock().unwrap();
+    *n += 1;
+    *n
+}
+
+fn form_field(form: &str, key: &str) -> Option<String> {
+    url::form_urlencoded::parse(form.as_bytes())
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
+}
+
+/// A freshly created account: not yet able to take charges.
+fn account_json(id: &str, kind: &str) -> Value {
+    json!({
+        "id": id,
+        "object": "account",
+        "type": kind,
+        "charges_enabled": false,
+        "details_submitted": false,
+        "payouts_enabled": false,
+        "livemode": false,
+        "metadata": {},
+    })
+}
+
+fn checkout_session_json(id: &str) -> Value {
+    json!({
+        "id": id,
+        "object": "checkout.session",
+        "url": format!("https://stub.example/checkout/{id}"),
+        "automatic_tax": { "enabled": false, "liability": null, "status": null },
+        "created": now(),
+        "custom_fields": [],
+        "custom_text": {
+            "after_submit": null,
+            "shipping_address": null,
+            "submit": null,
+            "terms_of_service_acceptance": null,
+        },
+        "expires_at": now() + 86400,
+        "livemode": false,
+        "metadata": {},
+        "mode": "payment",
+        "payment_method_types": ["card"],
+        "payment_status": "unpaid",
+        "shipping_options": [],
+        "status": "open",
+    })
+}
+
 fn stripe_error(status: StatusCode, error: Value) -> Response {
     (status, axum::Json(json!({ "error": error }))).into_response()
 }
@@ -268,6 +362,11 @@ fn no_such(kind: &str, id: &str) -> Response {
 async fn handle(State(stub): State<Arc<Inner>>, req: Request<Body>) -> Response {
     let method = req.method().to_string();
     let path = req.uri().path().to_string();
+    let account = req
+        .headers()
+        .get("stripe-account")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let bytes = axum::body::to_bytes(req.into_body(), 1_000_000)
         .await
         .unwrap_or_default();
@@ -276,6 +375,11 @@ async fn handle(State(stub): State<Arc<Inner>>, req: Request<Body>) -> Response 
         .lock()
         .unwrap()
         .push((method.clone(), path.clone(), form.clone()));
+    stub.requests_with_account.lock().unwrap().push((
+        method.clone(),
+        path.clone(),
+        account.clone(),
+    ));
 
     let delay = stub.delay_next.lock().unwrap().take();
     if let Some(ms) = delay {
@@ -308,7 +412,7 @@ async fn handle(State(stub): State<Arc<Inner>>, req: Request<Body>) -> Response 
     match (method.as_str(), segments.as_slice()) {
         ("GET" | "POST" | "DELETE", ["v1", "subscriptions", id]) => {
             let mut subs = stub.subscriptions.lock().unwrap();
-            let Some(sub) = subs.get_mut(*id) else {
+            let Some(sub) = subs.get_mut(*id).filter(|s| s.account == account) else {
                 return no_such("subscription", id);
             };
             if method == "POST" {
@@ -326,13 +430,41 @@ async fn handle(State(stub): State<Arc<Inner>>, req: Request<Body>) -> Response 
             axum::Json(subscription_json(id, sub)).into_response()
         }
         ("GET", ["v1", "invoices", id]) => match stub.invoices.lock().unwrap().get(*id) {
-            Some(subscription) => axum::Json(invoice_json(id, subscription)).into_response(),
-            None => no_such("invoice", id),
+            Some((owner, subscription)) if *owner == account => {
+                axum::Json(invoice_json(id, subscription)).into_response()
+            }
+            _ => no_such("invoice", id),
         },
         ("GET", ["v1", "charges", id]) => match stub.charges.lock().unwrap().get(*id) {
-            Some(invoice) => axum::Json(charge_json(id, invoice)).into_response(),
-            None => no_such("charge", id),
+            Some((owner, invoice)) if *owner == account => {
+                axum::Json(charge_json(id, invoice)).into_response()
+            }
+            _ => no_such("charge", id),
         },
+        ("POST", ["v1", "accounts"]) => {
+            let kind = form_field(&form, "type").unwrap_or_else(|| "standard".to_string());
+            let n = next_id(&stub);
+            axum::Json(account_json(&format!("acct_stub{n}"), &kind)).into_response()
+        }
+        ("POST", ["v1", "account_links"]) => {
+            let Some(acct) = form_field(&form, "account") else {
+                return stripe_error(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "type": "invalid_request_error", "message": "Missing required param: account." }),
+                );
+            };
+            axum::Json(json!({
+                "object": "account_link",
+                "created": now(),
+                "expires_at": now() + 300,
+                "url": format!("https://stub.example/onboard/{acct}"),
+            }))
+            .into_response()
+        }
+        ("POST", ["v1", "checkout", "sessions"]) => {
+            let n = next_id(&stub);
+            axum::Json(checkout_session_json(&format!("cs_stub{n}"))).into_response()
+        }
         _ => stripe_error(
             StatusCode::NOT_FOUND,
             json!({
@@ -353,6 +485,7 @@ fn stub_shapes_parse_into_stripe_types() {
         current_period_end: 1_700_000_000,
         price_id: "price_test".into(),
         canceled_at: Some(1_699_000_000),
+        account: None,
     };
     let parsed: stripe::Subscription =
         serde_json::from_value(subscription_json("sub_test_shape", &sub)).expect("subscription");
@@ -371,6 +504,19 @@ fn stub_shapes_parse_into_stripe_types() {
         serde_json::from_value(charge_json("ch_test_shape", "in_test_shape")).expect("charge");
     let charge_invoice = charge.invoice.as_ref().expect("charge invoice");
     assert_eq!(charge_invoice.id().as_str(), "in_test_shape");
+}
+
+/// The shapes the stub answers account and checkout calls with parse too.
+#[test]
+fn account_and_checkout_shapes_parse_into_stripe_types() {
+    let account: stripe::Account =
+        serde_json::from_value(account_json("acct_stub1", "standard")).expect("account");
+    assert_eq!(account.id.as_str(), "acct_stub1");
+    assert_eq!(account.type_, Some(stripe::AccountType::Standard));
+    let session: stripe::CheckoutSession =
+        serde_json::from_value(checkout_session_json("cs_stub1")).expect("checkout session");
+    assert_eq!(session.id.as_str(), "cs_stub1");
+    assert!(session.url.is_some());
 }
 
 /// The answers go through a real `stripe::Client`: objects parse, an unknown

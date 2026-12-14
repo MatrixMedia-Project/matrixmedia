@@ -1138,6 +1138,13 @@ pub(crate) async fn process_verified_event(
     // Route by event type.
     let outcome = tokio::time::timeout(WEBHOOK_PROCESSING_TIMEOUT, async {
         match event.type_ {
+            // Stripe names the connected account on every Connect event. One
+            // without it would read as the platform's and could reach
+            // platform rows, so it is refused whatever its type.
+            _ if origin == WebhookOrigin::Connect && event.account.is_none() => {
+                warn_not_owner(event_id, None, &"(the event names no account)");
+                Ok(())
+            }
             stripe::EventType::CheckoutSessionCompleted => {
                 handle_checkout_completed(&state, &event, event_account).await
             }
@@ -1402,6 +1409,17 @@ fn warn_not_owner(event_id: &str, event_account: Option<&str>, row_id: &dyn std:
     );
 }
 
+/// The subscription row carrying `stripe_sub_id`, whatever its status.
+async fn subscription_row(pool: &PgPool, stripe_sub_id: &str) -> Result<Option<OwnedRow>, MMError> {
+    sqlx::query_as::<_, OwnedRow>(
+        "SELECT id, stripe_account_id FROM mm_subscriptions WHERE stripe_subscription_id = $1",
+    )
+    .bind(stripe_sub_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))
+}
+
 /// The subscription row carrying `stripe_sub_id`, when the event may change
 /// it ([`event_owns_row`]). `None` when no row carries the id (there is
 /// nothing to change, and no Stripe call is made about it), or when the row
@@ -1412,13 +1430,7 @@ async fn bound_subscription(
     event_account: Option<&str>,
     stripe_sub_id: &str,
 ) -> Result<Option<OwnedRow>, MMError> {
-    let row = sqlx::query_as::<_, OwnedRow>(
-        "SELECT id, stripe_account_id FROM mm_subscriptions WHERE stripe_subscription_id = $1",
-    )
-    .bind(stripe_sub_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| MMError::Database(e.to_string()))?;
+    let row = subscription_row(pool, stripe_sub_id).await?;
     Ok(row.filter(|row| {
         event_owns_row(
             event_id,
@@ -2137,9 +2149,10 @@ async fn sync_subscription_row(
 /// once (acceptance: <60 s from the webhook — this handler *is* the webhook,
 /// and it invalidates both entitlement caches before returning) and ends the
 /// subscription at Stripe, so it is not billed again. A partial refund
-/// changes nothing. A subscription no row carries, or whose row is on another
-/// account than the event's, is left alone, here and at Stripe: a creator's
-/// own account can hold subscriptions MatrixMedia never sold.
+/// changes nothing. A row on another account than the event's is left alone,
+/// here and at Stripe. A subscription no row carries is still ended at Stripe
+/// on the platform endpoint, as before, but never on a connected account,
+/// which can hold subscriptions MatrixMedia never sold.
 async fn handle_charge_revoked(
     state: &SharedState,
     event: &stripe::Event,
@@ -2214,17 +2227,33 @@ async fn handle_charge_revoked(
         tracing::warn!(kind, "charge event without a resolvable subscription; nothing revoked");
         return Ok(());
     };
-    let Some(bound) =
-        bound_subscription(pool, event.id.as_str(), event_account, &stripe_sub_id).await?
-    else {
-        tracing::info!(
-            kind,
-            stripe_subscription_id = %stripe_sub_id,
-            "charge event for a subscription with no row this event may change; nothing revoked"
-        );
-        return Ok(());
+    let account = match subscription_row(pool, &stripe_sub_id).await? {
+        Some(row) => {
+            if !event_owns_row(
+                event.id.as_str(),
+                event_account,
+                &row.id,
+                row.stripe_account_id.as_deref(),
+            ) {
+                return Ok(());
+            }
+            row.stripe_account_id
+        }
+        // No row carries the subscription (its row has since been reused for a
+        // new checkout, say). On the platform endpoint it is the operator's
+        // own and is still ended at Stripe, so it is not billed again. A
+        // connected account can hold subscriptions MatrixMedia never sold:
+        // nothing is done there.
+        None if event_account.is_none() => None,
+        None => {
+            tracing::info!(
+                kind,
+                stripe_subscription_id = %stripe_sub_id,
+                "charge event for a subscription no row carries; nothing revoked"
+            );
+            return Ok(());
+        }
     };
-    let account = bound.stripe_account_id;
     let row = sqlx::query_as::<_, SubscriptionChangeRow>(
         "UPDATE mm_subscriptions
          SET status = 'cancelled', cancelled_at = now(), updated_at = now()
@@ -2341,7 +2370,7 @@ async fn subscription_changed(state: &SharedState, row: &SubscriptionChangeRow) 
 /// Stripe signs there), and one with `account` must name the object's
 /// account. The creator is found by current or pending account:
 /// * the current account sets `onboarding_complete` to `charges_enabled`, both
-///   ways;
+///   ways, unless the account was disconnected (`stripe_deauthorized_at`);
 /// * a pending account that can charge replaces the current one.
 pub(crate) async fn handle_account_updated(
     state: &SharedState,
@@ -2369,10 +2398,13 @@ pub(crate) async fn handle_account_updated(
     };
 
     if creator.account_id.as_deref() == Some(account_id) {
+        // A disconnected account stays not onboarded: Stripe does not order
+        // deliveries, and a late account.updated must not undo the disconnect.
         let changed = sqlx::query(
             "UPDATE mm_creator_profiles
                 SET onboarding_complete = $2, updated_at = now()
               WHERE user_id = $1 AND stripe_account_id = $3
+                AND stripe_deauthorized_at IS NULL
                 AND onboarding_complete IS DISTINCT FROM $2",
         )
         .bind(&creator.user_id)

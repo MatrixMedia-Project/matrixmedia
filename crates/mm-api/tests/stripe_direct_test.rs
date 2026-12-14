@@ -2894,6 +2894,144 @@ async fn deauthorized_creator_refuses_new_tips() {
     cleanup(&s.pool, &f, &[&event]).await;
 }
 
+#[tokio::test]
+async fn late_account_updated_does_not_undo_a_disconnect() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else {
+        return;
+    };
+    let f = fixture("cdeauthlate");
+    let acct = direct_creator(&s, &f).await;
+    let deauth = new_id("evt_deauth_late");
+    assert_eq!(
+        send_connect_event(
+            &s,
+            &acct,
+            &deauth,
+            "account.application.deauthorized",
+            application_object(),
+        )
+        .await,
+        StatusCode::OK
+    );
+
+    // Stripe does not order deliveries: an earlier account.updated arrives now.
+    let late = new_id("evt_acct_late");
+    assert_eq!(
+        send_connect_event(
+            &s,
+            &acct,
+            &late,
+            "account.updated",
+            account_object(&acct, true),
+        )
+        .await,
+        StatusCode::OK
+    );
+    let (.., complete, deauthorized) = profile_cols(&s.pool, &f).await;
+    assert!(!complete, "still not onboarded");
+    assert!(deauthorized);
+    cleanup(&s.pool, &f, &[&deauth, &late]).await;
+}
+
+#[tokio::test]
+async fn refund_of_a_subscription_no_row_carries_cancels_only_on_the_platform() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    // The operator's own subscription whose row was since reused for a new
+    // checkout: it is still ended at Stripe, so it is not billed again.
+    let platform_sub = new_id("sub");
+    let platform_invoice = new_id("in");
+    stub.put_subscription(&platform_sub, "active", false, period_end(), "price_x");
+    stub.put_invoice(&platform_invoice, &platform_sub);
+    let platform_event = new_id("evt_norow_platform");
+    let status = send_event(
+        &s,
+        &platform_event,
+        "charge.refunded",
+        refunded_charge(&platform_invoice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        sub_requests(&stub, &platform_sub).contains(&("DELETE".to_string(), None)),
+        "{:?}",
+        sub_requests(&stub, &platform_sub)
+    );
+
+    // A creator's own subscription that MatrixMedia never sold: left alone.
+    let acct = new_id("acct_d");
+    let creator_sub = new_id("sub");
+    let creator_invoice = new_id("in");
+    stub.put_subscription_in(
+        Some(&acct),
+        &creator_sub,
+        "active",
+        false,
+        period_end(),
+        "price_y",
+    );
+    stub.put_invoice_in(Some(&acct), &creator_invoice, &creator_sub);
+    let connect_event = new_id("evt_norow_connect");
+    let status = send_connect_event(
+        &s,
+        &acct,
+        &connect_event,
+        "charge.refunded",
+        refunded_charge(&creator_invoice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        sub_requests(&stub, &creator_sub)
+            .iter()
+            .all(|(method, _)| method == "GET"),
+        "{:?}",
+        sub_requests(&stub, &creator_sub)
+    );
+    assert_eq!(stub.subscription_status(&creator_sub), "active");
+    sqlx::query("DELETE FROM mm_webhook_log WHERE stripe_event_id = ANY($1)")
+        .bind([platform_event.as_str(), connect_event.as_str()])
+        .execute(&s.pool)
+        .await
+        .ok();
+}
+
+#[tokio::test]
+async fn connect_event_without_an_account_is_refused() {
+    let _file = file_lock().lock().await;
+    let _logs = captured_logs();
+    let Some(s) = start(None).await else {
+        return;
+    };
+    let f = fixture("cnoacct");
+    express_creator(&s, &f, &new_id("acct_x")).await;
+    let tier = tier_at(&s.pool, &f, 1, "Gold").await;
+    // A platform (destination) row: the one a missing account would match.
+    let session = new_id("cs_noacct");
+    let id = incomplete_row(&s.pool, &f, tier, &session, None).await;
+    let event = new_id("evt_noacct");
+
+    let status = post_event(
+        &s,
+        "/stripe/connect",
+        CONNECT_WEBHOOK_SECRET,
+        None,
+        &event,
+        "checkout.session.completed",
+        subscription_checkout(&session, &new_id("sub"), json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(row_state(&s.pool, id).await.0, "incomplete");
+    assert_eq!(log_rows(&s.pool, &event).await, 1);
+    assert!(logged(&["WARN", NOT_OWNER, &event]));
+    cleanup(&s.pool, &f, &[&event]).await;
+}
+
 // ---------------------------------------------------------------------------
 // The account a reused subscription row records
 // ---------------------------------------------------------------------------

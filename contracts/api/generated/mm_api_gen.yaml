@@ -539,7 +539,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '412':
-          description: Host has no Lightning address and no Lightning provider is configured
+          description: The host has not added a Lightning Address
           content:
             application/json:
               schema:
@@ -1501,7 +1501,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '412':
-          description: Host has no Lightning address and no Lightning provider is configured
+          description: The host has not added a Lightning Address
           content:
             application/json:
               schema:
@@ -1558,9 +1558,9 @@ paths:
       tags:
       - streams
       summary: |-
-        POST /streams/{id}/paywall/status -- Poll a stream paywall claim.
-        For LNBits-issued invoices this settles the claim once the provider
-        reports payment, returning the access token on that poll only.
+        POST /streams/{id}/paywall/status -- Read a stream paywall claim's
+        state (`pending`, `succeeded` or `expired`). It never settles a
+        claim; only the preimage proof does.
       operationId: get_stream_paywall_status
       parameters:
       - name: id
@@ -2900,8 +2900,8 @@ components:
           - string
           - 'null'
           description: |-
-            Bearer access token, present exactly once: on the proof (or
-            status poll) that settles the claim. The server stores only its
+            Bearer access token, present exactly once: on the proof that
+            settles the claim. The server stores only its
             hash, so clients must persist it immediately — it cannot be
             re-issued.
         claim_id:
@@ -2933,8 +2933,9 @@ components:
           - string
           - 'null'
           description: |-
-            Present only on the poll that settles the claim (see
-            [`PaywallProofResponse::access_token`]).
+            Never set: a claim settles only through the proof, which carries
+            the token (see [`PaywallProofResponse::access_token`]). The field
+            stays so existing clients keep parsing this response.
         amount_sats:
           type: integer
           format: int64

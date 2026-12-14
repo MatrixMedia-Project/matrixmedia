@@ -5,7 +5,6 @@ import type {
   RecordingInfo,
   CreateDonationRequest,
   CreateDonationResponse,
-  LightningPaymentStatusResponse,
   PaywallInvoiceResponse,
   PaywallProofResponse,
   PaywallStatusResponse,
@@ -17,7 +16,7 @@ const BASE = '/_mm/client/v1';
  * Viewer-specific REST client for endpoints not (yet) covered by
  * `@matrixmedia/client`'s MMClient: public single-stream/recording info,
  * and the Lightning-aware donation flow (provider selection, BOLT11 invoice,
- * status polling, preimage proof).
+ * preimage proof).
  *
  * Stream join (`/streams/{id}/join`) now goes through MMClient.joinStream
  * (see src/api/mmClient.ts).
@@ -172,9 +171,9 @@ export class ViewerApiClient {
    * (defaults to "stripe" if omitted, for backward compat with v0 callers).
    *
    * Lightning responses include an `invoice` object containing the BOLT11
-   * string + payment_hash; the caller polls `pollLightningPayment(hash)`
-   * to detect settlement. Stripe responses give a `checkout_url` to
-   * redirect to.
+   * string + payment_hash; the donor's wallet settles it and the caller
+   * proves it with `submitLightningProof`. Stripe responses give a
+   * `checkout_url` to redirect to.
    *
    * Auth required (caller must have set a token).
    */
@@ -188,7 +187,13 @@ export class ViewerApiClient {
       throw new ApiError('Authentication required to donate', 401);
     }
     if (res.status === 412) {
-      throw new ApiError('Stream host has not completed payment onboarding', 412);
+      // The server says why (a host with no Lightning Address, or no Stripe
+      // account): show that, not a guess.
+      const body = await res.json().catch(() => ({}));
+      throw new ApiError(
+        body.message ?? 'Stream host has not completed payment onboarding',
+        412,
+      );
     }
     if (res.status === 400) {
       const body = await res.json().catch(() => ({}));
@@ -198,35 +203,6 @@ export class ViewerApiClient {
       throw new ApiError(`Failed to create donation: ${res.statusText}`, res.status);
     }
     return res.json() as Promise<CreateDonationResponse>;
-  }
-
-  /**
-   * Poll Lightning payment status. Web client typically calls this every
-   * ~2s after invoice display until `paid` flips true or the invoice
-   * times out (~15 min).
-   *
-   * Auth required.
-   */
-  async pollLightningPayment(
-    paymentHash: string,
-  ): Promise<LightningPaymentStatusResponse> {
-    const res = await fetch(
-      `${BASE}/payments/lightning/${encodeURIComponent(paymentHash)}`,
-      { headers: this.headers() },
-    );
-    if (res.status === 401) {
-      throw new ApiError('Authentication required', 401);
-    }
-    if (res.status === 501) {
-      throw new ApiError('Lightning payments not enabled on this server', 501);
-    }
-    if (!res.ok) {
-      throw new ApiError(
-        `Failed to check payment status: ${res.statusText}`,
-        res.status,
-      );
-    }
-    return res.json() as Promise<LightningPaymentStatusResponse>;
   }
 
   /**

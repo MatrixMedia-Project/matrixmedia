@@ -600,8 +600,9 @@ async fn admin_update_donation_status(
 ///
 /// Stripe sessions are always prefixed `cs_` (real or fakestripe). The
 /// Lightning paths populate that field opportunistically: LNURL-pay uses
-/// the donation UUID, LNBits uses the BOLT11 payment hash. Anything that
-/// isn't `cs_*` is therefore a Lightning donation. (Long-term we'll add a
+/// the donation UUID (rows from the removed operator-wallet rail hold the
+/// BOLT11 payment hash instead). Anything that isn't `cs_*` is therefore a
+/// Lightning donation. (Long-term we'll add a
 /// real `payment_provider` column via a future migration; this heuristic
 /// works for all current production data.)
 fn classify_donation_provider(session_id: Option<&str>) -> &'static str {

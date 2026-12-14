@@ -71,3 +71,7 @@ tempfile = { workspace = true }
 # Cargo.lock (regex through the dependency tree, serde_yaml through mm-server).
 regex = "1"
 serde_yaml = "0.9"
+# The Lightning Address stub in the tip tests serves a real signed BOLT11 invoice. Both
+# crates are already in Cargo.lock through mm-payment.
+lightning-invoice = { version = "0.34", default-features = false, features = ["std"] }
+bitcoin = { version = "0.32", default-features = false, features = ["std"] }

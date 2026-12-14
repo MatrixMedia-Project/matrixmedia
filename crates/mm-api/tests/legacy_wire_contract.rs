@@ -632,7 +632,7 @@ async fn a_donation_goes_out_under_the_legacy_name_with_its_notice() {
 }
 
 /// A Lightning donation is sent with `currency: "sats"` and an approximate
-/// cent amount with no floor (`monetization.rs`, LNbits webhook). The donation
+/// cent amount with no floor (as the Lightning tip path sends it). The donation
 /// schema described card donations only; it was corrected to the real wire.
 #[tokio::test]
 async fn a_lightning_donation_validates_against_the_legacy_schema() {

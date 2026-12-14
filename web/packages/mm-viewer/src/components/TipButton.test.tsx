@@ -6,7 +6,7 @@ import { mapStreamInfo, type StreamResponseWire } from '../types';
 
 vi.mock('../api/ViewerApiClient', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../api/ViewerApiClient')>();
-  return { ...actual, viewerApi: { createDonation: vi.fn(), pollLightningPayment: vi.fn() } };
+  return { ...actual, viewerApi: { createDonation: vi.fn() } };
 });
 
 const wire: StreamResponseWire = {

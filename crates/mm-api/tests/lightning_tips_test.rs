@@ -348,3 +348,112 @@ async fn lightning_tips_stay_on_unless_the_host_turns_them_off() {
         clean_up(&server.pool, &live, &sandbox).await;
     }
 }
+
+const NO_ADDRESS_MESSAGE: &str =
+    "This creator can't receive Lightning payments yet: they haven't added a Lightning Address.";
+
+/// A wallet that answers the two LNURL-pay requests for any name: the metadata document,
+/// then a real signed BOLT11 invoice for `amount_msat`. Returns the `name@host:port`
+/// address to publish.
+async fn lightning_address_wallet(amount_msat: u64) -> String {
+    use bitcoin::hashes::Hash as _;
+    use bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
+
+    let secret = SecretKey::from_slice(&[0x42; 32]).unwrap();
+    let invoice = InvoiceBuilder::new(Currency::BitcoinTestnet)
+        .description("lightning-tips-test".to_string())
+        .payment_hash(bitcoin::hashes::sha256::Hash::from_slice(&[0xAB; 32]).unwrap())
+        .payment_secret(PaymentSecret([0x11; 32]))
+        .current_timestamp()
+        .min_final_cltv_expiry_delta(144)
+        .amount_milli_satoshis(amount_msat)
+        .build_signed(|hash| Secp256k1::new().sign_ecdsa_recoverable(hash, &secret))
+        .unwrap()
+        .to_string();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let metadata = json!({
+        "callback": format!("http://127.0.0.1:{port}/cb"),
+        "maxSendable": 10_000_000_000u64,
+        "minSendable": 1_000u64,
+        "metadata": "[[\"text/plain\",\"Sats for the host\"]]",
+        "tag": "payRequest",
+        "commentAllowed": 200,
+    });
+    let router = axum::Router::new()
+        .route(
+            "/.well-known/lnurlp/{name}",
+            axum::routing::get(move || {
+                let metadata = metadata.clone();
+                async move { axum::Json(metadata) }
+            }),
+        )
+        .route(
+            "/cb",
+            axum::routing::get(move || {
+                let body = json!({ "pr": invoice, "routes": [] });
+                async move { axum::Json(body) }
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    format!("host@127.0.0.1:{port}")
+}
+
+async fn set_lightning_address(server: &Server, live: &Live, address: Option<&str>) {
+    server
+        .state
+        .db
+        .set_creator_lightning_address(&live.host, address)
+        .await
+        .expect("set the Lightning Address");
+}
+
+#[tokio::test]
+async fn tip_without_address_is_refused() {
+    let Some(server) = start().await else { return };
+    let live = go_live(&server, None).await;
+    // Not on the sandbox: a real donor asking for Lightning.
+    let donor = format!("@lntips_real_{}:s", Uuid::new_v4().simple());
+
+    // No address at all, then an empty one: the same refusal, and no row.
+    for address in [None, Some("")] {
+        set_lightning_address(&server, &live, address).await;
+        for rail in ["lightning", "ln"] {
+            let (status, body) = tip(&server, &donor, &live, Some(rail)).await;
+            assert_eq!(
+                status,
+                StatusCode::PRECONDITION_FAILED,
+                "{address:?} {rail}: {body}"
+            );
+            assert_eq!(body["error"], "MM_CREATOR_NOT_ONBOARDED", "{body}");
+            assert_eq!(body["message"], NO_ADDRESS_MESSAGE, "{body}");
+        }
+    }
+    assert_eq!(donation_rows(&server.pool, &live).await, 0);
+
+    clean_up(&server.pool, &live, &donor).await;
+}
+
+#[tokio::test]
+async fn tip_with_address_still_uses_lnurl() {
+    let Some(server) = start().await else { return };
+    let live = go_live(&server, None).await;
+    let donor = format!("@lntips_real_{}:s", Uuid::new_v4().simple());
+    // $5.00 is 7,500 sats at the fixed rate.
+    let address = lightning_address_wallet(7_500_000).await;
+    set_lightning_address(&server, &live, Some(&address)).await;
+
+    let (status, body) = tip(&server, &donor, &live, Some("lightning")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let bolt11 = body["invoice"]["bolt11"].as_str().expect("an invoice");
+    assert!(
+        bolt11.starts_with("lntb"),
+        "an invoice from the wallet: {bolt11}"
+    );
+    assert_eq!(body["is_mock"], false, "{body}");
+    assert_eq!(donation_rows(&server.pool, &live).await, 1);
+
+    clean_up(&server.pool, &live, &donor).await;
+}

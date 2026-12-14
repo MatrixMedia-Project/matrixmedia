@@ -1357,3 +1357,211 @@ async fn a_share_for_all_free_recording_link_never_charges() {
     }
     assert!(grant_row(&pool, &grant_id).await.consumed_at.is_none());
 }
+
+// ---------------------------------------------------------------------------
+// The paywall invoice route pays the host's own Lightning Address and nothing
+// else: a host without one is refused (412), never invoiced through the
+// operator.
+// ---------------------------------------------------------------------------
+
+/// The client router over `pool`, with monetization on and a provider registered as
+/// "lightning" that would hand out an invoice if the route asked it. Returns its base URL.
+async fn serve_client_router(pool: &PgPool) -> String {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use mm_api::middleware::AuthConfig;
+    use mm_api::settings_service::{BootOptions, SettingsService};
+    use mm_api::state::{AppState, SharedState};
+    use mm_core::cache::TokenCache;
+    use mm_core::config::Config;
+    use mm_core::config_handle::ConfigHandle;
+    use mm_core::metrics::Metrics;
+    use mm_matrix::appservice::AppserviceHandler;
+    use mm_matrix::client::HomeserverClient;
+    use mm_payment::PaymentProviderRegistry;
+    use mm_payment::mock::MockProvider;
+
+    const DEAD: &str = "http://127.0.0.1:9";
+    let db = PgDatabase::from_pool(pool.clone());
+    let mut config = Config::default();
+    config.matrix.homeserver_url = DEAD.into();
+    let settings = SettingsService::boot(
+        pool.clone(),
+        config.clone(),
+        None,
+        BootOptions::for_tests(),
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .expect("settings boot");
+    config.monetization.enabled = true;
+
+    // A Lightning provider is present, standing in for an operator wallet: the route
+    // must not fall back to it when the host has no Lightning Address.
+    let mut payments = PaymentProviderRegistry::new();
+    payments.register(Arc::new(MockProvider::new()));
+    payments.register(Arc::new(MockProvider::with_name("lightning")));
+
+    let hs_client = HomeserverClient::new(DEAD.into(), String::new(), "@bot:example.org".into());
+    let state: SharedState = Arc::new(AppState {
+        sfu: Box::new(NoSfu),
+        appservice_handler: AppserviceHandler::new(hs_client.clone()),
+        hs_client,
+        db: Box::new(db),
+        token_cache: TokenCache::default(),
+        config_handle: ConfigHandle::new(config),
+        settings,
+        metrics: Metrics::new(),
+        started_at: std::time::Instant::now(),
+        pg_pool: Some(pool.clone()),
+        stripe_client: None,
+        payment_registry: Some(Arc::new(payments)),
+        lnurl_client: mm_payment::lnurl::LnurlPayClient::new(),
+        entitlement_service: None,
+        redis: None,
+        ad_engine: None,
+        switch_pool: None,
+        broadcast_servers: Arc::new(mm_api::broadcast_servers::SnapshotCell::new()),
+        ad_switches: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        signup_limiter: mm_api::rate_limit::LiveQuotaLimiter::new(5),
+        signup_avail_limiter: mm_api::rate_limit::SignupRateLimiter::new(60),
+        synapse_admin: Arc::new(mm_core::synapse_admin::SynapseAdminClient::new(
+            DEAD,
+            String::new(),
+        )),
+        signup_pool: pool.clone(),
+        announcement_cache: Arc::new(moka::future::Cache::builder().max_capacity(1).build()),
+        feed_cache: Arc::new(moka::future::Cache::builder().max_capacity(10).build()),
+        feed_limiter: mm_api::rate_limit::SignupRateLimiter::new(1800),
+        search_limiter: mm_api::rate_limit::LiveQuotaLimiter::per_minute(60),
+        moderation_report_limiter: mm_api::rate_limit::SignupRateLimiter::new(10),
+        permissions_cache: Arc::new(moka::future::Cache::builder().max_capacity(10).build()),
+        trending_engine: None,
+        subscriber_notifier: None,
+        media_storage: Arc::new(mm_core::media::LocalStorage::new(
+            std::env::temp_dir().join("mm-test-media"),
+        )),
+    });
+    let auth = AuthConfig {
+        jwt_signing_key: "jwt-key-0123456789abcdefghijklmnopqrstuvwxyzABCDEF".into(),
+        admin_token: String::new(),
+        hs_token: String::new(),
+        matrix_homeserver_url: String::new(),
+    };
+    let router = mm_api::client_router(state).layer(axum::Extension(auth));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    format!("http://{addr}")
+}
+
+/// An SFU that is never reached: the paywall routes do not touch it.
+struct NoSfu;
+
+#[async_trait::async_trait]
+impl mm_sfu::SfuAdapter for NoSfu {
+    fn name(&self) -> &str {
+        "none"
+    }
+    async fn health_check(&self) -> Result<(), mm_sfu::SfuError> {
+        Ok(())
+    }
+    async fn create_room(
+        &self,
+        _req: mm_sfu::CreateRoomRequest,
+    ) -> Result<mm_sfu::SfuRoom, mm_sfu::SfuError> {
+        Err(mm_sfu::SfuError::RoomNotFound("none".into()))
+    }
+    async fn delete_room(&self, _sfu_room_id: &str) -> Result<(), mm_sfu::SfuError> {
+        Ok(())
+    }
+    async fn generate_token(
+        &self,
+        _room: &mm_sfu::SfuRoom,
+        _participant: &mm_sfu::ParticipantInfo,
+        _permissions: mm_sfu::ParticipantPermissions,
+    ) -> Result<mm_sfu::SfuToken, mm_sfu::SfuError> {
+        Err(mm_sfu::SfuError::RoomNotFound("none".into()))
+    }
+    async fn remove_participant(
+        &self,
+        _room: &str,
+        _participant: &str,
+    ) -> Result<(), mm_sfu::SfuError> {
+        Ok(())
+    }
+    async fn list_participants(
+        &self,
+        _room: &str,
+    ) -> Result<Vec<mm_sfu::ParticipantInfo>, mm_sfu::SfuError> {
+        Ok(Vec::new())
+    }
+    async fn room_stats(&self, room: &str) -> Result<mm_sfu::RoomStats, mm_sfu::SfuError> {
+        Err(mm_sfu::SfuError::RoomNotFound(room.to_string()))
+    }
+}
+
+#[tokio::test]
+async fn paywall_without_address_is_refused() {
+    let pool = pool_or_skip!("paywall_without_address_is_refused");
+    let f = fixture(&pool, "paywall-no-address").await;
+    let base = serve_client_router(&pool).await;
+    let http = reqwest::Client::new();
+
+    let stream = f.public_stream(None).await;
+    f.set_stream_paywall_price(&stream, 250).await;
+    let stream_grant = f.grant(&stream, chrono::Duration::hours(1)).await;
+    let recording = f.public_recording(None).await;
+    f.set_recording_paywall_price(&recording, 100).await;
+    let recording_grant = f
+        .recording_grant(&recording, chrono::Duration::hours(1))
+        .await;
+
+    // The host has no creator profile at all, then a profile with an empty address.
+    for with_empty_address_profile in [false, true] {
+        if with_empty_address_profile {
+            f.db.create_creator_profile(&f.host.0, "Host", 0.0)
+                .await
+                .expect("creator profile");
+            f.db.set_creator_lightning_address(&f.host.0, Some(""))
+                .await
+                .expect("empty address");
+        }
+        for (path, grant) in [
+            (
+                format!("/streams/{}/paywall/invoice", stream.id),
+                &stream_grant,
+            ),
+            (
+                format!("/recordings/{}/paywall/invoice", recording.id),
+                &recording_grant,
+            ),
+        ] {
+            let response = http
+                .post(format!("{base}/_mm/client/v1{path}"))
+                .json(&serde_json::json!({ "grant_id": grant }))
+                .send()
+                .await
+                .expect("request");
+            let status = response.status();
+            let body: Value = response.json().await.unwrap_or(Value::Null);
+            assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{path}: {body}");
+            assert_eq!(body["error"], "MM_CREATOR_NOT_ONBOARDED", "{body}");
+            assert_eq!(
+                body["message"],
+                "This creator can't receive Lightning payments yet: they haven't added a Lightning Address.",
+                "{body}"
+            );
+        }
+    }
+
+    // Nothing was invoiced.
+    let claims: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM mm_paywall_claims WHERE target_id = ANY($1)")
+            .bind(vec![stream.id.clone(), recording.id.clone()])
+            .fetch_one(&pool)
+            .await
+            .expect("count claims");
+    assert_eq!(claims, 0);
+}

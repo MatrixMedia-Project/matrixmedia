@@ -32,6 +32,12 @@ use mm_payment::provider::{
 };
 use mm_payment::subscriptions;
 
+/// What a Lightning tip or share-link paywall answers (412, `CreatorNotOnboarded`) when
+/// the creator has not published a Lightning Address. Creator Lightning payments go only
+/// to that address; there is no operator wallet to fall back to.
+pub const LIGHTNING_ADDRESS_REQUIRED: &str =
+    "This creator can't receive Lightning payments yet: they haven't added a Lightning Address.";
+
 // ---------------------------------------------------------------------------
 // POST /creator/onboard
 // ---------------------------------------------------------------------------
@@ -221,7 +227,7 @@ pub struct CreatorProfileResponse {
     pub onboarding_complete: bool,
     pub platform_fee_pct: f64,
     /// Lightning Address (LUD-16) the creator publishes for direct P2P tips.
-    /// `None` means donations fall back to operator-configured rails (LNBits/Stripe).
+    /// `None` means the creator cannot receive Lightning payments (card tips still work).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lightning_address: Option<String>,
     pub created_at: String,
@@ -519,8 +525,16 @@ pub async fn create_donation(
     };
 
     // Stripe requires a connected account + completed onboarding. Lightning
-    // doesn't (the creator either publishes a Lightning Address or the
-    // operator opted into LNBits — see ADR-0007 + mm-demo-path-pivot.md).
+    // requires the creator's own Lightning Address: the invoice is requested
+    // from their wallet (LNURL-pay), so the operator never holds the money.
+    // There is no operator-wallet fallback; a creator without an address
+    // cannot receive Lightning tips and the request is refused.
+    let lnurl_address = creator.lightning_address.as_deref().filter(|a| !a.is_empty());
+    if provider == "lightning" && lnurl_address.is_none() {
+        return Err(
+            MMError::api(ErrorCode::CreatorNotOnboarded, LIGHTNING_ADDRESS_REQUIRED).into(),
+        );
+    }
     if provider == "stripe" {
         if !creator.onboarding_complete {
             return Err(MMError::api(
@@ -575,13 +589,11 @@ pub async fn create_donation(
     let registry = payment_registry(&state)?;
 
     // Provider routing:
-    //  * Lightning + creator has lightning_address → LNURL-pay (true P2P, no operator custody)
-    //  * Lightning + no lightning_address          → LNBits via registry (opt-in custodial fallback)
-    //  * Stripe                                    → Stripe Checkout via registry
+    //  * Lightning (the creator's Lightning Address, checked above) → LNURL-pay, wallet to wallet
+    //  * Stripe and the sandbox                                     → checkout via the registry
     //
     // The LNURL-pay path bypasses the registry entirely because the operator
     // has no Lightning node — invoices come straight from the recipient's wallet.
-    let lnurl_address = creator.lightning_address.as_deref().filter(|a| !a.is_empty());
     // BOLT11 + payment_hash captured here when the LNURL-pay path runs;
     // both get persisted on the donation row so the lightning-proof
     // endpoint can verify donor-supplied preimages without re-parsing
@@ -602,7 +614,7 @@ pub async fn create_donation(
     let checkout_resp = if provider == "lightning"
         && let Some(addr) = lnurl_address
     {
-        let amount_sats = mm_payment::lnbits::types::usd_cents_to_sats(req.amount_cents);
+        let amount_sats = mm_payment::sats::usd_cents_to_sats(req.amount_cents);
         if amount_sats <= 0 {
             return Err(
                 MMError::Lightning("amount converts to <= 0 sats".to_owned()).into(),
@@ -637,12 +649,6 @@ pub async fn create_donation(
             checkout_url: invoice.pr,
         }
     } else {
-        let amount_for_provider = if provider == "lightning" {
-            mm_payment::lnbits::types::usd_cents_to_sats(req.amount_cents)
-        } else {
-            req.amount_cents
-        };
-        let currency_for_provider = if provider == "lightning" { "sats" } else { "usd" };
         let creator_account = direct_account
             .clone()
             .or_else(|| creator.stripe_account_id.clone())
@@ -653,8 +659,8 @@ pub async fn create_donation(
                 provider,
                 CheckoutRequest {
                     mode: CheckoutMode::Payment,
-                    amount_cents: Some(amount_for_provider),
-                    currency: currency_for_provider.to_owned(),
+                    amount_cents: Some(req.amount_cents),
+                    currency: "usd".to_owned(),
                     creator_account_id: creator_account,
                     platform_fee_cents: Some(fees.platform_fee_cents),
                     success_url: return_pages::checkout_success_url(base_url, CheckoutKind::Donation, donation_id),
@@ -670,10 +676,7 @@ pub async fn create_donation(
                 },
             )
             .await
-            .map_err(|e| match provider {
-                "lightning" => MMError::Lightning(e.to_string()),
-                _ => MMError::Stripe(e.to_string()),
-            })?
+            .map_err(|e| MMError::Stripe(e.to_string()))?
     };
 
     // Insert donation row in PG (status: pending).
@@ -4476,93 +4479,11 @@ pub fn routes(state: SharedState) -> axum::Router {
             "/subscriptions/{id}/change-tier",
             post(change_subscription_tier),
         )
-        // Lightning payment status
-        .route("/payments/lightning/{hash}", get(check_lightning_payment))
         // Content gates
         .route("/gates", post(create_gate))
         .route("/gates/{content_type}/{content_id}", get(get_gate))
         .route("/gates/{content_type}/{content_id}", delete(delete_gate))
         .with_state(state)
-}
-
-/// Lightning payment status response — what the web client polls during the
-/// invoice-display window. Per `m1-pilot-kickoff.md` BACKEND-04.
-///
-/// `status` is one of `pending` | `succeeded` | `failed` | `unknown`.
-/// `paid_at` + `preimage` populated only on `succeeded`.
-#[derive(Debug, Serialize)]
-pub struct LightningPaymentStatusResponse {
-    pub payment_hash: String,
-    pub paid: bool,
-    pub status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub paid_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub preimage: Option<String>,
-}
-
-/// GET `/payments/lightning/:hash` — Check Lightning payment status.
-///
-/// Web client polls this every ~2s during the invoice-display window.
-/// Source-of-truth is the `mm_donations` table — the LNBits webhook
-/// updates the row to `succeeded` when the invoice is paid (see
-/// `lnbits_webhook` handler). If the row is missing entirely we report
-/// `unknown` so the client can decide to retry or surface "expired".
-async fn check_lightning_payment(
-    _auth: AuthUser,
-    State(state): State<SharedState>,
-    Path(hash): Path<String>,
-) -> Result<Json<LightningPaymentStatusResponse>, ApiError> {
-    require_monetization(&state)?;
-
-    // Confirm Lightning is at least configured for this operator. Returning
-    // FeatureDisabled before doing the DB lookup avoids leaking row existence.
-    let registry = payment_registry(&state)?;
-    if registry.get("lightning").is_none() {
-        return Err(MMError::api(
-            ErrorCode::FeatureDisabled,
-            "Lightning payments not enabled",
-        )
-        .into());
-    }
-
-    let Some(pool) = state.pg_pool.as_ref() else {
-        return Ok(Json(LightningPaymentStatusResponse {
-            payment_hash: hash,
-            paid: false,
-            status: "unknown".to_owned(),
-            paid_at: None,
-            preimage: None,
-        }));
-    };
-
-    // We only have status + updated_at on the existing schema — preimage
-    // tracking is a future schema bump (M3). For pilot, paid_at falls back
-    // to created_at so the client at least gets a timestamp.
-    let row: Option<(String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
-        "SELECT status, created_at FROM mm_donations \
-         WHERE provider_payment_id = $1 LIMIT 1",
-    )
-    .bind(&hash)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| MMError::Database(e.to_string()))?;
-
-    let (status, paid_at) = match row {
-        Some((s, ts)) => {
-            let paid = s == "succeeded";
-            (s, paid.then(|| ts.to_rfc3339()))
-        }
-        None => ("unknown".to_owned(), None),
-    };
-
-    Ok(Json(LightningPaymentStatusResponse {
-        payment_hash: hash,
-        paid: status == "succeeded",
-        status,
-        paid_at,
-        preimage: None, // Schema bump in M3 will surface preimage from LNBits webhook.
-    }))
 }
 
 /// Webhook routes (unauthenticated, nested under `/_mm/webhooks/`).
@@ -4572,97 +4493,7 @@ pub fn webhook_routes(state: SharedState) -> axum::Router {
     axum::Router::new()
         .route("/stripe", post(stripe_webhook))
         .route("/stripe/connect", post(stripe_connect_webhook))
-        .route("/lnbits", post(lnbits_webhook))
         .with_state(state)
-}
-
-/// LNBits webhook handler. Called when a Lightning payment is received.
-async fn lnbits_webhook(
-    State(state): State<SharedState>,
-    body: axum::body::Bytes,
-) -> Result<axum::Json<serde_json::Value>, crate::error::ApiError> {
-    let registry = state.payment_registry.as_ref()
-        .ok_or_else(|| mm_core::error::MMError::api(mm_core::error::ErrorCode::MonetizationDisabled, "monetization disabled"))?;
-
-    let event = registry.verify_webhook("lightning", &body, "").await
-        .map_err(|e| mm_core::error::MMError::Internal(format!("LNBits webhook error: {e}")))?;
-
-    // Process the webhook event (same as Stripe flow)
-    match event {
-        mm_payment::WebhookEvent::CheckoutCompleted { session_id, metadata, .. } => {
-            let donation_id = metadata.get("donation_id").cloned().unwrap_or_default();
-            let stream_id = metadata.get("stream_id").cloned().unwrap_or_default();
-            let amount_sats: i64 = metadata.get("amount_sats")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-
-            tracing::info!(
-                payment_hash = %session_id,
-                donation_id = %donation_id,
-                stream_id = %stream_id,
-                amount_sats = amount_sats,
-                "Lightning payment received"
-            );
-
-            // Update donation status in DB.
-            // Use 'succeeded' to match the CHECK constraint on mm_donations.status.
-            // Parse donation_id as UUID since mm_donations.id is UUID.
-            if let Some(pool) = state.pg_pool.as_ref() {
-                if let Ok(parsed_id) = donation_id.parse::<Uuid>() {
-                    let _ = sqlx::query(
-                        "UPDATE mm_donations SET status = 'succeeded', provider_payment_id = $1 WHERE id = $2"
-                    )
-                    .bind(&session_id)
-                    .bind(parsed_id)
-                    .execute(pool)
-                    .await;
-                } else {
-                    tracing::warn!(donation_id = %donation_id, "LNBits webhook: invalid donation_id UUID");
-                }
-            }
-
-            // Emit Matrix donation event (same as Stripe flow)
-            if !stream_id.is_empty() && !donation_id.is_empty() {
-                if let Some(pool) = state.pg_pool.as_ref() {
-                    let donor = metadata.get("donor_user_id").cloned().unwrap_or_default();
-                    let message = metadata.get("message").cloned();
-                    let amount_cents = mm_payment::lnbits::types::sats_to_usd_cents(amount_sats);
-
-                    // Emit donation event to Matrix room
-                    if let Ok(Some(stream)) = state.db.get_stream(&mm_core::types::StreamId(stream_id.clone())).await {
-                        if let Ok(Some(room)) = state.db.get_room(stream.room_id).await {
-                            let tier = mm_payment::tier_for_amount(amount_cents);
-                            let content = mm_matrix::events::DonationEventContent {
-                                donation_id: donation_id.clone(),
-                                stream_id: stream_id.clone(),
-                                donor_display_name: donor.clone(),
-                                amount_cents,
-                                currency: "sats".to_string(),
-                                message,
-                                tier: tier.name.to_string(),
-                                pin_duration_secs: tier.pin_duration_secs,
-                                color: tier.color.to_string(),
-                                version: 1,
-                            };
-                            let cfg = state.config();
-                            let marker_ctx =
-                                crate::stream_lifecycle::MarkerContext::from_state(&state, &cfg);
-                            let _ = crate::matrix_writes::emit_donation(
-                                &marker_ctx,
-                                &room.matrix_room_id,
-                                &content,
-                            ).await;
-                        }
-                    }
-                }
-            }
-        }
-        _ => {
-            tracing::debug!("LNBits webhook: unhandled event type");
-        }
-    }
-
-    Ok(axum::Json(serde_json::json!({"ok": true})))
 }
 
 #[cfg(test)]
@@ -4884,36 +4715,6 @@ mod tests {
             !json.contains("invoice"),
             "Stripe response must NOT contain `invoice` field for backward compatibility"
         );
-    }
-
-    #[test]
-    fn lightning_payment_status_pending_omits_optional_fields() {
-        let resp = LightningPaymentStatusResponse {
-            payment_hash: "abc123".to_owned(),
-            paid: false,
-            status: "pending".to_owned(),
-            paid_at: None,
-            preimage: None,
-        };
-        let value = serde_json::to_value(&resp).unwrap();
-        assert_eq!(value["paid"], false);
-        assert_eq!(value["status"], "pending");
-        assert!(value.get("paid_at").is_none(), "paid_at must be omitted when None");
-        assert!(value.get("preimage").is_none(), "preimage must be omitted when None");
-    }
-
-    #[test]
-    fn lightning_payment_status_succeeded_includes_paid_at() {
-        let resp = LightningPaymentStatusResponse {
-            payment_hash: "abc123".to_owned(),
-            paid: true,
-            status: "succeeded".to_owned(),
-            paid_at: Some("2026-04-26T10:00:00Z".to_owned()),
-            preimage: None,
-        };
-        let value = serde_json::to_value(&resp).unwrap();
-        assert_eq!(value["paid"], true);
-        assert_eq!(value["paid_at"], "2026-04-26T10:00:00Z");
     }
 
     #[test]

@@ -51,7 +51,7 @@ describe('StripeConnectCard', () => {
     expect(screen.queryByText(/If you disconnect MatrixMedia/)).toBeNull();
   });
 
-  it('connect_calls_onboard_and_opens_url', async () => {
+  it('after connecting, shows Continue to Stripe with the returned URL and opens no window', async () => {
     m.connectStripe.mockResolvedValue({ onboarding_url: 'https://connect.stripe.com/setup/x' });
     const open = vi.spyOn(window, 'open').mockReturnValue(null);
     render(
@@ -64,23 +64,96 @@ describe('StripeConnectCard', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Connect Stripe' }));
     });
     expect(m.connectStripe).toHaveBeenCalledWith(false);
-    expect(open).toHaveBeenCalledWith(
-      'https://connect.stripe.com/setup/x',
-      '_blank',
-      'noopener,noreferrer',
-    );
+    const link = screen.getByRole('link', { name: 'Continue to Stripe' });
+    expect(link.getAttribute('href')).toBe('https://connect.stripe.com/setup/x');
+    expect(link.getAttribute('target')).toBe('_blank');
+    expect(link.getAttribute('rel')).toBe('noopener noreferrer');
+    // The link replaces the button, so a second click cannot start another account.
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(open).not.toHaveBeenCalled();
     open.mockRestore();
   });
 
   it('reconnect passes reconnect=true', async () => {
     m.connectStripe.mockResolvedValue({ onboarding_url: 'https://connect.stripe.com/setup/y' });
-    const open = vi.spyOn(window, 'open').mockReturnValue(null);
     render(<StripeConnectCard stripe={status({ mode: 'destination' })} serverMode="direct" />);
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Reconnect Stripe' }));
     });
     expect(m.connectStripe).toHaveBeenCalledWith(true);
-    open.mockRestore();
+    expect(
+      screen.getByRole('link', { name: 'Continue to Stripe' }).getAttribute('href'),
+    ).toBe('https://connect.stripe.com/setup/y');
+  });
+
+  it('keeps the button disabled while the onboard call runs', async () => {
+    let finish: (v: { onboarding_url: string }) => void = () => {};
+    m.connectStripe.mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    render(
+      <StripeConnectCard stripe={status({ connected: false, mode: null })} serverMode="direct" />,
+    );
+    const button = screen.getByRole('button', { name: 'Connect Stripe' });
+    await act(async () => {
+      fireEvent.click(button);
+    });
+    expect((button as HTMLButtonElement).disabled).toBe(true);
+    await act(async () => {
+      fireEvent.click(button);
+    });
+    expect(m.connectStripe).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      finish({ onboarding_url: 'https://connect.stripe.com/setup/z' });
+    });
+    expect(screen.getByRole('link', { name: 'Continue to Stripe' })).toBeTruthy();
+  });
+
+  it('with a reconnect pending, Finish Stripe setup links the pending account', async () => {
+    m.connectStripe.mockResolvedValue({ onboarding_url: 'https://connect.stripe.com/setup/p' });
+    render(
+      <StripeConnectCard
+        stripe={status({ mode: 'destination', reconnect_pending: true })}
+        serverMode="direct"
+      />,
+    );
+    expect(screen.queryByRole('button', { name: 'Reconnect Stripe' })).toBeNull();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Finish Stripe setup' }));
+    });
+    expect(m.connectStripe).toHaveBeenCalledWith(false);
+  });
+
+  it('when Stripe has not enabled payments, says so and offers Finish Stripe setup', async () => {
+    m.connectStripe.mockResolvedValue({ onboarding_url: 'https://connect.stripe.com/setup/f' });
+    render(
+      <StripeConnectCard
+        stripe={status({ mode: 'destination', charges_enabled: false })}
+        serverMode="direct"
+      />,
+    );
+    expect(screen.getByText("Stripe hasn't enabled payments on your account yet.")).toBeTruthy();
+    // Finish wins over Reconnect: one button only.
+    expect(screen.getAllByRole('button')).toHaveLength(1);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Finish Stripe setup' }));
+    });
+    expect(m.connectStripe).toHaveBeenCalledWith(false);
+  });
+
+  it('a disconnected creator with a pending account finishes that one', () => {
+    render(
+      <StripeConnectCard
+        stripe={status({ connected: false, mode: null, disconnected: true, reconnect_pending: true })}
+        serverMode="direct"
+      />,
+    );
+    expect(screen.getAllByRole('button').map((b) => b.textContent)).toEqual([
+      'Finish Stripe setup',
+    ]);
+    expect(screen.queryByText("Stripe hasn't enabled payments on your account yet.")).toBeNull();
   });
 
   it('shows an error when onboarding fails', async () => {

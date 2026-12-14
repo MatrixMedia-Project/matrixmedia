@@ -29,6 +29,9 @@ struct StubSubscription {
     account: Option<String>,
 }
 
+/// (status, tax_behavior) answered by `GET /v1/tax/settings`.
+type TaxAnswer = (String, Option<String>);
+
 #[derive(Default)]
 struct Inner {
     subscriptions: Mutex<HashMap<String, StubSubscription>>,
@@ -45,6 +48,10 @@ struct Inner {
     requests: Mutex<Vec<(String, String, String)>>,
     /// Method, path and `Stripe-Account` header of every request.
     requests_with_account: Mutex<Vec<(String, String, Option<String>)>>,
+    /// Price id -> the account it was created on.
+    prices: Mutex<HashMap<String, Option<String>>>,
+    /// Account -> (status, tax_behavior) answered by `GET /v1/tax/settings`.
+    tax_settings: Mutex<HashMap<Option<String>, TaxAnswer>>,
 }
 
 pub struct StubStripeApi {
@@ -142,6 +149,26 @@ impl StubStripeApi {
             id.to_string(),
             (account.map(str::to_string), invoice.to_string()),
         );
+    }
+
+    /// What `GET /v1/tax/settings` answers on `account` (`None` = the
+    /// platform account). Unset: status `pending`, no `tax_behavior`.
+    pub fn set_tax_settings(
+        &self,
+        account: Option<&str>,
+        status: &str,
+        tax_behavior: Option<&str>,
+    ) {
+        self.inner.tax_settings.lock().unwrap().insert(
+            account.map(str::to_string),
+            (status.to_string(), tax_behavior.map(str::to_string)),
+        );
+    }
+
+    /// The account a price created through the stub lives on (`None` outer =
+    /// no such price).
+    pub fn price_account(&self, id: &str) -> Option<Option<String>> {
+        self.inner.prices.lock().unwrap().get(id).cloned()
     }
 
     /// The next `n` requests answer 500 with a Stripe `api_error` body.
@@ -344,6 +371,30 @@ fn checkout_session_json(id: &str) -> Value {
     })
 }
 
+fn price_json(id: &str, form: &str) -> Value {
+    json!({
+        "id": id,
+        "object": "price",
+        "active": true,
+        "created": now(),
+        "currency": form_field(form, "currency").unwrap_or_else(|| "usd".to_string()),
+        "livemode": false,
+        "metadata": {},
+        "recurring": { "interval": "month", "interval_count": 1, "usage_type": "licensed" },
+        "type": "recurring",
+        "unit_amount": form_field(form, "unit_amount").and_then(|v| v.parse::<i64>().ok()),
+    })
+}
+
+fn tax_settings_json(status: &str, tax_behavior: Option<&str>) -> Value {
+    json!({
+        "object": "tax.settings",
+        "defaults": { "tax_behavior": tax_behavior, "tax_code": null },
+        "livemode": false,
+        "status": status,
+    })
+}
+
 fn stripe_error(status: StatusCode, error: Value) -> Response {
     (status, axum::Json(json!({ "error": error }))).into_response()
 }
@@ -464,6 +515,21 @@ async fn handle(State(stub): State<Arc<Inner>>, req: Request<Body>) -> Response 
         ("POST", ["v1", "checkout", "sessions"]) => {
             let n = next_id(&stub);
             axum::Json(checkout_session_json(&format!("cs_stub{n}"))).into_response()
+        }
+        ("POST", ["v1", "prices"]) => {
+            let id = format!("price_stub{}", next_id(&stub));
+            stub.prices.lock().unwrap().insert(id.clone(), account);
+            axum::Json(price_json(&id, &form)).into_response()
+        }
+        ("GET", ["v1", "tax", "settings"]) => {
+            let (status, behavior) = stub
+                .tax_settings
+                .lock()
+                .unwrap()
+                .get(&account)
+                .cloned()
+                .unwrap_or_else(|| ("pending".to_string(), None));
+            axum::Json(tax_settings_json(&status, behavior.as_deref())).into_response()
         }
         _ => stripe_error(
             StatusCode::NOT_FOUND,

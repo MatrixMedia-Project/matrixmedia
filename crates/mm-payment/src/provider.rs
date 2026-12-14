@@ -87,6 +87,12 @@ pub struct CheckoutRequest {
     pub metadata: HashMap<String, String>,
     /// For subscription mode: the provider-specific price ID.
     pub price_id: Option<String>,
+    /// `Direct`: the session is created on `creator_account_id` itself (no
+    /// transfer). `Destination`: on the operator's account, transferring on.
+    pub charge_mode: ChargeMode,
+    /// Subscription mode only: ask Stripe to compute tax. Never applies to
+    /// one-time payments.
+    pub automatic_tax: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

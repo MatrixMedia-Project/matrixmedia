@@ -817,3 +817,457 @@ async fn onboard_without_display_name_keeps_the_stored_name() {
     assert_eq!(name, "X");
     cleanup(&s.pool, &f, &[]).await;
 }
+
+// ---- Task 3: checkout in direct mode ------------------------------------
+
+async fn post_as(s: &Server, user: &str, path: &str, body: Value) -> (StatusCode, Value) {
+    let res = reqwest::Client::new()
+        .post(format!("{}/_mm/client/v1{path}", s.base))
+        .bearer_auth(token(user))
+        .json(&body)
+        .send()
+        .await
+        .expect("request");
+    let status = res.status();
+    (status, res.json().await.unwrap_or(Value::Null))
+}
+
+/// An active audio stream hosted by the fixture's creator.
+async fn host_stream(s: &Server, f: &Fixture) -> String {
+    let host = mm_core::types::UserId(f.creator.clone());
+    let room = s
+        .state
+        .db
+        .get_or_create_room(&mm_core::types::RoomId(f.room.clone()))
+        .await
+        .expect("room");
+    s.state
+        .db
+        .create_stream(room.id, &host, Some("Tips"), "audio", None, None, "core")
+        .await
+        .expect("stream")
+        .id
+        .to_string()
+}
+
+async fn drop_stream(s: &Server, id: &str) {
+    sqlx::query("DELETE FROM mm_streams WHERE id::text = $1")
+        .bind(id)
+        .execute(&s.pool)
+        .await
+        .ok();
+}
+
+/// A direct creator on a fresh account id.
+async fn direct_creator(s: &Server, f: &Fixture) -> String {
+    let acct = new_id("acct_d");
+    creator_profile(&s.pool, f, Some(&acct), Some("direct"), None).await;
+    acct
+}
+
+fn session_posts(stub: &StubStripeApi) -> Vec<(Option<String>, String)> {
+    let forms: Vec<String> = stub
+        .requests()
+        .into_iter()
+        .filter(|(m, p, _)| m == "POST" && p == "/v1/checkout/sessions")
+        .map(|(_, _, form)| form)
+        .collect();
+    let accounts: Vec<Option<String>> = stub
+        .requests_with_account()
+        .into_iter()
+        .filter(|(m, p, _)| m == "POST" && p == "/v1/checkout/sessions")
+        .map(|(_, _, a)| a)
+        .collect();
+    accounts.into_iter().zip(forms).collect()
+}
+
+fn price_posts(stub: &StubStripeApi) -> Vec<Option<String>> {
+    stub.requests_with_account()
+        .into_iter()
+        .filter(|(m, p, _)| m == "POST" && p == "/v1/prices")
+        .map(|(_, _, a)| a)
+        .collect()
+}
+
+fn form_keys(form: &str) -> Vec<String> {
+    url::form_urlencoded::parse(form.as_bytes())
+        .map(|(k, _)| k.into_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn direct_tip_checkout_on_creator_account() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("dtip");
+    let acct = direct_creator(&s, &f).await;
+    let stream = host_stream(&s, &f).await;
+
+    let (status, body) = post_as(
+        &s,
+        &f.subscriber,
+        "/donations",
+        json!({ "stream_id": stream, "amount_cents": 500, "payment_provider": "stripe" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let sessions = session_posts(&stub);
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    assert_eq!(sessions[0].0.as_deref(), Some(acct.as_str()));
+    let keys = form_keys(&sessions[0].1);
+    assert!(
+        !keys
+            .iter()
+            .any(|k| k.contains("transfer_data") || k.contains("on_behalf_of")),
+        "{keys:?}"
+    );
+    assert!(
+        !keys.iter().any(|k| k.contains("application_fee")),
+        "{keys:?}"
+    );
+    assert!(
+        !keys.iter().any(|k| k.contains("automatic_tax")),
+        "{keys:?}"
+    );
+    // The operator's own account saw no checkout session.
+    assert!(
+        !stub
+            .requests_with_account()
+            .iter()
+            .any(|(_, p, a)| p == "/v1/checkout/sessions" && a.is_none())
+    );
+    let row: Option<String> = sqlx::query_scalar(
+        "SELECT stripe_account_id FROM mm_donations WHERE recipient_user_id = $1",
+    )
+    .bind(&f.creator)
+    .fetch_one(&s.pool)
+    .await
+    .expect("donation row");
+    assert_eq!(row.as_deref(), Some(acct.as_str()));
+    drop_stream(&s, &stream).await;
+    cleanup(&s.pool, &f, &[]).await;
+}
+
+#[tokio::test]
+async fn destination_tip_keeps_platform_session_and_null_account() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("dtipx");
+    let acct = new_id("acct_x");
+    express_creator(&s, &f, &acct).await;
+    let stream = host_stream(&s, &f).await;
+    let (status, body) = post_as(
+        &s,
+        &f.subscriber,
+        "/donations",
+        json!({ "stream_id": stream, "amount_cents": 500, "payment_provider": "stripe" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let sessions = session_posts(&stub);
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].0, None);
+    assert!(form_has(
+        &sessions[0].1,
+        "payment_intent_data[transfer_data][destination]",
+        &acct
+    ));
+    let row: Option<String> = sqlx::query_scalar(
+        "SELECT stripe_account_id FROM mm_donations WHERE recipient_user_id = $1",
+    )
+    .bind(&f.creator)
+    .fetch_one(&s.pool)
+    .await
+    .expect("donation row");
+    assert_eq!(row, None);
+    drop_stream(&s, &stream).await;
+    cleanup(&s.pool, &f, &[]).await;
+}
+
+async fn tier_prices(pool: &PgPool, tier: Uuid) -> Vec<(Option<String>, String)> {
+    sqlx::query_as(
+        "SELECT stripe_account_id, stripe_price_id FROM mm_tier_prices
+          WHERE tier_id = $1 ORDER BY stripe_account_id NULLS FIRST",
+    )
+    .bind(tier)
+    .fetch_all(pool)
+    .await
+    .expect("tier prices")
+}
+
+#[tokio::test]
+async fn direct_subscribe_creates_price_on_creator_account() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("dsub");
+    let acct = direct_creator(&s, &f).await;
+
+    let (status, body) = post_as(
+        &s,
+        &f.creator,
+        "/creator/tiers",
+        json!({ "name": "Gold", "tier_level": 1, "price_cents": 500, "room_id": f.room }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let tier: Uuid = body["id"].as_str().expect("tier id").parse().unwrap();
+    assert_eq!(price_posts(&stub), vec![Some(acct.clone())]);
+    let prices = tier_prices(&s.pool, tier).await;
+    assert_eq!(prices.len(), 1, "{prices:?}");
+    assert_eq!(prices[0].0.as_deref(), Some(acct.as_str()));
+    let price = prices[0].1.clone();
+    assert!(price.starts_with("price_stub"), "{price}");
+
+    let (status, body) = post_as(
+        &s,
+        &f.subscriber,
+        "/subscriptions",
+        json!({ "tier_id": tier, "room_id": f.room }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Subscribing creates no second price: the stored one is real.
+    assert_eq!(price_posts(&stub).len(), 1);
+    let sessions = session_posts(&stub);
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].0.as_deref(), Some(acct.as_str()));
+    assert!(form_has(&sessions[0].1, "line_items[0][price]", &price));
+    let keys = form_keys(&sessions[0].1);
+    assert!(
+        !keys
+            .iter()
+            .any(|k| k.contains("transfer_data") || k.contains("on_behalf_of")),
+        "{keys:?}"
+    );
+    let row: Option<String> = sqlx::query_scalar(
+        "SELECT stripe_account_id FROM mm_subscriptions WHERE creator_user_id = $1",
+    )
+    .bind(&f.creator)
+    .fetch_one(&s.pool)
+    .await
+    .expect("subscription row");
+    assert_eq!(row.as_deref(), Some(acct.as_str()));
+
+    // No object landed on the platform account.
+    assert!(
+        stub.requests_with_account()
+            .iter()
+            .all(|(_, _, a)| a.as_deref() == Some(acct.as_str())),
+        "{:?}",
+        stub.requests_with_account()
+    );
+    cleanup(&s.pool, &f, &[]).await;
+}
+
+#[tokio::test]
+async fn synthetic_price_is_replaced_before_direct_checkout() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("dsyn");
+    let acct = direct_creator(&s, &f).await;
+    let tier = tier_with_price(&s.pool, &f, None).await;
+    let synthetic = format!("price_{}", tier.simple());
+    sqlx::query(
+        "INSERT INTO mm_tier_prices (tier_id, stripe_account_id, stripe_price_id)
+         VALUES ($1, NULL, $2) ON CONFLICT DO NOTHING",
+    )
+    .bind(tier)
+    .bind(&synthetic)
+    .execute(&s.pool)
+    .await
+    .expect("synthetic row");
+
+    let (status, body) = post_as(
+        &s,
+        &f.subscriber,
+        "/subscriptions",
+        json!({ "tier_id": tier, "room_id": f.room }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(price_posts(&stub), vec![Some(acct.clone())]);
+    let sessions = session_posts(&stub);
+    assert_eq!(sessions.len(), 1);
+    assert!(
+        !sessions[0].1.contains(&synthetic),
+        "synthetic id reached Stripe: {}",
+        sessions[0].1
+    );
+    let prices = tier_prices(&s.pool, tier).await;
+    assert!(
+        prices
+            .iter()
+            .any(|(a, p)| a.as_deref() == Some(acct.as_str()) && p.starts_with("price_stub"))
+    );
+    // The platform's placeholder is untouched.
+    assert!(prices.iter().any(|(a, p)| a.is_none() && *p == synthetic));
+    cleanup(&s.pool, &f, &[]).await;
+}
+
+#[tokio::test]
+async fn adopted_tier_gets_price_on_first_checkout() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("dado");
+    let acct = direct_creator(&s, &f).await;
+    let platform: Uuid = sqlx::query_scalar(
+        "INSERT INTO mm_subscription_tiers
+            (creator_user_id, room_id, tier_level, name, price_cents, currency,
+             perks_json, permissions, is_active)
+         VALUES (NULL, $3, 5, $1, 700, 'usd', '[]'::jsonb, $2, true)
+         RETURNING id",
+    )
+    .bind(format!("sd_platform_{}", f.creator))
+    .bind(serde_json::to_value(TierPermissions::full_size_user_default()).unwrap())
+    .bind(&f.room)
+    .fetch_one(&s.pool)
+    .await
+    .expect("platform tier");
+
+    let (status, body) = post_as(
+        &s,
+        &f.creator,
+        &format!("/creator/me/tiers/adopt/{platform}"),
+        json!({ "room_id": f.room }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let adopted: Uuid = body["id"].as_str().expect("adopted id").parse().unwrap();
+    assert!(price_posts(&stub).is_empty(), "adopt creates no price");
+
+    let (status, body) = post_as(
+        &s,
+        &f.subscriber,
+        "/subscriptions",
+        json!({ "tier_id": adopted }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(price_posts(&stub), vec![Some(acct.clone())]);
+    let prices = tier_prices(&s.pool, adopted).await;
+    assert_eq!(prices.len(), 1);
+    assert_eq!(prices[0].0.as_deref(), Some(acct.as_str()));
+    cleanup(&s.pool, &f, &[]).await;
+    sqlx::query("DELETE FROM mm_subscription_tiers WHERE id = $1")
+        .bind(platform)
+        .execute(&s.pool)
+        .await
+        .ok();
+}
+
+#[tokio::test]
+async fn direct_tier_create_fails_when_price_fails() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("dfail");
+    direct_creator(&s, &f).await;
+    stub.fail_next_on("POST", 1);
+    let (status, body) = post_as(
+        &s,
+        &f.creator,
+        "/creator/tiers",
+        json!({ "name": "Gold", "tier_level": 1, "price_cents": 500, "room_id": f.room }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{body}");
+    assert!(
+        body.to_string()
+            .contains("Could not create the tier price on your Stripe account"),
+        "{body}"
+    );
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mm_tier_prices p
+           JOIN mm_subscription_tiers t ON t.id = p.tier_id
+          WHERE t.creator_user_id = $1",
+    )
+    .bind(&f.creator)
+    .fetch_one(&s.pool)
+    .await
+    .expect("count");
+    assert_eq!(rows, 0);
+    // The refused tier is withdrawn, so the creator can retry the same level.
+    let tiers: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM mm_subscription_tiers WHERE creator_user_id = $1")
+            .bind(&f.creator)
+            .fetch_one(&s.pool)
+            .await
+            .expect("count");
+    assert_eq!(tiers, 0);
+    cleanup(&s.pool, &f, &[]).await;
+}
+
+#[tokio::test]
+async fn tax_only_for_subscriptions_when_active() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("dtax");
+    let acct = direct_creator(&s, &f).await;
+    let tier = tier_with_price(&s.pool, &f, None).await;
+    let stream = host_stream(&s, &f).await;
+
+    for (round, (status_s, behavior, expect_tax)) in [
+        ("active", Some("exclusive"), true),
+        ("pending", None, false),
+        ("active", Some("inferred_by_currency"), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        stub.set_tax_settings(Some(&acct), status_s, behavior);
+        sqlx::query("DELETE FROM mm_subscriptions WHERE creator_user_id = $1")
+            .bind(&f.creator)
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        let (st, body) = post_as(
+            &s,
+            &f.subscriber,
+            "/subscriptions",
+            json!({ "tier_id": tier, "room_id": f.room }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let (st, body) = post_as(
+            &s,
+            &f.subscriber,
+            "/donations",
+            json!({ "stream_id": stream, "amount_cents": 500, "payment_provider": "stripe" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let sessions = session_posts(&stub);
+        assert_eq!(sessions.len(), 2 * (round + 1));
+        let sub_form = &sessions[2 * round].1;
+        let tip_form = &sessions[2 * round + 1].1;
+        assert_eq!(
+            form_has(sub_form, "automatic_tax[enabled]", "true"),
+            expect_tax,
+            "round {round}: {sub_form}"
+        );
+        assert!(!tip_form.contains("automatic_tax"), "{tip_form}");
+    }
+    drop_stream(&s, &stream).await;
+    cleanup(&s.pool, &f, &[]).await;
+}

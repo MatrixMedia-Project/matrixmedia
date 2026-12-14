@@ -6,7 +6,8 @@
 //! the mode is read from their profile; the server-wide setting only decides
 //! the mode of a *new* connection.
 
-use mm_core::error::MMError;
+use mm_core::error::{ErrorCode, MMError};
+use mm_db::models::SubscriptionTier;
 use mm_payment::provider::ChargeMode;
 use sqlx::{PgPool, Row, postgres::PgRow};
 
@@ -177,4 +178,172 @@ pub async fn set_pending_account(
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
     Ok(())
+}
+
+/// The price id a tier gets when no Stripe client exists (mock provider) or a
+/// destination-mode create failed: `price_` and the 32 hex digits of its id.
+fn synthetic_price_id(tier_id: uuid::Uuid) -> String {
+    format!("price_{}", tier_id.simple())
+}
+
+/// Whether `id` is a synthetic placeholder: `price_` + exactly 32 lowercase hex.
+fn is_synthetic_price_id(id: &str) -> bool {
+    id.strip_prefix("price_").is_some_and(|hex| {
+        hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// The Stripe Price for `tier` on `account` (`None` = the platform account).
+///
+/// Returns the stored price when there is a real one. Otherwise, with a Stripe
+/// client, creates a monthly recurring Price on that account and stores it in
+/// `mm_tier_prices`. A synthetic stored id is replaced as soon as a real
+/// client exists. With no client at all (mock provider) the synthetic id comes
+/// back.
+///
+/// A failed create is a refusal in direct mode (`account` is the creator's own
+/// account and a synthetic id would never work there); in destination mode it
+/// logs a WARN and keeps the synthetic id, as before direct charges.
+pub async fn ensure_tier_price(
+    state: &AppState,
+    tier: &SubscriptionTier,
+    account: Option<&str>,
+) -> Result<String, MMError> {
+    ensure_tier_price_for(
+        state,
+        tier.id,
+        &tier.name,
+        tier.price_cents,
+        &tier.currency,
+        account,
+    )
+    .await
+}
+
+/// [`ensure_tier_price`] for callers that hold the tier's columns, not a
+/// `SubscriptionTier`.
+pub async fn ensure_tier_price_for(
+    state: &AppState,
+    tier_id: uuid::Uuid,
+    name: &str,
+    price_cents: i64,
+    currency: &str,
+    account: Option<&str>,
+) -> Result<String, MMError> {
+    let Some(pool) = state.pg_pool.as_ref() else {
+        return Ok(synthetic_price_id(tier_id));
+    };
+    let stored: Option<String> = sqlx::query_scalar(
+        "SELECT stripe_price_id FROM mm_tier_prices
+          WHERE tier_id = $1 AND COALESCE(stripe_account_id, '') = COALESCE($2, '')",
+    )
+    .bind(tier_id)
+    .bind(account)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
+    if let Some(id) = stored.as_deref()
+        && !is_synthetic_price_id(id)
+    {
+        return Ok(id.to_string());
+    }
+    let Some(client) = stripe_client_for(state, account) else {
+        return Ok(stored.unwrap_or_else(|| synthetic_price_id(tier_id)));
+    };
+
+    let mut create = stripe::CreatePrice::new(currency.parse().unwrap_or(stripe::Currency::USD));
+    create.unit_amount = Some(price_cents);
+    create.recurring = Some(stripe::CreatePriceRecurring {
+        interval: stripe::CreatePriceRecurringInterval::Month,
+        ..Default::default()
+    });
+    create.product_data = Some(stripe::CreatePriceProductData {
+        name: name.to_string(),
+        ..Default::default()
+    });
+    let price_id = match stripe::Price::create(&client, create).await {
+        Ok(price) => {
+            tracing::info!(
+                tier_id = %tier_id,
+                stripe_price_id = %price.id,
+                "Created real Stripe Price for tier"
+            );
+            price.id.to_string()
+        }
+        Err(e) if account.is_some() => {
+            tracing::warn!(tier_id = %tier_id, error = %e, "Failed to create the tier price on the creator's account");
+            return Err(MMError::api(
+                ErrorCode::PaymentFailed,
+                "Could not create the tier price on your Stripe account",
+            ));
+        }
+        Err(e) => {
+            tracing::warn!(
+                tier_id = %tier_id,
+                error = %e,
+                "Failed to create Stripe Price, using synthetic ID"
+            );
+            stored.unwrap_or_else(|| synthetic_price_id(tier_id))
+        }
+    };
+
+    sqlx::query(
+        "INSERT INTO mm_tier_prices (tier_id, stripe_account_id, stripe_price_id)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (tier_id, (COALESCE(stripe_account_id, '')))
+         DO UPDATE SET stripe_price_id = EXCLUDED.stripe_price_id",
+    )
+    .bind(tier_id)
+    .bind(account)
+    .bind(&price_id)
+    .execute(pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
+    if account.is_none() {
+        // The platform price is still mirrored in the tier's own column, which
+        // the subscription sync and change-tier paths read.
+        sqlx::query("UPDATE mm_subscription_tiers SET stripe_price_id = $1 WHERE id = $2")
+            .bind(&price_id)
+            .bind(tier_id)
+            .execute(pool)
+            .await
+            .map_err(|e| MMError::Database(e.to_string()))?;
+    }
+    Ok(price_id)
+}
+
+/// The slice of `GET /v1/tax/settings` that decides whether a creator's
+/// subscriptions can be taxed.
+#[derive(serde::Deserialize)]
+struct TaxSettings {
+    status: Option<String>,
+    defaults: Option<TaxSettingsDefaults>,
+}
+
+#[derive(serde::Deserialize)]
+struct TaxSettingsDefaults {
+    tax_behavior: Option<String>,
+}
+
+/// Whether Stripe Tax is ready on the creator's account: settings `active`
+/// and a default `tax_behavior` of `inclusive` or `exclusive` (a creator who
+/// never chose one reads `inferred_by_currency` or nothing). Any error reads
+/// as false, with a WARN: no tax is better than a refused checkout.
+pub async fn creator_tax_active(state: &AppState, account: &str) -> bool {
+    let Some(client) = stripe_client_for(state, Some(account)) else {
+        return false;
+    };
+    match client.get::<TaxSettings>("/tax/settings").await {
+        Ok(settings) => {
+            settings.status.as_deref() == Some("active")
+                && settings
+                    .defaults
+                    .and_then(|d| d.tax_behavior)
+                    .is_some_and(|b| b == "inclusive" || b == "exclusive")
+        }
+        Err(e) => {
+            tracing::warn!(account, error = %e, "Could not read the creator's Stripe tax settings");
+            false
+        }
+    }
 }

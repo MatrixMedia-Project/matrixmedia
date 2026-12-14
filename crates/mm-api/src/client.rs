@@ -4111,6 +4111,8 @@ async fn create_paywall_invoice(
                     ),
                     metadata,
                     price_id: None,
+                    charge_mode: mm_payment::provider::ChargeMode::Destination,
+                    automatic_tax: false,
                 },
             )
             .await

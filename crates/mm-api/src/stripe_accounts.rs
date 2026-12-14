@@ -261,6 +261,13 @@ pub async fn ensure_tier_price_for(
         name: name.to_string(),
         ..Default::default()
     });
+    // The key is fixed by what the price is, so two first checkouts racing
+    // past the stored-row lookup get the same Price from Stripe, not two.
+    let key = format!(
+        "mm-tier-price-{tier_id}-{}-{price_cents}-{currency}-month",
+        account.unwrap_or("platform")
+    );
+    let client = client.with_strategy(stripe::RequestStrategy::Idempotent(key));
     let price_id = match stripe::Price::create(&client, create).await {
         Ok(price) => {
             tracing::info!(

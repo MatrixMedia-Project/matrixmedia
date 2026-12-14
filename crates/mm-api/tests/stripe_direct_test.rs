@@ -1660,3 +1660,87 @@ async fn sync_maps_price_through_tier_prices() {
     assert_eq!(tier_of().await, t2);
     cleanup(&s.pool, &f, &[&event, &event2]).await;
 }
+
+#[tokio::test]
+async fn reconcile_reports_an_orphan_price_on_a_direct_row() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("dorph");
+    let acct = direct_creator(&s, &f).await;
+    let t1 = tier_at(&s.pool, &f, 1, "Gold").await;
+    put_tier_price(&s.pool, t1, Some(&acct), "price_known").await;
+    let end = period_end();
+    let sub = new_id("sub");
+    let id = sub_row_on(&s.pool, &f, t1, &sub, Some(&acct)).await;
+    sqlx::query("UPDATE mm_subscriptions SET current_period_end = to_timestamp($2) WHERE id = $1")
+        .bind(id)
+        .bind(end as f64)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    // The creator swapped the price in their own dashboard to one no tier owns.
+    stub.put_subscription_in(Some(&acct), &sub, "active", false, end, "price_orphan");
+
+    let Ok(run) = mm_api::subs_reconcile::run_once(&s.state).await else {
+        panic!("reconcile run failed");
+    };
+    let mismatches: Value =
+        sqlx::query_scalar("SELECT mismatches FROM mm_subscription_reconcile_runs WHERE id = $1")
+            .bind(run)
+            .fetch_one(&s.pool)
+            .await
+            .expect("run row");
+    let mine: Vec<&Value> = mismatches
+        .as_array()
+        .expect("array")
+        .iter()
+        .filter(|m| m["subscription_id"].as_str() == Some(id.to_string().as_str()))
+        .collect();
+    assert_eq!(mine.len(), 1, "{mine:?}");
+    assert_eq!(mine[0]["field"], "price");
+    assert_eq!(mine[0]["local"], "price_known");
+    assert_eq!(mine[0]["stripe"], "price_orphan");
+    sqlx::query("DELETE FROM mm_subscription_reconcile_runs WHERE id = $1")
+        .bind(run)
+        .execute(&s.pool)
+        .await
+        .ok();
+    cleanup(&s.pool, &f, &[]).await;
+}
+
+#[tokio::test]
+async fn concurrent_first_price_creates_share_one_idempotency_key() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("didem");
+    let acct = direct_creator(&s, &f).await;
+    let tier = tier_at(&s.pool, &f, 1, "Gold").await;
+
+    // Both calls look up the stored row before either has written it.
+    let ensure =
+        || stripe_accounts::ensure_tier_price_for(&s.state, tier, "Gold", 500, "usd", Some(&acct));
+    let (a, b) = tokio::join!(ensure(), ensure());
+    let (a, b) = (a.ok().expect("first"), b.ok().expect("second"));
+    assert_eq!(a, b, "one Price for one tier on one account");
+
+    let keys: Vec<String> = stub
+        .idempotency_keys()
+        .into_iter()
+        .filter(|(p, _)| p == "/v1/prices")
+        .map(|(_, k)| k)
+        .collect();
+    assert!(!keys.is_empty(), "price create carried no key");
+    assert!(keys.iter().all(|k| *k == keys[0]), "{keys:?}");
+    assert_eq!(
+        keys[0],
+        format!("mm-tier-price-{tier}-{acct}-500-usd-month")
+    );
+    assert_eq!(tier_prices(&s.pool, tier).await.len(), 1);
+    cleanup(&s.pool, &f, &[]).await;
+}

@@ -177,7 +177,7 @@ async fn run_inner(
     .map_err(|e| MMError::Database(e.to_string()))?;
 
     let clients = |account: Option<&str>| crate::stripe_accounts::stripe_client_for(state, account);
-    Ok((rows.len(), check_rows(&clients, pool, &rows).await))
+    Ok((rows.len(), check_rows(&clients, &rows).await))
 }
 
 /// Compares each row with Stripe, on the row's own account (`client_for`
@@ -186,7 +186,6 @@ async fn run_inner(
 /// with the next row.
 async fn check_rows(
     client_for: &(dyn Fn(Option<&str>) -> Option<stripe::Client> + Sync),
-    pool: &PgPool,
     rows: &[LocalSub],
 ) -> Vec<Mismatch> {
     let mut mismatches = Vec::new();
@@ -218,29 +217,13 @@ async fn check_rows(
         };
         match stripe::Subscription::retrieve(&client, &sid, &[]).await {
             Ok(stripe_sub) => {
-                let found = compare(
+                mismatches.extend(compare(
                     row.id,
                     &row.status,
                     row.current_period_end,
                     row.stripe_price_id.as_deref(),
                     &stripe_sub,
-                );
-                for m in found {
-                    // A price on this account that maps to no tier (an
-                    // orphan duplicate) is tolerated, as the webhook sync
-                    // tolerates it: the row's tier is left as it is.
-                    if m.field == "price"
-                        && !price_known(pool, &m.stripe, row.stripe_account_id.as_deref()).await
-                    {
-                        tracing::warn!(
-                            subscription_id = %row.id,
-                            price_id = %m.stripe,
-                            "Stripe price maps to no tier on this account; not reported"
-                        );
-                        continue;
-                    }
-                    mismatches.push(m);
-                }
+                ));
             }
             Err(e) => mismatches.push(Mismatch {
                 subscription_id: row.id,
@@ -252,21 +235,6 @@ async fn check_rows(
         }
     }
     mismatches
-}
-
-/// Whether `price_id` is a tier's price on `account`. A lookup error counts
-/// as known, so a database hiccup reports the mismatch instead of hiding it.
-async fn price_known(pool: &PgPool, price_id: &str, account: Option<&str>) -> bool {
-    sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS (SELECT 1 FROM mm_tier_prices
-                         WHERE stripe_price_id = $1
-                           AND stripe_account_id IS NOT DISTINCT FROM $2::text)",
-    )
-    .bind(price_id)
-    .bind(account)
-    .fetch_one(pool)
-    .await
-    .unwrap_or(true)
 }
 
 const FIRST_PASS_DELAY: Duration = Duration::from_secs(60);
@@ -357,8 +325,7 @@ mod tests {
             stripe_account_id: None,
             stripe_price_id: None,
         };
-        let pool = PgPool::connect_lazy("postgres://unused@127.0.0.1:9/unused").expect("lazy pool");
-        let out = check_rows(&|_| Some(dead.clone()), &pool, &[row("subXlegacy"), row("sub_next")]).await;
+        let out = check_rows(&|_| Some(dead.clone()), &[row("subXlegacy"), row("sub_next")]).await;
         let fields: Vec<&str> = out.iter().map(|m| m.field).collect();
         assert_eq!(fields, vec!["parse", "retrieve"]);
         assert_eq!(out[0].local, "subXlegacy");

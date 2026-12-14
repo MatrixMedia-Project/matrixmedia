@@ -104,15 +104,16 @@ async fn renewal_is_saved_before_its_webhook_is_sent() {
 
     // mm-core answers 500, yet the rolled period is stored and flagged: what
     // mm-core reads back when it re-fetches the subscription is the new one
+    // the save comes before the first send, so wait for the attempt too
     wait_for(|| async {
         common::retrieve(&fake, "sub_fakeSaved")
             .await
             .current_period_end
             == end + PERIOD
+            && rx.attempts.load(Ordering::SeqCst) >= 1
+            && pending_flag(&state_file, "sub_fakeSaved")
     })
     .await;
-    assert!(rx.attempts.load(Ordering::SeqCst) >= 1);
-    assert!(pending_flag(&state_file, "sub_fakeSaved"));
     assert!(rx.events.lock().unwrap().is_empty());
 }
 

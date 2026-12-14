@@ -49,6 +49,12 @@ pub struct FakeSubscription {
     /// never part of Stripe JSON. Absent in older state files means `true`.
     #[serde(default = "default_true")]
     pub renew: bool,
+    /// A renewal was saved but its `customer.subscription.updated` and
+    /// `invoice.paid` webhooks are not both delivered yet; the sweeper re-sends
+    /// them from the current row. Fake-internal; never part of Stripe JSON.
+    /// Absent in older state files means `false`.
+    #[serde(default)]
+    pub pending_renewal_events: bool,
 }
 
 #[derive(Debug)]
@@ -185,6 +191,7 @@ mod tests {
             ended_at: None,
             metadata: Default::default(),
             renew: true,
+            pending_renewal_events: false,
         }
     }
 
@@ -277,5 +284,20 @@ mod tests {
         )
         .unwrap();
         assert!(Store::open(Some(p)).unwrap().get("sub_a").unwrap().renew);
+    }
+
+    #[test]
+    fn pending_renewal_events_defaults_false_when_absent_in_old_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("state.json");
+        let mut v = serde_json::to_value(sub("sub_a")).unwrap();
+        v.as_object_mut().unwrap().remove("pending_renewal_events");
+        std::fs::write(
+            &p,
+            serde_json::json!({"version":1,"subscriptions":{"sub_a":v}}).to_string(),
+        )
+        .unwrap();
+        let s = Store::open(Some(p)).unwrap();
+        assert!(!s.get("sub_a").unwrap().pending_renewal_events);
     }
 }

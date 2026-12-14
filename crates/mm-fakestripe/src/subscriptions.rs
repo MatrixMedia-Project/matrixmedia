@@ -183,6 +183,7 @@ pub async fn seed_subscription(State(state): State<Arc<AppState>>, body: Bytes) 
         ended_at,
         metadata: b.metadata,
         renew: b.renew.unwrap_or(b.current_period_end > now),
+        pending_renewal_events: false,
     };
     let out = subscription_json(&sub);
     let res = state.store.lock().unwrap().insert_new(sub);

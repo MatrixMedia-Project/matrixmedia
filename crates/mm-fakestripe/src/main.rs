@@ -501,6 +501,7 @@ fn checkout_subscription(
         ended_at: None,
         metadata: extract_bracketed(params, "subscription_data[metadata]["),
         renew: true,
+        pending_renewal_events: false,
     })
 }
 

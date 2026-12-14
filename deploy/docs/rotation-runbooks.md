@@ -483,7 +483,7 @@ runner is stopped nothing is rented, destroyed or swept.
 - Paired literals (`LK_API_KEY`, `TURN_USER`): rotate only
   together with their paired secret; the tool refuses them with a pointer.
 - Operator-supplied (`MM_STRIPE_SECRET_KEY`, `MM_STRIPE_WEBHOOK_SECRET`,
-  `MM_LNBITS_INVOICE_KEY`, `MM_LNBITS_ADMIN_KEY`, S3 keys): rotate at the provider, then
+  `MM_STRIPE_CONNECT_WEBHOOK_SECRET`, `MM_LNBITS_INVOICE_KEY`, `MM_LNBITS_ADMIN_KEY`, S3 keys): rotate at the provider, then
   in Operator Console → System → **Settings** press **Replace**, enter the new value,
   **Save**, then **Apply & restart**. `.env` only seeds these: once mm-core has stored
   one (it does at the first start with `MM_SETTINGS_ENCRYPTION_KEY` and a non-empty

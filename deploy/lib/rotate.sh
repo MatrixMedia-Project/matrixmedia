@@ -90,6 +90,7 @@ rotate_list() {
   echo "Paired literals (rotate via their partner): LK_API_KEY -> LK_API_SECRET," \
        "TURN_USER -> TURN_PASS"
   echo "Operator-supplied (MM_STRIPE_SECRET_KEY, MM_STRIPE_WEBHOOK_SECRET," \
+       "MM_STRIPE_CONNECT_WEBHOOK_SECRET," \
        "MM_LNBITS_INVOICE_KEY, MM_LNBITS_ADMIN_KEY): rotate at the provider, then" \
        "Operator Console -> Settings -> Replace, Save, Apply & restart. Once mm-core" \
        "has stored a key, the database value wins and a new value in .env is ignored." \

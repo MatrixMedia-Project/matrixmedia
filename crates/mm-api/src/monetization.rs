@@ -1176,7 +1176,7 @@ pub(crate) async fn process_verified_event(
     // A bounded number of deliveries process at once; a delivery that waits
     // too long for a slot is told to come back.
     let Ok(Ok(_permit)) =
-        tokio::time::timeout(WEBHOOK_PERMIT_WAIT, WEBHOOK_PERMITS.acquire()).await
+        tokio::time::timeout(WEBHOOK_PERMIT_WAIT, webhook_slots_state().permits.acquire()).await
     else {
         tracing::warn!(event_id = %event_id, "No webhook slot free; asking Stripe to retry");
         return Ok(axum::http::StatusCode::SERVICE_UNAVAILABLE);
@@ -1294,10 +1294,11 @@ pub(crate) async fn process_verified_event(
     Ok(commit_webhook_claim(claim, event_id, &event_type_str).await)
 }
 
-/// Webhook deliveries processed at once. Each holds a pooled connection (its
-/// claim) for the whole of processing, so this bounds the share of the pool
-/// webhooks can take from the handlers they run.
-const WEBHOOK_SLOTS: usize = 4;
+/// The most webhook deliveries processed at once (the default pool of 20
+/// connections gets this many). Each delivery holds a pooled connection (its
+/// claim) for the whole of processing and its handler takes another, so the
+/// slots bound the share of the pool webhooks can take from API traffic.
+const MAX_WEBHOOK_SLOTS: usize = 4;
 /// How long a delivery waits for a free slot before it answers 503.
 const WEBHOOK_PERMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Processing that takes longer rolls the claim back and answers 503.
@@ -1310,8 +1311,59 @@ pub(crate) const DISCONNECT_NOTICE_BUDGET: std::time::Duration = std::time::Dura
 const _: () =
     assert!(DISCONNECT_NOTICE_BUDGET.as_secs() + 5 <= WEBHOOK_PROCESSING_TIMEOUT.as_secs());
 
-static WEBHOOK_PERMITS: std::sync::LazyLock<tokio::sync::Semaphore> =
-    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(WEBHOOK_SLOTS));
+/// The webhook slots: set once at startup from the pool size
+/// ([`init_webhook_slots`]); a state that was never sized (one a test builds)
+/// gets the default pool's [`MAX_WEBHOOK_SLOTS`].
+static WEBHOOK_SLOTS: std::sync::OnceLock<WebhookSlots> = std::sync::OnceLock::new();
+
+struct WebhookSlots {
+    slots: usize,
+    permits: tokio::sync::Semaphore,
+}
+
+impl WebhookSlots {
+    fn new(slots: usize) -> Self {
+        Self {
+            slots,
+            permits: tokio::sync::Semaphore::new(slots),
+        }
+    }
+}
+
+/// Webhook slots for a pool of `max_conns` connections: a quarter of the pool,
+/// so deliveries in flight (two connections each) take at most half of a pool
+/// of 4 or more; at least one, at most [`MAX_WEBHOOK_SLOTS`].
+fn webhook_slots_for(max_conns: u32) -> usize {
+    (max_conns as usize / 4).clamp(1, MAX_WEBHOOK_SLOTS)
+}
+
+/// Size the webhook slots for a Postgres pool of `pool_max_conns` connections
+/// (`MM_PG_MAX_CONNS`). Called once at startup, before the webhook routes
+/// serve; a later call changes nothing.
+pub fn init_webhook_slots(pool_max_conns: u32) {
+    let slots = webhook_slots_for(pool_max_conns);
+    match WEBHOOK_SLOTS.set(WebhookSlots::new(slots)) {
+        Ok(()) => tracing::info!(
+            webhook_slots = slots,
+            pool_max_connections = pool_max_conns,
+            "Stripe webhook slots sized for the database pool"
+        ),
+        Err(_) => tracing::warn!(
+            webhook_slots = webhook_slots(),
+            pool_max_connections = pool_max_conns,
+            "Stripe webhook slots were already set; keeping them"
+        ),
+    }
+}
+
+/// How many webhook deliveries are processed at once.
+pub fn webhook_slots() -> usize {
+    webhook_slots_state().slots
+}
+
+fn webhook_slots_state() -> &'static WebhookSlots {
+    WEBHOOK_SLOTS.get_or_init(|| WebhookSlots::new(MAX_WEBHOOK_SLOTS))
+}
 
 enum WebhookClaim {
     /// This delivery holds the event's lock (inside the transaction) and runs it.
@@ -2018,8 +2070,9 @@ async fn handle_subscription_deleted(
 ///
 /// With a Stripe client the row is synced from Stripe's current
 /// subscription instead, and the invoice is recorded only while Stripe says
-/// `past_due` or `unpaid`: a failure arriving after the later paid invoice
-/// must not leave a paid row `past_due`.
+/// `past_due` or `unpaid`, and only if it is Stripe's latest invoice: a
+/// failure arriving after the later paid invoice must not leave a paid row
+/// `past_due`, nor replace the later receipt.
 async fn handle_invoice_payment_failed(
     state: &SharedState,
     event: &stripe::Event,
@@ -2052,7 +2105,8 @@ async fn handle_invoice_payment_failed(
             current.status,
             stripe::SubscriptionStatus::PastDue | stripe::SubscriptionStatus::Unpaid
         ) {
-            record_invoice(pool, &stripe_sub_id, account.as_deref(), invoice).await?;
+            record_latest_invoice(pool, &stripe_sub_id, &current, account.as_deref(), invoice)
+                .await?;
         }
         return Ok(());
     }
@@ -2083,7 +2137,8 @@ async fn handle_invoice_payment_failed(
 /// A paid invoice is the receipt (TWITCH-73) and revives a past_due
 /// subscription back to active with its new period end. With a Stripe
 /// client the row is synced from Stripe's current subscription instead,
-/// then the receipt is recorded.
+/// then the receipt is recorded if the invoice is Stripe's latest: a late or
+/// retried older invoice is acknowledged and leaves the newer receipt.
 async fn handle_invoice_paid(
     state: &SharedState,
     event: &stripe::Event,
@@ -2112,7 +2167,8 @@ async fn handle_invoice_paid(
         current_stripe_subscription(state, &stripe_sub_id, account.as_deref()).await?
     {
         sync_subscription_row(state, pool, &current, account.as_deref()).await?;
-        return record_invoice(pool, &stripe_sub_id, account.as_deref(), invoice).await;
+        return record_latest_invoice(pool, &stripe_sub_id, &current, account.as_deref(), invoice)
+            .await;
     }
     let row = sqlx::query_as::<_, SubscriptionChangeRow>(
         "UPDATE mm_subscriptions
@@ -2139,6 +2195,34 @@ async fn handle_invoice_paid(
         record_invoice(pool, &stripe_sub_id, account.as_deref(), invoice).await?;
     }
     Ok(())
+}
+
+/// Record `invoice` as the receipt of subscription `stripe_sub_id` on
+/// `account` if it is the latest invoice of `current` (that subscription as
+/// Stripe answers it now), so a late or retried older invoice never replaces
+/// a newer receipt (the receipt is what a refund is matched against first).
+/// An older invoice is skipped, not an error. A subscription that names no
+/// latest invoice (a Stripe stand-in without the field, such as
+/// mm-fakestripe) records it as before.
+async fn record_latest_invoice(
+    pool: &PgPool,
+    stripe_sub_id: &str,
+    current: &stripe::Subscription,
+    account: Option<&str>,
+    invoice: &stripe::Invoice,
+) -> Result<(), MMError> {
+    if let Some(latest) = &current.latest_invoice
+        && latest.id() != invoice.id
+    {
+        tracing::info!(
+            stripe_subscription_id = stripe_sub_id,
+            invoice_id = %invoice.id,
+            latest_invoice_id = %latest.id(),
+            "Invoice is not the subscription's latest; receipt left as is"
+        );
+        return Ok(());
+    }
+    record_invoice(pool, stripe_sub_id, account, invoice).await
 }
 
 /// Record `invoice` as the newest receipt of the subscription on `account`.
@@ -5030,5 +5114,26 @@ mod tests {
         };
         let value = serde_json::to_value(&resp).unwrap();
         assert_eq!(value["is_mock"].as_bool(), Some(false));
+    }
+
+    /// Each delivery in flight holds two pooled connections (its claim and
+    /// one for the handler), so webhooks get at most a quarter of the pool
+    /// in slots: never fewer than one, never more than the default pool's four.
+    #[test]
+    fn webhook_slots_fit_the_pool() {
+        assert_eq!(
+            webhook_slots_for(20),
+            4,
+            "the default pool keeps four slots"
+        );
+        assert_eq!(webhook_slots_for(100), 4, "a large pool is capped at four");
+        assert_eq!(webhook_slots_for(16), 4);
+        assert_eq!(webhook_slots_for(12), 3);
+        assert_eq!(webhook_slots_for(8), 2);
+        assert_eq!(webhook_slots_for(7), 1);
+        assert_eq!(webhook_slots_for(5), 1, "a small pool gets fewer slots");
+        assert_eq!(webhook_slots_for(4), 1);
+        assert_eq!(webhook_slots_for(1), 1, "at least one slot");
+        assert_eq!(webhook_slots_for(0), 1, "at least one slot");
     }
 }

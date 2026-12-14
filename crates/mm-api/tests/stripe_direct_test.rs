@@ -2144,12 +2144,26 @@ fn invoice_object(sub: &str, invoice: &str) -> Value {
         "amount_paid": 500,
         "currency": "usd",
         "customer": "cus_test",
-        "hosted_invoice_url": "https://invoice.stripe.com/i/test",
+        "hosted_invoice_url": invoice_url(invoice),
         "livemode": false,
         "status": "paid",
         "subscription": sub,
         "created": chrono::Utc::now().timestamp(),
     })
+}
+
+/// The hosted page of `invoice`, distinct per invoice.
+fn invoice_url(invoice: &str) -> String {
+    format!("https://invoice.stripe.com/i/{invoice}")
+}
+
+/// The receipt row `id` recorded: (`last_invoice_id`, `last_invoice_url`).
+async fn receipt(pool: &PgPool, id: Uuid) -> (Option<String>, Option<String>) {
+    sqlx::query_as("SELECT last_invoice_id, last_invoice_url FROM mm_subscriptions WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("subscription receipt")
 }
 
 /// A fully refunded charge that paid `invoice`.
@@ -4073,4 +4087,84 @@ async fn profile_answers_when_the_tax_read_stalls() {
     assert_eq!(body["stripe"]["tax_collection_active"], json!(false));
     assert_eq!(body["stripe"]["mode"], json!("direct"));
     cleanup(&s.pool, &f, &[]).await;
+}
+
+#[tokio::test]
+async fn direct_older_invoice_paid_keeps_the_newer_receipt() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("late_paid");
+    let acct = direct_creator(&s, &f).await;
+    let tier = tier_at(&s.pool, &f, 1, "Gold").await;
+    let sub = new_id("sub");
+    let id = sub_row_on(&s.pool, &f, tier, &sub, Some(&acct)).await;
+    let in_old = new_id("in_old");
+    let in_new = new_id("in_new");
+    // The subscription renewed on the creator's account: the new invoice is
+    // Stripe's latest.
+    stub.put_subscription_in(Some(&acct), &sub, "active", false, period_end(), "price_x");
+    stub.set_latest_invoice(&sub, &in_new);
+
+    let newer = new_id("evt_late_new");
+    let status = send_connect_event(
+        &s,
+        &acct,
+        &newer,
+        "invoice.paid",
+        invoice_object(&sub, &in_new),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        receipt(&s.pool, id).await,
+        (Some(in_new.clone()), Some(invoice_url(&in_new))),
+        "the latest invoice is the receipt"
+    );
+
+    // A retry of the previous period's invoice.paid arrives late.
+    let older = new_id("evt_late_old");
+    let status = send_connect_event(
+        &s,
+        &acct,
+        &older,
+        "invoice.paid",
+        invoice_object(&sub, &in_old),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "an older invoice is acknowledged");
+    assert_eq!(
+        log_rows(&s.pool, &older).await,
+        1,
+        "and recorded as handled"
+    );
+    assert_eq!(
+        receipt(&s.pool, id).await,
+        (Some(in_new.clone()), Some(invoice_url(&in_new))),
+        "the older invoice does not replace the newer receipt"
+    );
+    assert!(
+        sub_requests(&stub, &sub)
+            .iter()
+            .all(|(_, account)| account.as_deref() == Some(acct.as_str())),
+        "Stripe was asked on the creator's account: {:?}",
+        sub_requests(&stub, &sub)
+    );
+
+    // The refund of the newest payment still resolves through the receipt.
+    let refund = new_id("evt_late_refund");
+    let status = send_connect_event(
+        &s,
+        &acct,
+        &refund,
+        "charge.refunded",
+        refunded_charge(&in_new),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(row_state(&s.pool, id).await.0, "cancelled");
+    assert_eq!(stub.subscription_status(&sub), "canceled");
+    cleanup(&s.pool, &f, &[&newer, &older, &refund]).await;
 }

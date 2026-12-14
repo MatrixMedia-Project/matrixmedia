@@ -1827,7 +1827,8 @@ async fn handle_subscription_checkout_completed(
     // The row's tier_id is the NEWEST request's tier, so activation by id
     // takes the tier from this session's own metadata: paying an older
     // checkout for a cheaper tier must not unlock the pricier one asked for
-    // later. A session without a readable tier_id is not activated by id.
+    // later. A session without a readable tier_id is not activated by id, and
+    // one naming another creator's tier keeps the row's tier.
     let metadata_uuid = |key: &str| {
         session
             .metadata
@@ -1875,13 +1876,36 @@ async fn handle_subscription_checkout_completed(
             {
                 return Ok(());
             }
+            // The same goes for the tier the metadata names: it is taken only
+            // when it is the row's creator's. Otherwise the payment still
+            // activates the row, on the tier it already has.
+            let creators_tier: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT 1 FROM mm_subscription_tiers t
+                      JOIN mm_subscriptions s ON s.creator_user_id = t.creator_user_id
+                     WHERE s.id = $1 AND t.id = $2)",
+            )
+            .bind(row_id)
+            .bind(metadata_tier_id)
+            .fetch_one(pool)
+            .await
+            .map_err(|e| MMError::Database(e.to_string()))?;
+            if !creators_tier {
+                tracing::warn!(
+                    event_id,
+                    session_id,
+                    subscription_id = %row_id,
+                    tier_id = ?metadata_tier_id,
+                    "Checkout session names a tier that is not the row's creator's; keeping the row's tier"
+                );
+            }
             result = sqlx::query_as::<_, SubscriptionChangeRow>(
                 "UPDATE mm_subscriptions
                  SET status = 'active',
                      stripe_subscription_id = $1,
                      current_period_end = $2,
                      room_id = COALESCE(room_id, $4),
-                     tier_id = $5,
+                     tier_id = COALESCE($5, tier_id),
                      is_mock = false,
                      updated_at = now()
                  WHERE id = $3 AND status = 'incomplete'
@@ -1892,7 +1916,7 @@ async fn handle_subscription_checkout_completed(
             .bind(period_end)
             .bind(row_id)
             .bind(metadata_room_id.as_deref())
-            .bind(metadata_tier_id)
+            .bind(metadata_tier_id.filter(|_| creators_tier))
             .bind(event_account)
             .fetch_optional(pool)
             .await

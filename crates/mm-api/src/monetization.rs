@@ -2164,7 +2164,8 @@ async fn record_invoice(
 
 /// customer.subscription.updated: keep the local row in lockstep with
 /// Stripe — status, period end, pending-cancellation flag, and tier
-/// (matched by the tier's stripe_price_id; proration is Stripe's side).
+/// (matched through `mm_tier_prices` on the row's account; proration is
+/// Stripe's side).
 /// With a Stripe client the row follows Stripe's current subscription, not
 /// the payload, so a late or replayed event cannot roll it back.
 async fn handle_subscription_updated(

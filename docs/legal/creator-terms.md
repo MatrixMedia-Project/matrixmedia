@@ -31,8 +31,9 @@ by Stripe Connect under Stripe's own terms.
   by Stripe. A failed renewal enters a short grace period; access ends
   when the grace period lapses.
 - Refunds and disputes are handled on the operator's Stripe account. When
-  a payment is refunded or a dispute is opened, access to the related
-  subscription is revoked. MatrixMedia does not reverse the transfer to
+  a payment is fully refunded or a dispute is opened, access to the
+  related subscription is revoked and the subscription stops renewing. A
+  partial refund does not end the subscription. MatrixMedia does not reverse the transfer to
   the creator by itself; whether a refunded or disputed amount is
   recovered from the creator is set by the operator's agreement with the
   creator.

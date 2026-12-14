@@ -28,16 +28,18 @@ not turn Stripe Tax on yet, so no tax is added to the price shown.
 From your account you can see each subscription's price, next renewal
 date and receipts, and you can:
 
-- **Cancel** — stops the subscription and its access immediately. No
-  partial refund is issued for the unused part of the period.
-- **Resume** — after a subscription has ended, start a new subscription
-  on the same tier through a new checkout.
+- **Cancel** — stops renewal; you keep access until the end of the
+  period you paid for. No partial refund is issued. If your last renewal
+  payment failed, cancelling ends the subscription at once.
+- **Resume** — before the period ends, undoes a cancel; after it ends,
+  starts a new subscription on the same tier through a new checkout.
 - **Change tier** — the price difference is prorated by Stripe.
 
 ## Refunds and disputes
 
 Refunds and disputes are handled by the operator through Stripe. When a
-payment is refunded or disputed, access to that subscription ends.
+payment is fully refunded or disputed, access ends and the subscription
+stops renewing.
 Statutory refund and withdrawal rights in your country are not affected
 by these terms.
 

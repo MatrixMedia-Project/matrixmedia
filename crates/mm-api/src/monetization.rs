@@ -538,6 +538,20 @@ pub async fn create_donation(
         }
     }
 
+    // The creator's charge mode (the mode they onboarded with, never the server
+    // setting). A direct creator's tip is a Checkout Session on their own
+    // account; everything else, the sandbox included, is the destination form.
+    let direct_account: Option<String> = if provider == "stripe" {
+        match crate::stripe_accounts::creator_payment_account(pg_pool(&state)?, &stream.host_user_id)
+            .await?
+        {
+            Some(acct) if acct.mode == ChargeMode::Direct => acct.account_id,
+            _ => None,
+        }
+    } else {
+        None
+    };
+
     // Calculate tier and fees.
     let tier_info = tier_for_amount(req.amount_cents);
     let fees = calculate_fees(req.amount_cents, creator.platform_fee_pct);
@@ -629,7 +643,10 @@ pub async fn create_donation(
             req.amount_cents
         };
         let currency_for_provider = if provider == "lightning" { "sats" } else { "usd" };
-        let creator_account = creator.stripe_account_id.clone().unwrap_or_default();
+        let creator_account = direct_account
+            .clone()
+            .or_else(|| creator.stripe_account_id.clone())
+            .unwrap_or_default();
 
         registry
             .create_checkout(
@@ -644,6 +661,12 @@ pub async fn create_donation(
                     cancel_url: return_pages::checkout_cancel_url(base_url, CheckoutKind::Donation, donation_id),
                     metadata,
                     price_id: None,
+                    charge_mode: if direct_account.is_some() {
+                        ChargeMode::Direct
+                    } else {
+                        ChargeMode::Destination
+                    },
+                    automatic_tax: false,
                 },
             )
             .await
@@ -676,6 +699,16 @@ pub async fn create_donation(
         is_mock: mock_user,
     };
     db.create_donation(&donation).await?;
+    if let Some(account) = direct_account.as_deref() {
+        // The account the session lives on: later events for this row are
+        // honoured only from that account.
+        sqlx::query("UPDATE mm_donations SET stripe_account_id = $2 WHERE id = $1")
+            .bind(donation_id)
+            .bind(account)
+            .execute(pg_pool(&state)?)
+            .await
+            .map_err(|e| MMError::Database(e.to_string()))?;
+    }
 
     state.metrics.donations_total.inc();
 
@@ -2197,55 +2230,32 @@ pub async fn create_tier(
         )
         .await?;
 
-    // Try to create a real Stripe Price on the connected account.
-    // Falls back to a synthetic `price_<tier_id>` if the Stripe client is
-    // unavailable or the API call fails (e.g., fakestripe limitations).
-    let stripe_price_id = if let Some(ref stripe_client) = state.stripe_client {
-        let currency = req.currency.as_deref().unwrap_or("usd");
-        let mut create_price = stripe::CreatePrice::new(stripe::Currency::USD);
-        create_price.unit_amount = Some(req.price_cents);
-        create_price.currency = currency.parse().unwrap_or(stripe::Currency::USD);
-        create_price.recurring = Some(stripe::CreatePriceRecurring {
-            interval: stripe::CreatePriceRecurringInterval::Month,
-            ..Default::default()
-        });
-        create_price.product_data = Some(stripe::CreatePriceProductData {
-            name: req.name.clone(),
-            ..Default::default()
-        });
-
-        match stripe::Price::create(stripe_client, create_price).await {
-            Ok(price) => {
-                tracing::info!(
-                    tier_id = %tier.id,
-                    stripe_price_id = %price.id,
-                    "Created real Stripe Price for tier"
-                );
-                price.id.to_string()
-            }
-            Err(e) => {
-                tracing::warn!(
-                    tier_id = %tier.id,
-                    error = %e,
-                    "Failed to create Stripe Price, using synthetic ID"
-                );
-                format!("price_{}", tier.id.simple())
-            }
-        }
-    } else {
-        // No Stripe client (mock provider or monetization via fakestripe only).
-        format!("price_{}", tier.id.simple())
+    // A real Stripe Price on the creator's account in direct mode (the request
+    // fails, and the tier is withdrawn, when Stripe refuses it); in destination
+    // mode on the platform account, falling back to a synthetic `price_<tier_id>`
+    // when the Stripe client is unavailable or the call fails.
+    let direct_account = match pg_pool(&state) {
+        Ok(pool) => match crate::stripe_accounts::creator_payment_account(pool, user_id).await? {
+            Some(acct) if acct.mode == ChargeMode::Direct => acct.account_id,
+            _ => None,
+        },
+        Err(_) => None,
     };
-
-    if let Ok(pool) = pg_pool(&state) {
-        let _ = sqlx::query(
-            "UPDATE mm_subscription_tiers SET stripe_price_id = $1 WHERE id = $2",
-        )
-        .bind(&stripe_price_id)
-        .bind(tier.id)
-        .execute(pool)
-        .await;
-    }
+    let stripe_price_id =
+        match crate::stripe_accounts::ensure_tier_price(&state, &tier, direct_account.as_deref())
+            .await
+        {
+            Ok(id) => id,
+            Err(e) => {
+                if let Ok(pool) = pg_pool(&state) {
+                    let _ = sqlx::query("DELETE FROM mm_subscription_tiers WHERE id = $1")
+                        .bind(tier.id)
+                        .execute(pool)
+                        .await;
+                }
+                return Err(e.into());
+            }
+        };
 
     let result_perks: Vec<String> =
         serde_json::from_value(tier.perks_json.clone()).unwrap_or_default();
@@ -2741,6 +2751,36 @@ pub async fn create_subscription(
     // Calculate platform fee.
     let fees = calculate_fees(tier.price_cents, creator.platform_fee_pct);
 
+    // The creator's charge mode and, in direct mode, the account every Stripe
+    // object of this checkout lives on. The sandbox never touches Stripe.
+    let direct_account: Option<String> = if mock_user {
+        None
+    } else {
+        match crate::stripe_accounts::creator_payment_account(pool, creator_user_id).await? {
+            Some(acct) if acct.mode == ChargeMode::Direct => acct.account_id,
+            _ => None,
+        }
+    };
+    let price_id = if mock_user {
+        tier.stripe_price_id.clone()
+    } else {
+        Some(
+            crate::stripe_accounts::ensure_tier_price_for(
+                &state,
+                tier.id,
+                &tier.name,
+                tier.price_cents,
+                &tier.currency,
+                direct_account.as_deref(),
+            )
+            .await?,
+        )
+    };
+    let automatic_tax = match direct_account.as_deref() {
+        Some(account) => crate::stripe_accounts::creator_tax_active(&state, account).await,
+        None => false,
+    };
+
     let cfg = state.config();
     let base_url = cfg
         .server
@@ -2775,7 +2815,13 @@ pub async fn create_subscription(
                     subscription_id,
                 ),
                 metadata,
-                price_id: tier.stripe_price_id.clone(),
+                price_id,
+                charge_mode: if direct_account.is_some() {
+                    ChargeMode::Direct
+                } else {
+                    ChargeMode::Destination
+                },
+                automatic_tax,
             },
         )
         .await
@@ -2802,6 +2848,7 @@ pub async fn create_subscription(
                  stripe_subscription_id = $3,
                  current_period_end = $4,
                  is_mock = $5,
+                 stripe_account_id = $6,
                  cancelled_at = NULL,
                  cancel_at_period_end = false,
                  last_invoice_id = NULL,
@@ -2815,6 +2862,7 @@ pub async fn create_subscription(
         .bind(&checkout_resp.session_id)
         .bind(period_end)
         .bind(mock_user)
+        .bind(direct_account.as_deref())
         .fetch_optional(pool)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?;
@@ -2825,8 +2873,9 @@ pub async fn create_subscription(
         sqlx::query(
             "INSERT INTO mm_subscriptions
                 (id, subscriber_user_id, creator_user_id, room_id, tier_id, status,
-                 stripe_subscription_id, current_period_end, created_at, is_mock)
-             VALUES ($1, $2, $3, $4, $5, 'incomplete', $6, $7, now(), $8)",
+                 stripe_subscription_id, current_period_end, created_at, is_mock,
+                 stripe_account_id)
+             VALUES ($1, $2, $3, $4, $5, 'incomplete', $6, $7, now(), $8, $9)",
         )
         .bind(subscription_id)
         .bind(user_id)
@@ -2837,6 +2886,7 @@ pub async fn create_subscription(
         .bind(period_end)
         // V047: tagged at WRITE time; mock rows must never reach real disbursement.
         .bind(mock_user)
+        .bind(direct_account.as_deref())
         .execute(pool)
         .await
         // Two first subscribes racing past the lookup: the loser hits the

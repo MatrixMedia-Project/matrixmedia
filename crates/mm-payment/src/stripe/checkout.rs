@@ -1,16 +1,57 @@
 //! Stripe Checkout Sessions -- for donation payments and subscriptions.
 
-use crate::provider::{CheckoutMode, CheckoutRequest, CheckoutResponse, PaymentError};
+use crate::provider::{ChargeMode, CheckoutMode, CheckoutRequest, CheckoutResponse, PaymentError};
 
 /// Create a Stripe Checkout Session.
 ///
 /// For donations: mode = "payment" with transfer_data to creator's connected account.
 /// For subscriptions: mode = "subscription", also a destination charge: transfer_data
 /// to the creator's connected account, minus application_fee_percent.
+///
+/// In `ChargeMode::Direct` the session is created ON the creator's account:
+/// `client` must already carry the `Stripe-Account` header (see
+/// [`direct_client`]), and the request has no `transfer_data`.
 pub async fn create_checkout_session(
     client: &stripe::Client,
     req: CheckoutRequest,
 ) -> Result<CheckoutResponse, PaymentError> {
+    let params = build_params(&req)?;
+
+    // Create the session
+    let session = stripe::CheckoutSession::create(client, params)
+        .await
+        .map_err(|e| {
+            PaymentError::PaymentFailed(format!("Stripe checkout creation failed: {e}"))
+        })?;
+
+    let checkout_url = session
+        .url
+        .ok_or_else(|| PaymentError::Internal("Stripe returned no checkout URL".to_string()))?;
+
+    Ok(CheckoutResponse {
+        session_id: session.id.as_str().to_string(),
+        checkout_url,
+    })
+}
+
+/// The client for a direct charge: `platform` with the creator's account in
+/// the `Stripe-Account` header, so the session lives on that account.
+pub fn direct_client(
+    platform: &stripe::Client,
+    req: &CheckoutRequest,
+) -> Result<stripe::Client, PaymentError> {
+    let account: stripe::AccountId = req.creator_account_id.parse().map_err(|_| {
+        PaymentError::InvalidRequest(format!(
+            "Not a Stripe account id: {}",
+            req.creator_account_id
+        ))
+    })?;
+    Ok(platform.clone().with_stripe_account(account))
+}
+
+/// The Checkout Session request for `req`.
+fn build_params(req: &CheckoutRequest) -> Result<stripe::CreateCheckoutSession<'_>, PaymentError> {
+    let direct = req.charge_mode == ChargeMode::Direct;
     let currency: stripe::Currency = req.currency.parse().map_err(|_| {
         PaymentError::InvalidRequest(format!("Unsupported currency: {}", req.currency))
     })?;
@@ -57,13 +98,17 @@ pub async fn create_checkout_session(
             };
             params.line_items = Some(vec![line_item]);
 
-            // Set transfer_data and application_fee for Connect payouts.
-            // A zero fee is sent as no fee at all.
+            // Destination: transfer_data and application_fee for Connect payouts.
+            // Direct: the session already lives on the creator's account, so
+            // there is no transfer; only an optional fee. A zero fee is sent
+            // as no fee at all.
             params.payment_intent_data = Some(stripe::CreateCheckoutSessionPaymentIntentData {
                 application_fee_amount: req.platform_fee_cents.filter(|&cents| cents > 0),
-                transfer_data: Some(stripe::CreateCheckoutSessionPaymentIntentDataTransferData {
-                    destination: req.creator_account_id.clone(),
-                    amount: None,
+                transfer_data: (!direct).then(|| {
+                    stripe::CreateCheckoutSessionPaymentIntentDataTransferData {
+                        destination: req.creator_account_id.clone(),
+                        amount: None,
+                    }
                 }),
                 capture_method: None,
                 description: None,
@@ -95,30 +140,24 @@ pub async fn create_checkout_session(
             };
             params.line_items = Some(vec![line_item]);
 
-            params.subscription_data = Some(subscription_data(&req));
+            params.subscription_data = Some(subscription_data(req));
+            // Tips never carry tax; subscriptions only when the caller found
+            // the creator's tax settings active.
+            if req.automatic_tax {
+                params.automatic_tax = Some(stripe::CreateCheckoutSessionAutomaticTax {
+                    enabled: true,
+                    liability: None,
+                });
+            }
         }
     }
 
-    // Create the session
-    let session = stripe::CheckoutSession::create(client, params)
-        .await
-        .map_err(|e| {
-            PaymentError::PaymentFailed(format!("Stripe checkout creation failed: {e}"))
-        })?;
-
-    let checkout_url = session
-        .url
-        .ok_or_else(|| PaymentError::Internal("Stripe returned no checkout URL".to_string()))?;
-
-    Ok(CheckoutResponse {
-        session_id: session.id.as_str().to_string(),
-        checkout_url,
-    })
+    Ok(params)
 }
 
 /// `subscription_data` for a subscription Checkout Session.
 ///
-/// The tier's Price lives on the platform account, so this is a destination
+/// In destination mode the tier's Price lives on the platform account, so this is a destination
 /// charge: each invoice's funds transfer to the creator's connected account
 /// and the platform keeps `application_fee_percent`. Stripe accepts that fee
 /// only alongside `transfer_data[destination]` (or a `Stripe-Account`
@@ -147,9 +186,11 @@ fn subscription_data(req: &CheckoutRequest) -> stripe::CreateCheckoutSessionSubs
         metadata: Some(req.metadata.clone()),
         on_behalf_of: None,
         proration_behavior: None,
-        transfer_data: Some(stripe::CreateCheckoutSessionSubscriptionDataTransferData {
-            destination: req.creator_account_id.clone(),
-            amount_percent: None,
+        transfer_data: (req.charge_mode != ChargeMode::Direct).then(|| {
+            stripe::CreateCheckoutSessionSubscriptionDataTransferData {
+                destination: req.creator_account_id.clone(),
+                amount_percent: None,
+            }
         }),
         trial_end: None,
         trial_period_days: None,
@@ -175,7 +216,81 @@ mod tests {
             cancel_url: "https://mm.example/subscriptions/s/cancel".to_string(),
             metadata: HashMap::new(),
             price_id: Some("price_1TierTest".to_string()),
+            charge_mode: ChargeMode::Destination,
+            automatic_tax: false,
         }
+    }
+
+    fn tip_request(mode: ChargeMode, fee: Option<i64>) -> CheckoutRequest {
+        CheckoutRequest {
+            mode: CheckoutMode::Payment,
+            amount_cents: Some(500),
+            platform_fee_cents: fee,
+            price_id: None,
+            charge_mode: mode,
+            ..subscription_request()
+        }
+    }
+
+    fn form_json(req: &CheckoutRequest) -> serde_json::Value {
+        serde_json::to_value(build_params(req).expect("params")).expect("json")
+    }
+
+    #[test]
+    fn direct_tip_has_no_transfer_data_and_no_zero_fee() {
+        let v = form_json(&tip_request(ChargeMode::Direct, Some(0)));
+        let pid = v.get("payment_intent_data");
+        assert!(
+            pid.is_none_or(
+                |d| d.get("transfer_data").is_none() && d.get("application_fee_amount").is_none()
+            ),
+            "{v}"
+        );
+        assert!(v.get("automatic_tax").is_none(), "{v}");
+    }
+
+    #[test]
+    fn direct_tip_keeps_positive_fee() {
+        let v = form_json(&tip_request(ChargeMode::Direct, Some(50)));
+        assert_eq!(v["payment_intent_data"]["application_fee_amount"], 50);
+        assert!(v["payment_intent_data"].get("transfer_data").is_none());
+    }
+
+    #[test]
+    fn destination_form_unchanged() {
+        let v = form_json(&tip_request(ChargeMode::Destination, Some(0)));
+        assert_eq!(
+            v["payment_intent_data"]["transfer_data"]["destination"],
+            "acct_1CreatorTest"
+        );
+        assert!(
+            v["payment_intent_data"]
+                .get("application_fee_amount")
+                .is_none()
+        );
+        let v = form_json(&subscription_request());
+        assert_eq!(
+            v["subscription_data"]["transfer_data"]["destination"],
+            "acct_1CreatorTest"
+        );
+        assert!(v.get("automatic_tax").is_none());
+    }
+
+    #[test]
+    fn direct_subscription_has_no_transfer_and_tax_only_when_asked() {
+        let mut req = subscription_request();
+        req.charge_mode = ChargeMode::Direct;
+        let v = form_json(&req);
+        assert!(v["subscription_data"].get("transfer_data").is_none(), "{v}");
+        assert_eq!(v["subscription_data"]["application_fee_percent"], 9.22);
+        assert!(v.get("automatic_tax").is_none());
+        req.automatic_tax = true;
+        let v = form_json(&req);
+        assert_eq!(v["automatic_tax"]["enabled"], true);
+        // Tips never carry tax even when asked.
+        let mut tip = tip_request(ChargeMode::Direct, Some(0));
+        tip.automatic_tax = true;
+        assert!(form_json(&tip).get("automatic_tax").is_none());
     }
 
     /// The tier's Price lives on the platform account, so the subscription

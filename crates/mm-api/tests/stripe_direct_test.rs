@@ -1372,6 +1372,45 @@ async fn tax_only_for_subscriptions_when_active() {
     cleanup(&s.pool, &f, &[]).await;
 }
 
+#[tokio::test]
+async fn subscribe_answers_without_tax_when_the_tax_read_stalls() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("dtaxslow");
+    let acct = direct_creator(&s, &f).await;
+    let tier = tier_at(&s.pool, &f, 1, "Gold").await;
+    // The price is already there, so the tax read is the next Stripe call.
+    put_tier_price(&s.pool, tier, Some(&acct), &new_id("price_real")).await;
+    stub.set_tax_settings(Some(&acct), "active", Some("exclusive"));
+    stub.delay_next(8_000);
+
+    let started = std::time::Instant::now();
+    let (status, body) = post_as(
+        &s,
+        &f.subscriber,
+        "/subscriptions",
+        json!({ "tier_id": tier, "room_id": f.room }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(6),
+        "subscribe waited {:?} for Stripe",
+        started.elapsed()
+    );
+    let sessions = session_posts(&stub);
+    assert_eq!(sessions.len(), 1);
+    assert!(
+        !sessions[0].1.contains("automatic_tax"),
+        "{}",
+        sessions[0].1
+    );
+    cleanup(&s.pool, &f, &[]).await;
+}
+
 // ---------------------------------------------------------------------------
 // Subscription lifecycle on the row's own account
 // ---------------------------------------------------------------------------
@@ -1848,8 +1887,8 @@ async fn sync_maps_a_replaced_synthetic_price_to_its_tier() {
     let t1 = tier_at(&s.pool, &f, 1, "Gold").await;
     let t2 = tier_at(&s.pool, &f, 2, "Platinum").await;
     // Both tiers' placeholders were since replaced by real platform prices.
-    put_tier_price(&s.pool, t1, None, &new_id("price")).await;
-    put_tier_price(&s.pool, t2, None, &new_id("price")).await;
+    put_tier_price(&s.pool, t1, None, &new_id("price_real")).await;
+    put_tier_price(&s.pool, t2, None, &new_id("price_real")).await;
     let other = fixture("dsynth_other");
     destination_creator(&s, &other).await;
     let foreign = tier_at(&s.pool, &other, 3, "Elsewhere").await;
@@ -1903,7 +1942,7 @@ async fn reconcile_accepts_the_replaced_synthetic_price_of_the_row_tier() {
     let f = fixture("dsynthrec");
     destination_creator(&s, &f).await;
     let t1 = tier_at(&s.pool, &f, 1, "Gold").await;
-    put_tier_price(&s.pool, t1, None, &new_id("price")).await;
+    put_tier_price(&s.pool, t1, None, &new_id("price_real")).await;
     let end = period_end();
     let sub = new_id("sub");
     let id = sub_row_on(&s.pool, &f, t1, &sub, None).await;

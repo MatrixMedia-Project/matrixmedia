@@ -970,14 +970,31 @@ async fn admin_list_creators(
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
 
+    let modes: std::collections::HashMap<String, Option<String>> =
+        sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT user_id, stripe_connect_mode FROM mm_creator_profiles",
+        )
+        .fetch_all(pool)
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?
+        .into_iter()
+        .collect();
+
     let creators: Vec<Value> = rows
         .iter()
         .map(|c| {
+            // A connected account with no stored mode predates direct charges.
+            let stripe_connect_mode = match (&c.stripe_account_id, modes.get(&c.user_id)) {
+                (None, _) => None,
+                (Some(_), Some(Some(m))) => Some(m.clone()),
+                (Some(_), _) => Some("destination".to_string()),
+            };
             json!({
                 "id": c.id,
                 "user_id": c.user_id,
                 "display_name": c.display_name,
                 "stripe_account_id": c.stripe_account_id,
+                "stripe_connect_mode": stripe_connect_mode,
                 "onboarding_complete": c.onboarding_complete,
                 "platform_fee_pct": c.platform_fee_pct,
                 "created_at": c.created_at.to_rfc3339(),

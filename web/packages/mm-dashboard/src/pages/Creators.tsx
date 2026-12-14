@@ -99,6 +99,7 @@ export function Creators() {
               <span style={{ color: 'var(--mm-color-text-secondary)' }}>Not connected</span>
             )}
           </td>
+          <td>{creator.stripe_connect_mode ?? '—'}</td>
           {/* The API sends the fee as a fraction (0.1 = 10%). */}
           <td>{Number((creator.platform_fee_pct * 100).toFixed(2))}%</td>
           <td>{formatTimestamp(creator.created_at)}</td>
@@ -107,7 +108,7 @@ export function Creators() {
     [creators, sandboxIds],
   );
 
-  const COLS = 6;
+  const COLS = 7;
 
   return (
     <div>
@@ -138,7 +139,7 @@ export function Creators() {
             <thead>
               <tr>
                 <th>User ID</th><th>Display Name</th><th>Onboarding</th>
-                <th>Stripe Account</th><th>Platform Fee</th><th>Joined</th>
+                <th>Stripe Account</th><th>Payments mode</th><th>Platform Fee</th><th>Joined</th>
               </tr>
             </thead>
             <tbody>
@@ -168,7 +169,7 @@ export function Creators() {
         </div>
       ) : (
         <DataTable
-          columns={['User ID', 'Display Name', 'Onboarding', 'Stripe Account', 'Platform Fee', 'Joined']}
+          columns={['User ID', 'Display Name', 'Onboarding', 'Stripe Account', 'Payments mode', 'Platform Fee', 'Joined']}
           emptyTitle="No creators"
         >
           {tableRows}

@@ -231,6 +231,28 @@ pub struct CreatorProfileResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lightning_address: Option<String>,
     pub created_at: String,
+    /// The creator's Stripe connection (GET only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stripe: Option<CreatorStripeStatus>,
+    /// The mode a creator who connects now would get (GET only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_mode: Option<&'static str>,
+}
+
+/// What Creator Studio shows about a creator's Stripe connection.
+#[derive(Debug, Serialize)]
+pub struct CreatorStripeStatus {
+    /// An account is stored and has not been deauthorized.
+    pub connected: bool,
+    /// `"direct"` or `"destination"` while connected, else `null`.
+    pub mode: Option<&'static str>,
+    pub charges_enabled: bool,
+    /// Stripe Tax is ready on a direct creator's account.
+    pub tax_collection_active: bool,
+    /// A replacement account is being connected.
+    pub reconnect_pending: bool,
+    /// The creator revoked access at Stripe.
+    pub disconnected: bool,
 }
 
 impl CreatorProfileResponse {
@@ -243,6 +265,8 @@ impl CreatorProfileResponse {
             platform_fee_pct: profile.platform_fee_pct,
             lightning_address: profile.lightning_address,
             created_at: profile.created_at.to_rfc3339(),
+            stripe: None,
+            server_mode: None,
         }
     }
 }
@@ -260,7 +284,28 @@ pub async fn get_creator_profile(
         .await?
         .ok_or_else(|| MMError::api(ErrorCode::NotFound, "Creator profile not found"))?;
 
-    Ok(Json(CreatorProfileResponse::from_db(profile)))
+    let mut resp = CreatorProfileResponse::from_db(profile);
+    let pool = pg_pool(&state)?;
+    if let Some(account) =
+        stripe_accounts::creator_payment_account(pool, auth.user_id.0.as_str()).await?
+    {
+        let connected = account.account_id.is_some() && !account.deauthorized;
+        let direct = connected && account.mode == ChargeMode::Direct;
+        let tax_collection_active = match (&account.account_id, direct) {
+            (Some(id), true) => stripe_accounts::creator_tax_active(&state, id).await,
+            _ => false,
+        };
+        resp.stripe = Some(CreatorStripeStatus {
+            connected,
+            mode: connected.then(|| account.mode.as_str()),
+            charges_enabled: account.onboarding_complete,
+            tax_collection_active,
+            reconnect_pending: account.pending_account_id.is_some(),
+            disconnected: account.deauthorized,
+        });
+    }
+    resp.server_mode = Some(stripe_accounts::server_charge_mode(&state).as_str());
+    Ok(Json(resp))
 }
 
 // ---------------------------------------------------------------------------
@@ -4747,6 +4792,8 @@ mod tests {
             platform_fee_pct: 0.10,
             lightning_address: None,
             created_at: "2026-04-26T00:00:00Z".to_owned(),
+            stripe: None,
+            server_mode: None,
         })
         .unwrap();
         assert!(value.get("lightning_address").is_none());
@@ -4762,6 +4809,8 @@ mod tests {
             platform_fee_pct: 0.10,
             lightning_address: Some("alice@phoenix.acinq.co".to_owned()),
             created_at: "2026-04-26T00:00:00Z".to_owned(),
+            stripe: None,
+            server_mode: None,
         })
         .unwrap();
         assert_eq!(

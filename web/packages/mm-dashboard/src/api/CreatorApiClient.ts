@@ -68,6 +68,32 @@ export interface CreatorProfile {
   /** LUD-16 Lightning Address (e.g. "alice@phoenix.acinq.co"). Absent when unset. */
   lightning_address?: string;
   created_at: string;
+  /** Present on GET /creator/profile only. */
+  stripe?: CreatorStripeStatus;
+  /** The mode a creator who connects now would get. GET only. */
+  server_mode?: ChargeMode;
+}
+
+export type ChargeMode = 'direct' | 'destination';
+
+export interface CreatorStripeStatus {
+  connected: boolean;
+  mode: ChargeMode | null;
+  charges_enabled: boolean;
+  tax_collection_active: boolean;
+  reconnect_pending: boolean;
+  disconnected: boolean;
+}
+
+/**
+ * Start (or restart) Stripe onboarding. `reconnect` asks for a new account
+ * that replaces the current one once Stripe enables charges on it.
+ */
+export function connectStripe(reconnect: boolean): Promise<{ onboarding_url: string }> {
+  return clientRequest<{ onboarding_url: string }>('/creator/onboard', {
+    method: 'POST',
+    body: JSON.stringify({ reconnect }),
+  });
 }
 
 export function getCreatorProfile(): Promise<CreatorProfile> {

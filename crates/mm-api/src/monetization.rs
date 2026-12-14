@@ -1444,6 +1444,10 @@ fn client_for_account(
 struct OwnedRow {
     id: Uuid,
     stripe_account_id: Option<String>,
+    /// A subscription whose creator disconnected the account it lives on
+    /// (`disconnect_notice_sent_at`); read by [`subscription_row`] only.
+    #[sqlx(default)]
+    disconnected: bool,
 }
 
 /// The account binding. A webhook changes a subscription or donation row, or
@@ -1484,7 +1488,8 @@ fn warn_not_owner(event_id: &str, event_account: Option<&str>, row_id: &dyn std:
 /// The subscription row carrying `stripe_sub_id`, whatever its status.
 async fn subscription_row(pool: &PgPool, stripe_sub_id: &str) -> Result<Option<OwnedRow>, MMError> {
     sqlx::query_as::<_, OwnedRow>(
-        "SELECT id, stripe_account_id FROM mm_subscriptions WHERE stripe_subscription_id = $1",
+        "SELECT id, stripe_account_id, disconnect_notice_sent_at IS NOT NULL AS disconnected
+           FROM mm_subscriptions WHERE stripe_subscription_id = $1",
     )
     .bind(stripe_sub_id)
     .fetch_optional(pool)
@@ -1511,6 +1516,21 @@ async fn bound_subscription(
             row.stripe_account_id.as_deref(),
         )
     }))
+}
+
+/// Whether `row` is a subscription whose creator disconnected the account it
+/// lives on. Such a row stays as the disconnect left it, ending at its period
+/// end: an update, renewal or failed payment from that account changes
+/// nothing and leads to no Stripe call about it. Logged when so.
+fn left_disconnected(event_id: &str, row: &OwnedRow) -> bool {
+    if row.disconnected {
+        tracing::info!(
+            event_id = %event_id,
+            subscription_id = %row.id,
+            "Subscription's creator disconnected their payments; the event changes nothing"
+        );
+    }
+    row.disconnected
 }
 
 /// Stripe's current state of `stripe_sub_id` on `account` (the row's
@@ -1991,6 +2011,9 @@ async fn handle_invoice_payment_failed(
     else {
         return Ok(());
     };
+    if left_disconnected(event.id.as_str(), &bound) {
+        return Ok(());
+    }
     let account = bound.stripe_account_id;
     if let Some(current) =
         current_stripe_subscription(state, &stripe_sub_id, account.as_deref()).await?
@@ -2052,6 +2075,9 @@ async fn handle_invoice_paid(
     else {
         return Ok(());
     };
+    if left_disconnected(event.id.as_str(), &bound) {
+        return Ok(());
+    }
     let account = bound.stripe_account_id;
     if let Some(current) =
         current_stripe_subscription(state, &stripe_sub_id, account.as_deref()).await?
@@ -2131,6 +2157,9 @@ async fn handle_subscription_updated(
     else {
         return Ok(());
     };
+    if left_disconnected(event.id.as_str(), &bound) {
+        return Ok(());
+    }
     let account = bound.stripe_account_id;
     match current_stripe_subscription(state, sub.id.as_str(), account.as_deref()).await? {
         Some(current) => sync_subscription_row(state, pool, &current, account.as_deref()).await,
@@ -2299,6 +2328,7 @@ async fn handle_charge_revoked(
         tracing::warn!(kind, "charge event without a resolvable subscription; nothing revoked");
         return Ok(());
     };
+    let mut disconnected = false;
     let account = match subscription_row(pool, &stripe_sub_id).await? {
         Some(row) => {
             if !event_owns_row(
@@ -2309,6 +2339,7 @@ async fn handle_charge_revoked(
             ) {
                 return Ok(());
             }
+            disconnected = row.disconnected;
             row.stripe_account_id
         }
         // No row carries the subscription (its row has since been reused for a
@@ -2345,7 +2376,11 @@ async fn handle_charge_revoked(
     }
     // Keyed on the resolved row, not on the UPDATE returning it: the
     // redelivery after a failed cancel finds the row already cancelled and
-    // still cancels at Stripe. The cancel runs on the row's own account.
+    // still cancels at Stripe. The cancel runs on the row's own account,
+    // unless its creator disconnected that account from us.
+    if disconnected {
+        return Ok(());
+    }
     cancel_at_stripe_now(state, &stripe_sub_id, account.as_deref()).await
 }
 
@@ -2529,12 +2564,15 @@ pub(crate) async fn handle_account_updated(
 ///   loses that pending account; their current one keeps working.
 /// * Each live subscription (`active` or `past_due`) on the account whose
 ///   subscriber was not told yet gets the disconnect notice from the bot, and
-///   only then is marked (`disconnect_notice_sent_at`), one row at a time, so
-///   a redelivered or repeated event never sends a notice twice. Stripe keeps
-///   billing these subscriptions on the creator's account and MatrixMedia can
-///   no longer cancel them; access ends at `current_period_end`, because no
-///   renewal event will reach us. A row from before a reconnect, on an
-///   account that is no longer the creator's, is told the same.
+///   only then is marked (`disconnect_notice_sent_at`) and set to end at its
+///   period end (`cancel_at_period_end`), one row at a time, so a redelivered
+///   or repeated event never sends a notice twice. Stripe keeps billing these
+///   subscriptions on the creator's account and MatrixMedia can no longer
+///   cancel them; access ends at `current_period_end`. A row already ending
+///   at its period end gets no notice (its billing stops anyway) and is only
+///   marked. A row from before a reconnect, on an account that is no longer
+///   the creator's, is handled the same. A marked row makes no Stripe call
+///   again, and no event changes it except one that ends it.
 /// * A notice the bot could not send leaves its row unmarked and fails the
 ///   event with an error Stripe retries, after every other notice was tried.
 ///   With no bot configured the rows are marked without a notice (WARN).
@@ -2685,8 +2723,9 @@ async fn notify_disconnected_subscribers(
             .begin()
             .await
             .map_err(|e| MMError::Database(e.to_string()))?;
-        let due: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM mm_subscriptions
+        // `Some(cancel_at_period_end)` while the row is still to settle.
+        let due: Option<bool> = sqlx::query_scalar(
+            "SELECT cancel_at_period_end FROM mm_subscriptions
               WHERE id = $1 AND disconnect_notice_sent_at IS NULL
                 FOR UPDATE SKIP LOCKED",
         )
@@ -2694,7 +2733,7 @@ async fn notify_disconnected_subscribers(
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?;
-        if due.is_none() {
+        let Some(already_ending) = due else {
             // Told already, or locked right now by another writer: a sibling
             // delivery sending it, but just as well a sync or a cancel of the
             // row. A row still unmarked is left for the retry, never dropped.
@@ -2714,8 +2753,10 @@ async fn notify_disconnected_subscribers(
                 held += 1;
             }
             continue;
-        }
-        if let Some(notifier) = notifier {
+        };
+        // A subscriber who already cancelled is billed no more, so the
+        // notice ("Stripe keeps billing you") would be wrong for them.
+        if !already_ending && let Some(notifier) = notifier {
             let text = crate::account_notices::disconnect_notice(
                 row.display_name.as_deref(),
                 &row.creator_user_id,
@@ -2731,15 +2772,26 @@ async fn notify_disconnected_subscribers(
                 continue;
             }
         }
-        sqlx::query("UPDATE mm_subscriptions SET disconnect_notice_sent_at = now() WHERE id = $1")
-            .bind(row.id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| MMError::Database(e.to_string()))?;
+        // Access ends at the period end, as the notice says; the row then
+        // ends like any other pending cancel.
+        sqlx::query(
+            "UPDATE mm_subscriptions
+                SET disconnect_notice_sent_at = now(), cancel_at_period_end = true,
+                    updated_at = now()
+              WHERE id = $1",
+        )
+        .bind(row.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?;
         tx.commit()
             .await
             .map_err(|e| MMError::Database(e.to_string()))?;
-        tracing::info!(subscription_id = %row.id, "Disconnect notice sent");
+        if already_ending {
+            tracing::info!(subscription_id = %row.id, "Disconnected subscription was already cancelling; no notice");
+        } else {
+            tracing::info!(subscription_id = %row.id, "Disconnect notice sent");
+        }
     }
     let left = failed + held + not_started;
     if left > 0 {
@@ -3551,6 +3603,7 @@ pub async fn create_subscription(
                  stripe_account_id = $6,
                  cancelled_at = NULL,
                  cancel_at_period_end = false,
+                 disconnect_notice_sent_at = NULL,
                  last_invoice_id = NULL,
                  last_invoice_url = NULL,
                  updated_at = now()
@@ -3639,6 +3692,9 @@ pub async fn create_subscription(
 ///   runs: already ended is 204 (its end time kept); otherwise 400, try
 ///   again.
 /// - `cancelled` or `expired`: 400, it has already ended.
+/// - A subscription whose creator disconnected its Stripe account makes no
+///   Stripe call: `active` is already ending at its period end (204, nothing
+///   changes), and `past_due` ends now, here only.
 ///
 /// If Stripe refuses the call or cannot be reached, the answer is 402
 /// `MM_PAYMENT_FAILED` and nothing changes locally.
@@ -3655,10 +3711,12 @@ pub async fn cancel_subscription(
     match sub.status.as_str() {
         "active" if sub.cancel_at_period_end => {}
         "active" => {
-            if let (Some(stripe_id), Some(client)) = (
-                &sub.stripe_subscription_id,
-                client_for_account(&state, sub.stripe_account_id.as_deref())?,
-            ) && stripe_id.starts_with("sub_")
+            if !sub.disconnected
+                && let (Some(stripe_id), Some(client)) = (
+                    &sub.stripe_subscription_id,
+                    client_for_account(&state, sub.stripe_account_id.as_deref())?,
+                )
+                && stripe_id.starts_with("sub_")
             {
                 let client = &client;
                 let sid: stripe::SubscriptionId = stripe_id.parse().map_err(|_| {
@@ -3704,6 +3762,7 @@ pub async fn cancel_subscription(
             // A past_due row's stored period end may be stale while Stripe
             // still retries the open invoice, so it ends now, at Stripe too.
             if sub.status == "past_due"
+                && !sub.disconnected
                 && let Some(stripe_id) = &sub.stripe_subscription_id
             {
                 cancel_at_stripe_now(&state, stripe_id, sub.stripe_account_id.as_deref())
@@ -3777,6 +3836,9 @@ struct OwnedSubRow {
     stripe_subscription_id: Option<String>,
     /// The Stripe account the subscription lives on; `None` is the platform.
     stripe_account_id: Option<String>,
+    /// Its creator disconnected that account (`disconnect_notice_sent_at`):
+    /// no Stripe call is made about the subscription any more.
+    disconnected: bool,
 }
 
 /// The caller's subscription: 404 when there is none, 403 when it is someone
@@ -3792,7 +3854,8 @@ async fn load_owned_sub(
     let read = || async {
         sqlx::query_as::<_, OwnedSubRow>(
             "SELECT subscriber_user_id, creator_user_id, room_id, tier_id, status,
-                    cancel_at_period_end, stripe_subscription_id, stripe_account_id
+                    cancel_at_period_end, stripe_subscription_id, stripe_account_id,
+                    disconnect_notice_sent_at IS NOT NULL AS disconnected
              FROM mm_subscriptions WHERE id = $1",
         )
         .bind(subscription_id)
@@ -3832,6 +3895,13 @@ pub async fn resume_subscription(
     let sub = load_owned_sub(&state, pool, subscription_id, user_id).await?;
 
     if matches!(sub.status.as_str(), "active" | "past_due") {
+        if sub.disconnected {
+            return Err(MMError::api(
+                ErrorCode::InvalidRequest,
+                "This creator's payments are disconnected; the subscription can't be resumed",
+            )
+            .into());
+        }
         if !sub.cancel_at_period_end {
             return Err(MMError::api(
                 ErrorCode::InvalidRequest,
@@ -3920,6 +3990,13 @@ pub async fn change_subscription_tier(
         return Err(MMError::api(
             ErrorCode::InvalidRequest,
             "only an active subscription can change tier",
+        )
+        .into());
+    }
+    if sub.disconnected {
+        return Err(MMError::api(
+            ErrorCode::InvalidRequest,
+            "This creator's payments are disconnected; the subscription can't change tier",
         )
         .into());
     }

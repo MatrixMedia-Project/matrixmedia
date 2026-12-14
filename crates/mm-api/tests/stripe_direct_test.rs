@@ -3112,6 +3112,295 @@ async fn late_account_updated_does_not_undo_a_disconnect() {
     cleanup(&s.pool, &f, &[&deauth, &late]).await;
 }
 
+// ---- A disconnected creator's subscriptions --------------------------------
+
+/// Deliver `account.application.deauthorized` for `acct` to the Connect endpoint.
+async fn deauthorize(s: &Server, acct: &str) -> String {
+    let event = new_id("evt_deauth");
+    assert_eq!(
+        send_connect_event(
+            s,
+            acct,
+            &event,
+            "account.application.deauthorized",
+            application_object(),
+        )
+        .await,
+        StatusCode::OK
+    );
+    event
+}
+
+/// The (method, path) of every stub request so far.
+fn stub_calls(stub: &StubStripeApi) -> Vec<(String, String)> {
+    stub.requests()
+        .into_iter()
+        .map(|(m, p, _)| (m, p))
+        .collect()
+}
+
+#[tokio::test]
+async fn disconnected_subscription_ends_at_period_end_and_the_subscriber_can_return() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let notifier = Arc::new(RecordingNotifier::default());
+    let Some(s) = start_with(Some(&stub), Some(SubscriberNotifier::new(notifier.clone()))).await
+    else {
+        return;
+    };
+    let f = fixture("dcend");
+    let acct = direct_creator(&s, &f).await;
+    let t1 = tier_at(&s.pool, &f, 1, "Gold").await;
+    let t2 = tier_at(&s.pool, &f, 2, "Platinum").await;
+    put_tier_price(&s.pool, t1, Some(&acct), "price_dc_gold").await;
+    let sub = new_id("sub");
+    let id = sub_row_on(&s.pool, &f, t1, &sub, Some(&acct)).await;
+    // Stripe still answers for it, so any call that slipped through would succeed.
+    stub.put_subscription_in(
+        Some(&acct),
+        &sub,
+        "active",
+        false,
+        period_end(),
+        "price_dc_gold",
+    );
+
+    let mut events = vec![deauthorize(&s, &acct).await];
+    assert_eq!(
+        notifier.sent.lock().unwrap().len(),
+        1,
+        "the subscriber is told"
+    );
+    assert!(notice_sent(&s.pool, id).await);
+    let (status, _, pending_cancel, _) = row_state(&s.pool, id).await;
+    assert_eq!(status, "active", "access runs to the period end");
+    assert!(pending_cancel, "the row ends at its period end");
+
+    // No Stripe call about it from here on: the account is gone for us.
+    let before = stub_calls(&stub);
+    assert_eq!(
+        cancel_sub(&s, &f.subscriber, id).await,
+        StatusCode::NO_CONTENT
+    );
+    let (status, body) = post_as(
+        &s,
+        &f.subscriber,
+        &format!("/subscriptions/{id}/resume"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "MM_INVALID_REQUEST", "{body}");
+    assert_eq!(
+        body["message"],
+        "This creator's payments are disconnected; the subscription can't be resumed"
+    );
+    let (status, body) = change_tier(&s, &f.subscriber, id, t2).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "MM_INVALID_REQUEST", "{body}");
+    assert_eq!(
+        body["message"],
+        "This creator's payments are disconnected; the subscription can't change tier"
+    );
+    // A late update or renewal from the account changes nothing either.
+    let updated = new_id("evt_dc_upd");
+    assert_eq!(
+        send_connect_event(
+            &s,
+            &acct,
+            &updated,
+            "customer.subscription.updated",
+            subscription_object(&sub, "active", false),
+        )
+        .await,
+        StatusCode::OK
+    );
+    let paid = new_id("evt_dc_paid");
+    assert_eq!(
+        send_connect_event(
+            &s,
+            &acct,
+            &paid,
+            "invoice.paid",
+            invoice_object(&sub, &new_id("in"))
+        )
+        .await,
+        StatusCode::OK
+    );
+    events.extend([updated, paid]);
+    let (status, _, pending_cancel, invoice) = row_state(&s.pool, id).await;
+    assert_eq!(status, "active");
+    assert!(pending_cancel, "still ending at the period end");
+    assert_eq!(invoice, None);
+    assert_eq!(stub_calls(&stub), before, "no Stripe call at all");
+    // The daily reconcile skips it (oldest first, so it would be checked first).
+    sqlx::query("UPDATE mm_subscriptions SET updated_at = '2000-01-01' WHERE id = $1")
+        .bind(id)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let Ok(run) = mm_api::subs_reconcile::run_once(&s.state).await else {
+        panic!("reconcile run failed");
+    };
+    sqlx::query("DELETE FROM mm_subscription_reconcile_runs WHERE id = $1")
+        .bind(run)
+        .execute(&s.pool)
+        .await
+        .ok();
+    assert!(
+        sub_requests(&stub, &sub).is_empty(),
+        "the reconcile made no call about it"
+    );
+
+    // The period passes and the creator connects a new account.
+    sqlx::query(
+        "UPDATE mm_subscriptions SET current_period_end = now() - interval '1 hour' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&s.pool)
+    .await
+    .unwrap();
+    let (status, body) = onboard(&s, &f, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (stub_acct, ..) = profile_cols(&s.pool, &f).await;
+    assert_ne!(stub_acct.as_deref(), Some(acct.as_str()), "a new account");
+    // The stub numbers its accounts from 1 in every test: give this one an id
+    // no other test's creator has.
+    let new_acct = new_id("acct_d");
+    sqlx::query("UPDATE mm_creator_profiles SET stripe_account_id = $2 WHERE user_id = $1")
+        .bind(&f.creator)
+        .bind(&new_acct)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let enabled = new_id("evt_dc_acct");
+    assert_eq!(
+        send_connect_event(
+            &s,
+            &new_acct,
+            &enabled,
+            "account.updated",
+            account_object(&new_acct, true)
+        )
+        .await,
+        StatusCode::OK
+    );
+    events.push(enabled);
+
+    // The subscriber subscribes again: the ended row is reused, on the new account.
+    let (status, body) = post_as(
+        &s,
+        &f.subscriber,
+        "/subscriptions",
+        json!({ "tier_id": t1, "room_id": f.room }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["subscription_id"], json!(id), "same row");
+    let (status, _, pending_cancel, _) = row_state(&s.pool, id).await;
+    assert_eq!(status, "incomplete");
+    assert!(!pending_cancel);
+    assert_eq!(
+        row_account(&s.pool, id).await.as_deref(),
+        Some(new_acct.as_str())
+    );
+    assert!(
+        !notice_sent(&s.pool, id).await,
+        "the new subscription is not a disconnected one"
+    );
+
+    let events: Vec<&str> = events.iter().map(String::as_str).collect();
+    cleanup(&s.pool, &f, &events).await;
+}
+
+#[tokio::test]
+async fn deauthorized_tells_no_one_already_cancelling_and_ends_past_due_without_stripe() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let notifier = Arc::new(RecordingNotifier::default());
+    let Some(s) = start_with(Some(&stub), Some(SubscriberNotifier::new(notifier.clone()))).await
+    else {
+        return;
+    };
+    let f = fixture("dccanc");
+    let acct = direct_creator(&s, &f).await;
+    let tier = tier_at(&s.pool, &f, 1, "Gold").await;
+    let (sub_a, sub_b) = (format!("{}_a", f.subscriber), format!("{}_b", f.subscriber));
+    let end = (chrono::Utc::now() + chrono::Duration::days(20)).to_rfc3339();
+    // Already cancelling: its billing stops anyway, so the notice would be wrong.
+    let cancelling = sub_row(
+        &s.pool,
+        &f,
+        &sub_a,
+        tier,
+        "active",
+        &new_id("sub"),
+        Some(&acct),
+        &end,
+    )
+    .await;
+    sqlx::query("UPDATE mm_subscriptions SET cancel_at_period_end = true WHERE id = $1")
+        .bind(cancelling)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let past_due_sub = new_id("sub");
+    let past_due = sub_row(
+        &s.pool,
+        &f,
+        &sub_b,
+        tier,
+        "past_due",
+        &past_due_sub,
+        Some(&acct),
+        &end,
+    )
+    .await;
+    stub.put_subscription_in(
+        Some(&acct),
+        &past_due_sub,
+        "past_due",
+        false,
+        period_end(),
+        "price_x",
+    );
+
+    let event = deauthorize(&s, &acct).await;
+    let recipients: Vec<String> = notifier
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(u, _)| u.clone())
+        .collect();
+    assert_eq!(
+        recipients,
+        vec![sub_b.clone()],
+        "only the past_due subscriber is told"
+    );
+    for id in [cancelling, past_due] {
+        assert!(notice_sent(&s.pool, id).await, "both are settled");
+        assert!(row_state(&s.pool, id).await.2, "both end at the period end");
+    }
+
+    // Cancelling the past_due one ends it here, with no Stripe call.
+    assert_eq!(
+        cancel_sub(&s, &sub_b, past_due).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(row_state(&s.pool, past_due).await.0, "cancelled");
+    assert_eq!(
+        cancel_sub(&s, &sub_a, cancelling).await,
+        StatusCode::NO_CONTENT
+    );
+    assert!(
+        stub.requests().is_empty(),
+        "no Stripe call: {:?}",
+        stub.requests()
+    );
+    cleanup(&s.pool, &f, &[&event]).await;
+}
+
 #[tokio::test]
 async fn refund_of_a_subscription_no_row_carries_cancels_only_on_the_platform() {
     let _file = file_lock().lock().await;

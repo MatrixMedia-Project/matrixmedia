@@ -168,6 +168,8 @@ async fn run_inner(
                AND p.stripe_account_id IS NOT DISTINCT FROM s.stripe_account_id
          WHERE s.stripe_subscription_id LIKE 'sub_%'
            AND s.status IN ('active', 'past_due', 'incomplete')
+           -- Its creator disconnected the account: nothing there to compare.
+           AND s.disconnect_notice_sent_at IS NULL
          ORDER BY s.updated_at
          LIMIT $1",
     )

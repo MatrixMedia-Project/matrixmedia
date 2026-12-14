@@ -271,6 +271,10 @@ impl CreatorProfileResponse {
     }
 }
 
+/// How long `GET /creator/profile` waits for Stripe's tax settings before it
+/// answers with tax reported off, so a slow Stripe never blocks the profile.
+const PROFILE_TAX_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Return the creator profile for the authenticated user.
 pub async fn get_creator_profile(
     auth: AuthUser,
@@ -292,7 +296,20 @@ pub async fn get_creator_profile(
         let connected = account.account_id.is_some() && !account.deauthorized;
         let direct = connected && account.mode == ChargeMode::Direct;
         let tax_collection_active = match (&account.account_id, direct) {
-            (Some(id), true) => stripe_accounts::creator_tax_active(&state, id).await,
+            (Some(id), true) => {
+                match tokio::time::timeout(
+                    PROFILE_TAX_READ_TIMEOUT,
+                    stripe_accounts::creator_tax_active(&state, id),
+                )
+                .await
+                {
+                    Ok(active) => active,
+                    Err(_) => {
+                        tracing::warn!(account = %id, "Stripe tax settings read timed out; reporting tax off");
+                        false
+                    }
+                }
+            }
             _ => false,
         };
         resp.stripe = Some(CreatorStripeStatus {

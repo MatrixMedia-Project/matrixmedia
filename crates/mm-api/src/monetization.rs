@@ -979,10 +979,35 @@ pub async fn get_donation_feed(
 }
 
 // ---------------------------------------------------------------------------
-// POST /webhooks/stripe
+// POST /webhooks/stripe and POST /webhooks/stripe/connect
 // ---------------------------------------------------------------------------
 
-/// Stripe webhook handler. Verifies signature, deduplicates, routes events.
+/// The webhook endpoint a verified event came in on. It decides which Stripe
+/// account the event speaks for ([`WebhookOrigin::event_account`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebhookOrigin {
+    /// `POST /_mm/webhooks/stripe`: the operator's own Stripe account, signed
+    /// with `webhook_signing_secret`.
+    Platform,
+    /// `POST /_mm/webhooks/stripe/connect`: creators' connected accounts,
+    /// signed with `connect_webhook_signing_secret`.
+    Connect,
+}
+
+impl WebhookOrigin {
+    /// The account an event speaks for: on the Connect endpoint, the connected
+    /// account Stripe names in `event.account`; on the platform endpoint, the
+    /// platform account (`None`), whatever the payload carries.
+    pub fn event_account(self, event: &stripe::Event) -> Option<&str> {
+        match self {
+            Self::Platform => None,
+            Self::Connect => event.account.as_deref(),
+        }
+    }
+}
+
+/// Stripe webhook for the operator's own account. Verifies the signature with
+/// `webhook_signing_secret`, then runs the event (`process_verified_event`).
 ///
 /// This endpoint is UNAUTHENTICATED (no JWT) -- authentication is via Stripe
 /// signature verification.
@@ -1004,6 +1029,43 @@ pub async fn stripe_webhook(
         );
     }
 
+    let event = verify_stripe_event(&headers, &body, secret)?;
+    process_verified_event(state, event, WebhookOrigin::Platform).await
+}
+
+/// Stripe webhook for creators' connected accounts (a Connect endpoint).
+/// Verifies the signature with `connect_webhook_signing_secret`, then runs the
+/// event like the platform endpoint, with the event's `account` as the account
+/// it speaks for.
+///
+/// UNAUTHENTICATED (no JWT) like the platform endpoint: authentication is the
+/// Stripe signature.
+pub async fn stripe_connect_webhook(
+    State(state): State<SharedState>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<axum::http::StatusCode, ApiError> {
+    require_monetization(&state)?;
+
+    let cfg = state.config();
+    let secret = &cfg.monetization.connect_webhook_signing_secret;
+    if secret.len() < 32 {
+        tracing::error!(
+            "Connect webhook secret too short or empty -- rejecting all Connect webhooks"
+        );
+        return Err(MMError::Internal("Connect webhook processing unavailable".to_string()).into());
+    }
+
+    let event = verify_stripe_event(&headers, &body, secret)?;
+    process_verified_event(state, event, WebhookOrigin::Connect).await
+}
+
+/// Check the `Stripe-Signature` of `body` against `secret` and parse the event.
+fn verify_stripe_event(
+    headers: &axum::http::HeaderMap,
+    body: &[u8],
+    secret: &str,
+) -> Result<stripe::Event, ApiError> {
     // Extract Stripe-Signature header.
     let sig = headers
         .get("Stripe-Signature")
@@ -1013,7 +1075,7 @@ pub async fn stripe_webhook(
         })?;
 
     // Verify signature and parse event.
-    let payload_str = std::str::from_utf8(&body)
+    let payload_str = std::str::from_utf8(body)
         .map_err(|e| MMError::api(ErrorCode::WebhookInvalid, format!("Invalid UTF-8: {e}")))?;
 
     let event = stripe::Webhook::construct_event(
@@ -1027,8 +1089,19 @@ pub async fn stripe_webhook(
             format!("Signature verification failed: {e}"),
         )
     })?;
+    Ok(event)
+}
 
+/// Run a verified event once: the claim (advisory lock and `mm_webhook_log`),
+/// the slot permits, the processing timeout and the retry rules are the same
+/// for both endpoints. `origin` decides the account the event speaks for.
+pub(crate) async fn process_verified_event(
+    state: SharedState,
+    event: stripe::Event,
+    origin: WebhookOrigin,
+) -> Result<axum::http::StatusCode, ApiError> {
     let event_id = event.id.as_str();
+    let event_account = origin.event_account(&event);
     let event_type_str = event.type_.to_string();
 
     // A bounded number of deliveries process at once; a delivery that waits
@@ -1066,31 +1139,43 @@ pub async fn stripe_webhook(
     let outcome = tokio::time::timeout(WEBHOOK_PROCESSING_TIMEOUT, async {
         match event.type_ {
             stripe::EventType::CheckoutSessionCompleted => {
-                handle_checkout_completed(&state, &event).await
+                handle_checkout_completed(&state, &event, event_account).await
             }
             stripe::EventType::AccountUpdated => match &event.data.object {
                 stripe::EventObject::Account(account) => {
-                    handle_account_updated(&state, account, event.account.as_deref()).await
+                    handle_account_updated(
+                        &state,
+                        event_id,
+                        account,
+                        origin,
+                        event.account.as_deref(),
+                    )
+                    .await
                 }
                 _ => Err(MMError::Internal(
                     "Expected Account in account.updated".to_string(),
                 )),
             },
+            stripe::EventType::AccountApplicationDeauthorized => {
+                handle_account_deauthorized(&state, &event, origin).await
+            }
             stripe::EventType::CustomerSubscriptionDeleted => {
-                handle_subscription_deleted(&state, &event).await
+                handle_subscription_deleted(&state, &event, event_account).await
             }
             stripe::EventType::CustomerSubscriptionUpdated => {
-                handle_subscription_updated(&state, &event).await
+                handle_subscription_updated(&state, &event, event_account).await
             }
             stripe::EventType::InvoicePaymentFailed => {
-                handle_invoice_payment_failed(&state, &event).await
+                handle_invoice_payment_failed(&state, &event, event_account).await
             }
-            stripe::EventType::InvoicePaid => handle_invoice_paid(&state, &event).await,
+            stripe::EventType::InvoicePaid => {
+                handle_invoice_paid(&state, &event, event_account).await
+            }
             stripe::EventType::ChargeDisputeCreated => {
-                handle_charge_revoked(&state, &event, "dispute").await
+                handle_charge_revoked(&state, &event, event_account, "dispute").await
             }
             stripe::EventType::ChargeRefunded => {
-                handle_charge_revoked(&state, &event, "refund").await
+                handle_charge_revoked(&state, &event, event_account, "refund").await
             }
             other => {
                 tracing::info!(event_type = %other, "Unhandled Stripe event type");
@@ -1274,33 +1359,74 @@ fn client_for_account(
     }
 }
 
-/// The Stripe account a subscription's objects live on, read from its row:
-/// `Some(account)` for a direct row, `Some(None)` for a platform (destination)
-/// row, `None` when no row carries `stripe_sub_id`.
-async fn subscription_row_account(
+/// A row a webhook would change, and the Stripe account its objects live on
+/// (`None` = the platform account).
+#[derive(Debug, sqlx::FromRow)]
+struct OwnedRow {
+    id: Uuid,
+    stripe_account_id: Option<String>,
+}
+
+/// The account binding. A webhook changes a subscription or donation row, or
+/// calls Stripe about it, only when the event speaks for the account the row's
+/// objects live on: `event_account` ([`WebhookOrigin::event_account`]) must
+/// equal the row's `stripe_account_id`, `None` for the platform on both sides.
+/// Otherwise this logs the refusal and answers `false`; the caller then
+/// changes nothing and returns `Ok`, so the event is recorded and answered 200,
+/// a permanent no-op.
+///
+/// A creator owns a full Stripe account and can put any metadata on objects
+/// there, so an event's own account is the only thing about it that says
+/// which rows it may touch.
+fn event_owns_row(
+    event_id: &str,
+    event_account: Option<&str>,
+    row_id: &dyn std::fmt::Display,
+    row_account: Option<&str>,
+) -> bool {
+    if event_account == row_account {
+        return true;
+    }
+    warn_not_owner(event_id, event_account, row_id);
+    false
+}
+
+/// The WARN of a refused event: `row_id` is the row (or the Stripe account,
+/// for account events) the event named.
+fn warn_not_owner(event_id: &str, event_account: Option<&str>, row_id: &dyn std::fmt::Display) {
+    tracing::warn!(
+        event_id = %event_id,
+        event_account = %event_account.unwrap_or("platform"),
+        row_id = %row_id,
+        "Stripe event account does not own the row"
+    );
+}
+
+/// The subscription row carrying `stripe_sub_id`, when the event may change
+/// it ([`event_owns_row`]). `None` when no row carries the id (there is
+/// nothing to change, and no Stripe call is made about it), or when the row
+/// belongs to another account.
+async fn bound_subscription(
     pool: &PgPool,
+    event_id: &str,
+    event_account: Option<&str>,
     stripe_sub_id: &str,
-) -> Result<Option<Option<String>>, MMError> {
-    sqlx::query_scalar::<_, Option<String>>(
-        "SELECT stripe_account_id FROM mm_subscriptions WHERE stripe_subscription_id = $1",
+) -> Result<Option<OwnedRow>, MMError> {
+    let row = sqlx::query_as::<_, OwnedRow>(
+        "SELECT id, stripe_account_id FROM mm_subscriptions WHERE stripe_subscription_id = $1",
     )
     .bind(stripe_sub_id)
     .fetch_optional(pool)
     .await
-    .map_err(|e| MMError::Database(e.to_string()))
-}
-
-/// The account to talk to Stripe on for a subscription named by a webhook:
-/// the row's own account, or (no such row) the account the event came from.
-async fn webhook_subscription_account(
-    pool: &PgPool,
-    stripe_sub_id: &str,
-    event: &stripe::Event,
-) -> Result<Option<String>, MMError> {
-    Ok(match subscription_row_account(pool, stripe_sub_id).await? {
-        Some(account) => account,
-        None => event.account.clone(),
-    })
+    .map_err(|e| MMError::Database(e.to_string()))?;
+    Ok(row.filter(|row| {
+        event_owns_row(
+            event_id,
+            event_account,
+            &row.id,
+            row.stripe_account_id.as_deref(),
+        )
+    }))
 }
 
 /// Stripe's current state of `stripe_sub_id` on `account` (the row's
@@ -1331,6 +1457,7 @@ async fn current_stripe_subscription(
 async fn handle_checkout_completed(
     state: &SharedState,
     event: &stripe::Event,
+    event_account: Option<&str>,
 ) -> Result<(), MMError> {
     let session = match &event.data.object {
         stripe::EventObject::CheckoutSession(s) => s,
@@ -1349,7 +1476,14 @@ async fn handle_checkout_completed(
     // and, if the session carries a subscription id, swaps the column to the
     // real sub_* identifier.
     if matches!(session.mode, stripe::CheckoutSessionMode::Subscription) {
-        return handle_subscription_checkout_completed(state, session, session_id).await;
+        return handle_subscription_checkout_completed(
+            state,
+            event.id.as_str(),
+            event_account,
+            session,
+            session_id,
+        )
+        .await;
     }
 
     // Extract payment_intent ID if available.
@@ -1358,10 +1492,36 @@ async fn handle_checkout_completed(
         .as_ref()
         .map(|pi| pi.id().as_str().to_owned());
 
+    // The binding: the tip's row must be on the event's account.
+    let pool = pg_pool(state)?;
+    let tip = sqlx::query_as::<_, OwnedRow>(
+        "SELECT id, stripe_account_id FROM mm_donations WHERE stripe_session_id = $1",
+    )
+    .bind(session_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
+    let Some(tip) = tip else {
+        return Ok(());
+    };
+    if !event_owns_row(
+        event.id.as_str(),
+        event_account,
+        &tip.id,
+        tip.stripe_account_id.as_deref(),
+    ) {
+        return Ok(());
+    }
+
     // Update donation status to succeeded. Only the delivery that moves it
     // there runs the side effects, so a replayed event does not repeat them.
-    let donation =
-        succeed_donation_once(pg_pool(state)?, session_id, payment_intent_id.as_deref()).await?;
+    let donation = succeed_donation_once(
+        pool,
+        session_id,
+        payment_intent_id.as_deref(),
+        event_account,
+    )
+    .await?;
 
     if let Some(donation) = donation {
         donation_succeeded_side_effects(state, &donation).await;
@@ -1372,22 +1532,26 @@ async fn handle_checkout_completed(
 
 /// Move the checkout's donation from `pending` to `succeeded`. The row comes
 /// back only from the update that made the move, so a replay neither repeats
-/// the side effects nor revives a refunded or failed donation.
+/// the side effects nor revives a refunded or failed donation. Only a row on
+/// `account` (the event's, already checked by the caller) is moved.
 async fn succeed_donation_once(
     pool: &PgPool,
     session_id: &str,
     payment_intent_id: Option<&str>,
+    account: Option<&str>,
 ) -> Result<Option<Donation>, MMError> {
     sqlx::query_as::<_, Donation>(
         "UPDATE mm_donations
          SET status = 'succeeded', stripe_payment_intent_id = COALESCE($2, stripe_payment_intent_id)
          WHERE stripe_session_id = $1 AND status = 'pending'
+           AND stripe_account_id IS NOT DISTINCT FROM $3::text
          RETURNING id, stream_id, donor_user_id, recipient_user_id, amount_cents,
                    currency, message, tier, pin_duration_secs, stripe_session_id,
                    stripe_payment_intent_id, status, idempotency_key, created_at, bolt11, payment_hash, is_mock",
     )
     .bind(session_id)
     .bind(payment_intent_id)
+    .bind(account)
     .fetch_optional(pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))
@@ -1465,8 +1629,14 @@ const CHECKOUT_SESSION_MAX_AGE_SECS: i64 = 24 * 3600;
 /// 'active', extend the period end by 30 days, populate the real
 /// `sub_*` id if the session includes one, and invalidate the entitlement and
 /// permissions caches so the next gate check sees the fresh state.
+///
+/// Whichever row the session names (by its session id, or by
+/// `metadata.subscription_id`), it is activated only when it is on the
+/// event's account ([`event_owns_row`]).
 async fn handle_subscription_checkout_completed(
     state: &SharedState,
+    event_id: &str,
+    event_account: Option<&str>,
     session: &stripe::CheckoutSession,
     session_id: &str,
 ) -> Result<(), MMError> {
@@ -1493,6 +1663,25 @@ async fn handle_subscription_checkout_completed(
         .as_ref()
         .and_then(|m| m.get("mm_room_id").cloned());
 
+    // The binding, on the row that stores this session's id.
+    let by_session = sqlx::query_as::<_, OwnedRow>(
+        "SELECT id, stripe_account_id FROM mm_subscriptions WHERE stripe_subscription_id = $1",
+    )
+    .bind(session_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
+    if let Some(row) = &by_session
+        && !event_owns_row(
+            event_id,
+            event_account,
+            &row.id,
+            row.stripe_account_id.as_deref(),
+        )
+    {
+        return Ok(());
+    }
+
     let mut result = sqlx::query_as::<_, SubscriptionChangeRow>(
         "UPDATE mm_subscriptions
          SET status = 'active',
@@ -1501,12 +1690,14 @@ async fn handle_subscription_checkout_completed(
              room_id = COALESCE(room_id, $4),
              updated_at = now()
          WHERE stripe_subscription_id = $3 AND status = 'incomplete'
+           AND stripe_account_id IS NOT DISTINCT FROM $5::text
          RETURNING id, subscriber_user_id, creator_user_id, room_id",
     )
     .bind(&new_sub_id)
     .bind(period_end)
     .bind(session_id)
     .bind(metadata_room_id.as_deref())
+    .bind(event_account)
     .fetch_optional(pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
@@ -1555,6 +1746,26 @@ async fn handle_subscription_checkout_completed(
                 "Checkout session is past the checkout lifetime; not activating its row by id"
             );
         } else {
+            // The binding, on the row the metadata names: a creator can put
+            // any metadata on a session of their own account, and naming
+            // another account's row must change nothing.
+            let named = sqlx::query_as::<_, OwnedRow>(
+                "SELECT id, stripe_account_id FROM mm_subscriptions WHERE id = $1",
+            )
+            .bind(row_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| MMError::Database(e.to_string()))?;
+            if let Some(row) = &named
+                && !event_owns_row(
+                    event_id,
+                    event_account,
+                    &row.id,
+                    row.stripe_account_id.as_deref(),
+                )
+            {
+                return Ok(());
+            }
             result = sqlx::query_as::<_, SubscriptionChangeRow>(
                 "UPDATE mm_subscriptions
                  SET status = 'active',
@@ -1565,6 +1776,7 @@ async fn handle_subscription_checkout_completed(
                      is_mock = false,
                      updated_at = now()
                  WHERE id = $3 AND status = 'incomplete'
+                   AND stripe_account_id IS NOT DISTINCT FROM $6::text
                  RETURNING id, subscriber_user_id, creator_user_id, room_id",
             )
             .bind(&new_sub_id)
@@ -1572,6 +1784,7 @@ async fn handle_subscription_checkout_completed(
             .bind(row_id)
             .bind(metadata_room_id.as_deref())
             .bind(metadata_tier_id)
+            .bind(event_account)
             .fetch_optional(pool)
             .await
             .map_err(|e| MMError::Database(e.to_string()))?;
@@ -1615,6 +1828,7 @@ async fn handle_subscription_checkout_completed(
 async fn handle_subscription_deleted(
     state: &SharedState,
     event: &stripe::Event,
+    event_account: Option<&str>,
 ) -> Result<(), MMError> {
     let sub = match &event.data.object {
         stripe::EventObject::Subscription(s) => s,
@@ -1631,15 +1845,23 @@ async fn handle_subscription_deleted(
         Err(_) => return Ok(()),
     };
 
+    let Some(bound) =
+        bound_subscription(pool, event.id.as_str(), event_account, stripe_sub_id).await?
+    else {
+        return Ok(());
+    };
+
     let row = sqlx::query_as::<_, SubscriptionChangeRow>(
         "UPDATE mm_subscriptions
          SET status = 'cancelled',
              cancelled_at = now(),
              updated_at = now()
          WHERE stripe_subscription_id = $1 AND status != 'cancelled'
+           AND stripe_account_id IS NOT DISTINCT FROM $2::text
          RETURNING id, subscriber_user_id, creator_user_id, room_id",
     )
     .bind(stripe_sub_id)
+    .bind(bound.stripe_account_id.as_deref())
     .fetch_optional(pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
@@ -1668,6 +1890,7 @@ async fn handle_subscription_deleted(
 async fn handle_invoice_payment_failed(
     state: &SharedState,
     event: &stripe::Event,
+    event_account: Option<&str>,
 ) -> Result<(), MMError> {
     let stripe::EventObject::Invoice(invoice) = &event.data.object else {
         return Err(MMError::Internal("Expected Invoice in invoice.payment_failed".into()));
@@ -1679,7 +1902,12 @@ async fn handle_invoice_payment_failed(
         Ok(p) => p,
         Err(_) => return Ok(()),
     };
-    let account = webhook_subscription_account(pool, &stripe_sub_id, event).await?;
+    let Some(bound) =
+        bound_subscription(pool, event.id.as_str(), event_account, &stripe_sub_id).await?
+    else {
+        return Ok(());
+    };
+    let account = bound.stripe_account_id;
     if let Some(current) =
         current_stripe_subscription(state, &stripe_sub_id, account.as_deref()).await?
     {
@@ -1688,7 +1916,7 @@ async fn handle_invoice_payment_failed(
             current.status,
             stripe::SubscriptionStatus::PastDue | stripe::SubscriptionStatus::Unpaid
         ) {
-            record_invoice(pool, &stripe_sub_id, invoice).await?;
+            record_invoice(pool, &stripe_sub_id, account.as_deref(), invoice).await?;
         }
         return Ok(());
     }
@@ -1699,11 +1927,13 @@ async fn handle_invoice_payment_failed(
              last_invoice_url = $3,
              updated_at = now()
          WHERE stripe_subscription_id = $1 AND status = 'active'
+           AND stripe_account_id IS NOT DISTINCT FROM $4::text
          RETURNING id, subscriber_user_id, creator_user_id, room_id",
     )
     .bind(&stripe_sub_id)
     .bind(invoice.id.as_str())
     .bind(invoice.hosted_invoice_url.as_deref())
+    .bind(account.as_deref())
     .fetch_optional(pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
@@ -1721,6 +1951,7 @@ async fn handle_invoice_payment_failed(
 async fn handle_invoice_paid(
     state: &SharedState,
     event: &stripe::Event,
+    event_account: Option<&str>,
 ) -> Result<(), MMError> {
     let stripe::EventObject::Invoice(invoice) = &event.data.object else {
         return Err(MMError::Internal("Expected Invoice in invoice.paid".into()));
@@ -1732,12 +1963,17 @@ async fn handle_invoice_paid(
         Ok(p) => p,
         Err(_) => return Ok(()),
     };
-    let account = webhook_subscription_account(pool, &stripe_sub_id, event).await?;
+    let Some(bound) =
+        bound_subscription(pool, event.id.as_str(), event_account, &stripe_sub_id).await?
+    else {
+        return Ok(());
+    };
+    let account = bound.stripe_account_id;
     if let Some(current) =
         current_stripe_subscription(state, &stripe_sub_id, account.as_deref()).await?
     {
         sync_subscription_row(state, pool, &current, account.as_deref()).await?;
-        return record_invoice(pool, &stripe_sub_id, invoice).await;
+        return record_invoice(pool, &stripe_sub_id, account.as_deref(), invoice).await;
     }
     let row = sqlx::query_as::<_, SubscriptionChangeRow>(
         "UPDATE mm_subscriptions
@@ -1746,11 +1982,13 @@ async fn handle_invoice_paid(
              last_invoice_url = $3,
              updated_at = now()
          WHERE stripe_subscription_id = $1 AND status = 'past_due'
+           AND stripe_account_id IS NOT DISTINCT FROM $4::text
          RETURNING id, subscriber_user_id, creator_user_id, room_id",
     )
     .bind(&stripe_sub_id)
     .bind(invoice.id.as_str())
     .bind(invoice.hosted_invoice_url.as_deref())
+    .bind(account.as_deref())
     .fetch_optional(pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
@@ -1759,24 +1997,26 @@ async fn handle_invoice_paid(
         subscription_changed(state, &row).await;
     } else {
         // Still record the receipt on an already-active row.
-        record_invoice(pool, &stripe_sub_id, invoice).await?;
+        record_invoice(pool, &stripe_sub_id, account.as_deref(), invoice).await?;
     }
     Ok(())
 }
 
-/// Record `invoice` as the subscription's newest receipt.
+/// Record `invoice` as the newest receipt of the subscription on `account`.
 async fn record_invoice(
     pool: &PgPool,
     stripe_sub_id: &str,
+    account: Option<&str>,
     invoice: &stripe::Invoice,
 ) -> Result<(), MMError> {
     sqlx::query(
         "UPDATE mm_subscriptions SET last_invoice_id = $2, last_invoice_url = $3, updated_at = now()
-         WHERE stripe_subscription_id = $1",
+         WHERE stripe_subscription_id = $1 AND stripe_account_id IS NOT DISTINCT FROM $4::text",
     )
     .bind(stripe_sub_id)
     .bind(invoice.id.as_str())
     .bind(invoice.hosted_invoice_url.as_deref())
+    .bind(account)
     .execute(pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
@@ -1791,6 +2031,7 @@ async fn record_invoice(
 async fn handle_subscription_updated(
     state: &SharedState,
     event: &stripe::Event,
+    event_account: Option<&str>,
 ) -> Result<(), MMError> {
     let stripe::EventObject::Subscription(sub) = &event.data.object else {
         return Err(MMError::Internal(
@@ -1801,7 +2042,12 @@ async fn handle_subscription_updated(
         Ok(p) => p,
         Err(_) => return Ok(()),
     };
-    let account = webhook_subscription_account(pool, sub.id.as_str(), event).await?;
+    let Some(bound) =
+        bound_subscription(pool, event.id.as_str(), event_account, sub.id.as_str()).await?
+    else {
+        return Ok(());
+    };
+    let account = bound.stripe_account_id;
     match current_stripe_subscription(state, sub.id.as_str(), account.as_deref()).await? {
         Some(current) => sync_subscription_row(state, pool, &current, account.as_deref()).await,
         None => sync_subscription_row(state, pool, sub, account.as_deref()).await,
@@ -1811,7 +2057,7 @@ async fn handle_subscription_updated(
 /// Set the local row from `sub`: status, period end, pending-cancellation
 /// flag and tier (by the first item's price, looked up in `mm_tier_prices` on
 /// the row's `account`). A price that maps to no tier leaves the tier as it
-/// is. A cancelled row stays cancelled.
+/// is. A cancelled row stays cancelled. Only a row on `account` is changed.
 async fn sync_subscription_row(
     state: &SharedState,
     pool: &PgPool,
@@ -1868,6 +2114,7 @@ async fn sync_subscription_row(
              cancelled_at = CASE WHEN $2 = 'cancelled' THEN now() ELSE cancelled_at END,
              updated_at = now()
          WHERE stripe_subscription_id = $1 AND status != 'cancelled'
+           AND stripe_account_id IS NOT DISTINCT FROM $6::text
          RETURNING id, subscriber_user_id, creator_user_id, room_id",
     )
     .bind(sub.id.as_str())
@@ -1875,6 +2122,7 @@ async fn sync_subscription_row(
     .bind(period_end)
     .bind(sub.cancel_at_period_end)
     .bind(new_tier)
+    .bind(account)
     .fetch_optional(pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
@@ -1889,10 +2137,13 @@ async fn sync_subscription_row(
 /// once (acceptance: <60 s from the webhook — this handler *is* the webhook,
 /// and it invalidates both entitlement caches before returning) and ends the
 /// subscription at Stripe, so it is not billed again. A partial refund
-/// changes nothing.
+/// changes nothing. A subscription no row carries, or whose row is on another
+/// account than the event's, is left alone, here and at Stripe: a creator's
+/// own account can hold subscriptions MatrixMedia never sold.
 async fn handle_charge_revoked(
     state: &SharedState,
     event: &stripe::Event,
+    event_account: Option<&str>,
     kind: &str,
 ) -> Result<(), MMError> {
     // A refund carries the charge, which names the invoice it paid; a
@@ -1933,7 +2184,7 @@ async fn handle_charge_revoked(
     // endpoint).
     let event_client = match &recorded {
         Some(_) => None,
-        None => client_for_account(state, event.account.as_deref())?,
+        None => client_for_account(state, event_account)?,
     };
     let stripe_sub_id = match (recorded, &event_client) {
         (Some(id), _) => Some(id),
@@ -1963,13 +2214,26 @@ async fn handle_charge_revoked(
         tracing::warn!(kind, "charge event without a resolvable subscription; nothing revoked");
         return Ok(());
     };
+    let Some(bound) =
+        bound_subscription(pool, event.id.as_str(), event_account, &stripe_sub_id).await?
+    else {
+        tracing::info!(
+            kind,
+            stripe_subscription_id = %stripe_sub_id,
+            "charge event for a subscription with no row this event may change; nothing revoked"
+        );
+        return Ok(());
+    };
+    let account = bound.stripe_account_id;
     let row = sqlx::query_as::<_, SubscriptionChangeRow>(
         "UPDATE mm_subscriptions
          SET status = 'cancelled', cancelled_at = now(), updated_at = now()
          WHERE stripe_subscription_id = $1 AND status != 'cancelled'
+           AND stripe_account_id IS NOT DISTINCT FROM $2::text
          RETURNING id, subscriber_user_id, creator_user_id, room_id",
     )
     .bind(&stripe_sub_id)
+    .bind(account.as_deref())
     .fetch_optional(pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
@@ -1978,10 +2242,9 @@ async fn handle_charge_revoked(
         state.metrics.subscriptions_active.dec();
         subscription_changed(state, &row).await;
     }
-    // Keyed on the resolved id, not on the UPDATE returning a row: the
+    // Keyed on the resolved row, not on the UPDATE returning it: the
     // redelivery after a failed cancel finds the row already cancelled and
     // still cancels at Stripe. The cancel runs on the row's own account.
-    let account = webhook_subscription_account(pool, &stripe_sub_id, event).await?;
     cancel_at_stripe_now(state, &stripe_sub_id, account.as_deref()).await
 }
 
@@ -2070,31 +2333,38 @@ async fn subscription_changed(state: &SharedState, row: &SubscriptionChangeRow) 
 
 /// Handle account.updated for a creator's connected account.
 ///
-/// `event_account` is the event's `account` (the Connect endpoint's; `None` on
-/// the platform endpoint). When set it must be the account the object
-/// describes. The creator is found by current or pending account:
+/// `event_account` is the event's `account` as Stripe sent it. On the Connect
+/// endpoint it must be the account the object describes, and that account
+/// must be some creator's current or pending account; anything else is
+/// logged as a refused event and changes nothing. On the platform endpoint an
+/// event without `account` is accepted as before (only the operator's own
+/// Stripe signs there), and one with `account` must name the object's
+/// account. The creator is found by current or pending account:
 /// * the current account sets `onboarding_complete` to `charges_enabled`, both
 ///   ways;
 /// * a pending account that can charge replaces the current one.
 pub(crate) async fn handle_account_updated(
     state: &SharedState,
+    event_id: &str,
     account: &stripe::Account,
+    origin: WebhookOrigin,
     event_account: Option<&str>,
 ) -> Result<(), MMError> {
     let account_id = account.id.as_str();
-    if let Some(from) = event_account
-        && from != account_id
-    {
-        tracing::warn!(
-            event_account = %from,
-            row_id = %account_id,
-            "Stripe event account does not own the row"
-        );
+    let from_this_account = match event_account {
+        Some(from) => from == account_id,
+        None => origin == WebhookOrigin::Platform,
+    };
+    if !from_this_account {
+        warn_not_owner(event_id, event_account, &account_id);
         return Ok(());
     }
     let charges_enabled = account.charges_enabled.unwrap_or(false);
     let pool = pg_pool(state)?;
     let Some(creator) = stripe_accounts::creator_by_account(pool, account_id).await? else {
+        if origin == WebhookOrigin::Connect {
+            warn_not_owner(event_id, event_account, &account_id);
+        }
         return Ok(());
     };
 
@@ -2142,6 +2412,201 @@ pub(crate) async fn handle_account_updated(
         );
     }
 
+    Ok(())
+}
+
+/// account.application.deauthorized: a creator removed MatrixMedia from the
+/// Stripe account the event comes from. Accepted only on the Connect endpoint;
+/// on the platform endpoint it is logged and ignored.
+///
+/// * The creator whose current account it is is marked disconnected
+///   (`stripe_deauthorized_at`) and not onboarded, so new tips and
+///   subscriptions to them are refused. A creator whose pending account it is
+///   loses that pending account; their current one keeps working.
+/// * Each live subscription (`active` or `past_due`) on the account whose
+///   subscriber was not told yet gets the disconnect notice from the bot, and
+///   only then is marked (`disconnect_notice_sent_at`), one row at a time, so
+///   a redelivered or repeated event never sends a notice twice. Stripe keeps
+///   billing these subscriptions on the creator's account and MatrixMedia can
+///   no longer cancel them; access ends at `current_period_end`, because no
+///   renewal event will reach us. A row from before a reconnect, on an
+///   account that is no longer the creator's, is told the same.
+/// * A notice the bot could not send leaves its row unmarked and fails the
+///   event with an error Stripe retries, after every other notice was tried.
+///   With no bot configured the rows are marked without a notice (WARN).
+/// * An account that is no creator's and has no subscriptions is a refused
+///   event: logged, and nothing changes.
+async fn handle_account_deauthorized(
+    state: &SharedState,
+    event: &stripe::Event,
+    origin: WebhookOrigin,
+) -> Result<(), MMError> {
+    let event_id = event.id.as_str();
+    if origin == WebhookOrigin::Platform {
+        tracing::warn!(
+            event_id = %event_id,
+            "account.application.deauthorized on the platform endpoint; it is only taken from the Connect endpoint, ignored"
+        );
+        return Ok(());
+    }
+    let Some(account_id) = event.account.as_deref() else {
+        warn_not_owner(event_id, None, &"(no account)");
+        return Ok(());
+    };
+    let pool = pg_pool(state)?;
+    let creator = stripe_accounts::creator_by_account(pool, account_id).await?;
+    match &creator {
+        Some(c) if c.account_id.as_deref() == Some(account_id) => {
+            sqlx::query(
+                "UPDATE mm_creator_profiles
+                    SET stripe_deauthorized_at = COALESCE(stripe_deauthorized_at, now()),
+                        onboarding_complete = false,
+                        updated_at = now()
+                  WHERE user_id = $1 AND stripe_account_id = $2",
+            )
+            .bind(&c.user_id)
+            .bind(account_id)
+            .execute(pool)
+            .await
+            .map_err(|e| MMError::Database(e.to_string()))?;
+            tracing::warn!(
+                stripe_account_id = %account_id,
+                "Creator disconnected their Stripe account; tips and subscriptions to them are refused"
+            );
+        }
+        Some(c) => {
+            sqlx::query(
+                "UPDATE mm_creator_profiles
+                    SET stripe_account_pending_id = NULL,
+                        stripe_pending_mode = NULL,
+                        updated_at = now()
+                  WHERE user_id = $1 AND stripe_account_pending_id = $2",
+            )
+            .bind(&c.user_id)
+            .bind(account_id)
+            .execute(pool)
+            .await
+            .map_err(|e| MMError::Database(e.to_string()))?;
+            tracing::info!(
+                stripe_account_id = %account_id,
+                "Creator revoked the Stripe account being connected; the current account is unchanged"
+            );
+        }
+        None => {
+            let has_rows: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM mm_subscriptions WHERE stripe_account_id = $1)",
+            )
+            .bind(account_id)
+            .fetch_one(pool)
+            .await
+            .map_err(|e| MMError::Database(e.to_string()))?;
+            if !has_rows {
+                warn_not_owner(event_id, Some(account_id), &account_id);
+                return Ok(());
+            }
+        }
+    }
+    notify_disconnected_subscribers(state, pool, account_id).await
+}
+
+/// A live subscription on a disconnected account whose subscriber was not
+/// told yet.
+#[derive(Debug, sqlx::FromRow)]
+struct DisconnectNoticeRow {
+    id: Uuid,
+    subscriber_user_id: String,
+    creator_user_id: String,
+    display_name: Option<String>,
+    current_period_end: chrono::DateTime<chrono::Utc>,
+}
+
+/// Send the disconnect notice for every live, not yet told subscription on
+/// `account_id`, marking each row once its notice is sent (see
+/// [`handle_account_deauthorized`]).
+async fn notify_disconnected_subscribers(
+    state: &SharedState,
+    pool: &PgPool,
+    account_id: &str,
+) -> Result<(), MMError> {
+    let rows = sqlx::query_as::<_, DisconnectNoticeRow>(
+        "SELECT s.id, s.subscriber_user_id, s.creator_user_id, p.display_name,
+                s.current_period_end
+           FROM mm_subscriptions s
+           LEFT JOIN mm_creator_profiles p ON p.user_id = s.creator_user_id
+          WHERE s.stripe_account_id = $1
+            AND s.status IN ('active', 'past_due')
+            AND s.disconnect_notice_sent_at IS NULL
+          ORDER BY s.created_at, s.id",
+    )
+    .bind(account_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let notifier = state.subscriber_notifier.as_deref();
+    if notifier.is_none() {
+        tracing::warn!(
+            stripe_account_id = %account_id,
+            subscriptions = rows.len(),
+            "No bot to send disconnect notices; marking them sent without sending"
+        );
+    }
+
+    let mut unsent = 0usize;
+    for row in rows {
+        // The row stays locked while its notice goes out, so a concurrent
+        // delivery skips it instead of sending it a second time. The mark is
+        // committed per row, outside the event's claim: a later failure (and
+        // the claim's rollback) never makes a sent notice go out again.
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|e| MMError::Database(e.to_string()))?;
+        let due: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM mm_subscriptions
+              WHERE id = $1 AND disconnect_notice_sent_at IS NULL
+                FOR UPDATE SKIP LOCKED",
+        )
+        .bind(row.id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?;
+        if due.is_none() {
+            continue;
+        }
+        if let Some(notifier) = notifier {
+            let text = crate::account_notices::disconnect_notice(
+                row.display_name.as_deref(),
+                &row.creator_user_id,
+                row.current_period_end,
+            );
+            if let Err(e) = notifier.send(&row.subscriber_user_id, &text).await {
+                tracing::warn!(
+                    subscription_id = %row.id,
+                    error = %e,
+                    "Disconnect notice not sent; the event will be retried for it"
+                );
+                unsent += 1;
+                continue;
+            }
+        }
+        sqlx::query("UPDATE mm_subscriptions SET disconnect_notice_sent_at = now() WHERE id = $1")
+            .bind(row.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| MMError::Database(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| MMError::Database(e.to_string()))?;
+        tracing::info!(subscription_id = %row.id, "Disconnect notice sent");
+    }
+    if unsent > 0 {
+        return Err(MMError::Homeserver(format!(
+            "{unsent} disconnect notice(s) not sent"
+        )));
+    }
     Ok(())
 }
 
@@ -4030,6 +4495,7 @@ pub fn webhook_routes(state: SharedState) -> axum::Router {
 
     axum::Router::new()
         .route("/stripe", post(stripe_webhook))
+        .route("/stripe/connect", post(stripe_connect_webhook))
         .route("/lnbits", post(lnbits_webhook))
         .with_state(state)
 }

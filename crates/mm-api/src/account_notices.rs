@@ -12,6 +12,9 @@
 //!
 //! [`newest_delivered_notice`] reads back the newest notice a streamer was sent and that
 //! is still open, for the in-app banner (`GET /_mm/client/v1/credits`).
+//!
+//! The same room carries the bot's notices to subscribers: [`disconnect_notice`] is the
+//! message sent when a creator disconnects their Stripe account from MatrixMedia.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -117,6 +120,27 @@ pub async fn newest_delivered_notice(
     }))
 }
 
+/// The bot's message to a subscriber whose creator disconnected their Stripe account
+/// from MatrixMedia. Access ends on `access_ends` (the subscription's
+/// `current_period_end`, as a UTC date); Stripe keeps billing on the creator's account
+/// until the subscriber cancels there. The creator is named by `display_name`, or by
+/// `creator_mxid` when the name is missing or blank.
+pub fn disconnect_notice(
+    display_name: Option<&str>,
+    creator_mxid: &str,
+    access_ends: DateTime<Utc>,
+) -> String {
+    let creator = display_name
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(creator_mxid);
+    let ends_on = access_ends.format("%Y-%m-%d");
+    format!(
+        "{creator} disconnected their payments from MatrixMedia. Your subscription access ends \
+         on {ends_on}. Stripe keeps billing you on {creator}'s account until you cancel it \
+         there: use the link in your Stripe receipt, or ask {creator}."
+    )
+}
+
 /// Delivers credit notices into each streamer's account room, as the bot.
 #[derive(Clone)]
 pub struct BotNotifier {
@@ -153,5 +177,36 @@ mod tests {
         let body = super::account_room_body("@s:x");
         assert!(body.get("power_level_content_override").is_none());
         assert_eq!(body["preset"], "private_chat");
+    }
+
+    fn at(rfc3339: &str) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339(rfc3339)
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    }
+
+    #[test]
+    fn the_disconnect_notice_names_the_creator_and_the_utc_end_date() {
+        assert_eq!(
+            super::disconnect_notice(Some("Ada"), "@ada:x", at("2027-01-15T23:30:00Z")),
+            "Ada disconnected their payments from MatrixMedia. Your subscription access ends on \
+             2027-01-15. Stripe keeps billing you on Ada's account until you cancel it there: use \
+             the link in your Stripe receipt, or ask Ada."
+        );
+        // The date is the UTC date, whatever the offset it was written with.
+        assert!(
+            super::disconnect_notice(Some("Ada"), "@ada:x", at("2027-01-16T01:00:00+03:00"))
+                .contains("ends on 2027-01-15.")
+        );
+    }
+
+    #[test]
+    fn the_disconnect_notice_falls_back_to_the_mxid() {
+        for name in [None, Some(""), Some("  ")] {
+            let text = super::disconnect_notice(name, "@ada:x", at("2027-01-15T00:00:00Z"));
+            assert!(text.starts_with("@ada:x disconnected"), "{text}");
+            assert!(text.contains("on @ada:x's account"), "{text}");
+            assert!(text.ends_with("or ask @ada:x."), "{text}");
+        }
     }
 }

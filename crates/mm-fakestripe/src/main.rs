@@ -16,6 +16,8 @@
 //!   - `POST /_mm/cancel_subscription/{sub_id}` → cancel a stored subscription
 //!     (an already-canceled one is left as is) and send `customer.subscription.deleted`;
 //!     an id the store does not know gets a synthetic deleted event instead
+//!   - `POST /_mm/charge_refunded` → send a signed `charge.refunded` for an
+//!     invoice (form: `invoice`, optional `amount`, `amount_refunded`); fake-only
 //!   - anything else → Stripe-shaped 404 with no `code` (`Unrecognized request URL`);
 //!     a wrong method on a known path gets the same body. Only an unknown
 //!     subscription id gets `resource_missing`
@@ -177,6 +179,7 @@ async fn main() {
             "/_mm/cancel_subscription/{sub_id}",
             post(simulate_subscription_cancelled),
         )
+        .route("/_mm/charge_refunded", post(simulate_charge_refunded))
         // -------- LNURL-pay (LUD-06 + LUD-16) mock --------
         // Lets the LNURL-pay client (mm-payment::lnurl) resolve a Lightning
         // Address like `alice@localhost:8787` against this server during
@@ -571,6 +574,95 @@ async fn simulate_subscription_cancelled(
 }
 
 // ---------------------------------------------------------------------------
+// POST /_mm/charge_refunded
+// ---------------------------------------------------------------------------
+//
+// Not a real Stripe route (like `/_mm/cancel_subscription`): sends a signed
+// `charge.refunded` for the charge of `invoice`, as Stripe does after a refund
+// from the dashboard. Form fields: `invoice` (required, `in_...`), `amount`
+// (cents, default 500), `amount_refunded` (default `amount`). The charge is
+// `refunded` only when the whole amount was refunded. Answers 200 with
+// `{"sent": true, "charge": "ch_fake..."}`, or 502 when delivery failed.
+
+async fn simulate_charge_refunded(
+    State(state): State<Arc<AppState>>,
+    Form(params): Form<HashMap<String, String>>,
+) -> Response {
+    let bad = |msg: &str| {
+        (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"error": {"type": "invalid_request_error", "message": msg}})),
+        )
+            .into_response()
+    };
+    let Some(invoice) = params.get("invoice").filter(|i| i.starts_with("in_")) else {
+        return bad("invoice is required and must start with in_");
+    };
+    let int = |key: &str| params.get(key).map(|v| v.parse::<i64>());
+    let amount = match int("amount") {
+        None => 500,
+        Some(Ok(v)) => v,
+        Some(Err(_)) => return bad("amount must be an integer"),
+    };
+    let amount_refunded = match int("amount_refunded") {
+        None => amount,
+        Some(Ok(v)) => v,
+        Some(Err(_)) => return bad("amount_refunded must be an integer"),
+    };
+    let charge = charge_json(invoice, amount, amount_refunded);
+    let charge_id = charge["id"].clone();
+    let event = build_event("charge.refunded", charge);
+    match send_signed_webhook(&state, &event).await {
+        Ok(()) => axum::Json(json!({"sent": true, "charge": charge_id})).into_response(),
+        Err(e) => {
+            warn!(invoice = %invoice, error = %e, "charge.refunded not delivered");
+            (
+                StatusCode::BAD_GATEWAY,
+                axum::Json(json!({"sent": false, "error": e.to_string()})),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// A succeeded Charge for `invoice`, refunded by `amount_refunded` of `amount`.
+fn charge_json(invoice: &str, amount: i64, amount_refunded: i64) -> Value {
+    json!({
+        "id": format!("ch_fake{}", short_id()),
+        "object": "charge",
+        "amount": amount,
+        "amount_captured": amount,
+        "amount_refunded": amount_refunded,
+        "currency": "usd",
+        "customer": "cus_fake",
+        "invoice": invoice,
+        "livemode": false,
+        "paid": true,
+        "refunded": amount_refunded == amount,
+        "status": "succeeded",
+        "balance_transaction": "txn_fake",
+        "billing_details": { "address": { "city": null, "country": null, "line1": null, "line2": null, "postal_code": null, "state": null }, "email": null, "name": null, "phone": null },
+        "calculated_statement_descriptor": null,
+        "captured": true,
+        "description": null,
+        "disputed": false,
+        "failure_code": null,
+        "failure_message": null,
+        "fraud_details": {},
+        "metadata": {},
+        "outcome": null,
+        "payment_intent": null,
+        "payment_method": "pm_fake",
+        "payment_method_details": { "type": "card", "card": { "brand": "visa", "last4": "4242", "exp_month": 12, "exp_year": 2030, "country": "US", "funding": "credit" } },
+        "receipt_url": null,
+        "source": null,
+        "statement_descriptor": null,
+        "statement_descriptor_suffix": null,
+        "created": unix_now(),
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Webhook plumbing
 // ---------------------------------------------------------------------------
 
@@ -867,6 +959,24 @@ mod tests {
         })
         .await;
         assert_eq!(sent.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn charge_refunded_event_parses_as_a_stripe_charge() {
+        let event = build_event("charge.refunded", charge_json("in_t", 500, 500));
+        let event: stripe::Event = serde_json::from_value(event).unwrap();
+        let stripe::EventObject::Charge(charge) = event.data.object else {
+            panic!("expected a charge");
+        };
+        assert!(charge.refunded);
+        assert_eq!(charge.invoice.unwrap().id().as_str(), "in_t");
+    }
+
+    #[test]
+    fn partial_refund_is_not_marked_refunded() {
+        let c = charge_json("in_t", 500, 200);
+        assert_eq!(c["refunded"], false);
+        assert_eq!(c["amount_refunded"], 200);
     }
 
     #[test]

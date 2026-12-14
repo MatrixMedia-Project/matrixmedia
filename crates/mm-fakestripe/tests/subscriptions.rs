@@ -572,3 +572,56 @@ async fn cancel_paths() {
         .unwrap();
     assert_eq!(r.status(), 404);
 }
+
+#[tokio::test]
+async fn charge_refunded_hook_sends_a_signed_charge_and_reports_failures() {
+    let rx = common::webhook_receiver().await;
+    let fake = common::spawn_fake(&[("MM_FAKESTRIPE_WEBHOOK_URL", &rx.url)]).await;
+    let http = reqwest::Client::new();
+    let post = |form: Vec<(&'static str, &'static str)>| {
+        http.post(format!("{}/_mm/charge_refunded", fake.base))
+            .form(&form)
+            .send()
+    };
+
+    assert_eq!(post(vec![]).await.unwrap().status(), 400);
+    assert_eq!(
+        post(vec![("invoice", "sub_x")]).await.unwrap().status(),
+        400
+    );
+
+    let r = post(vec![("invoice", "in_fakeR")]).await.unwrap();
+    assert_eq!(r.status(), 200);
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(body["sent"], true);
+    let ev = next_event(&rx, 1).await;
+    assert_eq!(ev.type_, stripe::EventType::ChargeRefunded);
+    let stripe::EventObject::Charge(c) = &ev.data.object else {
+        panic!("expected a charge");
+    };
+    assert_eq!(c.id.as_str(), body["charge"].as_str().unwrap());
+    assert!(c.refunded);
+    assert_eq!((c.amount, c.amount_refunded), (500, 500));
+    assert_eq!(c.invoice.as_ref().unwrap().id().as_str(), "in_fakeR");
+
+    let r = post(vec![
+        ("invoice", "in_fakeR"),
+        ("amount", "900"),
+        ("amount_refunded", "300"),
+    ])
+    .await
+    .unwrap();
+    assert_eq!(r.status(), 200);
+    let ev = next_event(&rx, 2).await;
+    let stripe::EventObject::Charge(c) = &ev.data.object else {
+        panic!("expected a charge");
+    };
+    assert!(!c.refunded);
+    assert_eq!((c.amount, c.amount_refunded), (900, 300));
+
+    rx.status.store(500, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        post(vec![("invoice", "in_fakeR")]).await.unwrap().status(),
+        502
+    );
+}

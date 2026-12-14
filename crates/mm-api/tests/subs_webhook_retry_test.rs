@@ -482,7 +482,10 @@ async fn failed_event_answers_503_and_is_processed_on_redelivery() {
     // A past_due row past its grace: no access, and the gate caches that.
     let id = subscription(&s.pool, &f, Some(room), tier, "past_due", &sub_x).await;
     sqlx::query(
-        "UPDATE mm_subscriptions SET current_period_end = now() - interval '10 days' WHERE id = $1",
+        "UPDATE mm_subscriptions
+            SET current_period_end = now() - interval '10 days',
+                past_due_since = now() - interval '10 days'
+          WHERE id = $1",
     )
     .bind(id)
     .execute(&s.pool)

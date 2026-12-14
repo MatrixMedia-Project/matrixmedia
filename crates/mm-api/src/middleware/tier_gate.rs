@@ -153,7 +153,7 @@ pub async fn resolve_with_pool(
             AND COALESCE(s.room_id, '') IN ($3, '')
             AND ((s.status = 'active' AND s.current_period_end > now())
               OR (s.status = 'past_due'
-                  AND s.current_period_end + ($4 || ' days')::interval > now()))
+                  AND s.past_due_since + ($4 || ' days')::interval > now()))
           ORDER BY (COALESCE(s.room_id, '') = $3) DESC, t.tier_level DESC
           LIMIT 1",
     )

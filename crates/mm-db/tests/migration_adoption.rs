@@ -7,9 +7,18 @@
 //! without being run, and the server then boots green forever against a schema missing
 //! half its tables. `tracked != 0` means it can never self-heal.
 
+use std::sync::OnceLock;
+
 use sqlx::Executor;
+use tokio::sync::Mutex;
 
 use mm_db::test_support::require_or_try_pool as pool;
+
+/// Both tests rewrite the schema's migration state; one at a time.
+fn file_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
 
 #[tokio::test]
 async fn a_partially_migrated_database_is_not_adopted_and_heals() {
@@ -17,6 +26,7 @@ async fn a_partially_migrated_database_is_not_adopted_and_heals() {
         eprintln!("MM_DATABASE_URL not set — skipping");
         return;
     };
+    let _guard = file_lock().lock().await;
 
     // Wipe to a clean slate.
     pool.execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
@@ -104,16 +114,86 @@ async fn a_partially_migrated_database_is_not_adopted_and_heals() {
     all_files.sort();
     let newest_file = all_files.last().expect("at least one migration").clone();
     assert!(
-        newest_file.starts_with("V081__"),
-        "this test's probe below is hard-coded to V081's artifact \
-         (mm_stripe_direct_charges_migrated); the newest migration on disk is now \
+        newest_file.starts_with("V082__"),
+        "this test's probe below is hard-coded to V082's artifact \
+         (mm_past_due_since_migrated); the newest migration on disk is now \
          {newest_file} — update the probe alongside it"
     );
 
     let newest: Option<String> =
-        sqlx::query_scalar("SELECT to_regclass('public.mm_stripe_direct_charges_migrated')::text")
+        sqlx::query_scalar("SELECT to_regclass('public.mm_past_due_since_migrated')::text")
             .fetch_one(&pool)
             .await
             .expect("probe newest");
-    assert!(newest.is_some(), "V081 was skipped: {newest:?}");
+    assert!(newest.is_some(), "V082 was skipped: {newest:?}");
+}
+
+/// V082 starts a fresh grace for rows that are already `past_due` when it ships: the
+/// column does not exist on them yet, and a NULL `past_due_since` would end their
+/// access at once. Re-applying V082 over a `past_due` row whose column is still NULL
+/// is exactly the state a pre-V082 database is in.
+#[tokio::test]
+async fn the_migration_backfills_existing_past_due_rows() {
+    let Some(pool) = pool().await else {
+        eprintln!("MM_DATABASE_URL not set — skipping");
+        return;
+    };
+    let _guard = file_lock().lock().await;
+
+    mm_db::run_pg_migrations(&pool).await.expect("migrations");
+
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let creator = format!("@backfill-creator-{tag}:test");
+    let tier_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO mm_subscription_tiers (creator_user_id, name, price_cents, tier_level)
+         VALUES ($1, 'Gold', 999, 3) RETURNING id",
+    )
+    .bind(&creator)
+    .fetch_one(&pool)
+    .await
+    .expect("seed tier");
+    let sub_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO mm_subscriptions
+            (subscriber_user_id, creator_user_id, tier_id, status, current_period_end)
+         VALUES ($1, $2, $3, 'past_due', now() + interval '25 days') RETURNING id",
+    )
+    .bind(format!("@backfill-sub-{tag}:test"))
+    .bind(&creator)
+    .bind(tier_id)
+    .fetch_one(&pool)
+    .await
+    .expect("seed past_due subscription");
+
+    // Back to the pre-V082 state: past_due, no recorded failure time, V082 not applied.
+    // (The trigger fires on `status` only, so this UPDATE leaves the NULL alone.)
+    sqlx::query("UPDATE mm_subscriptions SET past_due_since = NULL WHERE id = $1")
+        .bind(sub_id)
+        .execute(&pool)
+        .await
+        .expect("clear past_due_since");
+    sqlx::query("DELETE FROM mm_schema_migrations WHERE name = 'V082_past_due_since'")
+        .execute(&pool)
+        .await
+        .expect("forget V082");
+
+    mm_db::run_pg_migrations(&pool).await.expect("re-apply V082");
+
+    let since: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT past_due_since FROM mm_subscriptions WHERE id = $1")
+            .bind(sub_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read past_due_since");
+    assert!(since.is_some(), "an existing past_due row must get a fresh grace");
+
+    sqlx::query("DELETE FROM mm_subscriptions WHERE id = $1")
+        .bind(sub_id)
+        .execute(&pool)
+        .await
+        .expect("cleanup subscription");
+    sqlx::query("DELETE FROM mm_subscription_tiers WHERE creator_user_id = $1")
+        .bind(&creator)
+        .execute(&pool)
+        .await
+        .expect("cleanup tier");
 }

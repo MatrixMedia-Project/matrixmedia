@@ -772,18 +772,12 @@ pub async fn create_donation(
         // V047: tagged at WRITE time — mock rows must never reach real
         // disbursement, and clients badge (never hide) the marker.
         is_mock: mock_user,
+        // The account the session lives on, in the insert itself: later
+        // events for this row are honoured only from that account, and the
+        // session's completion can arrive as soon as the row exists.
+        stripe_account_id: direct_account.clone(),
     };
     db.create_donation(&donation).await?;
-    if let Some(account) = direct_account.as_deref() {
-        // The account the session lives on: later events for this row are
-        // honoured only from that account.
-        sqlx::query("UPDATE mm_donations SET stripe_account_id = $2 WHERE id = $1")
-            .bind(donation_id)
-            .bind(account)
-            .execute(pg_pool(&state)?)
-            .await
-            .map_err(|e| MMError::Database(e.to_string()))?;
-    }
 
     state.metrics.donations_total.inc();
 
@@ -1661,7 +1655,8 @@ async fn succeed_donation_once(
            AND stripe_account_id IS NOT DISTINCT FROM $3::text
          RETURNING id, stream_id, donor_user_id, recipient_user_id, amount_cents,
                    currency, message, tier, pin_duration_secs, stripe_session_id,
-                   stripe_payment_intent_id, status, idempotency_key, created_at, bolt11, payment_hash, is_mock",
+                   stripe_payment_intent_id, status, idempotency_key, created_at, bolt11, payment_hash, is_mock,
+                   stripe_account_id",
     )
     .bind(session_id)
     .bind(payment_intent_id)

@@ -65,6 +65,7 @@ MM_ALLOW_MOCK=true
 MM_STRIPE_API_BASE=http://mm-fakestripe:8787/
 MM_STRIPE_SECRET_KEY=sk_test_local
 MM_STRIPE_WEBHOOK_SECRET=whsec_local
+MM_STRIPE_CONNECT_WEBHOOK_SECRET=whsec_local_connect
 EOF
 generate_secrets
 write_secret_files

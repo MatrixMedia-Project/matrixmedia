@@ -379,6 +379,17 @@ teardown() { teardown_tmp; }
   [ "$status" -eq 1 ] || { echo "$output"; return 1; }
 }
 
+# The Connect webhook secret is operator-supplied like the other Stripe values: install.sh
+# writes it to .env, the compose template hands it to mm-core (empty when .env predates it),
+# and the connect mode defaults to direct.
+@test "the compose template passes the Connect webhook secret and mode to mm-core" {
+  grep -q '^      MM_STRIPE_CONNECT_WEBHOOK_SECRET: ${MM_STRIPE_CONNECT_WEBHOOK_SECRET:-}$' "$DEPLOY_ROOT/docker-compose.tmpl.yml"
+  grep -q '^      MM_STRIPE_CONNECT_MODE: ${MM_STRIPE_CONNECT_MODE:-direct}$' "$DEPLOY_ROOT/docker-compose.tmpl.yml"
+  env_block="$(sed -n '/^cat > "\$MM_ROOT\/.env" <<EOF$/,/^EOF$/p' "$DEPLOY_ROOT/install.sh")"
+  [[ "$env_block" == *'MM_STRIPE_CONNECT_WEBHOOK_SECRET=${MM_STRIPE_CONNECT_WEBHOOK_SECRET:-}'* ]] || false
+  [[ "$env_block" == *'MM_STRIPE_CONNECT_MODE=${MM_STRIPE_CONNECT_MODE:-direct}'* ]] || false
+}
+
 # A caller that checks the status (`generate_secrets || die …`) switches set -e off inside
 # the function, so each step has to pass its failure on by itself; a failed openssl must
 # also never leave an empty KEY= line behind, which a later run would keep forever.

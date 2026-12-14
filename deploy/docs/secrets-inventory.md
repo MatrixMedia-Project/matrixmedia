@@ -79,7 +79,7 @@ applies even when the host has no `matrixmedia` group entry.
 > MinIO's own metadata — remove it with `docker volume rm <project>_minio-data`.
 
 Operator-supplied secrets (`MM_STRIPE_SECRET_KEY`, `MM_STRIPE_WEBHOOK_SECRET`,
-`MM_LNBITS_INVOICE_KEY`, `MM_LNBITS_ADMIN_KEY`) are not generated. `$MM_ROOT/.env`
+`MM_STRIPE_CONNECT_WEBHOOK_SECRET`, `MM_LNBITS_INVOICE_KEY`, `MM_LNBITS_ADMIN_KEY`) are not generated. `$MM_ROOT/.env`
 (written by `install.sh`) only seeds them: when mm-core starts with
 `MM_SETTINGS_ENCRYPTION_KEY` (the installer generates it) and finds one of them set,
 it stores the value, encrypted, in its database. From then on the database value wins

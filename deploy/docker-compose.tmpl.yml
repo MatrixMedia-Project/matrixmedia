@@ -97,6 +97,10 @@ services:
       MM_MONETIZATION_SUBSCRIPTIONS_ENABLED: ${MM_MONETIZATION_SUBSCRIPTIONS_ENABLED:-true}
       MM_STRIPE_SECRET_KEY: ${MM_STRIPE_SECRET_KEY}
       MM_STRIPE_WEBHOOK_SECRET: ${MM_STRIPE_WEBHOOK_SECRET}
+      # Connect endpoint secret (creators' own Stripe accounts); empty on an install whose
+      # .env predates it. mm-core will not start with Stripe on and this empty, demo mode excepted.
+      MM_STRIPE_CONNECT_WEBHOOK_SECRET: ${MM_STRIPE_CONNECT_WEBHOOK_SECRET:-}
+      MM_STRIPE_CONNECT_MODE: ${MM_STRIPE_CONNECT_MODE:-direct}
       MM_ALLOW_MOCK: ${MM_ALLOW_MOCK}
       MM_STRIPE_API_BASE: ${MM_STRIPE_API_BASE}
       MM_SYNAPSE_ADMIN_TOKEN: ${MM_SYNAPSE_ADMIN_TOKEN}

@@ -31,7 +31,7 @@ teardown() { teardown_tmp; }
 @test "rotate --list sends Stripe and LNbits key changes to the dashboard, with .env only as the fallback" {
   run bash "$DEPLOY_ROOT/mmctl" rotate --list
   [ "$status" -eq 0 ]
-  for k in MM_STRIPE_SECRET_KEY MM_STRIPE_WEBHOOK_SECRET MM_LNBITS_INVOICE_KEY MM_LNBITS_ADMIN_KEY; do
+  for k in MM_STRIPE_SECRET_KEY MM_STRIPE_WEBHOOK_SECRET MM_STRIPE_CONNECT_WEBHOOK_SECRET MM_LNBITS_INVOICE_KEY MM_LNBITS_ADMIN_KEY; do
     [[ "$output" == *"$k"* ]] || { echo "missing $k"; return 1; }
   done
   [[ "$output" == *"Operator Console -> Settings"*"Replace"*"Save"*"Apply & restart"* ]] || false

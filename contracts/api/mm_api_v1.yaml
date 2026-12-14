@@ -2093,7 +2093,9 @@ components:
             retry_after_ms: null
 
     CreatorNotOnboarded:
-      description: The creator has not completed Stripe Connect onboarding.
+      description: >-
+        The creator cannot take this payment yet (HTTP 412): they have not
+        completed Stripe Connect onboarding, or have no Lightning Address.
       content:
         application/json:
           schema:
@@ -4025,7 +4027,17 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
-          $ref: "#/components/responses/CreatorNotOnboarded"
+          description: >-
+            Legacy entry, kept because the committed contract baseline promises
+            it. The server answers 412 (`MM_CREATOR_NOT_ONBOARDED`) in this case.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: MM_CREATOR_NOT_ONBOARDED
+                message: "The creator has not completed payment onboarding."
+                retry_after_ms: null
         "412":
           description: |
             The creator cannot take this kind of payment yet: they have not
@@ -4120,6 +4132,18 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
+          description: >-
+            Legacy entry, kept because the committed contract baseline promises
+            it. The server answers 412 (`MM_CREATOR_NOT_ONBOARDED`) in this case.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: MM_CREATOR_NOT_ONBOARDED
+                message: "The creator has not completed payment onboarding."
+                retry_after_ms: null
+        "412":
           $ref: "#/components/responses/CreatorNotOnboarded"
         "501":
           $ref: "#/components/responses/MonetizationDisabled"

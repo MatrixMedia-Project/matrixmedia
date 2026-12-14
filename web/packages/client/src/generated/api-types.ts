@@ -3071,7 +3071,7 @@ export interface components {
                 "application/json": components["schemas"]["ErrorResponse"];
             };
         };
-        /** @description The creator has not completed Stripe Connect onboarding. */
+        /** @description The creator cannot take this payment yet (HTTP 412): they have not completed Stripe Connect onboarding, or have no Lightning Address. */
         CreatorNotOnboarded: {
             headers: {
                 [name: string]: unknown;
@@ -4808,7 +4808,22 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
-            403: components["responses"]["CreatorNotOnboarded"];
+            /** @description Legacy entry, kept because the committed contract baseline promises it. The server answers 412 (`MM_CREATOR_NOT_ONBOARDED`) in this case. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "error": "MM_CREATOR_NOT_ONBOARDED",
+                     *       "message": "The creator has not completed payment onboarding.",
+                     *       "retry_after_ms": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             404: components["responses"]["StreamNotFound"];
             /**
              * @description The creator cannot take this kind of payment yet: they have not
@@ -4888,7 +4903,23 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
-            403: components["responses"]["CreatorNotOnboarded"];
+            /** @description Legacy entry, kept because the committed contract baseline promises it. The server answers 412 (`MM_CREATOR_NOT_ONBOARDED`) in this case. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "error": "MM_CREATOR_NOT_ONBOARDED",
+                     *       "message": "The creator has not completed payment onboarding.",
+                     *       "retry_after_ms": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            412: components["responses"]["CreatorNotOnboarded"];
             501: components["responses"]["MonetizationDisabled"];
         };
     };

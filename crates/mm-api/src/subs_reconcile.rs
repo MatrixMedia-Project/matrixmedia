@@ -98,6 +98,9 @@ struct LocalSub {
     status: String,
     current_period_end: chrono::DateTime<chrono::Utc>,
     stripe_subscription_id: String,
+    /// The Stripe account the subscription lives on; `None` is the platform.
+    stripe_account_id: Option<String>,
+    /// The tier's price on that account, from `mm_tier_prices`.
     stripe_price_id: Option<String>,
 }
 
@@ -149,17 +152,20 @@ async fn run_inner(
     state: &SharedState,
     pool: &PgPool,
 ) -> Result<(usize, Vec<Mismatch>), MMError> {
-    let Some(client) = &state.stripe_client else {
+    if state.stripe_client.is_none() {
         return Err(MMError::api(
             ErrorCode::MonetizationDisabled,
             "no Stripe client configured; reconcile skipped",
         ));
-    };
+    }
     let rows = sqlx::query_as::<_, LocalSub>(
         "SELECT s.id, s.status, s.current_period_end, s.stripe_subscription_id,
-                t.stripe_price_id
+                s.stripe_account_id, p.stripe_price_id
          FROM mm_subscriptions s
          JOIN mm_subscription_tiers t ON t.id = s.tier_id
+         LEFT JOIN mm_tier_prices p
+                ON p.tier_id = t.id
+               AND p.stripe_account_id IS NOT DISTINCT FROM s.stripe_account_id
          WHERE s.stripe_subscription_id LIKE 'sub_%'
            AND s.status IN ('active', 'past_due', 'incomplete')
          ORDER BY s.updated_at
@@ -170,12 +176,19 @@ async fn run_inner(
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
 
-    Ok((rows.len(), check_rows(client, &rows).await))
+    let clients = |account: Option<&str>| crate::stripe_accounts::stripe_client_for(state, account);
+    Ok((rows.len(), check_rows(&clients, pool, &rows).await))
 }
 
-/// Compares each row with Stripe. A row that cannot be checked becomes a
-/// mismatch of its own and the run carries on with the next row.
-async fn check_rows(client: &stripe::Client, rows: &[LocalSub]) -> Vec<Mismatch> {
+/// Compares each row with Stripe, on the row's own account (`client_for`
+/// gives the client for an account; `None` is the platform). A row that
+/// cannot be checked becomes a mismatch of its own and the run carries on
+/// with the next row.
+async fn check_rows(
+    client_for: &(dyn Fn(Option<&str>) -> Option<stripe::Client> + Sync),
+    pool: &PgPool,
+    rows: &[LocalSub],
+) -> Vec<Mismatch> {
     let mut mismatches = Vec::new();
     for row in rows {
         let Ok(sid) = row.stripe_subscription_id.parse::<stripe::SubscriptionId>() else {
@@ -188,14 +201,47 @@ async fn check_rows(client: &stripe::Client, rows: &[LocalSub]) -> Vec<Mismatch>
             });
             continue;
         };
-        match stripe::Subscription::retrieve(client, &sid, &[]).await {
-            Ok(stripe_sub) => mismatches.extend(compare(
-                row.id,
-                &row.status,
-                row.current_period_end,
-                row.stripe_price_id.as_deref(),
-                &stripe_sub,
-            )),
+        let Some(client) = client_for(row.stripe_account_id.as_deref()) else {
+            tracing::error!(
+                subscription_id = %row.id,
+                account = row.stripe_account_id.as_deref().unwrap_or(""),
+                "Stripe account stored on the row is not a valid account id"
+            );
+            mismatches.push(Mismatch {
+                subscription_id: row.id,
+                stripe_subscription_id: row.stripe_subscription_id.clone(),
+                field: "account",
+                local: row.stripe_account_id.clone().unwrap_or_default(),
+                stripe: "not a valid Stripe account id".into(),
+            });
+            continue;
+        };
+        match stripe::Subscription::retrieve(&client, &sid, &[]).await {
+            Ok(stripe_sub) => {
+                let found = compare(
+                    row.id,
+                    &row.status,
+                    row.current_period_end,
+                    row.stripe_price_id.as_deref(),
+                    &stripe_sub,
+                );
+                for m in found {
+                    // A price on this account that maps to no tier (an
+                    // orphan duplicate) is tolerated, as the webhook sync
+                    // tolerates it: the row's tier is left as it is.
+                    if m.field == "price"
+                        && !price_known(pool, &m.stripe, row.stripe_account_id.as_deref()).await
+                    {
+                        tracing::warn!(
+                            subscription_id = %row.id,
+                            price_id = %m.stripe,
+                            "Stripe price maps to no tier on this account; not reported"
+                        );
+                        continue;
+                    }
+                    mismatches.push(m);
+                }
+            }
             Err(e) => mismatches.push(Mismatch {
                 subscription_id: row.id,
                 stripe_subscription_id: row.stripe_subscription_id.clone(),
@@ -206,6 +252,21 @@ async fn check_rows(client: &stripe::Client, rows: &[LocalSub]) -> Vec<Mismatch>
         }
     }
     mismatches
+}
+
+/// Whether `price_id` is a tier's price on `account`. A lookup error counts
+/// as known, so a database hiccup reports the mismatch instead of hiding it.
+async fn price_known(pool: &PgPool, price_id: &str, account: Option<&str>) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM mm_tier_prices
+                         WHERE stripe_price_id = $1
+                           AND stripe_account_id IS NOT DISTINCT FROM $2::text)",
+    )
+    .bind(price_id)
+    .bind(account)
+    .fetch_one(pool)
+    .await
+    .unwrap_or(true)
 }
 
 const FIRST_PASS_DELAY: Duration = Duration::from_secs(60);
@@ -293,9 +354,11 @@ mod tests {
             status: "active".into(),
             current_period_end: chrono::Utc::now(),
             stripe_subscription_id: sid.into(),
+            stripe_account_id: None,
             stripe_price_id: None,
         };
-        let out = check_rows(&dead, &[row("subXlegacy"), row("sub_next")]).await;
+        let pool = PgPool::connect_lazy("postgres://unused@127.0.0.1:9/unused").expect("lazy pool");
+        let out = check_rows(&|_| Some(dead.clone()), &pool, &[row("subXlegacy"), row("sub_next")]).await;
         let fields: Vec<&str> = out.iter().map(|m| m.field).collect();
         assert_eq!(fields, vec!["parse", "retrieve"]);
         assert_eq!(out[0].local, "subXlegacy");

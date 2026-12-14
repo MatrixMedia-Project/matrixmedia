@@ -1248,13 +1248,70 @@ fn stripe_call_error(e: stripe::StripeError) -> MMError {
     MMError::api(ErrorCode::PaymentFailed, "Payment processing failed")
 }
 
-/// Stripe's current state of `stripe_sub_id`, read when there is a Stripe
-/// client and the id is a real `sub_` id; `None` otherwise.
+/// The Stripe client for objects on `account` (a subscription row's
+/// `stripe_account_id`; `None` is the platform account). `Ok(None)` when the
+/// server has no Stripe client. An account id that does not parse is a
+/// permanent error for that row: it never falls back to the platform client,
+/// which would act on the wrong account.
+fn client_for_account(
+    state: &SharedState,
+    account: Option<&str>,
+) -> Result<Option<stripe::Client>, MMError> {
+    if state.stripe_client.is_none() {
+        return Ok(None);
+    }
+    match crate::stripe_accounts::stripe_client_for(state, account) {
+        Some(client) => Ok(Some(client)),
+        None => {
+            tracing::error!(
+                account = account.unwrap_or(""),
+                "Stripe account stored on the row is not a valid account id"
+            );
+            Err(MMError::Internal(
+                "stored Stripe account id is not valid".to_string(),
+            ))
+        }
+    }
+}
+
+/// The Stripe account a subscription's objects live on, read from its row:
+/// `Some(account)` for a direct row, `Some(None)` for a platform (destination)
+/// row, `None` when no row carries `stripe_sub_id`.
+async fn subscription_row_account(
+    pool: &PgPool,
+    stripe_sub_id: &str,
+) -> Result<Option<Option<String>>, MMError> {
+    sqlx::query_scalar::<_, Option<String>>(
+        "SELECT stripe_account_id FROM mm_subscriptions WHERE stripe_subscription_id = $1",
+    )
+    .bind(stripe_sub_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))
+}
+
+/// The account to talk to Stripe on for a subscription named by a webhook:
+/// the row's own account, or (no such row) the account the event came from.
+async fn webhook_subscription_account(
+    pool: &PgPool,
+    stripe_sub_id: &str,
+    event: &stripe::Event,
+) -> Result<Option<String>, MMError> {
+    Ok(match subscription_row_account(pool, stripe_sub_id).await? {
+        Some(account) => account,
+        None => event.account.clone(),
+    })
+}
+
+/// Stripe's current state of `stripe_sub_id` on `account` (the row's
+/// account), read when there is a Stripe client and the id is a real `sub_`
+/// id; `None` otherwise.
 async fn current_stripe_subscription(
     state: &SharedState,
     stripe_sub_id: &str,
+    account: Option<&str>,
 ) -> Result<Option<stripe::Subscription>, MMError> {
-    let Some(client) = &state.stripe_client else {
+    let Some(client) = client_for_account(state, account)? else {
         return Ok(None);
     };
     if !stripe_sub_id.starts_with("sub_") {
@@ -1263,7 +1320,7 @@ async fn current_stripe_subscription(
     let sid: stripe::SubscriptionId = stripe_sub_id
         .parse()
         .map_err(|_| MMError::Internal(format!("Invalid subscription id {stripe_sub_id}")))?;
-    stripe::Subscription::retrieve(client, &sid, &[])
+    stripe::Subscription::retrieve(&client, &sid, &[])
         .await
         .map(Some)
         .map_err(stripe_call_error)
@@ -1622,8 +1679,11 @@ async fn handle_invoice_payment_failed(
         Ok(p) => p,
         Err(_) => return Ok(()),
     };
-    if let Some(current) = current_stripe_subscription(state, &stripe_sub_id).await? {
-        sync_subscription_row(state, pool, &current).await?;
+    let account = webhook_subscription_account(pool, &stripe_sub_id, event).await?;
+    if let Some(current) =
+        current_stripe_subscription(state, &stripe_sub_id, account.as_deref()).await?
+    {
+        sync_subscription_row(state, pool, &current, account.as_deref()).await?;
         if matches!(
             current.status,
             stripe::SubscriptionStatus::PastDue | stripe::SubscriptionStatus::Unpaid
@@ -1672,8 +1732,11 @@ async fn handle_invoice_paid(
         Ok(p) => p,
         Err(_) => return Ok(()),
     };
-    if let Some(current) = current_stripe_subscription(state, &stripe_sub_id).await? {
-        sync_subscription_row(state, pool, &current).await?;
+    let account = webhook_subscription_account(pool, &stripe_sub_id, event).await?;
+    if let Some(current) =
+        current_stripe_subscription(state, &stripe_sub_id, account.as_deref()).await?
+    {
+        sync_subscription_row(state, pool, &current, account.as_deref()).await?;
         return record_invoice(pool, &stripe_sub_id, invoice).await;
     }
     let row = sqlx::query_as::<_, SubscriptionChangeRow>(
@@ -1738,18 +1801,22 @@ async fn handle_subscription_updated(
         Ok(p) => p,
         Err(_) => return Ok(()),
     };
-    match current_stripe_subscription(state, sub.id.as_str()).await? {
-        Some(current) => sync_subscription_row(state, pool, &current).await,
-        None => sync_subscription_row(state, pool, sub).await,
+    let account = webhook_subscription_account(pool, sub.id.as_str(), event).await?;
+    match current_stripe_subscription(state, sub.id.as_str(), account.as_deref()).await? {
+        Some(current) => sync_subscription_row(state, pool, &current, account.as_deref()).await,
+        None => sync_subscription_row(state, pool, sub, account.as_deref()).await,
     }
 }
 
 /// Set the local row from `sub`: status, period end, pending-cancellation
-/// flag and tier (by the first item's price). A cancelled row stays cancelled.
+/// flag and tier (by the first item's price, looked up in `mm_tier_prices` on
+/// the row's `account`). A price that maps to no tier leaves the tier as it
+/// is. A cancelled row stays cancelled.
 async fn sync_subscription_row(
     state: &SharedState,
     pool: &PgPool,
     sub: &stripe::Subscription,
+    account: Option<&str>,
 ) -> Result<(), MMError> {
     let status = match sub.status {
         stripe::SubscriptionStatus::Active => "active",
@@ -1769,13 +1836,27 @@ async fn sync_subscription_row(
         .and_then(|i| i.price.as_ref())
         .map(|p| p.id.as_str().to_owned());
     let new_tier: Option<Uuid> = match &price_id {
-        Some(pid) => sqlx::query_scalar(
-            "SELECT id FROM mm_subscription_tiers WHERE stripe_price_id = $1",
-        )
-        .bind(pid)
-        .fetch_optional(pool)
-        .await
-        .map_err(|e| MMError::Database(e.to_string()))?,
+        Some(pid) => {
+            let tier: Option<Uuid> = sqlx::query_scalar(
+                "SELECT tier_id FROM mm_tier_prices
+                  WHERE stripe_price_id = $1
+                    AND stripe_account_id IS NOT DISTINCT FROM $2::text
+                  LIMIT 1",
+            )
+            .bind(pid)
+            .bind(account)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| MMError::Database(e.to_string()))?;
+            if tier.is_none() {
+                tracing::warn!(
+                    stripe_subscription_id = %sub.id,
+                    price_id = %pid,
+                    "Stripe price maps to no tier on this account; tier left unchanged"
+                );
+            }
+            tier
+        }
         None => None,
     };
     let row = sqlx::query_as::<_, SubscriptionChangeRow>(
@@ -1847,8 +1928,14 @@ async fn handle_charge_revoked(
         .flatten(),
         None => None,
     };
-    // Otherwise walk charge -> invoice -> subscription through the client.
-    let stripe_sub_id = match (recorded, &state.stripe_client) {
+    // Otherwise walk charge -> invoice -> subscription through the client,
+    // on the account the event came from (the platform on the platform
+    // endpoint).
+    let event_client = match &recorded {
+        Some(_) => None,
+        None => client_for_account(state, event.account.as_deref())?,
+    };
+    let stripe_sub_id = match (recorded, &event_client) {
         (Some(id), _) => Some(id),
         (None, Some(client)) => {
             let invoice_id = match (invoice_id, charge_id) {
@@ -1893,18 +1980,25 @@ async fn handle_charge_revoked(
     }
     // Keyed on the resolved id, not on the UPDATE returning a row: the
     // redelivery after a failed cancel finds the row already cancelled and
-    // still cancels at Stripe.
-    cancel_at_stripe_now(state, &stripe_sub_id).await
+    // still cancels at Stripe. The cancel runs on the row's own account.
+    let account = webhook_subscription_account(pool, &stripe_sub_id, event).await?;
+    cancel_at_stripe_now(state, &stripe_sub_id, account.as_deref()).await
 }
 
-/// End `stripe_sub_id` at Stripe now, so it is never billed again. Without a
+/// End `stripe_sub_id` at Stripe now, so it is never billed again, on
+/// `account` (the row's Stripe account; `None` is the platform). Without a
 /// Stripe client, or for an id that is not a real `sub_` id (a mock row),
 /// there is nothing to end. A subscription Stripe already ended, or no
 /// longer has (404), counts as ended.
-async fn cancel_at_stripe_now(state: &SharedState, stripe_sub_id: &str) -> Result<(), MMError> {
-    let Some(client) = &state.stripe_client else {
+async fn cancel_at_stripe_now(
+    state: &SharedState,
+    stripe_sub_id: &str,
+    account: Option<&str>,
+) -> Result<(), MMError> {
+    let Some(client) = client_for_account(state, account)? else {
         return Ok(());
     };
+    let client = &client;
     if !stripe_sub_id.starts_with("sub_") {
         return Ok(());
     }
@@ -2955,10 +3049,12 @@ pub async fn cancel_subscription(
     match sub.status.as_str() {
         "active" if sub.cancel_at_period_end => {}
         "active" => {
-            if let (Some(stripe_id), Some(client)) =
-                (&sub.stripe_subscription_id, &state.stripe_client)
-                && stripe_id.starts_with("sub_")
+            if let (Some(stripe_id), Some(client)) = (
+                &sub.stripe_subscription_id,
+                client_for_account(&state, sub.stripe_account_id.as_deref())?,
+            ) && stripe_id.starts_with("sub_")
             {
+                let client = &client;
                 let sid: stripe::SubscriptionId = stripe_id.parse().map_err(|_| {
                     MMError::Internal(format!("Invalid subscription id {stripe_id}"))
                 })?;
@@ -3004,7 +3100,8 @@ pub async fn cancel_subscription(
             if sub.status == "past_due"
                 && let Some(stripe_id) = &sub.stripe_subscription_id
             {
-                cancel_at_stripe_now(&state, stripe_id).await?;
+                cancel_at_stripe_now(&state, stripe_id, sub.stripe_account_id.as_deref())
+                    .await?;
             }
             end_subscription_now(&state, pool, subscription_id, &sub.status).await?;
         }
@@ -3072,6 +3169,8 @@ struct OwnedSubRow {
     status: String,
     cancel_at_period_end: bool,
     stripe_subscription_id: Option<String>,
+    /// The Stripe account the subscription lives on; `None` is the platform.
+    stripe_account_id: Option<String>,
 }
 
 /// The caller's subscription: 404 when there is none, 403 when it is someone
@@ -3087,7 +3186,7 @@ async fn load_owned_sub(
     let read = || async {
         sqlx::query_as::<_, OwnedSubRow>(
             "SELECT subscriber_user_id, creator_user_id, room_id, tier_id, status,
-                    cancel_at_period_end, stripe_subscription_id
+                    cancel_at_period_end, stripe_subscription_id, stripe_account_id
              FROM mm_subscriptions WHERE id = $1",
         )
         .bind(subscription_id)
@@ -3135,15 +3234,17 @@ pub async fn resume_subscription(
             .into());
         }
         // Clear the pending cancel at Stripe too, when we can reach it.
-        if let (Some(stripe_id), Some(client)) = (&sub.stripe_subscription_id, &state.stripe_client)
-            && stripe_id.starts_with("sub_")
+        if let (Some(stripe_id), Some(client)) = (
+            &sub.stripe_subscription_id,
+            client_for_account(&state, sub.stripe_account_id.as_deref())?,
+        ) && stripe_id.starts_with("sub_")
         {
             let sid: stripe::SubscriptionId = stripe_id
                 .parse()
                 .map_err(|_| MMError::Stripe("Invalid subscription ID format".to_string()))?;
             let mut params = stripe::UpdateSubscription::default();
             params.cancel_at_period_end = Some(false);
-            stripe::Subscription::update(client, &sid, params)
+            stripe::Subscription::update(&client, &sid, params)
                 .await
                 .map_err(|e| MMError::Stripe(e.to_string()))?;
         }
@@ -3244,16 +3345,27 @@ pub async fn change_subscription_tier(
 
     // Swap the price at Stripe (it prorates); skip when there is nothing
     // real to talk to (mock/synthetic ids), the DB swap below still lands.
-    if let (Some(stripe_id), Some(client), Some(price_id)) = (
+    // Everything runs on the subscription's own account, so the target price
+    // is ensured there (a row from before a reconnect keeps its old account,
+    // or the platform's).
+    if let (Some(stripe_id), Some(client)) = (
         &sub.stripe_subscription_id,
-        &state.stripe_client,
-        &tier.stripe_price_id,
+        client_for_account(&state, sub.stripe_account_id.as_deref())?,
     ) && stripe_id.starts_with("sub_")
     {
+        let price_id = crate::stripe_accounts::ensure_tier_price_for(
+            &state,
+            tier.id,
+            &tier.name,
+            tier.price_cents,
+            &tier.currency,
+            sub.stripe_account_id.as_deref(),
+        )
+        .await?;
         let sid: stripe::SubscriptionId = stripe_id
             .parse()
             .map_err(|_| MMError::Stripe("Invalid subscription ID format".to_string()))?;
-        let current = stripe::Subscription::retrieve(client, &sid, &[])
+        let current = stripe::Subscription::retrieve(&client, &sid, &[])
             .await
             .map_err(|e| MMError::Stripe(e.to_string()))?;
         let item_id = current
@@ -3272,7 +3384,7 @@ pub async fn change_subscription_tier(
         // re-export; build it from its wire value so the type is inferred.
         params.proration_behavior =
             Some(serde_json::from_value(json!("create_prorations")).expect("proration enum"));
-        stripe::Subscription::update(client, &sid, params)
+        stripe::Subscription::update(&client, &sid, params)
             .await
             .map_err(|e| MMError::Stripe(e.to_string()))?;
     }

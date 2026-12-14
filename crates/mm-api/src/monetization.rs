@@ -2064,7 +2064,7 @@ async fn handle_subscription_deleted(
 }
 
 /// GA lifecycle (TWITCH-70): a renewal invoice failed. The subscription
-/// goes `past_due`; access continues to period end + grace in the
+/// goes `past_due`; access continues for the grace days from now in the
 /// entitlement query while Stripe retries. The invoice is recorded as the
 /// newest receipt either way.
 ///

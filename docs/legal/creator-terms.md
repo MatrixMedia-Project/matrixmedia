@@ -35,8 +35,8 @@ disconnect it at any time from their Stripe dashboard.
 - The creator pays Stripe's processing fees on those charges, and the
   platform fee above, if any.
 - Subscriptions renew monthly until cancelled. Tier changes are prorated
-  by Stripe. A failed renewal enters a short grace period; access ends
-  when the grace period lapses.
+  by Stripe. A failed renewal keeps access for 3 days while the card is
+  retried; access ends after that unless the payment succeeds.
 - The creator handles refunds and disputes for their own sales, in their
   Stripe dashboard. When a payment is fully refunded or a dispute is
   opened, MatrixMedia revokes access to the related subscription and the

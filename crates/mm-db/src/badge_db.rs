@@ -39,7 +39,7 @@ pub async fn active_tier_badges(
            AND s.subscriber_user_id = ANY($2)
            AND ((s.status = 'active' AND s.current_period_end > now())
              OR (s.status = 'past_due'
-                 AND s.current_period_end + interval '3 days' > now()))
+                 AND s.past_due_since + interval '3 days' > now()))
          ORDER BY s.subscriber_user_id, t.tier_level DESC",
     )
     .bind(creator_user_id)

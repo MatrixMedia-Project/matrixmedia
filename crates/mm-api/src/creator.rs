@@ -634,8 +634,9 @@ async fn get_my_earnings(
     .map_err(|e| MMError::Database(e.to_string()))?;
 
     // Lightning split. Stripe sessions are prefixed `cs_`; the LNURL-pay
-    // path stores the donation UUID instead, and LNBits stores the BOLT11
-    // payment hash. So `stripe_session_id NOT LIKE 'cs_%'` is a reliable
+    // path stores the donation UUID instead (rows from the removed
+    // operator-wallet rail hold the BOLT11 payment hash). So
+    // `stripe_session_id NOT LIKE 'cs_%'` is a reliable
     // proxy for "this donation went via Lightning" until V018 adds a
     // dedicated `payment_provider` column.
     //

@@ -3813,11 +3813,10 @@ async fn public_view_recording(
 // ---------------------------------------------------------------------------
 // Share-link Lightning paywall (slice 2, V059): the host prices a stream
 // or recording in sats; an anonymous share-link viewer pays a BOLT11
-// invoice (LNURL-pay to the host's Lightning address, or the operator's
-// LNBits wallet when the host has none) and proves settlement with the
-// invoice preimage — SHA256(preimage) == payment_hash, the same
-// cryptographic proof as donations — or, for LNBits-issued invoices, by
-// the status endpoint's check_payment poll. Settlement mints a bearer
+// invoice (LNURL-pay to the host's own Lightning address; a host without
+// one is refused) and proves settlement with the invoice preimage —
+// SHA256(preimage) == payment_hash, the same cryptographic proof as
+// donations. Settlement mints a bearer
 // access token (only its hash is stored) that the public gates accept
 // via require_paywall_admission. Claims live in mm_paywall_claims on
 // the always-present signup pool, like share grants; invoice creation
@@ -3893,8 +3892,8 @@ pub struct PaywallProofRequest {
 pub struct PaywallProofResponse {
     pub claim_id: String,
     pub status: String,
-    /// Bearer access token, present exactly once: on the proof (or
-    /// status poll) that settles the claim. The server stores only its
+    /// Bearer access token, present exactly once: on the proof that
+    /// settles the claim. The server stores only its
     /// hash, so clients must persist it immediately — it cannot be
     /// re-issued.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3918,8 +3917,9 @@ pub struct PaywallStatusResponse {
     pub amount_sats: i64,
     /// Claim expiry, RFC 3339.
     pub expires_at: String,
-    /// Present only on the poll that settles the claim (see
-    /// [`PaywallProofResponse::access_token`]).
+    /// Never set: a claim settles only through the proof, which carries
+    /// the token (see [`PaywallProofResponse::access_token`]). The field
+    /// stays so existing clients keep parsing this response.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access_token: Option<String>,
 }
@@ -4005,7 +4005,7 @@ async fn scoped_paywall_claim(
 
 /// Settle a pending claim and mint its bearer access token. `Ok(Some)`
 /// is the one true settlement; `Ok(None)` means the guarded update
-/// matched nothing (already settled by a racing proof/poll — that
+/// matched nothing (already settled by a racing proof — that
 /// caller's token is the only copy).
 async fn settle_paywall_claim(
     state: &SharedState,
@@ -4036,16 +4036,14 @@ async fn settle_paywall_claim(
     }
 }
 
-/// Create the invoice + claim for one priced target. Mirrors the
-/// donation routing: LNURL-pay to the recipient's Lightning address
-/// when they publish one (true P2P, no operator custody), else the
-/// registry's Lightning provider (LNBits). Either way the returned
-/// BOLT11 is amount-asserted against the price and its payment hash
-/// parsed server-side before anything is stored — an invoice we cannot
-/// verify later is never handed out.
+/// Create the invoice + claim for one priced target: LNURL-pay to the
+/// recipient's own Lightning address (true P2P, no operator custody). A
+/// recipient without one is refused (412); there is no operator wallet
+/// to invoice instead. The returned BOLT11 is amount-asserted against
+/// the price and its payment hash parsed server-side before anything is
+/// stored — an invoice we cannot verify later is never handed out.
 async fn create_paywall_invoice(
     state: &SharedState,
-    cfg: &mm_core::config::Config,
     kind: &str,
     target_id: &str,
     grant_id: &str,
@@ -4059,68 +4057,28 @@ async fn create_paywall_invoice(
         .and_then(|c| c.lightning_address.as_deref())
         .filter(|a| !a.is_empty());
 
-    let (bolt11, is_mock) = if let Some(addr) = lnurl_address {
-        let amount_msat = (price_sats as u64).saturating_mul(1_000);
-        let invoice = state
-            .lnurl_client
-            .request_invoice(
-                addr,
-                amount_msat,
-                Some("MatrixMedia share-link access"),
-            )
-            .await
-            .map_err(|e| MMError::Lightning(format!("LNURL-pay {addr}: {e}")))?;
-        (invoice.pr, false)
-    } else {
-        let registry = crate::guards::payment_registry(state)?;
-        let provider = registry.get("lightning").ok_or_else(|| {
-            MMError::api(
-                ErrorCode::CreatorNotOnboarded,
-                "the host has no Lightning address and no Lightning provider is configured",
-            )
-        })?;
-        let is_mock = provider.is_mock();
-        let claim_uuid = uuid::Uuid::parse_str(&claim_id).unwrap_or_default();
-        let base_url = cfg
-            .server
-            .public_url
-            .as_deref()
-            .unwrap_or("https://localhost:6167");
-        let mut metadata = std::collections::HashMap::with_capacity(3);
-        metadata.insert("paywall_claim_id".to_owned(), claim_id.clone());
-        metadata.insert("kind".to_owned(), kind.to_owned());
-        metadata.insert("target_id".to_owned(), target_id.to_owned());
-        let resp = registry
-            .create_checkout(
-                "lightning",
-                mm_payment::provider::CheckoutRequest {
-                    mode: mm_payment::provider::CheckoutMode::Payment,
-                    amount_cents: Some(price_sats),
-                    currency: "sats".to_owned(),
-                    creator_account_id: String::new(),
-                    platform_fee_cents: Some(0),
-                    success_url: crate::return_pages::checkout_success_url(
-                        base_url,
-                        crate::return_pages::CheckoutKind::Paywall,
-                        claim_uuid,
-                    ),
-                    cancel_url: crate::return_pages::checkout_cancel_url(
-                        base_url,
-                        crate::return_pages::CheckoutKind::Paywall,
-                        claim_uuid,
-                    ),
-                    metadata,
-                    price_id: None,
-                    charge_mode: mm_payment::provider::ChargeMode::Destination,
-                    automatic_tax: false,
-                },
-            )
-            .await
-            .map_err(|e| MMError::Lightning(e.to_string()))?;
-        (resp.checkout_url, is_mock)
+    let Some(addr) = lnurl_address else {
+        return Err(MMError::api(
+            ErrorCode::CreatorNotOnboarded,
+            crate::monetization::LIGHTNING_ADDRESS_REQUIRED,
+        )
+        .into());
     };
+    let amount_msat = (price_sats as u64).saturating_mul(1_000);
+    let invoice = state
+        .lnurl_client
+        .request_invoice(
+            addr,
+            amount_msat,
+            Some("MatrixMedia share-link access"),
+        )
+        .await
+        .map_err(|e| MMError::Lightning(format!("LNURL-pay {addr}: {e}")))?;
+    let bolt11 = invoice.pr;
+    // Invoices come from the host's wallet, never from a mock rail.
+    let is_mock = false;
 
-    // The wallet/provider must have invoiced exactly the price: a
+    // The wallet must have invoiced exactly the price: a
     // cheaper invoice would settle for less than the host asked, an
     // amountless one for whatever the payer chose.
     mm_payment::bolt11::assert_invoice_amount_sats(&bolt11, price_sats as u64).map_err(|e| {
@@ -4210,11 +4168,9 @@ async fn submit_paywall_proof(
     })
 }
 
-/// Shared status core for both kinds. A pending claim first asks the
-/// Lightning provider (LNBits) whether its invoice settled — the
-/// secondary rail for wallets that never reveal a preimage. "Cannot
-/// tell" is never treated as paid. The access token rides the poll
-/// that settles the claim, and only that poll.
+/// Shared status core for both kinds. A claim settles only through the
+/// preimage proof, so this reports what is stored, plus expiry as soon
+/// as it is true.
 async fn paywall_claim_status(
     state: &SharedState,
     kind: &str,
@@ -4225,29 +4181,9 @@ async fn paywall_claim_status(
         scoped_paywall_claim(state, kind, target_id, &body.grant_id, &body.claim_id).await?;
 
     let mut status = claim.status.clone();
-    let mut access_token = None;
-    if status == "pending" {
-        if let Some(registry) = state.payment_registry.as_deref()
-            && let Some(provider) = registry.get("lightning")
-        {
-            match provider.check_lightning_payment(&claim.payment_hash).await {
-                Ok(Some(true)) => {
-                    access_token = settle_paywall_claim(state, &claim).await?;
-                    status = "succeeded".to_string();
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::warn!(
-                        claim_id = %claim.id, error = %e,
-                        "paywall status: Lightning provider check failed, staying pending"
-                    );
-                }
-            }
-        }
-        if status == "pending" && claim.expires_at <= chrono::Utc::now() {
-            // The sweep persists this; report it as soon as it is true.
-            status = "expired".to_string();
-        }
+    if status == "pending" && claim.expires_at <= chrono::Utc::now() {
+        // The sweep persists this; report it as soon as it is true.
+        status = "expired".to_string();
     }
 
     Ok(PaywallStatusResponse {
@@ -4255,7 +4191,8 @@ async fn paywall_claim_status(
         status,
         amount_sats: claim.amount_sats,
         expires_at: claim.expires_at.to_rfc3339(),
-        access_token,
+        // Only the proof that settles a claim carries its token.
+        access_token: None,
     })
 }
 
@@ -4316,7 +4253,7 @@ async fn put_stream_paywall_price(
         (status = 402, description = "Stream is subscription-gated, or the Lightning rail refused", body = ErrorResponse),
         (status = 404, description = "Stream not found, not public, or the grant is unknown, revoked, expired, or for another stream", body = ErrorResponse),
         (status = 410, description = "Stream already ended", body = ErrorResponse),
-        (status = 412, description = "Host has no Lightning address and no Lightning provider is configured", body = ErrorResponse),
+        (status = 412, description = "The host has not added a Lightning Address", body = ErrorResponse),
         (status = 501, description = "Monetization is not enabled", body = ErrorResponse),
     ),
 )]
@@ -4342,7 +4279,6 @@ async fn create_stream_paywall_invoice(
     )?;
     let resp = create_paywall_invoice(
         &state,
-        &cfg,
         "stream",
         &stream.id,
         &body.grant_id,
@@ -4378,9 +4314,9 @@ async fn submit_stream_paywall_proof(
     ))
 }
 
-/// POST /streams/{id}/paywall/status -- Poll a stream paywall claim.
-/// For LNBits-issued invoices this settles the claim once the provider
-/// reports payment, returning the access token on that poll only.
+/// POST /streams/{id}/paywall/status -- Read a stream paywall claim's
+/// state (`pending`, `succeeded` or `expired`). It never settles a
+/// claim; only the preimage proof does.
 #[utoipa::path(
     post,
     path = "/streams/{id}/paywall/status",
@@ -4465,7 +4401,7 @@ async fn put_recording_paywall_price(
         (status = 400, description = "Recording has no Lightning paywall price", body = ErrorResponse),
         (status = 402, description = "Recording is subscription-gated, or the Lightning rail refused", body = ErrorResponse),
         (status = 404, description = "Recording not found, not public, or the grant is unknown, revoked, expired, or for another recording", body = ErrorResponse),
-        (status = 412, description = "Host has no Lightning address and no Lightning provider is configured", body = ErrorResponse),
+        (status = 412, description = "The host has not added a Lightning Address", body = ErrorResponse),
         (status = 501, description = "Monetization is not enabled", body = ErrorResponse),
     ),
 )]
@@ -4487,7 +4423,6 @@ async fn create_recording_paywall_invoice(
     )?;
     let resp = create_paywall_invoice(
         &state,
-        &cfg,
         "recording",
         &recording.id,
         &body.grant_id,

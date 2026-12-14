@@ -116,18 +116,6 @@ export interface CreateDonationResponse {
   pin_duration_secs: number;
 }
 
-/** Response body for `GET /payments/lightning/{hash}`. */
-export interface LightningPaymentStatusResponse {
-  payment_hash: string;
-  paid: boolean;
-  /** "pending" | "succeeded" | "failed" | "unknown" */
-  status: string;
-  /** RFC3339 timestamp; only populated when `paid` is true. */
-  paid_at?: string;
-  /** Hex preimage (M3 schema bump; absent in M1). */
-  preimage?: string;
-}
-
 /** Information about a recorded stream available for VoD playback. */
 export interface RecordingInfo {
   /** Unique recording identifier. */

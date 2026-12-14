@@ -98,3 +98,32 @@ describe('ViewerApiClient X-MM-Client (ADR-0011)', () => {
     );
   });
 });
+
+describe('ViewerApiClient.createDonation refusals', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("keeps the server's message on a 412 (a host with no Lightning Address)", async () => {
+    const message =
+      "This creator can't receive Lightning payments yet: they haven't added a Lightning Address.";
+    mockFetch({ error: 'MM_CREATOR_NOT_ONBOARDED', message }, 412);
+    const client = new ViewerApiClient();
+
+    await expect(
+      client.createDonation({ stream_id: 's1', amount_cents: 500, payment_provider: 'lightning' }),
+    ).rejects.toMatchObject({ message, status: 412 });
+  });
+
+  it('falls back to a generic 412 message when the body has none', async () => {
+    mockFetch({}, 412);
+    const client = new ViewerApiClient();
+
+    await expect(
+      client.createDonation({ stream_id: 's1', amount_cents: 500 }),
+    ).rejects.toMatchObject({
+      message: 'Stream host has not completed payment onboarding',
+      status: 412,
+    });
+  });
+});

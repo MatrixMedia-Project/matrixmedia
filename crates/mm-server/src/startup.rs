@@ -444,6 +444,15 @@ pub async fn run(
         ))
     });
 
+    // The bot's DMs to subscribers (a creator's Stripe disconnect notice), sent
+    // into the same account room the credit notices use.
+    let subscriber_notifier = pg_pool.clone().map(|pool| {
+        Arc::new(mm_api::account_notices::BotNotifier::new(
+            pool,
+            hs_client.clone(),
+        )) as Arc<dyn mm_fleet::credit_notices::CreditNotifier>
+    });
+
     let shared_state = Arc::new(AppState {
         db: Box::new(db),
         sfu: Box::new(sfu),
@@ -493,6 +502,7 @@ pub async fn run(
         moderation_report_limiter: mm_api::rate_limit::SignupRateLimiter::new(10),
         permissions_cache: Arc::new(mm_api::middleware::tier_gate::new_permissions_cache()),
         trending_engine,
+        subscriber_notifier,
     });
 
     // Federated catalogue puller (F3): every 5 minutes, pull each

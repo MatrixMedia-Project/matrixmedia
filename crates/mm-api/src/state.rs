@@ -132,6 +132,11 @@ pub struct AppState {
     /// `None` when `monetization.enabled = false` — the engine needs the PG pool, and the
     /// handlers that use it already return early in that case.
     pub trending_engine: Option<Arc<mm_recommendations::trending::TrendingEngine>>,
+    /// The bot's direct messages to subscribers, such as the notice that a
+    /// creator disconnected their Stripe account. Startup sets
+    /// [`crate::account_notices::BotNotifier`]; `None` without Postgres. With
+    /// `None` a notice is skipped with a WARN.
+    pub subscriber_notifier: Option<Arc<dyn mm_fleet::credit_notices::CreditNotifier>>,
 }
 
 impl AppState {

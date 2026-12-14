@@ -32,6 +32,7 @@ use mm_core::metrics::Metrics;
 use mm_core::permissions::TierPermissions;
 use mm_db::PgDatabase;
 use mm_db::test_support::require_or_try_pool;
+use mm_fleet::credit_notices::{CreditNotifier, RecordingNotifier};
 use mm_matrix::appservice::AppserviceHandler;
 use mm_matrix::client::HomeserverClient;
 use mm_payment::provider::ChargeMode;
@@ -71,6 +72,14 @@ struct Server {
 /// A real AppState with monetization on. With `stripe`, its Stripe client
 /// talks to that stub; without, the state has no Stripe client.
 async fn start(stripe: Option<&StubStripeApi>) -> Option<Server> {
+    start_with(stripe, None).await
+}
+
+/// `start`, with `notifier` as the state's subscriber notifier.
+async fn start_with(
+    stripe: Option<&StubStripeApi>,
+    notifier: Option<Arc<dyn CreditNotifier>>,
+) -> Option<Server> {
     let pool = require_or_try_pool().await?;
     ensure_migrations(&pool).await;
     let database_url = std::env::var("MM_DATABASE_URL").expect("require_or_try_pool saw it");
@@ -152,6 +161,7 @@ async fn start(stripe: Option<&StubStripeApi>) -> Option<Server> {
         // Built as startup.rs builds it: the 60 s TTL is what makes a stale entry visible.
         permissions_cache: Arc::new(tier_gate::new_permissions_cache()),
         trending_engine: None,
+        subscriber_notifier: notifier,
         media_storage: std::sync::Arc::new(mm_core::media::LocalStorage::new(
             std::env::temp_dir().join("mm-test-media"),
         )),
@@ -258,11 +268,55 @@ async fn tier_with_price(pool: &PgPool, f: &Fixture, price: Option<&str>) -> Uui
     .expect("create tier")
 }
 
-/// POST a Stripe event with id `event_id` to the webhook, signed the way
-/// Stripe signs it, and return the status it answered.
+/// POST a Stripe event with id `event_id` to the platform webhook, signed the
+/// way Stripe signs it, and return the status it answered.
 async fn send_event(s: &Server, event_id: &str, event_type: &str, object: Value) -> StatusCode {
+    post_event(
+        s,
+        "/stripe",
+        WEBHOOK_SECRET,
+        None,
+        event_id,
+        event_type,
+        object,
+    )
+    .await
+}
+
+/// POST a connected account's event (top-level `account`) to the Connect
+/// webhook, signed with the Connect secret.
+async fn send_connect_event(
+    s: &Server,
+    account: &str,
+    event_id: &str,
+    event_type: &str,
+    object: Value,
+) -> StatusCode {
+    post_event(
+        s,
+        "/stripe/connect",
+        CONNECT_WEBHOOK_SECRET,
+        Some(account),
+        event_id,
+        event_type,
+        object,
+    )
+    .await
+}
+
+/// POST an event to `/_mm/webhooks{path}`, signed with `secret`, carrying
+/// `account` as the event's connected account when given.
+async fn post_event(
+    s: &Server,
+    path: &str,
+    secret: &str,
+    account: Option<&str>,
+    event_id: &str,
+    event_type: &str,
+    object: Value,
+) -> StatusCode {
     let now = chrono::Utc::now().timestamp();
-    let payload = json!({
+    let mut event = json!({
         "id": event_id,
         "object": "event",
         "api_version": "2024-11-20.acacia",
@@ -272,14 +326,17 @@ async fn send_event(s: &Server, event_id: &str, event_type: &str, object: Value)
         "pending_webhooks": 0,
         "request": { "id": null, "idempotency_key": null },
         "type": event_type,
-    })
-    .to_string();
-    let mut mac = Hmac::<Sha256>::new_from_slice(WEBHOOK_SECRET.as_bytes()).unwrap();
+    });
+    if let Some(account) = account {
+        event["account"] = json!(account);
+    }
+    let payload = event.to_string();
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
     mac.update(format!("{now}.{payload}").as_bytes());
     let signature = format!("t={now},v1={}", hex::encode(mac.finalize().into_bytes()));
 
     reqwest::Client::new()
-        .post(format!("{}/_mm/webhooks/stripe", s.base))
+        .post(format!("{}/_mm/webhooks{path}", s.base))
         .header("Content-Type", "application/json")
         .header("Stripe-Signature", signature)
         .body(payload)
@@ -818,7 +875,7 @@ async fn onboard_without_display_name_keeps_the_stored_name() {
     cleanup(&s.pool, &f, &[]).await;
 }
 
-// ---- Task 3: checkout in direct mode ------------------------------------
+// ---- Checkout in direct mode ---------------------------------------------
 
 async fn post_as(s: &Server, user: &str, path: &str, body: Value) -> (StatusCode, Value) {
     let res = reqwest::Client::new()
@@ -1631,8 +1688,16 @@ async fn sync_maps_price_through_tier_prices() {
         "items": { "object": "list", "data": [], "has_more": false, "url": "/v1/subscription_items" },
         "livemode": false, "metadata": {}, "start_date": 1_700_000_000,
     });
+    // A direct row's events come from its account, on the Connect endpoint.
     assert_eq!(
-        send_event(&s, &event, "customer.subscription.updated", object.clone()).await,
+        send_connect_event(
+            &s,
+            &acct,
+            &event,
+            "customer.subscription.updated",
+            object.clone()
+        )
+        .await,
         StatusCode::OK
     );
     assert_eq!(tier_of().await, t2);
@@ -1654,7 +1719,7 @@ async fn sync_maps_price_through_tier_prices() {
     );
     let event2 = new_id("evt");
     assert_eq!(
-        send_event(&s, &event2, "customer.subscription.updated", object).await,
+        send_connect_event(&s, &acct, &event2, "customer.subscription.updated", object).await,
         StatusCode::OK
     );
     assert_eq!(tier_of().await, t2);
@@ -1742,5 +1807,1178 @@ async fn concurrent_first_price_creates_share_one_idempotency_key() {
         format!("mm-tier-price-{tier}-{acct}-500-usd-month")
     );
     assert_eq!(tier_prices(&s.pool, tier).await.len(), 1);
+    cleanup(&s.pool, &f, &[]).await;
+}
+
+// ---------------------------------------------------------------------------
+// The Connect endpoint and the account binding
+// ---------------------------------------------------------------------------
+
+/// A log writer that keeps everything written to it.
+#[derive(Clone)]
+struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Capture {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Everything this test binary logs once the first test asks for it. The
+/// subscriber is process-wide, so a test looks for its own ids.
+fn captured_logs() -> Arc<std::sync::Mutex<Vec<u8>>> {
+    static LOGS: OnceLock<Arc<std::sync::Mutex<Vec<u8>>>> = OnceLock::new();
+    LOGS.get_or_init(|| {
+        let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Capture(buf.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).expect("one global subscriber");
+        buf
+    })
+    .clone()
+}
+
+/// Some logged line holds every one of `parts`.
+fn logged(parts: &[&str]) -> bool {
+    let logs = captured_logs();
+    let text = String::from_utf8_lossy(&logs.lock().unwrap()).into_owned();
+    text.lines()
+        .any(|line| parts.iter().all(|part| line.contains(part)))
+}
+
+const NOT_OWNER: &str = "Stripe event account does not own the row";
+
+async fn log_rows(pool: &PgPool, event_id: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM mm_webhook_log WHERE stripe_event_id = $1")
+        .bind(event_id)
+        .fetch_one(pool)
+        .await
+        .expect("webhook log count")
+}
+
+/// A completed subscription-mode Checkout Session for Stripe subscription
+/// `sub`, created now, carrying `metadata`.
+fn subscription_checkout(session: &str, sub: &str, metadata: Value) -> Value {
+    let created = chrono::Utc::now().timestamp();
+    json!({
+        "id": session,
+        "object": "checkout.session",
+        "mode": "subscription",
+        "url": null,
+        "status": "complete",
+        "payment_status": "paid",
+        "payment_intent": null,
+        "subscription": sub,
+        "created": created,
+        "expires_at": created + 1800,
+        "livemode": false,
+        "payment_method_types": ["card"],
+        "currency": "usd",
+        "metadata": metadata,
+        "success_url": "https://example.org/ok",
+        "cancel_url": "https://example.org/cancel",
+        "automatic_tax": { "enabled": false, "liability": null, "status": null },
+        "custom_fields": [],
+        "custom_text": {
+            "after_submit": null,
+            "shipping_address": null,
+            "submit": null,
+            "terms_of_service_acceptance": null
+        },
+        "shipping_options": [],
+    })
+}
+
+/// A completed one-off (tip) Checkout Session.
+fn tip_checkout(session: &str) -> Value {
+    let mut object = subscription_checkout(session, "", json!({}));
+    object["mode"] = json!("payment");
+    object["subscription"] = Value::Null;
+    object["payment_intent"] = json!(new_id("pi"));
+    object
+}
+
+/// A subscription object in `status` (the fields async-stripe requires).
+fn subscription_object(sub: &str, status: &str, cancel_at_period_end: bool) -> Value {
+    let now = chrono::Utc::now().timestamp();
+    json!({
+        "id": sub,
+        "object": "subscription",
+        "automatic_tax": { "enabled": false, "liability": null, "status": null },
+        "billing_cycle_anchor": now - 3600,
+        "cancel_at_period_end": cancel_at_period_end,
+        "created": now - 3600,
+        "currency": "usd",
+        "current_period_start": now - 3600,
+        "current_period_end": now + 86400,
+        "customer": "cus_test",
+        "items": { "object": "list", "data": [], "has_more": false, "url": "/v1/subscription_items" },
+        "livemode": false,
+        "metadata": {},
+        "start_date": now - 3600,
+        "status": status,
+    })
+}
+
+fn invoice_object(sub: &str, invoice: &str) -> Value {
+    json!({
+        "id": invoice,
+        "object": "invoice",
+        "amount_due": 500,
+        "amount_paid": 500,
+        "currency": "usd",
+        "customer": "cus_test",
+        "hosted_invoice_url": "https://invoice.stripe.com/i/test",
+        "livemode": false,
+        "status": "paid",
+        "subscription": sub,
+        "created": chrono::Utc::now().timestamp(),
+    })
+}
+
+/// A fully refunded charge that paid `invoice`.
+fn refunded_charge(invoice: &str) -> Value {
+    json!({
+        "id": new_id("ch_test"),
+        "object": "charge",
+        "amount": 500,
+        "amount_captured": 500,
+        "amount_refunded": 500,
+        "currency": "usd",
+        "customer": "cus_test",
+        "invoice": invoice,
+        "livemode": false,
+        "paid": true,
+        "refunded": true,
+        "status": "succeeded",
+        "balance_transaction": "txn_test",
+        "billing_details": { "address": { "city": null, "country": null, "line1": null, "line2": null, "postal_code": null, "state": null }, "email": null, "name": null, "phone": null },
+        "calculated_statement_descriptor": null,
+        "captured": true,
+        "description": null,
+        "disputed": false,
+        "failure_code": null,
+        "failure_message": null,
+        "fraud_details": {},
+        "metadata": {},
+        "outcome": null,
+        "payment_intent": null,
+        "payment_method": "pm_test",
+        "payment_method_details": { "type": "card", "card": { "brand": "visa", "last4": "4242", "exp_month": 12, "exp_year": 2030, "country": "US", "funding": "credit" } },
+        "receipt_url": null,
+        "source": null,
+        "statement_descriptor": null,
+        "statement_descriptor_suffix": null,
+        "created": chrono::Utc::now().timestamp(),
+    })
+}
+
+/// The `application` object of `account.application.deauthorized`.
+fn application_object() -> Value {
+    json!({ "id": "ca_test_matrixmedia", "object": "application", "name": "MatrixMedia" })
+}
+
+/// A subscription row of `subscriber` to the fixture's creator, in `status`,
+/// on `account`, whose period ends at `period_end` (RFC 3339).
+#[allow(clippy::too_many_arguments)]
+async fn sub_row(
+    pool: &PgPool,
+    f: &Fixture,
+    subscriber: &str,
+    tier: Uuid,
+    status: &str,
+    stripe_sub: &str,
+    account: Option<&str>,
+    period_end: &str,
+) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO mm_subscriptions
+            (subscriber_user_id, creator_user_id, room_id, tier_id, status,
+             stripe_subscription_id, current_period_end, stripe_account_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7::timestamptz, $8)
+         RETURNING id",
+    )
+    .bind(subscriber)
+    .bind(&f.creator)
+    .bind(&f.room)
+    .bind(tier)
+    .bind(status)
+    .bind(stripe_sub)
+    .bind(period_end)
+    .bind(account)
+    .fetch_one(pool)
+    .await
+    .expect("subscription row")
+}
+
+/// The fixture subscriber's row waiting for checkout `session` on `account`.
+async fn incomplete_row(
+    pool: &PgPool,
+    f: &Fixture,
+    tier: Uuid,
+    session: &str,
+    account: Option<&str>,
+) -> Uuid {
+    let end = (chrono::Utc::now() + chrono::Duration::days(30)).to_rfc3339();
+    sub_row(
+        pool,
+        f,
+        &f.subscriber,
+        tier,
+        "incomplete",
+        session,
+        account,
+        &end,
+    )
+    .await
+}
+
+/// (status, stripe_subscription_id, cancel_at_period_end, last_invoice_id)
+async fn row_state(pool: &PgPool, id: Uuid) -> (String, Option<String>, bool, Option<String>) {
+    sqlx::query_as(
+        "SELECT status, stripe_subscription_id, cancel_at_period_end, last_invoice_id
+           FROM mm_subscriptions WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .expect("subscription row state")
+}
+
+async fn notice_sent(pool: &PgPool, id: Uuid) -> bool {
+    sqlx::query_scalar(
+        "SELECT disconnect_notice_sent_at IS NOT NULL FROM mm_subscriptions WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .expect("notice column")
+}
+
+/// A pending tip of the fixture's subscriber for checkout `session` on `account`.
+async fn tip_row(pool: &PgPool, f: &Fixture, session: &str, account: Option<&str>) {
+    sqlx::query(
+        "INSERT INTO mm_donations
+            (stream_id, donor_user_id, recipient_user_id, amount_cents, currency,
+             tier, pin_duration_secs, stripe_session_id, status, idempotency_key,
+             stripe_account_id)
+         VALUES ($1, $2, $3, 500, 'usd', 'blue', 0, $4, 'pending', $5, $6)",
+    )
+    .bind(new_id("sd_stream"))
+    .bind(&f.subscriber)
+    .bind(&f.creator)
+    .bind(session)
+    .bind(new_id("sd_idem"))
+    .bind(account)
+    .execute(pool)
+    .await
+    .expect("tip row");
+}
+
+async fn tip_status(pool: &PgPool, session: &str) -> String {
+    sqlx::query_scalar("SELECT status FROM mm_donations WHERE stripe_session_id = $1")
+        .bind(session)
+        .fetch_one(pool)
+        .await
+        .expect("tip status")
+}
+
+/// The disconnect notice, spelled out here so the test pins the exact copy.
+fn disconnect_text(creator: &str, ends_on: &str) -> String {
+    format!(
+        "{creator} disconnected their payments from MatrixMedia. Your subscription access ends \
+         on {ends_on}. Stripe keeps billing you on {creator}'s account until you cancel it \
+         there: use the link in your Stripe receipt, or ask {creator}."
+    )
+}
+
+#[tokio::test]
+async fn connect_event_with_bad_signature_is_400() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else {
+        return;
+    };
+    let f = fixture("cbad");
+    let acct = direct_creator(&s, &f).await;
+    let tier = tier_at(&s.pool, &f, 1, "Gold").await;
+    let session = new_id("cs_bad");
+    let id = incomplete_row(&s.pool, &f, tier, &session, Some(&acct)).await;
+    let event = new_id("evt_cbad");
+
+    // Signed with the platform secret, which the Connect endpoint does not take.
+    let status = post_event(
+        &s,
+        "/stripe/connect",
+        WEBHOOK_SECRET,
+        Some(&acct),
+        &event,
+        "checkout.session.completed",
+        subscription_checkout(&session, &new_id("sub"), json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(row_state(&s.pool, id).await.0, "incomplete");
+    assert_eq!(log_rows(&s.pool, &event).await, 0);
+    cleanup(&s.pool, &f, &[&event]).await;
+}
+
+#[tokio::test]
+async fn connect_endpoint_without_its_secret_is_500() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else {
+        return;
+    };
+    let mut cfg = (*s.state.config()).clone();
+    cfg.monetization.connect_webhook_signing_secret = "whsec_short".into();
+    s.state.config_handle.store(cfg);
+    let event = new_id("evt_cshort");
+
+    let status = post_event(
+        &s,
+        "/stripe/connect",
+        "whsec_short",
+        Some("acct_any"),
+        &event,
+        "account.updated",
+        account_object("acct_any", true),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(log_rows(&s.pool, &event).await, 0);
+}
+
+#[tokio::test]
+async fn connect_checkout_completed_activates_direct_sub() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else {
+        return;
+    };
+    let f = fixture("cact");
+    let acct = direct_creator(&s, &f).await;
+    let tier = tier_at(&s.pool, &f, 1, "Gold").await;
+    let session = new_id("cs_act");
+    let sub = new_id("sub");
+    let id = incomplete_row(&s.pool, &f, tier, &session, Some(&acct)).await;
+    let event = new_id("evt_cact");
+
+    let metadata = json!({ "subscription_id": id.to_string(), "tier_id": tier.to_string() });
+    let status = send_connect_event(
+        &s,
+        &acct,
+        &event,
+        "checkout.session.completed",
+        subscription_checkout(&session, &sub, metadata),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, stripe_id, ..) = row_state(&s.pool, id).await;
+    assert_eq!(status, "active");
+    assert_eq!(stripe_id.as_deref(), Some(sub.as_str()));
+    assert_eq!(log_rows(&s.pool, &event).await, 1);
+    cleanup(&s.pool, &f, &[&event]).await;
+}
+
+#[tokio::test]
+async fn connect_event_from_other_account_changes_nothing() {
+    let _file = file_lock().lock().await;
+    let _logs = captured_logs();
+    let Some(s) = start(None).await else {
+        return;
+    };
+    let victim = fixture("cvictim");
+    let acct_victim = direct_creator(&s, &victim).await;
+    let tier = tier_at(&s.pool, &victim, 1, "Gold").await;
+    let victim_session = new_id("cs_victim");
+    let id = incomplete_row(&s.pool, &victim, tier, &victim_session, Some(&acct_victim)).await;
+
+    // A creator with a full Stripe dashboard completes a checkout on their own
+    // account whose metadata names the victim's row.
+    let acct_attacker = new_id("acct_attacker");
+    let event = new_id("evt_forged");
+    let forged = subscription_checkout(
+        &new_id("cs_attacker"),
+        &new_id("sub_attacker"),
+        json!({ "subscription_id": id.to_string(), "tier_id": tier.to_string() }),
+    );
+    let status = send_connect_event(
+        &s,
+        &acct_attacker,
+        &event,
+        "checkout.session.completed",
+        forged,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "a permanent no-op");
+    let (status, stripe_id, ..) = row_state(&s.pool, id).await;
+    assert_eq!(status, "incomplete");
+    assert_eq!(stripe_id.as_deref(), Some(victim_session.as_str()));
+    assert_eq!(log_rows(&s.pool, &event).await, 1, "recorded as handled");
+    assert!(
+        logged(&["WARN", NOT_OWNER, &event, &acct_attacker, &id.to_string()]),
+        "WARN with the event, its account and the row"
+    );
+    cleanup(&s.pool, &victim, &[&event]).await;
+}
+
+#[tokio::test]
+async fn platform_event_cannot_touch_direct_row() {
+    let _file = file_lock().lock().await;
+    let _logs = captured_logs();
+    let Some(s) = start(None).await else {
+        return;
+    };
+    let f = fixture("cplat");
+    let acct = direct_creator(&s, &f).await;
+    let tier = tier_at(&s.pool, &f, 1, "Gold").await;
+    let sub = new_id("sub");
+    let id = sub_row_on(&s.pool, &f, tier, &sub, Some(&acct)).await;
+    let event = new_id("evt_cplat");
+
+    let status = send_event(
+        &s,
+        &event,
+        "customer.subscription.deleted",
+        subscription_object(&sub, "canceled", false),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(row_state(&s.pool, id).await.0, "active");
+    assert_eq!(log_rows(&s.pool, &event).await, 1);
+    assert!(logged(&["WARN", NOT_OWNER, &event, &id.to_string()]));
+    cleanup(&s.pool, &f, &[&event]).await;
+}
+
+#[tokio::test]
+async fn foreign_account_events_neither_write_nor_call_stripe() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("cforeign");
+    let acct = direct_creator(&s, &f).await;
+    let tier = tier_at(&s.pool, &f, 1, "Gold").await;
+    let sub = new_id("sub");
+    let id = sub_row_on(&s.pool, &f, tier, &sub, Some(&acct)).await;
+    let receipt = new_id("in");
+    sqlx::query("UPDATE mm_subscriptions SET last_invoice_id = $2 WHERE id = $1")
+        .bind(id)
+        .bind(&receipt)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    stub.put_subscription_in(Some(&acct), &sub, "past_due", true, period_end(), "price_x");
+    let before = row_state(&s.pool, id).await;
+
+    let attacker = new_id("acct_other");
+    let mut events = Vec::new();
+    for (event_type, object) in [
+        (
+            "customer.subscription.updated",
+            subscription_object(&sub, "past_due", true),
+        ),
+        ("invoice.paid", invoice_object(&sub, &new_id("in"))),
+        (
+            "invoice.payment_failed",
+            invoice_object(&sub, &new_id("in")),
+        ),
+        ("charge.refunded", refunded_charge(&receipt)),
+        (
+            "customer.subscription.deleted",
+            subscription_object(&sub, "canceled", false),
+        ),
+    ] {
+        let event = new_id("evt_foreign");
+        let status = send_connect_event(&s, &attacker, &event, event_type, object).await;
+        assert_eq!(status, StatusCode::OK, "{event_type}");
+        assert_eq!(log_rows(&s.pool, &event).await, 1, "{event_type} recorded");
+        assert_eq!(
+            row_state(&s.pool, id).await,
+            before,
+            "{event_type} changed the row"
+        );
+        events.push(event);
+    }
+    assert!(
+        stub.requests().is_empty(),
+        "no Stripe call for a row the event's account does not own: {:?}",
+        stub.requests_with_account()
+    );
+    let events: Vec<&str> = events.iter().map(String::as_str).collect();
+    cleanup(&s.pool, &f, &events).await;
+}
+
+#[tokio::test]
+async fn connect_tip_checkout_binds_to_the_donation_account() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else {
+        return;
+    };
+    let f = fixture("ctipbind");
+    let acct = direct_creator(&s, &f).await;
+    let session = new_id("cs_tip");
+    tip_row(&s.pool, &f, &session, Some(&acct)).await;
+
+    let platform = new_id("evt_tip_platform");
+    assert_eq!(
+        send_event(
+            &s,
+            &platform,
+            "checkout.session.completed",
+            tip_checkout(&session)
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(tip_status(&s.pool, &session).await, "pending");
+    let other = new_id("evt_tip_other");
+    assert_eq!(
+        send_connect_event(
+            &s,
+            &new_id("acct_other"),
+            &other,
+            "checkout.session.completed",
+            tip_checkout(&session)
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(tip_status(&s.pool, &session).await, "pending");
+
+    let own = new_id("evt_tip_own");
+    assert_eq!(
+        send_connect_event(
+            &s,
+            &acct,
+            &own,
+            "checkout.session.completed",
+            tip_checkout(&session)
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(tip_status(&s.pool, &session).await, "succeeded");
+    cleanup(&s.pool, &f, &[&platform, &other, &own]).await;
+}
+
+#[tokio::test]
+async fn connect_refund_revokes_direct_sub() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("crefund");
+    let acct = direct_creator(&s, &f).await;
+    let tier = tier_at(&s.pool, &f, 1, "Gold").await;
+    let sub = new_id("sub");
+    let id = sub_row_on(&s.pool, &f, tier, &sub, Some(&acct)).await;
+    let invoice = new_id("in");
+    stub.put_subscription_in(Some(&acct), &sub, "active", false, period_end(), "price_x");
+    stub.put_invoice_in(Some(&acct), &invoice, &sub);
+    let event = new_id("evt_crefund");
+
+    let status = send_connect_event(
+        &s,
+        &acct,
+        &event,
+        "charge.refunded",
+        refunded_charge(&invoice),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(row_state(&s.pool, id).await.0, "cancelled");
+    let on_acct = Some(acct.clone());
+    assert!(
+        sub_requests(&stub, &sub).contains(&("DELETE".to_string(), on_acct.clone())),
+        "{:?}",
+        sub_requests(&stub, &sub)
+    );
+    assert!(
+        stub.requests_with_account()
+            .iter()
+            .all(|(_, _, a)| *a == on_acct),
+        "every call on the creator's account: {:?}",
+        stub.requests_with_account()
+    );
+    cleanup(&s.pool, &f, &[&event]).await;
+}
+
+#[tokio::test]
+async fn connect_account_updated_promotes_pending_account() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else {
+        return;
+    };
+    let f = fixture("cpromote");
+    let old = new_id("acct_old");
+    let new = new_id("acct_new");
+    creator_profile(
+        &s.pool,
+        &f,
+        Some(&old),
+        Some("destination"),
+        Some((&new, "direct")),
+    )
+    .await;
+    let event = new_id("evt_cpromote");
+
+    let status = send_connect_event(
+        &s,
+        &new,
+        &event,
+        "account.updated",
+        account_object(&new, true),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (account, mode, pending, ..) = profile_cols(&s.pool, &f).await;
+    assert_eq!(account.as_deref(), Some(new.as_str()));
+    assert_eq!(mode.as_deref(), Some("direct"));
+    assert!(pending.is_none());
+    cleanup(&s.pool, &f, &[&event]).await;
+}
+
+#[tokio::test]
+async fn connect_account_updated_needs_an_owned_matching_account() {
+    let _file = file_lock().lock().await;
+    let _logs = captured_logs();
+    let Some(s) = start(None).await else {
+        return;
+    };
+    let f = fixture("cacctupd");
+    let acct = direct_creator(&s, &f).await;
+
+    // Another account's event about this creator's account.
+    let mismatch = new_id("evt_acct_mismatch");
+    let other = new_id("acct_other");
+    let status = send_connect_event(
+        &s,
+        &other,
+        &mismatch,
+        "account.updated",
+        account_object(&acct, false),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(profile_cols(&s.pool, &f).await.4, "still onboarded");
+    assert!(logged(&["WARN", NOT_OWNER, &mismatch, &other]));
+
+    // An account no creator has.
+    let unknown = new_id("acct_unknown");
+    let orphan = new_id("evt_acct_orphan");
+    let status = send_connect_event(
+        &s,
+        &unknown,
+        &orphan,
+        "account.updated",
+        account_object(&unknown, true),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(log_rows(&s.pool, &orphan).await, 1);
+    assert!(logged(&["WARN", NOT_OWNER, &orphan, &unknown]));
+    cleanup(&s.pool, &f, &[&mismatch, &orphan]).await;
+}
+
+#[tokio::test]
+async fn deauthorized_marks_creator_and_dms_each_subscriber_once() {
+    let _file = file_lock().lock().await;
+    let notifier = Arc::new(RecordingNotifier::default());
+    let Some(s) = start_with(None, Some(notifier.clone())).await else {
+        return;
+    };
+    let f = fixture("cdeauth");
+    let acct = direct_creator(&s, &f).await;
+    sqlx::query("UPDATE mm_creator_profiles SET display_name = 'Ada' WHERE user_id = $1")
+        .bind(&f.creator)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let tier = tier_at(&s.pool, &f, 1, "Gold").await;
+    let (sub_a, sub_b) = (format!("{}_a", f.subscriber), format!("{}_b", f.subscriber));
+    let a = sub_row(
+        &s.pool,
+        &f,
+        &sub_a,
+        tier,
+        "active",
+        &new_id("sub"),
+        Some(&acct),
+        "2027-01-15T23:30:00Z",
+    )
+    .await;
+    let b = sub_row(
+        &s.pool,
+        &f,
+        &sub_b,
+        tier,
+        "active",
+        &new_id("sub"),
+        Some(&acct),
+        "2027-03-01T00:10:00Z",
+    )
+    .await;
+    // Not told: an ended subscription on the account, and one on the platform.
+    let ended = sub_row(
+        &s.pool,
+        &f,
+        &format!("{}_c", f.subscriber),
+        tier,
+        "cancelled",
+        &new_id("sub"),
+        Some(&acct),
+        "2027-01-20T00:00:00Z",
+    )
+    .await;
+    let platform = sub_row(
+        &s.pool,
+        &f,
+        &format!("{}_d", f.subscriber),
+        tier,
+        "active",
+        &new_id("sub"),
+        None,
+        "2027-01-20T00:00:00Z",
+    )
+    .await;
+
+    let first = new_id("evt_deauth");
+    let second = new_id("evt_deauth");
+    for event in [&first, &second] {
+        let status = send_connect_event(
+            &s,
+            &acct,
+            event,
+            "account.application.deauthorized",
+            application_object(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    let mut sent = notifier.sent.lock().unwrap().clone();
+    sent.sort();
+    assert_eq!(
+        sent,
+        vec![
+            (sub_a.clone(), disconnect_text("Ada", "2027-01-15")),
+            (sub_b.clone(), disconnect_text("Ada", "2027-03-01")),
+        ],
+        "one notice per subscription, across both deliveries"
+    );
+    let (account, .., complete, deauthorized) = profile_cols(&s.pool, &f).await;
+    assert_eq!(account.as_deref(), Some(acct.as_str()));
+    assert!(!complete, "no longer onboarded");
+    assert!(deauthorized, "stripe_deauthorized_at set");
+    assert!(notice_sent(&s.pool, a).await);
+    assert!(notice_sent(&s.pool, b).await);
+    assert!(!notice_sent(&s.pool, ended).await);
+    assert!(!notice_sent(&s.pool, platform).await);
+    cleanup(&s.pool, &f, &[&first, &second]).await;
+}
+
+/// Refuses every message to one user while that user is set.
+#[derive(Default)]
+struct RefusingNotifier {
+    refuse: std::sync::Mutex<Option<String>>,
+    sent: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+#[async_trait::async_trait]
+impl CreditNotifier for RefusingNotifier {
+    async fn send(&self, user_id: &str, text: &str) -> Result<(), String> {
+        if self.refuse.lock().unwrap().as_deref() == Some(user_id) {
+            return Err("homeserver refused".to_string());
+        }
+        self.sent
+            .lock()
+            .unwrap()
+            .push((user_id.to_string(), text.to_string()));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn deauthorized_dm_failure_is_retried_without_resending() {
+    let _file = file_lock().lock().await;
+    let notifier = Arc::new(RefusingNotifier::default());
+    let Some(s) = start_with(None, Some(notifier.clone())).await else {
+        return;
+    };
+    let f = fixture("cdeauthretry");
+    let acct = direct_creator(&s, &f).await;
+    let tier = tier_at(&s.pool, &f, 1, "Gold").await;
+    let (sub_a, sub_b) = (format!("{}_a", f.subscriber), format!("{}_b", f.subscriber));
+    let a = sub_row(
+        &s.pool,
+        &f,
+        &sub_a,
+        tier,
+        "active",
+        &new_id("sub"),
+        Some(&acct),
+        "2027-01-15T00:00:00Z",
+    )
+    .await;
+    let b = sub_row(
+        &s.pool,
+        &f,
+        &sub_b,
+        tier,
+        "past_due",
+        &new_id("sub"),
+        Some(&acct),
+        "2027-01-16T00:00:00Z",
+    )
+    .await;
+    *notifier.refuse.lock().unwrap() = Some(sub_b.clone());
+    let event = new_id("evt_deauth_retry");
+    let deliver = || {
+        send_connect_event(
+            &s,
+            &acct,
+            &event,
+            "account.application.deauthorized",
+            application_object(),
+        )
+    };
+
+    assert_eq!(
+        deliver().await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a notice left unsent is retried"
+    );
+    assert_eq!(log_rows(&s.pool, &event).await, 0);
+    assert!(notice_sent(&s.pool, a).await, "the sent notice is marked");
+    assert!(!notice_sent(&s.pool, b).await);
+
+    *notifier.refuse.lock().unwrap() = None;
+    assert_eq!(deliver().await, StatusCode::OK, "Stripe's redelivery");
+    assert_eq!(log_rows(&s.pool, &event).await, 1);
+    let recipients: Vec<String> = notifier
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(user, _)| user.clone())
+        .collect();
+    assert_eq!(
+        recipients,
+        vec![sub_a, sub_b],
+        "the first notice is not sent again"
+    );
+    assert!(notice_sent(&s.pool, b).await);
+    cleanup(&s.pool, &f, &[&event]).await;
+}
+
+#[tokio::test]
+async fn deauthorized_without_a_notifier_still_marks_rows() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else {
+        return;
+    };
+    let f = fixture("cdeauthnone");
+    let acct = direct_creator(&s, &f).await;
+    let tier = tier_at(&s.pool, &f, 1, "Gold").await;
+    let id = sub_row_on(&s.pool, &f, tier, &new_id("sub"), Some(&acct)).await;
+    let event = new_id("evt_deauth_none");
+
+    let status = send_connect_event(
+        &s,
+        &acct,
+        &event,
+        "account.application.deauthorized",
+        application_object(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(notice_sent(&s.pool, id).await);
+    assert!(profile_cols(&s.pool, &f).await.5, "deauthorized");
+    cleanup(&s.pool, &f, &[&event]).await;
+}
+
+#[tokio::test]
+async fn deauthorized_on_the_platform_endpoint_is_ignored() {
+    let _file = file_lock().lock().await;
+    let notifier = Arc::new(RecordingNotifier::default());
+    let Some(s) = start_with(None, Some(notifier.clone())).await else {
+        return;
+    };
+    let f = fixture("cdeauthplat");
+    let acct = direct_creator(&s, &f).await;
+    let tier = tier_at(&s.pool, &f, 1, "Gold").await;
+    let id = sub_row_on(&s.pool, &f, tier, &new_id("sub"), Some(&acct)).await;
+    let event = new_id("evt_deauth_platform");
+
+    // Signed with the platform secret, naming the creator's account.
+    let status = post_event(
+        &s,
+        "/stripe",
+        WEBHOOK_SECRET,
+        Some(&acct),
+        &event,
+        "account.application.deauthorized",
+        application_object(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(log_rows(&s.pool, &event).await, 1);
+    let (.., complete, deauthorized) = profile_cols(&s.pool, &f).await;
+    assert!(complete);
+    assert!(!deauthorized);
+    assert!(!notice_sent(&s.pool, id).await);
+    assert!(notifier.sent.lock().unwrap().is_empty());
+    cleanup(&s.pool, &f, &[&event]).await;
+}
+
+#[tokio::test]
+async fn deauthorized_pending_account_leaves_the_current_one_working() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else {
+        return;
+    };
+    let f = fixture("cdeauthpend");
+    let current = new_id("acct_cur");
+    let pending = new_id("acct_pend");
+    creator_profile(
+        &s.pool,
+        &f,
+        Some(&current),
+        Some("destination"),
+        Some((&pending, "direct")),
+    )
+    .await;
+    let event = new_id("evt_deauth_pending");
+
+    let status = send_connect_event(
+        &s,
+        &pending,
+        &event,
+        "account.application.deauthorized",
+        application_object(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (account, _, pending_now, pending_mode, complete, deauthorized) =
+        profile_cols(&s.pool, &f).await;
+    assert_eq!(account.as_deref(), Some(current.as_str()));
+    assert!(complete, "the current account still takes payments");
+    assert!(!deauthorized);
+    assert!(
+        pending_now.is_none(),
+        "the revoked pending account is dropped"
+    );
+    assert!(pending_mode.is_none());
+    cleanup(&s.pool, &f, &[&event]).await;
+}
+
+#[tokio::test]
+async fn deauthorized_old_account_still_notifies_its_subscribers() {
+    let _file = file_lock().lock().await;
+    let notifier = Arc::new(RecordingNotifier::default());
+    let Some(s) = start_with(None, Some(notifier.clone())).await else {
+        return;
+    };
+    let f = fixture("cdeauthold");
+    // The creator moved to a new account; a subscription stays on the old one.
+    let current = direct_creator(&s, &f).await;
+    let old = new_id("acct_old");
+    let tier = tier_at(&s.pool, &f, 1, "Gold").await;
+    let id = sub_row(
+        &s.pool,
+        &f,
+        &f.subscriber,
+        tier,
+        "active",
+        &new_id("sub"),
+        Some(&old),
+        "2027-02-02T12:00:00Z",
+    )
+    .await;
+    let event = new_id("evt_deauth_old");
+
+    let status = send_connect_event(
+        &s,
+        &old,
+        &event,
+        "account.application.deauthorized",
+        application_object(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        notifier.sent.lock().unwrap().clone(),
+        vec![(
+            f.subscriber.clone(),
+            disconnect_text("Creator", "2027-02-02")
+        )]
+    );
+    assert!(notice_sent(&s.pool, id).await);
+    let (account, .., complete, deauthorized) = profile_cols(&s.pool, &f).await;
+    assert_eq!(account.as_deref(), Some(current.as_str()));
+    assert!(complete, "the current account is untouched");
+    assert!(!deauthorized);
+    cleanup(&s.pool, &f, &[&event]).await;
+}
+
+#[tokio::test]
+async fn deauthorized_unknown_account_is_a_logged_no_op() {
+    let _file = file_lock().lock().await;
+    let _logs = captured_logs();
+    let notifier = Arc::new(RecordingNotifier::default());
+    let Some(s) = start_with(None, Some(notifier.clone())).await else {
+        return;
+    };
+    let unknown = new_id("acct_nobody");
+    let event = new_id("evt_deauth_unknown");
+    let status = send_connect_event(
+        &s,
+        &unknown,
+        &event,
+        "account.application.deauthorized",
+        application_object(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(log_rows(&s.pool, &event).await, 1);
+    assert!(notifier.sent.lock().unwrap().is_empty());
+    assert!(logged(&["WARN", NOT_OWNER, &event, &unknown]));
+    sqlx::query("DELETE FROM mm_webhook_log WHERE stripe_event_id = $1")
+        .bind(&event)
+        .execute(&s.pool)
+        .await
+        .ok();
+}
+
+#[tokio::test]
+async fn deauthorized_creator_refuses_new_tips() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("cdeauthtip");
+    let acct = direct_creator(&s, &f).await;
+    let stream = host_stream(&s, &f).await;
+    let tip = json!({ "stream_id": stream, "amount_cents": 500, "payment_provider": "stripe" });
+
+    let (status, body) = post_as(&s, &f.subscriber, "/donations", tip.clone()).await;
+    assert_eq!(status, StatusCode::OK, "tips work before: {body}");
+    let event = new_id("evt_deauth_tip");
+    let status = send_connect_event(
+        &s,
+        &acct,
+        &event,
+        "account.application.deauthorized",
+        application_object(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = post_as(&s, &f.subscriber, "/donations", tip).await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{body}");
+    assert!(
+        body.to_string().contains("MM_CREATOR_NOT_ONBOARDED"),
+        "{body}"
+    );
+    drop_stream(&s, &stream).await;
+    cleanup(&s.pool, &f, &[&event]).await;
+}
+
+// ---------------------------------------------------------------------------
+// The account a reused subscription row records
+// ---------------------------------------------------------------------------
+
+/// The fixture subscriber's cancelled row on `account`, ready for reuse.
+async fn ended_row(pool: &PgPool, f: &Fixture, tier: Uuid, account: Option<&str>) -> Uuid {
+    let end = (chrono::Utc::now() - chrono::Duration::days(3)).to_rfc3339();
+    sub_row(
+        pool,
+        f,
+        &f.subscriber,
+        tier,
+        "cancelled",
+        &new_id("sub"),
+        account,
+        &end,
+    )
+    .await
+}
+
+async fn row_account(pool: &PgPool, id: Uuid) -> Option<String> {
+    sqlx::query_scalar("SELECT stripe_account_id FROM mm_subscriptions WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("row account")
+}
+
+#[tokio::test]
+async fn reused_platform_row_takes_the_direct_account() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("creusedir");
+    let acct = direct_creator(&s, &f).await;
+    let tier = tier_at(&s.pool, &f, 1, "Gold").await;
+    let id = ended_row(&s.pool, &f, tier, None).await;
+
+    let (status, body) = post_as(
+        &s,
+        &f.subscriber,
+        "/subscriptions",
+        json!({ "tier_id": tier, "room_id": f.room }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["subscription_id"],
+        json!(id.to_string()),
+        "the row is reused"
+    );
+    assert_eq!(
+        row_account(&s.pool, id).await.as_deref(),
+        Some(acct.as_str())
+    );
+    cleanup(&s.pool, &f, &[]).await;
+}
+
+#[tokio::test]
+async fn reused_direct_row_goes_back_to_the_platform() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("creusedest");
+    express_creator(&s, &f, &new_id("acct_x")).await;
+    let tier = tier_at(&s.pool, &f, 1, "Gold").await;
+    let id = ended_row(&s.pool, &f, tier, Some(&new_id("acct_was_direct"))).await;
+
+    let (status, body) = post_as(
+        &s,
+        &f.subscriber,
+        "/subscriptions",
+        json!({ "tier_id": tier, "room_id": f.room }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["subscription_id"],
+        json!(id.to_string()),
+        "the row is reused"
+    );
+    assert_eq!(row_account(&s.pool, id).await, None);
     cleanup(&s.pool, &f, &[]).await;
 }

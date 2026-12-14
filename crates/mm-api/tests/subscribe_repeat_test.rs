@@ -201,6 +201,7 @@ async fn start(gate: Option<Arc<Barrier>>) -> Option<Server> {
         moderation_report_limiter: mm_api::rate_limit::SignupRateLimiter::new(10),
         permissions_cache: Arc::new(tier_gate::new_permissions_cache()),
         trending_engine: None,
+        subscriber_notifier: None,
         media_storage: std::sync::Arc::new(mm_core::media::LocalStorage::new(
             std::env::temp_dir().join("mm-test-media"),
         )),

@@ -846,6 +846,48 @@ async fn deauthorized_creator_onboard_creates_new_account() {
 }
 
 #[tokio::test]
+async fn deauthorized_creator_with_a_pending_account_finishes_that_one() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("deauthpend");
+    set_connect_mode(&s, "direct");
+    let (old, pending) = (new_id("acct_old"), new_id("acct_new"));
+    creator_profile(
+        &s.pool,
+        &f,
+        Some(&old),
+        Some("destination"),
+        Some((&pending, "direct")),
+    )
+    .await;
+    sqlx::query("UPDATE mm_creator_profiles SET stripe_deauthorized_at = now() WHERE user_id = $1")
+        .bind(&f.creator)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+
+    let (status, body) = onboard(&s, &f, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    assert!(account_posts(&stub).is_empty(), "no third account");
+    assert!(
+        url_of(&body).contains(&pending),
+        "a link for the pending account: {body}"
+    );
+    let (account, _, still_pending, ..) = profile_cols(&s.pool, &f).await;
+    assert_eq!(
+        account.as_deref(),
+        Some(old.as_str()),
+        "promoted only once it can charge"
+    );
+    assert_eq!(still_pending.as_deref(), Some(pending.as_str()));
+    cleanup(&s.pool, &f, &[]).await;
+}
+
+#[tokio::test]
 async fn onboard_without_display_name_keeps_the_stored_name() {
     let _file = file_lock().lock().await;
     let stub = StubStripeApi::start().await;

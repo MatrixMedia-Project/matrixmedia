@@ -46,7 +46,8 @@ export class ViewerApiClient {
 
   /**
    * Get information about a stream.
-   * This endpoint is public -- no auth required.
+   * Requires auth: the server only answers the stream's host or a member of
+   * its room. Share-link holders use {@link getPublicStream} instead.
    */
   async getStream(streamId: string): Promise<StreamInfo> {
     const res = await fetch(`${BASE}/streams/${encodeURIComponent(streamId)}`, {

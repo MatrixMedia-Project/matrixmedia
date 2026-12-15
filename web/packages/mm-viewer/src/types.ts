@@ -30,6 +30,14 @@ export interface StreamInfo {
    * the server refuses Lightning tips, so don't offer them.
    */
   allowLightningTips?: boolean;
+  /** Discovery category id, or null when none is set. */
+  categoryId?: string | null;
+  /** Discovery tags (empty when none). */
+  tags?: string[];
+  /** Language code, or null when none is set. */
+  language?: string | null;
+  /** Content rating, or null when none is set. */
+  contentRating?: string | null;
 }
 
 /**
@@ -52,6 +60,10 @@ export interface StreamResponseWire {
   paywall_price_sats?: number | null;
   /** Absent from servers older than V079, which means allowed. */
   allow_lightning_tips?: boolean;
+  category_id?: string | null;
+  tags?: string[] | null;
+  language?: string | null;
+  content_rating?: string | null;
 }
 
 /** Short display form of a Matrix user id (`@alice:hs` → `alice`). */
@@ -80,6 +92,10 @@ export function mapStreamInfo(w: StreamResponseWire): StreamInfo {
     roomId: w.room_id != null ? String(w.room_id) : undefined,
     paywall_price_sats: w.paywall_price_sats ?? null,
     allowLightningTips: w.allow_lightning_tips ?? true,
+    categoryId: w.category_id ?? null,
+    tags: w.tags ?? [],
+    language: w.language ?? null,
+    contentRating: w.content_rating ?? null,
   };
 }
 

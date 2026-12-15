@@ -128,10 +128,13 @@ async fn a_partially_migrated_database_is_not_adopted_and_heals() {
     assert!(newest.is_some(), "V082 was skipped: {newest:?}");
 }
 
-/// V082 starts a fresh grace for rows that are already `past_due` when it ships: the
-/// column does not exist on them yet, and a NULL `past_due_since` would end their
-/// access at once. Re-applying V082 over a `past_due` row whose column is still NULL
-/// is exactly the state a pre-V082 database is in.
+/// V082 backfills rows that are already `past_due` when it ships: the column does not
+/// exist on them yet, and a NULL `past_due_since` would end their access at once. It
+/// never grants more than the rule before it (grace counted from the period end): a row
+/// still in its period gets a fresh grace from now, and one whose period ended long ago
+/// counts from that period end, so the grace it had used up stays used up. Re-applying
+/// V082 over `past_due` rows whose column is still NULL is exactly the state a pre-V082
+/// database is in.
 #[tokio::test]
 async fn the_migration_backfills_existing_past_due_rows() {
     let Some(pool) = pool().await else {
@@ -152,22 +155,33 @@ async fn the_migration_backfills_existing_past_due_rows() {
     .fetch_one(&pool)
     .await
     .expect("seed tier");
-    let sub_id: uuid::Uuid = sqlx::query_scalar(
-        "INSERT INTO mm_subscriptions
-            (subscriber_user_id, creator_user_id, tier_id, status, current_period_end)
-         VALUES ($1, $2, $3, 'past_due', now() + interval '25 days') RETURNING id",
-    )
-    .bind(format!("@backfill-sub-{tag}:test"))
-    .bind(&creator)
-    .bind(tier_id)
-    .fetch_one(&pool)
-    .await
-    .expect("seed past_due subscription");
+    let past_due = |subscriber: &str, period_end: &'static str| {
+        let pool = pool.clone();
+        let subscriber = format!("@backfill-{subscriber}-{tag}:test");
+        let creator = creator.clone();
+        async move {
+            sqlx::query_scalar::<_, uuid::Uuid>(&format!(
+                "INSERT INTO mm_subscriptions
+                    (subscriber_user_id, creator_user_id, tier_id, status, current_period_end)
+                 VALUES ($1, $2, $3, 'past_due', {period_end}) RETURNING id"
+            ))
+            .bind(subscriber)
+            .bind(creator)
+            .bind(tier_id)
+            .fetch_one(&pool)
+            .await
+            .expect("seed past_due subscription")
+        }
+    };
+    // Still in its period: the old rule had the whole period plus the grace left.
+    let in_period = past_due("in-period", "now() + interval '25 days'").await;
+    // Its period ended 10 days ago: the old rule's grace (3 days) ran out a week ago.
+    let lapsed = past_due("lapsed", "now() - interval '10 days'").await;
 
     // Back to the pre-V082 state: past_due, no recorded failure time, V082 not applied.
     // (The trigger fires on `status` only, so this UPDATE leaves the NULL alone.)
-    sqlx::query("UPDATE mm_subscriptions SET past_due_since = NULL WHERE id = $1")
-        .bind(sub_id)
+    sqlx::query("UPDATE mm_subscriptions SET past_due_since = NULL WHERE id = ANY($1)")
+        .bind(vec![in_period, lapsed])
         .execute(&pool)
         .await
         .expect("clear past_due_since");
@@ -178,16 +192,35 @@ async fn the_migration_backfills_existing_past_due_rows() {
 
     mm_db::run_pg_migrations(&pool).await.expect("re-apply V082");
 
-    let since: Option<chrono::DateTime<chrono::Utc>> =
-        sqlx::query_scalar("SELECT past_due_since FROM mm_subscriptions WHERE id = $1")
-            .bind(sub_id)
+    // (past_due_since within a minute of now, past_due_since = current_period_end)
+    let read = |id: uuid::Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (Option<bool>, Option<bool>)>(
+                "SELECT abs(extract(epoch FROM now() - past_due_since)) < 60,
+                        past_due_since = current_period_end
+                   FROM mm_subscriptions WHERE id = $1",
+            )
+            .bind(id)
             .fetch_one(&pool)
             .await
-            .expect("read past_due_since");
-    assert!(since.is_some(), "an existing past_due row must get a fresh grace");
+            .expect("read past_due_since")
+        }
+    };
+    assert_eq!(
+        read(in_period).await,
+        (Some(true), Some(false)),
+        "a row still in its period gets a fresh grace from now"
+    );
+    assert_eq!(
+        read(lapsed).await,
+        (Some(false), Some(true)),
+        "a row whose period ended long ago counts from that period end, so its access \
+         stays ended"
+    );
 
-    sqlx::query("DELETE FROM mm_subscriptions WHERE id = $1")
-        .bind(sub_id)
+    sqlx::query("DELETE FROM mm_subscriptions WHERE id = ANY($1)")
+        .bind(vec![in_period, lapsed])
         .execute(&pool)
         .await
         .expect("cleanup subscription");

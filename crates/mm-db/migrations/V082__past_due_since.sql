@@ -40,9 +40,12 @@ CREATE TRIGGER mm_subscriptions_past_due_since
     BEFORE INSERT OR UPDATE OF status ON mm_subscriptions
     FOR EACH ROW EXECUTE FUNCTION mm_subscriptions_set_past_due_since();
 
--- Rows already past_due when this ships get a fresh grace from now.
+-- Rows already past_due when this ships: the grace counts from now, or from the
+-- period end if that has passed. Never more than the rule before this (grace from
+-- the period end): a row still in its period gets a fresh grace, and one whose old
+-- grace already ran out stays ended.
 UPDATE mm_subscriptions
-   SET past_due_since = now()
+   SET past_due_since = LEAST(now(), current_period_end)
  WHERE status = 'past_due'
    AND past_due_since IS NULL;
 

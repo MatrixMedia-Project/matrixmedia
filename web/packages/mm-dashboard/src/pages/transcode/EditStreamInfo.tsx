@@ -38,6 +38,7 @@ export function EditStreamInfo({
 }) {
   const [initial, setInitial] = useState<StreamInfo | null>(null);
   const [categories, setCategories] = useState<DiscoverCategory[]>([]);
+  const [categoriesFailed, setCategoriesFailed] = useState(false);
   const [title, setTitle] = useState('');
   const [categoryId, setCategoryId] = useState('');
   const [tagsText, setTagsText] = useState('');
@@ -51,11 +52,12 @@ export function EditStreamInfo({
       try {
         const [s, cats] = await Promise.all([
           getStream(streamId),
-          listCategories().catch(() => [] as DiscoverCategory[]),
+          listCategories().catch(() => null),
         ]);
         if (!live) return;
         setInitial(s);
-        setCategories(cats);
+        setCategories(cats ?? []);
+        setCategoriesFailed(cats === null);
         setTitle(s.title ?? '');
         setCategoryId(s.category_id ?? '');
         setTagsText(s.tags.join(', '));
@@ -83,18 +85,23 @@ export function EditStreamInfo({
     if (!initial) return;
     const trimmed = title.trim();
     const tags = parseTags(tagsText);
-    const problem = validateTitle(title) ?? validateTags(tags);
+    const initialTags = parseTags(initial.tags.join(','));
+    const changes: StreamInfoChanges = {};
+    if (trimmed !== (initial.title ?? '').trim()) changes.title = trimmed;
+    if (!categoriesFailed && categoryId !== (initial.category_id ?? '')) {
+      changes.category_id = categoryId || null;
+    }
+    if (tags.join(',') !== initialTags.join(',')) changes.tags = tags;
+    if (language !== (initial.language ?? '')) changes.language = language || null;
+    const problem =
+      (changes.title !== undefined ? validateTitle(trimmed) : null) ??
+      (changes.tags !== undefined ? validateTags(tags) : null);
     if (problem) {
       setError(problem);
       return;
     }
-    const changes: StreamInfoChanges = {};
-    if (trimmed !== (initial.title ?? '').trim()) changes.title = trimmed;
-    if (categoryId !== (initial.category_id ?? '')) changes.category_id = categoryId || null;
-    if (tags.join(',') !== initial.tags.join(',')) changes.tags = tags;
-    if (language !== (initial.language ?? '')) changes.language = language || null;
     if (Object.keys(changes).length === 0) {
-      onSaved(trimmed);
+      onSaved(initial.title ?? '');
       return;
     }
     setError('');
@@ -122,7 +129,12 @@ export function EditStreamInfo({
       <label htmlFor={id('title')}>Title</label>
       <input id={id('title')} value={title} onChange={(e) => setTitle(e.target.value)} />
       <label htmlFor={id('category')}>Category</label>
-      <select id={id('category')} value={categoryId} onChange={(e) => setCategoryId(e.target.value)}>
+      <select
+        id={id('category')}
+        value={categoryId}
+        disabled={categoriesFailed}
+        onChange={(e) => setCategoryId(e.target.value)}
+      >
         <option value="">None</option>
         {categories.map((c) => (
           <option key={c.id} value={c.id}>
@@ -130,6 +142,7 @@ export function EditStreamInfo({
           </option>
         ))}
       </select>
+      {categoriesFailed && <div className="mm-edit-stream-error">Couldn't load categories</div>}
       <label htmlFor={id('tags')}>Tags</label>
       <input
         id={id('tags')}

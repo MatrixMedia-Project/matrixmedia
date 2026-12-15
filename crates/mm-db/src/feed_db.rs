@@ -18,6 +18,7 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::Serialize;
 use sqlx::{PgPool, Row};
+use uuid::Uuid;
 
 /// Keyset cursor used to paginate `GET /_mm/client/v1/feed`.
 ///
@@ -188,6 +189,50 @@ pub async fn insert_feed_items_batch(
         inserted += res.rows_affected();
     }
     Ok(inserted)
+}
+
+/// Carry a stream's edited title and category into its followers' feed items.
+///
+/// Go-live writes the marker content once into each follower's `broadcast.started` row, so
+/// an edit has to reach those rows or the feed keeps the title the stream started with.
+/// Only the `title` key (and `category_id`, where the row already carries one) is set;
+/// every other key of the payload is left as written. `None` leaves a field alone. Rows are
+/// found through the stream's room (indexed) and the stream id inside the payload.
+/// Returns the number of rows updated.
+pub async fn update_stream_feed_items(
+    pool: &PgPool,
+    stream_id: &str,
+    title: Option<&str>,
+    category_id: Option<Uuid>,
+) -> Result<u64, sqlx::Error> {
+    if title.is_none() && category_id.is_none() {
+        return Ok(0);
+    }
+    let res = sqlx::query(
+        "UPDATE mm_feed_items f \
+         SET payload = CASE WHEN $3::text IS NOT NULL AND f.payload ? 'category_id' \
+                 THEN jsonb_set(t.payload, '{category_id}', to_jsonb($3::text)) \
+                 ELSE t.payload END \
+         FROM ( \
+             SELECT f2.id, \
+                    CASE WHEN $2::text IS NOT NULL \
+                         THEN jsonb_set(f2.payload, '{title}', to_jsonb($2::text)) \
+                         ELSE f2.payload END AS payload \
+             FROM mm_feed_items f2 \
+             JOIN mm_streams s ON s.id = $1 \
+             JOIN mm_rooms r ON r.id = s.room_id \
+             WHERE f2.room_id = r.matrix_room_id \
+               AND f2.kind = 'broadcast.started' \
+               AND f2.payload->>'stream_id' = $1 \
+         ) t \
+         WHERE f.id = t.id",
+    )
+    .bind(stream_id)
+    .bind(title)
+    .bind(category_id.map(|c| c.to_string()))
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
 }
 
 /// Atomically increment `reactions_count` on every fan-out row for the

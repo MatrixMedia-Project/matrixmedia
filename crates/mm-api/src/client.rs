@@ -2711,6 +2711,22 @@ async fn update_stream_info(
         stream.discoverable = stored.discoverable;
     }
 
+    // Followers' feed cards carry the title the stream went live with: carry the edit
+    // into them. Best-effort after the stream's own write; a failure is logged only.
+    let new_category = body.category_id.flatten();
+    if title.is_some() || new_category.is_some() {
+        if let Err(e) = mm_db::feed_db::update_stream_feed_items(
+            &state.signup_pool,
+            &stream.id,
+            title,
+            new_category,
+        )
+        .await
+        {
+            tracing::warn!(stream_id = %stream.id, error = %e, "stream edit: feed items not updated");
+        }
+    }
+
     // Search follows every successful edit (best-effort, errors logged). Spawned right
     // after the writes, so a dropped request (or the homeserver I/O below) cannot cancel
     // it; awaited before the answer, so the answer reflects search. It reads the stream

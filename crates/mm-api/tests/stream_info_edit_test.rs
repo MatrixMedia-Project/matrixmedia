@@ -757,3 +757,80 @@ async fn room_manager_may_edit_others_may_not() {
         Some("By manager")
     );
 }
+
+/// A follower's feed row for `live`'s go-live, as the feed indexer writes it: the marker
+/// content is the payload, the room is the stream's Matrix room.
+async fn feed_row(pool: &PgPool, follower: &str, room: &str, stream: &str, title: &str) {
+    let payload = json!({
+        "version": 1,
+        "body": format!("@host is live: {title}"),
+        "msgtype": "m.notice",
+        "stream_id": stream,
+        "title": title,
+        "host": "@host:s",
+        "started_at": 1_700_000_000_000i64,
+    });
+    mm_db::feed_db::insert_feed_item(
+        pool,
+        &mm_db::feed_db::make_item_id(follower, &format!("${stream}")),
+        follower,
+        room,
+        &format!("${stream}"),
+        "broadcast.started",
+        1_700_000_000_000,
+        "s",
+        &payload,
+    )
+    .await
+    .expect("feed row");
+}
+
+/// `GET /feed` as `who`: the items.
+async fn read_feed(server: &Server, who: &str) -> Vec<Value> {
+    let resp = reqwest::Client::new()
+        .get(format!("{}/_mm/client/v1/feed", server.base))
+        .bearer_auth(bearer(who))
+        .send()
+        .await
+        .expect("feed request");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.expect("feed json");
+    body["items"].as_array().cloned().unwrap_or_default()
+}
+
+#[tokio::test]
+async fn edit_updates_the_feed_item() {
+    let Some(server) = start().await else { return };
+    let host = user("host");
+    let follower = user("follower");
+    let live = go_live(&server, &host, None).await;
+    // Another stream with a feed row, whose card must stay as it is.
+    let other = go_live(&server, &host, None).await;
+    feed_row(&server.pool, &follower, &live.matrix_room, &live.stream, "Before").await;
+    feed_row(&server.pool, &follower, &other.matrix_room, &other.stream, "Other").await;
+
+    let (status, body) = patch(&server, &live.stream, &host, json!({ "title": "After" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let items = read_feed(&server, &follower).await;
+    let find = |stream: &str| {
+        items
+            .iter()
+            .find(|i| i["payload"]["stream_id"] == stream)
+            .cloned()
+            .unwrap_or_else(|| panic!("no feed item for {stream}: {items:?}"))
+    };
+    let edited = find(&live.stream);
+    assert_eq!(edited["payload"]["title"], "After", "{edited}");
+    // Everything else the go-live wrote is untouched.
+    assert_eq!(edited["payload"]["host"], "@host:s", "{edited}");
+    assert_eq!(edited["payload"]["started_at"], 1_700_000_000_000i64, "{edited}");
+    assert_eq!(edited["kind"], "broadcast.started", "{edited}");
+    assert_eq!(find(&other.stream)["payload"]["title"], "Other");
+
+    // A stream no one has a feed row for: the edit still succeeds.
+    let bare = go_live(&server, &host, None).await;
+    let (status, body) = patch(&server, &bare.stream, &host, json!({ "title": "Quiet" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["title"], "Quiet", "{body}");
+}

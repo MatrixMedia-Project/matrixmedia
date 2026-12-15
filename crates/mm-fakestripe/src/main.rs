@@ -119,7 +119,9 @@ struct AppState {
     /// take `store` while holding `webhook_order`.
     webhook_order: tokio::sync::Mutex<()>,
     /// Checkout Sessions by id, in memory only (never in the state file).
-    /// `store` and this lock are never held together.
+    /// When both are needed (a checkout completing stores its subscription),
+    /// this lock is taken first and `store` inside it; never this one while
+    /// `store` is held.
     checkout_sessions: std::sync::Mutex<HashMap<String, FakeCheckoutSession>>,
 }
 
@@ -595,38 +597,45 @@ async fn create_checkout_session(
     session_for_webhook["subscription"] = json!(subscription_id);
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(state2.webhook_delay_ms)).await;
-        // Paid only if still open: an expired session is never completed.
-        {
+        // Paid only if still open: an expired session is never completed. The
+        // subscription is stored before the session reads `complete`, both
+        // under the session lock: whoever reads the session paid finds its
+        // subscription, and an expire cannot come in between.
+        let checkout_sub = {
             let mut sessions = state2.checkout_sessions.lock().unwrap();
-            match sessions.get_mut(&session_id) {
-                Some(stored) if stored.json["status"] == "open" => {
-                    stored.json = session_for_webhook.clone();
-                }
-                Some(_) => {
-                    info!(session_id = %session_id, "checkout session expired; not completing it");
-                    return;
-                }
-                None => {}
+            let stored = sessions.get_mut(&session_id);
+            if stored.as_ref().is_some_and(|s| s.json["status"] != "open") {
+                info!(session_id = %session_id, "checkout session expired; not completing it");
+                return;
             }
-        }
+            let checkout_sub = subscription_id.as_deref().map(|sub_id| {
+                let sub = checkout_subscription(sub_id, &params, account.clone(), unix_now());
+                if let Ok(sub) = &sub
+                    && let Err(e) = state2.store.lock().unwrap().insert_new(sub.clone())
+                {
+                    error!(error = %e, sub_id = %sub_id, "failed to store checkout subscription");
+                }
+                (sub_id.to_string(), sub.ok())
+            });
+            if let Some(stored) = stored {
+                stored.json = session_for_webhook.clone();
+            }
+            checkout_sub
+        };
         let completed = build_event_in(
             account.as_deref(),
             "checkout.session.completed",
             session_for_webhook,
         );
-        let Some(sub_id) = subscription_id else {
+        let Some((sub_id, checkout_sub)) = checkout_sub else {
             if let Err(e) = send_signed_webhook(&state2, &completed).await {
                 error!(error = %e, "failed to send checkout.session.completed webhook");
             }
             return;
         };
         let mut events = vec![completed];
-        match checkout_subscription(&sub_id, &params, account.clone(), unix_now()) {
-            Ok(sub) => {
-                let inserted = state2.store.lock().unwrap().insert_new(sub.clone());
-                if let Err(e) = inserted {
-                    error!(error = %e, sub_id = %sub_id, "failed to store checkout subscription");
-                }
+        match checkout_sub {
+            Some(sub) => {
                 let invoice_id = format!("in_fake{}", short_id());
                 events.push(build_event_in(
                     account.as_deref(),
@@ -639,7 +648,7 @@ async fn create_checkout_session(
                     subscriptions::subscription_json(&sub),
                 ));
             }
-            Err(_) => error!(sub_id = %sub_id, "subscription checkout lost its price"),
+            None => error!(sub_id = %sub_id, "subscription checkout lost its price"),
         }
         send_in_order(&state2, &events).await;
     });
@@ -1615,12 +1624,69 @@ mod tests {
         assert_eq!(session.status, Some(stripe::CheckoutSessionStatus::Expired));
         assert!(session.subscription.is_none());
 
-        let res =
-            retrieve_checkout_session(State(state), Path("cs_fakeNope".into()), HeaderMap::new())
-                .await;
+        let res = retrieve_checkout_session(
+            State(state.clone()),
+            Path("cs_fakeNope".into()),
+            HeaderMap::new(),
+        )
+        .await;
         let (status, body) = session_answer(res).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(body["error"]["code"], "resource_missing");
+
+        // Only the paid session started a subscription.
+        let stored: Vec<String> = state
+            .store
+            .lock()
+            .unwrap()
+            .all()
+            .map(|s| s.id.clone())
+            .collect();
+        assert_eq!(stored, vec![sub.id().as_str().to_string()]);
+    }
+
+    /// A session never reads `complete` before its subscription is in the
+    /// store: a retrieve-then-cancel in between would get a 404 on the
+    /// subscription, which is then stored active anyway and renews with no
+    /// row behind it. The test holds the store (as a slow state-file write
+    /// would) while the delayed completion runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_paid_session_reads_complete_only_once_its_subscription_is_stored() {
+        let state = test_state("http://127.0.0.1:9/nowhere".into(), 50);
+        let id = open_session(&state).await;
+
+        {
+            let store = state.store.lock().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the delayed completion never ran"
+                );
+                // Busy: the completion holds the session while it waits for the store.
+                let Ok(sessions) = state.checkout_sessions.try_lock() else {
+                    break;
+                };
+                assert_eq!(
+                    sessions[&id].json["status"], "open",
+                    "the session reads paid while its subscription is not stored"
+                );
+                drop(sessions);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(store.all().count(), 0);
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let sub = loop {
+            let session = state.checkout_sessions.lock().unwrap()[&id].json.clone();
+            if session["status"] == "complete" {
+                break session["subscription"].as_str().unwrap().to_string();
+            }
+            assert!(std::time::Instant::now() < deadline, "never completed");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert!(state.store.lock().unwrap().get(&sub).is_some());
     }
 
     #[test]

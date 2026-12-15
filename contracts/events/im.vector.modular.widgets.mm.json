@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://matrixmedia.dev/schemas/events/im.vector.modular.widgets.mm.json",
   "title": "im.vector.modular.widgets (MatrixMedia Stream Widget)",
-  "description": "Widget registration state event for the MatrixMedia stream widget. Event type is 'im.vector.modular.widgets' with state key 'mm-stream-widget'. Created automatically by the @mmbot when the first '!mm live' command is issued in a room. Follows the Element widget API convention.",
+  "description": "Widget registration state event for the MatrixMedia stream widget. Event type is 'im.vector.modular.widgets' with state key 'mm-stream-widget'. It adds the stream widget to a room in Element. Chat commands such as '!mm live' are coming soon; until then, streams start from the MatrixMedia app, or from an encoder with a stream key from Creator Studio. Follows the Element widget API convention.",
   "type": "object",
   "required": [
     "type",

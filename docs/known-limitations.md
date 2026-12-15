@@ -18,15 +18,17 @@ Items are grouped by area. Each limitation notes the planned resolution where ap
    SFU access tokens are cached for up to 60 seconds. A revoked token may remain
    valid for the remainder of the cache TTL.
 
-3. **Bot cannot read encrypted messages in E2EE rooms.**
-   The appservice bot does not perform Olm/Megolm decryption. Bot commands
-   (`!mm start`, `!mm donate`, etc.) will not work in encrypted rooms unless the
-   room also has the bot verified as a session.
+3. **No chat commands yet.**
+   Chat commands (`!mm live`, `!mm donate`, etc.) are coming soon; for now, use
+   the MatrixMedia app or Creator Studio. The bot answers a command with a
+   notice saying so. It does not perform Olm/Megolm decryption, so in encrypted
+   rooms it does not see commands at all.
 
 4. **Widget support limited to Element Web/Desktop and SchildiChat.**
    The SolidJS streaming widget relies on the Matrix Widget API, which is currently
    only implemented by Element Web, Element Desktop, and SchildiChat. Other clients
-   (FluffyChat, Nheko, Cinny) can use bot commands but not the widget UI.
+   (FluffyChat, Nheko, Cinny) do not show the widget UI; their users watch in the
+   web viewer.
 
 5. **Single stream per room.**
    A Matrix room can host at most one active MatrixMedia stream at a time. Starting

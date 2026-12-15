@@ -4054,6 +4054,86 @@ async fn deauthorized_tells_no_one_already_cancelling_and_ends_past_due_without_
 }
 
 #[tokio::test]
+async fn the_disconnect_notice_of_a_past_due_subscription_names_the_end_of_its_grace() {
+    let _file = file_lock().lock().await;
+    let notifier = Arc::new(RecordingNotifier::default());
+    let Some(s) = start_with(None, Some(SubscriberNotifier::new(notifier.clone()))).await else {
+        return;
+    };
+    let f = fixture("dcgrace");
+    let acct = direct_creator(&s, &f).await;
+    sqlx::query("UPDATE mm_creator_profiles SET display_name = 'Ada' WHERE user_id = $1")
+        .bind(&f.creator)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let tier = tier_at(&s.pool, &f, 1, "Gold").await;
+    // A past_due row keeps access for the grace days after its renewal
+    // failed, or to its period end if that comes first.
+    let past_due = |who: &'static str, failed_ago: &'static str, period_end_in: &'static str| {
+        let (pool, f) = (&s.pool, &f);
+        let subscriber = format!("{}_{who}", f.subscriber);
+        let acct = acct.clone();
+        async move {
+            let id = sub_row(
+                pool,
+                f,
+                &subscriber,
+                tier,
+                "past_due",
+                &new_id("sub"),
+                Some(&acct),
+                &(chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339(),
+            )
+            .await;
+            // The trigger sets past_due_since on a status change only, so
+            // these pin both ends without touching it.
+            sqlx::query(&format!(
+                "UPDATE mm_subscriptions
+                    SET past_due_since = now() - interval '{failed_ago}',
+                        current_period_end = now() + interval '{period_end_in}'
+                  WHERE id = $1"
+            ))
+            .bind(id)
+            .execute(pool)
+            .await
+            .expect("pin the failure and the period end");
+            let (since, period_end): (
+                chrono::DateTime<chrono::Utc>,
+                chrono::DateTime<chrono::Utc>,
+            ) = sqlx::query_as(
+                "SELECT past_due_since, current_period_end FROM mm_subscriptions WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("read the row back");
+            (subscriber, since, period_end)
+        }
+    };
+    let (grace_first, since, _) = past_due("a", "1 day", "20 days").await;
+    let (period_first, _, period_end) = past_due("b", "1 day", "1 hour").await;
+
+    let event = deauthorize(&s, &acct).await;
+
+    let day = |t: chrono::DateTime<chrono::Utc>| t.format("%Y-%m-%d").to_string();
+    let mut sent = notifier.sent.lock().unwrap().clone();
+    sent.sort();
+    assert_eq!(
+        sent,
+        vec![
+            (
+                grace_first,
+                disconnect_text("Ada", &day(since + chrono::Duration::days(3)))
+            ),
+            (period_first, disconnect_text("Ada", &day(period_end))),
+        ],
+        "each notice names the day access really ends"
+    );
+    cleanup(&s.pool, &f, &[&event]).await;
+}
+
+#[tokio::test]
 async fn refund_of_a_subscription_no_row_carries_cancels_only_on_the_platform() {
     let _file = file_lock().lock().await;
     let stub = StubStripeApi::start().await;

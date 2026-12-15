@@ -2877,7 +2877,9 @@ struct DisconnectNoticeRow {
     subscriber_user_id: String,
     creator_user_id: String,
     display_name: Option<String>,
-    current_period_end: chrono::DateTime<chrono::Utc>,
+    /// When its access ends: the period end, or for a `past_due` row the end
+    /// of its grace if that comes first.
+    access_ends: chrono::DateTime<chrono::Utc>,
 }
 
 /// Send the disconnect notice for every live, not yet told subscription on
@@ -2896,7 +2898,11 @@ async fn notify_disconnected_subscribers(
 ) -> Result<(), MMError> {
     let rows = sqlx::query_as::<_, DisconnectNoticeRow>(
         "SELECT s.id, s.subscriber_user_id, s.creator_user_id, p.display_name,
-                s.current_period_end
+                CASE WHEN s.status = 'past_due'
+                     THEN LEAST(s.current_period_end,
+                                s.past_due_since + make_interval(days => $2))
+                     ELSE s.current_period_end
+                END AS access_ends
            FROM mm_subscriptions s
            LEFT JOIN mm_creator_profiles p ON p.user_id = s.creator_user_id
           WHERE s.stripe_account_id = $1
@@ -2905,6 +2911,7 @@ async fn notify_disconnected_subscribers(
           ORDER BY s.created_at, s.id",
     )
     .bind(account_id)
+    .bind(mm_payment::entitlement::PAST_DUE_GRACE_DAYS)
     .fetch_all(pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
@@ -2979,7 +2986,7 @@ async fn notify_disconnected_subscribers(
             let text = crate::account_notices::disconnect_notice(
                 row.display_name.as_deref(),
                 &row.creator_user_id,
-                row.current_period_end,
+                row.access_ends,
             );
             // Never past the budget: a send the homeserver does not answer is
             // cut off here and retried with the event, rather than cancelled
@@ -3001,8 +3008,9 @@ async fn notify_disconnected_subscribers(
                 continue;
             }
         }
-        // Access ends at the period end, as the notice says; the row then
-        // ends like any other pending cancel.
+        // The row ends at the period end like any other pending cancel;
+        // access ends then, or for a past_due row at the end of its grace if
+        // that comes first, as the notice says.
         sqlx::query(
             "UPDATE mm_subscriptions
                 SET disconnect_notice_sent_at = now(), cancel_at_period_end = true,

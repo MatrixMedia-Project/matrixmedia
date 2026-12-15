@@ -18,6 +18,10 @@ use mm_core::error::{ErrorCode, MMError};
 
 const MAX_CHECKED_PER_RUN: i64 = 500;
 
+/// How long after a local cancel the row stays in the reconcile, so a
+/// subscription we ended that Stripe still bills is caught.
+const CANCELLED_LOOKBACK_DAYS: i64 = 35;
+
 #[derive(Debug, PartialEq)]
 pub struct Mismatch {
     pub subscription_id: Uuid,
@@ -46,12 +50,50 @@ pub fn compare(
     local_price_id: Option<&str>,
     stripe_sub: &stripe::Subscription,
 ) -> Vec<Mismatch> {
+    compare_at(
+        chrono::Utc::now(),
+        subscription_id,
+        local_status,
+        local_period_end,
+        local_price_id,
+        stripe_sub,
+    )
+}
+
+/// [`compare`] with the clock passed in, so a test can pin "now".
+fn compare_at(
+    now: chrono::DateTime<chrono::Utc>,
+    subscription_id: Uuid,
+    local_status: &str,
+    local_period_end: chrono::DateTime<chrono::Utc>,
+    local_price_id: Option<&str>,
+    stripe_sub: &stripe::Subscription,
+) -> Vec<Mismatch> {
     let stripe_id = stripe_sub.id.as_str().to_owned();
     let mut out = Vec::new();
+    // A locally-cancelled row is the end state. The only drift worth
+    // reporting is Stripe still billing it; period and price no longer matter.
+    if local_status == "cancelled" {
+        use stripe::SubscriptionStatus::*;
+        let still_billing = matches!(stripe_sub.status, Active | PastDue | Trialing | Unpaid);
+        // Ending on schedule: Stripe closes it at the period end, which may
+        // lie a few minutes after the local sweep ended it.
+        let ending_now = stripe_sub.status == Active
+            && stripe_sub.cancel_at_period_end
+            && stripe_sub.current_period_end <= now.timestamp();
+        if still_billing && !ending_now {
+            out.push(Mismatch {
+                subscription_id,
+                stripe_subscription_id: stripe_id,
+                field: "status",
+                local: local_status.to_string(),
+                stripe: stripe_sub.status.as_str().to_string(),
+            });
+        }
+        return out;
+    }
     let stripe_status = map_status(stripe_sub.status);
-    // A locally-cancelled row is the end state; Stripe agreeing or having
-    // moved on is not drift.
-    if local_status != "cancelled" && stripe_status != local_status {
+    if stripe_status != local_status {
         out.push(Mismatch {
             subscription_id,
             stripe_subscription_id: stripe_id.clone(),
@@ -168,13 +210,16 @@ async fn run_inner(
                 ON p.tier_id = t.id
                AND p.stripe_account_id IS NOT DISTINCT FROM s.stripe_account_id
          WHERE s.stripe_subscription_id LIKE 'sub_%'
-           AND s.status IN ('active', 'past_due', 'incomplete')
+           AND (s.status IN ('active', 'past_due', 'incomplete')
+                OR (s.status = 'cancelled'
+                    AND s.cancelled_at > now() - make_interval(days => $2)))
            -- Its creator disconnected the account: nothing there to compare.
            AND s.disconnect_notice_sent_at IS NULL
          ORDER BY s.updated_at
          LIMIT $1",
     )
     .bind(MAX_CHECKED_PER_RUN)
+    .bind(CANCELLED_LOOKBACK_DAYS as i32)
     .fetch_all(pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
@@ -334,6 +379,63 @@ mod tests {
         assert_eq!(fields, vec!["status", "current_period_end", "price"]);
         let clean = compare(id, "past_due", chrono::DateTime::from_timestamp(1700000000 + 90000, 0).unwrap(), Some("price_new"), &sub);
         assert!(clean.is_empty(), "matching rows produce no drift: {clean:?}");
+    }
+
+    fn cancelled_check(sub: &stripe::Subscription, now: i64) -> Vec<Mismatch> {
+        // Period and price deliberately differ from Stripe's: a cancelled row
+        // is only ever judged on whether Stripe still bills.
+        compare_at(
+            chrono::DateTime::from_timestamp(now, 0).unwrap(),
+            Uuid::nil(),
+            "cancelled",
+            chrono::DateTime::from_timestamp(1600000000, 0).unwrap(),
+            Some("price_old"),
+            sub,
+        )
+    }
+
+    #[test]
+    fn a_cancelled_row_stripe_still_bills_is_a_mismatch() {
+        use stripe::SubscriptionStatus::*;
+        for (status, name) in [
+            (Active, "active"),
+            (PastDue, "past_due"),
+            (Trialing, "trialing"),
+            (Unpaid, "unpaid"),
+        ] {
+            let sub = stripe_sub(status, 1700000000 + 90000, "price_new");
+            let out = cancelled_check(&sub, 1700000000);
+            assert_eq!(out.len(), 1, "{name}: {out:?}");
+            assert_eq!(out[0].field, "status");
+            assert_eq!(out[0].local, "cancelled");
+            assert_eq!(out[0].stripe, name);
+        }
+    }
+
+    #[test]
+    fn a_cancelled_row_stripe_ended_is_clean() {
+        use stripe::SubscriptionStatus::*;
+        for status in [Canceled, IncompleteExpired] {
+            let sub = stripe_sub(status, 1700000000 + 90000, "price_new");
+            let out = cancelled_check(&sub, 1700000000);
+            assert!(out.is_empty(), "{status:?}: {out:?}");
+        }
+    }
+
+    #[test]
+    fn a_cancelled_row_stripe_is_ending_is_clean() {
+        let now = 1700000000 + 10_000;
+        let mut sub = stripe_sub(stripe::SubscriptionStatus::Active, now - 60, "price_new");
+        sub.cancel_at_period_end = true;
+        // Stripe ends it at the period end, which has just passed: on schedule.
+        assert!(cancelled_check(&sub, now).is_empty());
+        // The same subscription with its period still ahead is still billing.
+        sub.current_period_end = now + 60;
+        assert_eq!(cancelled_check(&sub, now).len(), 1);
+        // And one not marked to end is billing whatever its period says.
+        sub.current_period_end = now - 60;
+        sub.cancel_at_period_end = false;
+        assert_eq!(cancelled_check(&sub, now).len(), 1);
     }
 
     #[test]

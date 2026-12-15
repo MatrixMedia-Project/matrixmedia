@@ -8,9 +8,17 @@
 //! whose pending cancel has reached its period end has ended, and is reused
 //! too.
 //!
+//! An unpaid subscription's Checkout Session is closed at Stripe when the
+//! viewer cancels, and before its row is reused for a new checkout, so a late
+//! payment never starts a Stripe subscription nothing here tracks.
+//!
 //! A real AppState + Postgres, with a stand-in "stripe" provider and the mock
-//! provider registered; skipped without `MM_DATABASE_URL` like the other DB
-//! tests (`just test-db` runs them).
+//! provider registered (and, where a test needs one, a stub Stripe API for
+//! the `stripe::Client` calls); skipped without `MM_DATABASE_URL` like the
+//! other DB tests (`just test-db` runs them).
+
+#[path = "support/stub_stripe_api.rs"]
+mod stub_stripe_api;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -45,6 +53,7 @@ use mm_payment::provider::{
 };
 use mm_sfu::CircuitBreakerAdapter;
 use mm_sfu::livekit::LiveKitAdapter;
+use stub_stripe_api::StubStripeApi;
 
 const JWT_KEY: &str = "jwt-key-0123456789abcdefghijklmnopqrstuvwxyzABCDEF";
 const WEBHOOK_SECRET: &str = "whsec_test_0123456789abcdef0123456789abcdef";
@@ -68,13 +77,21 @@ async fn ensure_migrations(pool: &PgPool) {
     }
 }
 
+/// Per checkout created, the (method, path) of each Stripe API request made
+/// before it.
+type ApiCallsBefore = Arc<StdMutex<Vec<Vec<(String, String)>>>>;
+
 /// Stands in for Stripe under the provider name `create_subscription` picks
 /// for a non-sandbox viewer. Hands out unique `cs_test_*` session ids and
 /// records each checkout's metadata. With a gate, every checkout waits for
-/// the others at a barrier, which lines up racing requests.
+/// the others at a barrier, which lines up racing requests. With a stub
+/// Stripe API, each checkout also records the (method, path) of every API
+/// request made before it.
 struct StubStripe {
     gate: Option<Arc<Barrier>>,
     seen: Arc<StdMutex<Vec<HashMap<String, String>>>>,
+    api: Option<StubStripeApi>,
+    api_calls_before: ApiCallsBefore,
 }
 
 #[async_trait]
@@ -102,6 +119,10 @@ impl PaymentProvider for StubStripe {
         if let Some(gate) = &self.gate {
             gate.wait().await;
         }
+        if let Some(api) = &self.api {
+            let calls = api.requests().into_iter().map(|(m, p, _)| (m, p)).collect();
+            self.api_calls_before.lock().unwrap().push(calls);
+        }
         self.seen.lock().unwrap().push(req.metadata);
         let session_id = format!("cs_test_{}", Uuid::new_v4().simple());
         Ok(CheckoutResponse {
@@ -124,9 +145,16 @@ struct Server {
     pool: PgPool,
     /// Metadata of every checkout the stand-in Stripe created.
     checkouts: Arc<StdMutex<Vec<HashMap<String, String>>>>,
+    /// Per checkout created, the Stripe API requests made before it.
+    api_calls_before: ApiCallsBefore,
 }
 
 async fn start(gate: Option<Arc<Barrier>>) -> Option<Server> {
+    start_with(gate, None).await
+}
+
+/// With `stripe`, the server's Stripe client talks to that stub.
+async fn start_with(gate: Option<Arc<Barrier>>, stripe: Option<&StubStripeApi>) -> Option<Server> {
     let pool = require_or_try_pool().await?;
     ensure_migrations(&pool).await;
     let database_url = std::env::var("MM_DATABASE_URL").expect("require_or_try_pool saw it");
@@ -153,10 +181,13 @@ async fn start(gate: Option<Arc<Barrier>>) -> Option<Server> {
     config.server.public_url = Some("https://mm.example".into());
 
     let checkouts = Arc::new(StdMutex::new(Vec::new()));
+    let api_calls_before = Arc::new(StdMutex::new(Vec::new()));
     let mut payments = PaymentProviderRegistry::new();
     payments.register(Arc::new(StubStripe {
         gate,
         seen: checkouts.clone(),
+        api: stripe.cloned(),
+        api_calls_before: api_calls_before.clone(),
     }));
     payments.register(Arc::new(MockProvider::new()));
 
@@ -178,7 +209,7 @@ async fn start(gate: Option<Arc<Barrier>>) -> Option<Server> {
         metrics: Metrics::new(),
         started_at: std::time::Instant::now(),
         pg_pool: Some(pool.clone()),
-        stripe_client: None,
+        stripe_client: stripe.map(|s| stripe::Client::from_url(s.base().as_str(), "sk_test_stub")),
         payment_registry: Some(Arc::new(payments)),
         lnurl_client: mm_payment::lnurl::LnurlPayClient::new(),
         entitlement_service: None,
@@ -221,6 +252,7 @@ async fn start(gate: Option<Arc<Barrier>>) -> Option<Server> {
         base: format!("http://{addr}"),
         pool,
         checkouts,
+        api_calls_before,
     })
 }
 
@@ -949,5 +981,420 @@ async fn racing_first_subscribes_get_one_row_and_a_409_never_a_500() {
     assert_eq!(loser["error"], "MM_ALREADY_SUBSCRIBED", "{loser}");
     let winner = if a.0 == StatusCode::OK { &a.1 } else { &b.1 };
     assert_eq!(only_row(&s.pool, &f).await.id, sub_id(winner));
+    cleanup(&s.pool, &f).await;
+}
+
+/// The Stripe account the checkout tests' rows live on (not the creator's
+/// current one): every Stripe call about such a row must go to it.
+const ROW_ACCOUNT: &str = "acct_test_rowacct";
+
+/// A row waiting on (or ended with) the Checkout Session `session`, its
+/// objects on `ROW_ACCOUNT`, tagged `is_mock` as given.
+async fn seed_checkout_row(
+    pool: &PgPool,
+    f: &Fixture,
+    tier: Uuid,
+    status: &str,
+    session: &str,
+    is_mock: bool,
+) -> Uuid {
+    let id = seed_row(pool, f, tier, status, session).await;
+    sqlx::query("UPDATE mm_subscriptions SET stripe_account_id = $2, is_mock = $3 WHERE id = $1")
+        .bind(id)
+        .bind(ROW_ACCOUNT)
+        .bind(is_mock)
+        .execute(pool)
+        .await
+        .expect("row account");
+    id
+}
+
+fn session_id(tag: &str) -> String {
+    format!("cs_test_{tag}_{}", Uuid::new_v4().simple())
+}
+
+async fn try_cancel(s: &Server, f: &Fixture, id: Uuid) -> (StatusCode, Value) {
+    let res = reqwest::Client::new()
+        .delete(format!("{}/_mm/client/v1/subscriptions/{id}", s.base))
+        .bearer_auth(token(&f.subscriber))
+        .send()
+        .await
+        .expect("cancel request");
+    let status = res.status();
+    (status, res.json().await.unwrap_or(Value::Null))
+}
+
+/// The stub saw `method path`, sent to `ROW_ACCOUNT`.
+fn saw_on_row_account(stub: &StubStripeApi, method: &str, path: &str) -> bool {
+    stub.requests_with_account()
+        .iter()
+        .any(|(m, p, a)| m == method && p == path && a.as_deref() == Some(ROW_ACCOUNT))
+}
+
+#[tokio::test]
+async fn cancel_expires_the_open_checkout() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start_with(None, Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("cancel_expire");
+    let tier = onboarded_creator_with_tier(&s.pool, &f).await;
+    let cs = session_id("open");
+    stub.put_checkout_session_in(Some(ROW_ACCOUNT), &cs, "open", None);
+    let id = seed_checkout_row(&s.pool, &f, tier, "incomplete", &cs, false).await;
+
+    let (code, body) = try_cancel(&s, &f, id).await;
+
+    assert_eq!(code, StatusCode::NO_CONTENT, "{body}");
+    assert!(
+        saw_on_row_account(&stub, "POST", &format!("/v1/checkout/sessions/{cs}/expire")),
+        "the open checkout is expired on the row's account: {:?}",
+        stub.requests_with_account()
+    );
+    assert_eq!(
+        stub.checkout_session_status(&cs),
+        "expired",
+        "it can no longer be paid"
+    );
+    assert_eq!(only_row(&s.pool, &f).await.status, "cancelled");
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
+async fn cancel_after_a_paid_checkout_cancels_at_stripe() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start_with(None, Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("cancel_paid");
+    let tier = onboarded_creator_with_tier(&s.pool, &f).await;
+    // The viewer paid a moment ago; the activation webhook has not arrived.
+    let cs = session_id("paid");
+    let sub_y = format!("sub_test_{}", Uuid::new_v4().simple());
+    stub.put_checkout_session_in(Some(ROW_ACCOUNT), &cs, "complete", Some(&sub_y));
+    let period_end = chrono::Utc::now().timestamp() + 30 * 86400;
+    stub.put_subscription_in(
+        Some(ROW_ACCOUNT),
+        &sub_y,
+        "active",
+        false,
+        period_end,
+        "price_test",
+    );
+    let id = seed_checkout_row(&s.pool, &f, tier, "incomplete", &cs, false).await;
+
+    let (code, body) = try_cancel(&s, &f, id).await;
+
+    assert_eq!(code, StatusCode::NO_CONTENT, "{body}");
+    assert!(
+        saw_on_row_account(&stub, "GET", &format!("/v1/checkout/sessions/{cs}")),
+        "the refused expire is followed by a read of the session: {:?}",
+        stub.requests_with_account()
+    );
+    assert!(
+        saw_on_row_account(&stub, "DELETE", &format!("/v1/subscriptions/{sub_y}")),
+        "the subscription the payment started is cancelled: {:?}",
+        stub.requests_with_account()
+    );
+    assert_eq!(
+        stub.subscription_status(&sub_y),
+        "canceled",
+        "Stripe stops billing"
+    );
+    assert_eq!(only_row(&s.pool, &f).await.status, "cancelled");
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
+async fn cancel_after_a_paid_checkout_keeps_the_row_until_stripe_cancels() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start_with(None, Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("cancel_paid_down");
+    let tier = onboarded_creator_with_tier(&s.pool, &f).await;
+    let cs = session_id("paid");
+    let sub_y = format!("sub_test_{}", Uuid::new_v4().simple());
+    stub.put_checkout_session_in(Some(ROW_ACCOUNT), &cs, "complete", Some(&sub_y));
+    let period_end = chrono::Utc::now().timestamp() + 30 * 86400;
+    stub.put_subscription_in(
+        Some(ROW_ACCOUNT),
+        &sub_y,
+        "active",
+        false,
+        period_end,
+        "price_test",
+    );
+    let id = seed_checkout_row(&s.pool, &f, tier, "incomplete", &cs, false).await;
+    stub.fail_next_on("DELETE", 1);
+
+    // The Stripe cancel fails: the row is not ended while Stripe still bills.
+    let (code, body) = try_cancel(&s, &f, id).await;
+    assert_eq!(code, StatusCode::PAYMENT_REQUIRED, "{body}");
+    assert_eq!(only_row(&s.pool, &f).await.status, "incomplete");
+    assert_eq!(stub.subscription_status(&sub_y), "active");
+
+    // Trying again finishes both.
+    let (code, body) = try_cancel(&s, &f, id).await;
+    assert_eq!(code, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(stub.subscription_status(&sub_y), "canceled");
+    assert_eq!(only_row(&s.pool, &f).await.status, "cancelled");
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
+async fn cancel_keeps_the_row_when_stripe_is_down() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start_with(None, Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("cancel_down");
+    let tier = onboarded_creator_with_tier(&s.pool, &f).await;
+    let cs = session_id("down");
+    stub.put_checkout_session_in(Some(ROW_ACCOUNT), &cs, "open", None);
+    let id = seed_checkout_row(&s.pool, &f, tier, "incomplete", &cs, false).await;
+    stub.fail_next_on("POST", 1);
+
+    let (code, body) = try_cancel(&s, &f, id).await;
+
+    assert_eq!(code, StatusCode::PAYMENT_REQUIRED, "{body}");
+    assert_eq!(body["error"], "MM_PAYMENT_FAILED", "{body}");
+    assert!(
+        stub.requests()
+            .iter()
+            .any(|(m, p, _)| m == "POST" && *p == format!("/v1/checkout/sessions/{cs}/expire")),
+        "the expire was tried: {:?}",
+        stub.requests()
+    );
+    let row = only_row(&s.pool, &f).await;
+    assert_eq!(
+        row.status, "incomplete",
+        "nothing changes; the viewer can try again"
+    );
+    assert_eq!(row.cancelled_at, None);
+    assert_eq!(stub.checkout_session_status(&cs), "open");
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
+async fn reuse_expires_the_previous_checkout() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start_with(None, Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("reuse_expire");
+    let tier = onboarded_creator_with_tier(&s.pool, &f).await;
+
+    // An abandoned checkout, and ended rows that still hold a session id.
+    for (n, status) in ["incomplete", "cancelled", "expired"]
+        .into_iter()
+        .enumerate()
+    {
+        let cs_old = session_id("old");
+        stub.put_checkout_session_in(Some(ROW_ACCOUNT), &cs_old, "open", None);
+        let id = seed_checkout_row(&s.pool, &f, tier, status, &cs_old, false).await;
+
+        let (code, body) = subscribe(&s, &f, tier).await;
+
+        assert_eq!(code, StatusCode::OK, "{status}: {body}");
+        assert_eq!(sub_id(&body), id, "{status}: the row is reused");
+        let expire = (
+            "POST".to_string(),
+            format!("/v1/checkout/sessions/{cs_old}/expire"),
+        );
+        let before = s.api_calls_before.lock().unwrap()[n].clone();
+        assert!(
+            before.contains(&expire),
+            "{status}: the old checkout is expired before the new one is created: {before:?}"
+        );
+        assert!(
+            saw_on_row_account(&stub, "POST", &expire.1),
+            "{status}: on the row's account"
+        );
+        assert_eq!(stub.checkout_session_status(&cs_old), "expired", "{status}");
+        let row = only_row(&s.pool, &f).await;
+        assert_eq!(row.status, "incomplete", "{status}");
+        assert_ne!(
+            row.stripe_subscription_id.as_deref(),
+            Some(cs_old.as_str()),
+            "{status}"
+        );
+        sqlx::query("DELETE FROM mm_subscriptions WHERE id = $1")
+            .bind(id)
+            .execute(&s.pool)
+            .await
+            .unwrap();
+    }
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
+async fn reuse_after_a_paid_previous_checkout_is_409() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start_with(None, Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("reuse_paid");
+    let tier = onboarded_creator_with_tier(&s.pool, &f).await;
+    // The abandoned-looking checkout was paid; its activation is on the way.
+    let cs_old = session_id("paid");
+    let sub_old = format!("sub_test_{}", Uuid::new_v4().simple());
+    stub.put_checkout_session_in(Some(ROW_ACCOUNT), &cs_old, "complete", Some(&sub_old));
+    let period_end = chrono::Utc::now().timestamp() + 30 * 86400;
+    stub.put_subscription_in(
+        Some(ROW_ACCOUNT),
+        &sub_old,
+        "active",
+        false,
+        period_end,
+        "price_test",
+    );
+    let id = seed_checkout_row(&s.pool, &f, tier, "incomplete", &cs_old, false).await;
+
+    let (code, body) = subscribe(&s, &f, tier).await;
+
+    assert_eq!(code, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "MM_ALREADY_SUBSCRIBED", "{body}");
+    assert!(
+        s.checkouts.lock().unwrap().is_empty(),
+        "no new checkout created"
+    );
+    assert_eq!(
+        stub.subscription_status(&sub_old),
+        "active",
+        "the paid subscription is kept"
+    );
+    let row = only_row(&s.pool, &f).await;
+    assert_eq!((row.id, row.status.as_str()), (id, "incomplete"));
+    assert_eq!(
+        row.stripe_subscription_id.as_deref(),
+        Some(cs_old.as_str()),
+        "the activation still finds it"
+    );
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
+async fn reuse_of_an_ended_row_cancels_a_paid_previous_checkout() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start_with(None, Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("reuse_ended_paid");
+    let tier = onboarded_creator_with_tier(&s.pool, &f).await;
+    // Ended while unpaid, then its old checkout was paid: no activation will
+    // come for an ended row, and Stripe bills a subscription nobody has here.
+    let cs_old = session_id("stray");
+    let sub_stray = format!("sub_test_{}", Uuid::new_v4().simple());
+    stub.put_checkout_session_in(Some(ROW_ACCOUNT), &cs_old, "complete", Some(&sub_stray));
+    let period_end = chrono::Utc::now().timestamp() + 30 * 86400;
+    stub.put_subscription_in(
+        Some(ROW_ACCOUNT),
+        &sub_stray,
+        "active",
+        false,
+        period_end,
+        "price_test",
+    );
+    let id = seed_checkout_row(&s.pool, &f, tier, "cancelled", &cs_old, false).await;
+
+    let (code, body) = subscribe(&s, &f, tier).await;
+
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(sub_id(&body), id);
+    assert_eq!(
+        stub.subscription_status(&sub_stray),
+        "canceled",
+        "the stray subscription is ended"
+    );
+    assert!(saw_on_row_account(
+        &stub,
+        "DELETE",
+        &format!("/v1/subscriptions/{sub_stray}")
+    ));
+    assert_eq!(
+        s.checkouts.lock().unwrap().len(),
+        1,
+        "the new checkout is created"
+    );
+    assert_eq!(only_row(&s.pool, &f).await.status, "incomplete");
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
+async fn reuse_goes_on_when_the_old_checkout_cannot_be_closed() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start_with(None, Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("reuse_down");
+    let tier = onboarded_creator_with_tier(&s.pool, &f).await;
+    let cs_old = session_id("down");
+    stub.put_checkout_session_in(Some(ROW_ACCOUNT), &cs_old, "open", None);
+    let id = seed_checkout_row(&s.pool, &f, tier, "incomplete", &cs_old, false).await;
+    stub.fail_next_on("POST", 1);
+
+    let (code, body) = subscribe(&s, &f, tier).await;
+
+    assert_eq!(
+        code,
+        StatusCode::OK,
+        "best effort: the viewer still gets a checkout: {body}"
+    );
+    assert_eq!(sub_id(&body), id);
+    let before = s.api_calls_before.lock().unwrap()[0].clone();
+    assert!(
+        before.contains(&(
+            "POST".to_string(),
+            format!("/v1/checkout/sessions/{cs_old}/expire")
+        )),
+        "the expire was tried first: {before:?}"
+    );
+    assert_eq!(
+        stub.checkout_session_status(&cs_old),
+        "open",
+        "the failed expire changed nothing"
+    );
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
+async fn mock_rows_make_no_stripe_call() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start_with(None, Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("mock_no_call");
+    let tier = onboarded_creator_with_tier(&s.pool, &f).await;
+    // A sandbox row holding a `cs_` id that Stripe would know: only the mock
+    // tag keeps the cancel and the reuse away from Stripe.
+    let cs = session_id("mock");
+    stub.put_checkout_session_in(Some(ROW_ACCOUNT), &cs, "open", None);
+    let id = seed_checkout_row(&s.pool, &f, tier, "incomplete", &cs, true).await;
+    sandbox(&s.pool, &f, false).await;
+
+    let (code, body) = try_cancel(&s, &f, id).await;
+    assert_eq!(code, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(only_row(&s.pool, &f).await.status, "cancelled");
+
+    let (code, body) = subscribe(&s, &f, tier).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!((sub_id(&body), body["is_mock"].clone()), (id, json!(true)));
+
+    assert!(
+        stub.requests().is_empty(),
+        "no Stripe call: {:?}",
+        stub.requests()
+    );
+    assert_eq!(stub.checkout_session_status(&cs), "open");
     cleanup(&s.pool, &f).await;
 }

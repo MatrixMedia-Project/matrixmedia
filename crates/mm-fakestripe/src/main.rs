@@ -9,6 +9,10 @@
 //!   - `GET  /v1/accounts/{id}`         → retrieve an account
 //!   - `POST /v1/checkout/sessions`     → create a checkout session and
 //!     schedule a signed webhook back to mm-core
+//!   - `GET  /v1/checkout/sessions/{id}` → retrieve a checkout session (kept in
+//!     memory for a day)
+//!   - `POST /v1/checkout/sessions/{id}/expire` → expire an `open` session, so
+//!     it is never completed; a `complete` or `expired` one gets a 400
 //!   - `GET|POST|DELETE /v1/subscriptions/{id}` → retrieve, update
 //!     (`cancel_at_period_end`) or cancel a stateful subscription
 //!   - `POST /_mm/seed_subscription` → adopt an existing subscription (fake-only,
@@ -20,11 +24,12 @@
 //!     invoice (form: `invoice`, optional `amount`, `amount_refunded`); fake-only
 //!   - anything else → Stripe-shaped 404 with no `code` (`Unrecognized request URL`);
 //!     a wrong method on a known path gets the same body. Only an unknown
-//!     subscription id gets `resource_missing`
+//!     subscription or checkout session id gets `resource_missing`
 //!
 //! On checkout creation, the fake fires `checkout.session.completed` back to
-//! `MM_FAKESTRIPE_WEBHOOK_URL` after a short delay, signed with
-//! `MM_FAKESTRIPE_WEBHOOK_SECRET` using the standard Stripe HMAC-SHA256 format.
+//! `MM_FAKESTRIPE_WEBHOOK_URL` after a short delay (unless the session was
+//! expired first), signed with `MM_FAKESTRIPE_WEBHOOK_SECRET` using the
+//! standard Stripe HMAC-SHA256 format.
 //! A subscription-mode checkout also stores the subscription, and the events go
 //! out in this order: `checkout.session.completed`, `invoice.paid`,
 //! `customer.subscription.updated` (never `customer.subscription.created`). An update sends `customer.subscription.updated`,
@@ -110,7 +115,22 @@ struct AppState {
     /// held while acquiring this lock, nor across an await; the sweeper does
     /// take `store` while holding `webhook_order`.
     webhook_order: tokio::sync::Mutex<()>,
+    /// Checkout Sessions by id, in memory only (never in the state file).
+    /// `store` and this lock are never held together.
+    checkout_sessions: std::sync::Mutex<HashMap<String, FakeCheckoutSession>>,
 }
+
+/// A Checkout Session as the fake last answered it.
+struct FakeCheckoutSession {
+    /// The namespace it was created in; `None` is the platform account.
+    account: Option<String>,
+    /// The session object; its `status` is `open`, `complete` or `expired`.
+    json: Value,
+}
+
+/// How long a Checkout Session stays readable; Stripe keeps them longer, but
+/// mm-core only asks about one while its row waits for a payment.
+const CHECKOUT_SESSION_TTL_SECS: i64 = 86_400;
 
 #[tokio::main]
 async fn main() {
@@ -190,6 +210,7 @@ async fn main() {
             .expect("reqwest client"),
         store: std::sync::Mutex::new(store),
         webhook_order: tokio::sync::Mutex::new(()),
+        checkout_sessions: std::sync::Mutex::new(HashMap::new()),
     };
     let state = Arc::new(state);
     renewal::spawn_renewal_loop(state.clone(), renew_every);
@@ -203,6 +224,11 @@ async fn main() {
         .route("/v1/prices", post(create_price))
         .route("/v1/tax/settings", get(retrieve_tax_settings))
         .route("/v1/checkout/sessions", post(create_checkout_session))
+        .route("/v1/checkout/sessions/{id}", get(retrieve_checkout_session))
+        .route(
+            "/v1/checkout/sessions/{id}/expire",
+            post(expire_checkout_session),
+        )
         .route(
             "/v1/subscriptions/{id}",
             get(subscriptions::retrieve_subscription)
@@ -522,7 +548,7 @@ async fn create_checkout_session(
         "livemode": false,
         "payment_method_types": ["card"],
         "currency": "usd",
-        "metadata": metadata.clone(),
+        "metadata": metadata,
         "success_url": success_url,
         "cancel_url": cancel_url,
         "automatic_tax": automatic_tax,
@@ -543,37 +569,43 @@ async fn create_checkout_session(
         "created fake checkout session"
     );
 
+    {
+        let mut sessions = state.checkout_sessions.lock().unwrap();
+        sessions.retain(|_, s| {
+            s.json["created"].as_i64().unwrap_or(0) > now - CHECKOUT_SESSION_TTL_SECS
+        });
+        sessions.insert(
+            session_id.clone(),
+            FakeCheckoutSession {
+                account: account.clone(),
+                json: session_response.clone(),
+            },
+        );
+    }
+
     // Spawn the webhook AFTER the response is sent.
     let state2 = state.clone();
-    let session_for_webhook = json!({
-        "id": session_id,
-        "object": "checkout.session",
-        "mode": mode,
-        "url": format!("https://fake-stripe.local/checkout/{session_id}"),
-        "status": "complete",
-        "payment_status": "paid",
-        "payment_intent": payment_intent_id,
-        "subscription": subscription_id,
-        "created": now,
-        "expires_at": now + 1800,
-        "livemode": false,
-        "payment_method_types": ["card"],
-        "currency": "usd",
-        "metadata": metadata,
-        "success_url": success_url,
-        "cancel_url": cancel_url,
-        "automatic_tax": automatic_tax,
-        "custom_fields": [],
-        "custom_text": {
-            "after_submit": null,
-            "shipping_address": null,
-            "submit": null,
-            "terms_of_service_acceptance": null
-        },
-        "shipping_options": [],
-    });
+    let mut session_for_webhook = session_response.clone();
+    session_for_webhook["status"] = json!("complete");
+    session_for_webhook["payment_status"] = json!("paid");
+    session_for_webhook["payment_intent"] = json!(payment_intent_id);
+    session_for_webhook["subscription"] = json!(subscription_id);
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(state2.webhook_delay_ms)).await;
+        // Paid only if still open: an expired session is never completed.
+        {
+            let mut sessions = state2.checkout_sessions.lock().unwrap();
+            match sessions.get_mut(&session_id) {
+                Some(stored) if stored.json["status"] == "open" => {
+                    stored.json = session_for_webhook.clone();
+                }
+                Some(_) => {
+                    info!(session_id = %session_id, "checkout session expired; not completing it");
+                    return;
+                }
+                None => {}
+            }
+        }
         let completed = build_event_in(
             account.as_deref(),
             "checkout.session.completed",
@@ -610,6 +642,64 @@ async fn create_checkout_session(
     });
 
     (StatusCode::OK, axum::Json(session_response)).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// GET /v1/checkout/sessions/{id}, POST /v1/checkout/sessions/{id}/expire
+// ---------------------------------------------------------------------------
+//
+// A session lives in the namespace it was created in. Expiring an `open`
+// session makes it `expired`, and its delayed completion is then skipped; a
+// `complete` or `expired` one is refused with a 400, as Stripe does.
+
+fn no_such_checkout_session(id: &str) -> Response {
+    errors::stripe_error(
+        StatusCode::NOT_FOUND,
+        "invalid_request_error",
+        Some("resource_missing"),
+        format!("No such checkout.session: '{id}'"),
+        Some("session"),
+    )
+}
+
+async fn retrieve_checkout_session(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let account = namespace(&headers);
+    let sessions = state.checkout_sessions.lock().unwrap();
+    match sessions.get(&id).filter(|s| s.account == account) {
+        Some(session) => (StatusCode::OK, axum::Json(session.json.clone())).into_response(),
+        None => no_such_checkout_session(&id),
+    }
+}
+
+async fn expire_checkout_session(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let account = namespace(&headers);
+    let mut sessions = state.checkout_sessions.lock().unwrap();
+    let Some(session) = sessions.get_mut(&id).filter(|s| s.account == account) else {
+        return no_such_checkout_session(&id);
+    };
+    if session.json["status"] != "open" {
+        let status = session.json["status"].as_str().unwrap_or("?").to_string();
+        return errors::stripe_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            None,
+            format!(
+                "Only Checkout Sessions with a status of `open` can be expired; this one is `{status}`."
+            ),
+            None,
+        );
+    }
+    session.json["status"] = json!("expired");
+    info!(session_id = %id, "expired fake checkout session");
+    (StatusCode::OK, axum::Json(session.json.clone())).into_response()
 }
 
 /// The subscription a subscription-mode checkout creates. Fails with the 400
@@ -1381,6 +1471,152 @@ mod tests {
             (1_000_000, 3_592_000)
         );
         assert_eq!(s.metadata["tier_id"], "tierA");
+    }
+
+    /// A local webhook receiver: the session ids of the
+    /// `checkout.session.completed` events it was sent.
+    async fn completed_sessions_receiver() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = got.clone();
+        let app = Router::new().route(
+            "/hook",
+            post(move |body: Bytes| {
+                let sink = sink.clone();
+                async move {
+                    let event: Value = serde_json::from_slice(&body).unwrap();
+                    if event["type"] == "checkout.session.completed" {
+                        let id = event["data"]["object"]["id"].as_str().unwrap();
+                        sink.lock().unwrap().push(id.to_string());
+                    }
+                    StatusCode::OK
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}/hook"), got)
+    }
+
+    fn test_state(webhook_url: String, webhook_delay_ms: u64) -> Arc<AppState> {
+        Arc::new(AppState {
+            webhook_url,
+            webhook_secret: "whsec_test".into(),
+            connect_webhook_url: None,
+            connect_webhook_secret: String::new(),
+            webhook_delay_ms,
+            http: reqwest::Client::new(),
+            store: std::sync::Mutex::new(store::Store::open(None).unwrap()),
+            webhook_order: tokio::sync::Mutex::new(()),
+            checkout_sessions: std::sync::Mutex::new(HashMap::new()),
+        })
+    }
+
+    async fn json_body(res: Response) -> Value {
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    /// A new subscription-mode session on the platform account; its id.
+    async fn open_session(state: &Arc<AppState>) -> String {
+        let params: HashMap<String, String> = [
+            ("mode", "subscription"),
+            ("line_items[0][price]", "price_fakeT"),
+            ("success_url", "https://mm.example/ok"),
+            ("cancel_url", "https://mm.example/cancel"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let res =
+            create_checkout_session(State(state.clone()), HeaderMap::new(), Form(params)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        json_body(res).await["id"].as_str().unwrap().to_string()
+    }
+
+    async fn session_answer(res: Response) -> (StatusCode, Value) {
+        let status = res.status();
+        (status, json_body(res).await)
+    }
+
+    #[tokio::test]
+    async fn expired_session_is_not_completed() {
+        let (url, completed) = completed_sessions_receiver().await;
+        let state = test_state(url, 300);
+        let expired = open_session(&state).await;
+        let paid = open_session(&state).await;
+
+        // Another account does not see the session.
+        let mut other = HeaderMap::new();
+        other.insert("stripe-account", "acct_fakeOther".parse().unwrap());
+        let res = expire_checkout_session(State(state.clone()), Path(expired.clone()), other).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+        // Expired before its delayed completion.
+        let res = expire_checkout_session(
+            State(state.clone()),
+            Path(expired.clone()),
+            HeaderMap::new(),
+        )
+        .await;
+        let (status, body) = session_answer(res).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let session: stripe::CheckoutSession = serde_json::from_value(body).unwrap();
+        assert_eq!(session.status, Some(stripe::CheckoutSessionStatus::Expired));
+
+        // The other session completes (the receiver works), the expired one never does.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !completed.lock().unwrap().contains(&paid) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the open session was never completed"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(*completed.lock().unwrap(), vec![paid.clone()]);
+
+        // A paid session cannot be expired, and still reads paid, naming its subscription.
+        let res =
+            expire_checkout_session(State(state.clone()), Path(paid.clone()), HeaderMap::new())
+                .await;
+        let (status, body) = session_answer(res).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        let res =
+            retrieve_checkout_session(State(state.clone()), Path(paid.clone()), HeaderMap::new())
+                .await;
+        let (status, body) = session_answer(res).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let session: stripe::CheckoutSession = serde_json::from_value(body).unwrap();
+        assert_eq!(
+            session.status,
+            Some(stripe::CheckoutSessionStatus::Complete)
+        );
+        let sub = session
+            .subscription
+            .expect("a paid session names its subscription");
+        assert!(sub.id().as_str().starts_with("sub_fake"));
+
+        let res = retrieve_checkout_session(
+            State(state.clone()),
+            Path(expired.clone()),
+            HeaderMap::new(),
+        )
+        .await;
+        let session: stripe::CheckoutSession =
+            serde_json::from_value(json_body(res).await).unwrap();
+        assert_eq!(session.status, Some(stripe::CheckoutSessionStatus::Expired));
+        assert!(session.subscription.is_none());
+
+        let res =
+            retrieve_checkout_session(State(state), Path("cs_fakeNope".into()), HeaderMap::new())
+                .await;
+        let (status, body) = session_answer(res).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"]["code"], "resource_missing");
     }
 
     #[test]

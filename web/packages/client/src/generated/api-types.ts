@@ -1460,7 +1460,11 @@ export interface paths {
          *     `cancelled` or `expired`, a repeat call reuses it: a fresh checkout on the
          *     same `subscription_id`. An `active` or `past_due` subscription with a
          *     pending cancel whose `current_period_end` has passed counts as ended and
-         *     is reused the same way.
+         *     is reused the same way. The checkout the subscription held before is
+         *     closed at Stripe first, so only the new one can be paid. If that earlier
+         *     checkout of an `incomplete` subscription was already paid, the call is
+         *     refused with 409 `MM_ALREADY_SUBSCRIBED`: the subscription is about to
+         *     become `active`.
          *
          *     **Rate limit:** 5 requests per minute per user.
          */
@@ -1489,8 +1493,11 @@ export interface paths {
          *       to stop renewing, and access continues until `current_period_end`.
          *       If Stripe has already ended the subscription, it ends at once.
          *     - `active` with a cancel already pending: a no-op.
-         *     - `past_due` (a renewal payment failed) and `incomplete`: end at once
-         *       (at Stripe too for `past_due`).
+         *     - `past_due` (a renewal payment failed): ends at once, at Stripe too.
+         *     - `incomplete` (never paid): its checkout is closed at Stripe so it can
+         *       no longer be paid, then it ends at once. If the checkout was paid a
+         *       moment earlier, the subscription that payment started is cancelled
+         *       at Stripe.
          *     - `cancelled` or `expired`: refused with 400 `MM_INVALID_AMOUNT`
          *       ("Subscription already cancelled").
          *
@@ -5120,7 +5127,8 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             /**
              * @description `MM_ALREADY_SUBSCRIBED`: the viewer already has a live (`active` or
-             *     `past_due`) subscription to this creator in this room scope.
+             *     `past_due`) subscription to this creator in this room scope, or an
+             *     `incomplete` one whose checkout was just paid.
              */
             409: {
                 headers: {

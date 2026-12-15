@@ -1,11 +1,11 @@
 //! A recording stub of the Stripe API for the webhook and subscription tests.
 //!
 //! It answers the calls mm-core makes with `stripe::Client` (subscription
-//! retrieve / update / cancel, invoice and charge retrieve) from objects a
-//! test puts in it, in the JSON shapes async-stripe accepts, and records
-//! every request (method, path, form body). A test can make the next
-//! requests (of any method, or of one method) fail with a Stripe 500, or
-//! answer late.
+//! retrieve / update / cancel, invoice and charge retrieve, Checkout Session
+//! expire / retrieve) from objects a test puts in it, in the JSON shapes
+//! async-stripe accepts, and records every request (method, path, form
+//! body). A test can make the next requests (of any method, or of one
+//! method) fail with a Stripe 500, or answer late.
 
 #![allow(dead_code)]
 
@@ -35,6 +35,16 @@ struct StubSubscription {
 /// (status, tax_behavior) answered by `GET /v1/tax/settings`.
 type TaxAnswer = (String, Option<String>);
 
+#[derive(Debug, Clone)]
+struct StubCheckoutSession {
+    /// `open`, `complete` or `expired`.
+    status: String,
+    /// The subscription a paid subscription-mode session started.
+    subscription: Option<String>,
+    /// The connected account the object lives on; `None` = the platform account.
+    account: Option<String>,
+}
+
 #[derive(Default)]
 struct Inner {
     subscriptions: Mutex<HashMap<String, StubSubscription>>,
@@ -60,8 +70,11 @@ struct Inner {
     idempotency_keys: Mutex<Vec<(String, String)>>,
     /// Account -> (status, tax_behavior) answered by `GET /v1/tax/settings`.
     tax_settings: Mutex<HashMap<Option<String>, TaxAnswer>>,
+    /// Checkout Sessions a test put in, by id.
+    checkout_sessions: Mutex<HashMap<String, StubCheckoutSession>>,
 }
 
+#[derive(Clone)]
 pub struct StubStripeApi {
     inner: Arc<Inner>,
     base: String,
@@ -184,6 +197,38 @@ impl StubStripeApi {
             account.map(str::to_string),
             (status.to_string(), tax_behavior.map(str::to_string)),
         );
+    }
+
+    /// A subscription-mode Checkout Session on `account` (`None` = the
+    /// platform account) in `status` (`open`, `complete` or `expired`),
+    /// naming `subscription` once paid. Expiring it answers like Stripe: an
+    /// `open` session becomes `expired`, any other is refused with a 400.
+    pub fn put_checkout_session_in(
+        &self,
+        account: Option<&str>,
+        id: &str,
+        status: &str,
+        subscription: Option<&str>,
+    ) {
+        self.inner.checkout_sessions.lock().unwrap().insert(
+            id.to_string(),
+            StubCheckoutSession {
+                status: status.to_string(),
+                subscription: subscription.map(str::to_string),
+                account: account.map(str::to_string),
+            },
+        );
+    }
+
+    /// The stored status of a Checkout Session the test put in.
+    pub fn checkout_session_status(&self, id: &str) -> String {
+        self.inner
+            .checkout_sessions
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|s| s.status.clone())
+            .unwrap_or_else(|| panic!("stub has no checkout session {id}"))
     }
 
     /// The account a price created through the stub lives on (`None` outer =
@@ -401,6 +446,19 @@ fn checkout_session_json(id: &str) -> Value {
     })
 }
 
+/// A stored subscription-mode session, in its current status.
+fn stored_checkout_session_json(id: &str, session: &StubCheckoutSession) -> Value {
+    let mut json = checkout_session_json(id);
+    json["mode"] = json!("subscription");
+    json["status"] = json!(session.status);
+    json["url"] = Value::Null;
+    if session.status == "complete" {
+        json["payment_status"] = json!("paid");
+    }
+    json["subscription"] = json!(session.subscription);
+    json
+}
+
 fn price_json(id: &str, form: &str) -> Value {
     json!({
         "id": id,
@@ -557,6 +615,35 @@ async fn handle(State(stub): State<Arc<Inner>>, req: Request<Body>) -> Response 
             let n = next_id(&stub);
             axum::Json(checkout_session_json(&format!("cs_stub{n}"))).into_response()
         }
+        ("GET", ["v1", "checkout", "sessions", id]) => {
+            let sessions = stub.checkout_sessions.lock().unwrap();
+            match sessions.get(*id).filter(|s| s.account == account) {
+                Some(session) => {
+                    axum::Json(stored_checkout_session_json(id, session)).into_response()
+                }
+                None => no_such("checkout.session", id),
+            }
+        }
+        ("POST", ["v1", "checkout", "sessions", id, "expire"]) => {
+            let mut sessions = stub.checkout_sessions.lock().unwrap();
+            let Some(session) = sessions.get_mut(*id).filter(|s| s.account == account) else {
+                return no_such("checkout.session", id);
+            };
+            if session.status != "open" {
+                return stripe_error(
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "type": "invalid_request_error",
+                        "message": format!(
+                            "Only Checkout Sessions with a status of `open` can be expired; this one is `{}`.",
+                            session.status
+                        ),
+                    }),
+                );
+            }
+            session.status = "expired".to_string();
+            axum::Json(stored_checkout_session_json(id, session)).into_response()
+        }
         ("POST", ["v1", "prices"]) => {
             if let Some(key) = &idempotency_key
                 && let Some(id) = stub
@@ -651,6 +738,31 @@ fn account_and_checkout_shapes_parse_into_stripe_types() {
         serde_json::from_value(checkout_session_json("cs_stub1")).expect("checkout session");
     assert_eq!(session.id.as_str(), "cs_stub1");
     assert!(session.url.is_some());
+
+    let paid = StubCheckoutSession {
+        status: "complete".into(),
+        subscription: Some("sub_test_paid".into()),
+        account: None,
+    };
+    let session: stripe::CheckoutSession =
+        serde_json::from_value(stored_checkout_session_json("cs_test_paid", &paid))
+            .expect("paid checkout session");
+    assert_eq!(
+        session.status,
+        Some(stripe::CheckoutSessionStatus::Complete)
+    );
+    let sub = session.subscription.as_ref().expect("session subscription");
+    assert_eq!(sub.id().as_str(), "sub_test_paid");
+    let expired = StubCheckoutSession {
+        status: "expired".into(),
+        subscription: None,
+        account: None,
+    };
+    let session: stripe::CheckoutSession =
+        serde_json::from_value(stored_checkout_session_json("cs_test_gone", &expired))
+            .expect("expired checkout session");
+    assert_eq!(session.status, Some(stripe::CheckoutSessionStatus::Expired));
+    assert!(session.subscription.is_none());
 }
 
 /// The answers go through a real `stripe::Client`: objects parse, an unknown

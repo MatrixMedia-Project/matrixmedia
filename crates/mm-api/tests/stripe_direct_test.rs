@@ -159,6 +159,9 @@ async fn start_with(
         feed_limiter: mm_api::rate_limit::SignupRateLimiter::new(1800),
         search_limiter: mm_api::rate_limit::LiveQuotaLimiter::per_minute(60),
         moderation_report_limiter: mm_api::rate_limit::SignupRateLimiter::new(10),
+        stream_edit_limiter: mm_api::rate_limit::SignupRateLimiter::per_minute(
+            mm_api::rate_limit::STREAM_EDITS_PER_MINUTE,
+        ),
         // Built as startup.rs builds it: the 60 s TTL is what makes a stale entry visible.
         permissions_cache: Arc::new(tier_gate::new_permissions_cache()),
         trending_engine: None,

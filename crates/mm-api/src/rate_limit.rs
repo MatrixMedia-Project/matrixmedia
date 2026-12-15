@@ -24,6 +24,9 @@ use std::{num::NonZeroU32, sync::Arc};
 /// Sweeping every 1024 calls keeps the amortised cost negligible.
 const RETAIN_EVERY: u64 = 1024;
 
+/// Edits one stream's info accepts per minute (`PATCH /streams/{id}`), as a burst.
+pub const STREAM_EDITS_PER_MINUTE: u32 = 10;
+
 /// The window a quota of `n` calls is spread over.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Period {
@@ -40,6 +43,12 @@ pub struct SignupRateLimiter {
 impl SignupRateLimiter {
     pub fn new(per_ip_per_hour: u32) -> Self {
         Self::with_period(Period::Hour, per_ip_per_hour)
+    }
+
+    /// Same limiter, but a fixed `n` calls per minute: a burst of `n`, then one more
+    /// call every `60 / n` seconds as the quota refills.
+    pub fn per_minute(n: u32) -> Self {
+        Self::with_period(Period::Minute, n)
     }
 
     fn with_period(period: Period, n: u32) -> Self {
@@ -173,6 +182,25 @@ mod tests {
         let rl = SignupRateLimiter::new(1);
         assert!(rl.allow("1.1.1.1").is_ok());
         assert!(rl.allow("2.2.2.2").is_ok(), "different IPs should be independent");
+    }
+
+    #[test]
+    fn fixed_per_minute_quota_is_a_burst_per_key() {
+        let rl = SignupRateLimiter::per_minute(STREAM_EDITS_PER_MINUTE);
+        for _ in 0..STREAM_EDITS_PER_MINUTE {
+            assert!(rl.allow("stream-a").is_ok(), "within the burst");
+        }
+        let ms = rl
+            .allow("stream-a")
+            .expect_err("one past the burst is blocked");
+        assert!(
+            ms > 0 && ms <= 60_000,
+            "retry_after_ms {ms} must be in (0, 60s]"
+        );
+        assert!(
+            rl.allow("stream-b").is_ok(),
+            "another key has its own bucket"
+        );
     }
 
     #[test]

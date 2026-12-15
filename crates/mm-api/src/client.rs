@@ -2375,14 +2375,24 @@ fn stream_response(stream: mm_db::models::Stream) -> StreamResponse {
     }
 }
 
-/// Request body for `PATCH /streams/{id}` (stream-info editing, A3).
-/// Every field is optional; a present field replaces the current value.
+/// Request body for `PATCH /streams/{id}` (stream-info editing).
+/// Every field is optional: an absent field keeps the current value, a present
+/// one replaces it.
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct UpdateStreamInfoRequest {
+    /// Trimmed, then 1 to 140 characters (Unicode scalar values, not bytes);
+    /// anything else is 400. The title cannot be cleared: `null` keeps it.
     pub title: Option<String>,
-    pub category_id: Option<uuid::Uuid>,
+    /// `null` clears the category.
+    #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<uuid::Uuid>)]
+    pub category_id: Option<Option<uuid::Uuid>>,
+    /// `[]` clears the tags; `null` keeps them.
     pub tags: Option<Vec<String>>,
-    pub language: Option<String>,
+    /// `null` clears the language.
+    #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<String>)]
+    pub language: Option<Option<String>>,
     pub content_rating: Option<String>,
     /// Discoverability switch (V070): `false` unlists the stream, `true`
     /// lists it again; absent keeps it. Unlisting removes the live entry and
@@ -2390,6 +2400,101 @@ pub struct UpdateStreamInfoRequest {
     /// Only the host may list an unlisted stream again; a room manager may
     /// only unlist.
     pub discoverable: Option<bool>,
+}
+
+/// Absent = `None` (keep); `null` = `Some(None)` (clear); a value = `Some(Some(v))`.
+fn double_option<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
+}
+
+/// The longest stream title, in characters, after trimming.
+const MAX_TITLE_CHARS: usize = 140;
+
+/// A stream title as an edit stores it: trimmed, 1 to [`MAX_TITLE_CHARS`] characters.
+fn valid_stream_title(title: &str) -> Result<&str, MMError> {
+    let title = title.trim();
+    if title.is_empty() || title.chars().count() > MAX_TITLE_CHARS {
+        return Err(MMError::api(
+            ErrorCode::InvalidRequest,
+            "title must be 1 to 140 characters",
+        ));
+    }
+    Ok(title)
+}
+
+/// The marker an edit republishes. `stored` is built from the stream row (and the
+/// config), so it carries every field the row stores, edits included. `current` is the
+/// stream's marker as the room holds it: when there is one, the fields the row does not
+/// store (`source`, `video_config`, the server URLs) are kept from it.
+fn edited_marker_content(
+    stored: StreamEventContent,
+    current: Option<StreamEventContent>,
+) -> StreamEventContent {
+    let Some(current) = current else {
+        return stored;
+    };
+    StreamEventContent {
+        stream_id: stored.stream_id,
+        status: stored.status,
+        host_user_id: stored.host_user_id,
+        title: stored.title,
+        media_type: stored.media_type,
+        participant_count: stored.participant_count,
+        e2ee_enabled: stored.e2ee_enabled,
+        e2ee_algorithm: stored.e2ee_algorithm,
+        e2ee_key_id: stored.e2ee_key_id,
+        e2ee_key_generation: stored.e2ee_key_generation,
+        category_id: stored.category_id,
+        tags: stored.tags,
+        language: stored.language,
+        content_rating: stored.content_rating,
+        ..current
+    }
+}
+
+#[cfg(test)]
+mod stream_info_edit_tests {
+    use super::*;
+
+    #[test]
+    fn a_title_is_trimmed_and_counted_in_characters() {
+        assert_eq!(valid_stream_title("  Live now \n").unwrap(), "Live now");
+        let emoji = "\u{1F600}".repeat(MAX_TITLE_CHARS);
+        assert_eq!(valid_stream_title(&emoji).unwrap(), emoji);
+        for bad in [
+            String::new(),
+            " \t ".into(),
+            "x".repeat(MAX_TITLE_CHARS + 1),
+        ] {
+            let err = valid_stream_title(&bad).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("title must be 1 to 140 characters"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn null_and_absent_differ() {
+        let absent: UpdateStreamInfoRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(absent.category_id, None);
+        assert_eq!(absent.language, None);
+        let cleared: UpdateStreamInfoRequest =
+            serde_json::from_str(r#"{"category_id":null,"language":null}"#).unwrap();
+        assert_eq!(cleared.category_id, Some(None));
+        assert_eq!(cleared.language, Some(None));
+        let set: UpdateStreamInfoRequest = serde_json::from_str(
+            r#"{"category_id":"6f1c2f43-5e8e-4c55-9f2e-0d1b2a3c4d5e","language":"en"}"#,
+        )
+        .unwrap();
+        assert!(matches!(set.category_id, Some(Some(_))));
+        assert_eq!(set.language, Some(Some("en".to_string())));
+    }
 }
 
 /// The unlist switch a stream edit may write. Listing an unlisted stream again is
@@ -2451,9 +2556,13 @@ mod writable_discoverable_tests {
 /// PATCH /streams/{id} -- Edit title/category/tags/language/rating and the
 /// unlist switch before, during or after a broadcast. Host, or a room manager
 /// (power level >= 50 in the stream's room); listing an unlisted stream again
-/// is the host's alone. Republishes the stream marker with a bumped generation
-/// so viewers see the change without reconnecting, and brings search in line
-/// with the edit.
+/// is the host's alone. An absent field is kept; `null` clears `category_id`
+/// and `language`, `[]` clears `tags`. The title is trimmed and must be 1 to
+/// 140 characters. At most 10 edits per stream per minute (a burst; the quota
+/// refills over the minute). A live stream's marker is republished with a
+/// bumped generation, keeping every field the edit does not change, so viewers
+/// see the change without reconnecting; the stream's comment anchor
+/// (`state_event_id`) does not move. Search follows the edit.
 #[utoipa::path(
     patch,
     path = "/streams/{id}",
@@ -2462,8 +2571,10 @@ mod writable_discoverable_tests {
     request_body = UpdateStreamInfoRequest,
     responses(
         (status = 200, description = "Updated stream info", body = StreamResponse),
+        (status = 400, description = "MM_INVALID_REQUEST: the trimmed title is empty or longer than 140 characters (`title must be 1 to 140 characters`), or `content_rating` is neither `general` nor `mature`. Nothing is stored", body = ErrorResponse),
         (status = 401, description = "Missing/invalid MM JWT; or MM_FORBIDDEN: the caller is neither the host nor a room manager, or a moderator forced the stream's rating and the PATCH carries a different `content_rating` (resending the stored one is accepted), or a room manager sends `discoverable: true` for an unlisted stream (only the host lists it again; resending `true` for a listed stream is accepted). Nothing is stored", body = ErrorResponse),
         (status = 404, description = "Stream not found", body = ErrorResponse),
+        (status = 429, description = "MM_RATE_LIMITED: more than 10 edits to this stream within a minute (`too many changes to this stream; try again in a minute`, with `retry_after_ms`). Counted per stream after the permission check, so a refused caller spends none of the host's edits. Nothing is stored", body = ErrorResponse),
     ),
     security(("mm_jwt" = [])),
 )]
@@ -2501,6 +2612,17 @@ async fn update_stream_info(
         )
         .into());
     }
+    // An edit of a live stream republishes its marker: a per-stream budget, spent by any
+    // edit the caller may make (valid or not), never by a refused caller.
+    if let Err(retry_after_ms) = state.stream_edit_limiter.allow(&stream.id) {
+        return Err(MMError::Api {
+            code: ErrorCode::RateLimited,
+            message: "too many changes to this stream; try again in a minute".to_string(),
+            retry_after_ms: Some(retry_after_ms),
+        }
+        .into());
+    }
+    let title = body.title.as_deref().map(valid_stream_title).transpose()?;
     if let Some(rating) = body.content_rating.as_deref()
         && rating != "general"
         && rating != "mature"
@@ -2533,9 +2655,12 @@ async fn update_stream_info(
         stream.host_user_id == auth.user_id.0,
     )?;
 
-    if let Some(title) = &body.title {
-        state.db.update_stream_title(&stream_id, Some(title)).await?;
-        stream.title = Some(title.clone());
+    if let Some(title) = title {
+        state
+            .db
+            .update_stream_title(&stream_id, Some(title))
+            .await?;
+        stream.title = Some(title.to_string());
     }
     let tags = body
         .tags
@@ -2553,9 +2678,11 @@ async fn update_stream_info(
             .db
             .update_stream_metadata(
                 &stream_id,
-                body.category_id.or(stream.category_id),
+                body.category_id.unwrap_or(stream.category_id),
                 tags.clone().unwrap_or_else(|| stream.tags.clone()),
-                body.language.clone().or_else(|| stream.language.clone()),
+                body.language
+                    .clone()
+                    .unwrap_or_else(|| stream.language.clone()),
                 content_rating.clone(),
                 discoverable,
             )
@@ -2564,13 +2691,13 @@ async fn update_stream_info(
             stream.discoverable = d;
         }
         if let Some(c) = body.category_id {
-            stream.category_id = Some(c);
+            stream.category_id = c;
         }
         if let Some(t) = tags {
             stream.tags = t;
         }
         if let Some(l) = body.language {
-            stream.language = Some(l);
+            stream.language = l;
         }
         if let Some(r) = content_rating {
             stream.content_rating = r;
@@ -2625,7 +2752,7 @@ async fn update_stream_info(
     if stream.status == "active"
         && let Some(room_id) = &matrix_room_id
     {
-        let content = StreamEventContent {
+        let stored = StreamEventContent {
             stream_id: stream.id.clone(),
             status: "active".to_string(),
             host_user_id: stream.host_user_id.clone(),
@@ -2663,6 +2790,30 @@ async fn update_stream_info(
             },
         };
         let ctx = crate::stream_lifecycle::MarkerContext::from_state(&state, &cfg);
+        // The fields the row does not store (`source`, `video_config`, ...) are only in
+        // the marker go-live wrote: keep them. Unreadable, the stored fields still go out.
+        let read = crate::stream_lifecycle::read_active_marker(&ctx, &stream.id, room_id).await;
+        let current = match read {
+            Ok(Some(marker)) => Some(marker),
+            Ok(None) => {
+                tracing::warn!(
+                    stream_id = %stream.id,
+                    room_id = %room_id,
+                    "stream edit: the room holds no marker of this stream; republishing the stored fields"
+                );
+                None
+            }
+            Err(e) => {
+                tracing::warn!(
+                    stream_id = %stream.id,
+                    room_id = %room_id,
+                    error = %e,
+                    "stream edit: could not read the current marker; republishing the stored fields"
+                );
+                None
+            }
+        };
+        let content = edited_marker_content(stored, current);
         crate::stream_lifecycle::republish_active_marker(&ctx, &stream, room_id, content).await;
     }
 

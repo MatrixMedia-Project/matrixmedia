@@ -1018,9 +1018,13 @@ paths:
         PATCH /streams/{id} -- Edit title/category/tags/language/rating and the
         unlist switch before, during or after a broadcast. Host, or a room manager
         (power level >= 50 in the stream's room); listing an unlisted stream again
-        is the host's alone. Republishes the stream marker with a bumped generation
-        so viewers see the change without reconnecting, and brings search in line
-        with the edit.
+        is the host's alone. An absent field is kept; `null` clears `category_id`
+        and `language`, `[]` clears `tags`. The title is trimmed and must be 1 to
+        140 characters. At most 10 edits per stream per minute (a burst; the quota
+        refills over the minute). A live stream's marker is republished with a
+        bumped generation, keeping every field the edit does not change, so viewers
+        see the change without reconnecting; the stream's comment anchor
+        (`state_event_id`) does not move. Search follows the edit.
       operationId: update_stream_info
       parameters:
       - name: id
@@ -1042,6 +1046,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/StreamResponse'
+        '400':
+          description: 'MM_INVALID_REQUEST: the trimmed title is empty or longer than 140 characters (`title must be 1 to 140 characters`), or `content_rating` is neither `general` nor `mature`. Nothing is stored'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
           description: 'Missing/invalid MM JWT; or MM_FORBIDDEN: the caller is neither the host nor a room manager, or a moderator forced the stream''s rating and the PATCH carries a different `content_rating` (resending the stored one is accepted), or a room manager sends `discoverable: true` for an unlisted stream (only the host lists it again; resending `true` for a listed stream is accepted). Nothing is stored'
           content:
@@ -1050,6 +1060,12 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '404':
           description: Stream not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: 'MM_RATE_LIMITED: more than 10 edits to this stream within a minute (`too many changes to this stream; try again in a minute`, with `retry_after_ms`). Counted per stream after the permission check, so a refused caller spends none of the host''s edits. Nothing is stored'
           content:
             application/json:
               schema:
@@ -3634,14 +3650,16 @@ components:
     UpdateStreamInfoRequest:
       type: object
       description: |-
-        Request body for `PATCH /streams/{id}` (stream-info editing, A3).
-        Every field is optional; a present field replaces the current value.
+        Request body for `PATCH /streams/{id}` (stream-info editing).
+        Every field is optional: an absent field keeps the current value, a present
+        one replaces it.
       properties:
         category_id:
           type:
           - string
           - 'null'
           format: uuid
+          description: '`null` clears the category.'
         content_rating:
           type:
           - string
@@ -3660,16 +3678,21 @@ components:
           type:
           - string
           - 'null'
+          description: '`null` clears the language.'
         tags:
           type:
           - array
           - 'null'
           items:
             type: string
+          description: '`[]` clears the tags; `null` keeps them.'
         title:
           type:
           - string
           - 'null'
+          description: |-
+            Trimmed, then 1 to 140 characters (Unicode scalar values, not bytes);
+            anything else is 400. The title cannot be cleared: `null` keeps it.
     ViewerCountResponse:
       type: object
       required:

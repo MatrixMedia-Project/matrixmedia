@@ -167,6 +167,9 @@ async fn start_with(per_minute: u32, tweak: impl FnOnce(&mut Config)) -> Option<
             per_minute,
         ),
         moderation_report_limiter: mm_api::rate_limit::SignupRateLimiter::new(10),
+        stream_edit_limiter: mm_api::rate_limit::SignupRateLimiter::per_minute(
+            mm_api::rate_limit::STREAM_EDITS_PER_MINUTE,
+        ),
         permissions_cache: Arc::new(moka::future::Cache::builder().max_capacity(10).build()),
         trending_engine: Some(trending),
         subscriber_notifier: None,

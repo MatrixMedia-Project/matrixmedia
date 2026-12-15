@@ -171,6 +171,9 @@ async fn start_with(with_switch: bool) -> Option<Server> {
         feed_limiter: mm_api::rate_limit::SignupRateLimiter::new(1800),
         search_limiter: mm_api::rate_limit::LiveQuotaLimiter::per_minute(60),
         moderation_report_limiter: mm_api::rate_limit::SignupRateLimiter::new(10),
+        stream_edit_limiter: mm_api::rate_limit::SignupRateLimiter::per_minute(
+            mm_api::rate_limit::STREAM_EDITS_PER_MINUTE,
+        ),
         permissions_cache: Arc::new(moka::future::Cache::builder().max_capacity(10).build()),
         trending_engine: None,
         subscriber_notifier: None,

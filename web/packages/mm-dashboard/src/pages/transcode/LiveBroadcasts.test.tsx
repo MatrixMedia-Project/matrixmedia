@@ -1,9 +1,9 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
-import { render, screen, cleanup, waitFor } from '@testing-library/react';
+import { render, screen, cleanup, waitFor, fireEvent } from '@testing-library/react';
 
 vi.mock('../../api/CreatorApiClient', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../api/CreatorApiClient')>();
-  return { ...actual, listActiveStreams: vi.fn(), getStreamTranscode: vi.fn(), getStreamCaptions: vi.fn() };
+  return { ...actual, listActiveStreams: vi.fn(), getStream: vi.fn(), listCategories: vi.fn(), updateStreamInfo: vi.fn(), getStreamTranscode: vi.fn(), getStreamCaptions: vi.fn() };
 });
 
 import * as api from '../../api/CreatorApiClient';
@@ -75,5 +75,23 @@ describe('LiveBroadcasts', () => {
     render(<LiveBroadcasts pollMs={0} />);
     await waitFor(() => expect(screen.getByText(/not live right now/)).toBeTruthy());
     expect(m.getStreamTranscode).not.toHaveBeenCalled();
+  });
+
+  it('offers Edit info only on the caller\'s own streams and shows the new title after a save', async () => {
+    m.listActiveStreams.mockResolvedValue([stream('a', ME, 'Morning show'), stream('b', '@bob:example.org', 'Bob show')]);
+    m.getStreamTranscode.mockRejectedValue(new Error('x'));
+    m.getStreamCaptions.mockRejectedValue(new Error('x'));
+    m.getStream.mockResolvedValue({ stream_id: 'a', title: 'Morning show', category_id: null, tags: [], language: null });
+    m.listCategories.mockResolvedValue([]);
+    m.updateStreamInfo.mockResolvedValue({ stream_id: 'a', title: 'Late show', category_id: null, tags: [], language: null });
+    render(<LiveBroadcasts pollMs={0} />);
+    await screen.findByText('Morning show');
+    expect(screen.getAllByRole('button', { name: 'Edit info' })).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Edit info' }));
+    const input = (await screen.findByDisplayValue('Morning show')) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: 'Late show' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await screen.findByText('Late show');
+    expect(screen.queryByText('Morning show')).toBeNull();
   });
 });

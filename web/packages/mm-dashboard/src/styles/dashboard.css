@@ -1160,3 +1160,7 @@ a.link:hover {
 .mm-stripe-card h3 { margin: 0; }
 .mm-stripe-card-note { font-size: 0.85rem; color: var(--mm-color-text-secondary); }
 .mm-stripe-card-error { color: var(--mm-color-error); }
+
+/* Creator Studio: edit a live stream's info */
+.mm-edit-stream { display: grid; gap: 0.5rem; max-width: 32rem; }
+.mm-edit-stream-error { color: var(--mm-color-error); }

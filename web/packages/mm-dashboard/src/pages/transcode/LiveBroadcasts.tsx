@@ -4,6 +4,7 @@ import { getUserId } from '../../auth/AdminAuth';
 import { StatusPill } from '../../components/studio/StatusPill';
 import { BroadcastTranscodeControl } from './BroadcastTranscodeControl';
 import { BroadcastCaptionsControl } from './BroadcastCaptionsControl';
+import { EditStreamInfo } from './EditStreamInfo';
 
 /** The caller's own live broadcasts. `GET /streams/active-mine` returns every
  *  active stream on the server (capped at 100), so filter by host here. */
@@ -21,6 +22,8 @@ export function myBroadcasts(streams: ActiveStream[], userId: string | null): Ac
 export function LiveBroadcasts({ pollMs }: { pollMs?: number }) {
   const [streams, setStreams] = useState<ActiveStream[] | null>(null);
   const [error, setError] = useState('');
+  const [editing, setEditing] = useState<string | null>(null);
+  const [titles, setTitles] = useState<Record<string, string>>({});
 
   useEffect(() => {
     void (async () => {
@@ -57,11 +60,28 @@ export function LiveBroadcasts({ pollMs }: { pollMs?: number }) {
         >
           <div>
             <StatusPill status="live" label="Live" />{' '}
-            <strong>{s.title || 'Live stream'}</strong>{' '}
+            <strong>{titles[s.stream_id] ?? (s.title || 'Live stream')}</strong>{' '}
             <span className="mono" style={{ color: 'var(--mm-color-text-secondary)', fontSize: '0.8rem' }}>
               {s.room_id}
             </span>
+            {' '}
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => setEditing(editing === s.stream_id ? null : s.stream_id)}
+            >
+              Edit info
+            </button>
           </div>
+          {editing === s.stream_id && (
+            <EditStreamInfo
+              streamId={s.stream_id}
+              onSaved={(title) => {
+                setTitles((t) => ({ ...t, [s.stream_id]: title }));
+                setEditing(null);
+              }}
+            />
+          )}
           <BroadcastTranscodeControl streamId={s.stream_id} pollMs={pollMs} />
           <BroadcastCaptionsControl streamId={s.stream_id} pollMs={pollMs} />
         </div>

@@ -605,6 +605,49 @@ export async function listActiveStreams(): Promise<ActiveStream[]> {
   return r.active_streams;
 }
 
+/** A live stream as `GET/PATCH /streams/{id}` returns it (the fields the edit form uses). */
+export interface StreamInfo {
+  stream_id: string;
+  title: string | null;
+  category_id: string | null;
+  tags: string[];
+  language: string | null;
+}
+
+/** What `PATCH /streams/{id}` accepts: absent = unchanged, `null` = clear. */
+export interface StreamInfoChanges {
+  title?: string;
+  category_id?: string | null;
+  tags?: string[];
+  language?: string | null;
+}
+
+export function getStream(streamId: string): Promise<StreamInfo> {
+  return clientRequest<StreamInfo>(`/streams/${encodeURIComponent(streamId)}`);
+}
+
+/** Host only. Send just the fields that changed. */
+export function updateStreamInfo(streamId: string, changes: StreamInfoChanges): Promise<StreamInfo> {
+  return clientRequest<StreamInfo>(`/streams/${encodeURIComponent(streamId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(changes),
+  });
+}
+
+export interface DiscoverCategory {
+  id: string;
+  name: string;
+  description?: string;
+  icon_url?: string;
+  display_order: number;
+  slug?: string;
+}
+
+export async function listCategories(): Promise<DiscoverCategory[]> {
+  const r = await clientRequest<{ categories: DiscoverCategory[] }>('/discover/categories');
+  return r.categories;
+}
+
 export function getRoomPermissions(roomId: string): Promise<StreamPermissions> {
   return clientRequest<StreamPermissions>(
     `/rooms/${encodeURIComponent(roomId)}/stream-permissions`,

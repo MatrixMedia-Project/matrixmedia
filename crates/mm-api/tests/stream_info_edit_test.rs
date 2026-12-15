@@ -760,14 +760,21 @@ async fn room_manager_may_edit_others_may_not() {
 
 /// A follower's feed row for `live`'s go-live, as the feed indexer writes it: the marker
 /// content is the payload, the room is the stream's Matrix room.
-async fn feed_row(pool: &PgPool, follower: &str, room: &str, stream: &str, title: &str) {
+async fn feed_row(
+    pool: &PgPool,
+    follower: &str,
+    room: &str,
+    stream: &str,
+    host: &str,
+    title: &str,
+) {
     let payload = json!({
         "version": 1,
-        "body": format!("@host is live: {title}"),
+        "body": mm_matrix::events::feed_broadcast_started_body(host, Some(title)),
         "msgtype": "m.notice",
         "stream_id": stream,
         "title": title,
-        "host": "@host:s",
+        "host": host,
         "started_at": 1_700_000_000_000i64,
     });
     mm_db::feed_db::insert_feed_item(
@@ -806,8 +813,8 @@ async fn edit_updates_the_feed_item() {
     let live = go_live(&server, &host, None).await;
     // Another stream with a feed row, whose card must stay as it is.
     let other = go_live(&server, &host, None).await;
-    feed_row(&server.pool, &follower, &live.matrix_room, &live.stream, "Before").await;
-    feed_row(&server.pool, &follower, &other.matrix_room, &other.stream, "Other").await;
+    feed_row(&server.pool, &follower, &live.matrix_room, &live.stream, &host, "Before").await;
+    feed_row(&server.pool, &follower, &other.matrix_room, &other.stream, &host, "Other").await;
 
     let (status, body) = patch(&server, &live.stream, &host, json!({ "title": "After" })).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -823,10 +830,21 @@ async fn edit_updates_the_feed_item() {
     let edited = find(&live.stream);
     assert_eq!(edited["payload"]["title"], "After", "{edited}");
     // Everything else the go-live wrote is untouched.
-    assert_eq!(edited["payload"]["host"], "@host:s", "{edited}");
+    assert_eq!(edited["payload"]["host"], host.as_str(), "{edited}");
+    // The line under the title is rebuilt from the new title, never the old one.
+    assert_eq!(
+        edited["payload"]["body"],
+        mm_matrix::events::feed_broadcast_started_body(&host, Some("After")),
+        "{edited}"
+    );
     assert_eq!(edited["payload"]["started_at"], 1_700_000_000_000i64, "{edited}");
     assert_eq!(edited["kind"], "broadcast.started", "{edited}");
-    assert_eq!(find(&other.stream)["payload"]["title"], "Other");
+    let untouched = find(&other.stream);
+    assert_eq!(untouched["payload"]["title"], "Other");
+    assert_eq!(
+        untouched["payload"]["body"],
+        mm_matrix::events::feed_broadcast_started_body(&host, Some("Other"))
+    );
 
     // A stream no one has a feed row for: the edit still succeeds.
     let bare = go_live(&server, &host, None).await;

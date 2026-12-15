@@ -2715,10 +2715,13 @@ async fn update_stream_info(
     // into them. Best-effort after the stream's own write; a failure is logged only.
     let new_category = body.category_id.flatten();
     if title.is_some() || new_category.is_some() {
+        let body_line = title
+            .map(|t| mm_matrix::events::feed_broadcast_started_body(&stream.host_user_id, Some(t)));
         if let Err(e) = mm_db::feed_db::update_stream_feed_items(
             &state.signup_pool,
             &stream.id,
             title,
+            body_line.as_deref(),
             new_category,
         )
         .await

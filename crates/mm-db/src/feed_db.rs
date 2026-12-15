@@ -195,14 +195,17 @@ pub async fn insert_feed_items_batch(
 ///
 /// Go-live writes the marker content once into each follower's `broadcast.started` row, so
 /// an edit has to reach those rows or the feed keeps the title the stream started with.
-/// Only the `title` key (and `category_id`, where the row already carries one) is set;
-/// every other key of the payload is left as written. `None` leaves a field alone. Rows are
+/// The `title` key and the `body` line built from it (`body`, formatted by the caller with
+/// go-live's own formatter) are set together, and `category_id` where the row already
+/// carries one; every other key of the payload is left as written. `None` leaves a field
+/// alone. Rows are
 /// found through the stream's room (indexed) and the stream id inside the payload.
 /// Returns the number of rows updated.
 pub async fn update_stream_feed_items(
     pool: &PgPool,
     stream_id: &str,
     title: Option<&str>,
+    body: Option<&str>,
     category_id: Option<Uuid>,
 ) -> Result<u64, sqlx::Error> {
     if title.is_none() && category_id.is_none() {
@@ -216,7 +219,9 @@ pub async fn update_stream_feed_items(
          FROM ( \
              SELECT f2.id, \
                     CASE WHEN $2::text IS NOT NULL \
-                         THEN jsonb_set(f2.payload, '{title}', to_jsonb($2::text)) \
+                         THEN jsonb_set( \
+                                  jsonb_set(f2.payload, '{title}', to_jsonb($2::text)), \
+                                  '{body}', to_jsonb(COALESCE($4::text, f2.payload->>'body'))) \
                          ELSE f2.payload END AS payload \
              FROM mm_feed_items f2 \
              JOIN mm_streams s ON s.id = $1 \
@@ -230,6 +235,7 @@ pub async fn update_stream_feed_items(
     .bind(stream_id)
     .bind(title)
     .bind(category_id.map(|c| c.to_string()))
+    .bind(body)
     .execute(pool)
     .await?;
     Ok(res.rows_affected())

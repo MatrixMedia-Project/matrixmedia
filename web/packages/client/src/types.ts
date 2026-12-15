@@ -390,7 +390,8 @@ export function mapStreamSummary(w: StreamSummaryWire): StreamSummary {
     participantCount: w.participant_count,
     startedAt: w.started_at,
     endedAt: w.ended_at ?? undefined,
-    stateEventId: w.state_event_id ?? undefined,
+    // "" when the stream's marker write failed: no anchor, same as absent.
+    stateEventId: w.state_event_id || undefined,
     minTierLevel: w.min_tier_level ?? undefined,
     paywallPriceSats: w.paywall_price_sats ?? undefined,
     allowLightningTips: w.allow_lightning_tips,

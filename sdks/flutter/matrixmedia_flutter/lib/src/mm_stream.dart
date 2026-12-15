@@ -17,7 +17,7 @@ import 'webrtc_platform.dart';
 /// On mobile, falls back to LiveKit-only mode.
 class MMStream extends ChangeNotifier {
   final MMApiClient _api;
-  MMStreamInfo info;
+  MMStreamInfo _info;
   final bool isHost;
 
   Room? _room;
@@ -40,8 +40,12 @@ class MMStream extends ChangeNotifier {
   bool _cameraEnabled = false;
   bool _screenShareEnabled = false;
 
-  MMStream({required MMApiClient api, required this.info, required this.isHost})
-    : _api = api {
+  MMStream({
+    required MMApiClient api,
+    required MMStreamInfo info,
+    required this.isHost,
+  }) : _api = api,
+       _info = info {
     _webrtc.onStateChanged = _onWebrtcStateChanged;
   }
 
@@ -74,10 +78,17 @@ class MMStream extends ChangeNotifier {
   bool get cameraEnabled => _cameraEnabled;
   bool get screenShareEnabled => _screenShareEnabled;
 
-  /// Replace the stream's info (after an edit, or a refresh from the server)
-  /// and tell listeners.
+  /// The stream's info. Changed only through [applyInfo], which tells
+  /// listeners.
+  MMStreamInfo get info => _info;
+
+  /// Take the stream's info from [newInfo] (an edit's reply, or a refresh from
+  /// the server) and tell listeners. The session fields [newInfo] lacks (SFU,
+  /// mm-switch and E2EE details, the comment anchor) are kept, so a reply
+  /// without them cannot cut the stream off; see
+  /// [MMStreamInfo.withStreamFieldsOf].
   void applyInfo(MMStreamInfo newInfo) {
-    info = newInfo;
+    _info = _info.withStreamFieldsOf(newInfo);
     if (!_disposed) notifyListeners();
   }
 

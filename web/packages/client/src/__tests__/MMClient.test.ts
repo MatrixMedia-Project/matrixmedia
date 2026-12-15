@@ -92,6 +92,51 @@ describe("MMClient", () => {
     expect(out.categoryId).toBeUndefined();
   });
 
+  it("updateStreamInfo hands a 429 to the caller at once instead of retrying", async () => {
+    // Every edit counts against the stream's limit: a retry would only spend
+    // another one, so the caller gets MM_RATE_LIMITED (and the hint) at once.
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            error: "MM_RATE_LIMITED",
+            message: "too many changes to this stream; try again in a minute",
+            retry_after_ms: 1,
+          },
+          429,
+        ),
+      )
+      .mockResolvedValue(jsonResponse(streamRow({ title: "New" })));
+    const c = new MMClient({
+      baseUrl: "https://x",
+      getToken: () => "tok",
+      fetch: fetchMock,
+      retryBaseMs: 0,
+    });
+    await expect(c.updateStreamInfo("s1", { title: "New" })).rejects.toMatchObject({
+      status: 429,
+      code: "rate_limited",
+      serverCode: "MM_RATE_LIMITED",
+      retryAfterMs: 1,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("maps an empty state_event_id to undefined", async () => {
+    // create/resume answer "" when the marker write failed; the row can carry it too.
+    const fetchMock = vi
+      .fn()
+      .mockImplementation(async () => jsonResponse(streamRow({ state_event_id: "" })));
+    const c = new MMClient({
+      baseUrl: "https://x",
+      getToken: () => "tok",
+      fetch: fetchMock,
+    });
+    expect((await c.getStream("s1")).stateEventId).toBeUndefined();
+    expect((await c.updateStreamInfo("s1", { title: "T" })).stateEventId).toBeUndefined();
+  });
+
   it("listRoomStreams URL-encodes the room id in the path", async () => {
     const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ streams: [] }));
     const c = new MMClient({

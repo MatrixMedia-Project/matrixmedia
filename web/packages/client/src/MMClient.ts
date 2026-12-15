@@ -101,6 +101,12 @@ export function clientHeader(client: MMClientOptions["client"]): string | undefi
 
 type HttpMethod = "GET" | "POST" | "DELETE" | "PUT" | "PATCH";
 
+/** Per-call options for the internal request helper. */
+interface RequestOptions {
+  /** `false`: a `429` rejects at once instead of being retried. Default `true`. */
+  retryRateLimited?: boolean;
+}
+
 export class MMClient {
   private readonly baseUrl: string;
   private readonly getToken: () => Promise<string> | string;
@@ -173,6 +179,10 @@ export class MMClient {
    * Edit a stream's title, category, tags and language. Only the keys given
    * are sent: an absent key keeps the current value, `null` clears
    * `category_id` / `language`, `[]` clears `tags`.
+   *
+   * A `429` (`MM_RATE_LIMITED`: too many edits to this stream) is not
+   * retried: it rejects at once, with the server's `retryAfterMs`, so the
+   * caller can tell the user.
    */
   async updateStreamInfo(
     streamId: string,
@@ -182,6 +192,7 @@ export class MMClient {
       "PATCH",
       `/streams/${encodeURIComponent(streamId)}`,
       changes,
+      { retryRateLimited: false },
     );
     return mapStreamSummary(body as Parameters<typeof mapStreamSummary>[0]);
   }
@@ -445,6 +456,7 @@ export class MMClient {
     method: HttpMethod,
     path: string,
     body?: unknown,
+    opts: RequestOptions = {},
   ): Promise<T> {
     const url = `${this.baseUrl}${API_PREFIX}${path}`;
     const bodyJson = body !== undefined ? JSON.stringify(body) : undefined;
@@ -512,7 +524,11 @@ export class MMClient {
       if (!res.ok) {
         const err = await toMMError(res);
         lastError = err;
-        if (!isLastAttempt && isRetryable(method, res.status, false)) {
+        const retryable =
+          res.status === 429 && opts.retryRateLimited === false
+            ? false
+            : isRetryable(method, res.status, false);
+        if (!isLastAttempt && retryable) {
           // A 429 with a server hint takes precedence over local backoff, but
           // is capped so a large (or hostile) retry_after_ms can't strand the
           // caller far longer than the local backoff ceiling would.

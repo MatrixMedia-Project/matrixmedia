@@ -165,6 +165,33 @@ class MMStreamInfo {
       switchSourceId != null &&
       switchSourceId!.isNotEmpty;
 
+  /// This info with [update]'s stream fields, keeping the session fields
+  /// [update] lacks: the SFU and mm-switch connection details, E2EE and the
+  /// comment anchor ([stateEventId]). A `GET`/`PATCH /streams/{id}` reply
+  /// carries none of the connection details, and its null category or
+  /// language means "none", so those are taken from [update] as they are.
+  MMStreamInfo withStreamFieldsOf(MMStreamInfo update) => MMStreamInfo(
+    streamId: update.streamId,
+    roomId: update.roomId,
+    hostUserId: update.hostUserId,
+    mediaType: update.mediaType,
+    title: update.title,
+    status: update.status,
+    participantCount: update.participantCount,
+    startedAt: update.startedAt,
+    endedAt: update.endedAt,
+    sfuUrl: update.sfuUrl ?? sfuUrl,
+    sfuToken: update.sfuToken ?? sfuToken,
+    e2ee: update.e2ee ?? e2ee,
+    switchUrl: update.switchUrl ?? switchUrl,
+    switchSourceId: update.switchSourceId ?? switchSourceId,
+    switchPublisherToken: update.switchPublisherToken ?? switchPublisherToken,
+    stateEventId: update.stateEventId ?? stateEventId,
+    categoryId: update.categoryId,
+    tags: update.tags,
+    language: update.language,
+  );
+
   factory MMStreamInfo.fromJson(Map<String, dynamic> json) => MMStreamInfo(
     streamId: (json['stream_id'] ?? json['id'] ?? '') as String,
     roomId: (json['room_id'] ?? '').toString(),
@@ -187,7 +214,10 @@ class MMStreamInfo {
     switchUrl: json['switch_url'] as String?,
     switchSourceId: json['switch_source_id'] as String?,
     switchPublisherToken: json['switch_publisher_token'] as String?,
-    stateEventId: json['state_event_id'] is String
+    // "" when the stream's marker write failed: no anchor, same as absent.
+    stateEventId:
+        json['state_event_id'] is String &&
+            (json['state_event_id'] as String).isNotEmpty
         ? json['state_event_id'] as String
         : null,
     categoryId: json['category_id'] is String

@@ -121,10 +121,11 @@ pub async fn newest_delivered_notice(
 }
 
 /// The bot's message to a subscriber whose creator disconnected their Stripe account
-/// from MatrixMedia. Access ends on `access_ends` (the subscription's
-/// `current_period_end`, as a UTC date); Stripe keeps billing on the creator's account
-/// until the subscriber cancels there. The creator is named by `display_name`, or by
-/// `creator_mxid` when the name is missing or blank.
+/// from MatrixMedia. Access ends on `access_ends` (as a UTC date: the subscription's
+/// `current_period_end`, or for a `past_due` one the end of its grace if that comes
+/// first); Stripe keeps billing on the creator's account until the subscriber cancels
+/// there. The creator is named by `display_name`, or by `creator_mxid` when the name
+/// is missing or blank.
 pub fn disconnect_notice(
     display_name: Option<&str>,
     creator_mxid: &str,

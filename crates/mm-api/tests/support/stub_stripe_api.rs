@@ -5,7 +5,8 @@
 //! expire / retrieve) from objects a test puts in it, in the JSON shapes
 //! async-stripe accepts, and records every request (method, path, form
 //! body). A test can make the next requests (of any method, or of one
-//! method) fail with a Stripe 500, or answer late.
+//! method) fail with a Stripe 500, refuse them with a Stripe 400, answer
+//! late, or hold one request until the test lets it go.
 
 #![allow(dead_code)]
 
@@ -17,6 +18,7 @@ use axum::extract::State;
 use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 
 #[derive(Debug, Clone)]
 struct StubSubscription {
@@ -55,8 +57,11 @@ struct Inner {
     /// Counter behind the `acct_stub<n>` / `cs_stub<n>` ids.
     next_id: Mutex<u32>,
     fail_next: Mutex<usize>,
-    /// HTTP method -> how many of its next requests fail.
-    fail_next_on: Mutex<HashMap<String, usize>>,
+    /// HTTP method -> how many of its next requests fail, and with which
+    /// status (500 `api_error` or 400 `invalid_request_error`).
+    fail_next_on: Mutex<HashMap<String, (usize, StatusCode)>>,
+    /// (method, path) of a request to hold, and its gate.
+    holds: Mutex<Vec<(String, String, Gate)>>,
     delay_next: Mutex<Option<u64>>,
     requests: Mutex<Vec<(String, String, String)>>,
     /// Method, path and `Stripe-Account` header of every request.
@@ -72,6 +77,34 @@ struct Inner {
     tax_settings: Mutex<HashMap<Option<String>, TaxAnswer>>,
     /// Checkout Sessions a test put in, by id.
     checkout_sessions: Mutex<HashMap<String, StubCheckoutSession>>,
+}
+
+/// The stub's side of a held request: it says when the request arrived and
+/// waits for the release.
+struct Gate {
+    reached: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+}
+
+/// The test's side of a held request (see [`StubStripeApi::hold_next`]).
+pub struct HeldRequest {
+    reached: oneshot::Receiver<()>,
+    release: oneshot::Sender<()>,
+}
+
+impl HeldRequest {
+    /// Waits until the request has arrived at the stub (recorded, not yet
+    /// answered).
+    pub async fn reached(&mut self) {
+        (&mut self.reached)
+            .await
+            .expect("the stub dropped the held request");
+    }
+
+    /// Lets the request be answered.
+    pub fn release(self) {
+        let _ = self.release.send(());
+    }
 }
 
 #[derive(Clone)]
@@ -249,7 +282,37 @@ impl StubStripeApi {
             .fail_next_on
             .lock()
             .unwrap()
-            .insert(method.to_string(), n);
+            .insert(method.to_string(), (n, StatusCode::INTERNAL_SERVER_ERROR));
+    }
+
+    /// The next `n` requests with HTTP `method` are refused with a Stripe 400
+    /// (`invalid_request_error`) and change nothing; requests with other
+    /// methods are answered as usual.
+    pub fn refuse_next_on(&self, method: &str, n: usize) {
+        self.inner
+            .fail_next_on
+            .lock()
+            .unwrap()
+            .insert(method.to_string(), (n, StatusCode::BAD_REQUEST));
+    }
+
+    /// The next `method path` request is recorded, then held unanswered
+    /// until the returned handle releases it.
+    pub fn hold_next(&self, method: &str, path: &str) -> HeldRequest {
+        let (reached_tx, reached_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        self.inner.holds.lock().unwrap().push((
+            method.to_string(),
+            path.to_string(),
+            Gate {
+                reached: reached_tx,
+                release: release_rx,
+            },
+        ));
+        HeldRequest {
+            reached: reached_rx,
+            release: release_tx,
+        }
     }
 
     /// The next request is answered after `ms` milliseconds.
@@ -531,6 +594,18 @@ async fn handle(State(stub): State<Arc<Inner>>, req: Request<Body>) -> Response 
         account.clone(),
     ));
 
+    let gate = {
+        let mut holds = stub.holds.lock().unwrap();
+        holds
+            .iter()
+            .position(|(m, p, _)| *m == method && *p == path)
+            .map(|i| holds.remove(i).2)
+    };
+    if let Some(gate) = gate {
+        let _ = gate.reached.send(());
+        let _ = gate.release.await;
+    }
+
     let delay = stub.delay_next.lock().unwrap().take();
     if let Some(ms) = delay {
         tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
@@ -547,14 +622,21 @@ async fn handle(State(stub): State<Arc<Inner>>, req: Request<Body>) -> Response 
     }
     {
         let mut by_method = stub.fail_next_on.lock().unwrap();
-        if let Some(left) = by_method.get_mut(method.as_str())
+        if let Some((left, status)) = by_method.get_mut(method.as_str())
             && *left > 0
         {
             *left -= 1;
-            return stripe_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({ "type": "api_error", "message": "stub failure" }),
-            );
+            return if *status == StatusCode::INTERNAL_SERVER_ERROR {
+                stripe_error(
+                    *status,
+                    json!({ "type": "api_error", "message": "stub failure" }),
+                )
+            } else {
+                stripe_error(
+                    *status,
+                    json!({ "type": "invalid_request_error", "message": "stub refusal" }),
+                )
+            };
         }
     }
 

@@ -1398,3 +1398,86 @@ async fn mock_rows_make_no_stripe_call() {
     assert_eq!(stub.checkout_session_status(&cs), "open");
     cleanup(&s.pool, &f).await;
 }
+
+#[tokio::test]
+async fn cancel_on_a_disconnected_account_makes_no_stripe_call() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start_with(None, Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("cancel_deauthorized");
+    let tier = onboarded_creator_with_tier(&s.pool, &f).await;
+    // An account of this test's own (a deauthorized `ROW_ACCOUNT` would leak
+    // into the other tests if this one failed before its cleanup).
+    let account = format!("acct_test_gone{}", Uuid::new_v4().simple());
+    // The creator disconnected the account the unpaid row lives on, as
+    // `account.application.deauthorized` records it. Nothing marks the row
+    // itself: only live rows get the disconnect notice.
+    sqlx::query(
+        "UPDATE mm_creator_profiles
+         SET stripe_account_id = $2, stripe_deauthorized_at = now(), onboarding_complete = false
+         WHERE user_id = $1",
+    )
+    .bind(&f.creator)
+    .bind(&account)
+    .execute(&s.pool)
+    .await
+    .expect("deauthorize the creator's account");
+    let cs = session_id("deauthorized");
+    stub.put_checkout_session_in(Some(&account), &cs, "open", None);
+    let id = seed_checkout_row(&s.pool, &f, tier, "incomplete", &cs, false).await;
+    sqlx::query("UPDATE mm_subscriptions SET stripe_account_id = $2 WHERE id = $1")
+        .bind(id)
+        .bind(&account)
+        .execute(&s.pool)
+        .await
+        .expect("row on the disconnected account");
+
+    let (code, body) = try_cancel(&s, &f, id).await;
+
+    assert_eq!(code, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(only_row(&s.pool, &f).await.status, "cancelled");
+    assert!(
+        stub.requests().is_empty(),
+        "no Stripe call: {:?}",
+        stub.requests()
+    );
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
+async fn reuse_of_a_disconnected_row_makes_no_stripe_call_for_its_checkout() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start_with(None, Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("reuse_disconnected");
+    let tier = onboarded_creator_with_tier(&s.pool, &f).await;
+    // An ended row marked disconnected that still holds a session id.
+    let cs_old = session_id("disconnected");
+    stub.put_checkout_session_in(Some(ROW_ACCOUNT), &cs_old, "open", None);
+    let id = seed_checkout_row(&s.pool, &f, tier, "cancelled", &cs_old, false).await;
+    sqlx::query("UPDATE mm_subscriptions SET disconnect_notice_sent_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(&s.pool)
+        .await
+        .expect("mark the row disconnected");
+
+    let (code, body) = subscribe(&s, &f, tier).await;
+
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(sub_id(&body), id);
+    let session_calls: Vec<_> = stub
+        .requests_with_account()
+        .into_iter()
+        .filter(|(_, p, _)| p.starts_with("/v1/checkout/sessions"))
+        .collect();
+    assert!(
+        session_calls.is_empty(),
+        "no call about the old checkout: {session_calls:?}"
+    );
+    assert_eq!(stub.checkout_session_status(&cs_old), "open");
+    cleanup(&s.pool, &f).await;
+}

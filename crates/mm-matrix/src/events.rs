@@ -1280,8 +1280,9 @@ pub struct FeedPostContent {
     pub scheduled_for_ms: Option<i64>,
 }
 
-/// Build a human-readable body fallback for `broadcast.started`.
-fn feed_broadcast_started_body(host: &str, title: Option<&str>) -> String {
+/// Build a human-readable body fallback for `broadcast.started`. Go-live writes it, and a
+/// title edit rebuilds it with this same function.
+pub fn feed_broadcast_started_body(host: &str, title: Option<&str>) -> String {
     match title {
         Some(t) if !t.is_empty() => format!("\u{1f4fa} {host} started a broadcast: {t}"),
         _ => format!("\u{1f4fa} {host} started a broadcast"),

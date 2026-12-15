@@ -3547,7 +3547,19 @@ struct ExistingSubRow {
     /// The Stripe account the row's objects live on; `None` is the platform.
     stripe_account_id: Option<String>,
     is_mock: bool,
+    /// The disconnect notice was sent for the row (`disconnect_notice_sent_at`).
+    disconnected: bool,
+    /// See [`ACCOUNT_DEAUTHORIZED_SQL`].
+    account_deauthorized: bool,
 }
+
+/// Selected with a subscription row aliased `s`: the creator disconnected
+/// (deauthorized) the Stripe account the row lives on. An unpaid row is never
+/// given the disconnect notice that live rows get, so this is how its Stripe
+/// calls know the account is gone. Never true for a platform-account row.
+const ACCOUNT_DEAUTHORIZED_SQL: &str = "EXISTS (SELECT 1 FROM mm_creator_profiles p
+                 WHERE p.stripe_account_id = s.stripe_account_id
+                   AND p.stripe_deauthorized_at IS NOT NULL) AS account_deauthorized";
 
 /// Statuses that still hold (or are about to regain) access: a repeat
 /// subscribe is refused while the row is in one of them. The entitlement
@@ -3650,7 +3662,8 @@ pub fn spawn_lapsed_cancellation_sweep(state: SharedState) {
 /// Before `row` is reused, close the Checkout Session its last attempt left
 /// open, so that one and the new checkout cannot both be paid (two Stripe
 /// subscriptions for one row). Best effort: a failure is logged and the new
-/// checkout goes ahead. A sandbox row never calls Stripe.
+/// checkout goes ahead. A sandbox row never calls Stripe, nor does a row on
+/// an account its creator disconnected.
 ///
 /// If the session was paid first: on an `incomplete` row its activation is on
 /// the way, so the subscribe is a 409 `MM_ALREADY_SUBSCRIBED`; an ended row
@@ -3660,7 +3673,7 @@ async fn close_previous_checkout(state: &SharedState, row: &ExistingSubRow) -> R
     let Some(session_id) = row.stripe_subscription_id.as_deref() else {
         return Ok(());
     };
-    if row.is_mock {
+    if row.is_mock || row.disconnected || row.account_deauthorized {
         return Ok(());
     }
     let account = row.stripe_account_id.as_deref();
@@ -3781,14 +3794,16 @@ pub async fn create_subscription(
     // covers EVERY status, so a repeat subscribe must never INSERT blindly.
     // Looked up BEFORE the provider call, so a refusal leaves no checkout
     // session behind.
-    let mut existing = sqlx::query_as::<_, ExistingSubRow>(
-        "SELECT id, status, cancel_at_period_end, stripe_subscription_id,
-                stripe_account_id, is_mock
-         FROM mm_subscriptions
-         WHERE subscriber_user_id = $1
-           AND creator_user_id = $2
-           AND COALESCE(room_id, '') = COALESCE($3, '')",
-    )
+    let mut existing = sqlx::query_as::<_, ExistingSubRow>(&format!(
+        "SELECT s.id, s.status, s.cancel_at_period_end, s.stripe_subscription_id,
+                s.stripe_account_id, s.is_mock,
+                s.disconnect_notice_sent_at IS NOT NULL AS disconnected,
+                {ACCOUNT_DEAUTHORIZED_SQL}
+         FROM mm_subscriptions s
+         WHERE s.subscriber_user_id = $1
+           AND s.creator_user_id = $2
+           AND COALESCE(s.room_id, '') = COALESCE($3, '')"
+    ))
     .bind(user_id)
     .bind(creator_user_id)
     .bind(req.room_id.as_deref())
@@ -4026,7 +4041,9 @@ pub async fn create_subscription(
 /// - `cancelled` or `expired`: 400, it has already ended.
 /// - A subscription whose creator disconnected its Stripe account makes no
 ///   Stripe call: `active` is already ending at its period end (204, nothing
-///   changes), and `past_due` ends now, here only.
+///   changes), and `past_due` and `incomplete` end now, here only. An
+///   `incomplete` row counts as disconnected once its account is (the
+///   creator's `stripe_deauthorized_at`).
 ///
 /// If Stripe refuses the call or cannot be reached, the answer is 402
 /// `MM_PAYMENT_FAILED` and nothing changes locally.
@@ -4106,6 +4123,7 @@ pub async fn cancel_subscription(
             if sub.status == "incomplete"
                 && !sub.is_mock
                 && !sub.disconnected
+                && !sub.account_deauthorized
                 && let Some(session_id) = &sub.stripe_subscription_id
             {
                 let account = sub.stripe_account_id.as_deref();
@@ -4194,6 +4212,8 @@ struct OwnedSubRow {
     disconnected: bool,
     /// A sandbox row: no Stripe call is ever made about it.
     is_mock: bool,
+    /// See [`ACCOUNT_DEAUTHORIZED_SQL`].
+    account_deauthorized: bool,
 }
 
 /// The caller's subscription: 404 when there is none, 403 when it is someone
@@ -4207,12 +4227,13 @@ async fn load_owned_sub(
     user_id: &str,
 ) -> Result<OwnedSubRow, ApiError> {
     let read = || async {
-        sqlx::query_as::<_, OwnedSubRow>(
-            "SELECT subscriber_user_id, creator_user_id, room_id, tier_id, status,
-                    cancel_at_period_end, stripe_subscription_id, stripe_account_id,
-                    disconnect_notice_sent_at IS NOT NULL AS disconnected, is_mock
-             FROM mm_subscriptions WHERE id = $1",
-        )
+        sqlx::query_as::<_, OwnedSubRow>(&format!(
+            "SELECT s.subscriber_user_id, s.creator_user_id, s.room_id, s.tier_id, s.status,
+                    s.cancel_at_period_end, s.stripe_subscription_id, s.stripe_account_id,
+                    s.disconnect_notice_sent_at IS NOT NULL AS disconnected, s.is_mock,
+                    {ACCOUNT_DEAUTHORIZED_SQL}
+             FROM mm_subscriptions s WHERE s.id = $1"
+        ))
         .bind(subscription_id)
         .fetch_optional(pool)
         .await

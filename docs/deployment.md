@@ -562,7 +562,8 @@ When ready for real payments:
 
 ### Stripe Connect flow overview
 
-1. Creator runs `!mm setup` in a Matrix room (or uses the dashboard)
+1. Creator presses **Connect Stripe** in Creator Studio (chat commands such as
+   `!mm setup` are coming soon)
 2. mm-core creates a Stripe account for the creator in the mode set by
    `MM_STRIPE_CONNECT_MODE` (`direct`: a Standard account the creator owns; `destination`:
    an Express account) and returns an onboarding link. A creator who already has an account

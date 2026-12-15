@@ -48,7 +48,8 @@ Modern format: `@mmbot:server_MMCORE` (no `_m.call` suffix)
 
 ## Testing Interop
 
-1. Start MM stream in a room: `!mm live --title "Test"`
+1. Start a MatrixMedia stream in a room from the MatrixMedia app (chat commands
+   such as `!mm live` are coming soon)
 2. Open Element Call in the same room
 3. Element Call should show "Ongoing call" indicator
 4. Click to join -- audio from the host should be audible

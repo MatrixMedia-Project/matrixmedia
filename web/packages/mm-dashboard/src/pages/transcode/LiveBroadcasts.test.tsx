@@ -81,9 +81,9 @@ describe('LiveBroadcasts', () => {
     m.listActiveStreams.mockResolvedValue([stream('a', ME, 'Morning show'), stream('b', '@bob:example.org', 'Bob show')]);
     m.getStreamTranscode.mockRejectedValue(new Error('x'));
     m.getStreamCaptions.mockRejectedValue(new Error('x'));
-    m.getStream.mockResolvedValue({ stream_id: 'a', title: 'Morning show', category_id: null, tags: [], language: null });
+    m.getStream.mockResolvedValue({ id: 'a', title: 'Morning show', category_id: null, tags: [], language: null });
     m.listCategories.mockResolvedValue([]);
-    m.updateStreamInfo.mockResolvedValue({ stream_id: 'a', title: 'Late show', category_id: null, tags: [], language: null });
+    m.updateStreamInfo.mockResolvedValue({ id: 'a', title: 'Late show', category_id: null, tags: [], language: null });
     render(<LiveBroadcasts pollMs={0} />);
     await screen.findByText('Morning show');
     expect(screen.getAllByRole('button', { name: 'Edit info' })).toHaveLength(1);
@@ -93,5 +93,25 @@ describe('LiveBroadcasts', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await screen.findByText('Late show');
     expect(screen.queryByText('Morning show')).toBeNull();
+  });
+
+  it.each([
+    ['a no-op save', undefined],
+    ['a tags-only save', 'chill'],
+  ])('an untitled stream still reads "Live stream" after %s', async (_name, newTags) => {
+    m.listActiveStreams.mockResolvedValue([stream('a', ME, null)]);
+    m.getStreamTranscode.mockRejectedValue(new Error('x'));
+    m.getStreamCaptions.mockRejectedValue(new Error('x'));
+    m.getStream.mockResolvedValue({ id: 'a', title: null, category_id: null, tags: [], language: null });
+    m.listCategories.mockResolvedValue([]);
+    m.updateStreamInfo.mockResolvedValue({ id: 'a', title: null, category_id: null, tags: ['chill'], language: null });
+    render(<LiveBroadcasts pollMs={0} />);
+    await screen.findByText('Live stream');
+    fireEvent.click(screen.getByRole('button', { name: 'Edit info' }));
+    const tagsInput = (await screen.findByLabelText('Tags')) as HTMLInputElement;
+    if (newTags !== undefined) fireEvent.change(tagsInput, { target: { value: newTags } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Save' })).toBeNull());
+    expect(screen.getByText('Live stream')).toBeTruthy();
   });
 });

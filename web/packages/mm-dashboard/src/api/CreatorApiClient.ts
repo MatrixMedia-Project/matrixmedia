@@ -16,10 +16,16 @@ function getToken(): string | null {
  * `MM_FEATURE_DISABLED`) let callers branch on what mm-core said.
  */
 export class CreatorApiError extends Error {
+  /**
+   * `serverMessage`: the message is the server's own `message` from a JSON
+   * error body, written for people. Otherwise it is `HTTP <status>`, e.g. from
+   * a proxy that answered in its own words.
+   */
   constructor(
     public readonly status: number,
     message: string,
     public readonly code: string | null = null,
+    public readonly serverMessage: boolean = false,
   ) {
     super(message);
     this.name = 'CreatorApiError';
@@ -29,14 +35,18 @@ export class CreatorApiError extends Error {
 async function errorFrom(res: Response): Promise<CreatorApiError> {
   let msg = `HTTP ${res.status}`;
   let code: string | null = null;
+  let serverMessage = false;
   try {
     const body = await res.json();
-    if (body?.message) msg = body.message;
+    if (body?.message) {
+      msg = body.message;
+      serverMessage = typeof body.message === 'string';
+    }
     if (typeof body?.error === 'string') code = body.error;
   } catch {
     /* swallow */
   }
-  return new CreatorApiError(res.status, msg, code);
+  return new CreatorApiError(res.status, msg, code, serverMessage);
 }
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
@@ -607,7 +617,7 @@ export async function listActiveStreams(): Promise<ActiveStream[]> {
 
 /** A live stream as `GET/PATCH /streams/{id}` returns it (the fields the edit form uses). */
 export interface StreamInfo {
-  stream_id: string;
+  id: string;
   title: string | null;
   category_id: string | null;
   tags: string[];

@@ -23,6 +23,7 @@ import {
   mapRotateKeyResult,
   type MatrixOpenIdToken,
   type AuthResult,
+  type StreamInfoChanges,
   type StreamSummary,
   type CreateStreamResponse,
   type CreateStreamOptions,
@@ -98,7 +99,7 @@ export function clientHeader(client: MMClientOptions["client"]): string | undefi
   return client === false ? undefined : formatClientHeader(client ?? {});
 }
 
-type HttpMethod = "GET" | "POST" | "DELETE" | "PUT";
+type HttpMethod = "GET" | "POST" | "DELETE" | "PUT" | "PATCH";
 
 export class MMClient {
   private readonly baseUrl: string;
@@ -164,6 +165,23 @@ export class MMClient {
     const body = await this.req<unknown>(
       "GET",
       `/streams/${encodeURIComponent(streamId)}`,
+    );
+    return mapStreamSummary(body as Parameters<typeof mapStreamSummary>[0]);
+  }
+
+  /**
+   * Edit a stream's title, category, tags and language. Only the keys given
+   * are sent: an absent key keeps the current value, `null` clears
+   * `category_id` / `language`, `[]` clears `tags`.
+   */
+  async updateStreamInfo(
+    streamId: string,
+    changes: StreamInfoChanges,
+  ): Promise<StreamSummary> {
+    const body = await this.req<unknown>(
+      "PATCH",
+      `/streams/${encodeURIComponent(streamId)}`,
+      changes,
     );
     return mapStreamSummary(body as Parameters<typeof mapStreamSummary>[0]);
   }

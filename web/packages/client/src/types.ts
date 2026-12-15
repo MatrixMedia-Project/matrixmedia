@@ -334,6 +334,12 @@ export interface StreamSummary {
    * Absent/undefined (older servers) = allowed.
    */
   allowLightningTips?: boolean;
+  /** Discovery category id. Absent = none. */
+  categoryId?: string;
+  /** Discovery tags. Empty = none. */
+  tags?: string[];
+  /** Spoken language code. Absent = none. */
+  language?: string;
   /** Convenience: true when the stream is currently active. */
   isLive: boolean;
 }
@@ -357,7 +363,21 @@ export interface StreamSummaryWire {
   min_tier_level?: number | null;
   paywall_price_sats?: number | null;
   allow_lightning_tips?: boolean;
+  category_id?: string | null;
+  tags?: string[];
+  language?: string | null;
 }
+
+/**
+ * Changes for `updateStreamInfo`. An absent key keeps the current value;
+ * `null` clears `category_id` / `language`; `[]` clears `tags`.
+ */
+export type StreamInfoChanges = {
+  title?: string;
+  category_id?: string | null;
+  tags?: string[];
+  language?: string | null;
+};
 
 export function mapStreamSummary(w: StreamSummaryWire): StreamSummary {
   return {
@@ -374,6 +394,9 @@ export function mapStreamSummary(w: StreamSummaryWire): StreamSummary {
     minTierLevel: w.min_tier_level ?? undefined,
     paywallPriceSats: w.paywall_price_sats ?? undefined,
     allowLightningTips: w.allow_lightning_tips,
+    categoryId: w.category_id ?? undefined,
+    tags: w.tags,
+    language: w.language ?? undefined,
     isLive: w.status === "active",
   };
 }

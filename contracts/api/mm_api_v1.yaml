@@ -556,6 +556,47 @@ components:
             Whether viewers may tip this stream with Lightning (V079). `false` =
             the host turned it off at go-live: clients hide the Lightning
             option. Absent from older servers, which means `true`.
+        category_id:
+          type: ["string", "null"]
+          format: uuid
+          description: Discovery category. `null` = none.
+        tags:
+          type: array
+          items:
+            type: string
+          description: Discovery tags. Empty = none.
+        language:
+          type: ["string", "null"]
+          description: Spoken language code. `null` = none.
+
+    UpdateStreamInfoRequest:
+      type: object
+      description: |
+        Body of `PATCH /streams/{stream_id}`. Every field is optional: an absent
+        field keeps the current value. `category_id: null` and `language: null`
+        clear them, `tags: []` clears the tags. The title cannot be cleared.
+      properties:
+        title:
+          type: string
+          description: New title. Trimmed; 1 to 140 characters after trimming.
+        category_id:
+          type: ["string", "null"]
+          format: uuid
+          description: Discovery category. `null` clears it.
+        tags:
+          type: array
+          items:
+            type: string
+          description: Discovery tags. `[]` clears them.
+        language:
+          type: ["string", "null"]
+          description: Spoken language code. `null` clears it.
+        content_rating:
+          type: ["string", "null"]
+          description: '`"general"` or `"mature"`.'
+        discoverable:
+          type: ["boolean", "null"]
+          description: '`false` unlists the stream, `true` lists it again.'
 
     JoinStreamResponse:
       type: object
@@ -2292,6 +2333,48 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/StreamNotFound"
+    patch:
+      operationId: updateStreamInfo
+      tags: [streams]
+      summary: Edit a stream's title, category, tags and language
+      description: |
+        Host, or a room manager, edits the stream before, during or after a
+        broadcast. An absent field is kept; `null` clears `category_id` and
+        `language`, `[]` clears `tags`. The title is trimmed and must be 1 to 140
+        characters. At most 10 edits per stream per minute. Returns the updated
+        stream. A live stream's marker is republished so viewers see the change
+        without reconnecting.
+      security:
+        - mm_jwt: []
+      parameters:
+        - $ref: "#/components/parameters/stream_id"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateStreamInfoRequest"
+      responses:
+        "200":
+          description: Updated stream.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StreamDetails"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          description: |
+            Missing or invalid token, or `MM_FORBIDDEN`: the caller is neither
+            the host nor a room manager.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          $ref: "#/components/responses/StreamNotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
 
   /_mm/client/v1/streams/{stream_id}/join:
     post:

@@ -17,7 +17,7 @@ import 'webrtc_platform.dart';
 /// On mobile, falls back to LiveKit-only mode.
 class MMStream extends ChangeNotifier {
   final MMApiClient _api;
-  final MMStreamInfo info;
+  MMStreamInfo info;
   final bool isHost;
 
   Room? _room;
@@ -73,6 +73,13 @@ class MMStream extends ChangeNotifier {
   bool get micEnabled => _micEnabled;
   bool get cameraEnabled => _cameraEnabled;
   bool get screenShareEnabled => _screenShareEnabled;
+
+  /// Replace the stream's info (after an edit, or a refresh from the server)
+  /// and tell listeners.
+  void applyInfo(MMStreamInfo newInfo) {
+    info = newInfo;
+    if (!_disposed) notifyListeners();
+  }
 
   String get streamId => info.streamId;
   String get title => info.title ?? 'Untitled';

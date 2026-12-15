@@ -20,30 +20,62 @@ impl Drop for Fake {
     }
 }
 
-/// Spawn the binary on a free port and wait up to 5 s for `/healthz`.
+/// How many ports [`spawn_fake`] tries before it gives up.
+const SPAWN_ATTEMPTS: usize = 5;
+
+/// Spawn the binary on a free port and wait up to 15 s for `/healthz`.
 /// `env` overrides the defaults (webhook sink, secret, short delay).
+///
+/// The port is found by binding port 0 and letting it go, so another
+/// listener can take it before the child binds it; the child then exits
+/// ("Address already in use"). A child that exits before it serves is
+/// spawned again on a new port, up to [`SPAWN_ATTEMPTS`] times.
 pub async fn spawn_fake(env: &[(&str, &str)]) -> Fake {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
+    let mut exits = Vec::new();
+    for _ in 0..SPAWN_ATTEMPTS {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
 
-    let listen_addr = format!("127.0.0.1:{port}");
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mm-fakestripe"));
-    cmd.env("MM_FAKESTRIPE_LISTEN", &listen_addr)
-        .env("MM_FAKESTRIPE_WEBHOOK_URL", "http://127.0.0.1:9/nowhere")
-        .env("MM_FAKESTRIPE_WEBHOOK_SECRET", SECRET)
-        .env("MM_FAKESTRIPE_WEBHOOK_DELAY_MS", "50")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    for (k, v) in env {
-        cmd.env(k, v);
+        let listen_addr = format!("127.0.0.1:{port}");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_mm-fakestripe"));
+        cmd.env("MM_FAKESTRIPE_LISTEN", &listen_addr)
+            .env("MM_FAKESTRIPE_WEBHOOK_URL", "http://127.0.0.1:9/nowhere")
+            .env("MM_FAKESTRIPE_WEBHOOK_SECRET", SECRET)
+            .env("MM_FAKESTRIPE_WEBHOOK_DELAY_MS", "50")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("spawn mm-fakestripe");
+
+        let base = format!("http://{listen_addr}");
+        match wait_until_serving(&mut child, &base).await {
+            Ok(()) => {
+                let client = stripe::Client::from_url(format!("{base}/").as_str(), "sk_test_fake");
+                return Fake {
+                    base,
+                    client,
+                    child,
+                };
+            }
+            Err(status) => exits.push(format!("{listen_addr}: {status}")),
+        }
     }
-    let mut child = cmd.spawn().expect("spawn mm-fakestripe");
+    panic!("mm-fakestripe exited before serving, {SPAWN_ATTEMPTS} times: {exits:?}");
+}
 
-    let base = format!("http://{listen_addr}");
+/// Waits up to 15 s for `child` to answer `/healthz` at `base`. `Err` with
+/// its exit status when the child exits first. An answer only counts while
+/// the child is still running: another process may hold the port.
+async fn wait_until_serving(child: &mut Child, base: &str) -> Result<(), std::process::ExitStatus> {
     let http = reqwest::Client::new();
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return Err(status);
+        }
         if Instant::now() > deadline {
             let _ = child.kill();
             let _ = child.wait();
@@ -56,16 +88,12 @@ pub async fn spawn_fake(env: &[(&str, &str)]) -> Fake {
             .map(|r| r.status().is_success())
             .unwrap_or(false)
         {
-            break;
+            return match child.try_wait().unwrap() {
+                Some(status) => Err(status),
+                None => Ok(()),
+            };
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-
-    let client = stripe::Client::from_url(format!("{base}/").as_str(), "sk_test_fake");
-    Fake {
-        base,
-        client,
-        child,
     }
 }
 

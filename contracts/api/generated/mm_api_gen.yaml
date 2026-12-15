@@ -1024,7 +1024,9 @@ paths:
         refills over the minute). A live stream's marker is republished with a
         bumped generation, keeping every field the edit does not change, so viewers
         see the change without reconnecting; the stream's comment anchor
-        (`state_event_id`) does not move. Search follows the edit.
+        (`state_event_id`) does not move. When the current marker cannot be read,
+        the edit is still stored (200) but the marker is not republished. Search
+        follows the edit.
       operationId: update_stream_info
       parameters:
       - name: id

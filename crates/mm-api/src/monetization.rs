@@ -2573,7 +2573,7 @@ async fn cancel_at_stripe_now(
 }
 
 /// Stripe answered 404: it no longer has the object.
-fn stripe_not_found(e: &stripe::StripeError) -> bool {
+pub(crate) fn stripe_not_found(e: &stripe::StripeError) -> bool {
     matches!(e, stripe::StripeError::Stripe(req) if req.http_status == 404)
 }
 
@@ -3565,13 +3565,14 @@ struct ExistingSubRow {
     account_deauthorized: bool,
 }
 
-/// Selected with a subscription row aliased `s`: the creator disconnected
-/// (deauthorized) the Stripe account the row lives on. An unpaid row is never
-/// given the disconnect notice that live rows get, so this is how its Stripe
-/// calls know the account is gone. Never true for a platform-account row.
-const ACCOUNT_DEAUTHORIZED_SQL: &str = "EXISTS (SELECT 1 FROM mm_creator_profiles p
+/// A condition on a subscription row aliased `s`: the creator disconnected
+/// (deauthorized) the Stripe account the row lives on. Unpaid and ended rows
+/// are never given the disconnect notice that live rows get, so this is how
+/// their Stripe calls know the account is gone. Never true for a
+/// platform-account row.
+pub(crate) const ACCOUNT_DEAUTHORIZED_SQL: &str = "EXISTS (SELECT 1 FROM mm_creator_profiles p
                  WHERE p.stripe_account_id = s.stripe_account_id
-                   AND p.stripe_deauthorized_at IS NOT NULL) AS account_deauthorized";
+                   AND p.stripe_deauthorized_at IS NOT NULL)";
 
 /// Statuses that still hold (or are about to regain) access: a repeat
 /// subscribe is refused while the row is in one of them. The entitlement
@@ -3810,7 +3811,7 @@ pub async fn create_subscription(
         "SELECT s.id, s.status, s.cancel_at_period_end, s.stripe_subscription_id,
                 s.stripe_account_id, s.is_mock,
                 s.disconnect_notice_sent_at IS NOT NULL AS disconnected,
-                {ACCOUNT_DEAUTHORIZED_SQL}
+                {ACCOUNT_DEAUTHORIZED_SQL} AS account_deauthorized
          FROM mm_subscriptions s
          WHERE s.subscriber_user_id = $1
            AND s.creator_user_id = $2
@@ -4243,7 +4244,7 @@ async fn load_owned_sub(
             "SELECT s.subscriber_user_id, s.creator_user_id, s.room_id, s.tier_id, s.status,
                     s.cancel_at_period_end, s.stripe_subscription_id, s.stripe_account_id,
                     s.disconnect_notice_sent_at IS NOT NULL AS disconnected, s.is_mock,
-                    {ACCOUNT_DEAUTHORIZED_SQL}
+                    {ACCOUNT_DEAUTHORIZED_SQL} AS account_deauthorized
              FROM mm_subscriptions s WHERE s.id = $1"
         ))
         .bind(subscription_id)

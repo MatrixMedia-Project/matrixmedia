@@ -201,7 +201,9 @@ async fn run_inner(
             "no Stripe client configured; reconcile skipped",
         ));
     }
-    let rows = sqlx::query_as::<_, LocalSub>(
+    // Live rows first: when there are more rows than one run checks, the
+    // cancelled ones are the ones left out.
+    let rows = sqlx::query_as::<_, LocalSub>(&format!(
         "SELECT s.id, s.tier_id, s.status, s.current_period_end, s.stripe_subscription_id,
                 s.stripe_account_id, p.stripe_price_id
          FROM mm_subscriptions s
@@ -214,15 +216,25 @@ async fn run_inner(
                 OR (s.status = 'cancelled'
                     AND s.cancelled_at > now() - make_interval(days => $2)))
            -- Its creator disconnected the account: nothing there to compare.
+           -- A live row is marked when that happens; a row that had already
+           -- ended is not, so the account itself is checked for it.
            AND s.disconnect_notice_sent_at IS NULL
-         ORDER BY s.updated_at
+           AND NOT (s.status = 'cancelled' AND {deauthorized})
+         ORDER BY (s.status = 'cancelled'), s.updated_at
          LIMIT $1",
-    )
+        deauthorized = crate::monetization::ACCOUNT_DEAUTHORIZED_SQL,
+    ))
     .bind(MAX_CHECKED_PER_RUN)
     .bind(CANCELLED_LOOKBACK_DAYS as i32)
     .fetch_all(pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
+    if rows.len() as i64 == MAX_CHECKED_PER_RUN {
+        tracing::warn!(
+            limit = MAX_CHECKED_PER_RUN,
+            "subscription reconcile hit its row limit; the rows past it were not checked"
+        );
+    }
 
     let clients = |account: Option<&str>| crate::stripe_accounts::stripe_client_for(state, account);
     Ok((rows.len(), check_rows(&clients, &rows).await))
@@ -250,7 +262,7 @@ fn tier_price(row: &LocalSub, stripe_sub: &stripe::Subscription) -> Option<Strin
 /// Compares each row with Stripe, on the row's own account (`client_for`
 /// gives the client for an account; `None` is the platform). A row that
 /// cannot be checked becomes a mismatch of its own and the run carries on
-/// with the next row.
+/// with the next row; a `cancelled` row Stripe no longer has (404) is clean.
 async fn check_rows(
     client_for: &(dyn Fn(Option<&str>) -> Option<stripe::Client> + Sync),
     rows: &[LocalSub],
@@ -292,6 +304,9 @@ async fn check_rows(
                     &stripe_sub,
                 ));
             }
+            // Stripe no longer has it: for a row ended here, that is the end
+            // state too, as everywhere a Stripe 404 counts as ended.
+            Err(e) if row.status == "cancelled" && crate::monetization::stripe_not_found(&e) => {}
             Err(e) => mismatches.push(Mismatch {
                 subscription_id: row.id,
                 stripe_subscription_id: row.stripe_subscription_id.clone(),

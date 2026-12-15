@@ -1817,6 +1817,213 @@ async fn reconcile_checks_cancelled_rows_from_the_last_35_days() {
     cleanup(&s.pool, &f, &[]).await;
 }
 
+/// A row of `subscriber` to the fixture's creator in `status` on `account`,
+/// last changed (and, when `cancelled`, ended) `days_ago` days ago.
+#[allow(clippy::too_many_arguments)]
+async fn reconcile_row(
+    pool: &PgPool,
+    f: &Fixture,
+    subscriber: &str,
+    tier: Uuid,
+    status: &str,
+    stripe_sub: &str,
+    account: Option<&str>,
+    days_ago: i32,
+) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO mm_subscriptions
+            (subscriber_user_id, creator_user_id, room_id, tier_id, status,
+             stripe_subscription_id, current_period_end, stripe_account_id,
+             cancelled_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, now() + interval '20 days', $7,
+                 CASE WHEN $5 = 'cancelled' THEN now() - make_interval(days => $8) END,
+                 now() - make_interval(days => $8))
+         RETURNING id",
+    )
+    .bind(subscriber)
+    .bind(&f.creator)
+    .bind(&f.room)
+    .bind(tier)
+    .bind(status)
+    .bind(stripe_sub)
+    .bind(account)
+    .bind(days_ago)
+    .fetch_one(pool)
+    .await
+    .expect("reconcile row")
+}
+
+/// One reconcile pass; the (subscription id, field) of its mismatches about
+/// `ids`. The run row is removed.
+async fn reconcile_mismatches(s: &Server, ids: &[Uuid]) -> Vec<(Uuid, String)> {
+    let Ok(run) = mm_api::subs_reconcile::run_once(&s.state).await else {
+        panic!("reconcile run failed");
+    };
+    let mismatches: Value =
+        sqlx::query_scalar("SELECT mismatches FROM mm_subscription_reconcile_runs WHERE id = $1")
+            .bind(run)
+            .fetch_one(&s.pool)
+            .await
+            .expect("run row");
+    sqlx::query("DELETE FROM mm_subscription_reconcile_runs WHERE id = $1")
+        .bind(run)
+        .execute(&s.pool)
+        .await
+        .ok();
+    mismatches
+        .as_array()
+        .expect("array")
+        .iter()
+        .filter_map(|m| {
+            let id = Uuid::parse_str(m["subscription_id"].as_str()?).ok()?;
+            ids.contains(&id)
+                .then(|| (id, m["field"].as_str().unwrap_or_default().to_string()))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn reconcile_counts_a_cancelled_subscription_stripe_no_longer_has_as_ended() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("rgone");
+    let tier = tier_at(&s.pool, &f, 1, "Gold").await;
+    // Stripe knows neither subscription (404 `resource_missing`).
+    let (cancelled_sub, active_sub) = (new_id("sub"), new_id("sub"));
+    let cancelled = reconcile_row(
+        &s.pool,
+        &f,
+        &format!("{}_a", f.subscriber),
+        tier,
+        "cancelled",
+        &cancelled_sub,
+        None,
+        5,
+    )
+    .await;
+    let active = reconcile_row(
+        &s.pool,
+        &f,
+        &format!("{}_b", f.subscriber),
+        tier,
+        "active",
+        &active_sub,
+        None,
+        5,
+    )
+    .await;
+
+    let mine = reconcile_mismatches(&s, &[cancelled, active]).await;
+
+    assert_eq!(
+        sub_requests(&stub, &cancelled_sub),
+        vec![("GET".to_string(), None)],
+        "the cancelled row is checked"
+    );
+    assert_eq!(
+        mine,
+        vec![(active, "retrieve".to_string())],
+        "gone at Stripe is the end state for a cancelled row; a live row \
+         Stripe cannot find is still reported"
+    );
+    cleanup(&s.pool, &f, &[]).await;
+}
+
+#[tokio::test]
+async fn reconcile_skips_cancelled_rows_on_a_disconnected_account() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("rdeauth");
+    let acct = direct_creator(&s, &f).await;
+    // The creator disconnected the account after the row had ended, so the
+    // row never got the disconnect notice that live rows get.
+    sqlx::query("UPDATE mm_creator_profiles SET stripe_deauthorized_at = now() WHERE user_id = $1")
+        .bind(&f.creator)
+        .execute(&s.pool)
+        .await
+        .expect("deauthorize the account");
+    let tier = tier_at(&s.pool, &f, 1, "Gold").await;
+    let sub = new_id("sub");
+    let id = reconcile_row(
+        &s.pool,
+        &f,
+        &f.subscriber,
+        tier,
+        "cancelled",
+        &sub,
+        Some(&acct),
+        5,
+    )
+    .await;
+    // Were it asked, the stub would answer "still billing".
+    stub.put_subscription_in(Some(&acct), &sub, "active", false, period_end(), "price_x");
+
+    let mine = reconcile_mismatches(&s, &[id]).await;
+
+    assert!(
+        sub_requests(&stub, &sub).is_empty(),
+        "no call on an account that no longer lets us in: {:?}",
+        sub_requests(&stub, &sub)
+    );
+    assert!(mine.is_empty(), "{mine:?}");
+    cleanup(&s.pool, &f, &[]).await;
+}
+
+#[tokio::test]
+async fn reconcile_checks_live_rows_before_cancelled_ones() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("rorder");
+    let tier = tier_at(&s.pool, &f, 1, "Gold").await;
+    // The cancelled row changed long before the active one: by age alone it
+    // would come first, and a full run would cut the active one.
+    let (cancelled_sub, active_sub) = (new_id("sub"), new_id("sub"));
+    reconcile_row(
+        &s.pool,
+        &f,
+        &format!("{}_a", f.subscriber),
+        tier,
+        "cancelled",
+        &cancelled_sub,
+        None,
+        20,
+    )
+    .await;
+    reconcile_row(
+        &s.pool,
+        &f,
+        &format!("{}_b", f.subscriber),
+        tier,
+        "active",
+        &active_sub,
+        None,
+        1,
+    )
+    .await;
+    stub.put_subscription(&cancelled_sub, "canceled", false, period_end(), "price_x");
+    stub.put_subscription(&active_sub, "active", false, period_end(), "price_x");
+
+    reconcile_mismatches(&s, &[]).await;
+
+    let order: Vec<String> = stub
+        .requests()
+        .into_iter()
+        .filter_map(|(_, p, _)| p.strip_prefix("/v1/subscriptions/").map(str::to_string))
+        .filter(|sub| *sub == cancelled_sub || *sub == active_sub)
+        .collect();
+    assert_eq!(order, vec![active_sub, cancelled_sub]);
+    cleanup(&s.pool, &f, &[]).await;
+}
+
 #[tokio::test]
 async fn sync_maps_price_through_tier_prices() {
     let _file = file_lock().lock().await;

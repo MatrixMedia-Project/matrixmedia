@@ -2341,9 +2341,11 @@ paths:
         Host, or a room manager, edits the stream before, during or after a
         broadcast. An absent field is kept; `null` clears `category_id` and
         `language`, `[]` clears `tags`. The title is trimmed and must be 1 to 140
-        characters. At most 10 edits per stream per minute. Returns the updated
-        stream. A live stream's marker is republished so viewers see the change
-        without reconnecting.
+        characters; `title: null` keeps it. A request with no field to change
+        returns the stream as stored and changes nothing. At most 10 edits per
+        stream per minute; a refused request and a request with no field to
+        change spend none. Returns the updated stream. A live stream's marker is
+        republished so viewers see the change without reconnecting.
       security:
         - mm_jwt: []
       parameters:

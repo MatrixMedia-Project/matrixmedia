@@ -2555,13 +2555,14 @@ mod writable_discoverable_tests {
 /// (power level >= 50 in the stream's room); listing an unlisted stream again
 /// is the host's alone. An absent field is kept; `null` clears `category_id`
 /// and `language`, `[]` clears `tags`. The title is trimmed and must be 1 to
-/// 140 characters. At most 10 edits per stream per minute (a burst; the quota
-/// refills over the minute). A live stream's marker is republished with a
-/// bumped generation, keeping every field the edit does not change, so viewers
-/// see the change without reconnecting; the stream's comment anchor
-/// (`state_event_id`) does not move. When the current marker cannot be read,
-/// the edit is still stored (200) but the marker is not republished. Search
-/// follows the edit.
+/// 140 characters; `"title": null` keeps it. A PATCH with no field to change
+/// answers the stream as stored and changes nothing. At most 10 edits per
+/// stream per minute (a burst; the quota refills over the minute). A live
+/// stream's marker is republished with a bumped generation, keeping every
+/// field the edit does not change, so viewers see the change without
+/// reconnecting; the stream's comment anchor (`state_event_id`) does not move.
+/// When the current marker cannot be read, the edit is still stored (200) but
+/// the marker is not republished. Search follows the edit.
 #[utoipa::path(
     patch,
     path = "/streams/{id}",
@@ -2573,7 +2574,7 @@ mod writable_discoverable_tests {
         (status = 400, description = "MM_INVALID_REQUEST: the trimmed title is empty or longer than 140 characters (`title must be 1 to 140 characters`), or `content_rating` is neither `general` nor `mature`. Nothing is stored", body = ErrorResponse),
         (status = 401, description = "Missing/invalid MM JWT; or MM_FORBIDDEN: the caller is neither the host nor a room manager, or a moderator forced the stream's rating and the PATCH carries a different `content_rating` (resending the stored one is accepted), or a room manager sends `discoverable: true` for an unlisted stream (only the host lists it again; resending `true` for a listed stream is accepted). Nothing is stored", body = ErrorResponse),
         (status = 404, description = "Stream not found", body = ErrorResponse),
-        (status = 429, description = "MM_RATE_LIMITED: more than 10 edits to this stream within a minute (`too many changes to this stream; try again in a minute`, with `retry_after_ms`). Counted per stream after the permission check, so a refused caller spends none of the host's edits. Nothing is stored", body = ErrorResponse),
+        (status = 429, description = "MM_RATE_LIMITED: more than 10 edits to this stream within a minute (`too many changes to this stream; try again in a minute`, with `retry_after_ms`). Counted per stream after every MM_FORBIDDEN refusal, so a refused caller spends none of the host's edits; a PATCH with no field to change spends none either. Nothing is stored", body = ErrorResponse),
     ),
     security(("mm_jwt" = [])),
 )]
@@ -2611,17 +2612,16 @@ async fn update_stream_info(
         )
         .into());
     }
-    // An edit of a live stream republishes its marker: a per-stream budget, spent by any
-    // edit the caller may make (valid or not), never by a refused caller.
-    if let Err(retry_after_ms) = state.stream_edit_limiter.allow(&stream.id) {
-        return Err(MMError::Api {
-            code: ErrorCode::RateLimited,
-            message: "too many changes to this stream; try again in a minute".to_string(),
-            retry_after_ms: Some(retry_after_ms),
-        }
-        .into());
+    // No field to change: no edit. Nothing is written or republished, and no edit is spent.
+    if body.title.is_none()
+        && body.category_id.is_none()
+        && body.tags.is_none()
+        && body.language.is_none()
+        && body.content_rating.is_none()
+        && body.discoverable.is_none()
+    {
+        return Ok(Json(stream_response(stream)));
     }
-    let title = body.title.as_deref().map(valid_stream_title).transpose()?;
     if let Some(rating) = body.content_rating.as_deref()
         && rating != "general"
         && rating != "mature"
@@ -2653,6 +2653,17 @@ async fn update_stream_info(
         stream.discoverable,
         stream.host_user_id == auth.user_id.0,
     )?;
+    // An edit of a live stream republishes its marker: a per-stream budget, spent by any
+    // edit the caller may make (valid or not), never by a refused caller.
+    if let Err(retry_after_ms) = state.stream_edit_limiter.allow(&stream.id) {
+        return Err(MMError::Api {
+            code: ErrorCode::RateLimited,
+            message: "too many changes to this stream; try again in a minute".to_string(),
+            retry_after_ms: Some(retry_after_ms),
+        }
+        .into());
+    }
+    let title = body.title.as_deref().map(valid_stream_title).transpose()?;
 
     if let Some(title) = title {
         state
@@ -2832,7 +2843,7 @@ async fn update_stream_info(
                     stream_id = %stream.id,
                     room_id = %room_id,
                     error = %e,
-                    "stream edit: could not read the current marker; marker not republished"
+                    "stream edit: no active marker of this stream could be read; marker not republished"
                 );
             }
         }

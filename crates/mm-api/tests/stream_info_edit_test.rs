@@ -195,8 +195,8 @@ struct Live {
 }
 
 /// A room and a live video stream hosted by `host`, started through the go-live marker
-/// write (`source` as a WHIP ingest start passes it): the stub records that marker, and the
-/// stream row holds the ids that write left.
+/// write (`source` as a WHIP ingest start passes it): the stub records that marker, answers
+/// reads of the room's marker with it, and the stream row holds the ids that write left.
 async fn go_live(server: &Server, host: &str, source: Option<&str>) -> Live {
     let db = server.state.db.as_ref();
     let matrix_room = format!("!edit-{}:s", Uuid::new_v4().simple());
@@ -240,24 +240,26 @@ async fn go_live(server: &Server, host: &str, source: Option<&str>) -> Live {
     )
     .await;
     assert!(!anchor.is_empty(), "the go-live marker was written");
-    Live {
+    let live = Live {
         matrix_room,
         stream: stream.id,
-    }
+    };
+    let (_, current) = server.names();
+    let went_live = server.markers(&current, &live.stream)[0].clone();
+    answer_marker_reads(server, &live, StatusCode::OK, went_live);
+    live
 }
 
-/// Make the stub answer marker reads with what go-live wrote for `live` (under both names).
-fn serve_go_live_marker(server: &Server, live: &Live) {
+/// Make the stub answer reads of `live`'s room marker, under both names, with `body`.
+/// A later answer replaces an earlier one.
+fn answer_marker_reads(server: &Server, live: &Live, status: StatusCode, body: Value) {
     let (legacy, current) = server.names();
     for name in [legacy, current] {
-        let body = server
-            .markers(&name, &live.stream)
-            .first()
-            .cloned()
-            .expect("go-live marker");
-        server
-            .stub
-            .answer_get(&format!("/state/{name}/"), StatusCode::OK, body);
+        server.stub.answer_get(
+            &format!("{}/state/{name}/", live.matrix_room),
+            status,
+            body.clone(),
+        );
     }
 }
 
@@ -390,7 +392,6 @@ async fn edit_keeps_source_and_video_config() {
     let Some(server) = start().await else { return };
     let host = user("host");
     let live = go_live(&server, &host, Some("whip")).await;
-    serve_go_live_marker(&server, &live);
     let (legacy, current) = server.names();
     let went_live = server.markers(&current, &live.stream)[0].clone();
     assert_eq!(went_live["source"], "whip", "{went_live}");
@@ -414,48 +415,94 @@ async fn edit_keeps_source_and_video_config() {
     }
 }
 
-/// A marker that cannot be read, or that belongs to another stream, is not copied: the
-/// edit still answers 200 and republishes from the stored stream.
+/// A failed read of the current marker must not publish a marker without the fields only
+/// the marker holds: that loss would be permanent (every later edit copies it), and a WHIP
+/// stream whose marker lost `source` can no longer be ended by its encoder. The edit is
+/// stored and answers 200; the marker waits for the next edit that can read it.
 #[tokio::test]
-async fn an_unreadable_or_foreign_marker_falls_back_to_the_stored_fields() {
+async fn failed_marker_read_skips_the_republish() {
     let Some(server) = start().await else { return };
     let host = user("host");
     let live = go_live(&server, &host, Some("whip")).await;
     let (legacy, current) = server.names();
+    let went_live = server.markers(&current, &live.stream)[0].clone();
 
-    for name in [&legacy, &current] {
-        server.stub.answer_get(
-            &format!("/state/{name}/"),
-            StatusCode::INTERNAL_SERVER_ERROR,
-            json!({ "errcode": "M_UNKNOWN", "error": "stub failure" }),
-        );
-    }
+    answer_marker_reads(
+        &server,
+        &live,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        json!({ "errcode": "M_UNKNOWN", "error": "stub failure" }),
+    );
     let (status, body) = patch(&server, &live.stream, &host, json!({ "title": "Unread" })).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let edited = server.markers(&current, &live.stream).pop().unwrap();
-    assert_eq!(edited["title"], "Unread", "{edited}");
-    assert!(
-        edited.get("source").is_none(),
-        "nothing read, nothing kept: {edited}"
+    assert_eq!(body["title"], "Unread", "{body}");
+    assert_eq!(
+        stored_info(&server.pool, &live.stream).await.0.as_deref(),
+        Some("Unread")
     );
-
-    let mut foreign = server.markers(&current, &live.stream)[0].clone();
-    foreign["stream_id"] = json!("another-stream");
-    foreign["source"] = json!("elsewhere");
     for name in [&legacy, &current] {
-        server
-            .stub
-            .answer_get(&format!("/state/{name}/"), StatusCode::OK, foreign.clone());
+        let markers = server.markers(name, &live.stream);
+        assert_eq!(
+            markers.len(),
+            1,
+            "no marker write under {name}: {markers:?}"
+        );
+        assert_eq!(markers[0]["source"], "whip", "{name}: {}", markers[0]);
     }
+
+    // The homeserver answers again: the next edit republishes the full marker.
+    answer_marker_reads(&server, &live, StatusCode::OK, went_live.clone());
+    let (status, body) = patch(&server, &live.stream, &host, json!({ "title": "Back" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for name in [&legacy, &current] {
+        let markers = server.markers(name, &live.stream);
+        assert_eq!(markers.len(), 2, "{name}: {markers:?}");
+        assert_eq!(markers[1]["title"], "Back", "{name}: {}", markers[1]);
+        assert_eq!(markers[1]["source"], "whip", "{name}: {}", markers[1]);
+        assert_eq!(
+            markers[1]["video_config"], went_live["video_config"],
+            "{name}"
+        );
+    }
+}
+
+/// No marker of this stream in the room (none at all, or another stream's): its fields
+/// cannot be read either, so the edit is stored and no marker is written. Another stream's
+/// marker is never overwritten.
+#[tokio::test]
+async fn a_missing_or_foreign_marker_skips_the_republish() {
+    let Some(server) = start().await else { return };
+    let host = user("host");
+    let live = go_live(&server, &host, Some("whip")).await;
+    let (legacy, current) = server.names();
+    let went_live = server.markers(&current, &live.stream)[0].clone();
+
+    answer_marker_reads(
+        &server,
+        &live,
+        StatusCode::NOT_FOUND,
+        json!({ "errcode": "M_NOT_FOUND", "error": "not found" }),
+    );
+    let (status, body) = patch(&server, &live.stream, &host, json!({ "title": "Missing" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let mut foreign = went_live.clone();
+    foreign["stream_id"] = json!("another-stream");
+    answer_marker_reads(&server, &live, StatusCode::OK, foreign);
     let (status, body) = patch(&server, &live.stream, &host, json!({ "title": "Foreign" })).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let edited = server.markers(&current, &live.stream).pop().unwrap();
-    assert_eq!(edited["title"], "Foreign", "{edited}");
-    assert_eq!(edited["stream_id"], live.stream.as_str(), "{edited}");
-    assert!(
-        edited.get("source").is_none(),
-        "another stream's marker is ignored: {edited}"
+
+    assert_eq!(
+        stored_info(&server.pool, &live.stream).await.0.as_deref(),
+        Some("Foreign")
     );
+    for name in [&legacy, &current] {
+        assert_eq!(
+            server.stub.state_puts(name).len(),
+            1,
+            "only go-live wrote under {name}"
+        );
+    }
 }
 
 #[tokio::test]

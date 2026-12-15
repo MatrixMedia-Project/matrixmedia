@@ -2428,15 +2428,12 @@ fn valid_stream_title(title: &str) -> Result<&str, MMError> {
 
 /// The marker an edit republishes. `stored` is built from the stream row (and the
 /// config), so it carries every field the row stores, edits included. `current` is the
-/// stream's marker as the room holds it: when there is one, the fields the row does not
-/// store (`source`, `video_config`, the server URLs) are kept from it.
+/// stream's marker as the room holds it: the fields the row does not store (`source`,
+/// `video_config`, the server URLs) are kept from it.
 fn edited_marker_content(
     stored: StreamEventContent,
-    current: Option<StreamEventContent>,
+    current: StreamEventContent,
 ) -> StreamEventContent {
-    let Some(current) = current else {
-        return stored;
-    };
     StreamEventContent {
         stream_id: stored.stream_id,
         status: stored.status,
@@ -2562,7 +2559,9 @@ mod writable_discoverable_tests {
 /// refills over the minute). A live stream's marker is republished with a
 /// bumped generation, keeping every field the edit does not change, so viewers
 /// see the change without reconnecting; the stream's comment anchor
-/// (`state_event_id`) does not move. Search follows the edit.
+/// (`state_event_id`) does not move. When the current marker cannot be read,
+/// the edit is still stored (200) but the marker is not republished. Search
+/// follows the edit.
 #[utoipa::path(
     patch,
     path = "/streams/{id}",
@@ -2791,30 +2790,33 @@ async fn update_stream_info(
         };
         let ctx = crate::stream_lifecycle::MarkerContext::from_state(&state, &cfg);
         // The fields the row does not store (`source`, `video_config`, ...) are only in
-        // the marker go-live wrote: keep them. Unreadable, the stored fields still go out.
+        // the marker go-live wrote: keep them. Without that marker the republish is
+        // skipped, never sent short: a marker missing them would stay short (later edits
+        // copy it), and a WHIP stream without `source` could no longer be ended by its
+        // encoder. The edit itself is stored either way.
         let read = crate::stream_lifecycle::read_active_marker(&ctx, &stream.id, room_id).await;
-        let current = match read {
-            Ok(Some(marker)) => Some(marker),
+        match read {
+            Ok(Some(current)) => {
+                let content = edited_marker_content(stored, current);
+                crate::stream_lifecycle::republish_active_marker(&ctx, &stream, room_id, content)
+                    .await;
+            }
             Ok(None) => {
                 tracing::warn!(
                     stream_id = %stream.id,
                     room_id = %room_id,
-                    "stream edit: the room holds no marker of this stream; republishing the stored fields"
+                    "stream edit: the room holds no marker of this stream; marker not republished"
                 );
-                None
             }
             Err(e) => {
                 tracing::warn!(
                     stream_id = %stream.id,
                     room_id = %room_id,
                     error = %e,
-                    "stream edit: could not read the current marker; republishing the stored fields"
+                    "stream edit: could not read the current marker; marker not republished"
                 );
-                None
             }
-        };
-        let content = edited_marker_content(stored, current);
-        crate::stream_lifecycle::republish_active_marker(&ctx, &stream, room_id, content).await;
+        }
     }
 
     if let Err(e) = search_refresh.await {

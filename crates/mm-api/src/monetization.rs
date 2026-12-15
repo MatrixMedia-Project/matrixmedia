@@ -1684,7 +1684,7 @@ async fn handle_checkout_completed(
     .await?;
 
     if let Some(donation) = donation {
-        donation_succeeded_side_effects(state, &donation).await;
+        spawn_donation_side_effects(state, donation);
     }
 
     Ok(())
@@ -1716,6 +1716,18 @@ async fn succeed_donation_once(
     .fetch_optional(pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))
+}
+
+/// Run `donation_succeeded_side_effects` in its own task. The status has
+/// already committed, and only the delivery that moved it gets the row, so a
+/// webhook that times out (and rolls its claim back) during a slow homeserver
+/// send would leave a redelivery with nothing to run: the event would be lost.
+/// Run outside the webhook limit, the send finishes or fails on its own.
+fn spawn_donation_side_effects(state: &SharedState, donation: Donation) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        donation_succeeded_side_effects(&state, &donation).await;
+    });
 }
 
 /// The real entitlement path for a succeeded donation: metrics + the Matrix
@@ -4822,7 +4834,7 @@ async fn settle_mock_donation(
         .update_donation_status(&session, DonationStatus::Succeeded, Some("mock_settle"))
         .await?
         .unwrap_or(row);
-    donation_succeeded_side_effects(state, &settled).await;
+    spawn_donation_side_effects(state, settled.clone());
     db.record_audit_event(
         if auto {
             "payments_mock.auto_settle"

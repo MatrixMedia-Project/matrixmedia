@@ -71,13 +71,21 @@ struct Server {
 /// A real AppState with monetization on. With `stripe`, its Stripe client
 /// talks to that stub; without, the state has no Stripe client.
 async fn start(stripe: Option<&StubStripeApi>) -> Option<Server> {
+    start_with_homeserver(stripe, DEAD).await
+}
+
+/// `start`, with the homeserver at `homeserver_url`.
+async fn start_with_homeserver(
+    stripe: Option<&StubStripeApi>,
+    homeserver_url: &str,
+) -> Option<Server> {
     let pool = require_or_try_pool().await?;
     ensure_migrations(&pool).await;
     let database_url = std::env::var("MM_DATABASE_URL").expect("require_or_try_pool saw it");
     let db = PgDatabase::new(&database_url).await.expect("database");
 
     let mut config = Config::default();
-    config.matrix.homeserver_url = DEAD.into();
+    config.matrix.homeserver_url = homeserver_url.into();
     config.sfu.livekit_url = Some(DEAD.into());
     // The settings service imports its base config into the shared database and overlays
     // whatever rows are already there, so the first test binary to boot decides every
@@ -98,7 +106,11 @@ async fn start(stripe: Option<&StubStripeApi>) -> Option<Server> {
     config.monetization.webhook_signing_secret = WEBHOOK_SECRET.into();
     config.server.public_url = Some("https://mm.example".into());
 
-    let hs_client = HomeserverClient::new(DEAD.into(), String::new(), "@bot:example.org".into());
+    let hs_client = HomeserverClient::new(
+        homeserver_url.into(),
+        String::new(),
+        "@bot:example.org".into(),
+    );
     let signup_pool = db.pool().clone();
     let state: SharedState = Arc::new(AppState {
         sfu: Box::new(CircuitBreakerAdapter::new(LiveKitAdapter::new(
@@ -777,12 +789,183 @@ async fn donation_side_effects_run_once_per_session() {
     )
     .await;
 
+    // The side effects run in a spawned task; the tip alert comes after the metric.
+    wait_for_tip_alerts(&s.pool, &f, 1).await;
     let grew = s.state.metrics.donations_amount_cents_total.get() - before;
     assert_eq!(grew, amount_cents as u64, "the side effects ran once");
     let (status, intent) = donation_row(&s.pool, &session).await;
     assert_eq!(status, "succeeded");
     assert_eq!(intent.as_deref(), Some(pi.as_str()));
     cleanup(&s.pool, &f, &[&first, &second]).await;
+}
+
+/// A homeserver that accepts connections and never answers. The accepted
+/// sockets are kept alive for as long as the returned guard is.
+struct HangingHomeserver {
+    url: String,
+    _accept: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for HangingHomeserver {
+    fn drop(&mut self) {
+        self._accept.abort();
+    }
+}
+
+async fn hanging_homeserver() -> HangingHomeserver {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let accept = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+    HangingHomeserver {
+        url,
+        _accept: accept,
+    }
+}
+
+/// A room and a live stream in it for the fixture's creator, so a donation
+/// to that stream reaches the Matrix send. Returns the stream id.
+async fn stream_in_room(pool: &PgPool, f: &Fixture) -> String {
+    let room_id: i64 =
+        sqlx::query_scalar("INSERT INTO mm_rooms (matrix_room_id) VALUES ($1) RETURNING id")
+            .bind(&f.rooms[0])
+            .fetch_one(pool)
+            .await
+            .expect("create room");
+    let stream_id = format!("wr_stream_{}", Uuid::new_v4().simple());
+    sqlx::query("INSERT INTO mm_streams (id, room_id, host_user_id) VALUES ($1, $2, $3)")
+        .bind(&stream_id)
+        .bind(room_id)
+        .bind(&f.creator)
+        .execute(pool)
+        .await
+        .expect("create stream");
+    stream_id
+}
+
+async fn drop_stream_and_room(pool: &PgPool, f: &Fixture, stream_id: &str) {
+    sqlx::query("DELETE FROM mm_streams WHERE id = $1")
+        .bind(stream_id)
+        .execute(pool)
+        .await
+        .expect("drop stream");
+    sqlx::query("DELETE FROM mm_rooms WHERE matrix_room_id = $1")
+        .bind(&f.rooms[0])
+        .execute(pool)
+        .await
+        .expect("drop room");
+}
+
+/// Overlay tip alerts queued for the fixture's creator.
+async fn tip_alerts(pool: &PgPool, f: &Fixture) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM mm_overlay_events WHERE creator_user_id = $1")
+        .bind(&f.creator)
+        .fetch_one(pool)
+        .await
+        .expect("count overlay events")
+}
+
+/// Wait until the creator has `want` tip alerts (the side effects run in a
+/// spawned task, after the webhook has answered).
+async fn wait_for_tip_alerts(pool: &PgPool, f: &Fixture, want: i64) {
+    for _ in 0..100 {
+        if tip_alerts(pool, f).await >= want {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("no {want} tip alert(s) queued after 5 s");
+}
+
+#[tokio::test]
+async fn a_slow_homeserver_does_not_cut_the_donation_event() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let hs = hanging_homeserver().await;
+    let Some(s) = start_with_homeserver(Some(&stub), &hs.url).await else {
+        return;
+    };
+    let f = fixture("slow_hs");
+    let stream_id = stream_in_room(&s.pool, &f).await;
+    let session = format!("cs_test_{}", Uuid::new_v4().simple());
+    donation(&s.pool, &f, &session, 700, "pending").await;
+    sqlx::query("UPDATE mm_donations SET stream_id = $1 WHERE stripe_session_id = $2")
+        .bind(&stream_id)
+        .bind(&session)
+        .execute(&s.pool)
+        .await
+        .expect("point donation at the stream");
+
+    let pi = format!("pi_test_{}", Uuid::new_v4().simple());
+    let event = new_event_id();
+    let started = std::time::Instant::now();
+    let status = send_event(
+        &s,
+        &event,
+        "checkout.session.completed",
+        donation_checkout_completed(&session, &pi),
+    )
+    .await;
+    let took = started.elapsed();
+
+    // The Matrix send hangs, and the webhook's own limit is 30 s: the answer
+    // must not wait for it.
+    assert_eq!(status, StatusCode::OK, "no 503: the claim stays committed");
+    assert!(
+        took < std::time::Duration::from_secs(5),
+        "answered in {took:?}"
+    );
+    let (donation_status, _) = donation_row(&s.pool, &session).await;
+    assert_eq!(donation_status, "succeeded");
+    assert_eq!(log_rows(&s.pool, &event).await, 1, "claim committed");
+    // The side effects before the Matrix send still ran.
+    wait_for_tip_alerts(&s.pool, &f, 1).await;
+
+    cleanup(&s.pool, &f, &[&event]).await;
+    drop_stream_and_room(&s.pool, &f, &stream_id).await;
+}
+
+/// Pins "side effects once" at the donation, not at the webhook claim: the
+/// same event id twice (the claim answers the second), then the same checkout
+/// under a fresh event id (the claim lets it in, and only `pending` ->
+/// `succeeded` hands out the row). All three deliveries answer 200, and the
+/// overlay queue and the metric move once.
+#[tokio::test]
+async fn a_replayed_donation_event_does_not_repeat_side_effects() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("replay_fx");
+    let session = format!("cs_test_{}", Uuid::new_v4().simple());
+    let amount_cents: i64 = 700;
+    donation(&s.pool, &f, &session, amount_cents, "pending").await;
+    let before = s.state.metrics.donations_amount_cents_total.get();
+
+    let pi = format!("pi_test_{}", Uuid::new_v4().simple());
+    let first = new_event_id();
+    let object = donation_checkout_completed(&session, &pi);
+    for _ in 0..2 {
+        let status = send_event(&s, &first, "checkout.session.completed", object.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let other = send_webhook(&s, "checkout.session.completed", object).await;
+
+    wait_for_tip_alerts(&s.pool, &f, 1).await;
+    // Give a (wrong) second spawned run time to show up.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(tip_alerts(&s.pool, &f).await, 1, "one tip alert");
+    assert_eq!(
+        s.state.metrics.donations_amount_cents_total.get() - before,
+        amount_cents as u64,
+        "the metric moved once"
+    );
+    cleanup(&s.pool, &f, &[&first, &other]).await;
 }
 
 #[tokio::test]

@@ -488,6 +488,9 @@ pub async fn run(
             config.server.search_rate_limit_per_minute,
         ),
         moderation_report_limiter: mm_api::rate_limit::SignupRateLimiter::new(10),
+        stream_edit_limiter: mm_api::rate_limit::SignupRateLimiter::per_minute(
+            mm_api::rate_limit::STREAM_EDITS_PER_MINUTE,
+        ),
         permissions_cache: Arc::new(mm_api::middleware::tier_gate::new_permissions_cache()),
         trending_engine,
         subscriber_notifier,

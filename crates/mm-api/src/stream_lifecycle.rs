@@ -940,14 +940,47 @@ pub async fn finalize_stream_marker_with_reason(
     anchor_result
 }
 
+/// The stream's ACTIVE marker as the room holds it now: the current name first, then the
+/// legacy one (a stream started while the legacy contract was active has both; one started
+/// after it was retired has only the current name). `None` when neither marker in the room
+/// is this stream's (the room has none, or a newer stream's). An error only when no read
+/// found it and a read failed.
+pub async fn read_active_marker(
+    ctx: &MarkerContext<'_>,
+    stream_id: &str,
+    matrix_room_id: &str,
+) -> Result<Option<events::StreamEventContent>, MMError> {
+    let names = crate::matrix_writes::write_names(ctx);
+    let current = names.current(mm_core::event_namespace::EventSuffix::Stream);
+    let legacy = mm_core::event_namespace::EventSuffix::Stream.legacy_name();
+    let mut failure = None;
+    for event_type in std::iter::once(current.as_str()).chain(legacy) {
+        match ctx
+            .hs_client
+            .get_stream_state_of(matrix_room_id, event_type)
+            .await
+        {
+            Ok(Some(marker)) if marker.stream_id == stream_id => return Ok(Some(marker)),
+            Ok(_) => {}
+            Err(e) => failure = Some(e),
+        }
+    }
+    match failure {
+        Some(e) => Err(e),
+        None => Ok(None),
+    }
+}
+
 /// Republish the ACTIVE marker for a stream (stream-info edit, `PATCH /streams/{id}`).
 /// Host resume no longer calls this: it keeps the stored marker and its id.
 ///
 /// Bumps `marker_generation`, stamps `updated_at_ms`/`started_at_ms` onto
-/// the provided base content, publishes it, and persists the new state-event
-/// id. Returns `(event_id, generation)` on success; `None` on publish
-/// failure (best-effort — a resume must not fail because the marker write
-/// did).
+/// the provided base content and publishes it under the names the stream's
+/// writes use. Neither stored id moves: comments and reactions hang off
+/// `state_event_id`, and moving only `current_state_event_id` would make the
+/// stream look legacy-anchored ([`crate::matrix_writes::stream_is_legacy_anchored`]).
+/// Returns `(event_id, generation)` on success; `None` on publish failure
+/// (best-effort — an edit must not fail because the marker write did).
 pub async fn republish_active_marker(
     ctx: &MarkerContext<'_>,
     stream: &Stream,
@@ -980,7 +1013,6 @@ pub async fn republish_active_marker(
         crate::matrix_writes::StatePayload::Active(&content),
     )
     .await;
-    crate::matrix_writes::persist_state_ids(ctx, &stream.id, &write).await;
     match write.anchor_id() {
         Some(event_id) => Some((event_id.to_string(), generation)),
         None => {
@@ -988,7 +1020,7 @@ pub async fn republish_active_marker(
                 stream_id = %stream.id,
                 room_id = %matrix_room_id,
                 error = ?write.first_error(),
-                "republish: failed to publish resumed active marker"
+                "republish: failed to publish the edited active marker"
             );
             None
         }

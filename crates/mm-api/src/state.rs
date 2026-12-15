@@ -114,6 +114,10 @@ pub struct AppState {
     pub search_limiter: crate::rate_limit::LiveQuotaLimiter,
     /// Per-reporter rate limit for POST /_mm/client/v1/moderation/report.
     pub moderation_report_limiter: crate::rate_limit::SignupRateLimiter,
+    /// Per-stream limit for `PATCH /_mm/client/v1/streams/{id}`, keyed by stream id:
+    /// [`crate::rate_limit::STREAM_EDITS_PER_MINUTE`] edits as a burst, then the quota
+    /// refills over the minute. An edit of a live stream republishes its room marker.
+    pub stream_edit_limiter: crate::rate_limit::SignupRateLimiter,
     /// 60s cache for the (subscriber, room) → effective `TierPermissions`
     /// resolution used by the `require_permission` gate. Permission/tier
     /// changes propagate within a minute (no realtime push, by design); a

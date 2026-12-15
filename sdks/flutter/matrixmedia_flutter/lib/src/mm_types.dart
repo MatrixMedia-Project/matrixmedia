@@ -127,6 +127,15 @@ class MMStreamInfo {
   /// it (`state_event_id`); the root of the stream's comment thread.
   final String? stateEventId;
 
+  /// Discovery category id, or null when none is set.
+  final String? categoryId;
+
+  /// Discovery tags; empty when none are set.
+  final List<String> tags;
+
+  /// Spoken language code, or null when none is set.
+  final String? language;
+
   const MMStreamInfo({
     required this.streamId,
     required this.roomId,
@@ -144,6 +153,9 @@ class MMStreamInfo {
     this.switchSourceId,
     this.switchPublisherToken,
     this.stateEventId,
+    this.categoryId,
+    this.tags = const [],
+    this.language,
   });
 
   bool get isActive => status == MMStreamStatus.active;
@@ -178,7 +190,49 @@ class MMStreamInfo {
     stateEventId: json['state_event_id'] is String
         ? json['state_event_id'] as String
         : null,
+    categoryId: json['category_id'] is String
+        ? json['category_id'] as String
+        : null,
+    tags: json['tags'] is List
+        ? (json['tags'] as List).whereType<String>().toList()
+        : const [],
+    language: json['language'] is String ? json['language'] as String : null,
   );
+}
+
+/// Changes for [MMApiClient.updateStreamInfo]. A field left unset is kept as
+/// is; [clearCategory] and [clearLanguage] clear the field; an empty [tags]
+/// list clears the tags. The title cannot be cleared.
+class MMStreamInfoChanges {
+  final String? title;
+  final String? categoryId;
+  final bool clearCategory;
+  final List<String>? tags;
+  final String? language;
+  final bool clearLanguage;
+
+  const MMStreamInfoChanges({
+    this.title,
+    this.categoryId,
+    this.clearCategory = false,
+    this.tags,
+    this.language,
+    this.clearLanguage = false,
+  });
+
+  /// Wire body: unset fields are omitted, cleared ones are written as null.
+  Map<String, dynamic> toJson() => {
+    if (title != null) 'title': title,
+    if (clearCategory)
+      'category_id': null
+    else if (categoryId != null)
+      'category_id': categoryId,
+    if (tags != null) 'tags': tags,
+    if (clearLanguage)
+      'language': null
+    else if (language != null)
+      'language': language,
+  };
 }
 
 /// Join stream response.

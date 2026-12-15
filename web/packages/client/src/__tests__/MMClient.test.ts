@@ -63,6 +63,35 @@ describe("MMClient", () => {
     expect(out.stateEventId).toBe("$evt");
   });
 
+  it("updateStreamInfo sends PATCH with only the given keys and null for clears", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse(
+        streamRow({ title: "New", category_id: null, tags: ["a"], language: null }),
+      ),
+    );
+    const c = new MMClient({
+      baseUrl: "https://x",
+      getToken: () => "tok",
+      fetch: fetchMock,
+    });
+    const out = await c.updateStreamInfo("s1", {
+      title: "New",
+      category_id: null,
+      tags: ["a"],
+    });
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("https://x/_mm/client/v1/streams/s1");
+    expect(init.method).toBe("PATCH");
+    expect(JSON.parse(init.body)).toEqual({
+      title: "New",
+      category_id: null,
+      tags: ["a"],
+    });
+    expect(out.title).toBe("New");
+    expect(out.tags).toEqual(["a"]);
+    expect(out.categoryId).toBeUndefined();
+  });
+
   it("listRoomStreams URL-encodes the room id in the path", async () => {
     const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ streams: [] }));
     const c = new MMClient({

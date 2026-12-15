@@ -388,4 +388,86 @@ void main() {
       expect(c.discoverable, isTrue);
     });
   });
+
+  group('stream info edit', () {
+    test('updateStreamInfo sends PATCH', () async {
+      final requests = <http.Request>[];
+      final client = MockClient((request) async {
+        requests.add(request);
+        return http.Response(
+          jsonEncode({
+            'id': 's1',
+            'room_id': 7,
+            'host_user_id': '@h:example',
+            'media_type': 'video',
+            'title': 'New',
+            'status': 'active',
+            'participant_count': 1,
+            'started_at': '2026-06-07T00:00:00Z',
+            'category_id': null,
+            'tags': ['a', 'b'],
+            'language': 'de',
+          }),
+          200,
+        );
+      });
+      final api = MMApiClient(baseUrl: 'https://mm.example', httpClient: client)
+        ..setToken('mm-token', 'refresh-token');
+
+      final info = await api.updateStreamInfo(
+        's1',
+        const MMStreamInfoChanges(
+          title: 'New',
+          clearCategory: true,
+          tags: ['a', 'b'],
+        ),
+      );
+
+      expect(requests.single.method, 'PATCH');
+      expect(
+        requests.single.url.toString(),
+        'https://mm.example/_mm/client/v1/streams/s1',
+      );
+      expect(jsonDecode(requests.single.body), {
+        'title': 'New',
+        'category_id': null,
+        'tags': ['a', 'b'],
+      });
+      expect(info.title, 'New');
+      expect(info.categoryId, isNull);
+      expect(info.tags, ['a', 'b']);
+      expect(info.language, 'de');
+    });
+
+    test('toJson omits absent fields and writes null for clears', () {
+      expect(const MMStreamInfoChanges().toJson(), isEmpty);
+      expect(const MMStreamInfoChanges(title: 'T').toJson(), {'title': 'T'});
+      expect(
+        const MMStreamInfoChanges(
+          categoryId: 'c1',
+          language: 'en',
+          tags: [],
+        ).toJson(),
+        {'category_id': 'c1', 'language': 'en', 'tags': <String>[]},
+      );
+      expect(
+        const MMStreamInfoChanges(
+          clearCategory: true,
+          clearLanguage: true,
+        ).toJson(),
+        {'category_id': null, 'language': null},
+      );
+    });
+
+    test('MMStreamInfo tolerates absent category, tags and language', () {
+      final info = MMStreamInfo.fromJson({
+        'id': 's1',
+        'room_id': 7,
+        'host_user_id': '@h:example',
+      });
+      expect(info.categoryId, isNull);
+      expect(info.tags, isEmpty);
+      expect(info.language, isNull);
+    });
+  });
 }

@@ -107,7 +107,16 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        patch?: never;
+        /**
+         * Edit a stream's title, category, tags and language
+         * @description Host, or a room manager, edits the stream before, during or after a
+         *     broadcast. An absent field is kept; `null` clears `category_id` and
+         *     `language`, `[]` clears `tags`. The title is trimmed and must be 1 to 140
+         *     characters. At most 10 edits per stream per minute. Returns the updated
+         *     stream. A live stream's marker is republished so viewers see the change
+         *     without reconnecting.
+         */
+        patch: operations["updateStreamInfo"];
         trace?: never;
     };
     "/_mm/client/v1/streams/{stream_id}/join": {
@@ -2052,6 +2061,37 @@ export interface components {
              *     option. Absent from older servers, which means `true`.
              */
             allow_lightning_tips?: boolean;
+            /**
+             * Format: uuid
+             * @description Discovery category. `null` = none.
+             */
+            category_id?: string | null;
+            /** @description Discovery tags. Empty = none. */
+            tags?: string[];
+            /** @description Spoken language code. `null` = none. */
+            language?: string | null;
+        };
+        /**
+         * @description Body of `PATCH /streams/{stream_id}`. Every field is optional: an absent
+         *     field keeps the current value. `category_id: null` and `language: null`
+         *     clear them, `tags: []` clears the tags. The title cannot be cleared.
+         */
+        UpdateStreamInfoRequest: {
+            /** @description New title. Trimmed; 1 to 140 characters after trimming. */
+            title?: string;
+            /**
+             * Format: uuid
+             * @description Discovery category. `null` clears it.
+             */
+            category_id?: string | null;
+            /** @description Discovery tags. `[]` clears them. */
+            tags?: string[];
+            /** @description Spoken language code. `null` clears it. */
+            language?: string | null;
+            /** @description `"general"` or `"mature"`. */
+            content_rating?: string | null;
+            /** @description `false` unlists the stream, `true` lists it again. */
+            discoverable?: boolean | null;
         };
         JoinStreamResponse: {
             /**
@@ -3289,6 +3329,48 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["StreamNotFound"];
+        };
+    };
+    updateStreamInfo: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Unique stream identifier (server-assigned UUID). */
+                stream_id: components["parameters"]["stream_id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateStreamInfoRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated stream. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StreamDetails"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            /**
+             * @description Missing or invalid token, or `MM_FORBIDDEN`: the caller is neither
+             *     the host nor a room manager.
+             */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            404: components["responses"]["StreamNotFound"];
+            429: components["responses"]["RateLimited"];
         };
     };
     joinStream: {

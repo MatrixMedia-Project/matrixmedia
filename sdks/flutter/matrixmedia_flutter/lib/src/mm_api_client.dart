@@ -128,6 +128,13 @@ class MMApiClient {
           body: body != null ? jsonEncode(body) : null,
         );
         break;
+      case 'PATCH':
+        res = await _http.patch(
+          uri,
+          headers: headers,
+          body: body != null ? jsonEncode(body) : null,
+        );
+        break;
       case 'DELETE':
         res = await _http.delete(uri, headers: headers);
         break;
@@ -378,6 +385,20 @@ class MMApiClient {
   /// Get stream details.
   Future<MMStreamInfo> getStream(String streamId) async {
     final data = await _request('GET', '/streams/$streamId');
+    return MMStreamInfo.fromJson(data);
+  }
+
+  /// Edit a stream's title, category, tags and language. Only the fields set
+  /// on [changes] are sent. Returns the stream as the server now has it.
+  Future<MMStreamInfo> updateStreamInfo(
+    String streamId,
+    MMStreamInfoChanges changes,
+  ) async {
+    final data = await _request(
+      'PATCH',
+      '/streams/$streamId',
+      body: changes.toJson(),
+    );
     return MMStreamInfo.fromJson(data);
   }
 

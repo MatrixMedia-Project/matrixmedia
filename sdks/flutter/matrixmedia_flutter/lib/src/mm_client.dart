@@ -266,6 +266,13 @@ class MMClient extends ChangeNotifier {
   Future<List<MMStreamInfo>> listRoomStreams(String roomId) =>
       _api.listRoomStreams(roomId);
 
+  /// Edit a stream's title, category, tags and language. Only the fields set
+  /// on [changes] are sent.
+  Future<MMStreamInfo> updateStreamInfo(
+    String streamId,
+    MMStreamInfoChanges changes,
+  ) => _api.updateStreamInfo(streamId, changes);
+
   /// List recordings in a Matrix room.
   Future<List<MMRecording>> listRoomRecordings(String roomId) =>
       _api.listRoomRecordings(roomId);

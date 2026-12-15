@@ -12,6 +12,7 @@ async fn spawn(rx: &common::Receiver) -> common::Fake {
     common::spawn_fake(&[
         ("MM_FAKESTRIPE_WEBHOOK_URL", &rx.url),
         ("MM_FAKESTRIPE_RENEW_INTERVAL_MS", "100"),
+        ("MM_FAKESTRIPE_REDELIVERY_BACKOFF", "off"),
     ])
     .await
 }
@@ -90,6 +91,7 @@ async fn renewal_is_saved_before_its_webhook_is_sent() {
     let fake = common::spawn_fake(&[
         ("MM_FAKESTRIPE_WEBHOOK_URL", &rx.url),
         ("MM_FAKESTRIPE_RENEW_INTERVAL_MS", "100"),
+        ("MM_FAKESTRIPE_REDELIVERY_BACKOFF", "off"),
         ("MM_FAKESTRIPE_STATE_FILE", state_file.to_str().unwrap()),
     ])
     .await;
@@ -126,6 +128,7 @@ async fn flagged_renewal_events_are_resent_and_the_flag_cleared() {
     let fake = common::spawn_fake(&[
         ("MM_FAKESTRIPE_WEBHOOK_URL", &rx.url),
         ("MM_FAKESTRIPE_RENEW_INTERVAL_MS", "100"),
+        ("MM_FAKESTRIPE_REDELIVERY_BACKOFF", "off"),
         ("MM_FAKESTRIPE_STATE_FILE", state_file.to_str().unwrap()),
     ])
     .await;
@@ -287,6 +290,7 @@ async fn a_change_during_the_send_is_kept_and_announced_after_the_renewal() {
     let fake = common::spawn_fake(&[
         ("MM_FAKESTRIPE_WEBHOOK_URL", &url),
         ("MM_FAKESTRIPE_RENEW_INTERVAL_MS", "100"),
+        ("MM_FAKESTRIPE_REDELIVERY_BACKOFF", "off"),
     ])
     .await;
     let end = common::unix_now() - 10;
@@ -333,6 +337,7 @@ async fn a_subscription_cancelled_during_the_send_is_not_resurrected() {
     let fake = common::spawn_fake(&[
         ("MM_FAKESTRIPE_WEBHOOK_URL", &url),
         ("MM_FAKESTRIPE_RENEW_INTERVAL_MS", "100"),
+        ("MM_FAKESTRIPE_REDELIVERY_BACKOFF", "off"),
     ])
     .await;
     let end = common::unix_now() - 10;
@@ -367,6 +372,7 @@ async fn a_delayed_update_event_carries_the_renewed_period() {
         ("MM_FAKESTRIPE_WEBHOOK_URL", &rx.url),
         ("MM_FAKESTRIPE_WEBHOOK_DELAY_MS", "2500"),
         ("MM_FAKESTRIPE_RENEW_INTERVAL_MS", "100"),
+        ("MM_FAKESTRIPE_REDELIVERY_BACKOFF", "off"),
     ])
     .await;
     let end = common::unix_now() + 1;
@@ -415,6 +421,7 @@ async fn a_delayed_update_event_waits_for_a_renewal_in_flight() {
         ("MM_FAKESTRIPE_WEBHOOK_URL", &url),
         ("MM_FAKESTRIPE_WEBHOOK_DELAY_MS", "1500"),
         ("MM_FAKESTRIPE_RENEW_INTERVAL_MS", "100"),
+        ("MM_FAKESTRIPE_REDELIVERY_BACKOFF", "off"),
     ])
     .await;
     let end = common::unix_now() + 1;

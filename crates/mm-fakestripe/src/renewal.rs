@@ -3,7 +3,7 @@
 //! signed webhooks). A cancel goes through `subscriptions::cancel_at`, the
 //! single cancel change.
 
-use crate::store::{FakeStatus, FakeSubscription, PERIOD_SECS};
+use crate::store::{FakeStatus, FakeSubscription, PERIOD_SECS, RedeliveryState};
 use crate::{AppState, build_event_in, send_signed_webhook, short_id, subscriptions, unix_now};
 use std::{sync::Arc, time::Duration};
 use tracing::{error, info, warn};
@@ -47,6 +47,28 @@ pub fn renewal_due(sub: &FakeSubscription, now: i64) -> Option<Renewal> {
     })
 }
 
+#[derive(Debug, PartialEq)]
+pub enum Redelivery {
+    At(i64),
+    GiveUp,
+}
+
+/// When to re-send after a failed send, or `GiveUp`. `attempts` counts the
+/// failed sends so far (including the one that just failed), `first_failed_at`
+/// is when the first one failed.
+pub fn next_redelivery(first_failed_at: i64, attempts: u32, now: i64) -> Redelivery {
+    if now - first_failed_at >= GIVE_UP_AFTER_SECS {
+        return Redelivery::GiveUp;
+    }
+    let exp = attempts.saturating_sub(1).min(16);
+    let wait = (FIRST_RETRY_SECS << exp).min(MAX_RETRY_SECS);
+    Redelivery::At(now + wait)
+}
+
+const FIRST_RETRY_SECS: i64 = 60;
+const MAX_RETRY_SECS: i64 = 3600;
+const GIVE_UP_AFTER_SECS: i64 = 3 * 86_400;
+
 /// Sweep for due subscriptions every `every`, for the life of the process.
 pub fn spawn_renewal_loop(state: Arc<AppState>, every: Duration) {
     tokio::spawn(async move {
@@ -69,7 +91,9 @@ async fn renew_due_once(state: &AppState, now: i64) {
         (
             store
                 .all()
-                .filter(|s| s.pending_renewal_events)
+                .filter(|s| {
+                    s.pending_renewal_events && s.redelivery.next_try_at.is_none_or(|at| at <= now)
+                })
                 .map(|s| s.id.clone())
                 .collect(),
             store
@@ -84,7 +108,7 @@ async fn renew_due_once(state: &AppState, now: i64) {
         let Some(sub) = state.store.lock().unwrap().get(&id).cloned() else {
             continue;
         };
-        if sub.pending_renewal_events {
+        if sub.pending_renewal_events && sub.redelivery.next_try_at.is_none_or(|at| at <= now) {
             deliver_renewal_events(state, &sub, now).await;
         }
     }
@@ -130,6 +154,7 @@ async fn renew_one(
     rolled.current_period_start = new_start;
     rolled.current_period_end = new_end;
     rolled.pending_renewal_events = true;
+    rolled.redelivery = RedeliveryState::default();
     let committed = state.store.lock().unwrap().update(&snapshot.id, |sub| {
         // Any change since the snapshot (price, pending cancel, cancel, ...)
         // means the sweep decided from a stale row: decline, the next tick
@@ -173,17 +198,50 @@ async fn deliver_renewal_events(state: &AppState, sub: &FakeSubscription, now: i
             if let Err(e) = send_signed_webhook(state, &event).await {
                 warn!(id = %sub.id, event_type = %event["type"], error = %e,
                     "renewal event not delivered; will re-send");
+                record_failed_send(state, &sub.id, now);
                 return;
             }
         }
     }
-    if let Err(e) = state
-        .store
-        .lock()
-        .unwrap()
-        .update(&sub.id, |s| s.pending_renewal_events = false)
-    {
+    if let Err(e) = state.store.lock().unwrap().update(&sub.id, |s| {
+        s.pending_renewal_events = false;
+        s.redelivery = RedeliveryState::default();
+    }) {
         error!(id = %sub.id, error = %e, "renewal flag not cleared; will re-send");
+    }
+}
+
+/// Record a failed send: remember the first failure, count it, and schedule
+/// the next try, or give up (clear the flag) once the schedule says so.
+fn record_failed_send(state: &AppState, id: &str, now: i64) {
+    let result = state.store.lock().unwrap().update(id, |s| {
+        let first = *s.redelivery.first_failed_at.get_or_insert(now);
+        s.redelivery.attempts = s.redelivery.attempts.saturating_add(1);
+        match next_redelivery(first, s.redelivery.attempts, now) {
+            Redelivery::At(at) => {
+                // Test knob: retry on every sweep instead of backing off.
+                let at =
+                    if std::env::var("MM_FAKESTRIPE_REDELIVERY_BACKOFF").as_deref() == Ok("off") {
+                        now
+                    } else {
+                        at
+                    };
+                s.redelivery.next_try_at = Some(at);
+                false
+            }
+            Redelivery::GiveUp => {
+                s.pending_renewal_events = false;
+                s.redelivery = RedeliveryState::default();
+                true
+            }
+        }
+    });
+    match result {
+        Ok(Some(true)) => {
+            error!(id = %id, "renewal events not delivered for 3 days; giving up")
+        }
+        Ok(_) => {}
+        Err(e) => error!(id = %id, error = %e, "redelivery state not saved"),
     }
 }
 
@@ -227,8 +285,38 @@ mod tests {
             metadata: Default::default(),
             renew: true,
             pending_renewal_events: false,
+            redelivery: Default::default(),
             account: None,
         }
+    }
+
+    #[test]
+    fn backoff_doubles_from_a_minute() {
+        let now = 1_000_000;
+        assert_eq!(next_redelivery(now, 1, now), Redelivery::At(now + 60));
+        assert_eq!(next_redelivery(now, 2, now), Redelivery::At(now + 120));
+        assert_eq!(next_redelivery(now, 3, now), Redelivery::At(now + 240));
+    }
+
+    #[test]
+    fn backoff_caps_at_an_hour() {
+        let now = 1_000_000;
+        assert_eq!(next_redelivery(now, 10, now), Redelivery::At(now + 3600));
+        assert_eq!(next_redelivery(now, 500, now), Redelivery::At(now + 3600));
+    }
+
+    #[test]
+    fn gives_up_after_three_days() {
+        let first = 1_000_000;
+        let three_days = 3 * 86_400;
+        assert_eq!(
+            next_redelivery(first, 10, first + three_days - 1),
+            Redelivery::At(first + three_days - 1 + 3600)
+        );
+        assert_eq!(
+            next_redelivery(first, 10, first + three_days),
+            Redelivery::GiveUp
+        );
     }
 
     #[test]

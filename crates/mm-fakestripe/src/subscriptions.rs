@@ -194,6 +194,7 @@ pub async fn seed_subscription(State(state): State<Arc<AppState>>, body: Bytes) 
         metadata: b.metadata,
         renew: b.renew.unwrap_or(b.current_period_end > now),
         pending_renewal_events: false,
+        redelivery: Default::default(),
         account: b.account.filter(|a| !a.is_empty()),
     };
     let out = subscription_json(&sub);

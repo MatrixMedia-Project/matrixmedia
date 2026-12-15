@@ -31,6 +31,18 @@ fn default_true() -> bool {
     true
 }
 
+/// Where a subscription's undelivered renewal webhooks stand: when the first
+/// send failed, how many sends failed, and the earliest next try.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RedeliveryState {
+    #[serde(default)]
+    pub first_failed_at: Option<i64>,
+    #[serde(default)]
+    pub attempts: u32,
+    #[serde(default)]
+    pub next_try_at: Option<i64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FakeSubscription {
     pub id: String,
@@ -55,6 +67,10 @@ pub struct FakeSubscription {
     /// Absent in older state files means `false`.
     #[serde(default)]
     pub pending_renewal_events: bool,
+    /// Redelivery backoff for the pending renewal webhooks. Fake-internal.
+    /// Absent in older state files means no failed send yet.
+    #[serde(default)]
+    pub redelivery: RedeliveryState,
     /// The connected account the subscription lives on; `None` is the
     /// platform account. Absent in older state files means `None`.
     #[serde(default)]
@@ -323,6 +339,7 @@ mod tests {
             metadata: Default::default(),
             renew: true,
             pending_renewal_events: false,
+            redelivery: Default::default(),
             account: None,
         }
     }
@@ -416,6 +433,24 @@ mod tests {
         )
         .unwrap();
         assert!(Store::open(Some(p)).unwrap().get("sub_a").unwrap().renew);
+    }
+
+    #[test]
+    fn an_old_state_file_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("state.json");
+        let mut v = serde_json::to_value(sub("sub_a")).unwrap();
+        v.as_object_mut().unwrap().remove("redelivery");
+        std::fs::write(
+            &p,
+            serde_json::json!({"version":1,"subscriptions":{"sub_a":v}}).to_string(),
+        )
+        .unwrap();
+        let s = Store::open(Some(p)).unwrap();
+        assert_eq!(
+            s.get("sub_a").unwrap().redelivery,
+            RedeliveryState::default()
+        );
     }
 
     #[test]

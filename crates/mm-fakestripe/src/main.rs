@@ -48,6 +48,9 @@
 //!   MM_FAKESTRIPE_WEBHOOK_DELAY_MS  default 500
 //!   MM_FAKESTRIPE_RENEW_INTERVAL_MS how often due subscriptions are renewed or
 //!                                   ended, default 60000
+//!   MM_FAKESTRIPE_REDELIVERY_BACKOFF  `off` re-sends undelivered renewal webhooks on
+//!                                   every sweep (tests); default backs off 60 s
+//!                                   doubling to 1 h and gives up after 3 days
 //!   MM_FAKESTRIPE_STATE_FILE        optional path; subscriptions persist there and
 //!                                   survive restarts. A corrupt or unwritable file
 //!                                   stops startup. Unset or empty = memory-only.
@@ -738,6 +741,7 @@ fn checkout_subscription(
         metadata: extract_bracketed(params, "subscription_data[metadata]["),
         renew: true,
         pending_renewal_events: false,
+        redelivery: Default::default(),
         account,
     })
 }

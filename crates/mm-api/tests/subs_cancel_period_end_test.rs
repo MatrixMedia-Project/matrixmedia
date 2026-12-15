@@ -5,7 +5,8 @@
 //! the pending cancel; a second cancel changes nothing. An `active` one that
 //! Stripe has already ended (404, or `canceled`) ends at once locally. A
 //! `past_due` one ends at once, at Stripe and locally, and an `incomplete`
-//! one (never paid) ends at once with no Stripe call. When Stripe fails, the
+//! one (never paid) ends at once after its checkout is closed at Stripe (a
+//! session Stripe no longer has counts as closed). When Stripe fails, the
 //! answer is 402 and the row is unchanged. A real AppState + Postgres and a
 //! stub Stripe API; skipped without `MM_DATABASE_URL` like the other DB
 //! tests.
@@ -516,16 +517,26 @@ async fn cancel_incomplete_ends_at_once() {
     };
     let f = fixture("incomplete");
     let tier = paid_tier(&s.pool, &f).await;
-    let id = subscription(&s.pool, &f, tier, "incomplete", &new_id("cs_test"), false).await;
+    // A session Stripe does not have (404): nothing is left to pay.
+    let session = new_id("cs_test");
+    let id = subscription(&s.pool, &f, tier, "incomplete", &session, false).await;
 
     let (code, body) = cancel(&s, &f, id).await;
 
     assert_eq!(code, StatusCode::NO_CONTENT, "{body}");
     assert_eq!(row(&s.pool, id).await.status, "cancelled");
-    assert!(
-        stub.requests().is_empty(),
-        "nothing asked of Stripe: {:?}",
-        stub.requests()
+    let asked: Vec<(String, String)> = stub
+        .requests()
+        .into_iter()
+        .map(|(m, p, _)| (m, p))
+        .collect();
+    assert_eq!(
+        asked,
+        [(
+            "POST".to_string(),
+            format!("/v1/checkout/sessions/{session}/expire")
+        )],
+        "only the checkout is closed at Stripe"
     );
     cleanup(&s.pool, &f).await;
 }

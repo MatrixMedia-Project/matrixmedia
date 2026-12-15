@@ -2565,6 +2565,81 @@ fn stripe_not_found(e: &stripe::StripeError) -> bool {
     matches!(e, stripe::StripeError::Stripe(req) if req.http_status == 404)
 }
 
+/// Stripe refused the request for good: a 4xx other than 401, 403, 404 and
+/// 429 (see [`stripe_call_error`]).
+fn stripe_refused(e: &stripe::StripeError) -> bool {
+    matches!(
+        e,
+        stripe::StripeError::Stripe(req)
+            if (400..500).contains(&req.http_status)
+                && !matches!(req.http_status, 401 | 403 | 404 | 429)
+    )
+}
+
+/// What is left of an unpaid subscription's Checkout Session once
+/// [`expire_open_checkout`] has closed it.
+#[derive(Debug)]
+enum OpenCheckout {
+    /// Nobody can pay it any more.
+    Closed,
+    /// It was paid first. Stripe started the subscription named here (if the
+    /// session names one), and only `checkout.session.completed` ties it to
+    /// a row: one that is no longer `incomplete` never gets it.
+    Paid(Option<String>),
+}
+
+/// Expire the Checkout Session `session_id` on `account` (the row's Stripe
+/// account; `None` is the platform), so it can no longer be paid.
+///
+/// `Closed` when Stripe expired it now or before, does not know it (404),
+/// the id is not a Checkout Session id (`cs_`), or there is no Stripe client.
+/// When Stripe refuses the expire, the session is read: `complete` is
+/// `Paid`, `expired` is `Closed`, and one still `open` returns the refusal.
+/// Any other failure goes through [`stripe_call_error`].
+async fn expire_open_checkout(
+    state: &SharedState,
+    session_id: &str,
+    account: Option<&str>,
+) -> Result<OpenCheckout, MMError> {
+    if !session_id.starts_with("cs_") {
+        return Ok(OpenCheckout::Closed);
+    }
+    let Some(client) = client_for_account(state, account)? else {
+        return Ok(OpenCheckout::Closed);
+    };
+    let id: stripe::CheckoutSessionId = session_id
+        .parse()
+        .map_err(|_| MMError::Internal(format!("Invalid checkout session id {session_id}")))?;
+    let refused = match stripe::CheckoutSession::expire(&client, &id).await {
+        Ok(session) => return Ok(settled_checkout(&session).unwrap_or(OpenCheckout::Closed)),
+        Err(e) if stripe_not_found(&e) => return Ok(OpenCheckout::Closed),
+        Err(e) if stripe_refused(&e) => e,
+        Err(e) => return Err(stripe_call_error(e)),
+    };
+    match stripe::CheckoutSession::retrieve(&client, &id, &[]).await {
+        Ok(session) => match settled_checkout(&session) {
+            Some(outcome) => Ok(outcome),
+            None => Err(stripe_call_error(refused)),
+        },
+        Err(e) if stripe_not_found(&e) => Ok(OpenCheckout::Closed),
+        Err(e) => Err(stripe_call_error(e)),
+    }
+}
+
+/// A session that can no longer change: `complete` or `expired`.
+fn settled_checkout(session: &stripe::CheckoutSession) -> Option<OpenCheckout> {
+    match session.status {
+        Some(stripe::CheckoutSessionStatus::Complete) => Some(OpenCheckout::Paid(
+            session
+                .subscription
+                .as_ref()
+                .map(|s| s.id().as_str().to_owned()),
+        )),
+        Some(stripe::CheckoutSessionStatus::Expired) => Some(OpenCheckout::Closed),
+        _ => None,
+    }
+}
+
 fn invoice_subscription_id(invoice: &stripe::Invoice) -> Option<String> {
     invoice
         .subscription
@@ -3466,6 +3541,12 @@ struct ExistingSubRow {
     id: Uuid,
     status: String,
     cancel_at_period_end: bool,
+    /// The last checkout's session id (`cs_`) until a payment activates the
+    /// row, then the Stripe subscription id.
+    stripe_subscription_id: Option<String>,
+    /// The Stripe account the row's objects live on; `None` is the platform.
+    stripe_account_id: Option<String>,
+    is_mock: bool,
 }
 
 /// Statuses that still hold (or are about to regain) access: a repeat
@@ -3566,6 +3647,57 @@ pub fn spawn_lapsed_cancellation_sweep(state: SharedState) {
     });
 }
 
+/// Before `row` is reused, close the Checkout Session its last attempt left
+/// open, so that one and the new checkout cannot both be paid (two Stripe
+/// subscriptions for one row). Best effort: a failure is logged and the new
+/// checkout goes ahead. A sandbox row never calls Stripe.
+///
+/// If the session was paid first: on an `incomplete` row its activation is on
+/// the way, so the subscribe is a 409 `MM_ALREADY_SUBSCRIBED`; an ended row
+/// never gets that activation, so the subscription the payment started is
+/// cancelled at Stripe now (also best effort).
+async fn close_previous_checkout(state: &SharedState, row: &ExistingSubRow) -> Result<(), MMError> {
+    let Some(session_id) = row.stripe_subscription_id.as_deref() else {
+        return Ok(());
+    };
+    if row.is_mock {
+        return Ok(());
+    }
+    let account = row.stripe_account_id.as_deref();
+    match expire_open_checkout(state, session_id, account).await {
+        Ok(OpenCheckout::Closed) => Ok(()),
+        Ok(OpenCheckout::Paid(_)) if row.status == "incomplete" => Err(already_subscribed(false)),
+        Ok(OpenCheckout::Paid(Some(stripe_sub_id))) => {
+            if let Err(e) = cancel_at_stripe_now(state, &stripe_sub_id, account).await {
+                tracing::warn!(
+                    subscription_id = %row.id,
+                    stripe_subscription_id = %stripe_sub_id,
+                    error = %e,
+                    "Could not cancel the subscription an ended row's old checkout started"
+                );
+            }
+            Ok(())
+        }
+        Ok(OpenCheckout::Paid(None)) => {
+            tracing::warn!(
+                subscription_id = %row.id,
+                checkout_session_id = %session_id,
+                "An ended row's old checkout was paid but names no subscription"
+            );
+            Ok(())
+        }
+        Err(e) => {
+            tracing::warn!(
+                subscription_id = %row.id,
+                checkout_session_id = %session_id,
+                error = %e,
+                "Could not close the previous checkout; creating the new one anyway"
+            );
+            Ok(())
+        }
+    }
+}
+
 /// Subscribe to a creator's tier. Creates a Stripe Checkout session in
 /// subscription mode and returns the checkout URL.
 ///
@@ -3573,7 +3705,10 @@ pub fn spawn_lapsed_cancellation_sweep(state: SharedState) {
 /// While it is live (`active` / `past_due`) a repeat subscribe is a 409
 /// `MM_ALREADY_SUBSCRIBED`. Once it is `incomplete` (an abandoned checkout),
 /// `cancelled` or `expired`, the same row is reused with a fresh checkout,
-/// keeping its id.
+/// keeping its id. The checkout the row held before is expired at Stripe
+/// first ([`close_previous_checkout`]); if it was already paid, an
+/// `incomplete` row answers 409 `MM_ALREADY_SUBSCRIBED` (its activation is on
+/// the way).
 pub async fn create_subscription(
     auth: AuthUser,
     State(state): State<SharedState>,
@@ -3647,7 +3782,8 @@ pub async fn create_subscription(
     // Looked up BEFORE the provider call, so a refusal leaves no checkout
     // session behind.
     let mut existing = sqlx::query_as::<_, ExistingSubRow>(
-        "SELECT id, status, cancel_at_period_end
+        "SELECT id, status, cancel_at_period_end, stripe_subscription_id,
+                stripe_account_id, is_mock
          FROM mm_subscriptions
          WHERE subscriber_user_id = $1
            AND creator_user_id = $2
@@ -3673,6 +3809,9 @@ pub async fn create_subscription(
         && is_live_subscription_status(&row.status)
     {
         return Err(already_subscribed(row.cancel_at_period_end).into());
+    }
+    if let Some(row) = &existing {
+        close_previous_checkout(&state, row).await?;
     }
 
     // An ended or never-completed row (incomplete / cancelled / expired) is
@@ -3876,7 +4015,11 @@ pub async fn create_subscription(
 ///   `canceled`), no event will come to end the row, so it ends now
 ///   locally, like `past_due`.
 /// - `past_due`: ends now, at Stripe and locally (`cancelled`).
-/// - `incomplete` (never paid): ends now, with no Stripe call.
+/// - `incomplete` (never paid): its Checkout Session is expired at Stripe
+///   first, so it can no longer be paid; if it was paid a moment earlier,
+///   the Stripe subscription that payment started is cancelled now (an ended
+///   row is never activated). Then the row ends now. A sandbox row makes no
+///   Stripe call.
 ///   Whenever the row ends now, if a webhook changes it while the cancel
 ///   runs: already ended is 204 (its end time kept); otherwise 400, try
 ///   again.
@@ -3957,6 +4100,27 @@ pub async fn cancel_subscription(
                 cancel_at_stripe_now(&state, stripe_id, sub.stripe_account_id.as_deref())
                     .await?;
             }
+            // An unpaid row's checkout stays payable until it expires; paid
+            // after this cancel, Stripe would bill a subscription no row
+            // tracks. A failure leaves the row as it is, to try again.
+            if sub.status == "incomplete"
+                && !sub.is_mock
+                && !sub.disconnected
+                && let Some(session_id) = &sub.stripe_subscription_id
+            {
+                let account = sub.stripe_account_id.as_deref();
+                match expire_open_checkout(&state, session_id, account).await? {
+                    OpenCheckout::Closed => {}
+                    OpenCheckout::Paid(Some(stripe_sub_id)) => {
+                        cancel_at_stripe_now(&state, &stripe_sub_id, account).await?;
+                    }
+                    OpenCheckout::Paid(None) => tracing::warn!(
+                        subscription_id = %subscription_id,
+                        checkout_session_id = %session_id,
+                        "The cancelled checkout was paid but names no subscription"
+                    ),
+                }
+            }
             end_subscription_now(&state, pool, subscription_id, &sub.status).await?;
         }
         // cancelled, expired: already ended.
@@ -4028,6 +4192,8 @@ struct OwnedSubRow {
     /// Its creator disconnected that account (`disconnect_notice_sent_at`):
     /// no Stripe call is made about the subscription any more.
     disconnected: bool,
+    /// A sandbox row: no Stripe call is ever made about it.
+    is_mock: bool,
 }
 
 /// The caller's subscription: 404 when there is none, 403 when it is someone
@@ -4044,7 +4210,7 @@ async fn load_owned_sub(
         sqlx::query_as::<_, OwnedSubRow>(
             "SELECT subscriber_user_id, creator_user_id, room_id, tier_id, status,
                     cancel_at_period_end, stripe_subscription_id, stripe_account_id,
-                    disconnect_notice_sent_at IS NOT NULL AS disconnected
+                    disconnect_notice_sent_at IS NOT NULL AS disconnected, is_mock
              FROM mm_subscriptions WHERE id = $1",
         )
         .bind(subscription_id)

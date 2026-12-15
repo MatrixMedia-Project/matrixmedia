@@ -1729,6 +1729,95 @@ async fn reconcile_checks_direct_rows_on_their_account() {
 }
 
 #[tokio::test]
+async fn reconcile_checks_cancelled_rows_from_the_last_35_days() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("rcan");
+    let t1 = tier_at(&s.pool, &f, 1, "Gold").await;
+    let recent_sub = new_id("sub");
+    let old_sub = new_id("sub");
+    let mut ids = Vec::new();
+    for (n, (stripe_sub, days)) in [(&recent_sub, 10), (&old_sub, 40)].into_iter().enumerate() {
+        ids.push(
+            sqlx::query_scalar::<_, Uuid>(
+                "INSERT INTO mm_subscriptions
+                    (subscriber_user_id, creator_user_id, room_id, tier_id, status,
+                     stripe_subscription_id, current_period_end, cancelled_at)
+                 VALUES ($1, $2, $3, $4, 'cancelled', $5, now() - ($6 || ' days')::interval,
+                         now() - ($6 || ' days')::interval)
+                 RETURNING id",
+            )
+            .bind(format!("{}_{n}", f.subscriber))
+            .bind(&f.creator)
+            .bind(&f.room)
+            .bind(t1)
+            .bind(stripe_sub)
+            .bind(days.to_string())
+            .fetch_one(&s.pool)
+            .await
+            .expect("cancelled row"),
+        );
+    }
+    // Stripe still bills both; only the recent one is looked at.
+    stub.put_subscription(&recent_sub, "active", false, period_end(), "price_x");
+    stub.put_subscription(&old_sub, "active", false, period_end(), "price_x");
+
+    let Ok(run) = mm_api::subs_reconcile::run_once(&s.state).await else {
+        panic!("reconcile run failed");
+    };
+    // The shared test database holds other tests' rows, so the run's total
+    // `checked` is not ours to assert: the stub's request log and the run's
+    // mismatches for these two rows are.
+    let mismatches: Value =
+        sqlx::query_scalar("SELECT mismatches FROM mm_subscription_reconcile_runs WHERE id = $1")
+            .bind(run)
+            .fetch_one(&s.pool)
+            .await
+            .expect("run row");
+    let mine: Vec<(String, String)> = mismatches
+        .as_array()
+        .expect("array")
+        .iter()
+        .filter(|m| {
+            let id = m["subscription_id"].as_str().unwrap_or_default();
+            ids.iter().any(|i| i.to_string() == id)
+        })
+        .map(|m| {
+            (
+                m["subscription_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                m["field"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        sub_requests(&stub, &recent_sub),
+        vec![("GET".to_string(), None)],
+        "the 10-day-old cancelled row is checked"
+    );
+    assert!(
+        sub_requests(&stub, &old_sub).is_empty(),
+        "the 40-day-old one is not"
+    );
+    assert_eq!(
+        mine,
+        vec![(ids[0].to_string(), "status".to_string())],
+        "Stripe still bills the checked row"
+    );
+    sqlx::query("DELETE FROM mm_subscription_reconcile_runs WHERE id = $1")
+        .bind(run)
+        .execute(&s.pool)
+        .await
+        .ok();
+    cleanup(&s.pool, &f, &[]).await;
+}
+
+#[tokio::test]
 async fn sync_maps_price_through_tier_prices() {
     let _file = file_lock().lock().await;
     let stub = StubStripeApi::start().await;

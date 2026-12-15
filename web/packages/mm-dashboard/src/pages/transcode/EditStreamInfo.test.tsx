@@ -130,4 +130,34 @@ describe('EditStreamInfo', () => {
     save();
     await waitFor(() => expect(onSaved).toHaveBeenCalledWith(t));
   });
+
+  it('categories_fetch_failure_disables_the_category_and_never_sends_it', async () => {
+    m.listCategories.mockRejectedValue(new Error('down'));
+    await open();
+    expect(screen.getByText("Couldn't load categories")).toBeTruthy();
+    expect(category().disabled).toBe(true);
+    fireEvent.change(title(), { target: { value: 'Evening show' } });
+    save();
+    await waitFor(() => expect(m.updateStreamInfo).toHaveBeenCalled());
+    expect(m.updateStreamInfo).toHaveBeenCalledWith(STREAM, { title: 'Evening show' });
+  });
+
+  it('untouched_blank_title_does_not_block_a_tags_edit', async () => {
+    m.getStream.mockResolvedValue(info({ title: null }));
+    render(<EditStreamInfo streamId={STREAM} onSaved={vi.fn()} />);
+    await screen.findByDisplayValue('chill, live');
+    fireEvent.change(tags(), { target: { value: 'chill' } });
+    save();
+    await waitFor(() => expect(m.updateStreamInfo).toHaveBeenCalled());
+    expect(m.updateStreamInfo).toHaveBeenCalledWith(STREAM, { tags: ['chill'] });
+  });
+
+  it('untouched_tags_are_not_sent_even_if_not_normalised', async () => {
+    m.getStream.mockResolvedValue(info({ tags: ['Chill', 'chill', '#Live'] }));
+    await open();
+    fireEvent.change(title(), { target: { value: 'Evening show' } });
+    save();
+    await waitFor(() => expect(m.updateStreamInfo).toHaveBeenCalled());
+    expect(m.updateStreamInfo).toHaveBeenCalledWith(STREAM, { title: 'Evening show' });
+  });
 });

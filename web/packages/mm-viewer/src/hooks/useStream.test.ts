@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
 import { useStream } from './useStream';
 import type { StreamInfo } from '../types';
+import { ApiError } from '../api/ViewerApiClient';
 
 const { getStream, getPublicStream } = vi.hoisted(() => ({
   getStream: vi.fn(),
@@ -103,6 +104,81 @@ describe('useStream', () => {
 
     await tick(4000);
     expect(result.current.stream?.title).toBe('Back again');
+  });
+
+  it('a_first_load_404_is_not_found', async () => {
+    getStream.mockRejectedValue(new ApiError('Stream not found', 404));
+    const { result } = renderHook(() => useStream('s1'));
+    await tick(0);
+    expect(result.current.notFound).toBe(true);
+    expect(result.current.stream).toBeNull();
+  });
+
+  it('a_refetch_404_after_a_live_load_keeps_the_stream', async () => {
+    // A single-use share link is spent by the join: public-view answers 404
+    // from then on, while the viewer is still watching.
+    getPublicStream
+      .mockResolvedValueOnce(info('Live'))
+      .mockRejectedValue(new ApiError('Stream not found', 404));
+    const { result } = renderHook(() => useStream('s1', 'grant-1'));
+    await tick(0);
+    await tick(4000);
+    expect(getPublicStream).toHaveBeenCalledTimes(2);
+    expect(result.current.notFound).toBe(false);
+    expect(result.current.error).toBeNull();
+    expect(result.current.stream?.title).toBe('Live');
+
+    // The grant can answer nothing more: the poll stops.
+    await tick(20000);
+    expect(getPublicStream).toHaveBeenCalledTimes(2);
+    expect(result.current.stream?.title).toBe('Live');
+  });
+
+  it.each([401, 403, 410])(
+    'a_refetch_%i_after_a_load_keeps_the_stream_and_stops_a_share_link_poll',
+    async (status) => {
+      getPublicStream
+        .mockResolvedValueOnce(info('Live'))
+        .mockRejectedValue(new ApiError('Gone', status));
+      const { result } = renderHook(() => useStream('s1', 'grant-1'));
+      await tick(0);
+      await tick(4000);
+      await tick(20000);
+      expect(getPublicStream).toHaveBeenCalledTimes(2);
+      expect(result.current.notFound).toBe(false);
+      expect(result.current.stream?.title).toBe('Live');
+    },
+  );
+
+  it('a_share_link_poll_keeps_going_after_a_server_or_network_error', async () => {
+    getPublicStream
+      .mockResolvedValueOnce(info('Live'))
+      .mockRejectedValueOnce(new ApiError('Bad gateway', 502))
+      .mockRejectedValueOnce(new Error('network down'))
+      .mockResolvedValue(info('Renamed'));
+    const { result } = renderHook(() => useStream('s1', 'grant-1'));
+    await tick(0);
+    await tick(4000);
+    await tick(4000);
+    expect(result.current.stream?.title).toBe('Live');
+    await tick(4000);
+    expect(getPublicStream).toHaveBeenCalledTimes(4);
+    expect(result.current.stream?.title).toBe('Renamed');
+  });
+
+  it('a_member_refetch_404_keeps_the_stream_and_keeps_polling', async () => {
+    getStream
+      .mockResolvedValueOnce(info('Live'))
+      .mockRejectedValueOnce(new ApiError('Stream not found', 404))
+      .mockResolvedValue(info('Back'));
+    const { result } = renderHook(() => useStream('s1'));
+    await tick(0);
+    await tick(4000);
+    expect(result.current.notFound).toBe(false);
+    expect(result.current.stream?.title).toBe('Live');
+    await tick(4000);
+    expect(getStream).toHaveBeenCalledTimes(3);
+    expect(result.current.stream?.title).toBe('Back');
   });
 
   it('keeps_polling_a_not_live_stream_every_5s', async () => {

@@ -19,9 +19,12 @@ import {
 const RATE_LIMITED = 'Too many changes — try again in a minute.';
 const GENERIC_ERROR = "Couldn't save changes";
 
+/** The server's own message is shown as it is; a transport failure ("Failed
+ *  to fetch") or a bare status ("HTTP 502") gets the generic copy. */
 function saveError(e: unknown): string {
-  if (e instanceof CreatorApiError && e.status === 429) return RATE_LIMITED;
-  if (e instanceof Error && e.message) return e.message;
+  if (!(e instanceof CreatorApiError)) return GENERIC_ERROR;
+  if (e.status === 429) return RATE_LIMITED;
+  if (e.serverMessage && e.message) return e.message;
   return GENERIC_ERROR;
 }
 

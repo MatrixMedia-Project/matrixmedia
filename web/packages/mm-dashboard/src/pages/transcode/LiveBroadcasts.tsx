@@ -60,7 +60,8 @@ export function LiveBroadcasts({ pollMs }: { pollMs?: number }) {
         >
           <div>
             <StatusPill status="live" label="Live" />{' '}
-            <strong>{titles[s.stream_id] ?? (s.title || 'Live stream')}</strong>{' '}
+            {/* A save on an untitled stream reports '': it is still untitled. */}
+            <strong>{titles[s.stream_id] || s.title || 'Live stream'}</strong>{' '}
             <span className="mono" style={{ color: 'var(--mm-color-text-secondary)', fontSize: '0.8rem' }}>
               {s.room_id}
             </span>

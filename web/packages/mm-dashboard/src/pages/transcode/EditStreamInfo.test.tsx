@@ -16,7 +16,7 @@ const GAMES = '11111111-1111-4111-8111-111111111111';
 const MUSIC = '22222222-2222-4222-8222-222222222222';
 
 function info(over: Partial<StreamInfo> = {}): StreamInfo {
-  return { stream_id: STREAM, title: 'Morning show', category_id: GAMES, tags: ['chill', 'live'], language: 'en', ...over };
+  return { id: STREAM, title: 'Morning show', category_id: GAMES, tags: ['chill', 'live'], language: 'en', ...over };
 }
 
 beforeEach(() => {
@@ -108,11 +108,71 @@ describe('EditStreamInfo', () => {
   });
 
   it('shows_the_server_message_for_other_errors', async () => {
-    m.updateStreamInfo.mockRejectedValue(new CreatorApiError(400, 'title must be 1 to 140 characters', 'MM_INVALID_REQUEST'));
+    m.updateStreamInfo.mockRejectedValue(
+      new CreatorApiError(400, 'title must be 1 to 140 characters', 'MM_INVALID_REQUEST', true),
+    );
     await open();
     fireEvent.change(title(), { target: { value: 'x' } });
     save();
     expect((await screen.findByRole('alert')).textContent).toBe('title must be 1 to 140 characters');
+  });
+
+  describe('through the real request', () => {
+    beforeEach(async () => {
+      const actual = await vi.importActual<typeof import('../../api/CreatorApiClient')>(
+        '../../api/CreatorApiClient',
+      );
+      m.updateStreamInfo.mockImplementation(actual.updateStreamInfo);
+    });
+    afterEach(() => vi.unstubAllGlobals());
+
+    async function saveAnswered(answer: () => Promise<Response>) {
+      vi.stubGlobal('fetch', vi.fn(answer));
+      await open();
+      fireEvent.change(title(), { target: { value: 'Evening show' } });
+      save();
+      return (await screen.findByRole('alert')).textContent;
+    }
+
+    it('a_transport_error_shows_the_generic_message', async () => {
+      expect(await saveAnswered(() => Promise.reject(new TypeError('Failed to fetch')))).toBe(
+        "Couldn't save changes",
+      );
+    });
+
+    it('a_gateway_error_without_a_server_message_shows_the_generic_message', async () => {
+      expect(
+        await saveAnswered(async () => new Response('<html>Bad Gateway</html>', { status: 502 })),
+      ).toBe("Couldn't save changes");
+    });
+
+    it('a_server_json_message_is_shown_as_it_is', async () => {
+      expect(
+        await saveAnswered(
+          async () =>
+            new Response(
+              JSON.stringify({ error: 'MM_INVALID_REQUEST', message: 'title must be 1 to 140 characters' }),
+              { status: 400, headers: { 'Content-Type': 'application/json' } },
+            ),
+        ),
+      ).toBe('title must be 1 to 140 characters');
+    });
+
+    it('a_429_keeps_its_fixed_copy', async () => {
+      expect(
+        await saveAnswered(
+          async () =>
+            new Response(
+              JSON.stringify({
+                error: 'MM_RATE_LIMITED',
+                message: 'too many changes to this stream; try again in a minute',
+                retry_after_ms: 6000,
+              }),
+              { status: 429, headers: { 'Content-Type': 'application/json' } },
+            ),
+        ),
+      ).toBe('Too many changes — try again in a minute.');
+    });
   });
 
   it('falls_back_to_a_generic_message', async () => {

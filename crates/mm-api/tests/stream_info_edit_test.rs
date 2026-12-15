@@ -901,6 +901,21 @@ async fn feed_row(
     host: &str,
     title: &str,
 ) {
+    let event = format!("${stream}");
+    feed_row_of(pool, follower, room, &event, stream, host, title).await;
+}
+
+/// [`feed_row`] for the go-live notice `event` in `room` (the stream's room, a follow
+/// room or a directory room: each notice is its own event).
+async fn feed_row_of(
+    pool: &PgPool,
+    follower: &str,
+    room: &str,
+    event: &str,
+    stream: &str,
+    host: &str,
+    title: &str,
+) {
     let payload = json!({
         "version": 1,
         "body": mm_matrix::events::feed_broadcast_started_body(host, Some(title)),
@@ -912,10 +927,10 @@ async fn feed_row(
     });
     mm_db::feed_db::insert_feed_item(
         pool,
-        &mm_db::feed_db::make_item_id(follower, &format!("${stream}")),
+        &mm_db::feed_db::make_item_id(follower, event),
         follower,
         room,
-        &format!("${stream}"),
+        event,
         "broadcast.started",
         1_700_000_000_000,
         "s",
@@ -938,6 +953,27 @@ async fn read_feed(server: &Server, who: &str) -> Vec<Value> {
     body["items"].as_array().cloned().unwrap_or_default()
 }
 
+/// The feed update runs on after the edit's answer: wait (up to 5 s) until `follower`'s
+/// row for the notice `event` carries `title`. False when it never does.
+async fn feed_title_becomes(pool: &PgPool, follower: &str, event: &str, title: &str) -> bool {
+    for _ in 0..100 {
+        let now: Option<String> = sqlx::query_scalar(
+            "SELECT payload->>'title' FROM mm_feed_items WHERE user_id = $1 AND event_id = $2",
+        )
+        .bind(follower)
+        .bind(event)
+        .fetch_optional(pool)
+        .await
+        .expect("feed row read")
+        .flatten();
+        if now.as_deref() == Some(title) {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    false
+}
+
 #[tokio::test]
 async fn edit_updates_the_feed_item() {
     let Some(server) = start().await else { return };
@@ -951,6 +987,11 @@ async fn edit_updates_the_feed_item() {
 
     let (status, body) = patch(&server, &live.stream, &host, json!({ "title": "After" })).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    let notice = format!("${}", live.stream);
+    assert!(
+        feed_title_becomes(&server.pool, &follower, &notice, "After").await,
+        "the stream room's feed row never showed the new title"
+    );
 
     let items = read_feed(&server, &follower).await;
     let find = |stream: &str| {
@@ -984,4 +1025,73 @@ async fn edit_updates_the_feed_item() {
     let (status, body) = patch(&server, &bare.stream, &host, json!({ "title": "Quiet" })).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["title"], "Quiet", "{body}");
+}
+
+/// Go-live also posts its notice into each follower's hidden follow room, and the feed
+/// indexer writes those as feed items too: an edit carries the new title into them. A
+/// directory room's notice and another stream's notice in the same follow room stay as
+/// they are.
+#[tokio::test]
+async fn edit_updates_the_follow_room_feed_item() {
+    let Some(server) = start().await else { return };
+    let host = user("host");
+    let follower = user("follower");
+    let live = go_live(&server, &host, None).await;
+    let other = go_live(&server, &host, None).await;
+    let follow_room = format!("!follow-{}:s", Uuid::new_v4().simple());
+    let directory_room = format!("!directory-{}:s", Uuid::new_v4().simple());
+    sqlx::query(
+        "INSERT INTO mm_follow_rooms (follower_user_id, creator_user_id, room_id) \
+         VALUES ($1, $2, $3)",
+    )
+    .bind(&follower)
+    .bind(&host)
+    .bind(&follow_room)
+    .execute(&server.pool)
+    .await
+    .expect("follow room");
+    let followed = format!("$follow-{}", live.stream);
+    let followed_other = format!("$follow-{}", other.stream);
+    let listed = format!("$directory-{}", live.stream);
+    for (room, event, stream, title) in [
+        (&follow_room, &followed, &live.stream, "Before"),
+        (&follow_room, &followed_other, &other.stream, "Other"),
+        (&directory_room, &listed, &live.stream, "Before"),
+    ] {
+        feed_row_of(&server.pool, &follower, room, event, stream, &host, title).await;
+    }
+
+    let (status, body) = patch(&server, &live.stream, &host, json!({ "title": "After" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        feed_title_becomes(&server.pool, &follower, &followed, "After").await,
+        "the follow room's feed row never showed the new title"
+    );
+
+    let items = read_feed(&server, &follower).await;
+    let find = |event: &str| {
+        items
+            .iter()
+            .find(|i| i["event_id"] == event)
+            .cloned()
+            .unwrap_or_else(|| panic!("no feed item for {event}: {items:?}"))
+    };
+    let edited = find(&followed);
+    assert_eq!(edited["room_id"], follow_room.as_str(), "{edited}");
+    assert_eq!(edited["payload"]["title"], "After", "{edited}");
+    assert_eq!(
+        edited["payload"]["body"],
+        mm_matrix::events::feed_broadcast_started_body(&host, Some("After")),
+        "{edited}"
+    );
+    assert_eq!(edited["payload"]["host"], host.as_str(), "{edited}");
+    for (event, title) in [(&followed_other, "Other"), (&listed, "Before")] {
+        let untouched = find(event);
+        assert_eq!(untouched["payload"]["title"], title, "{untouched}");
+        assert_eq!(
+            untouched["payload"]["body"],
+            mm_matrix::events::feed_broadcast_started_body(&host, Some(title)),
+            "{untouched}"
+        );
+    }
 }

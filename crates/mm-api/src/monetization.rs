@@ -4046,8 +4046,10 @@ pub async fn create_subscription(
 /// - `incomplete` (never paid): its Checkout Session is expired at Stripe
 ///   first, so it can no longer be paid; if it was paid a moment earlier,
 ///   the Stripe subscription that payment started is cancelled now (an ended
-///   row is never activated). Then the row ends now. A sandbox row makes no
-///   Stripe call.
+///   row is never activated). A row that holds Stripe's own `incomplete`
+///   subscription (`sub_`) has that cancelled at Stripe now. Then the row
+///   ends now, unless a subscribe reused it meanwhile with a new checkout
+///   (400, try again). A sandbox row makes no Stripe call.
 ///   Whenever the row ends now, if a webhook changes it while the cancel
 ///   runs: already ended is 204 (its end time kept); otherwise 400, try
 ///   again.
@@ -4096,7 +4098,7 @@ pub async fn cancel_subscription(
                         stripe_subscription_id = %stripe_id,
                         "Stripe already ended the subscription; ending it locally"
                     );
-                    end_subscription_now(&state, pool, subscription_id, "active").await?;
+                    end_subscription_now(&state, pool, subscription_id, "active", None).await?;
                     return Ok(axum::http::StatusCode::NO_CONTENT);
                 }
                 let params = stripe::UpdateSubscription {
@@ -4132,27 +4134,38 @@ pub async fn cancel_subscription(
             }
             // An unpaid row's checkout stays payable until it expires; paid
             // after this cancel, Stripe would bill a subscription no row
-            // tracks. A failure leaves the row as it is, to try again.
+            // tracks. A row that holds Stripe's own `incomplete`
+            // subscription (a sync stored it) has it cancelled instead, or
+            // Stripe goes on with it. A failure leaves the row as it is, to
+            // try again.
             if sub.status == "incomplete"
                 && !sub.is_mock
                 && !sub.disconnected
                 && !sub.account_deauthorized
-                && let Some(session_id) = &sub.stripe_subscription_id
+                && let Some(stripe_id) = &sub.stripe_subscription_id
             {
                 let account = sub.stripe_account_id.as_deref();
-                match expire_open_checkout(&state, session_id, account).await? {
-                    OpenCheckout::Closed => {}
-                    OpenCheckout::Paid(Some(stripe_sub_id)) => {
-                        cancel_at_stripe_now(&state, &stripe_sub_id, account).await?;
+                if stripe_id.starts_with("sub_") {
+                    cancel_at_stripe_now(&state, stripe_id, account).await?;
+                } else {
+                    match expire_open_checkout(&state, stripe_id, account).await? {
+                        OpenCheckout::Closed => {}
+                        OpenCheckout::Paid(Some(stripe_sub_id)) => {
+                            cancel_at_stripe_now(&state, &stripe_sub_id, account).await?;
+                        }
+                        OpenCheckout::Paid(None) => tracing::warn!(
+                            subscription_id = %subscription_id,
+                            checkout_session_id = %stripe_id,
+                            "The cancelled checkout was paid but names no subscription"
+                        ),
                     }
-                    OpenCheckout::Paid(None) => tracing::warn!(
-                        subscription_id = %subscription_id,
-                        checkout_session_id = %session_id,
-                        "The cancelled checkout was paid but names no subscription"
-                    ),
                 }
             }
-            end_subscription_now(&state, pool, subscription_id, &sub.status).await?;
+            // An unpaid row is ended only while it still holds what was
+            // closed above.
+            let holding =
+                (sub.status == "incomplete").then_some(sub.stripe_subscription_id.as_deref());
+            end_subscription_now(&state, pool, subscription_id, &sub.status, holding).await?;
         }
         // cancelled, expired: already ended.
         _ => {
@@ -4167,21 +4180,29 @@ pub async fn cancel_subscription(
 
 /// End the subscription now (`cancelled`), guarded on the status the cancel
 /// read (`from_status`): a webhook can settle or end the row between that
-/// read and this write. If it ended meanwhile, there is nothing left to do
-/// and its end time stays; any other change is a 400, try again.
+/// read and this write. With `holding` (an unpaid row), the row must also
+/// still hold the Stripe id the cancel read and closed (`Some(None)`: none):
+/// a subscribe can reuse the row meanwhile and store a new checkout, which
+/// can still be paid, so that row is not ended. If it ended meanwhile, there
+/// is nothing left to do and its end time stays; any other change is a 400,
+/// try again.
 async fn end_subscription_now(
     state: &SharedState,
     pool: &sqlx::PgPool,
     subscription_id: Uuid,
     from_status: &str,
+    holding: Option<Option<&str>>,
 ) -> Result<(), MMError> {
     let cancelled = sqlx::query_as::<_, SubscriptionChangeRow>(
         "UPDATE mm_subscriptions SET status = 'cancelled', cancelled_at = now(), updated_at = now()
          WHERE id = $1 AND status = $2
+           AND (NOT $3 OR stripe_subscription_id IS NOT DISTINCT FROM $4::text)
          RETURNING id, subscriber_user_id, creator_user_id, room_id",
     )
     .bind(subscription_id)
     .bind(from_status)
+    .bind(holding.is_some())
+    .bind(holding.flatten())
     .fetch_optional(pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;

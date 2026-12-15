@@ -1181,6 +1181,131 @@ async fn cancel_keeps_the_row_when_stripe_is_down() {
 }
 
 #[tokio::test]
+async fn cancel_keeps_the_row_when_stripe_refuses_to_expire_an_open_checkout() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start_with(None, Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("cancel_refused");
+    let tier = onboarded_creator_with_tier(&s.pool, &f).await;
+    let cs = session_id("refused");
+    stub.put_checkout_session_in(Some(ROW_ACCOUNT), &cs, "open", None);
+    let id = seed_checkout_row(&s.pool, &f, tier, "incomplete", &cs, false).await;
+    // Stripe refuses the expire, and the session still reads `open`: it can
+    // still be paid, so the refusal is the answer.
+    stub.refuse_next_on("POST", 1);
+
+    let (code, body) = try_cancel(&s, &f, id).await;
+
+    assert_eq!(code, StatusCode::PAYMENT_REQUIRED, "{body}");
+    assert_eq!(body["error"], "MM_PAYMENT_FAILED", "{body}");
+    assert!(
+        saw_on_row_account(&stub, "GET", &format!("/v1/checkout/sessions/{cs}")),
+        "the refused expire is followed by a read of the session: {:?}",
+        stub.requests_with_account()
+    );
+    let row = only_row(&s.pool, &f).await;
+    assert_eq!(row.status, "incomplete", "nothing changes; try again");
+    assert_eq!(row.cancelled_at, None);
+    assert_eq!(stub.checkout_session_status(&cs), "open");
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
+async fn cancel_never_ends_a_row_a_subscribe_reused_meanwhile() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start_with(None, Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("cancel_reused");
+    let tier = onboarded_creator_with_tier(&s.pool, &f).await;
+    let cs_a = session_id("a");
+    stub.put_checkout_session_in(Some(ROW_ACCOUNT), &cs_a, "open", None);
+    let id = seed_checkout_row(&s.pool, &f, tier, "incomplete", &cs_a, false).await;
+    let mut expire = stub.hold_next("POST", &format!("/v1/checkout/sessions/{cs_a}/expire"));
+
+    let cancel = tokio::spawn({
+        let url = format!("{}/_mm/client/v1/subscriptions/{id}", s.base);
+        let token = token(&f.subscriber);
+        async move {
+            let res = reqwest::Client::new()
+                .delete(url)
+                .bearer_auth(token)
+                .send()
+                .await
+                .expect("cancel request");
+            let status = res.status();
+            (status, res.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    });
+    // While the cancel closes checkout A, a subscribe reuses the row with a
+    // fresh checkout B, which can still be paid.
+    expire.reached().await;
+    let cs_b = session_id("b");
+    sqlx::query(
+        "UPDATE mm_subscriptions SET stripe_subscription_id = $2, updated_at = now()
+         WHERE id = $1 AND status = 'incomplete'",
+    )
+    .bind(id)
+    .bind(&cs_b)
+    .execute(&s.pool)
+    .await
+    .expect("the concurrent reuse");
+    expire.release();
+    let (code, body) = cancel.await.expect("cancel task");
+
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "MM_INVALID_REQUEST", "{body}");
+    let row = only_row(&s.pool, &f).await;
+    assert_eq!(
+        (row.status.as_str(), row.stripe_subscription_id.as_deref()),
+        ("incomplete", Some(cs_b.as_str())),
+        "the row keeps the checkout that can still be paid"
+    );
+    assert_eq!(row.cancelled_at, None);
+    assert_eq!(stub.checkout_session_status(&cs_a), "expired");
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
+async fn cancel_of_an_unpaid_row_holding_a_stripe_subscription_cancels_it_at_stripe() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start_with(None, Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("cancel_incomplete_sub");
+    let tier = onboarded_creator_with_tier(&s.pool, &f).await;
+    // A sync stored Stripe's `incomplete` subscription on the row: its first
+    // payment is pending, and Stripe goes on with it unless it is cancelled.
+    let sub_x = format!("sub_test_{}", Uuid::new_v4().simple());
+    let period_end = chrono::Utc::now().timestamp() + 30 * 86400;
+    stub.put_subscription_in(
+        Some(ROW_ACCOUNT),
+        &sub_x,
+        "incomplete",
+        false,
+        period_end,
+        "price_test",
+    );
+    let id = seed_checkout_row(&s.pool, &f, tier, "incomplete", &sub_x, false).await;
+
+    let (code, body) = try_cancel(&s, &f, id).await;
+
+    assert_eq!(code, StatusCode::NO_CONTENT, "{body}");
+    assert!(
+        saw_on_row_account(&stub, "DELETE", &format!("/v1/subscriptions/{sub_x}")),
+        "the subscription is cancelled on the row's account: {:?}",
+        stub.requests_with_account()
+    );
+    assert_eq!(stub.subscription_status(&sub_x), "canceled");
+    assert_eq!(only_row(&s.pool, &f).await.status, "cancelled");
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
 async fn reuse_expires_the_previous_checkout() {
     let _file = file_lock().lock().await;
     let stub = StubStripeApi::start().await;

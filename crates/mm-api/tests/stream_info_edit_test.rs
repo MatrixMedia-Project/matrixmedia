@@ -758,6 +758,139 @@ async fn room_manager_may_edit_others_may_not() {
     );
 }
 
+/// A PATCH that carries no editable field is no edit: it answers the stored stream and
+/// writes nothing, republishes nothing and spends none of the stream's edits.
+#[tokio::test]
+async fn empty_edit_changes_nothing() {
+    let Some(server) = start().await else { return };
+    let host = user("host");
+    let live = go_live(&server, &host, None).await;
+    let (legacy, current) = server.names();
+    let before = stored_info(&server.pool, &live.stream).await;
+
+    // More empty PATCHes than the stream has edits.
+    for body in [json!({}), json!({ "title": null })]
+        .iter()
+        .cycle()
+        .take(12)
+    {
+        let (status, answer) = patch(&server, &live.stream, &host, body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}: {answer}");
+        assert_eq!(answer["id"], live.stream.as_str(), "{answer}");
+        assert_eq!(answer["title"], "Before", "{answer}");
+    }
+    assert_eq!(stored_info(&server.pool, &live.stream).await, before);
+    for name in [&legacy, &current] {
+        assert_eq!(
+            server.markers(name, &live.stream).len(),
+            1,
+            "only go-live wrote under {name}"
+        );
+    }
+
+    // The stream's whole budget is still there.
+    for i in 0..10 {
+        let (status, body) = patch(
+            &server,
+            &live.stream,
+            &host,
+            json!({ "title": format!("Edit {i}") }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "edit {i}: {body}");
+    }
+}
+
+/// `"title": null` is not a clear: the title cannot be cleared, so it stays, and the rest
+/// of the edit is stored and republished with it.
+#[tokio::test]
+async fn title_null_keeps_the_title() {
+    let Some(server) = start().await else { return };
+    let host = user("host");
+    let live = go_live(&server, &host, None).await;
+    let (_, current) = server.names();
+
+    let (status, body) = patch(
+        &server,
+        &live.stream,
+        &host,
+        json!({ "title": null, "language": "fr" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["title"], "Before", "{body}");
+    assert_eq!(body["language"], "fr", "{body}");
+    assert_eq!(
+        stored_info(&server.pool, &live.stream).await,
+        (Some("Before".into()), None, Some("fr".into()), vec![])
+    );
+    let marker = server.markers(&current, &live.stream).pop().unwrap();
+    assert_eq!(marker["title"], "Before", "{marker}");
+    assert_eq!(marker["language"], "fr", "{marker}");
+}
+
+/// The edit limit is spent only by an edit the caller may make: a manager's refused relist
+/// and a refused change of a moderator-forced rating spend none of the stream's edits.
+#[tokio::test]
+async fn refused_relists_and_forced_ratings_spend_no_edits() {
+    let Some(server) = start().await else { return };
+    let host = user("host");
+    let manager = user("manager");
+    let unlisted = go_live(&server, &host, None).await;
+    let forced = go_live(&server, &host, None).await;
+    server.stub.answer_get(
+        "/state/m.room.power_levels/",
+        StatusCode::OK,
+        json!({ "users": { host.clone(): 100, manager.clone(): 50 } }),
+    );
+    sqlx::query("UPDATE mm_streams SET discoverable = FALSE WHERE id = $1")
+        .bind(&unlisted.stream)
+        .execute(&server.pool)
+        .await
+        .expect("unlist");
+    sqlx::query(
+        "UPDATE mm_streams SET content_rating = 'mature', rating_forced = TRUE WHERE id = $1",
+    )
+    .bind(&forced.stream)
+    .execute(&server.pool)
+    .await
+    .expect("force the rating");
+
+    for _ in 0..11 {
+        let (status, body) = patch(
+            &server,
+            &unlisted.stream,
+            &manager,
+            json!({ "discoverable": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["error"], "MM_FORBIDDEN", "{body}");
+        let (status, body) = patch(
+            &server,
+            &forced.stream,
+            &host,
+            json!({ "content_rating": "general" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["error"], "MM_FORBIDDEN", "{body}");
+    }
+
+    for live in [&unlisted, &forced] {
+        for i in 0..10 {
+            let (status, body) = patch(
+                &server,
+                &live.stream,
+                &host,
+                json!({ "title": format!("Edit {i}") }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "edit {i}: {body}");
+        }
+    }
+}
+
 /// A follower's feed row for `live`'s go-live, as the feed indexer writes it: the marker
 /// content is the payload, the room is the stream's Matrix room.
 async fn feed_row(

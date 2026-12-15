@@ -9,10 +9,15 @@ interface UseStreamResult {
   notFound: boolean;
 }
 
+/** Refetch cadence while the stream is live, so an edited title shows quickly. */
+const LIVE_POLL_MS = 4000;
+/** Refetch cadence while the stream is not active (waiting to start, or ended). */
+const IDLE_POLL_MS = 5000;
+
 /**
- * Fetches stream info and polls every 5 seconds while the stream is not active.
- * Once the stream becomes active, polling stops (the LiveKit connection handles
- * real-time state). Polling resumes if the stream ends.
+ * Fetches stream info and keeps it fresh: every 4 seconds while the stream is
+ * live (picks up metadata edits such as a new title), every 5 seconds while it
+ * is not active. A failed refetch keeps the last stream on screen.
  *
  * With a share `grantId` (from a `?grant=` share link), info comes from the
  * anonymous public-view endpoint instead of the member GET.
@@ -26,6 +31,7 @@ export function useStream(
   const [error, setError] = useState<string | null>(null);
   const [notFound, setNotFound] = useState(false);
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const hasStreamRef = useRef(false);
 
   const fetchStream = useCallback(async () => {
     if (!streamId) return;
@@ -34,14 +40,18 @@ export function useStream(
       const info = grantId
         ? await viewerApi.getPublicStream(streamId, grantId)
         : await viewerApi.getStream(streamId);
+      hasStreamRef.current = true;
       setStream(info);
       setError(null);
       setNotFound(false);
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) {
+        hasStreamRef.current = false;
         setNotFound(true);
         setStream(null);
-      } else {
+      } else if (!hasStreamRef.current) {
+        // A refetch that fails keeps the last stream; only the first load
+        // surfaces an error.
         setError(err instanceof Error ? err.message : 'Failed to load stream');
       }
     } finally {
@@ -54,6 +64,7 @@ export function useStream(
     setError(null);
     setNotFound(false);
     setStream(null);
+    hasStreamRef.current = false;
 
     void fetchStream();
 
@@ -65,17 +76,20 @@ export function useStream(
     };
   }, [fetchStream]);
 
-  // Poll every 5s when stream is not active (waiting for it to start, or ended)
+  // Poll while the stream exists: faster when live, slower when not active
   useEffect(() => {
     if (intervalRef.current) {
       clearInterval(intervalRef.current);
       intervalRef.current = null;
     }
 
-    if (!stream?.active && !notFound && streamId) {
-      intervalRef.current = setInterval(() => {
-        void fetchStream();
-      }, 5000);
+    if (!notFound && streamId) {
+      intervalRef.current = setInterval(
+        () => {
+          void fetchStream();
+        },
+        stream?.active ? LIVE_POLL_MS : IDLE_POLL_MS,
+      );
     }
 
     return () => {

@@ -193,14 +193,16 @@ pub async fn insert_feed_items_batch(
 
 /// Carry a stream's edited title and category into its followers' feed items.
 ///
-/// Go-live writes the marker content once into each follower's `broadcast.started` row, so
-/// an edit has to reach those rows or the feed keeps the title the stream started with.
-/// The `title` key and the `body` line built from it (`body`, formatted by the caller with
-/// go-live's own formatter) are set together, and `category_id` where the row already
-/// carries one; every other key of the payload is left as written. `None` leaves a field
-/// alone. Rows are
-/// found through the stream's room (indexed) and the stream id inside the payload.
-/// Returns the number of rows updated.
+/// Go-live writes its notice once into the stream's room and once into each follower's
+/// follow room, and the feed indexer stores each as a `broadcast.started` row per member:
+/// an edit has to reach those rows, or the feed keeps the title the stream started with.
+/// Rows are found by room (the stream's room or one of the host's follow rooms, so a
+/// directory room's notice is left alone) and by the stream id inside the payload.
+///
+/// `title` and `body` (the line under the title, formatted by the caller with go-live's
+/// own formatter) replace those keys; `category_id` is set only where the row already
+/// carries one. `None` leaves a key alone, and every other key of the payload stays as
+/// written. Returns the number of rows updated.
 pub async fn update_stream_feed_items(
     pool: &PgPool,
     stream_id: &str,
@@ -213,24 +215,21 @@ pub async fn update_stream_feed_items(
     }
     let res = sqlx::query(
         "UPDATE mm_feed_items f \
-         SET payload = CASE WHEN $3::text IS NOT NULL AND f.payload ? 'category_id' \
-                 THEN jsonb_set(t.payload, '{category_id}', to_jsonb($3::text)) \
-                 ELSE t.payload END \
-         FROM ( \
-             SELECT f2.id, \
-                    CASE WHEN $2::text IS NOT NULL \
-                         THEN jsonb_set( \
-                                  jsonb_set(f2.payload, '{title}', to_jsonb($2::text)), \
-                                  '{body}', to_jsonb(COALESCE($4::text, f2.payload->>'body'))) \
-                         ELSE f2.payload END AS payload \
-             FROM mm_feed_items f2 \
-             JOIN mm_streams s ON s.id = $1 \
-             JOIN mm_rooms r ON r.id = s.room_id \
-             WHERE f2.room_id = r.matrix_room_id \
-               AND f2.kind = 'broadcast.started' \
-               AND f2.payload->>'stream_id' = $1 \
-         ) t \
-         WHERE f.id = t.id",
+         SET payload = f.payload \
+             || CASE WHEN $2::text IS NULL THEN '{}'::jsonb \
+                     ELSE jsonb_build_object('title', $2::text) END \
+             || CASE WHEN $4::text IS NULL THEN '{}'::jsonb \
+                     ELSE jsonb_build_object('body', $4::text) END \
+             || CASE WHEN $3::text IS NULL OR NOT f.payload ? 'category_id' THEN '{}'::jsonb \
+                     ELSE jsonb_build_object('category_id', $3::text) END \
+         WHERE f.kind = 'broadcast.started' \
+           AND f.payload->>'stream_id' = $1 \
+           AND f.room_id IN ( \
+               SELECT r.matrix_room_id FROM mm_streams s \
+               JOIN mm_rooms r ON r.id = s.room_id WHERE s.id = $1 \
+               UNION ALL \
+               SELECT fr.room_id FROM mm_streams s \
+               JOIN mm_follow_rooms fr ON fr.creator_user_id = s.host_user_id WHERE s.id = $1)",
     )
     .bind(stream_id)
     .bind(title)

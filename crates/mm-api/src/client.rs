@@ -2562,7 +2562,8 @@ mod writable_discoverable_tests {
 /// field the edit does not change, so viewers see the change without
 /// reconnecting; the stream's comment anchor (`state_event_id`) does not move.
 /// When the current marker cannot be read, the edit is still stored (200) but
-/// the marker is not republished. Search follows the edit.
+/// the marker is not republished. Search follows the edit; followers' feed
+/// items take a new title shortly after the answer.
 #[utoipa::path(
     patch,
     path = "/streams/{id}",
@@ -2723,22 +2724,34 @@ async fn update_stream_info(
     }
 
     // Followers' feed cards carry the title the stream went live with: carry the edit
-    // into them. Best-effort after the stream's own write; a failure is logged only.
+    // into them. Best-effort after the stream's own write; a failure is logged only. One
+    // row per follower, so the update runs in its own task and the answer does not wait
+    // for it.
     let new_category = body.category_id.flatten();
     if title.is_some() || new_category.is_some() {
+        let pool = state.signup_pool.clone();
+        let stream_id = stream.id.clone();
+        let title = title.map(str::to_string);
         let body_line = title
+            .as_deref()
             .map(|t| mm_matrix::events::feed_broadcast_started_body(&stream.host_user_id, Some(t)));
-        if let Err(e) = mm_db::feed_db::update_stream_feed_items(
-            &state.signup_pool,
-            &stream.id,
-            title,
-            body_line.as_deref(),
-            new_category,
-        )
-        .await
-        {
-            tracing::warn!(stream_id = %stream.id, error = %e, "stream edit: feed items not updated");
-        }
+        tokio::spawn(async move {
+            if let Err(e) = mm_db::feed_db::update_stream_feed_items(
+                &pool,
+                &stream_id,
+                title.as_deref(),
+                body_line.as_deref(),
+                new_category,
+            )
+            .await
+            {
+                tracing::warn!(
+                    stream_id = %stream_id,
+                    error = %e,
+                    "stream edit: feed items not updated"
+                );
+            }
+        });
     }
 
     // Search follows every successful edit (best-effort, errors logged). Spawned right

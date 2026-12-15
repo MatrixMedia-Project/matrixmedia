@@ -1027,7 +1027,8 @@ paths:
         field the edit does not change, so viewers see the change without
         reconnecting; the stream's comment anchor (`state_event_id`) does not move.
         When the current marker cannot be read, the edit is still stored (200) but
-        the marker is not republished. Search follows the edit.
+        the marker is not republished. Search follows the edit; followers' feed
+        items take a new title shortly after the answer.
       operationId: update_stream_info
       parameters:
       - name: id

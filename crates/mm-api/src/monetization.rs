@@ -3740,9 +3740,10 @@ async fn close_previous_checkout(state: &SharedState, row: &ExistingSubRow) -> R
 /// `MM_ALREADY_SUBSCRIBED`. Once it is `incomplete` (an abandoned checkout),
 /// `cancelled` or `expired`, the same row is reused with a fresh checkout,
 /// keeping its id. The checkout the row held before is expired at Stripe
-/// first ([`close_previous_checkout`]); if it was already paid, an
-/// `incomplete` row answers 409 `MM_ALREADY_SUBSCRIBED` (its activation is on
-/// the way).
+/// first, on a best-effort basis ([`close_previous_checkout`]: if Stripe
+/// cannot expire it, the new checkout is created anyway); if it was already
+/// paid, an `incomplete` row answers 409 `MM_ALREADY_SUBSCRIBED` (its
+/// activation is on the way).
 pub async fn create_subscription(
     auth: AuthUser,
     State(state): State<SharedState>,
@@ -4057,7 +4058,8 @@ pub async fn create_subscription(
 ///   row is never activated). A row that holds Stripe's own `incomplete`
 ///   subscription (`sub_`) has that cancelled at Stripe now. Then the row
 ///   ends now, unless a subscribe reused it meanwhile with a new checkout
-///   (400, try again). A sandbox row makes no Stripe call.
+///   (400, try again). A sandbox row, or one on an account its creator
+///   disconnected (below), makes no Stripe call.
 ///   Whenever the row ends now, if a webhook changes it while the cancel
 ///   runs: already ended is 204 (its end time kept); otherwise 400, try
 ///   again.

@@ -1461,10 +1461,11 @@ export interface paths {
          *     same `subscription_id`. An `active` or `past_due` subscription with a
          *     pending cancel whose `current_period_end` has passed counts as ended and
          *     is reused the same way. The checkout the subscription held before is
-         *     closed at Stripe first, so only the new one can be paid. If that earlier
-         *     checkout of an `incomplete` subscription was already paid, the call is
-         *     refused with 409 `MM_ALREADY_SUBSCRIBED`: the subscription is about to
-         *     become `active`.
+         *     closed at Stripe first, on a best-effort basis: if Stripe cannot close
+         *     it, the new checkout is created anyway. If that earlier checkout of an
+         *     `incomplete` subscription was already paid, the call is refused with
+         *     409 `MM_ALREADY_SUBSCRIBED`: the subscription is about to become
+         *     `active`.
          *
          *     **Rate limit:** 5 requests per minute per user.
          */
@@ -1495,9 +1496,11 @@ export interface paths {
          *     - `active` with a cancel already pending: a no-op.
          *     - `past_due` (a renewal payment failed): ends at once, at Stripe too.
          *     - `incomplete` (never paid): its checkout is closed at Stripe so it can
-         *       no longer be paid, then it ends at once. If the checkout was paid a
+         *       no longer be paid (unless the creator's Stripe account is
+         *       disconnected), then it ends at once. If the checkout was paid a
          *       moment earlier, the subscription that payment started is cancelled
-         *       at Stripe.
+         *       at Stripe. If a new subscribe restarted it meanwhile, the call is
+         *       refused with 400 `MM_INVALID_REQUEST` (try again).
          *     - `cancelled` or `expired`: refused with 400 `MM_INVALID_AMOUNT`
          *       ("Subscription already cancelled").
          *

@@ -62,8 +62,10 @@ wz_dns_state() {
 }
 
 # wz_install_args -- WZ_ARGS: the install.sh flags for the answers in WZ_MODE (temp|domain|
-# rerun), WZ_DOMAIN, WZ_EMAIL, WZ_USER, WZ_DEMO. The password never goes on the command
-# line (every local user can read it in `ps`): it travels in MM_ADMIN_PASS.
+# rerun), WZ_DOMAIN, WZ_EMAIL, WZ_USER, WZ_DEMO and WZ_KEEP_OWNER (1: a finished install,
+# whose owner account stays as it is), plus --build / --support-email when install.sh was
+# given them. The password never goes on the command line (every local user can read it
+# in `ps`): it travels in MM_ADMIN_PASS.
 wz_install_args() {
   WZ_ARGS=()
   case "$WZ_MODE" in
@@ -73,9 +75,12 @@ wz_install_args() {
       ;;
   esac
   if [ -n "$WZ_EMAIL" ]; then WZ_ARGS+=(--email "$WZ_EMAIL"); fi
-  # A re-run keeps the owner account as it is (bootstrap_owner): no owner flags.
-  if [ "$WZ_MODE" != rerun ] && [ -n "$WZ_USER" ]; then WZ_ARGS+=(--admin-user "$WZ_USER"); fi
+  # A finished install keeps its owner account as it is (bootstrap_owner): no owner flags.
+  # An unfinished one has none yet, so it gets the owner asked for again.
+  if [ "${WZ_KEEP_OWNER:-0}" != 1 ] && [ -n "$WZ_USER" ]; then WZ_ARGS+=(--admin-user "$WZ_USER"); fi
   if [ "$WZ_DEMO" = true ]; then WZ_ARGS+=(--demo); fi
+  if [ "${BUILD_NATIVE:-false}" = true ]; then WZ_ARGS+=(--build); fi
+  if [ -n "${MM_SUPPORT_EMAIL:-}" ]; then WZ_ARGS+=(--support-email "$MM_SUPPORT_EMAIL"); fi
   WZ_ARGS+=(--non-interactive)
 }
 
@@ -300,14 +305,32 @@ wz_existing_install() {
   fi
   wz_note "A different address needs a fresh start: mmctl uninstall --purge (deletes all data)."
   wz_say ""
+  # A try-it address is derived from the IP again on every run: a different IP now would
+  # re-install under another name, which this server's accounts and data do not have.
+  if [ "$temp" = true ] && [ "$(sslip_domain "$WZ_IP")" != "$d" ]; then
+    wz_err "This server's address is now $WZ_IP, which would make it $(sslip_domain "$WZ_IP"), not $d."
+    wz_note "Run setup again with MM_PUBLIC_IP set to the address it was installed with (and"
+    wz_note "MM_ALLOW_PRIVATE_IP=1 if that is a private one), or start fresh: mmctl uninstall --purge."
+    exit 1
+  fi
   wz_yes "Continue with the same settings?" y || { wz_say ""; wz_note "Nothing was changed."; exit 0; }
   WZ_MODE=rerun
   if [ "$temp" = true ]; then WZ_DOMAIN=""; else WZ_DOMAIN="$d"; fi
   WZ_EMAIL="$(read_secret ACME_EMAIL "$MM_ROOT/.env")"
   if [ "$temp" = true ]; then WZ_EMAIL=""; fi
   WZ_DEMO="$(read_secret MM_DEMO_MODE "$MM_ROOT/.env")"; [ "$WZ_DEMO" = true ] || WZ_DEMO=false
-  WZ_USER="$(sed -n 's/^owner_user=//p' "$MM_ROOT/admin.credentials" 2>/dev/null | head -n 1 || true)"
   WZ_PASS=""
+  if [ -f "$MM_ROOT/admin.credentials" ]; then
+    WZ_KEEP_OWNER=1
+    WZ_USER="$(sed -n 's/^owner_user=//p' "$MM_ROOT/admin.credentials" 2>/dev/null | head -n 1 || true)"
+  else
+    # Unfinished: no owner account was recorded, so the owner screen comes again, with
+    # the name the earlier guided run used (its log header) filled in.
+    WZ_KEEP_OWNER=0
+    local u
+    u="$(sed -n 's/^==== .* guided setup: install.sh .*--admin-user \([^ ]*\).*/\1/p' "$MM_ROOT/install.log" 2>/dev/null | tail -n 1 || true)"
+    if [ -n "$u" ]; then WZ_USER="$u"; fi
+  fi
   return 0
 }
 
@@ -333,8 +356,8 @@ wz_screen_address() {
     wz_say ""
     wz_say "  ${WZ_B}1) Try it now, no domain needed${WZ_N}"
     wz_note "   Address $(sslip_domain "$WZ_IP"), with a self-signed certificate."
-    wz_note "   Good for a test. It cannot talk to other Matrix servers, and moving"
-    wz_note "   to a real domain later means installing again."
+    wz_note "   Good for a test in a web browser. Matrix apps and other Matrix servers"
+    wz_note "   refuse that certificate, and a real domain later means installing again."
     wz_say "  ${WZ_B}2) Use my own domain${WZ_N}"
     wz_note "   Free Let's Encrypt certificates; works with every Matrix server."
     wz_note "   Needs three DNS records pointing at $WZ_IP."
@@ -384,6 +407,10 @@ wz_screen_owner() {
   wz_say "  You sign in with this account to the Operator Console, where you run the"
   wz_say "  server, and to any Matrix app."
   wz_say ""
+  if [ "$WZ_MODE" = rerun ]; then
+    wz_note "Finishing an earlier attempt: use the same username and password as then."
+    wz_say ""
+  fi
   while :; do
     wz_ask u "Username" "${WZ_USER:-admin}"
     u="$(printf '%s' "$u" | tr '[:upper:]' '[:lower:]')"; u="${u#@}"; u="${u%%:*}"
@@ -423,7 +450,7 @@ wz_review() {
   d="$WZ_DOMAIN"; [ "$WZ_MODE" != temp ] && [ -n "$d" ] || d="$(sslip_domain "$WZ_IP")"
   wz_header "Step 4 of 4 · Review"
   owner="@$WZ_USER:$d"
-  if [ "$WZ_MODE" = rerun ]; then pass="unchanged"; owner="${WZ_USER:+@$WZ_USER:$d} (kept as it is)"
+  if [ "${WZ_KEEP_OWNER:-0}" = 1 ]; then pass="unchanged"; owner="${WZ_USER:+@$WZ_USER:$d} (kept as it is)"
   elif [ -n "$WZ_PASS" ]; then pass="the one you chose"
   else pass="made for you, shown at the end"; fi
   if [ "$WZ_DEMO" = true ]; then pay="demo (pretend, no real money)"; else pay="off (turn on later)"; fi
@@ -571,19 +598,23 @@ wz_screen_done() {
   printf '    %-18s %s\n' "Operator Console" "https://matrix.$d/_mm/dashboard/" >&4
   printf '    %-18s %s\n' "Creator Studio" "https://matrix.$d/_mm/studio/" >&4
   printf '    %-18s %s%s%s\n' "Sign in as" "$WZ_B" "@${user:-admin}:$d" "$WZ_N" >&4
-  if [ "$WZ_MODE" = rerun ]; then
+  if [ "${WZ_KEEP_OWNER:-0}" = 1 ]; then
     printf '    %-18s %s\n' "Password" "unchanged" >&4
   elif [ -n "$WZ_PASS" ]; then
     printf '    %-18s %s\n' "Password" "the one you chose" >&4
   elif [ -n "$pass" ] && [ "$pass" != "(the password you chose)" ]; then
     printf '    %-18s %s%s%s  %s(also in %s)%s\n' "Password" "$WZ_B" "$pass" "$WZ_N" "$WZ_D" "$MM_ROOT/admin.credentials" "$WZ_N" >&4
   fi
-  printf '    %-18s %s\n' "In Matrix apps" "homeserver https://matrix.$d" >&4
+  if [ "$temp" = true ]; then
+    printf '    %-18s %s\n' "Matrix apps" "need your own domain (they refuse a self-signed certificate)" >&4
+  else
+    printf '    %-18s %s\n' "In Matrix apps" "homeserver https://matrix.$d" >&4
+  fi
   printf '    %-18s %s\n' "Calls" "https://call.$d" >&4
   wz_say ""
   if [ "$temp" = true ]; then
-    wz_note "Temporary address: browsers warn about its self-signed certificate,"
-    wz_note "and it cannot talk to other Matrix servers."
+    wz_note "Temporary address: browsers warn about its self-signed certificate (accept it"
+    wz_note "to go on). Matrix apps and other Matrix servers will not connect to it."
   fi
   if [ "$WZ_DEMO" = true ]; then wz_note "Demo payments: pretend money only. Never use it for a real audience."; fi
   wz_say ""
@@ -619,8 +650,11 @@ run_wizard() {
   trap 'stty echo <&3 2>/dev/null || true; printf "\n" >&4; wz_note "Setup cancelled. Nothing was installed."; exit 130' INT TERM
   wz_need_root
   WZ_MODE=""; WZ_DOMAIN=""; WZ_EMAIL="$EMAIL"; WZ_USER="$ADMIN_USER"; WZ_PASS="$ADMIN_PASS"; WZ_DEMO="$DEMO"
+  WZ_KEEP_OWNER=0
   wz_screen_welcome
-  if ! wz_existing_install; then
+  if wz_existing_install; then
+    if [ "$WZ_KEEP_OWNER" != 1 ]; then wz_pause; wz_screen_owner; fi
+  else
     wz_pause
     wz_screen_address
     wz_screen_owner

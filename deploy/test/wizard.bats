@@ -77,6 +77,8 @@ answers() { printf '%s\n' "$@" > "$T/in"; export WZ_IN="$T/in"; }
 }
 
 @test "install.sh --non-interactive with no domain never starts the wizard" {
+  # As root it would get past the root check into preflight (apt, a Docker install).
+  [ "$(id -u)" -ne 0 ] || skip "runs the real install.sh; not as root"
   WZ_IN=/dev/null WZ_OUT=/dev/null run bash "$DEPLOY_ROOT/install.sh" --non-interactive
   [ "$status" -ne 0 ]
   [[ "$output" == *"run as root"* ]] || false
@@ -145,12 +147,25 @@ answers() { printf '%s\n' "$@" > "$T/in"; export WZ_IN="$T/in"; }
 }
 
 @test "wz_install_args: a re-run keeps the owner account (no owner flags)" {
-  WZ_MODE=rerun; WZ_DOMAIN=example.com; WZ_EMAIL=ops@example.com; WZ_USER=bob; WZ_DEMO=false
+  WZ_MODE=rerun; WZ_DOMAIN=example.com; WZ_EMAIL=ops@example.com; WZ_USER=bob; WZ_DEMO=false; WZ_KEEP_OWNER=1
   wz_install_args
   [ "${WZ_ARGS[*]}" = "--domain example.com --email ops@example.com --non-interactive" ]
   WZ_MODE=rerun; WZ_DOMAIN=""; WZ_EMAIL=""
   wz_install_args
   [ "${WZ_ARGS[*]}" = "--no-domain --non-interactive" ]
+}
+
+@test "wz_install_args: finishing an unfinished install passes the owner again" {
+  WZ_MODE=rerun; WZ_DOMAIN=""; WZ_EMAIL=""; WZ_USER=carol; WZ_DEMO=false; WZ_KEEP_OWNER=0
+  wz_install_args
+  [ "${WZ_ARGS[*]}" = "--no-domain --admin-user carol --non-interactive" ]
+}
+
+@test "wz_install_args: --build and --support-email given to install.sh are passed on" {
+  WZ_MODE=temp; WZ_DOMAIN=""; WZ_EMAIL=""; WZ_USER=alice; WZ_DEMO=false
+  BUILD_NATIVE=true MM_SUPPORT_EMAIL=help@example.com
+  wz_install_args
+  [ "${WZ_ARGS[*]}" = "--no-domain --admin-user alice --build --support-email help@example.com --non-interactive" ]
 }
 
 @test "wz_progress reads the newest step, and done" {
@@ -330,4 +345,45 @@ answers() { printf '%s\n' "$@" > "$T/in"; export WZ_IN="$T/in"; }
   [ "$status" -eq 1 ]
   [ ! -e "$MM_ROOT/args" ]
   [[ "$(cat "$WZ_OUT")" == *"cannot continue on this server"* ]] || false
+}
+
+# A first run that failed part-way (say, at the download) leaves .env but no
+# admin.credentials. The retry used to drop the owner flags as for a finished install, so
+# it created "admin" with a generated password while the end card said "unchanged".
+@test "finishing an unfinished install asks for the owner again, name filled in from the log" {
+  stub_host
+  printf 'MM_DOMAIN=203-0-113-5.sslip.io\nMM_TEMP_MODE=true\nMM_DEMO_MODE=false\n' > "$MM_ROOT/.env"
+  printf '\n==== 2026-12-16T09:00:00Z guided setup: install.sh --no-domain --admin-user carol --non-interactive\n[mm] ERROR: pull failed\n' > "$MM_ROOT/install.log"
+  #       same settings  continue  user(=carol)  password     repeat       install
+  answers y              ""        ""            pass-word-9  pass-word-9  y
+  run run_wizard
+  [ "$status" -eq 0 ]
+  [ "$(cat "$MM_ROOT/args" | tr '\n' ' ')" = "--no-domain --admin-user carol --non-interactive " ]
+  [ "$(cat "$MM_ROOT/pass_env")" = pass-word-9 ]
+  screen="$(cat "$WZ_OUT")"
+  [[ "$screen" == *"An unfinished setup for"* ]] || false
+  [[ "$screen" == *"use the same username and password"* ]] || false
+  [[ "$screen" == *"@carol:203-0-113-5.sslip.io"* ]] || false
+  [[ "$screen" != *"unchanged"* ]] || false
+}
+
+@test "a try-it install does not send people to Matrix apps it cannot serve" {
+  stub_host
+  answers "" "" alice "" 1 y
+  run run_wizard
+  [ "$status" -eq 0 ]
+  screen="$(cat "$WZ_OUT")"
+  [[ "$screen" == *"refuse a self-signed certificate"* ]] || false
+  [[ "$screen" != *"In Matrix apps"* ]] || false
+}
+
+@test "a try-it install whose IP has changed is not re-installed under another name" {
+  stub_host   # WZ_IP=203.0.113.5
+  printf 'MM_DOMAIN=10-0-0-40.sslip.io\nMM_TEMP_MODE=true\n' > "$MM_ROOT/.env"
+  printf 'owner_user=bob\nowner_pass=x\n' > "$MM_ROOT/admin.credentials"
+  answers y y
+  run run_wizard
+  [ "$status" -eq 1 ]
+  [ ! -e "$MM_ROOT/args" ]
+  [[ "$(cat "$WZ_OUT")" == *"MM_PUBLIC_IP"* ]] || false
 }

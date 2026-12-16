@@ -387,3 +387,25 @@ answers() { printf '%s\n' "$@" > "$T/in"; export WZ_IN="$T/in"; }
   [ ! -e "$MM_ROOT/args" ]
   [[ "$(cat "$WZ_OUT")" == *"MM_PUBLIC_IP"* ]] || false
 }
+
+# `curl … | sudo bash` on Ubuntu 22.04+/Debian 12 (sudo use_pty): the installer runs in a
+# background process group of sudo's pty, and reading /dev/tty fails with EIO. Seen on a
+# real Ubuntu 24.04 box; the wizard must say what to run instead, not die on a read error.
+@test "wz_stat_foreground tells a background process group from the foreground one" {
+  # pid (comm) state ppid pgrp session tty_nr tpgid ...
+  wz_stat_foreground "2732 (bash) S 2731 2732 2731 34817 2732 4194304 0"       # foreground
+  ! wz_stat_foreground "2732 (bash) S 2731 2732 2731 34817 2731 4194304 0"     # background (sudo use_pty)
+  wz_stat_foreground "2732 (bash) S 1 2732 2732 0 -1 4194304 0"                # no terminal
+  wz_stat_foreground "2732 (my (odd) name) S 2731 2732 2731 34817 2732 0 0"    # ")" in the name
+}
+
+@test "a background process group gets the sudo bash -c command, not a read error" {
+  stub_host
+  wizard_tty_foreground() { return 1; }
+  answers ""
+  MM_DEPLOY_REF=v0.12.0 run run_wizard
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'sudo MM_DEPLOY_REF=v0.12.0 bash -c "$(curl -fsSL '* ]] || false
+  [[ "$output" == *"nothing was installed"* ]] || false
+  [ ! -e "$MM_ROOT/args" ]
+}

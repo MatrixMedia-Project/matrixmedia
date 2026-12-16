@@ -105,8 +105,10 @@ dig +short A matrix.<domain>     # must print <server-ip>
 **Guided (easiest):** run the installer with no options and answer its questions.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/MatrixMedia-Project/matrixmedia/main/deploy/install.sh | sudo bash
+sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/MatrixMedia-Project/matrixmedia/main/deploy/install.sh)"
 ```
+
+Use this form, not `curl … | sudo bash`: on Ubuntu 22.04 and later and Debian 12, sudo runs a piped command where it cannot read your answers (the installer then tells you this command).
 
 It checks the server first (processor, memory, disk, free ports, public IP, Docker), then asks:
 

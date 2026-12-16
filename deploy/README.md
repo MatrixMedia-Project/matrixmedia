@@ -11,7 +11,7 @@ suite — behind its own Traefik with automatic Let's Encrypt TLS.
 **Guided (asks a few questions):**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/MatrixMedia-Project/matrixmedia/main/deploy/install.sh | sudo bash
+sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/MatrixMedia-Project/matrixmedia/main/deploy/install.sh)"
 ```
 
 With no `--domain`/`--no-domain`/`--vendor-subdomain` and a terminal to ask in, the
@@ -20,7 +20,11 @@ installer runs a guided setup (`lib/wizard.sh`): it checks the server, asks for 
 review, then runs itself with the answers as the flags below and draws the steps as a
 checklist. `--wizard` forces it. `--non-interactive`, any mode flag, or no terminal at all
 (cloud-init, CI, `ssh host cmd` without `-t`) keeps the flags-only path. The questions are
-read from `/dev/tty`, so they work through `curl | sudo bash`.
+read from `/dev/tty`. Piped into sudo (`curl … | sudo bash`) they cannot be: sudo's
+`use_pty` (the default on Ubuntu 22.04+ and Debian 12) runs a command whose stdin is not a
+terminal in a background process group of its own pty, where reading the terminal fails
+(EIO). The wizard detects that (`/proc/$$/stat`: pgrp ≠ tpgid) and prints the
+`sudo bash -c "$(curl …)"` form above instead. `curl … | bash` as root works either way.
 
 **Instant (nothing needed, throwaway):**
 

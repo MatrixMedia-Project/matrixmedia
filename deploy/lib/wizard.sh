@@ -22,6 +22,26 @@ WZ_OUT="${WZ_OUT:-/dev/tty}"
 # would not notice, because the device node is always there.
 wizard_tty_ok() { { : <"$WZ_IN" >"$WZ_OUT"; } 2>/dev/null; }
 
+# wz_stat_foreground STAT -- 0 when the process whose /proc/<pid>/stat line is STAT is in
+# its terminal's foreground process group (or has no terminal at all). Fields after the
+# ")" that closes the command name: state ppid pgrp session tty_nr tpgid ...
+wz_stat_foreground() {
+  local rest="${1##*) }"
+  # shellcheck disable=SC2086
+  set -- $rest
+  [ "${6:--1}" = -1 ] || [ "$6" = "$3" ]
+}
+
+# wizard_tty_foreground -- 0 unless this shell sits in a background process group of its
+# terminal, where every read of /dev/tty fails with EIO. That is `curl … | sudo bash` on
+# Ubuntu 22.04+/Debian 12: their sudoers set use_pty, and sudo then runs a command whose
+# stdin is not a terminal in the background of its own pty. No /proc: assume foreground.
+wizard_tty_foreground() {
+  local st
+  st="$(cat "/proc/$$/stat" 2>/dev/null)" || return 0
+  wz_stat_foreground "$st"
+}
+
 # wizard_wanted NONINT_FLAG MODE_FLAGS NODOMAIN -- 0 when install.sh should start the
 # guided setup: no --non-interactive, no --domain/--vendor-subdomain (MODE_FLAGS is their
 # values run together), no --no-domain, and a terminal to ask in.
@@ -208,7 +228,7 @@ wz_pause() { local __wz_p; printf '\n  %sPress Enter to continue, or Ctrl-C to q
 wz_need_root() {
   [ "$(id -u)" -eq 0 ] && return 0
   wz_err "Setup must run as root. Run it again with sudo:"
-  wz_say "      curl -fsSL https://raw.githubusercontent.com/MatrixMedia-Project/matrixmedia/main/deploy/install.sh | sudo bash"
+  wz_say "      sudo bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/MatrixMedia-Project/matrixmedia/main/deploy/install.sh)\""
   exit 1
 }
 
@@ -650,6 +670,16 @@ wz_screen_failed() {
 # run_wizard -- the guided setup, start to end. Returns install.sh's exit code.
 run_wizard() {
   wizard_tty_ok || die "the guided setup needs a terminal. Without one, pass the flags instead: install.sh --domain example.com --email you@example.com (or --no-domain), see --help"
+  if ! wizard_tty_foreground; then
+    printf '%s\n' "" \
+      "[mm] The guided setup cannot read your answers here: piped into sudo, the installer" \
+      "     runs in the background of sudo's own terminal (sudo's use_pty), which cannot" \
+      "     be read. Run it like this instead (nothing was installed):" "" \
+      "     sudo ${MM_DEPLOY_REF:+MM_DEPLOY_REF=$MM_DEPLOY_REF }bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/MatrixMedia-Project/matrixmedia/main/deploy/install.sh)\"" "" \
+      "     or give the answers as flags: … | sudo bash -s -- --no-domain --non-interactive" \
+      "     (or --domain example.com --email you@example.com); see --help." "" >&2
+    exit 1
+  fi
   wz_ui_init
   trap 'stty echo <&3 2>/dev/null || true; printf "\n" >&4; wz_note "Setup cancelled. Nothing was installed."; exit 130' INT TERM
   wz_need_root

@@ -69,6 +69,13 @@ wz_valid_localpart() {
   [[ "$1" =~ ^[a-z0-9._=/-]+$ ]] && [ "$1" != "${MM_SERVICE_USER:-mm-core}" ]
 }
 
+# wz_valid_email E -- the check install.sh applies to the front page's contact address
+# (landing_valid_email, lib/landing.sh) when that lib is loaded, else a plain one.
+wz_valid_email() {
+  if declare -F landing_valid_email >/dev/null; then landing_valid_email "$1"; return; fi
+  [[ "$1" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]
+}
+
 # wz_resolve HOST -- the first IPv4 address HOST resolves to (empty when none). getent, not
 # dig: dnsutils is installed by preflight, which has not run yet.
 wz_resolve() { getent ahostsv4 "$1" 2>/dev/null | awk 'NR==1{print $1}' || true; }
@@ -415,7 +422,7 @@ wz_screen_address() {
     wz_say "  shown as the contact address on your server's front page."
     while :; do
       wz_ask d "Email" "$WZ_EMAIL"
-      if landing_valid_email "$d"; then WZ_EMAIL="$d"; return 0; fi
+      if wz_valid_email "$d"; then WZ_EMAIL="$d"; return 0; fi
       wz_err "\"$d\" is not an email address."
     done
   done

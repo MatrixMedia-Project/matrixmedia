@@ -569,7 +569,9 @@ wz_run_install() {
   wz_say "  Setting up ${WZ_B}$d${WZ_N}. Full log: $WZ_LOG"
   wz_say ""
   WZ_T0=(); WZ_T_END=(); WZ_TICK=0; WZ_DRAWN=0; WZ_IMAGES=""; WZ_IMG_COUNT=""
-  MM_PROGRESS_FILE="$WZ_PROGRESS" MM_ADMIN_PASS="$WZ_PASS" \
+  # MM_ROOT explicitly: install.sh defaults it without exporting, and the wizard reads the
+  # result (.env, admin.credentials) from the same folder the child wrote it to.
+  MM_ROOT="$MM_ROOT" MM_PROGRESS_FILE="$WZ_PROGRESS" MM_ADMIN_PASS="$WZ_PASS" \
     bash "${WZ_INSTALL_SCRIPT:-$HERE/install.sh}" "${WZ_ARGS[@]}" </dev/null >>"$WZ_LOG" 2>&1 &
   pid=$!
   # shellcheck disable=SC2064

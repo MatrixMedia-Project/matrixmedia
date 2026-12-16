@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-16
+
+### Security
+- **Clients no longer carry a fixed TURN server.** The web SDK's
+  `SwitchViewer`, the Flutter SDK and `tools/viewer-load` put one operator's
+  TURN host, with a static credential, into every mm-switch connection, so the
+  publishers and viewers of every self-hosted deployment relayed through that
+  one server. They now get TURN from the deployment they talk to: the web
+  `StreamViewer` / `SwitchViewer` take a `turnCredentials` provider
+  (`() => client.getTurnCredentials(streamId)`), the Flutter SDK's `MMStream`
+  fetches `GET /turn-credentials` before every peer connection, and
+  `viewer-load` takes `-turn` / `-turn-user` with the credential from
+  `MM_LOAD_TURN_CREDENTIAL`. With no TURN offered (signed out, or
+  `MM_TURN_SHARED_SECRET` / `MM_TURN_DYNAMIC_USERDB` not set) connections use
+  STUN only. The compose template's `MM_TURN_URLS` now lists the TCP TURN URL
+  too, for networks that drop UDP.
+
 ## [0.12.0] - 2026-12-16
 
 ### Added
@@ -1732,7 +1749,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - AGPL-3.0 + Commercial dual license
 - Security audit passed (see docs/security-audit.md)
 
-[Unreleased]: https://github.com/MatrixMedia-Project/matrixmedia/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/MatrixMedia-Project/matrixmedia/compare/v0.12.1...HEAD
+[0.12.1]: https://github.com/MatrixMedia-Project/matrixmedia/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/MatrixMedia-Project/matrixmedia/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/MatrixMedia-Project/matrixmedia/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/MatrixMedia-Project/matrixmedia/releases/tag/v0.10.0

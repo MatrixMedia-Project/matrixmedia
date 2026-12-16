@@ -701,3 +701,17 @@ _mk_keyed_backup() {   # _mk_keyed_backup TS -- config tarball with .env + signi
   [ "$(file_mode "$k")" = 640 ]
   [ ! -e "$k.new" ]
 }
+
+# A fresh install has no backup yet. Under the libs' `set -euo pipefail` the failing ls
+# made every caller's `cfg="$(latest_backup config)"` exit 2 with no message, so
+# `mmctl check` printed nothing at all right after install.
+@test "latest_backup with no backup yet is an empty answer, not a failure (pipefail)" {
+  run bash -c "set -euo pipefail; $(declare -f latest_backup); MM_ROOT='$MM_ROOT'; cfg=\"\$(latest_backup config)\"; echo \"got[\$cfg]\""
+  [ "$status" -eq 0 ]
+  [ "$output" = "got[]" ]
+}
+@test "latest_backup picks the newest backup" {
+  : > "$MM_ROOT/backups/config-20260101T000000Z.tar.gz"; sleep 1
+  : > "$MM_ROOT/backups/config-20260102T000000Z.tar.gz"
+  [ "$(latest_backup config)" = "$MM_ROOT/backups/config-20260102T000000Z.tar.gz" ]
+}

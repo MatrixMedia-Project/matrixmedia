@@ -100,7 +100,10 @@ fleet_runner_guard() {
 # shellcheck disable=SC2012
 latest_backup() {
   local kind="$1"
-  ls -1t "$MM_ROOT/backups/${kind}-"*.gz 2>/dev/null | head -1
+  # No backup yet is an empty answer, not a failure: under pipefail the failing ls made
+  # `cfg="$(latest_backup config)"` end mmctl check (and restore, and uninstall --purge)
+  # with exit 2 and no message, before the "no backup" warning each caller prints.
+  ls -1t "$MM_ROOT/backups/${kind}-"*.gz 2>/dev/null | head -1 || true
 }
 
 # backup_is_fresh PATH MAX_AGE_SECS -- 0 if PATH exists and is newer than MAX_AGE_SECS.

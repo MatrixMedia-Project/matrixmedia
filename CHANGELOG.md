@@ -311,7 +311,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     out, below zero, before and at the end of the minus allowance, and when a
     top-up lifts the limits.
   - Below zero a streamer cannot start a stream (402 `MM_BALANCE_TOO_LOW`; OBS
-    over WHIP sees a generic failure). A live stream carries on.
+    over WHIP sees a generic failure), logged as one `info` line and counted
+    in `mm_go_live_refusals_total{reason="balance"}`. A live stream carries
+    on.
   - At the end of the minus allowance (`fleet.credit_minus_allowance_minor`,
     default 0) relay delivery stops for that stream and its viewers continue
     from the core; the stream and its recording are untouched, and relays come
@@ -444,8 +446,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `GET /_mm/client/v1/rooms/{room_id}/badges?user_ids=` (up to 100 ids)
   returns each user's role in the room (creator at power level 100, moderator
   at 50) and their tier badge from an active subscription to the room's
-  creator; the tier badge goes when the paid period ends. Who may ask, and
-  about whom, is limited (see Security). `GET|PUT /me/badge-prefs` lets a
+  creator; the tier badge goes when the paid period ends. The route answers
+  only callers who have joined the room (the same Synapse admin
+  `joined_rooms` lookup, failing closed, that gates the room's stream and
+  recording listings), and only about users who have joined it; everyone else
+  gets the same response shape with empty `roles` and null tier fields, so
+  badges need `MM_SYNAPSE_ADMIN_TOKEN`. Answers are cached for 30 s (at most
+  2048 entries), so a new subscription or badge shows within 30 s.
+  `GET|PUT /me/badge-prefs` lets a
   user hide their own tier badge, at once. Tier `badge_url` is now saved and
   returned by the tier create, update and list routes (the API dropped it
   before), an empty `badge_url` means no badge, and the dashboard's My Tiers
@@ -464,12 +472,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Subscription lifecycle: failed payments, refunds, resume, tier changes,
   receipts and a daily Stripe check (V076, V077).**
   - Webhooks: `invoice.payment_failed` makes a subscription `past_due`, which
-    keeps access for 3 days past the period end; `invoice.paid` revives it and
-    records the hosted invoice as its receipt; `customer.subscription.updated`
+    keeps access for 3 days counted from the failure (V082, below);
+    `invoice.paid` revives it and records the hosted invoice as its receipt,
+    from the subscription's latest invoice only; `customer.subscription.updated`
     syncs status, period, a pending cancellation and a tier change (matched by
-    `stripe_price_id`); `charge.refunded` and `charge.dispute.created` cancel
-    it and drop the access caches in the same request. Entitlements and the
-    tier gate now apply one rule.
+    `stripe_price_id`). A full refund (`charge.refunded`) or a dispute
+    (`charge.dispute.created`) revokes access at once, drops the access caches
+    in the same request and cancels the Stripe subscription so it stops
+    renewing; a partial refund changes nothing. Entitlements and the tier gate
+    now apply one rule.
   - `POST /subscriptions/{id}/resume` clears a pending cancellation, or, for
     an ended subscription, starts a new one on the same tier and returns a
     `checkout_url` (purchases are web checkout only).
@@ -481,7 +492,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     incomplete; up to 500) with Stripe: status, period end and price.
     Operators see the runs and start one with
     `GET|POST /_mm/admin/v1/subscription-reconcile` or on the dashboard's
-    Subscriptions page; without Stripe a run records why it skipped.
+    Subscriptions page; without Stripe a run records why it skipped. It also
+    checks `cancelled` subscriptions from the last 35 days and reports those
+    Stripe still bills; it stays report-only.
   - The README no longer labels monetization beta, and
     `docs/legal/creator-terms.md` and `docs/legal/subscriber-terms.md` are
     added as drafts pending legal review.
@@ -515,7 +528,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     writes one line per step and `done <domain>` at the end. A finished
     install writes `$MM_ROOT/install-result.json` (0600: URLs, owner ID,
     credentials-file path, no secrets).
-- **Search on every server, with browse, unlist and privacy gates.** New
+- **Search on every server, with browse, unlist and privacy gates.**
   `GET /_mm/client/v1/discover/search` works with payments off. It is for
   signed-in users, limited per user by `server.search_rate_limit_per_minute`
   (`MM_SEARCH_RATE_LIMIT_PER_MINUTE`, default 60, live; 429 over it). Results
@@ -528,7 +541,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Only listed public channels are catalogued: in the room directory, public
     join rule, not encrypted, MatrixMedia on. Search, trending, related and
     the catalogue export to peers hide suspended hosts, unlisted or E2EE
-    streams, and hidden or not-ready recordings. Feed events create no
+    streams, and hidden or not-ready recordings. The channel sync reads each
+    room's encryption as the bot and, where the bot is not a member and
+    `MM_SYNAPSE_ADMIN_TOKEN` is set, from the Synapse admin Room Details API;
+    a room neither can read stays out. Feed events create no
     catalogue rows; remote content arrives only through catalogue sync.
   - Unlist switch: `POST /streams` and `PATCH /streams/{id}` take
     `discoverable` (default true), and stream responses return it. A room
@@ -550,10 +566,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     the same rules as search. When a stream's rating is forced, a `PATCH` that
     resends it is accepted and one that changes it is refused (401
     `MM_FORBIDDEN`) before anything is written.
-- **Edit a live stream's title, category, tags and language; viewers see it
-  at once.** The host or a room manager (power level 50 or more) edits with
-  `PATCH /_mm/client/v1/streams/{id}`: at most 10 edits per stream per minute
-  (429 `MM_RATE_LIMITED`; refused callers and empty edits don't count), a
+- **Live stream edits reach viewers at once.** Edits through
+  `PATCH /_mm/client/v1/streams/{id}` (V069, above): at most 10 per stream per
+  minute (429 `MM_RATE_LIMITED`; refused callers and empty edits don't count), a
   trimmed title of 1–140 characters, `null` clears `category_id` or
   `language`, `[]` clears tags, and an absent field stays as it is. On go-live
   and edit, tags lose their leading `#`s (`##Music` → `music`, `#C#` → `c#`);
@@ -626,8 +641,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   host of `server.public_url`, any port) only an uploaded badge image's URL is
   accepted, with no query or fragment: the apps load a badge from any path on
   that host, Synapse's media included. Rows written before are not re-checked.
-- The chat badge cache TTL drops from 60 s to 30 s, so a new subscription or
-  badge shows within 30 s, and the cache holds at most 2048 entries.
 - **The platform fee now defaults to 0: creators keep everything.**
   `monetization.platform_fee_pct` (`MM_MONETIZATION_PLATFORM_FEE_PCT`, Helm
   `platformFeePct`) stays available for operators who want to charge a fee
@@ -670,14 +683,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of its user id. `mm_matrix::client::PowerLevelsContent` gains `events`.
 
 ### Fixed
-- **A public channel the bot has not joined is now searchable.** The channel
-  sync read each listed room's encryption as the bot, and Synapse answers that
-  read with 403 in a room the bot is not in, so such a channel was left out of
-  the catalogue (and logged a warning every minute). The bot's read still
-  decides whenever it answers; when it fails and `MM_SYNAPSE_ADMIN_TOKEN` is
-  set, the sync reads `encryption` from the Synapse admin Room Details API
-  (`GET /_synapse/admin/v1/rooms/{room_id}`), which answers without
-  membership. A room neither can read still stays out.
 - The admin dashboard's Creators page showed a 10% fee as "0.1%"; it now
   shows the stored fraction as a percent.
 - The legacy event schemas now describe what the server sends: `source` on an
@@ -718,18 +723,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   said. The template now passes both, defaulting to the core's own `false` and
   `observe`. An installed `docker-compose.yml` gets them when it is refreshed
   from the template (re-run `install.sh`); `mmctl upgrade` warns until then.
-- **A go-live refused for balance leaves a trace.** A 402
-  `MM_BALANCE_TOO_LOW` at stream start wrote no log line. mm-core now logs one
-  `info` line and counts `mm_go_live_refusals_total{reason="balance"}`.
 - **The web viewer plays live streams on switch-native deployments.** Hosts
   publish only to mm-switch, but the viewer subscribed only through LiveKit,
   so every watch and embed page showed "No active stream". The new
   `SwitchViewer` in `@matrixmedia/client` connects to mm-switch with the
   join's switch credentials (audio then video, receive-only, the `mm-control`
   channel opened before the offer) and falls back to LiveKit once; E2EE
-  streams stay on LiveKit. Its ICE list is fixed in the SDK and points at
-  `steegler.com`'s TURN server (UDP, then TCP), not the deployment's own.
-  Also fixed:
+  streams stay on LiveKit. Also fixed:
   - `@matrixmedia/client` called the default `fetch` unbound, so every join
     failed in strict browsers ("Illegal invocation");
   - the viewer read the stream's snake_case JSON as camelCase, so every live
@@ -777,9 +777,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   connection and publishes the same stream again with the tracks it already
   has (no new permission prompt), at most 3 times, then sets
   `MMStream.publisherFailed` for the host UI. The ICE list gains a TCP TURN
-  entry after the UDP one, for networks that drop all UDP to the media host;
-  like the web viewer's, it is fixed in the SDK and points at `steegler.com`'s
-  TURN server. Concurrent joins of one stream are merged, a repeated switch
+  entry after the UDP one, for networks that drop all UDP to the media host.
+  Concurrent joins of one stream are merged, a repeated switch
   connect is a no-op, and each join makes one pre-roll decision.
 - **mm-switch limits resends, so a lossy link no longer multiplies traffic.**
   mm-switch answered every resend request (NACK) in full, each time it was
@@ -793,7 +792,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `mm_switch_egress_bytes_total`. In a local test with pion viewers, a viewer
   losing 50% drew 9.6× the stream before and 1.2× after; browser and phone
   viewers were not tested.
-- **Subscribing again, Stripe webhooks, refunds and receipts.**
+- **Subscribing again, Stripe webhooks and donation events.**
   - A repeat `POST /_mm/client/v1/subscriptions` answered 500. A live
     (`active`, `past_due`) subscription now answers 409
     `MM_ALREADY_SUBSCRIBED` (new error code) before any checkout is created;
@@ -808,16 +807,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `invoice.payment_failed` re-read the subscription from Stripe, so a late
     event cannot roll a row back. At most a quarter of the database pool
     (1–4) processes webhooks at once.
-  - A full refund or a dispute revokes access at once and cancels the Stripe
-    subscription, so it stops renewing. A partial refund changes nothing.
-  - A receipt is recorded only from the subscription's latest invoice, so a
-    late older `invoice.paid` cannot replace a newer one.
   - A donation's side effects (metrics, overlay alert, Matrix event) run in a
     task of their own, outside the webhook's 30 s limit, so a slow homeserver
     no longer loses the donation event; a replayed checkout does not repeat
     them.
-  - The subscription reconcile also checks `cancelled` subscriptions from the
-    last 35 days and reports those Stripe still bills; it stays report-only.
 - **Viewers of a stopped relay move instead of hearing the stream ended
   (relays are experimental).** When relay delivery stops for a stream that is
   still live, mm-core removes the source from each relay with
@@ -883,16 +876,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `/readyz` answers 503 then. `MM_ADMIN_TOKEN` is still in the container's
   environment. An installed `docker-compose.yml` keeps the old probe until it is
   refreshed from the template; `mmctl upgrade` warns until then.
-- **Chat badges no longer reveal subscriptions outside the room.**
-  `GET /_mm/client/v1/rooms/{room_id}/badges` ignored who was asking and
-  answered for any user id, so any signed-in account could read anyone's
-  subscription tier with a room's creator by naming that room, without being
-  in it. The route now answers only callers who have joined the room (the
-  same Synapse admin `joined_rooms` lookup, failing closed, that gates the
-  room's stream and recording listings), and only about users who have
-  joined it. Everyone else gets the same response shape with empty `roles`
-  and null tier fields. Badges therefore need `MM_SYNAPSE_ADMIN_TOKEN`:
-  without it every caller is treated as outside the room.
 - **Share-link access keys are kept out of mm-core's and mm-switch's logs.** A
   share-link viewer is named after the link's share grant id, which is the
   link's access key, and both services printed it in their logs: in viewer

@@ -19,7 +19,7 @@ Live audio, video, and screen sharing in any Matrix room -- with VoD recordings,
 **Streaming**
 - Live audio, video, and screen sharing via WebRTC (LiveKit SFU)
 - In-room widget for Element Web/Desktop, standalone web viewer for all other clients
-- Bot commands (`!mm live`, `!mm end`, `!mm status`) work in every Matrix client
+- No chat commands: run streams from the MatrixMedia app or Creator Studio
 - MatrixRTC compatible -- Element Call users see streams as joinable calls
 - Host reconnect -- resume an interrupted broadcast (app crash / network drop)
   instead of orphaning it; the room timeline shows one tile per broadcast by
@@ -41,9 +41,13 @@ Live audio, video, and screen sharing in any Matrix room -- with VoD recordings,
 - `.well-known` discovery and configurable trust lists
 - Works across Synapse, Dendrite, and compatible homeservers
 
-**Monetization** (beta)
-- Stripe Connect donations with live overlay (creators keep 90-100%)
-- Tiered subscriptions with content gating
+**Monetization**
+- Stripe Connect donations with live overlay (no platform fee by default; an operator may set one)
+- Tiered subscriptions with content gating: full lifecycle (failed-renewal
+  grace, proration, resume, refund/chargeback revocation), receipts and a
+  daily Stripe reconcile report. Purchases are web-checkout only, on every
+  platform. Terms: [creator](docs/legal/creator-terms.md) ·
+  [subscriber](docs/legal/subscriber-terms.md) (drafts, pending legal review)
 - Discovery feeds and trending
 
 **Platform**
@@ -54,7 +58,45 @@ Live audio, video, and screen sharing in any Matrix room -- with VoD recordings,
 
 ---
 
-## Quick Start
+## Try it in one command
+
+The whole stack (Synapse, Postgres, LiveKit, mm-core, mm-switch, dashboard, viewer, demo payments) in one container, built from the `development` branch:
+
+```bash
+docker run -d --name matrixmedia \
+  -p 8008:8008 -p 7881:7881 -p 7882:7882/udp -p 50100:50100/udp \
+  -e MM_PUBLIC_HOST=127.0.0.1 \
+  -v matrixmedia-data:/data \
+  ghcr.io/matrixmedia-project/matrixmedia-allinone:dev
+```
+
+When `docker ps` shows it `healthy`, run `docker exec matrixmedia mm-allinone credentials` for the admin login and open <http://127.0.0.1:8008/>. For trying only, not production. Phones on your network, settings and an AI-agent recipe: [Try MatrixMedia in one command](docs/try-it-docker.md).
+
+---
+
+## Install on your own server
+
+One command installs everything on a fresh Ubuntu/Debian server (x86-64, 4 GB RAM, public IPv4): Synapse, LiveKit, mm-core, mm-switch, the dashboard and viewer, Element Call, HTTPS and the `mmctl` tool for backups and upgrades.
+
+```bash
+# Guided setup: checks the server, asks a few questions, then installs and shows progress:
+sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/MatrixMedia-Project/matrixmedia/main/deploy/install.sh)"
+
+# Or with no questions. Try it (no domain needed; self-signed certificate, throwaway identity):
+curl -fsSL https://raw.githubusercontent.com/MatrixMedia-Project/matrixmedia/main/deploy/install.sh | sudo bash -s -- --no-domain --non-interactive
+
+# Your domain (point <domain>, matrix.<domain> and call.<domain> at the server first):
+curl -fsSL https://raw.githubusercontent.com/MatrixMedia-Project/matrixmedia/main/deploy/install.sh | sudo bash -s -- --domain <domain> --email you@example.com
+```
+
+- **Step by step, no AI needed:** [Install MatrixMedia on your own server](docs/install.md). It covers the requirements, firewall ports, DNS, how to read the installer before running it, signing in, backups, upgrades and troubleshooting.
+- **For AI agents:** [docs/install-agent.md](docs/install-agent.md) has the same install as exact commands, with expected output and a failure table.
+
+---
+
+## Develop locally
+
+For contributors working on the code, not for running a server. To run a server, use the installer above.
 
 ```bash
 # 1. Clone the repository
@@ -69,7 +111,8 @@ cd infra/docker && docker compose up -d
 # 4. Verify everything is healthy
 curl http://localhost:6167/_mm/admin/v1/health
 
-# 5. Open Element Web, invite @mmbot, and run: !mm live --title "First stream"
+# 5. Go live from the MatrixMedia app, or point an encoder (OBS, over WHIP) at the
+#    server with the stream key from Creator Studio.
 ```
 
 The health endpoint returns component status for the database, homeserver, and SFU. See the [Quickstart Guide](docs/quickstart.md) for detailed setup instructions including TURN configuration and widget registration.
@@ -130,8 +173,10 @@ Matrix Client  -->  MatrixMedia API (:6167)  -->  LiveKit SFU
 
 | Document | Description |
 |---|---|
-| [Implementation Description](IMPLEMENTATION.md) | Comprehensive technical overview of the entire system |
-| [Quickstart Guide](docs/quickstart.md) | Step-by-step deployment instructions |
+| [Install on Your Own Server](docs/install.md) | Step-by-step server install with the one-command installer |
+| [Install: for AI Agents](docs/install-agent.md) | The same install as exact, checkable steps for an AI agent |
+| [Try It in One Command](docs/try-it-docker.md) | The all-in-one trial container (development branch) |
+| [Development Setup](docs/quickstart.md) | Building and running mm-core from source |
 | [Operations Runbook](docs/operations-runbook.md) | Day-to-day operations, backup, restore |
 | [Security Audit](docs/security-audit.md) | Threat model, JWT security, E2EE design |
 | [Federation Architecture](docs/federation-architecture.md) | Cross-server streaming design |
@@ -140,8 +185,6 @@ Matrix Client  -->  MatrixMedia API (:6167)  -->  LiveKit SFU
 | [Upgrade Guide](docs/upgrade-guide.md) | Version migration instructions |
 | [Troubleshooting](docs/troubleshooting.md) | Common issues and solutions |
 | [Known Limitations](docs/known-limitations.md) | Documented constraints and workarounds |
-| [MSC Drafts](docs/msc-drafts/) | MatrixRTC audience mode, participant roles, CDN delivery |
-| [Current Status](docs/CURRENT_STATUS.md) | Project phase status and metrics |
 
 ---
 

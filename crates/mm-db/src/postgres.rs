@@ -4,13 +4,16 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use mm_core::error::MMError;
-use mm_core::types::{ParticipantId, ParticipantRole, RoomId, StreamId, StreamStatus, UserId};
+use mm_core::types::{
+    ParticipantId, ParticipantRole, PauseReason, RoomId, StreamId, StreamStatus, UserId,
+};
 
 use crate::Database;
 use crate::models::{
-    ContentCategory, ContentGate, CreatorFollow, CreatorProfile, Donation, DonationStatus,
-    Participant, Recording, RecordingStatus, Room, ServerConfigEntry, Stream, SubscriptionTier,
-    TrendingEntry, UserInteraction,
+    CaptionTrack, ContentCategory, ContentGate, CreatorBlock, CreatorFollow, CreatorProfile,
+    Donation, DonationStatus, FollowRoom, InteractionSummary, MockUser, Participant, Recording,
+    RecordingStatus, Room,
+    ServerConfigEntry, Stream, StreamSwitches, SubscriptionTier, TrendingEntry, UserInteraction,
 };
 use crate::models::{Subscription, SubscriptionStatus};
 
@@ -214,7 +217,7 @@ impl Database for PgDatabase {
     // Streams
     // -----------------------------------------------------------------------
 
-    async fn create_stream(
+    async fn create_stream_with_switches(
         &self,
         room_id: i64,
         host_user_id: &UserId,
@@ -222,13 +225,15 @@ impl Database for PgDatabase {
         media_type: &str,
         sfu_room_id: Option<&str>,
         min_tier_level: Option<i32>,
+        media_path: &str,
+        switches: StreamSwitches,
     ) -> Result<Stream, MMError> {
         let id = Uuid::new_v4().to_string();
 
         // Single round-trip with RETURNING.
         let row = sqlx::query(
-            "INSERT INTO mm_streams (id, room_id, host_user_id, media_type, title, status, participant_count, sfu_room_id, min_tier_level)
-             VALUES ($1, $2, $3, $4, $5, 'active', 0, $6, $7)
+            "INSERT INTO mm_streams (id, room_id, host_user_id, media_type, title, status, participant_count, sfu_room_id, min_tier_level, media_path, discoverable, allow_lightning_tips)
+             VALUES ($1, $2, $3, $4, $5, 'active', 0, $6, $7, $8, $9, $10)
              RETURNING *",
         )
         .bind(&id)
@@ -238,6 +243,9 @@ impl Database for PgDatabase {
         .bind(title)
         .bind(sfu_room_id)
         .bind(min_tier_level)
+        .bind(media_path)
+        .bind(switches.discoverable)
+        .bind(switches.allow_lightning_tips)
         .fetch_one(&self.pool)
         .await
         .map_err(db_err)?;
@@ -285,6 +293,126 @@ impl Database for PgDatabase {
             .await
             .map_err(db_err)?;
         Ok(())
+    }
+
+    async fn set_stream_current_state_event_id(
+        &self,
+        stream_id: &StreamId,
+        event_id: &str,
+    ) -> Result<(), MMError> {
+        sqlx::query("UPDATE mm_streams SET current_state_event_id = $1 WHERE id = $2")
+            .bind(event_id)
+            .bind(&stream_id.0)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn set_stream_current_ended_event_id(
+        &self,
+        stream_id: &StreamId,
+        event_id: &str,
+    ) -> Result<(), MMError> {
+        sqlx::query("UPDATE mm_streams SET current_ended_event_id = $1 WHERE id = $2")
+            .bind(event_id)
+            .bind(&stream_id.0)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn get_stream_current_event_ids(
+        &self,
+        stream_id: &StreamId,
+    ) -> Result<(Option<String>, Option<String>), MMError> {
+        let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT current_state_event_id, current_ended_event_id FROM mm_streams WHERE id = $1",
+        )
+        .bind(&stream_id.0)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row.unwrap_or((None, None)))
+    }
+
+    async fn get_room_marker(
+        &self,
+        matrix_room_id: &str,
+    ) -> Result<Option<(String, String)>, MMError> {
+        sqlx::query_as("SELECT event_id, content_hash FROM mm_room_marker WHERE matrix_room_id = $1")
+            .bind(matrix_room_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)
+    }
+
+    async fn set_room_marker(
+        &self,
+        matrix_room_id: &str,
+        event_id: &str,
+        content_hash: &str,
+    ) -> Result<(), MMError> {
+        sqlx::query(
+            "INSERT INTO mm_room_marker (matrix_room_id, event_id, content_hash, written_at) VALUES ($1, $2, $3, now()) \
+             ON CONFLICT (matrix_room_id) DO UPDATE SET event_id = EXCLUDED.event_id, \
+             content_hash = EXCLUDED.content_hash, written_at = now()",
+        )
+        .bind(matrix_room_id)
+        .bind(event_id)
+        .bind(content_hash)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn get_room_marker_pin(&self, matrix_room_id: &str) -> Result<Option<String>, MMError> {
+        let row: Option<(Option<String>,)> =
+            sqlx::query_as("SELECT pin_hash FROM mm_room_marker WHERE matrix_room_id = $1")
+                .bind(matrix_room_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_err)?;
+        Ok(row.and_then(|r| r.0))
+    }
+
+    async fn set_room_marker_pin(
+        &self,
+        matrix_room_id: &str,
+        pin_hash: &str,
+    ) -> Result<(), MMError> {
+        sqlx::query("UPDATE mm_room_marker SET pin_hash = $2 WHERE matrix_room_id = $1")
+            .bind(matrix_room_id)
+            .bind(pin_hash)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn record_event_namespace(&self, namespace: &str, profile: &str) -> Result<(), MMError> {
+        sqlx::query(
+            "INSERT INTO mm_event_namespace_history (namespace, profile) VALUES ($1, $2) \
+             ON CONFLICT (namespace) DO NOTHING",
+        )
+        .bind(namespace)
+        .bind(profile)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn list_event_namespaces(&self) -> Result<Vec<(String, String)>, MMError> {
+        sqlx::query_as(
+            "SELECT namespace, profile FROM mm_event_namespace_history \
+             ORDER BY first_written_at, namespace",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)
     }
 
     async fn bump_stream_marker_generation(
@@ -338,7 +466,8 @@ impl Database for PgDatabase {
         let status_text = status_str(status);
 
         if status == StreamStatus::Ended {
-            sqlx::query("UPDATE mm_streams SET status = $1, ended_at = now() WHERE id = $2")
+            sqlx::query("UPDATE mm_streams SET status = $1, ended_at = now(), \
+                 paused_since = NULL, pause_reason = NULL WHERE id = $2")
                 .bind(status_text)
                 .bind(&stream_id.0)
                 .execute(&self.pool)
@@ -353,6 +482,105 @@ impl Database for PgDatabase {
                 .map_err(db_err)?;
         }
 
+        Ok(())
+    }
+
+    async fn update_stream_metadata(
+        &self,
+        stream_id: &StreamId,
+        category_id: Option<uuid::Uuid>,
+        tags: Vec<String>,
+        language: Option<String>,
+        content_rating: Option<String>,
+        discoverable: Option<bool>,
+    ) -> Result<bool, MMError> {
+        // The switch's previous value comes from a locked read of the row in the same
+        // statement (`prev`), so "changed" is exact even when edits overlap.
+        if let Some(rating) = &content_rating {
+            let updated: Option<(bool, bool)> = sqlx::query_as(
+                "UPDATE mm_streams s
+                 SET category_id = $1, tags = $2, language = $3, content_rating = $4,
+                     discoverable = COALESCE($6, s.discoverable)
+                 FROM (SELECT id, discoverable FROM mm_streams WHERE id = $5 FOR UPDATE) prev
+                 WHERE s.id = prev.id AND s.rating_forced = FALSE
+                 RETURNING prev.discoverable, s.discoverable",
+            )
+            .bind(category_id)
+            .bind(&tags)
+            .bind(&language)
+            .bind(rating)
+            .bind(&stream_id.0)
+            .bind(discoverable)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?;
+            if let Some((before, after)) = updated {
+                return Ok(before != after);
+            }
+            // Either the stream is missing, or its rating is forced.
+            let exists: Option<(bool,)> =
+                sqlx::query_as("SELECT rating_forced FROM mm_streams WHERE id = $1")
+                    .bind(&stream_id.0)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(db_err)?;
+            return match exists {
+                Some((true,)) => Err(MMError::api(
+                    mm_core::error::ErrorCode::Forbidden,
+                    "content rating is forced by a moderator",
+                )),
+                Some((false,)) => Ok(false),
+                None => Err(MMError::api(
+                    mm_core::error::ErrorCode::NotFound,
+                    "stream not found",
+                )),
+            };
+        }
+        let updated: Option<(bool, bool)> = sqlx::query_as(
+            "UPDATE mm_streams s SET category_id = $1, tags = $2, language = $3,
+                 discoverable = COALESCE($5, s.discoverable)
+             FROM (SELECT id, discoverable FROM mm_streams WHERE id = $4 FOR UPDATE) prev
+             WHERE s.id = prev.id
+             RETURNING prev.discoverable, s.discoverable",
+        )
+        .bind(category_id)
+        .bind(&tags)
+        .bind(&language)
+        .bind(&stream_id.0)
+        .bind(discoverable)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(updated.is_some_and(|(before, after)| before != after))
+    }
+
+    async fn force_stream_rating(
+        &self,
+        stream_id: &StreamId,
+        content_rating: &str,
+    ) -> Result<(), MMError> {
+        sqlx::query(
+            "UPDATE mm_streams SET content_rating = $1, rating_forced = TRUE WHERE id = $2",
+        )
+        .bind(content_rating)
+        .bind(&stream_id.0)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn update_stream_title(
+        &self,
+        stream_id: &StreamId,
+        title: Option<&str>,
+    ) -> Result<(), MMError> {
+        sqlx::query("UPDATE mm_streams SET title = $1 WHERE id = $2")
+            .bind(title)
+            .bind(&stream_id.0)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
         Ok(())
     }
 
@@ -373,7 +601,8 @@ impl Database for PgDatabase {
 
     async fn end_stream_if_active(&self, stream_id: &StreamId) -> Result<bool, MMError> {
         let result = sqlx::query(
-            "UPDATE mm_streams SET status = 'ended', ended_at = now() \
+            "UPDATE mm_streams SET status = 'ended', ended_at = now(), \
+             paused_since = NULL, pause_reason = NULL \
              WHERE id = $1 AND status = 'active'",
         )
         .bind(&stream_id.0)
@@ -381,6 +610,60 @@ impl Database for PgDatabase {
         .await
         .map_err(db_err)?;
         Ok(result.rows_affected() > 0)
+    }
+
+    async fn mark_stream_paused(
+        &self,
+        stream_id: &StreamId,
+        reason: PauseReason,
+        since: DateTime<Utc>,
+    ) -> Result<bool, MMError> {
+        let result = sqlx::query(
+            "UPDATE mm_streams SET paused_since = $2, pause_reason = $3 \
+             WHERE id = $1 AND status = 'active' AND paused_since IS NULL",
+        )
+        .bind(&stream_id.0)
+        .bind(since)
+        .bind(reason.as_str())
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn clear_stream_pause(
+        &self,
+        stream_id: &StreamId,
+    ) -> Result<Option<DateTime<Utc>>, MMError> {
+        // The CTE locks the row and reads the old value; RETURNING of the UPDATE alone
+        // would only show the new (NULL) one.
+        let row: Option<(Option<DateTime<Utc>>,)> = sqlx::query_as(
+            "WITH old AS (SELECT id, paused_since FROM mm_streams \
+                           WHERE id = $1 AND paused_since IS NOT NULL FOR UPDATE) \
+             UPDATE mm_streams s SET paused_since = NULL, pause_reason = NULL \
+               FROM old WHERE s.id = old.id \
+             RETURNING old.paused_since",
+        )
+        .bind(&stream_id.0)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row.and_then(|(t,)| t))
+    }
+
+    async fn list_paused_streams(&self, limit: u32) -> Result<Vec<Stream>, MMError> {
+        let rows = sqlx::query(
+            "SELECT * FROM mm_streams WHERE status = 'active' AND paused_since IS NOT NULL \
+             ORDER BY paused_since ASC LIMIT $1",
+        )
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        rows.iter()
+            .map(|r| Stream::from_pg_row(r).map_err(db_err))
+            .collect()
     }
 
     async fn list_all_active_streams(&self, limit: u32) -> Result<Vec<Stream>, MMError> {
@@ -394,6 +677,36 @@ impl Database for PgDatabase {
 
         rows.iter()
             .map(|r| Stream::from_pg_row(r).map_err(db_err))
+            .collect()
+    }
+
+    async fn list_active_streams_visible_to(
+        &self,
+        user_id: &UserId,
+        joined_matrix_room_ids: &[String],
+        limit: u32,
+    ) -> Result<Vec<(Stream, String)>, MMError> {
+        let rows = sqlx::query(
+            "SELECT s.*, r.matrix_room_id FROM mm_streams s \
+             JOIN mm_rooms r ON r.id = s.room_id \
+             WHERE s.status = 'active' \
+               AND (s.host_user_id = $1 OR r.matrix_room_id = ANY($2)) \
+             ORDER BY (s.host_user_id = $1) DESC, s.started_at DESC \
+             LIMIT $3",
+        )
+        .bind(&user_id.0)
+        .bind(joined_matrix_room_ids)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        rows.iter()
+            .map(|r| {
+                let stream = Stream::from_pg_row(r).map_err(db_err)?;
+                let matrix_room_id: String = r.try_get("matrix_room_id").map_err(db_err)?;
+                Ok((stream, matrix_room_id))
+            })
             .collect()
     }
 
@@ -657,6 +970,38 @@ impl Database for PgDatabase {
             .collect()
     }
 
+    async fn get_ready_caption_tracks(
+        &self,
+        recording_ids: &[String],
+    ) -> Result<Vec<CaptionTrack>, MMError> {
+        if recording_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            "SELECT recording_id, lang, kind, status, storage_key, summary_text \
+             FROM mm_recording_captions \
+             WHERE recording_id = ANY($1) AND status = 'ready' AND storage_key IS NOT NULL",
+        )
+        .bind(recording_ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        rows.iter()
+            .map(|r| {
+                Ok(CaptionTrack {
+                    recording_id: r.try_get("recording_id")?,
+                    lang: r.try_get("lang")?,
+                    kind: r.try_get("kind")?,
+                    status: r.try_get("status")?,
+                    storage_key: r.try_get("storage_key")?,
+                    summary_text: r.try_get("summary_text")?,
+                })
+            })
+            .collect::<Result<Vec<_>, sqlx::Error>>()
+            .map_err(db_err)
+    }
+
     async fn update_recording_status(
         &self,
         recording_id: &str,
@@ -762,6 +1107,7 @@ impl Database for PgDatabase {
         room_id: i64,
         limit: u32,
         before_id: Option<&str>,
+        hosted_by: Option<&str>,
     ) -> Result<Vec<Recording>, MMError> {
         let rows = match before_id {
             Some(before) => sqlx::query(
@@ -770,23 +1116,27 @@ impl Database for PgDatabase {
                      AND status = 'ready'
                      AND hidden = false
                      AND created_at < (SELECT created_at FROM mm_recordings WHERE id = $2)
+                     AND ($4 IS NULL OR host_user_id = $4)
                    ORDER BY created_at DESC
                    LIMIT $3",
             )
             .bind(room_id)
             .bind(before)
             .bind(limit as i64)
+            .bind(hosted_by)
             .fetch_all(&self.pool)
             .await
             .map_err(db_err)?,
             None => sqlx::query(
                 "SELECT * FROM mm_recordings
                    WHERE room_id = $1 AND status = 'ready' AND hidden = false
+                     AND ($3 IS NULL OR host_user_id = $3)
                    ORDER BY created_at DESC
                    LIMIT $2",
             )
             .bind(room_id)
             .bind(limit as i64)
+            .bind(hosted_by)
             .fetch_all(&self.pool)
             .await
             .map_err(db_err)?,
@@ -996,8 +1346,9 @@ impl Database for PgDatabase {
             "INSERT INTO mm_donations
                 (id, stream_id, donor_user_id, recipient_user_id, amount_cents,
                  currency, message, tier, pin_duration_secs, stripe_session_id,
-                 status, idempotency_key, bolt11, payment_hash)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+                 status, idempotency_key, bolt11, payment_hash, is_mock,
+                 stripe_account_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
         )
         .bind(donation.id)
         .bind(&donation.stream_id)
@@ -1013,6 +1364,8 @@ impl Database for PgDatabase {
         .bind(&donation.idempotency_key)
         .bind(&donation.bolt11)
         .bind(&donation.payment_hash)
+        .bind(donation.is_mock)
+        .bind(&donation.stripe_account_id)
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
@@ -1023,7 +1376,8 @@ impl Database for PgDatabase {
         sqlx::query_as::<_, Donation>(
             "SELECT id, stream_id, donor_user_id, recipient_user_id, amount_cents,
                     currency, message, tier, pin_duration_secs, stripe_session_id,
-                    stripe_payment_intent_id, status, idempotency_key, created_at
+                    stripe_payment_intent_id, status, idempotency_key, created_at, bolt11, payment_hash, is_mock,
+                    stripe_account_id
              FROM mm_donations WHERE id = $1",
         )
         .bind(donation_id)
@@ -1046,7 +1400,8 @@ impl Database for PgDatabase {
              WHERE stripe_session_id = $3
              RETURNING id, stream_id, donor_user_id, recipient_user_id, amount_cents,
                        currency, message, tier, pin_duration_secs, stripe_session_id,
-                       stripe_payment_intent_id, status, idempotency_key, created_at",
+                       stripe_payment_intent_id, status, idempotency_key, created_at, bolt11, payment_hash, is_mock,
+                       stripe_account_id",
         )
         .bind(status.as_str())
         .bind(payment_intent_id)
@@ -1066,7 +1421,8 @@ impl Database for PgDatabase {
             sqlx::query_as::<_, Donation>(
                 "SELECT id, stream_id, donor_user_id, recipient_user_id, amount_cents,
                         currency, message, tier, pin_duration_secs, stripe_session_id,
-                        stripe_payment_intent_id, status, idempotency_key, created_at
+                        stripe_payment_intent_id, status, idempotency_key, created_at, bolt11, payment_hash, is_mock,
+                        stripe_account_id
                  FROM mm_donations
                  WHERE stream_id = $1 AND status = 'succeeded' AND created_at > $2
                  ORDER BY created_at DESC LIMIT $3",
@@ -1080,7 +1436,8 @@ impl Database for PgDatabase {
             sqlx::query_as::<_, Donation>(
                 "SELECT id, stream_id, donor_user_id, recipient_user_id, amount_cents,
                         currency, message, tier, pin_duration_secs, stripe_session_id,
-                        stripe_payment_intent_id, status, idempotency_key, created_at
+                        stripe_payment_intent_id, status, idempotency_key, created_at, bolt11, payment_hash, is_mock,
+                        stripe_account_id
                  FROM mm_donations
                  WHERE stream_id = $1 AND status = 'succeeded'
                  ORDER BY created_at DESC LIMIT $2",
@@ -1091,37 +1448,6 @@ impl Database for PgDatabase {
             .await
         };
         query.map_err(db_err)
-    }
-
-    async fn record_webhook_event(
-        &self,
-        stripe_event_id: &str,
-        event_type: &str,
-    ) -> Result<bool, MMError> {
-        // Use a transaction with an advisory lock to prevent race conditions.
-        // pg_advisory_xact_lock serializes all concurrent processing of the
-        // same event_id -- subsequent callers block until the first commits.
-        let mut tx = self.pool.begin().await.map_err(db_err)?;
-
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
-            .bind(stripe_event_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
-
-        let result = sqlx::query(
-            "INSERT INTO mm_webhook_log (stripe_event_id, event_type)
-             VALUES ($1, $2)
-             ON CONFLICT (stripe_event_id) DO NOTHING",
-        )
-        .bind(stripe_event_id)
-        .bind(event_type)
-        .execute(&mut *tx)
-        .await
-        .map_err(db_err)?;
-
-        tx.commit().await.map_err(db_err)?;
-        Ok(result.rows_affected() > 0)
     }
 
     // -----------------------------------------------------------------------
@@ -1394,7 +1720,7 @@ impl Database for PgDatabase {
                            updated_at = now()
              RETURNING id, subscriber_user_id, creator_user_id, room_id, tier_id, status,
                        stripe_subscription_id, current_period_end, cancelled_at,
-                       created_at, updated_at",
+                       created_at, updated_at, is_mock",
         )
         .bind(subscriber_user_id)
         .bind(creator_user_id)
@@ -1414,7 +1740,7 @@ impl Database for PgDatabase {
         sqlx::query_as::<_, Subscription>(
             "SELECT id, subscriber_user_id, creator_user_id, room_id, tier_id, status,
                     stripe_subscription_id, current_period_end, cancelled_at,
-                    created_at, updated_at
+                    created_at, updated_at, is_mock
              FROM mm_subscriptions
              WHERE subscriber_user_id = $1 AND creator_user_id = $2",
         )
@@ -1462,7 +1788,7 @@ impl Database for PgDatabase {
         sqlx::query_as::<_, Subscription>(
             "SELECT id, subscriber_user_id, creator_user_id, room_id, tier_id, status,
                     stripe_subscription_id, current_period_end, cancelled_at,
-                    created_at, updated_at
+                    created_at, updated_at, is_mock
              FROM mm_subscriptions
              WHERE subscriber_user_id = $1
              ORDER BY created_at DESC
@@ -1552,18 +1878,158 @@ impl Database for PgDatabase {
         action_type: &str,
         view_duration: Option<i32>,
     ) -> Result<UserInteraction, MMError> {
-        sqlx::query_as::<_, UserInteraction>(
+        // Idempotent: repeat taps (or like off/on toggles, which re-POST)
+        // must not inflate counts. The V046 unique key enforces one row
+        // per (user, stream, action); a conflict returns the existing row.
+        sqlx::query(
             "INSERT INTO mm_user_interactions (user_id, stream_id, action_type, view_duration_secs)
              VALUES ($1, $2, $3, $4)
-             RETURNING id, user_id, stream_id, action_type, view_duration_secs, created_at",
+             ON CONFLICT (user_id, stream_id, action_type) DO NOTHING",
         )
         .bind(user_id)
         .bind(stream_id)
         .bind(action_type)
         .bind(view_duration)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        sqlx::query_as::<_, UserInteraction>(
+            "SELECT id, user_id, stream_id, action_type, view_duration_secs, created_at
+             FROM mm_user_interactions
+             WHERE user_id = $1 AND stream_id = $2 AND action_type = $3",
+        )
+        .bind(user_id)
+        .bind(stream_id)
+        .bind(action_type)
         .fetch_one(&self.pool)
         .await
         .map_err(db_err)
+    }
+
+    async fn interaction_summary(
+        &self,
+        user_id: &str,
+        stream_id: &str,
+    ) -> Result<InteractionSummary, MMError> {
+        let counts = sqlx::query(
+            "SELECT action_type, COUNT(*) AS n FROM mm_user_interactions
+             WHERE stream_id = $1 GROUP BY action_type",
+        )
+        .bind(stream_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let mut summary = InteractionSummary::default();
+        for row in counts {
+            use sqlx::Row;
+            let action: String = row.try_get("action_type").map_err(db_err)?;
+            let n: i64 = row.try_get("n").map_err(db_err)?;
+            match action.as_str() {
+                "view" => summary.views = n,
+                "like" => summary.likes = n,
+                "share" => summary.shares = n,
+                _ => {}
+            }
+        }
+        summary.liked_by_me = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM mm_user_interactions
+             WHERE user_id = $1 AND stream_id = $2 AND action_type = 'like')",
+        )
+        .bind(user_id)
+        .bind(stream_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(summary)
+    }
+
+    /// V047 sandbox: true only for an explicitly enabled row.
+    async fn mock_payments_enabled(&self, user_id: &str) -> Result<bool, MMError> {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT COALESCE((SELECT enabled FROM mm_mock_users WHERE user_id = $1), FALSE)",
+        )
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)
+    }
+
+    async fn mock_auto_settle(&self, user_id: &str) -> Result<bool, MMError> {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT COALESCE((SELECT auto_settle FROM mm_mock_users WHERE user_id = $1 AND enabled), FALSE)",
+        )
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)
+    }
+
+    async fn set_mock_payments(
+        &self,
+        user_id: &str,
+        enabled: bool,
+        auto_settle: bool,
+        updated_by: &str,
+    ) -> Result<MockUser, MMError> {
+        sqlx::query_as::<_, MockUser>(
+            "INSERT INTO mm_mock_users (user_id, enabled, auto_settle, updated_by, updated_at)
+             VALUES ($1, $2, $3, $4, now())
+             ON CONFLICT (user_id) DO UPDATE SET
+                enabled = EXCLUDED.enabled,
+                auto_settle = EXCLUDED.auto_settle,
+                updated_by = EXCLUDED.updated_by,
+                updated_at = now()
+             RETURNING user_id, enabled, auto_settle, updated_by, updated_at",
+        )
+        .bind(user_id)
+        .bind(enabled)
+        .bind(auto_settle)
+        .bind(updated_by)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)
+    }
+
+    async fn list_mock_users(&self) -> Result<Vec<MockUser>, MMError> {
+        sqlx::query_as::<_, MockUser>(
+            "SELECT user_id, enabled, auto_settle, updated_by, updated_at
+             FROM mm_mock_users ORDER BY user_id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)
+    }
+
+    async fn seed_mock_user(&self, user_id: &str) -> Result<(), MMError> {
+        sqlx::query(
+            "INSERT INTO mm_mock_users (user_id, enabled, auto_settle, updated_by, updated_at)
+             VALUES ($1, TRUE, FALSE, 'config-seed', now())
+             ON CONFLICT (user_id) DO NOTHING",
+        )
+        .bind(user_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn record_audit_event(
+        &self,
+        event_type: &str,
+        user_id: Option<&str>,
+        details: serde_json::Value,
+    ) -> Result<(), MMError> {
+        sqlx::query(
+            "INSERT INTO mm_security_audit (event_type, user_id, details)
+             VALUES ($1, $2, $3)",
+        )
+        .bind(event_type)
+        .bind(user_id)
+        .bind(details)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
     }
 
     async fn follow_creator(
@@ -1609,6 +2075,158 @@ impl Database for PgDatabase {
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)
+    }
+
+    async fn get_creator_followers(
+        &self,
+        creator_user_id: &str,
+    ) -> Result<Vec<CreatorFollow>, MMError> {
+        sqlx::query_as::<_, CreatorFollow>(
+            "SELECT id, user_id, creator_user_id, created_at
+             FROM mm_creator_follows
+             WHERE creator_user_id = $1
+             ORDER BY created_at ASC
+             LIMIT 5000",
+        )
+        .bind(creator_user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)
+    }
+
+    async fn upsert_follow_room(
+        &self,
+        follower_user_id: &str,
+        creator_user_id: &str,
+        room_id: &str,
+    ) -> Result<FollowRoom, MMError> {
+        sqlx::query_as::<_, FollowRoom>(
+            "INSERT INTO mm_follow_rooms (follower_user_id, creator_user_id, room_id)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (follower_user_id, creator_user_id)
+             DO UPDATE SET room_id = EXCLUDED.room_id
+             RETURNING follower_user_id, creator_user_id, room_id, created_at",
+        )
+        .bind(follower_user_id)
+        .bind(creator_user_id)
+        .bind(room_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)
+    }
+
+    async fn get_follow_room(
+        &self,
+        follower_user_id: &str,
+        creator_user_id: &str,
+    ) -> Result<Option<FollowRoom>, MMError> {
+        sqlx::query_as::<_, FollowRoom>(
+            "SELECT follower_user_id, creator_user_id, room_id, created_at
+             FROM mm_follow_rooms
+             WHERE follower_user_id = $1 AND creator_user_id = $2",
+        )
+        .bind(follower_user_id)
+        .bind(creator_user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)
+    }
+
+    async fn delete_follow_room(
+        &self,
+        follower_user_id: &str,
+        creator_user_id: &str,
+    ) -> Result<(), MMError> {
+        sqlx::query(
+            "DELETE FROM mm_follow_rooms
+             WHERE follower_user_id = $1 AND creator_user_id = $2",
+        )
+        .bind(follower_user_id)
+        .bind(creator_user_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn block_user(
+        &self,
+        creator_user_id: &str,
+        blocked_user_id: &str,
+    ) -> Result<CreatorBlock, MMError> {
+        sqlx::query_as::<_, CreatorBlock>(
+            "INSERT INTO mm_creator_blocks (creator_user_id, blocked_user_id)
+             VALUES ($1, $2)
+             ON CONFLICT (creator_user_id, blocked_user_id)
+             DO UPDATE SET creator_user_id = EXCLUDED.creator_user_id
+             RETURNING creator_user_id, blocked_user_id, created_at",
+        )
+        .bind(creator_user_id)
+        .bind(blocked_user_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)
+    }
+
+    async fn unblock_user(
+        &self,
+        creator_user_id: &str,
+        blocked_user_id: &str,
+    ) -> Result<(), MMError> {
+        sqlx::query(
+            "DELETE FROM mm_creator_blocks
+             WHERE creator_user_id = $1 AND blocked_user_id = $2",
+        )
+        .bind(creator_user_id)
+        .bind(blocked_user_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn is_blocked_by(&self, creator_user_id: &str, user_id: &str) -> Result<bool, MMError> {
+        let row: Option<(bool,)> = sqlx::query_as(
+            "SELECT TRUE FROM mm_creator_blocks
+             WHERE creator_user_id = $1 AND blocked_user_id = $2",
+        )
+        .bind(creator_user_id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row.is_some())
+    }
+
+    async fn get_notify_history_visible(&self, creator_user_id: &str) -> Result<bool, MMError> {
+        let row: Option<(bool,)> = sqlx::query_as(
+            "SELECT history_visible FROM mm_creator_notify_prefs
+             WHERE creator_user_id = $1",
+        )
+        .bind(creator_user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row.map(|r| r.0).unwrap_or(true))
+    }
+
+    async fn set_notify_history_visible(
+        &self,
+        creator_user_id: &str,
+        history_visible: bool,
+    ) -> Result<(), MMError> {
+        sqlx::query(
+            "INSERT INTO mm_creator_notify_prefs (creator_user_id, history_visible)
+             VALUES ($1, $2)
+             ON CONFLICT (creator_user_id)
+             DO UPDATE SET history_visible = EXCLUDED.history_visible, updated_at = now()",
+        )
+        .bind(creator_user_id)
+        .bind(history_visible)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
     }
 
     async fn update_trending_cache(
@@ -1665,7 +2283,7 @@ impl Database for PgDatabase {
 
     async fn get_categories(&self) -> Result<Vec<ContentCategory>, MMError> {
         sqlx::query_as::<_, ContentCategory>(
-            "SELECT id, name, description, icon_url, display_order
+            "SELECT id, name, description, icon_url, display_order, slug, external_id
              FROM mm_content_categories
              ORDER BY display_order ASC",
         )

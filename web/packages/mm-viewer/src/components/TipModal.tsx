@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 
 import {
   clearPairing,
@@ -18,6 +18,8 @@ import type {
 interface TipModalProps {
   /** Stream the tip is directed to. */
   streamId: string;
+  /** False when the host turned Lightning tips off: card only. */
+  allowLightning?: boolean;
   /** Called when the user dismisses the modal. */
   onClose: () => void;
 }
@@ -46,7 +48,7 @@ const PRESET_AMOUNTS_CENTS = [100, 500, 1000, 2500];
 /**
  * Donor-facing tip flow. Renders amount picker + provider selector,
  * calls `POST /donations`, and surfaces the response (Stripe redirect
- * or Lightning BOLT11 + status polling).
+ * or Lightning BOLT11 + proof of payment).
  *
  * Per `m1-pilot-kickoff.md` WEB-03 / WEB-04. Damus-shape framing: tip
  * goes to the host's profile (the stream owner), not "this stream" —
@@ -54,26 +56,20 @@ const PRESET_AMOUNTS_CENTS = [100, 500, 1000, 2500];
  *
  * Intentional minimal version for M1 pilot:
  * - Raw BOLT11 with copy button (QR generation deferred to follow-up PR)
- * - Polling shows "sent" on success; richer animation is M1.5
+ * - Settlement is proved by the wallet's preimage (WebLN, or pasted by hand);
+ *   richer animation is M1.5
  */
-export function TipModal({ streamId, onClose }: TipModalProps) {
+export function TipModal({ streamId, allowLightning = true, onClose }: TipModalProps) {
   const [amountCents, setAmountCents] = useState<number>(500);
-  const [provider, setProvider] = useState<PaymentProvider>('lightning');
+  const [provider, setProvider] = useState<PaymentProvider>(
+    allowLightning ? 'lightning' : 'stripe',
+  );
   const [message, setMessage] = useState<string>('');
   const [flow, setFlow] = useState<FlowState>({ kind: 'pick' });
   const [pairing, setPairingState] = useState<NwcPairing | null>(() => getPairing());
   const [showPairing, setShowPairing] = useState(false);
   const [pairingUri, setPairingUri] = useState('');
   const [pairingError, setPairingError] = useState('');
-  const pollRef = useRef<number | null>(null);
-
-  // Cleanup any in-flight polling when the modal unmounts
-  useEffect(() => () => {
-    if (pollRef.current !== null) {
-      window.clearInterval(pollRef.current);
-      pollRef.current = null;
-    }
-  }, []);
 
   async function handleSubmit() {
     setFlow({ kind: 'creating' });
@@ -95,15 +91,11 @@ export function TipModal({ streamId, onClose }: TipModalProps) {
         });
         // Try WebLN first — Alby / Bitcoin Connect / any wallet that
         // implements webln.sendPayment will return the preimage on
-        // settlement, and we POST it straight to /lightning-proof. No
-        // polling needed.
+        // settlement, and we POST it straight to /lightning-proof.
+        // Without WebLN (`lightning:` URI handoff users: Phoenix, WoS)
+        // the donor pastes the preimage into the manual field below.
         if (typeof window !== 'undefined' && window.webln) {
           void tryWebLNAutoConfirm(window.webln, resp.invoice.bolt11, resp.donation_id);
-        } else {
-          // Fallback for `lightning:` URI handoff users (Phoenix, WoS):
-          // start polling for LNBits-mode confirmations + show a manual
-          // paste field so true LNURL-pay donors can confirm too.
-          startPolling(resp.invoice.payment_hash);
         }
       } else if (provider === 'stripe') {
         setFlow({ kind: 'stripe-redirect', checkoutUrl: resp.checkout_url });
@@ -119,34 +111,6 @@ export function TipModal({ streamId, onClose }: TipModalProps) {
       const msg = e instanceof ApiError ? e.message : (e as Error).message;
       setFlow({ kind: 'error', message: msg });
     }
-  }
-
-  function startPolling(paymentHash: string) {
-    // Poll every 2s. Stop on success or after 15min (450 ticks).
-    let ticks = 0;
-    pollRef.current = window.setInterval(async () => {
-      ticks += 1;
-      try {
-        const status = await viewerApi.pollLightningPayment(paymentHash);
-        if (status.paid) {
-          if (pollRef.current !== null) {
-            window.clearInterval(pollRef.current);
-            pollRef.current = null;
-          }
-          setFlow({ kind: 'sent' });
-        }
-      } catch {
-        /* swallow per-tick errors; let the user manually dismiss on real failure */
-      }
-      if (ticks > 450 && pollRef.current !== null) {
-        window.clearInterval(pollRef.current);
-        pollRef.current = null;
-        setFlow({
-          kind: 'error',
-          message: 'Invoice expired without payment. Try again.',
-        });
-      }
-    }, 2000);
   }
 
   /// Run a WebLN auto-confirm sequence:
@@ -167,11 +131,6 @@ export function TipModal({ streamId, onClose }: TipModalProps) {
       const result = await webln.sendPayment(bolt11);
       if (!result?.preimage) return;
       await viewerApi.submitLightningProof(donationId, result.preimage);
-      // Belt + suspenders — kill any polling timer.
-      if (pollRef.current !== null) {
-        window.clearInterval(pollRef.current);
-        pollRef.current = null;
-      }
       setFlow({ kind: 'sent' });
     } catch {
       // User declined, wallet error, network — keep the manual-paste UI
@@ -187,10 +146,6 @@ export function TipModal({ streamId, onClose }: TipModalProps) {
     );
     try {
       await viewerApi.submitLightningProof(donationId, preimage.trim());
-      if (pollRef.current !== null) {
-        window.clearInterval(pollRef.current);
-        pollRef.current = null;
-      }
       setFlow({ kind: 'sent' });
     } catch (e) {
       const msg = e instanceof ApiError ? e.message : (e as Error).message;
@@ -306,15 +261,17 @@ export function TipModal({ streamId, onClose }: TipModalProps) {
 
             <fieldset>
               <legend>Pay with</legend>
-              <label>
-                <input
-                  type="radio"
-                  name="mm-tip-provider"
-                  checked={provider === 'lightning'}
-                  onChange={() => setProvider('lightning')}
-                />
-                Lightning ⚡
-              </label>
+              {allowLightning && (
+                <label>
+                  <input
+                    type="radio"
+                    name="mm-tip-provider"
+                    checked={provider === 'lightning'}
+                    onChange={() => setProvider('lightning')}
+                  />
+                  Lightning ⚡
+                </label>
+              )}
               <label>
                 <input
                   type="radio"
@@ -449,7 +406,7 @@ export function TipModal({ streamId, onClose }: TipModalProps) {
             </div>
             <p className="mm-tip-status">
               Waiting for payment… (auto-confirms via WebLN if your wallet
-              supports it)
+              supports it; otherwise paste the preimage above)
             </p>
           </>
         )}

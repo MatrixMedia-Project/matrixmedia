@@ -20,7 +20,10 @@ mm-ads = { workspace = true }
 mm-fleet = { workspace = true }
 
 axum = { workspace = true, features = ["multipart"] }
+futures = "0.3"
 http = "1"
+# The upload body is wrapped to enforce a byte budget (ads_media).
+http-body = "1"
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -35,6 +38,7 @@ sqlx = { workspace = true }
 async-stripe = { workspace = true }
 reqwest = { workspace = true }
 urlencoding = "2"
+url = "2"
 moka = { workspace = true }
 hex = { workspace = true }
 utoipa = { workspace = true }
@@ -43,14 +47,31 @@ arc-swap = { workspace = true }
 tokio-util = { workspace = true }
 rand = { workspace = true }
 async-trait = { workspace = true }
+# Ad uploads are hashed as they stream to disk; free space on the media volume is statvfs.
+sha2 = { workspace = true }
+rustix = { version = "1.1", features = ["fs"] }
 
 [dev-dependencies]
 async-trait = { workspace = true }
+# Paused-clock tests of the pool-sync seeding fan-out (per-relay time budget).
+tokio = { workspace = true, features = ["test-util"] }
 # Postgres-backed integration tests use the shared fail-loud pool helper.
 mm-db = { workspace = true, features = ["test-support"] }
 tracing-subscriber = { workspace = true }
 # Signing LiveKit-style webhooks in the internal route tests.
 livekit-api = { workspace = true }
-sha2 = { workspace = true }
 base64 = { workspace = true }
 jsonwebtoken = { workspace = true }
+# Signing Stripe-style webhooks in the permissions-cache tests.
+hmac = { workspace = true }
+# A throwaway media_dir for the ad intake tests.
+tempfile = { workspace = true }
+# The event-contract tests check `pattern` rules of contracts/events/*.json, and the
+# REST compatibility check reads contracts/api/*.yaml. Both crates are already in
+# Cargo.lock (regex through the dependency tree, serde_yaml through mm-server).
+regex = "1"
+serde_yaml = "0.9"
+# The Lightning Address stub in the tip tests serves a real signed BOLT11 invoice. Both
+# crates are already in Cargo.lock through mm-payment.
+lightning-invoice = { version = "0.34", default-features = false, features = ["std"] }
+bitcoin = { version = "0.32", default-features = false, features = ["std"] }

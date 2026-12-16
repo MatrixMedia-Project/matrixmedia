@@ -1,29 +1,47 @@
-//! Stripe Connect -- creator onboarding via Express accounts.
+//! Stripe Connect -- creator onboarding with Standard or Express accounts.
 
-use crate::provider::{OnboardingRequest, OnboardingResponse, PaymentError};
+use crate::provider::{ConnectAccountType, OnboardingRequest, OnboardingResponse, PaymentError};
 
-/// Create a Stripe Connect Express account and return an onboarding URL.
+/// The Stripe account type for a [`ConnectAccountType`].
+pub fn stripe_account_type(kind: ConnectAccountType) -> stripe::AccountType {
+    match kind {
+        ConnectAccountType::Standard => stripe::AccountType::Standard,
+        ConnectAccountType::Express => stripe::AccountType::Express,
+    }
+}
+
+/// Create a Stripe Connect account (Standard or Express per
+/// `req.account_type`) and return an onboarding URL. With
+/// `req.existing_account_id` set, only an Account Link for that account is
+/// created.
 pub async fn create_connected_account(
     client: &stripe::Client,
     req: OnboardingRequest,
 ) -> Result<OnboardingResponse, PaymentError> {
-    // 1. Create Express connected account
-    let mut params = stripe::CreateAccount::new();
-    params.type_ = Some(stripe::AccountType::Express);
-    params.metadata = Some(std::collections::HashMap::from([(
-        "mm_user_id".to_string(),
-        req.user_id.clone(),
-    )]));
+    let account_id: stripe::AccountId = match &req.existing_account_id {
+        Some(id) => id
+            .parse()
+            .map_err(|_| PaymentError::InvalidRequest(format!("Invalid account ID: {id}")))?,
+        None => {
+            let mut params = stripe::CreateAccount::new();
+            params.type_ = Some(stripe_account_type(req.account_type));
+            params.metadata = Some(std::collections::HashMap::from([(
+                "mm_user_id".to_string(),
+                req.user_id.clone(),
+            )]));
+            stripe::Account::create(client, params)
+                .await
+                .map_err(|e| {
+                    PaymentError::Internal(format!("Stripe account creation failed: {e}"))
+                })?
+                .id
+        }
+    };
+    let account_id_str = account_id.as_str().to_string();
 
-    let account = stripe::Account::create(client, params)
-        .await
-        .map_err(|e| PaymentError::Internal(format!("Stripe account creation failed: {e}")))?;
-
-    let account_id_str = account.id.as_str().to_string();
-
-    // 2. Create account link for onboarding
+    // Account link for onboarding
     let account_link_params = stripe::CreateAccountLink {
-        account: account.id,
+        account: account_id,
         type_: stripe::AccountLinkType::AccountOnboarding,
         return_url: Some(&req.return_url),
         refresh_url: Some(&req.refresh_url),
@@ -36,7 +54,6 @@ pub async fn create_connected_account(
         .await
         .map_err(|e| PaymentError::Internal(format!("Stripe account link creation failed: {e}")))?;
 
-    // 3. Return onboarding response
     Ok(OnboardingResponse {
         account_id: account_id_str,
         onboarding_url: link.url,

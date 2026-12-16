@@ -57,7 +57,10 @@ data:
     # Federation off for MVP. Empty whitelist = no remote federation
     # ingress; pairs with not exposing 8448 anywhere.
     federation_domain_whitelist: []
-    allow_public_rooms_over_federation: false
+    # Public room directory over federation (F4 interop): MM channels
+    # must be findable from stock Matrix clients. Matches the compose
+    # template (deploy/templates/homeserver.tmpl.yaml).
+    allow_public_rooms_over_federation: true
     allow_public_rooms_without_auth: false
 
     app_service_config_files:

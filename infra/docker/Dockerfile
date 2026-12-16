@@ -26,8 +26,12 @@ COPY mm-core/data ./mm-core/data
 
 # `s3` feature flag gates the aws-sdk-s3 dependency in mm-core.
 # Without it MM_STORAGE_BACKEND=s3 errors at startup with
-# "S3 storage backend requested but not compiled in". Build only
-# the mm-server binary to keep the image lean.
+# "S3 storage backend requested but not compiled in". It is spelled
+# `mm-server/s3` because cargo rejects a bare `--features` across several `-p`.
+# Build only mm-server, mm-fleet-runner and mm-media-worker (the fleet runner and the ad
+# media worker ship in this same image and run as their own compose services; the worker's
+# image is this file's `media-worker` target, which adds ffmpeg on top of the runtime) to keep
+# the image lean.
 #
 # Cache mounts live on the buildkitd's disk, never in the image:
 #   - cargo registry + git: downloaded crates. cargo locks these itself, so the
@@ -47,23 +51,38 @@ RUN --mount=type=cache,id=matrixmedia-cargo-registry,target=/usr/local/cargo/reg
     --mount=type=cache,id=matrixmedia-cargo-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=matrixmedia-target-mm-core,target=/build/target,sharing=locked \
     find crates mm-core -type f -exec touch {} + && \
-    cargo build --release -p mm-server --features s3 && \
-    cp target/release/mm-server /usr/local/bin/mm-server
+    cargo build --release -p mm-server -p mm-fleet-runner -p mm-media-worker -p mm-caption-worker --features mm-server/s3 && \
+    cp target/release/mm-server /usr/local/bin/mm-server && \
+    cp target/release/mm-fleet-runner /usr/local/bin/mm-fleet-runner && \
+    cp target/release/mm-media-worker /usr/local/bin/mm-media-worker && \
+    cp target/release/mm-caption-worker /usr/local/bin/mm-caption-worker
 
 # ---------------------------------------------------------------------------
-# Stage 2: Minimal runtime image
+# Stage 2: Minimal runtime image (shared by the mm-core and media-worker targets)
 # ---------------------------------------------------------------------------
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates curl && \
     rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /usr/local/bin/mm-server /usr/local/bin/matrixmedia
+COPY --from=builder /usr/local/bin/mm-fleet-runner /usr/local/bin/mm-fleet-runner
+COPY --from=builder /usr/local/bin/mm-media-worker /usr/local/bin/mm-media-worker
 
-RUN adduser --system --no-create-home --group matrixmedia && \
-    mkdir -p /data /etc/matrixmedia && \
-    chown matrixmedia:matrixmedia /data /etc/matrixmedia
+# The ids are pinned (they are what Debian bookworm-slim hands out today) because
+# deploy/install.sh chowns the ad-media directories to 100:101 on the host. One source of truth.
+RUN addgroup --system --gid 101 matrixmedia && \
+    adduser --system --uid 100 --ingroup matrixmedia --no-create-home matrixmedia && \
+    mkdir -p /data /etc/matrixmedia /var/lib/mm-fleet && \
+    chown matrixmedia:matrixmedia /data /etc/matrixmedia /var/lib/mm-fleet
+
+# The git commit this image is built from: /_mm/admin/v1/health reports it and the
+# dashboard sidebar shows it. It is declared in this runtime stage, not the builder, so a
+# new commit changes only this metadata layer and the cached compile is reused.
+#   docker build --build-arg MM_BUILD_COMMIT="$(git rev-parse HEAD)" ...
+ARG MM_BUILD_COMMIT=
+ENV MM_BUILD_COMMIT=${MM_BUILD_COMMIT}
 
 USER matrixmedia
 
@@ -73,3 +92,86 @@ EXPOSE 6167 6168 9090
 
 ENTRYPOINT ["matrixmedia"]
 CMD ["serve"]
+
+# ---------------------------------------------------------------------------
+# Stage 3: mm-media-worker (internal spec 2026-10-11 §5.2), the runtime plus ffmpeg.
+# Same base, same `matrixmedia` user (uid 100, gid 101) and the same binaries as mm-core, so
+# the Rust build is shared and never runs twice:
+#   docker build -f infra/docker/Dockerfile --target media-worker \
+#     --build-arg MM_BUILD_COMMIT="$(git rev-parse HEAD)" -t <registry>/matrixmedia-mm-media-worker:<tag> .
+# ---------------------------------------------------------------------------
+FROM runtime AS media-worker
+USER root
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ffmpeg && \
+    rm -rf /var/lib/apt/lists/*
+USER matrixmedia
+ENTRYPOINT ["mm-media-worker"]
+CMD ["run"]
+
+# ---------------------------------------------------------------------------
+# whisper.cpp (caption STT engine, E1 CPU): built from a pinned tag so both
+# amd64 and arm64 images carry a working binary (no prebuilt binaries ship
+# for arm64). The small model is baked in; GPU large-v3 arrives in E2 with
+# the transcode-GPU story.
+# ---------------------------------------------------------------------------
+FROM debian:bookworm-slim AS whisper-builder
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates cmake g++ make git && \
+    rm -rf /var/lib/apt/lists/*
+RUN git clone --depth 1 --branch v1.9.5 https://github.com/ggerganov/whisper.cpp.git /whisper && \
+    cmake -B /whisper/build -S /whisper -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF && \
+    cmake --build /whisper/build -j --config Release --target whisper-cli whisper-server && \
+    /whisper/build/bin/whisper-cli --help >/dev/null && \
+    /whisper/build/bin/whisper-server --help >/dev/null
+
+# ---------------------------------------------------------------------------
+# caption-worker: runtime + ffmpeg + whisper.cpp + small model. Always on
+# (no profile): captions are core, not ads.
+# ---------------------------------------------------------------------------
+FROM runtime AS caption-worker
+USER root
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ffmpeg && \
+    rm -rf /var/lib/apt/lists/*
+COPY --from=whisper-builder /whisper/build/bin/whisper-cli /usr/local/bin/whisper-cli
+# whisper-cli must run with zero missing shared libraries: the builder check
+# above passes even for a shared-linked binary (the .so sits beside it), but
+# the slim runtime only has what we copy. Static build makes this vacuous;
+# the ldd guard fails the image build if that ever regresses.
+RUN ! ldd /usr/local/bin/whisper-cli 2>/dev/null | grep -q 'not found'
+ADD https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin /models/ggml-small.bin
+RUN chmod 644 /models/ggml-small.bin
+COPY --from=builder /usr/local/bin/mm-caption-worker /usr/local/bin/mm-caption-worker
+USER matrixmedia
+ENTRYPOINT ["mm-caption-worker"]
+
+# ---------------------------------------------------------------------------
+# live-engine: whisper-server sidecar for live captions (P2). The switch
+# taps programme audio and POSTs WAV windows to this companion's
+# /inference; base.en keeps CPU latency low for English-only live use
+# (batch polish stays on the small model in caption-worker).
+# ---------------------------------------------------------------------------
+FROM runtime AS live-engine
+# whisper-server links OpenMP (libgomp); the slim runtime does not ship it.
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 && rm -rf /var/lib/apt/lists
+USER matrixmedia
+COPY --from=whisper-builder /whisper/build/bin/whisper-server /usr/local/bin/whisper-server
+# Same static-link reasoning as caption-worker: fail the build if the slim
+# runtime cannot satisfy the binary.
+RUN ! ldd /usr/local/bin/whisper-server 2>/dev/null | grep -q 'not found'
+ADD https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en-q5_1.bin /models/ggml-base.en.bin
+# Remote ADDs land root-owned 600; the matrixmedia runtime must read the model.
+USER root
+RUN chmod 644 /models/ggml-base.en.bin
+USER matrixmedia
+EXPOSE 8179
+ENTRYPOINT ["whisper-server"]
+CMD ["-m", "/models/ggml-base.en.bin", "--host", "0.0.0.0", "--port", "8179"]
+
+# ---------------------------------------------------------------------------
+# mm-core: the runtime unchanged. It must stay the LAST stage, because a plain
+# `docker build -f infra/docker/Dockerfile .` (no --target) builds the last stage.
+# ---------------------------------------------------------------------------
+FROM runtime AS mm-core

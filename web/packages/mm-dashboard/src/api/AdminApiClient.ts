@@ -1,3 +1,4 @@
+import { dashboardClientHeaders } from './clientHeader';
 import type {
   HealthResponse,
   StatsResponse,
@@ -20,11 +21,15 @@ import type {
   CreatorListResponse,
   AdCreativeInfo,
   AdListResponse,
+  AdListResult,
   CreateAdRequest,
   UpdateAdRequest,
   AdStatsResponse,
   AdAnalyticsResponse,
-  AdUploadResponse,
+  AdConversionView,
+  AdStatus,
+  AdUpdateResponse,
+  AdUploadAccepted,
   LoginResponse,
   SystemHealthResponse,
   ModerationReport,
@@ -32,6 +37,8 @@ import type {
   ModerationReportStatus,
   ModerationReportListResponse,
   ModerationReportDetailResponse,
+  MockUser,
+  MockUsersResponse,
   ModerationSyncResponse,
   ModerationActionListResponse,
   ApplyModerationActionBody,
@@ -43,6 +50,19 @@ import type {
   ConnectionCheckResult,
   SettingValue,
   BroadcastServersView,
+  CreateLeaseBody,
+  CreateLeaseResponse,
+  FleetCredentialBody,
+  LeaseView,
+  FleetGpuNodesResponse,
+  FleetProviderInput,
+  FleetProvidersResponse,
+  FleetRequestView,
+  FleetTestBootBody,
+  StreamerAccount,
+  StreamerAccountDetail,
+  AccountEntryBody,
+  AccountPatchBody,
 } from '../types';
 
 const ADMIN_BASE = '/_mm/admin/v1';
@@ -67,6 +87,39 @@ function getToken(): string | null {
   return sessionStorage.getItem('mm_admin_token');
 }
 
+/** Where the dashboard login screen lives (see `logout` in auth/AdminAuth). */
+export const LOGIN_PATH = '/_mm/dashboard/';
+
+/**
+ * True when an admin API failure means the stored admin session is dead and the
+ * dashboard must log off instead of staying in a broken authenticated state.
+ *
+ * mm-core answers 401 whenever the admin token is missing, invalid, or expired
+ * (`MM_FORBIDDEN` "invalid admin token", `MM_INVALID_TOKEN`). A valid demo-role
+ * token refused by an admin-only endpoint is also 401 (`MM_FORBIDDEN`
+ * "admin access required") — that is insufficient privilege, not a dead
+ * session, so it must NOT log the user off.
+ */
+export function isInvalidSession(status: number, body: ErrorResponse | null): boolean {
+  if (status !== 401) return false;
+  return !/admin access required/i.test(body?.message ?? '');
+}
+
+/**
+ * Drop the stored admin session and return to the login screen. Called
+ * centrally whenever an authenticated admin call proves the token dead.
+ */
+export function forceLogout(): void {
+  try {
+    sessionStorage.removeItem('mm_admin_token');
+    sessionStorage.removeItem('mm_admin_role');
+    sessionStorage.removeItem('mm_admin_user');
+  } catch {
+    // Storage unavailable (e.g. private mode): still bounce to login.
+  }
+  window.location.href = LOGIN_PATH;
+}
+
 /**
  * Internal HTTP helper with consistent error handling, timeout, and auth.
  *
@@ -82,6 +135,7 @@ async function request<T>(
   const token = getToken();
   const headers: Record<string, string> = {
     'Accept': 'application/json',
+    ...dashboardClientHeaders(),
     ...(options.headers as Record<string, string> | undefined),
   };
 
@@ -119,6 +173,13 @@ async function request<T>(
       body = await res.json() as ErrorResponse;
     } catch {
       // non-JSON error body
+    }
+    // The request carried a token and the server rejected it: the session is
+    // dead, so log off instead of staying in a broken authenticated state.
+    // (No token attached — e.g. an anonymous health probe — says nothing
+    // about the stored session.)
+    if (token && isInvalidSession(res.status, body)) {
+      forceLogout();
     }
     throw new AdminApiError(res.status, body);
   }
@@ -199,6 +260,18 @@ export async function cleanupRecordings(): Promise<CleanupResponse> {
   });
 }
 
+/**
+ * Re-run the post-finalise caption job for a recording (source captions →
+ * translations → summary). For a failed job or a recording finished before
+ * captions existed. Contract with the platform slice (captions P1+P6):
+ * `POST /recordings/{id}/captions/rerun`.
+ */
+export async function rerunRecordingCaptions(id: string): Promise<OkResponse> {
+  return request<OkResponse>(`/recordings/${encodeURIComponent(id)}/captions/rerun`, {
+    method: 'POST',
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Subscription admin methods (Phase 7c)
 // ---------------------------------------------------------------------------
@@ -220,6 +293,36 @@ export async function getSubscriptions(
   const path = qs ? `/subscriptions?${qs}` : '/subscriptions';
   const data = await request<SubscriptionListResponse>(path);
   return data.subscriptions;
+}
+
+// ---------------------------------------------------------------------------
+// Subscription reconcile (TWITCH-72)
+// ---------------------------------------------------------------------------
+
+export interface ReconcileMismatch {
+  subscription_id: string;
+  stripe_subscription_id: string;
+  field: string;
+  local: string;
+  stripe: string;
+}
+
+export interface ReconcileRun {
+  id: string;
+  started_at: string;
+  finished_at: string | null;
+  checked: number;
+  mismatches: ReconcileMismatch[];
+  error: string | null;
+}
+
+export async function getReconcileRuns(limit = 14): Promise<ReconcileRun[]> {
+  const data = await request<{ runs: ReconcileRun[] }>(`/subscription-reconcile?limit=${limit}`);
+  return data.runs;
+}
+
+export function runReconcile(): Promise<{ run_id: string }> {
+  return request('/subscription-reconcile', { method: 'POST' });
 }
 
 // ---------------------------------------------------------------------------
@@ -319,14 +422,22 @@ export async function listCreators(): Promise<CreatorProfile[]> {
 // Advertising
 // ---------------------------------------------------------------------------
 
-/** List all ads (platform + creator). */
-export async function listAds(): Promise<AdCreativeInfo[]> {
+/**
+ * List all ads (platform + creator), with the conversion worker's status that the admin list
+ * carries (`worker` is null when the response has none).
+ */
+export async function listAdsWithWorker(): Promise<AdListResult> {
   const data = await request<AdListResponse>('/ads');
-  return data.ads ?? [];
+  return { ads: data.ads ?? [], worker: data.worker ?? null };
 }
 
-/** Create a new ad. Duration auto-detected from media URL if not provided. */
-export async function createAd(ad: CreateAdRequest): Promise<OkResponse & { id: string }> {
+/** List all ads (platform + creator). */
+export async function listAds(): Promise<AdCreativeInfo[]> {
+  return (await listAdsWithWorker()).ads;
+}
+
+/** Create a draft ad. Its media arrives through `uploadAdFile`; the duration is measured by conversion. */
+export async function createAd(ad: CreateAdRequest): Promise<{ id: string; status: AdStatus }> {
   return request('/ads', {
     method: 'POST',
     body: JSON.stringify(ad),
@@ -334,7 +445,7 @@ export async function createAd(ad: CreateAdRequest): Promise<OkResponse & { id: 
 }
 
 /** Update an ad's metadata. */
-export async function updateAd(id: string, updates: UpdateAdRequest): Promise<OkResponse> {
+export async function updateAd(id: string, updates: UpdateAdRequest): Promise<AdUpdateResponse> {
   return request(`/ads/${encodeURIComponent(id)}`, {
     method: 'PUT',
     body: JSON.stringify(updates),
@@ -348,30 +459,86 @@ export async function deleteAd(id: string): Promise<OkResponse> {
   });
 }
 
-/** Upload a video file for an ad. Server transcodes to WebM if needed. */
-export async function uploadAdFile(adId: string, file: File): Promise<AdUploadResponse> {
-  const formData = new FormData();
-  formData.append('file', file);
-
-  // Bypass the request() helper — it builds a headers object that can
-  // interfere with the browser's auto-generated multipart Content-Type
-  // boundary. Raw fetch lets the browser handle it correctly.
-  const token = getToken();
-  const headers: Record<string, string> = { 'Accept': 'application/json' };
-  if (token) headers['Authorization'] = `Bearer ${token}`;
-
-  const res = await fetch(`${ADMIN_BASE}/ads/${encodeURIComponent(adId)}/upload`, {
-    method: 'POST',
-    headers,
-    body: formData,
+/**
+ * POST /ads/{id}/upload. XHR rather than fetch: fetch cannot report upload progress. The server
+ * answers 202 as soon as the file is on disk; conversion continues in mm-media-worker.
+ *
+ * A refused upload rejects with an `AdminApiError` carrying the server's JSON body: 413/415/507
+ * `MM_AD_UPLOAD_REJECTED` (with `code` and `hint`), 429 `MM_RATE_LIMITED`, 408
+ * `MM_AD_UPLOAD_TIMEOUT`, 409 `MM_AD_CONFLICT`, 501 `MM_FEATURE_DISABLED`.
+ */
+export function uploadAdFile(
+  adId: string,
+  file: File,
+  onProgress?: (fraction: number) => void,
+): Promise<AdUploadAccepted> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `${ADMIN_BASE}/ads/${encodeURIComponent(adId)}/upload`);
+    xhr.setRequestHeader('Accept', 'application/json');
+    const token = getToken();
+    if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total);
+    };
+    xhr.onload = () => {
+      let body: unknown = null;
+      try {
+        body = JSON.parse(xhr.responseText);
+      } catch {
+        // not JSON: keep null
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && body !== null && typeof body === 'object') {
+        resolve(body as AdUploadAccepted);
+      } else {
+        // XHR cannot go through request(), so it applies the same rule here:
+        // a rejected token ends the session.
+        if (token && isInvalidSession(xhr.status, body as ErrorResponse | null)) {
+          forceLogout();
+        }
+        reject(new AdminApiError(xhr.status, body as ErrorResponse | null));
+      }
+    };
+    // The server can refuse an over-size file while the browser is still sending it, and browsers
+    // often surface that early 413 (or any dropped connection) as a bare network error.
+    xhr.onerror = () =>
+      reject(
+        new AdminApiError(0, {
+          error: 'NETWORK',
+          message:
+            'The upload was interrupted. The connection may have dropped, or the server refused the file as too large; check its size against the ad file limit and try again.',
+          retry_after_ms: null,
+        }),
+      );
+    const form = new FormData();
+    form.append('file', file);
+    xhr.send(form);
   });
+}
 
-  if (!res.ok) {
-    let body = null;
-    try { body = await res.json(); } catch { /* ignore */ }
-    throw new AdminApiError(res.status, body);
+/** The conversion job, the live renditions (with their public `url`) and any error with its hint. */
+export async function getAdConversion(adId: string): Promise<AdConversionView> {
+  return request(`/ads/${encodeURIComponent(adId)}/conversion`);
+}
+
+/** Queue the failed conversion again. 409 `MM_AD_CONFLICT` when it cannot be retried. */
+export async function retryAdConversion(adId: string): Promise<{ job_id: string; state: string }> {
+  return request(`/ads/${encodeURIComponent(adId)}/conversion/retry`, { method: 'POST' });
+}
+
+/**
+ * The operator's ad file size limit (`advertising.max_file_size_mb`) in MB, or null when it cannot
+ * be read (a request failure, or a role that sees no value), in which case the caller skips its
+ * own size check and the server's answer is the only one.
+ */
+export async function getAdUploadLimitMb(): Promise<number | null> {
+  try {
+    const settings = await getSettings();
+    const value = settings.values['advertising.max_file_size_mb']?.value;
+    return typeof value === 'number' && value > 0 ? value : null;
+  } catch {
+    return null;
   }
-  return res.json();
 }
 
 /** Get per-ad statistics. */
@@ -439,6 +606,53 @@ export async function updateServerRequestStatus(
     method: 'PUT',
     body: JSON.stringify({ status }),
   });
+}
+
+// ---------------------------------------------------------------------------
+// Payments sandbox allowlist (V047 — dashboard "fake payment allow")
+// ---------------------------------------------------------------------------
+
+/**
+ * List the sandbox allowlist (admin view). Absent row = real provider
+ * (fail closed toward real money). The server rejects the `demo` role.
+ */
+export async function listMockUsers(): Promise<MockUser[]> {
+  const data = await request<MockUsersResponse>('/payments-mock/users');
+  return data.users ?? [];
+}
+
+/**
+ * Add or update one allowlist row. `enabled` defaults to true (a PUT is an
+ * explicit allow); `auto_settle` defaults to false and is passed through
+ * (the server ignores it for now).
+ */
+export async function setMockUser(
+  mxid: string,
+  options?: { enabled?: boolean; auto_settle?: boolean },
+): Promise<MockUser> {
+  const data = await request<{ user: MockUser }>(
+    `/payments-mock/users/${encodeURIComponent(mxid)}`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({
+        enabled: options?.enabled ?? true,
+        auto_settle: options?.auto_settle ?? false,
+      }),
+    },
+  );
+  return data.user;
+}
+
+/**
+ * Revoke sandbox access. Implemented server-side as `enabled = false`
+ * (row retained for audit history), never a row delete.
+ */
+export async function disableMockUser(mxid: string): Promise<MockUser> {
+  const data = await request<{ user: MockUser }>(
+    `/payments-mock/users/${encodeURIComponent(mxid)}`,
+    { method: 'DELETE' },
+  );
+  return data.user;
 }
 
 // ---------------------------------------------------------------------------
@@ -586,4 +800,172 @@ export async function testConnection(
 /** Servers that carry broadcasts — the server's cached 10 s snapshot. */
 export async function getBroadcastServers(): Promise<BroadcastServersView> {
   return request<BroadcastServersView>('/broadcast-servers');
+}
+
+// ---------------------------------------------------------------------------
+// Fleet providers (GPU provider tool)
+// ---------------------------------------------------------------------------
+
+const FLEET = '/broadcast-servers/providers';
+
+/** GPU providers, their priority order, sealed-token summaries and the runner's last word. */
+export async function getFleetProviders(): Promise<FleetProvidersResponse> {
+  return request<FleetProvidersResponse>(FLEET);
+}
+
+export async function createFleetProvider(input: FleetProviderInput): Promise<{ id: string }> {
+  return request<{ id: string }>(FLEET, { method: 'POST', body: JSON.stringify(input) });
+}
+
+export async function updateFleetProvider(id: string, input: FleetProviderInput): Promise<void> {
+  await request<void>(`${FLEET}/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(input) });
+}
+
+export async function deleteFleetProvider(id: string): Promise<void> {
+  await request<void>(`${FLEET}/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+/** `ids` must list every provider exactly once, highest priority first. */
+export async function orderFleetProviders(ids: string[]): Promise<void> {
+  await request<void>(`${FLEET}/order`, { method: 'PUT', body: JSON.stringify({ ids }) });
+}
+
+/** The body is ciphertext only; the token itself never leaves the browser in clear. */
+export async function putFleetProviderCredential(id: string, body: FleetCredentialBody): Promise<void> {
+  await request<void>(`${FLEET}/${encodeURIComponent(id)}/credential`, { method: 'PUT', body: JSON.stringify(body) });
+}
+
+export async function clearFleetProviderCredential(id: string): Promise<void> {
+  await request<void>(`${FLEET}/${encodeURIComponent(id)}/credential`, { method: 'DELETE' });
+}
+
+export async function recordFleetProviderBench(
+  id: string,
+  result: 'passed' | 'failed',
+  note: string | null,
+): Promise<void> {
+  await request<void>(`${FLEET}/${encodeURIComponent(id)}/bench`, {
+    method: 'POST',
+    body: JSON.stringify({ result, note }),
+  });
+}
+
+/**
+ * Queues a request for the runner to answer; poll `getFleetRequest` with the returned id.
+ * A `catalog` read answers the provider's live zones and GPU size ids (proving the token)
+ * for the zone/size dropdowns; it rents and creates nothing.
+ */
+export async function createFleetRequest(id: string, kind: 'test_connection' | 'catalog'): Promise<{ id: string }> {
+  return request<{ id: string }>(`${FLEET}/${encodeURIComponent(id)}/requests`, {
+    method: 'POST',
+    body: JSON.stringify({ kind }),
+  });
+}
+
+export async function getFleetRequest(id: string): Promise<FleetRequestView> {
+  return request<FleetRequestView>(`/broadcast-servers/requests/${encodeURIComponent(id)}`);
+}
+
+/** Rents one GPU for at most 25 minutes to prove a provider and zone; poll `getFleetRequest`. */
+export async function createFleetTestBoot(id: string, body: FleetTestBootBody): Promise<{ id: string }> {
+  return request<{ id: string }>(`${FLEET}/${encodeURIComponent(id)}/requests`, {
+    method: 'POST',
+    body: JSON.stringify({ ...body, kind: 'test_boot' }),
+  });
+}
+
+/** Rented GPU servers not yet gone, and today's test-boot allowance. */
+export async function getFleetGpuNodes(): Promise<FleetGpuNodesResponse> {
+  return request<FleetGpuNodesResponse>('/broadcast-servers/gpu-nodes');
+}
+
+/** Releases a rented GPU server: the runner destroys it within seconds. */
+export async function drainFleetNode(id: string, reason: string): Promise<void> {
+  await request<void>(`/broadcast-servers/nodes/${encodeURIComponent(id)}/drain`, {
+    method: 'POST',
+    body: JSON.stringify({ reason }),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Relay leases (manual fan-out rentals, outside the autoscaler)
+// ---------------------------------------------------------------------------
+
+const LEASES = '/broadcast-servers/leases';
+
+/** Manually rented fan-out relays not yet gone. */
+export async function getLeases(): Promise<LeaseView[]> {
+  return request<LeaseView[]>(LEASES);
+}
+
+/**
+ * Rents 1–5 relays. Answers `{ nodeIds, replayed }`: a repeated `body.request_id`
+ * returns the ORIGINAL node ids (200) instead of renting again — surfaced, not an error.
+ */
+export async function createLease(body: CreateLeaseBody): Promise<{ nodeIds: string[]; replayed: boolean }> {
+  const token = getToken();
+  const headers: Record<string, string> = { 'Accept': 'application/json', 'Content-Type': 'application/json' };
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+  const res = await fetch(`${ADMIN_BASE}${LEASES}`, { method: 'POST', headers, body: JSON.stringify(body) });
+  if (res.status === 200 || res.status === 202) {
+    const data = await res.json() as CreateLeaseResponse;
+    return { nodeIds: data.node_ids, replayed: res.status === 200 };
+  }
+  let errBody: ErrorResponse | null = null;
+  try {
+    errBody = await res.json() as ErrorResponse;
+  } catch {
+    // non-JSON error body
+  }
+  // createLease answers 200/202 itself so it cannot go through request();
+  // it applies the same session rule on its own error path.
+  if (token && isInvalidSession(res.status, errBody)) {
+    forceLogout();
+  }
+  throw new AdminApiError(res.status, errBody);
+}
+
+/**
+ * Releases a rented relay. Drain (default) stops placement and lets the node empty;
+ * `force` pulls the deadline to now and EVICTS viewers (operator override).
+ */
+export async function releaseLease(nodeId: string, force: boolean): Promise<void> {
+  await request<void>(`${LEASES}/${encodeURIComponent(nodeId)}${force ? '?force=true' : ''}`, {
+    method: 'DELETE',
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Streamer accounts (prepaid credits)
+// ---------------------------------------------------------------------------
+
+const ACCOUNTS = '/streamer-accounts';
+
+/** Every streamer account, with the balance the server calculated. */
+export async function getStreamerAccounts(): Promise<StreamerAccount[]> {
+  return request<StreamerAccount[]>(ACCOUNTS);
+}
+
+/** One account and its newest 50 ledger entries, newest first. 404 when there is no account. */
+export async function getStreamerAccount(userId: string): Promise<StreamerAccountDetail> {
+  return request<StreamerAccountDetail>(`${ACCOUNTS}/${encodeURIComponent(userId)}`);
+}
+
+/**
+ * Records a deposit or an adjustment (201). The same `body.request_id` again for the same entry
+ * moves nothing twice; for a different entry it is 409 `MM_REQUEST_ID_REUSED`.
+ */
+export async function postAccountEntry(userId: string, body: AccountEntryBody): Promise<StreamerAccount> {
+  return request<StreamerAccount>(`${ACCOUNTS}/${encodeURIComponent(userId)}/entries`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+/** Changes the account's settings. Send only the fields that changed: unknown fields are refused. */
+export async function patchStreamerAccount(userId: string, body: AccountPatchBody): Promise<StreamerAccount> {
+  return request<StreamerAccount>(`${ACCOUNTS}/${encodeURIComponent(userId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(body),
+  });
 }

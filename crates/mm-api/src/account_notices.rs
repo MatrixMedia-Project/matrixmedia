@@ -1,0 +1,238 @@
+//! The bot's private room with each streamer, where credit notices are delivered
+//! (media path module 2).
+//!
+//! One room per streamer, created by the bot the first time something has to be said
+//! and remembered in `mm_account_rooms` (Postgres only). [`BotNotifier`] is the real
+//! [`CreditNotifier`]: it finds or creates that room and posts the text into it as an
+//! ordinary `m.text` message. Not `m.notice`: Matrix's default push rules suppress
+//! notices, and these must reach a phone.
+//!
+//! The shape follows [`crate::follow_rooms::ensure_follow_room`]: a stored room is
+//! re-invited to and returned; otherwise the room is created, stored and returned.
+//!
+//! [`newest_delivered_notice`] reads back the newest notice a streamer was sent and that
+//! is still open, for the in-app banner (`GET /_mm/client/v1/credits`).
+//!
+//! The same room carries the bot's notices to subscribers: [`disconnect_notice`] is the
+//! message sent when a creator disconnects their Stripe account from MatrixMedia.
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use mm_core::error::MMError;
+use mm_fleet::credit_notices::CreditNotifier;
+use mm_matrix::client::HomeserverClient;
+use sqlx::PgPool;
+
+use crate::client::CreditNotice;
+
+/// The createRoom body for a streamer's account room: a direct chat with the bot, the
+/// streamer invited, and history visible from the invite on, so a streamer who accepts
+/// later still reads what was sent before. No power-level override: the homeserver gives
+/// its creator (the bot) 100 before room version 12, and creator power from 12.
+pub fn account_room_body(user_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "preset": "private_chat",
+        "is_direct": true,
+        "invite": [user_id],
+        "name": "MatrixMedia account",
+        "topic": "Notices about your streaming credits",
+        "initial_state": [
+            {
+                "type": "m.room.history_visibility",
+                "state_key": "",
+                "content": { "history_visibility": "invited" }
+            }
+        ]
+    })
+}
+
+async fn stored_room(pool: &PgPool, user_id: &str) -> Result<Option<String>, MMError> {
+    sqlx::query_scalar("SELECT room_id FROM mm_account_rooms WHERE user_id = $1")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| MMError::Database(format!("account room lookup failed: {e}")))
+}
+
+/// The streamer's account room, created on first use. Returns its room id.
+///
+/// A stored room is re-invited to and returned; a re-invite the homeserver refuses (the
+/// streamer is already joined, or has left) is not an error. A room that cannot be
+/// created is.
+///
+/// Two calls racing for the same user may both create a room. The insert keeps the
+/// first and both calls return the STORED id, so every later message goes to one room;
+/// the loser's room is left behind, unused.
+pub async fn ensure_account_room(
+    pool: &PgPool,
+    hs: &HomeserverClient,
+    user_id: &str,
+) -> Result<String, MMError> {
+    if let Some(room_id) = stored_room(pool, user_id).await? {
+        if let Err(e) = hs.invite_user(&room_id, user_id).await {
+            tracing::debug!(
+                user_id = %user_id,
+                room_id = %room_id,
+                error = %e,
+                "account room re-invite refused (already joined or left); using the stored room"
+            );
+        }
+        return Ok(room_id);
+    }
+
+    let created = hs.create_room(&account_room_body(user_id)).await?;
+    sqlx::query(
+        "INSERT INTO mm_account_rooms (user_id, room_id) VALUES ($1, $2)
+         ON CONFLICT (user_id) DO NOTHING",
+    )
+    .bind(user_id)
+    .bind(&created)
+    .execute(pool)
+    .await
+    .map_err(|e| MMError::Database(format!("account room insert failed: {e}")))?;
+
+    stored_room(pool, user_id).await?.ok_or_else(|| {
+        MMError::Database("account room missing right after it was stored".to_owned())
+    })
+}
+
+/// The newest notice delivered to `user_id` that is still open (`cleared_at IS NULL`,
+/// `delivered_at IS NOT NULL`, newest by `delivered_at`), for the credits route. Only
+/// that user's rows are read. `Ok(None)` when there is none.
+pub async fn newest_delivered_notice(
+    pool: &PgPool,
+    user_id: &str,
+) -> Result<Option<CreditNotice>, MMError> {
+    let row: Option<(String, String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT kind, message, delivered_at FROM mm_credit_notices
+          WHERE user_id = $1 AND cleared_at IS NULL AND delivered_at IS NOT NULL
+          ORDER BY delivered_at DESC, id DESC
+          LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| MMError::Database(format!("credit notice lookup failed: {e}")))?;
+    Ok(row.map(|(kind, message, delivered_at)| CreditNotice {
+        kind,
+        message,
+        sent_at: delivered_at.to_rfc3339(),
+    }))
+}
+
+/// The bot's message to a subscriber whose creator disconnected their Stripe account
+/// from MatrixMedia. Access ends on `access_ends` (as a UTC date: the subscription's
+/// `current_period_end`, or for a `past_due` one the end of its grace if that comes
+/// first); Stripe keeps billing on the creator's account until the subscriber cancels
+/// there. The creator is named by `display_name`, or by `creator_mxid` when the name
+/// is missing or blank.
+pub fn disconnect_notice(
+    display_name: Option<&str>,
+    creator_mxid: &str,
+    access_ends: DateTime<Utc>,
+) -> String {
+    let creator = display_name
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(creator_mxid);
+    let ends_on = access_ends.format("%Y-%m-%d");
+    format!(
+        "{creator} disconnected their payments from MatrixMedia. Your subscription access ends \
+         on {ends_on}. Stripe keeps billing you on {creator}'s account until you cancel it \
+         there: use the link in your Stripe receipt, or ask {creator}."
+    )
+}
+
+/// How the server tells subscribers things (today: a creator's Stripe disconnect).
+#[derive(Clone)]
+pub struct SubscriberNotifier {
+    /// Delivers one message to one user; startup uses the bot's [`BotNotifier`].
+    pub sender: std::sync::Arc<dyn CreditNotifier>,
+    /// How long one webhook delivery spends on messages: none is started after it, and
+    /// one still unanswered at its end is cut off and left for the retry. It stays well
+    /// under the webhook's processing timeout, so that timeout never cancels the
+    /// delivery's work; what is left is sent by Stripe's redelivery. A message cut off
+    /// after the homeserver took it is sent again by the retry: the bot's send has no
+    /// transaction id of the caller's to make that idempotent.
+    pub send_budget: std::time::Duration,
+}
+
+impl SubscriberNotifier {
+    /// `sender` with the standard budget
+    /// ([`crate::monetization::DISCONNECT_NOTICE_BUDGET`]).
+    pub fn new(sender: std::sync::Arc<dyn CreditNotifier>) -> Self {
+        Self {
+            sender,
+            send_budget: crate::monetization::DISCONNECT_NOTICE_BUDGET,
+        }
+    }
+}
+
+/// Delivers credit notices into each streamer's account room, as the bot.
+#[derive(Clone)]
+pub struct BotNotifier {
+    pool: PgPool,
+    hs: HomeserverClient,
+}
+
+impl BotNotifier {
+    pub fn new(pool: PgPool, hs: HomeserverClient) -> Self {
+        Self { pool, hs }
+    }
+}
+
+#[async_trait]
+impl CreditNotifier for BotNotifier {
+    /// `Ok` only once the homeserver accepted the message; any failure to find or create
+    /// the room, or to send, is `Err` with the homeserver's (or database's) message.
+    async fn send(&self, user_id: &str, text: &str) -> Result<(), String> {
+        let room_id = ensure_account_room(&self.pool, &self.hs, user_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.hs
+            .send_message(&room_id, "m.text", text)
+            .await
+            .map(|_event_id| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_account_room_body_leaves_power_levels_to_the_homeserver() {
+        let body = super::account_room_body("@s:x");
+        assert!(body.get("power_level_content_override").is_none());
+        assert_eq!(body["preset"], "private_chat");
+    }
+
+    fn at(rfc3339: &str) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339(rfc3339)
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    }
+
+    #[test]
+    fn the_disconnect_notice_names_the_creator_and_the_utc_end_date() {
+        assert_eq!(
+            super::disconnect_notice(Some("Ada"), "@ada:x", at("2027-01-15T23:30:00Z")),
+            "Ada disconnected their payments from MatrixMedia. Your subscription access ends on \
+             2027-01-15. Stripe keeps billing you on Ada's account until you cancel it there: use \
+             the link in your Stripe receipt, or ask Ada."
+        );
+        // The date is the UTC date, whatever the offset it was written with.
+        assert!(
+            super::disconnect_notice(Some("Ada"), "@ada:x", at("2027-01-16T01:00:00+03:00"))
+                .contains("ends on 2027-01-15.")
+        );
+    }
+
+    #[test]
+    fn the_disconnect_notice_falls_back_to_the_mxid() {
+        for name in [None, Some(""), Some("  ")] {
+            let text = super::disconnect_notice(name, "@ada:x", at("2027-01-15T00:00:00Z"));
+            assert!(text.starts_with("@ada:x disconnected"), "{text}");
+            assert!(text.contains("on @ada:x's account"), "{text}");
+            assert!(text.ends_with("or ask @ada:x."), "{text}");
+        }
+    }
+}

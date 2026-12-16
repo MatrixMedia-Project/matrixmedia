@@ -3,6 +3,7 @@
 //! These helpers check feature flags and extract optional state components,
 //! returning well-typed errors when a precondition is not met.
 
+use mm_core::config::Config;
 use mm_core::error::{ErrorCode, MMError};
 use mm_db::Database;
 
@@ -33,8 +34,19 @@ pub(crate) fn require_donations(state: &SharedState) -> Result<(), MMError> {
 
 /// Guard: returns 501 if subscriptions specifically are disabled.
 pub(crate) fn require_subscriptions(state: &SharedState) -> Result<(), MMError> {
-    require_monetization(state)?;
-    if !state.config().monetization.subscriptions_enabled {
+    require_subscriptions_cfg(&state.config())
+}
+
+/// [`require_subscriptions`] on a config snapshot, for handlers whose state is not
+/// [`SharedState`].
+pub(crate) fn require_subscriptions_cfg(cfg: &Config) -> Result<(), MMError> {
+    if !cfg.monetization.enabled {
+        return Err(MMError::api(
+            ErrorCode::MonetizationDisabled,
+            "Monetization is not enabled",
+        ));
+    }
+    if !cfg.monetization.subscriptions_enabled {
         return Err(MMError::api(
             ErrorCode::SubscriptionsDisabled,
             "Subscriptions are not enabled",
@@ -49,6 +61,14 @@ pub(crate) fn pg_pool(state: &SharedState) -> Result<&sqlx::PgPool, MMError> {
         .pg_pool
         .as_ref()
         .ok_or_else(|| MMError::Internal("PG pool not initialized".to_string()))
+}
+
+/// The pool every catalogue read and write uses (search, categories, live, VOD,
+/// creator and federation rows). `AppState.pg_pool` is `None` when payments are
+/// off, so catalogue code must not depend on it: discovery works on every server.
+/// `signup_pool` is the same database and is always present.
+pub(crate) fn catalogue_pool(state: &SharedState) -> &sqlx::PgPool {
+    &state.signup_pool
 }
 
 /// Get the EntitlementService, returning an error if None.

@@ -138,6 +138,8 @@ mod tests {
                     cancel_url: "http://localhost/cancel".into(),
                     metadata: std::collections::HashMap::new(),
                     price_id: None,
+                    charge_mode: crate::provider::ChargeMode::Destination,
+                    automatic_tax: false,
                 },
             )
             .await;

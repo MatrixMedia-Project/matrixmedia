@@ -16,6 +16,9 @@ use crate::state::SharedState;
 #[derive(Debug, Clone, Serialize)]
 pub struct WellKnownResponse {
     pub mm_server: MMServerInfo,
+    /// The same `event_namespaces` block the token exchange returns
+    /// (ADR-0011). Additive; no client reads the manifest for it today.
+    pub event_namespaces: crate::event_namespaces::EventNamespaces,
 }
 
 /// MM server descriptor returned by the `.well-known` endpoint.
@@ -37,6 +40,15 @@ pub struct MMServerInfo {
     /// Other operators + clients read this to discover monetization rails
     /// before initiating tip / subscription flows.
     pub payment: PaymentManifest,
+    /// Federated catalogue sync capability (F3).
+    pub catalog: CatalogCapability,
+}
+
+/// Catalogue sync capability advertised to peers.
+#[derive(Debug, Clone, Serialize)]
+pub struct CatalogCapability {
+    pub enabled: bool,
+    pub version: u32,
 }
 
 /// E2EE capability descriptor for the `.well-known` response.
@@ -113,7 +125,10 @@ pub fn routes(state: SharedState) -> Router {
 }
 
 async fn wellknown_handler(State(state): State<SharedState>) -> Json<WellKnownResponse> {
-    Json(build_response(&state))
+    let mut response = build_response(&state);
+    response.event_namespaces =
+        crate::event_namespaces::load(&state.config().matrix, state.db.as_ref()).await;
+    Json(response)
 }
 
 /// Build the `.well-known` response body from the server configuration.
@@ -139,7 +154,14 @@ pub fn build_response(state: &SharedState) -> WellKnownResponse {
             },
             recording_enabled: cfg.recording.enabled,
             payment: build_payment_manifest(state),
+            catalog: CatalogCapability {
+                enabled: cfg.federation.enabled,
+                version: 1,
+            },
         },
+        // Without the namespace history (a database read); the handler fills
+        // in the full block.
+        event_namespaces: crate::event_namespaces::build(&cfg.matrix, &[]),
     }
 }
 

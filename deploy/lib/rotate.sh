@@ -27,7 +27,7 @@ _rotate_dc() {
 #   files    yes -> write_secret_files (KEY is one of the 4 file-backed secrets)
 #   render   yes -> render_templates   (KEY appears in templates/*.tmpl.*)
 #   alter    external-store step: none | alter_synapse | alter_mm_admin |
-#            alter_mm_app | capture_admin
+#            alter_mm_app | alter_mm_fleet_runner | alter_mm_media_worker | capture_admin
 #   restarts services to `up -d --force-recreate`, IN ORDER, single invocation
 #            (verifier before signer; store before client); "-" = none
 #   note     expected impact window (must not contain "|")
@@ -48,9 +48,11 @@ _rotate_plan() {
     POSTGRES_SYNAPSE_PASS)       echo "32|no|yes|alter_synapse|synapse|ALTER ROLE synapse then recreate synapse (~30s; clients retry, federation queues)" ;;
     POSTGRES_APP_ADMIN_PASS)     echo "32|yes|yes|alter_mm_admin|mm-core|ALTER ROLE mm_admin then recreate mm-core (~10-30s API gap; DB uninterrupted)" ;;
     POSTGRES_APP_PASS)           echo "32|yes|yes|alter_mm_app|-|no live consumer in the compose file; ALTER + secret-file refresh only" ;;
+    POSTGRES_FLEET_RUNNER_PASS)  echo "32|no|no|alter_mm_fleet_runner|mm-fleet-runner|ALTER ROLE mm_fleet_runner then recreate mm-fleet-runner (fleet runner restarts; no user-visible effect in P-A)" ;;
+    POSTGRES_MEDIA_WORKER_PASS)  echo "32|no|no|alter_mm_media_worker|mm-media-worker|ALTER ROLE mm_media_worker then recreate mm-media-worker (ad conversion pauses for the restart; queued jobs wait, no user-visible effect)" ;;
     REDIS_PASSWORD)              echo "32|no|yes|none|lk-redis,livekit,livekit-egress,livekit-ingress|LiveKit room-state blip; active calls drop" ;;
     TURN_PASS)                   echo "32|no|no|none|coturn,mm-switch|established relays drop and ICE-restart" ;;
-    MM_SYNAPSE_ADMIN_TOKEN)      echo "0|no|no|capture_admin|mm-core|re-login as the server owner (prompts for credentials); not randomly generated" ;;
+    MM_SYNAPSE_ADMIN_TOKEN)      echo "0|no|no|capture_admin|mm-core|signs mm-core's own Synapse account (@mm-core) in again and signs the old token out; not randomly generated" ;;
     *) return 1 ;;
   esac
 }
@@ -71,7 +73,8 @@ _rotate_keys() {
 MM_SWITCH_AUTH_SECRET MM_SIGNUP_IP_HASH_PEPPER MM_SETTINGS_ENCRYPTION_KEY \
 SYNAPSE_REGISTRATION_SECRET \
 SYNAPSE_MACAROON_SECRET SYNAPSE_FORM_SECRET POSTGRES_SYNAPSE_PASS \
-POSTGRES_APP_ADMIN_PASS POSTGRES_APP_PASS REDIS_PASSWORD \
+POSTGRES_APP_ADMIN_PASS POSTGRES_APP_PASS POSTGRES_FLEET_RUNNER_PASS POSTGRES_MEDIA_WORKER_PASS \
+REDIS_PASSWORD \
 TURN_PASS MM_SYNAPSE_ADMIN_TOKEN"
 }
 
@@ -87,6 +90,7 @@ rotate_list() {
   echo "Paired literals (rotate via their partner): LK_API_KEY -> LK_API_SECRET," \
        "TURN_USER -> TURN_PASS"
   echo "Operator-supplied (MM_STRIPE_SECRET_KEY, MM_STRIPE_WEBHOOK_SECRET," \
+       "MM_STRIPE_CONNECT_WEBHOOK_SECRET," \
        "MM_LNBITS_INVOICE_KEY, MM_LNBITS_ADMIN_KEY): rotate at the provider, then" \
        "Operator Console -> Settings -> Replace, Save, Apply & restart. Once mm-core" \
        "has stored a key, the database value wins and a new value in .env is ignored." \
@@ -104,9 +108,9 @@ _rotate_print_plan() {
   if [ "$alter" = reencrypt_settings ]; then
     echo "  resume              if ${key}_PREVIOUS is already set, an earlier rotation did not finish and this run resumes it: phases 0-1 are skipped (no new key, ${key}_PREVIOUS kept) and it continues at phase 3"
   fi
-  echo "  phase 0  PRECHECK   backup .env.secrets + secrets/ + config/ -> $MM_ROOT/rotate-backups/<ts>/ (mode 700)"
+  echo "  phase 0  PRECHECK   backup .env.secrets + secrets/ (not secrets/fleet-runner/) + config/ -> $MM_ROOT/rotate-backups/<ts>/ (mode 700)"
   if [ "$alter" = capture_admin ]; then
-    echo "  phase 1  GENERATE   none — re-login as the server owner captures a fresh Synapse token (capture_admin_token)"
+    echo "  phase 1  GENERATE   none — signing mm-core's own Synapse account (@mm-core, MM_SYNAPSE_SERVICE_PASS) in again captures a fresh token; the old one is signed out once mm-core is healthy again (after phase 3)"
   elif [ "$alter" = reencrypt_settings ]; then
     echo "  phase 1  GENERATE   copy the current value to ${key}_PREVIOUS, then openssl rand -hex $len -> _upsert_secret $key (values never logged)"
   else
@@ -123,6 +127,8 @@ _rotate_print_plan() {
     alter_synapse)  echo "  phase 2  PROPAGATE  ALTER ROLE synapse  in the synapse postgres (psql via container socket, value on stdin)" ;;
     alter_mm_admin) echo "  phase 2  PROPAGATE  ALTER ROLE mm_admin in mm-postgres (psql via container socket, value on stdin)" ;;
     alter_mm_app)   echo "  phase 2  PROPAGATE  ALTER ROLE mm_app   in mm-postgres (psql via container socket, value on stdin)" ;;
+    alter_mm_fleet_runner) echo "  phase 2  PROPAGATE  ALTER ROLE mm_fleet_runner in mm-postgres (psql via container socket, value on stdin)" ;;
+    alter_mm_media_worker) echo "  phase 2  PROPAGATE  ALTER ROLE mm_media_worker in mm-postgres (psql via container socket, value on stdin)" ;;
   esac
   if [ "$restarts" = "-" ]; then
     echo "  phase 3  RESTART    none (no live consumer)"
@@ -141,13 +147,25 @@ _rotate_print_plan() {
 _ROTATE_BACKUP_DIR=""
 
 _rotate_backup() {
-  local ts dir
+  local ts dir f
   ts="$(date +%Y%m%d-%H%M%S)"
   dir="$MM_ROOT/rotate-backups/$ts"
   mkdir -p "$dir"
   chmod 700 "$MM_ROOT/rotate-backups" "$dir"
   cp -p "$MM_ROOT/.env.secrets" "$dir/.env.secrets"
-  [ -d "$MM_ROOT/secrets" ] && cp -pR "$MM_ROOT/secrets" "$dir/secrets"
+  # secrets/ minus fleet-runner/: the runner's private key is not a rotation artifact. It
+  # must never sit beside the other backups (a rotation backup is purged and copied around
+  # as a unit), and that directory is mode 0700 owned by the container's uid, so copying it
+  # as a non-root user would abort every rotation under set -e. It is backed up separately
+  # and offline (deploy/docs/secrets-inventory.md).
+  if [ -d "$MM_ROOT/secrets" ]; then
+    mkdir -p "$dir/secrets"
+    for f in "$MM_ROOT/secrets"/* "$MM_ROOT/secrets"/.[!.]*; do
+      if [ ! -e "$f" ] && [ ! -L "$f" ]; then continue; fi   # an unmatched glob stays literal
+      if [ "${f##*/}" = fleet-runner ]; then continue; fi
+      cp -pR "$f" "$dir/secrets/"
+    done
+  fi
   [ -d "$MM_ROOT/config" ]  && cp -pR "$MM_ROOT/config"  "$dir/config"
   chmod -R go-rwx "$dir"
   _ROTATE_BACKUP_DIR="$dir"
@@ -178,16 +196,30 @@ _alter_role_password() {
   log "rotate: ALTER ROLE $role applied in $svc"
 }
 
-# MM_SYNAPSE_ADMIN_TOKEN is not generated — it IS a Synapse access token for
-# the owner account; "rotation" = log in again and persist the fresh token.
+# MM_SYNAPSE_ADMIN_TOKEN is not generated — it IS a Synapse access token of mm-core's own
+# account (lib/bootstrap.sh); "rotation" = sign that account in again with its stored
+# password and persist the fresh token. No owner credentials. The old token is kept in
+# _ROTATE_OLD_ADMIN_TOKEN and signed out by _rotate_retire_old_admin after phase 3: mm-core
+# runs on it until then, and the phase-0 rollback restores it.
+_ROTATE_OLD_ADMIN_TOKEN=""
 _rotate_capture_admin() {
-  local domain user pass
+  local domain pass
   domain="$(grep '^MM_DOMAIN=' "$MM_ROOT/.env" | head -1 | cut -d= -f2-)"
   [ -n "$domain" ] || die "rotate: MM_DOMAIN not found in $MM_ROOT/.env"
-  printf 'Owner username (Matrix localpart): ' >&2; read -r user
-  printf 'Owner password (input hidden): ' >&2; read -rs pass; printf '\n' >&2
-  capture_admin_token "$domain" "$user" "$pass"
-  warn "if the old token was leaked, also log out that device via the Synapse admin API"
+  pass="$(read_secret MM_SYNAPSE_SERVICE_PASS)"
+  [ -n "$pass" ] || die "rotate: no MM_SYNAPSE_SERVICE_PASS, so this install predates mm-core's own Synapse account. Re-run install.sh once: it creates the account and its token."
+  _ROTATE_OLD_ADMIN_TOKEN="$(read_secret MM_SYNAPSE_ADMIN_TOKEN)"
+  capture_admin_token "$domain" "$MM_SERVICE_USER" "$pass"
+}
+
+# _rotate_retire_old_admin -- sign out the token _rotate_capture_admin replaced.
+_rotate_retire_old_admin() {
+  local domain
+  [ -n "$_ROTATE_OLD_ADMIN_TOKEN" ] || return 0
+  domain="$(grep '^MM_DOMAIN=' "$MM_ROOT/.env" | head -1 | cut -d= -f2-)"
+  _synapse_logout "$domain" "$_ROTATE_OLD_ADMIN_TOKEN"
+  _ROTATE_OLD_ADMIN_TOKEN=""
+  log "rotate: signed the old MM_SYNAPSE_ADMIN_TOKEN out"
 }
 
 # _rotate_stash_previous KEY -- keep the current value as KEY_PREVIOUS so mm-core can
@@ -333,6 +365,17 @@ rotate_secret() {
   fi
   grep -q "^${key}=" "$MM_ROOT/.env.secrets" \
     || die "rotate: $key not present in $MM_ROOT/.env.secrets"
+  # The fleet runner is opt-in (compose profile "fleet", switched on by MM_FLEET_RUNNER=true in
+  # .env). Rotating its password on a host that never set it up would write a backup and a new
+  # .env.secrets value, fail at ALTER ROLE (the role does not exist) or, if it does, recreate a
+  # service the operator never enabled. Refuse before phase 0: no backup, no secret change.
+  if [ "$alter" = alter_mm_fleet_runner ] && ! grep -q '^MM_FLEET_RUNNER=true$' "$MM_ROOT/.env"; then
+    die "rotate: the fleet runner is not enabled (MM_FLEET_RUNNER is not true); see runbook C"
+  fi
+  # Same for the ad media worker (compose profile "ads", switched on by MM_MEDIA_WORKER=true).
+  if [ "$alter" = alter_mm_media_worker ] && ! grep -q '^MM_MEDIA_WORKER=true$' "$MM_ROOT/.env"; then
+    die "rotate: the ad media worker is not enabled (MM_MEDIA_WORKER is not true); see runbook C"
+  fi
   if [ "$alter" = reencrypt_settings ]; then
     compose_passes_settings_key \
       || die "rotate: $MM_ROOT/docker-compose.yml does not pass MM_SETTINGS_ENCRYPTION_KEY to mm-core; re-run install.sh to refresh it before rotating"
@@ -369,6 +412,8 @@ rotate_secret() {
     alter_synapse)  printf '%s\n' "$new" | _alter_role_password postgres    synapse  synapse  synapse ;;
     alter_mm_admin) printf '%s\n' "$new" | _alter_role_password mm-postgres postgres postgres mm_admin ;;
     alter_mm_app)   printf '%s\n' "$new" | _alter_role_password mm-postgres postgres postgres mm_app ;;
+    alter_mm_fleet_runner) printf '%s\n' "$new" | _alter_role_password mm-postgres postgres postgres mm_fleet_runner ;;
+    alter_mm_media_worker) printf '%s\n' "$new" | _alter_role_password mm-postgres postgres postgres mm_media_worker ;;
   esac
 
   if [ "$restarts" != "-" ]; then                           # phase 3
@@ -380,6 +425,8 @@ rotate_secret() {
       || _rotate_die_unhealthy "$key" "$alter" "docker compose could not recreate ${svcs[*]} (see its error above)"
     wait_healthy matrixmedia 300 || _rotate_die_unhealthy "$key" "$alter"
   fi
+  # mm-core is healthy on the new admin token: only now can the old one go.
+  if [ "$alter" = capture_admin ]; then _rotate_retire_old_admin; fi
 
   if [ "$alter" = reencrypt_settings ]; then                # phase 3b
     if ! _rotate_settings_wait_reencrypted; then

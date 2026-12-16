@@ -1,8 +1,14 @@
 http:
   routers:
     # ── Matrix / Synapse catch-all ─────────────────────────────────────────────
+    # /_synapse/admin is left out on purpose, so no router matches and Traefik answers 404:
+    # Synapse's reverse-proxy guide says not to expose the admin API. mm-core calls it on
+    # the internal network (MM_MATRIX_HOMESERVER_URL=http://synapse:8008) and the installer
+    # through docker exec, never through here. /_synapse/client (SSO, password reset,
+    # consent pages) stays routed. Keep this rule identical to the matrix-synapse label on
+    # the synapse service in deploy/docker-compose.tmpl.yml: Traefik runs both providers.
     matrix-synapse:
-      rule: "Host(`matrix.${MM_DOMAIN}`) && !PathPrefix(`/_mm`) && !PathPrefix(`/mm/v1`) && !PathPrefix(`/livekit`) && !PathPrefix(`/lk-jwt`)"
+      rule: "Host(`matrix.${MM_DOMAIN}`) && !PathPrefix(`/_mm`) && !PathPrefix(`/mm/v1`) && !PathPrefix(`/livekit`) && !PathPrefix(`/lk-jwt`) && !PathPrefix(`/_synapse/admin`)"
       entryPoints:
       - websecure
       service: matrix-synapse
@@ -12,8 +18,10 @@ http:
         certResolver: production
 
     # ── Matrix well-known (apex domain → mm-web) ───────────────────────────────
+    # Both files: clients find the homeserver from "@alice:${MM_DOMAIN}" through
+    # /.well-known/matrix/client, which 404'd while only /server was routed here.
     matrix-wellknown-server-override:
-      rule: "Host(`${MM_DOMAIN}`) && Path(`/.well-known/matrix/server`)"
+      rule: "Host(`${MM_DOMAIN}`) && PathPrefix(`/.well-known/matrix/`)"
       priority: 250
       entryPoints:
       - websecure
@@ -74,6 +82,16 @@ http:
     # ── mm-core client (/_mm/client, /_mm/webhooks) ───────────────────────────
     # /_mm/internal (the Alertmanager webhook) is deliberately not routed: it is
     # reached over the docker network only.
+    mm-federation-api:
+      rule: "Host(`matrix.${MM_DOMAIN}`) && PathPrefix(`/_mm/federation/v1`)"
+      entryPoints:
+      - websecure
+      service: mm-client
+      middlewares:
+      - security-headers
+      tls:
+        certResolver: production
+      priority: 200
     mm-client:
       rule: "Host(`matrix.${MM_DOMAIN}`) && PathPrefix(`/_mm/client`)"
       entryPoints:
@@ -86,6 +104,23 @@ http:
 
     mm-webhooks:
       rule: "Host(`matrix.${MM_DOMAIN}`) && PathPrefix(`/_mm/webhooks`)"
+      entryPoints:
+      - websecure
+      service: mm-client
+      middlewares:
+      - security-headers
+      tls:
+        certResolver: production
+
+    # ── mm-core fleet viewer proxy (/_mm/fleet) ──────────────────────────────
+    # The Flutter SDK polls GET /_mm/fleet/v1/streams/{id}/api/viewers with the
+    # MM session token for live viewer counts (FR-349b closed the direct
+    # switch viewer list, which now needs the server role). The proxy handlers
+    # are Matrix-authenticated and the count endpoint returns a bare number —
+    # no viewer ids — so this publishes nothing unauthenticated, same posture
+    # as /_mm/client. Keep in lockstep with switch_proxy.rs mounts.
+    mm-fleet:
+      rule: "Host(`matrix.${MM_DOMAIN}`) && PathPrefix(`/_mm/fleet`)"
       entryPoints:
       - websecure
       service: mm-client
@@ -125,6 +160,51 @@ http:
       middlewares:
       - security-headers
       - livekit-strip
+      tls:
+        certResolver: production
+
+    # ── Element Call (call subdomain) ─────────────────────────────────────────
+    # FILE-routed, not docker-labelled: the compose service sets
+    # traefik.enable=false, so this file is the one place call routing lives and
+    # it behaves identically whatever Docker version the host runs (cutover: NEW
+    # stays on Docker 29, no downgrade). Keep in lockstep with the comment on the
+    # element-call service in deploy/docker-compose.tmpl.yml.
+    element-call:
+      rule: "Host(`call.${MM_DOMAIN}`)"
+      entryPoints:
+      - websecure
+      service: element-call
+      middlewares:
+      - security-headers
+      tls:
+        certResolver: production
+
+    # ── lk-jwt-service ────────────────────────────────────────────────────────
+    # Same file-routing as element-call. Priority 200 keeps it ahead of the
+    # Synapse catch-all (which excludes /lk-jwt explicitly — keep both in
+    # lockstep), and lk-jwt-strip reproduces the old label middleware.
+    lk-jwt-health:
+      rule: "Host(`matrix.${MM_DOMAIN}`) && Path(`/lk-jwt/healthz`)"
+      priority: 300
+      entryPoints:
+      - websecure
+      service: lk-jwt-service
+      middlewares:
+      - lk-jwt-health-allow
+      - lk-jwt-strip
+      tls:
+        certResolver: production
+
+    lk-jwt:
+      rule: "Host(`matrix.${MM_DOMAIN}`) && PathPrefix(`/lk-jwt`)"
+      priority: 200
+      entryPoints:
+      - websecure
+      service: lk-jwt-service
+      middlewares:
+      - security-headers
+      - lk-jwt-ratelimit
+      - lk-jwt-strip
       tls:
         certResolver: production
 
@@ -189,6 +269,23 @@ http:
         prefixes:
         - /livekit
 
+    # MM_VPN_CIDR comes from the host .env (ops-owned, never committed);
+    # render.sh defaults it to loopback-only when unset.
+    lk-jwt-health-allow:
+      ipAllowList:
+        sourceRange:
+        - ${MM_VPN_CIDR}
+
+    lk-jwt-ratelimit:
+      rateLimit:
+        average: 20
+        burst: 40
+
+    lk-jwt-strip:
+      stripPrefix:
+        prefixes:
+        - /lk-jwt
+
     mm-landing-rewrite:
       replacePath:
         path: /_mm/landing/
@@ -216,6 +313,18 @@ http:
       loadBalancer:
         servers:
         - url: http://livekit:7880
+        passHostHeader: true
+
+    element-call:
+      loadBalancer:
+        servers:
+        - url: http://element-call:8080
+        passHostHeader: true
+
+    lk-jwt-service:
+      loadBalancer:
+        servers:
+        - url: http://lk-jwt-service:8080
         passHostHeader: true
 
     mm-web:

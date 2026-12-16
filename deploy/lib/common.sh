@@ -6,12 +6,31 @@ warn() { printf '%s[mm] WARN: %s%s\n' "$MM_C_YEL" "$*" "$MM_C_RST" >&2; }
 die()  { printf '%s[mm] ERROR: %s%s\n' "$MM_C_RED" "$*" "$MM_C_RST" >&2; exit 1; }
 require_cmd() { command -v "$1" >/dev/null 2>&1 || die "missing required command: $1"; }
 
-# profiles_from_env ENV_FILE -- compose profiles implied by the install mode.
+# profiles_from_env ENV_FILE -- compose profiles implied by the install config, as a
+# comma-separated COMPOSE_PROFILES value (empty when none).
 # Demo installs enable the "demo" profile (mm-fakestripe + lnbits); real-money
 # installs get NO fake payment containers.
+# MM_FLEET_RUNNER=true enables the "fleet" profile (mm-fleet-runner), which is opt-in:
+# the installer does not create its Postgres role, password or key directory. Setting
+# the switch in .env, rather than passing --profile on one command line, is what makes
+# every mmctl verb (start/stop/update/upgrade/rotate) see the service.
+# MM_MEDIA_WORKER=true enables the "ads" profile (mm-media-worker, the sandboxed ad converter)
+# the same way; its Postgres role and password are also operator steps (see the compose file).
 profiles_from_env() {
-  if grep -q '^MM_DEMO_MODE=true$' "${1:-/nonexistent}" 2>/dev/null; then echo demo; fi
+  local f="${1:-/nonexistent}" p=""
+  if grep -q '^MM_DEMO_MODE=true$' "$f" 2>/dev/null; then p="demo"; fi
+  if grep -q '^MM_FLEET_RUNNER=true$' "$f" 2>/dev/null; then p="${p:+$p,}fleet"; fi
+  if grep -q '^MM_MEDIA_WORKER=true$' "$f" 2>/dev/null; then p="${p:+$p,}ads"; fi
+  if [ -n "$p" ]; then echo "$p"; fi
+  return 0
 }
+
+# payments_seed STRIPE_KEY WEBHOOK_SECRET CONNECT_WEBHOOK_SECRET -- the first-boot seed for
+# MM_MONETIZATION_ENABLED: "true" only when all three Stripe values are set. mm-core
+# refuses to start with payments on and any one empty (the Connect secret too, outside
+# demo mode), and the Operator Console where an operator enters the keys and
+# turns payments on (deploy/docs/settings.md) is served by that same mm-core.
+payments_seed() { if [ -n "$1" ] && [ -n "$2" ] && [ -n "${3:-}" ]; then echo true; else echo false; fi; }
 
 # The env-file chain handed to `docker compose`, in precedence order (LAST WINS).
 #
@@ -31,4 +50,80 @@ compose_env_files() {
   [ -f "$MM_ROOT/versions.env" ] && MM_ENV_FILES+=(--env-file "$MM_ROOT/versions.env")
   MM_ENV_FILES+=(--env-file "$MM_ROOT/.env" --env-file "$MM_ROOT/.env.secrets")
   COMPOSE_PROFILES="$(profiles_from_env "$MM_ROOT/.env")"; export COMPOSE_PROFILES
+}
+
+# ── Install steps (the machine-readable progress protocol) ───────────────────
+#
+# install.sh announces each step as it starts. The guided setup (lib/wizard.sh) draws them
+# as a checklist; anything else that drives the installer (a control plane, a provider's
+# first-boot script) can follow the same file: set MM_PROGRESS_FILE and read one line per
+# step, tab-separated:
+#
+#   step <n> <total> <id> <label>      a step has started (the previous one is done)
+#   done <domain>                      the install finished; details in install-result.json
+#
+# A run that stops early simply ends without a `done` line, after the step that failed;
+# install.sh's exit code says it failed. Steps print nothing outside install.sh
+# (MM_INSTALL_STEPS unset), so stack_up can mark one for mmctl too.
+MM_STEP_IDS="check config download start owner verify"
+
+# mm_step_label ID -- the words shown for a step.
+mm_step_label() {
+  case "$1" in
+    check)    echo "Checking this server" ;;
+    config)   echo "Preparing configuration" ;;
+    download) echo "Downloading MatrixMedia and Matrix" ;;
+    start)    echo "Starting services" ;;
+    owner)    echo "Creating your owner account" ;;
+    verify)   echo "Checking that everything works" ;;
+    *)        echo "$1" ;;
+  esac
+}
+
+# mm_step ID -- mark step ID as started: a log line, and a line in MM_PROGRESS_FILE if set.
+mm_step() {
+  [ "${MM_INSTALL_STEPS:-0}" = 1 ] || return 0
+  local id="$1" n=0 total=0 s label
+  for s in $MM_STEP_IDS; do
+    total=$((total + 1))
+    [ "$s" = "$id" ] && n=$total
+  done
+  label="$(mm_step_label "$id")"
+  log "step $n/$total: $label"
+  if [ -n "${MM_PROGRESS_FILE:-}" ]; then
+    printf 'step\t%s\t%s\t%s\t%s\n' "$n" "$total" "$id" "$label" >> "$MM_PROGRESS_FILE"
+  fi
+  return 0
+}
+
+# _json_quote S -- S as a JSON string literal, quotes included (bootstrap.sh's _json_str
+# escapes without them; the two once shared a name, and the later-sourced one won) (quotes, backslashes and control bytes escaped).
+_json_quote() {
+  local s="$1"
+  s="${s//\\/\\\\}"; s="${s//\"/\\\"}"
+  s="$(printf '%s' "$s" | tr -d '\000-\037')"
+  printf '"%s"' "$s"
+}
+
+# write_install_result FILE DOMAIN OWNER TEMP_MODE DEMO PAYMENTS -- the summary a finished
+# install leaves for whatever drove it (mode 0600). Addresses and the owner's Matrix ID;
+# never a secret, only the file that holds a generated password.
+write_install_result() {
+  local f="$1" d="$2" u="$3" temp="$4" demo="$5" pay="$6"
+  ( umask 077
+    printf '{\n'
+    printf '  "status": "ok",\n'
+    printf '  "domain": %s,\n' "$(_json_quote "$d")"
+    printf '  "console_url": %s,\n' "$(_json_quote "https://matrix.$d/_mm/dashboard/")"
+    printf '  "studio_url": %s,\n' "$(_json_quote "https://matrix.$d/_mm/studio/")"
+    printf '  "homeserver_url": %s,\n' "$(_json_quote "https://matrix.$d")"
+    printf '  "call_url": %s,\n' "$(_json_quote "https://call.$d")"
+    printf '  "owner": %s,\n' "$(_json_quote "@$u:$d")"
+    printf '  "credentials_file": %s,\n' "$(_json_quote "$MM_ROOT/admin.credentials")"
+    printf '  "temporary": %s,\n' "$([ "$temp" = true ] && echo true || echo false)"
+    printf '  "demo_payments": %s,\n' "$([ "$demo" = true ] && echo true || echo false)"
+    printf '  "payments_on": %s\n' "$([ "$pay" = true ] && echo true || echo false)"
+    printf '}\n'
+  ) > "$f"
+  chmod 600 "$f"
 }

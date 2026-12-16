@@ -55,12 +55,18 @@ impl OwnerType {
     }
 }
 
-/// Ad creative status.
+/// Ad creative status (V044). `status` is the single gate the decision engine reads
+/// (`status = 'ready'`); the rules that move it live in `crate::lifecycle`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AdStatus {
+    /// Created; no media uploaded yet.
+    Draft,
+    /// The first conversion is queued or running; nothing live yet.
     Processing,
     Ready,
+    /// The newest conversion failed and nothing converted is live.
+    Failed,
     Paused,
     Deleted,
 }
@@ -68,11 +74,19 @@ pub enum AdStatus {
 impl AdStatus {
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::Draft => "draft",
             Self::Processing => "processing",
             Self::Ready => "ready",
+            Self::Failed => "failed",
             Self::Paused => "paused",
             Self::Deleted => "deleted",
         }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        [Self::Draft, Self::Processing, Self::Ready, Self::Failed, Self::Paused, Self::Deleted]
+            .into_iter()
+            .find(|v| v.as_str() == s)
     }
 }
 
@@ -105,6 +119,22 @@ pub struct CreativeService {
 impl CreativeService {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    /// The pool the conversion queue shares (`mm_ads::conversion_db` takes `&PgPool`).
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    /// Creatives an owner still has (anything but deleted), for `advertising.max_ads_per_creator`.
+    pub async fn count_live_by_owner(&self, owner_type: &str, owner_id: &str) -> Result<i64, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM mm_ad_creatives WHERE owner_type = $1 AND owner_id = $2 AND status <> 'deleted'",
+        )
+        .bind(owner_type)
+        .bind(owner_id)
+        .fetch_one(&self.pool)
+        .await
     }
 
     pub async fn create(&self, creative: &AdCreative) -> Result<(), sqlx::Error> {
@@ -142,6 +172,16 @@ impl CreativeService {
         .bind(id)
         .fetch_optional(&self.pool)
         .await?;
+        Ok(row.map(Into::into))
+    }
+
+    /// Like `get`, but a deleted creative is returned too (for callers that must tell
+    /// "deleted" from "never existed").
+    pub async fn get_any(&self, id: &str) -> Result<Option<AdCreative>, sqlx::Error> {
+        let row = sqlx::query_as::<_, AdCreativeRow>("SELECT * FROM mm_ad_creatives WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
         Ok(row.map(Into::into))
     }
 
@@ -195,21 +235,6 @@ impl CreativeService {
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
-    pub async fn update_status(&self, id: &str, status: &str) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "UPDATE mm_ad_creatives SET status = $1, updated_at = now() WHERE id = $2",
-        )
-        .bind(status)
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    pub async fn soft_delete(&self, id: &str) -> Result<(), sqlx::Error> {
-        self.update_status(id, "deleted").await
-    }
-
     /// List ALL ads (admin view) regardless of owner.
     pub async fn list_all(&self, limit: i64) -> Result<Vec<AdCreative>, sqlx::Error> {
         let rows = sqlx::query_as::<_, AdCreativeRow>(
@@ -221,7 +246,8 @@ impl CreativeService {
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
-    /// Partial update of an ad creative. Only non-None fields are updated.
+    /// Partial update of an ad creative. Only non-None fields are updated. A deleted creative is
+    /// never touched. Returns the rows changed: 0 when the id is unknown or the creative is deleted.
     pub async fn update(
         &self,
         id: &str,
@@ -234,10 +260,10 @@ impl CreativeService {
         cdn_url: Option<&str>,
         file_size_bytes: Option<i64>,
         mime_type: Option<&str>,
-    ) -> Result<(), sqlx::Error> {
+    ) -> Result<u64, sqlx::Error> {
         // Build dynamic SET clauses. Simple approach: always update all fields
         // using COALESCE to keep existing values when new value is NULL.
-        sqlx::query(
+        let done = sqlx::query(
             "UPDATE mm_ad_creatives SET \
              title = COALESCE($2, title), \
              placement = COALESCE($3, placement), \
@@ -249,7 +275,7 @@ impl CreativeService {
              file_size_bytes = COALESCE($9, file_size_bytes), \
              mime_type = COALESCE($10, mime_type), \
              updated_at = now() \
-             WHERE id = $1",
+             WHERE id = $1 AND status <> 'deleted'",
         )
         .bind(id)
         .bind(title)
@@ -263,7 +289,7 @@ impl CreativeService {
         .bind(mime_type)
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(done.rows_affected())
     }
 }
 

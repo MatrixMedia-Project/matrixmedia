@@ -5,6 +5,23 @@
 // installed.
 
 export { StreamViewer } from "./StreamViewer";
+
+export {
+  SwitchViewer,
+  canConnectViaSwitch,
+  switchIceServers,
+  SWITCH_ICE_SERVERS,
+  SWITCH_STUN_SERVERS,
+  SWITCH_TURN_TIMEOUT_MS,
+} from "./SwitchViewer";
+export type {
+  SwitchViewerEvents,
+  SwitchTrackEvent,
+  SwitchCaptionSegment,
+  SwitchMoveEvent,
+  SwitchViewerOptions,
+  SwitchViewerGrant,
+} from "./SwitchViewer";
 export type {
   StreamViewerOptions,
   StreamViewerEvents,

@@ -29,20 +29,22 @@ type mediaBlock struct {
 // playWebM reads a WebM file (VP8 video + Opus audio), demuxes both tracks,
 // and plays them back at the correct rate as RTP.
 func (s *FileSource) playWebM() {
-	rdr, closer, err := openSource(s.path)
-	if err != nil {
-		log.Printf("[file-source:%s] open %s failed: %v", s.id, s.path, err)
-		time.Sleep(2 * time.Second)
-		return
-	}
-	if closer != nil {
-		defer closer.Close()
-	}
-
-	raw, err := io.ReadAll(rdr)
-	if err != nil {
-		log.Printf("[file-source:%s] read failed: %v", s.id, err)
-		return
+	raw := s.data // a file already in memory (see NewFileSourceFromBytes): read in place, not copied
+	if raw == nil {
+		rdr, closer, err := openSource(s.path)
+		if err != nil {
+			log.Printf("[file-source:%s] open %s failed: %v", s.id, s.path, err)
+			time.Sleep(2 * time.Second)
+			return
+		}
+		if closer != nil {
+			defer closer.Close()
+		}
+		raw, err = io.ReadAll(rdr)
+		if err != nil {
+			log.Printf("[file-source:%s] read failed: %v", s.id, err)
+			return
+		}
 	}
 
 	var doc webmDoc
@@ -102,8 +104,13 @@ func (s *FileSource) playWebM() {
 		return
 	}
 
-	// Cache first substantial video keyframe for instant viewer start
-	if len(s.cachedKF) == 0 {
+	// Cache first substantial video keyframe for instant viewer start. Built into a local slice
+	// and published under the lock: Subscribe reads cachedKF from other goroutines.
+	s.mu.RLock()
+	needKF := len(s.cachedKF) == 0
+	s.mu.RUnlock()
+	if needKF {
+		var kf []*rtp.Packet
 		payloader := &codecs.VP8Payloader{EnablePictureID: true}
 		for _, b := range blocks {
 			if b.trackType == 1 && b.keyframe && len(b.data) > 1024 {
@@ -117,13 +124,18 @@ func (s *FileSource) playWebM() {
 						},
 						Payload: payload,
 					}
-					s.cachedKF = append(s.cachedKF, pkt)
+					kf = append(kf, pkt)
 				}
 				log.Printf("[file-source:%s] cached keyframe (%d pkts, %d bytes)",
-					s.id, len(s.cachedKF), len(b.data))
+					s.id, len(kf), len(b.data))
 				break
 			}
 		}
+		s.mu.Lock()
+		if len(s.cachedKF) == 0 {
+			s.cachedKF = kf
+		}
+		s.mu.Unlock()
 	}
 
 	// Playback

@@ -3,7 +3,8 @@ set -euo pipefail
 MM_ROOT="${MM_ROOT:-/opt/mm}"
 HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 # shellcheck disable=SC1090
-for f in common secrets render up smoke backup bootstrap rotate lifecycle; do source "$HERE/lib/$f.sh"; done
+# preflight: `check` uses its check_min.
+for f in common preflight secrets render up smoke backup bootstrap rotate lifecycle build fakestripe; do source "$HERE/lib/$f.sh"; done
 compose_env_files
 DC=(docker compose "${MM_ENV_FILES[@]}" -f "$MM_ROOT/docker-compose.yml" -p matrixmedia)
 
@@ -12,12 +13,17 @@ usage() {
 usage: mmctl <command>
 
   run           status | start | stop | restart [svc] | logs [svc]
-  day-2         check | backup | upgrade | restore [archive] | secrets
-  maintenance   rotate <secret> [--dry-run] | renew-certs | init | version
+  day-2         check | backup [--media] | upgrade [--to <tag>] | restore [archive] | secrets
+  maintenance   rotate <secret> [--dry-run] | renew-certs | init | version | fakestripe-seed
+  cutover       build [src] — natively build first-party images (no registry)
   teardown      uninstall [--purge]
 
   check       health report; changes nothing
-  upgrade     BACKS UP FIRST, then pulls + rolls + smokes. Aborts if the backup fails.
+  backup      config, secrets, signing key + both databases. --media adds uploads + recordings.
+              Keeps MM_BACKUP_KEEP_DAYS days (default 14) of backups.
+  upgrade     BACKS UP FIRST, then re-pulls the installed release + rolls + smokes.
+              --to <tag> moves to another release: downloads it, backs up, runs its installer.
+              Aborts if the backup fails.
   restore     roll back to a backup. The DB rolls FORWARD ONLY — this is the only way back.
   uninstall   stops the stack, KEEPS data. --purge destroys the data volumes forever.
 USAGE
@@ -28,15 +34,27 @@ cmd="${1:-}"; shift || true
 case "$cmd" in
   status)   "${DC[@]}" ps ;;
   start)    "${DC[@]}" up -d ;;
-  stop)     "${DC[@]}" down ;;
-  restart)  "${DC[@]}" restart "$@" ;;
+  # The fleet runner is the only thing that destroys rented GPU servers, so stop, restart and
+  # update refuse while any run (MM_FLEET_FORCE=1 overrides), and so do upgrade, restore and
+  # uninstall (the lifecycle functions call the guard themselves). A database that cannot be
+  # asked refuses the verb too, except `stop`. `stop` and `update` act on the whole stack
+  # whatever they are given; `restart` acts on the services it names, and the guard looks at
+  # all of them (none named = all).
+  stop)     fleet_runner_guard stop && "${DC[@]}" down ;;
+  restart)  fleet_runner_guard restart "$@" && "${DC[@]}" restart "$@" ;;
   logs)     "${DC[@]}" logs --tail=200 "$@" ;;
-  update)   "${DC[@]}" pull && "${DC[@]}" up -d ;;
-  backup)   backup ;;
+  update)   fleet_runner_guard update && "${DC[@]}" pull && "${DC[@]}" up -d ;;
+  backup)   backup "$@" ;;
   rotate)   rotate_cmd "$@" ;;
   init)      mm_init ;;
   check)     mm_check ;;
-  upgrade)   mm_upgrade ;;
+  upgrade)
+    case "${1:-}" in
+      "")     mm_upgrade ;;
+      --to)   mm_upgrade_to "${2:-}" ;;
+      --to=*) mm_upgrade_to "${1#--to=}" ;;
+      *)      die "unknown option $1 (usage: mmctl upgrade [--to <tag>])" ;;
+    esac ;;
   restore)   mm_restore "$@" ;;
   uninstall) mm_uninstall "$@" ;;
   secrets)   mm_secrets ;;
@@ -48,8 +66,12 @@ case "$cmd" in
     # MM_TEMP_MODE would otherwise abort here via set -e. Empty value then defaults via
     # ${MM_TEMP_MODE:-false} in self_smoke.
     MM_TEMP_MODE="$(grep -s '^MM_TEMP_MODE=' "$MM_ROOT/.env" | cut -d= -f2 || true)"; export MM_TEMP_MODE
-    self_smoke "$MM_DOMAIN" "${MM_SYNAPSE_ADMIN_TOKEN:-${MM_ADMIN_TOKEN:-}}" ;;
+    # MM_ADMIN_TOKEN, as install.sh passes: mm-core's admin API answers 401 to the Synapse token.
+    self_smoke "$MM_DOMAIN" "${MM_ADMIN_TOKEN:-}" ;;
   renew-certs) "${DC[@]}" restart traefik ;;
-  version)  echo "mmctl $(git -C "$HERE/.." rev-parse --short HEAD 2>/dev/null || echo dev)" ;;
+  fakestripe-seed) fakestripe_seed ;;
+  # A piped install has no .git; its bootstrap records the ref it downloaded instead.
+  version)  echo "mmctl $(git -C "$HERE/.." rev-parse --short HEAD 2>/dev/null || cat "$HERE/../.deploy-ref" 2>/dev/null || echo dev)" ;;
+  build)    build_firstparty "${1:-$HERE/..}" ;;
   *) usage ;;
 esac

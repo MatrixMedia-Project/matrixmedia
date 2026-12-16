@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use mm_core::config::Config;
+use mm_core::config::{Config, MediaPath};
 use mm_core::settings::{ENV_ONLY, EXCLUDED, URL_CREDENTIALS, ValueKind, find, registry};
 use mm_core::settings::{ApplyClass, Group};
 use serde_json::Value;
@@ -144,6 +144,44 @@ fn every_secret_is_skip_serialized() {
         (d.set)(&mut c, Value::String(format!("https://x.example/{S}"))).unwrap();
         let json = serde_json::to_string(&c).unwrap();
         assert!(!json.contains(S), "{} is secret but serialises", d.key);
+    }
+}
+
+/// Every registered secret must stay out of `{:?}` too, whatever its apply class
+/// (`database.url` is Bootstrap): one stray `debug!(?config)` would put it in the log.
+#[test]
+fn every_secret_is_redacted_in_debug() {
+    const S: &str = "mm-test-secret-7f3a";
+    let secrets: Vec<_> = registry().iter().filter(|d| d.secret).collect();
+    assert!(secrets.iter().any(|d| d.key == "database.url"), "database.url must be a registered secret");
+    for d in secrets {
+        let mut c = Config::default();
+        (d.set)(&mut c, Value::String(format!("https://x.example/{S}"))).unwrap();
+        for printed in [format!("{c:?}"), format!("{c:#?}")] {
+            assert!(!printed.contains(S), "{} is secret but `{{:?}}` prints it", d.key);
+        }
+    }
+}
+
+/// `skip_serializing` marks a secret whether or not the registry manages it
+/// (`cdn.signing_key` is excluded), so every field kept out of the JSON is redacted too.
+#[test]
+fn every_field_kept_out_of_json_is_redacted_in_debug() {
+    const S: &str = "mm-test-secret-7f3a";
+    let mut serialized = BTreeSet::new();
+    json_leaves(&serde_json::to_value(Config::default()).unwrap(), "", &mut serialized);
+    let hidden: Vec<String> = config_fields_from_source().difference(&serialized).cloned().collect();
+    assert!(hidden.iter().any(|k| k == "cdn.signing_key"), "unregistered secrets must be covered: {hidden:?}");
+
+    for key in hidden {
+        let mut json = Value::String(S.into());
+        for part in key.rsplit('.') {
+            json = serde_json::json!({ part: json });
+        }
+        let c: Config = serde_json::from_value(json).unwrap_or_else(|e| panic!("{key}: {e}"));
+        for printed in [format!("{c:?}"), format!("{c:#?}")] {
+            assert!(!printed.contains(S), "{key} is kept out of the JSON but `{{:?}}` prints it");
+        }
     }
 }
 
@@ -369,7 +407,7 @@ fn every_env_var_read_by_apply_env_overrides_is_accounted_for() {
 #[test]
 fn every_fleet_setting_lives_in_the_fleet_group() {
     let fleet: Vec<_> = registry().iter().filter(|d| d.key.starts_with("fleet.")).collect();
-    assert_eq!(fleet.len(), 10, "{:?}", fleet.iter().map(|d| d.key).collect::<Vec<_>>());
+    assert_eq!(fleet.len(), 26,"{:?}", fleet.iter().map(|d| d.key).collect::<Vec<_>>());
     for d in &fleet {
         assert_eq!(d.group, Group::Fleet, "{}", d.key);
     }
@@ -378,12 +416,31 @@ fn every_fleet_setting_lives_in_the_fleet_group() {
     assert_eq!(serde_json::to_value(Group::Fleet).unwrap(), serde_json::json!("fleet"));
 }
 
-/// Metering becomes editable (applies on restart: the meter reads it once at boot).
-/// Everything that can spend or cut money stays read-only until Phase B's live controls.
+/// Metering is editable (applies on restart: the meter reads it once at boot). The GPU
+/// provider knobs (create backends, region, caps, test boots, cooldown) apply live: an
+/// operator's change must take effect without a restart. Everything else that can spend
+/// or cut money stays read-only until the ops page's live controls.
 #[test]
-fn only_metering_becomes_editable_in_phase_a() {
+fn fleet_apply_classes_are_pinned() {
     for k in ["fleet.meter_interval_secs", "fleet.rating_batch"] {
         assert_eq!(find(k).unwrap().class, ApplyClass::Restart, "{k}");
+    }
+    for k in [
+        "fleet.create_backend_transcode",
+        "fleet.create_backend_fanout",
+        "fleet.default_region",
+        "fleet.max_gpu_nodes",
+        "fleet.test_boots_per_day",
+        "fleet.capacity_cooldown_secs",
+        "fleet.media_path",
+        "fleet.relay_viewer_threshold",
+        "fleet.max_relay_nodes",
+        "fleet.credit_notify_before_minutes",
+        "fleet.credit_notify_at",
+        "fleet.credit_minus_allowance_minor",
+        "fleet.credit_keep_active_threshold_minor",
+    ] {
+        assert_eq!(find(k).unwrap().class, ApplyClass::Live, "{k}");
     }
     for k in [
         "fleet.mode",
@@ -400,4 +457,49 @@ fn only_metering_becomes_editable_in_phase_a() {
             "{k} must stay read-only in phase A"
         );
     }
+}
+
+/// Ad upload limits are read per request (internal spec 2026-10-11 §5.15); the media dir is a
+/// path inside the server that must match the compose mounts, so it is bootstrap-only.
+#[test]
+fn ad_upload_limits_apply_live_and_the_media_dir_is_bootstrap() {
+    for k in [
+        "advertising.max_file_size_mb",
+        "advertising.max_duration_secs",
+        "advertising.pre_roll_max_secs",
+        "advertising.mid_roll_max_secs",
+        "advertising.min_duration_secs",
+        "advertising.max_ads_per_creator",
+        "advertising.source_retention_days",
+    ] {
+        assert_eq!(find(k).unwrap().class, ApplyClass::Live, "{k}");
+    }
+    assert!(matches!(find("advertising.media_dir").unwrap().class, ApplyClass::Bootstrap { .. }));
+}
+
+/// A typo in `MM_FLEET_MEDIA_PATH` lands in `core`, the state that rents nothing,
+/// whatever the config said — the same shape as `MM_FLEET_MODE` holding in `frozen`.
+///
+/// This is the only test in this binary that touches the environment, and no other
+/// test here reads it (the rest read config.rs as text or build configs in code), so
+/// setting one variable and restoring it does not race anything.
+#[test]
+fn an_unparseable_media_path_env_falls_back_to_core() {
+    const VAR: &str = "MM_FLEET_MEDIA_PATH";
+    let prior = std::env::var(VAR).ok();
+    // SAFETY: no other test in this binary reads or writes the environment (see above).
+    unsafe { std::env::set_var(VAR, "relay") };
+
+    let mut cfg = Config::default();
+    cfg.fleet.media_path = MediaPath::RelayAfterThreshold;
+    cfg.apply_env_overrides();
+
+    // SAFETY: as above.
+    unsafe {
+        match prior {
+            Some(v) => std::env::set_var(VAR, v),
+            None => std::env::remove_var(VAR),
+        }
+    }
+    assert_eq!(cfg.fleet.media_path, MediaPath::Core);
 }

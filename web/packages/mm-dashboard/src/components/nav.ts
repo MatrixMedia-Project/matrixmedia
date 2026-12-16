@@ -15,8 +15,10 @@ export const CREATOR_NAV: readonly NavItem[] = [
   { to: '/creator',             label: 'Home',      icon: '▣' },
   { to: '/creator/earnings',    label: 'Earnings',  icon: '$' },
   { to: '/creator/analytics',   label: 'Analytics', icon: '↗' },
+  { to: '/creator/discover',    label: 'Discover',  icon: '⌕' },
   { to: '/creator/tiers',       label: 'Tiers',     icon: '✱' },
   { to: '/creator/subscribers', label: 'Audience',  icon: '♥' },
+  { to: '/creator/overlay',     label: 'Overlay',   icon: '✦' },
   { to: '/creator/profile',     label: 'Profile',   icon: '⚡' },
 ] as const;
 
@@ -32,6 +34,8 @@ export const OPERATOR_NAV: readonly NavItem[] = [
   { to: '/subscriptions',  label: 'Subscriptions',   icon: '★', group: 'Monetization' },
   { to: '/content-gates',  label: 'Content Gates',   icon: '⛔', group: 'Monetization' },
   { to: '/ads',            label: 'Ads',             icon: '■', group: 'Monetization' },
+  { to: '/payments-sandbox', label: 'Payments Sandbox', icon: '◍', group: 'Monetization' },
+  { to: '/streamer-accounts', label: 'Streamer accounts', icon: '◈', group: 'Monetization' },
 
   { to: '/users',          label: 'Users',           icon: '☺', group: 'People', groupLabel: 'People' },
   { to: '/creators',       label: 'Creators',        icon: '☆', group: 'People' },

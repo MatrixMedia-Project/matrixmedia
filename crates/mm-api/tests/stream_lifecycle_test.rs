@@ -29,7 +29,7 @@ use tokio::sync::Mutex;
 use mm_api::stream_lifecycle::{
     EndContext, MarkerContext, RecordingRelease, StreamSweeper, SweepPolicy,
     end_and_finalise_stream, end_and_finalise_stream_with_reason, finalize_stream_marker,
-    republish_active_marker, sweep_tick,
+    sweep_tick,
 };
 use mm_core::config::{Config, MatrixConfig};
 use mm_core::metrics::Metrics;
@@ -38,7 +38,6 @@ use mm_core::types::{RoomId, StreamId, StreamStatus, UserId};
 use mm_db::models::Stream;
 use mm_db::{Database, PgDatabase};
 use mm_matrix::client::HomeserverClient;
-use mm_matrix::events::StreamEventContent;
 use mm_sfu::{
     CreateRoomRequest, EgressInfo, EgressStatus, ParticipantInfo, ParticipantPermissions,
     RoomStats, SfuAdapter, SfuError, SfuRoom, SfuToken,
@@ -478,6 +477,8 @@ fn end_ctx<'a>(
         sfu,
         switch,
         pg_pool: pool,
+        catalogue_pool: None,
+        trending: None,
         public_url: "https://mm.example",
         switch_call_timeout: Duration::from_secs(5),
     }
@@ -629,6 +630,7 @@ async fn seed_stream(db: &PgDatabase, tag: &str) -> (String, Stream) {
             "audio",
             Some(&format!("sfu-{tag}")),
             None,
+            "core",
         )
         .await
         .expect("create stream");
@@ -818,8 +820,8 @@ async fn sweep_marks_stale_stream_ended_and_writes_marker() {
 }
 
 /// Flow: the sweep respects the resume grace window — a stream inside the
-/// window stays live with no Matrix write, an occupied SFU room clears the
-/// clock, and a host resume republishes the active marker at generation 2.
+/// window stays live with no Matrix write, and an occupied SFU room (the host
+/// reconnected) clears the clock so the sweep never kills the resumed stream.
 #[tokio::test]
 async fn sweep_respects_resume_grace_window() {
     let Some(pool) = try_pool().await else {
@@ -832,7 +834,7 @@ async fn sweep_respects_resume_grace_window() {
 
     let (stub, base_url) = spawn_stub(StatePutMode::AlwaysOk).await;
     let db = PgDatabase::from_pool(pool.clone());
-    let (matrix_room_id, stream) = seed_stream(&db, "sweep-grace").await;
+    let (_matrix_room_id, stream) = seed_stream(&db, "sweep-grace").await;
     let stream_id = StreamId(stream.id.clone());
 
     let client = hs_client(&base_url);
@@ -858,45 +860,6 @@ async fn sweep_respects_resume_grace_window() {
         stub.stream_state_puts().is_empty(),
         "no Matrix write inside the grace window"
     );
-
-    // Host resumes: republish bumps marker_generation to 2.
-    let base_content = StreamEventContent {
-        stream_id: stream.id.clone(),
-        status: "active".to_string(),
-        host_user_id: stream.host_user_id.clone(),
-        title: stream.title.clone(),
-        media_type: stream.media_type.clone(),
-        video_config: None,
-        viewer_url: None,
-        mm_server_url: None,
-        mm_matrix_server: Some("localhost".to_string()),
-        federation_enabled: Some(false),
-        participant_count: 0,
-        e2ee_enabled: None,
-        e2ee_algorithm: None,
-        e2ee_key_id: None,
-        e2ee_key_generation: None,
-        started_at_ms: 0,
-        updated_at_ms: 0,
-        marker_generation: 1,
-    };
-    let (event_id, generation) =
-        republish_active_marker(&ctx, &stream, &matrix_room_id, base_content)
-            .await
-            .expect("republish must succeed");
-    assert_eq!(generation, 2, "resume republish bumps the generation");
-
-    let puts = stub.stream_state_puts();
-    assert_eq!(puts.len(), 1);
-    assert_eq!(puts[0].body["status"], "active");
-    assert_eq!(puts[0].body["marker_generation"], 2);
-    assert!(puts[0].body["updated_at_ms"].as_i64().unwrap() > 0);
-    assert!(puts[0].body["started_at_ms"].as_i64().unwrap() > 0);
-
-    // New state-event id persisted (push edge for "host is back").
-    let row = db.get_stream(&stream_id).await.unwrap().unwrap();
-    assert_eq!(row.state_event_id.as_deref(), Some(event_id.as_str()));
-    assert_eq!(row.marker_generation, 2);
 
     // Host reconnected to the SFU: the sweep clears the emptiness clock and
     // never kills the resumed stream.
@@ -1266,12 +1229,14 @@ async fn sweep_end_finalises_the_switch_recording_and_removes_the_source() {
     assert_eq!(report.ended, vec![stream.id.clone()], "{report:?}");
 
     // The switch closed the recording and dropped the dead source; the SFU room went last.
+    // The row is already `ended` when the source goes: removing it tells the viewers the
+    // broadcast is over, and the stream they then re-check must no longer read as live.
     assert_eq!(
         journal.entries(),
         vec![
             format!("record_finalise {source} | stream=active switch_rec=recording/none"),
-            format!("remove_source {source} | stream=active switch_rec=ready/pending"),
-            format!("delete_room sfu-sweep-rec | stream=active switch_rec=ready/pending"),
+            format!("remove_source {source} | stream=ended switch_rec=ready/pending"),
+            format!("delete_room sfu-sweep-rec | stream=ended switch_rec=ready/pending"),
         ]
     );
     assert_eq!(
@@ -1336,8 +1301,8 @@ async fn the_shared_end_path_keeps_end_streams_step_order() {
         vec![
             "stop_egress EG_fallback | stream=active switch_rec=recording/none".to_string(),
             format!("record_finalise {source} | stream=active switch_rec=recording/none"),
-            format!("remove_source {source} | stream=active switch_rec=ready/pending"),
-            "delete_room sfu-end-order | stream=active switch_rec=ready/pending".to_string(),
+            format!("remove_source {source} | stream=ended switch_rec=ready/pending"),
+            "delete_room sfu-end-order | stream=ended switch_rec=ready/pending".to_string(),
         ]
     );
     assert_eq!(db.get_stream(&StreamId(stream.id.clone())).await.unwrap().unwrap().status, "ended");
@@ -1590,6 +1555,72 @@ async fn ending_an_already_ended_stream_only_repeats_the_media_cleanup() {
     assert_eq!(removals, 2);
 }
 
+/// The media is cut even when the DB transition fails. A force-stopped broadcast must stop
+/// reaching viewers whatever the database does: the switch source and the SFU room go,
+/// and only then is the DB error returned (the sweep retries the still-active row). The
+/// transition runs before the source removal so viewers re-checking on the switch's
+/// "ended" message see the row ended; it must not take the media cleanup hostage.
+#[tokio::test]
+async fn a_failed_db_transition_still_cuts_the_media() {
+    let Some(pool) = try_pool().await else {
+        eprintln!("MM_DATABASE_URL not set — skipping");
+        return;
+    };
+    ensure_migrations(&pool).await;
+    let _guard = lifecycle_lock().lock().await;
+
+    let (_stub, base_url) = spawn_stub(StatePutMode::AlwaysOk).await;
+    let db = PgDatabase::from_pool(pool.clone());
+    let (_matrix_room_id, stream) = seed_stream(&db, "end-db-fails").await;
+    let source = switch_source_id(&stream.id);
+
+    // Real Postgres failure: this stream's row refuses every UPDATE.
+    sqlx::query(&format!(
+        "CREATE OR REPLACE FUNCTION mm_test_refuse_end() RETURNS trigger AS $$ \
+         BEGIN IF NEW.id = '{}' THEN RAISE EXCEPTION 'injected end failure'; END IF; \
+         RETURN NEW; END $$ LANGUAGE plpgsql",
+        stream.id
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("DROP TRIGGER IF EXISTS mm_test_refuse_end ON mm_streams").execute(&pool).await.unwrap();
+    sqlx::query(
+        "CREATE TRIGGER mm_test_refuse_end BEFORE UPDATE ON mm_streams \
+         FOR EACH ROW EXECUTE FUNCTION mm_test_refuse_end()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let journal = Journal::default();
+    let switch = spawn_switch(&journal, None).await;
+    let sfu = StubSfu::empty().journaled(&journal, &Observer { pool: pool.clone(), stream_id: stream.id.clone() });
+    let client = hs_client(&base_url);
+    let matrix_cfg = test_matrix_config(&base_url);
+    let metrics = Metrics::new();
+    let ctx = MarkerContext { hs_client: &client, db: &db, matrix: &matrix_cfg, metrics: &metrics };
+
+    let result =
+        end_and_finalise_stream(&end_ctx(ctx, &sfu, Some(&switch), Some(&pool)), &stream, RecordingRelease::Withhold).await;
+
+    sqlx::query("DROP TRIGGER mm_test_refuse_end ON mm_streams").execute(&pool).await.unwrap();
+    sqlx::query("DROP FUNCTION mm_test_refuse_end()").execute(&pool).await.unwrap();
+
+    assert!(result.is_err(), "the DB failure is returned: {result:?}");
+    let entries = journal.entries();
+    assert!(
+        entries.iter().any(|e| e.starts_with(&format!("remove_source {source}"))),
+        "the switch source must go despite the DB failure: {entries:?}"
+    );
+    assert!(
+        entries.iter().any(|e| e.starts_with("delete_room ")),
+        "the SFU room must go despite the DB failure: {entries:?}"
+    );
+    assert_eq!(db.get_stream(&StreamId(stream.id.clone())).await.unwrap().unwrap().status, "active");
+    assert_eq!(metrics.streams_ended_total.get(), 0);
+}
+
 /// A wedged mm-switch cannot hang an end (the host's request or a sweep tick): each switch
 /// call in the end path is bounded by `switch_call_timeout`, and the end goes on.
 #[tokio::test]
@@ -1724,4 +1755,395 @@ async fn a_host_end_never_announces_a_hidden_recording() {
     assert_eq!(announced_recordings(&stub), vec![open.clone()]);
     assert!(hidden_state(&pool, &moderated).await.0, "still hidden");
     assert_eq!(hidden_state(&pool, &open).await, (false, false));
+}
+
+/// Search (C1): a host end writes a recording's `vod` catalogue row only when the stream's
+/// room is a listed channel (a local `kind=room` catalogue row exists for it). A room that
+/// is not a channel (encrypted, invite-only, unlisted, MatrixMedia off) gets none.
+#[tokio::test]
+async fn a_host_end_catalogues_its_recordings_only_in_a_listed_channel() {
+    let Some(pool) = try_pool().await else {
+        eprintln!("MM_DATABASE_URL not set — skipping");
+        return;
+    };
+    ensure_migrations(&pool).await;
+    let _guard = lifecycle_lock().lock().await;
+
+    let (_stub, base_url) = spawn_stub(StatePutMode::AlwaysOk).await;
+    let db = PgDatabase::from_pool(pool.clone());
+    let journal = Journal::default();
+    let switch = spawn_switch(&journal, None).await;
+    let sfu = StubSfu::empty();
+    let client = hs_client(&base_url);
+    let matrix_cfg = test_matrix_config(&base_url);
+    let metrics = Metrics::new();
+    let origin = matrix_cfg.server_name.clone();
+
+    let mut catalogued = Vec::new();
+    for listed in [false, true] {
+        let (matrix_room_id, stream) =
+            seed_stream(&db, if listed { "vod-channel" } else { "vod-private" }).await;
+        assert!(stream.discoverable && !stream.e2ee_enabled, "a catalogable stream");
+        if listed {
+            let channel = mm_db::catalog_db::room_entry(&origin, &matrix_room_id, "Listed");
+            mm_db::catalog_db::upsert_entry(&pool, &channel).await.expect("channel row");
+        }
+        let open = seed_switch_recording(&pool, &stream).await;
+        let ctx = MarkerContext { hs_client: &client, db: &db, matrix: &matrix_cfg, metrics: &metrics };
+        let mut end = end_ctx(ctx, &sfu, Some(&switch), Some(&pool));
+        end.catalogue_pool = Some(&pool);
+        end_and_finalise_stream(&end, &stream, RecordingRelease::Publish)
+            .await
+            .expect("the end succeeds");
+        let has_row: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM mm_public_catalogue
+                            WHERE origin_server = $1 AND kind = 'vod' AND resource_id = $2)",
+        )
+        .bind(&origin)
+        .bind(&open)
+        .fetch_one(&pool)
+        .await
+        .expect("catalogue read");
+        catalogued.push((listed, has_row));
+        sqlx::query("DELETE FROM mm_public_catalogue WHERE resource_id = ANY($1)")
+            .bind(vec![open.clone(), matrix_room_id.clone()])
+            .execute(&pool)
+            .await
+            .expect("cleanup");
+    }
+    assert_eq!(catalogued, vec![(false, false), (true, true)]);
+}
+
+/// A stream keeps the media path state it started in. The state is read
+/// from the live settings when the stream starts (`starting_media_path`, what stream
+/// creation stores) and written on the row; changing the setting afterwards changes the
+/// state of new streams only.
+#[tokio::test]
+async fn a_stream_keeps_the_state_it_started_in() {
+    use mm_core::config::{FleetMode, MediaPath};
+    use mm_core::config_handle::ConfigHandle;
+
+    let Some(pool) = try_pool().await else {
+        eprintln!("MM_DATABASE_URL not set — skipping");
+        return;
+    };
+    ensure_migrations(&pool).await;
+    // The sweep tests count every active stream: start none while one runs.
+    let _guard = lifecycle_lock().lock().await;
+    let db = PgDatabase::from_pool(pool.clone());
+
+    let mut config = Config::default();
+    config.fleet.mode = FleetMode::On;
+    config.fleet.media_path = MediaPath::RelayAfterThreshold;
+    let live = ConfigHandle::new(config.clone());
+
+    let start = |tag: &'static str| {
+        let db = &db;
+        let live = &live;
+        async move {
+            let room = db
+                .get_or_create_room(&RoomId(format!(
+                    "!media-path-{tag}-{}:localhost",
+                    uuid::Uuid::new_v4()
+                )))
+                .await
+                .expect("create room");
+            db.create_stream(
+                room.id,
+                &UserId("@host:localhost".to_string()),
+                Some("Media path fixture"),
+                "video",
+                None,
+                None,
+                mm_api::client::starting_media_path(&live.load()).as_str(),
+            )
+            .await
+            .expect("create stream")
+        }
+    };
+    let stored = |id: String| {
+        let db = &db;
+        async move {
+            db.get_stream(&StreamId(id))
+                .await
+                .expect("read stream")
+                .expect("stream exists")
+                .media_path
+        }
+    };
+
+    let early = start("early").await;
+    assert_eq!(early.media_path, "relay_after_threshold");
+
+    // The setting goes back to core while the stream is live.
+    config.fleet.media_path = MediaPath::Core;
+    live.store(config.clone());
+    assert_eq!(
+        stored(early.id.clone()).await,
+        "relay_after_threshold",
+        "a change of fleet.media_path never touches a stream that already started"
+    );
+    let late = start("late").await;
+    assert_eq!(
+        stored(late.id.clone()).await,
+        "core",
+        "new streams take the new setting"
+    );
+
+    // Under a fleet that is not on, every state is core.
+    config.fleet.media_path = MediaPath::RelayAfterThreshold;
+    config.fleet.mode = FleetMode::Frozen;
+    live.store(config);
+    let frozen = start("frozen").await;
+    assert_eq!(stored(frozen.id.clone()).await, "core");
+
+    for id in [early.id, late.id, frozen.id] {
+        db.update_stream_status(&StreamId(id), StreamStatus::Ended)
+            .await
+            .expect("end stream");
+    }
+}
+
+/// Mark a stream paused `secs` ago, as the pause watcher does (the mark is in the DB, so a
+/// fresh sweeper after a restart sees it).
+async fn mark_paused(pool: &PgPool, stream: &Stream, secs: i64) {
+    sqlx::query(
+        "UPDATE mm_streams SET paused_since = now() - make_interval(secs => $2), \
+         pause_reason = 'publisher_gone' WHERE id = $1",
+    )
+    .bind(&stream.id)
+    .bind(secs as f64)
+    .execute(pool)
+    .await
+    .expect("mark stream paused");
+}
+
+/// A marked stream past the grace is ended in ONE tick by a fresh sweeper (no in-memory clock
+/// needed); the pause length is observed.
+#[tokio::test]
+async fn a_stream_paused_past_the_limit_is_ended_in_one_tick() {
+    let Some(pool) = try_pool().await else {
+        eprintln!("MM_DATABASE_URL not set — skipping");
+        return;
+    };
+    ensure_migrations(&pool).await;
+    let _guard = lifecycle_lock().lock().await;
+    quiesce_active_streams(&pool).await;
+
+    let (_stub, base_url) = spawn_stub(StatePutMode::AlwaysOk).await;
+    let db = PgDatabase::from_pool(pool.clone());
+    let (_room, stream) = seed_stream(&db, "paused-past").await;
+    mark_paused(&pool, &stream, 601).await;
+
+    let client = hs_client(&base_url);
+    let matrix_cfg = test_matrix_config(&base_url);
+    let metrics = Metrics::new();
+    let ctx = MarkerContext { hs_client: &client, db: &db, matrix: &matrix_cfg, metrics: &metrics };
+    let sfu = StubSfu::empty();
+    let mut sweeper = StreamSweeper::new();
+    let empty: HashSet<String> = HashSet::new();
+
+    let observed = mm_core::metrics_global::STREAM_PAUSE_SECONDS.get_sample_count();
+    let report = sweeper
+        .run_once(&end_ctx(ctx, &sfu, None, Some(&pool)), Some(&empty), liveness(Duration::from_secs(600)))
+        .await;
+
+    assert_eq!(report.ended_paused, vec![stream.id.clone()], "{report:?}");
+    assert!(report.ended.contains(&stream.id));
+    assert_eq!(sweeper.tracked(), 0);
+    let row = db.get_stream(&StreamId(stream.id.clone())).await.unwrap().unwrap();
+    assert_eq!(row.status, "ended");
+    assert!(row.paused_since.is_none(), "ending clears the mark");
+    assert!(mm_core::metrics_global::STREAM_PAUSE_SECONDS.get_sample_count() > observed);
+}
+
+/// A marked stream inside the limit is left alone and keeps no in-memory clock.
+#[tokio::test]
+async fn a_stream_paused_inside_the_limit_keeps_no_clock() {
+    let Some(pool) = try_pool().await else {
+        eprintln!("MM_DATABASE_URL not set — skipping");
+        return;
+    };
+    ensure_migrations(&pool).await;
+    let _guard = lifecycle_lock().lock().await;
+    quiesce_active_streams(&pool).await;
+
+    let (_stub, base_url) = spawn_stub(StatePutMode::AlwaysOk).await;
+    let db = PgDatabase::from_pool(pool.clone());
+    let (_room, stream) = seed_stream(&db, "paused-inside").await;
+    mark_paused(&pool, &stream, 30).await;
+
+    let client = hs_client(&base_url);
+    let matrix_cfg = test_matrix_config(&base_url);
+    let metrics = Metrics::new();
+    let ctx = MarkerContext { hs_client: &client, db: &db, matrix: &matrix_cfg, metrics: &metrics };
+    let sfu = StubSfu::empty();
+    let mut sweeper = StreamSweeper::new();
+    let empty: HashSet<String> = HashSet::new();
+
+    let report = sweeper
+        .run_once(&end_ctx(ctx, &sfu, None, Some(&pool)), Some(&empty), liveness(Duration::from_secs(600)))
+        .await;
+
+    assert!(report.ended_paused.is_empty() && !report.ended.contains(&stream.id), "{report:?}");
+    assert_eq!(sweeper.tracked(), 0, "a marked stream keeps no in-memory clock");
+    let row = db.get_stream(&StreamId(stream.id.clone())).await.unwrap().unwrap();
+    assert_eq!(row.status, "active");
+
+    db.update_stream_status(&StreamId(stream.id.clone()), StreamStatus::Ended)
+        .await
+        .expect("cleanup");
+}
+
+/// A marked stream whose source is live again is never ended, however old the mark.
+#[tokio::test]
+async fn a_paused_stream_whose_source_is_live_again_is_not_ended() {
+    let Some(pool) = try_pool().await else {
+        eprintln!("MM_DATABASE_URL not set — skipping");
+        return;
+    };
+    ensure_migrations(&pool).await;
+    let _guard = lifecycle_lock().lock().await;
+    quiesce_active_streams(&pool).await;
+
+    let (_stub, base_url) = spawn_stub(StatePutMode::AlwaysOk).await;
+    let db = PgDatabase::from_pool(pool.clone());
+    let (_room, stream) = seed_stream(&db, "paused-live").await;
+    mark_paused(&pool, &stream, 3600).await;
+
+    let client = hs_client(&base_url);
+    let matrix_cfg = test_matrix_config(&base_url);
+    let metrics = Metrics::new();
+    let ctx = MarkerContext { hs_client: &client, db: &db, matrix: &matrix_cfg, metrics: &metrics };
+    let sfu = StubSfu::empty();
+    let mut sweeper = StreamSweeper::new();
+    let live: HashSet<String> = HashSet::from([switch_source_id(&stream.id)]);
+
+    let report = sweeper
+        .run_once(&end_ctx(ctx, &sfu, None, Some(&pool)), Some(&live), liveness(Duration::from_secs(600)))
+        .await;
+
+    assert!(report.ended_paused.is_empty() && !report.ended.contains(&stream.id), "{report:?}");
+    assert_eq!(sweeper.tracked(), 0);
+    let row = db.get_stream(&StreamId(stream.id.clone())).await.unwrap().unwrap();
+    assert_eq!(row.status, "active");
+
+    db.update_stream_status(&StreamId(stream.id.clone()), StreamStatus::Ended)
+        .await
+        .expect("cleanup");
+}
+
+/// Shared setup for the pause pins: one stream marked paused `paused_secs` ago.
+async fn paused_fixture(
+    pool: &PgPool,
+    tag: &str,
+    paused_secs: i64,
+) -> (PgDatabase, Stream, String) {
+    let (_stub, base_url) = spawn_stub(StatePutMode::AlwaysOk).await;
+    let db = PgDatabase::from_pool(pool.clone());
+    let (_room, stream) = seed_stream(&db, tag).await;
+    mark_paused(pool, &stream, paused_secs).await;
+    (db, stream, base_url)
+}
+
+/// An unreadable switch list (`None`) changes nothing: a stream marked past the limit stays,
+/// mark kept, no clock.
+#[tokio::test]
+async fn an_unreadable_switch_list_never_ends_a_paused_stream() {
+    let Some(pool) = try_pool().await else {
+        eprintln!("MM_DATABASE_URL not set — skipping");
+        return;
+    };
+    ensure_migrations(&pool).await;
+    let _guard = lifecycle_lock().lock().await;
+    quiesce_active_streams(&pool).await;
+    let (db, stream, base_url) = paused_fixture(&pool, "paused-unknown", 601).await;
+
+    let client = hs_client(&base_url);
+    let matrix_cfg = test_matrix_config(&base_url);
+    let metrics = Metrics::new();
+    let ctx = MarkerContext { hs_client: &client, db: &db, matrix: &matrix_cfg, metrics: &metrics };
+    let sfu = StubSfu::empty();
+    let mut sweeper = StreamSweeper::new();
+
+    let report = sweeper
+        .run_once(&end_ctx(ctx, &sfu, None, Some(&pool)), None, liveness(Duration::from_secs(600)))
+        .await;
+
+    assert!(report.ended_paused.is_empty() && !report.ended.contains(&stream.id), "{report:?}");
+    assert_eq!(sweeper.tracked(), 0);
+    let row = db.get_stream(&StreamId(stream.id.clone())).await.unwrap().unwrap();
+    assert_eq!(row.status, "active");
+    assert!(row.paused_since.is_some(), "the mark is kept");
+
+    db.update_stream_status(&StreamId(stream.id.clone()), StreamStatus::Ended)
+        .await
+        .expect("cleanup");
+}
+
+/// With the liveness rule off (no grace) a marked stream is not ended.
+#[tokio::test]
+async fn a_paused_stream_is_not_ended_while_the_liveness_rule_is_off() {
+    let Some(pool) = try_pool().await else {
+        eprintln!("MM_DATABASE_URL not set — skipping");
+        return;
+    };
+    ensure_migrations(&pool).await;
+    let _guard = lifecycle_lock().lock().await;
+    quiesce_active_streams(&pool).await;
+    let (db, stream, base_url) = paused_fixture(&pool, "paused-grace-off", 7200).await;
+
+    let client = hs_client(&base_url);
+    let matrix_cfg = test_matrix_config(&base_url);
+    let metrics = Metrics::new();
+    let ctx = MarkerContext { hs_client: &client, db: &db, matrix: &matrix_cfg, metrics: &metrics };
+    let sfu = StubSfu::empty();
+    let mut sweeper = StreamSweeper::new();
+    let empty: HashSet<String> = HashSet::new();
+    let policy = SweepPolicy { grace: None, max_broadcast: Some(Duration::from_secs(10 * 3600)) };
+
+    let report = sweeper
+        .run_once(&end_ctx(ctx, &sfu, None, Some(&pool)), Some(&empty), policy)
+        .await;
+
+    assert!(report.ended_paused.is_empty() && !report.ended.contains(&stream.id), "{report:?}");
+    let row = db.get_stream(&StreamId(stream.id.clone())).await.unwrap().unwrap();
+    assert_eq!(row.status, "active");
+
+    db.update_stream_status(&StreamId(stream.id.clone()), StreamStatus::Ended)
+        .await
+        .expect("cleanup");
+}
+
+/// A marked stream past the duration cap is ended by the cap (over_max_duration), not as paused.
+#[tokio::test]
+async fn a_paused_stream_past_the_duration_cap_is_reported_as_over_max() {
+    let Some(pool) = try_pool().await else {
+        eprintln!("MM_DATABASE_URL not set — skipping");
+        return;
+    };
+    ensure_migrations(&pool).await;
+    let _guard = lifecycle_lock().lock().await;
+    quiesce_active_streams(&pool).await;
+    let (db, stream, base_url) = paused_fixture(&pool, "paused-over-cap", 7200).await;
+    backdate_start(&pool, &stream, 3 * 3600).await;
+
+    let client = hs_client(&base_url);
+    let matrix_cfg = test_matrix_config(&base_url);
+    let metrics = Metrics::new();
+    let ctx = MarkerContext { hs_client: &client, db: &db, matrix: &matrix_cfg, metrics: &metrics };
+    let sfu = StubSfu::empty();
+    let mut sweeper = StreamSweeper::new();
+    let empty: HashSet<String> = HashSet::new();
+    let policy = SweepPolicy {
+        grace: Some(Duration::from_secs(600)),
+        max_broadcast: Some(Duration::from_secs(2 * 3600)),
+    };
+
+    let report = sweeper
+        .run_once(&end_ctx(ctx, &sfu, None, Some(&pool)), Some(&empty), policy)
+        .await;
+
+    assert!(report.over_max_duration.contains(&stream.id), "{report:?}");
+    assert!(!report.ended_paused.contains(&stream.id), "{report:?}");
 }

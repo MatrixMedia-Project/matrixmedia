@@ -458,6 +458,7 @@ mod tests {
         base.monetization.postgres_url = "postgres://x".into();
         base.monetization.stripe_secret_key = "sk_test_x".into();
         base.monetization.webhook_signing_secret = "whsec_x".into();
+        base.monetization.connect_webhook_signing_secret = "whsec_connect_0123456789abcdef0123456789".into();
         assert!(validate_config(&base, DEV).is_ok(), "fixture must start valid");
         let ov = apply_overlay(
             &base,
@@ -647,6 +648,7 @@ mod tests {
         base.monetization.postgres_url = "postgres://x".into();
         base.monetization.stripe_secret_key = "sk_test_x".into();
         base.monetization.webhook_signing_secret = "whsec_x".into();
+        base.monetization.connect_webhook_signing_secret = "whsec_connect_0123456789abcdef0123456789".into();
         let rows = [secret_row(&r, "monetization.stripe_secret_key", json!("sk_test_mock_x"), 1)];
 
         let ov = apply_overlay(&base, &rows, Some(&r), RELEASE);
@@ -669,6 +671,7 @@ mod tests {
         c.monetization.postgres_url = "postgres://x".into();
         c.monetization.stripe_secret_key = "sk_test_mock_x".into();
         c.monetization.webhook_signing_secret = "whsec_x".into();
+        c.monetization.connect_webhook_signing_secret = "whsec_connect_0123456789abcdef0123456789".into();
         assert!(validate_config(&c, DEV).is_ok());
         assert!(validate_config(&c, RELEASE).is_err());
     }

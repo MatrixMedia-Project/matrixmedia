@@ -4,7 +4,27 @@ One command stands up a complete, self-hosted MatrixMedia stack — Matrix chat,
 voice/video calls, live streaming + recordings, and the creator monetization
 suite — behind its own Traefik with automatic Let's Encrypt TLS.
 
+**New here?** Follow the step-by-step guide, [docs/install.md](../docs/install.md) (requirements, firewall ports, DNS, signing in, backups, troubleshooting), or hand an AI agent [docs/install-agent.md](../docs/install-agent.md). This page is the reference.
+
 ## Install — pick one
+
+**Guided (asks a few questions):**
+
+```bash
+sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/MatrixMedia-Project/matrixmedia/main/deploy/install.sh)"
+```
+
+With no `--domain`/`--no-domain`/`--vendor-subdomain` and a terminal to ask in, the
+installer runs a guided setup (`lib/wizard.sh`): it checks the server, asks for the address
+(try-it or own domain, with a live DNS check), the owner account and payments, shows a
+review, then runs itself with the answers as the flags below and draws the steps as a
+checklist. `--wizard` forces it. `--non-interactive`, any mode flag, or no terminal at all
+(cloud-init, CI, `ssh host cmd` without `-t`) keeps the flags-only path. The questions are
+read from `/dev/tty`. Piped into sudo (`curl … | sudo bash`) they cannot be: sudo's
+`use_pty` (the default on Ubuntu 22.04+ and Debian 12) runs a command whose stdin is not a
+terminal in a background process group of its own pty, where reading the terminal fails
+(EIO). The wizard detects that (`/proc/$$/stat`: pgrp ≠ tpgid) and prints the
+`sudo bash -c "$(curl …)"` form above instead. `curl … | bash` as root works either way.
 
 **Instant (nothing needed, throwaway):**
 
@@ -24,6 +44,13 @@ curl -fsSL https://raw.githubusercontent.com/MatrixMedia-Project/matrixmedia/mai
 
 Docker is installed automatically if missing. Add `--demo` for the fake-payment demo stack (never in real-money production).
 
+The piped one-liner downloads the repository (`main`, the latest release) into
+`/opt/mm/src` and runs the installer from there; `mmctl` is linked from that copy, so
+leave it in place. To install a specific release instead, set the tag:
+`curl -fsSL …/install.sh | sudo MM_DEPLOY_REF=<tag> bash -s -- --domain …`.
+Already cloned the repo? `sudo deploy/install.sh --domain …` runs from your checkout and
+downloads nothing.
+
 ### Owner login
 
 The person who deploys the server is its **owner/admin**. Pass the username and
@@ -35,8 +62,9 @@ login) and the installer provisions you as a Synapse admin on the new server:
     --admin-user alice --admin-pass 'your-password'
 ```
 
-You then sign in at `https://matrix.example.com` as `@alice:example.com` with
-full owner/admin rights. If you omit the flags, the installer prompts for them
+You then sign in to the Operator Console at `https://matrix.example.com/_mm/dashboard/`
+as `@alice:example.com` with full owner/admin rights, and to any Matrix app with the
+homeserver `example.com`. If you omit the flags, the installer prompts for them
 (interactive) or generates a random `admin` account saved to
 `/opt/mm/admin.credentials` (non-interactive). Each deployment is an independent
 Matrix homeserver, so this owner account is local to your server.
@@ -45,12 +73,51 @@ When piped through `curl | bash` the installer cannot prompt, so omitting
 `--admin-user`/`--admin-pass` generates an admin account (credentials in
 `/opt/mm/admin.credentials`); pass the flags explicitly to choose your own.
 
+`https://matrix.<domain>/` serves a small welcome page, copied from `landing/` into
+`/opt/mm/web/landing` (`lib/landing.sh`). It shows the server's name, links to the Creator
+Studio and the Operator Console, and a public contact address: `--support-email`, or
+`--email` without it. The installer never overwrites a site you put in that folder
+yourself.
+
+mm-core talks to Synapse's admin API with its own account, `@mm-core:<domain>`
+(password `MM_SYNAPSE_SERVICE_PASS` in `.env.secrets`), never with the owner's
+session. So the owner can change their password freely, and a re-run of the
+installer leaves the owner account alone unless `--admin-user`/`--admin-pass`
+is passed.
+
+### Driving the installer from a program
+
+- `MM_PROGRESS_FILE=<file>`: one tab-separated line per step as it starts
+  (`step <n> <total> <id> <label>`; ids `check config download start owner verify`) and
+  `done <domain>` at the end. A failed run ends after the step that failed, with a
+  non-zero exit code. The guided setup reads the same file.
+- `$MM_ROOT/install-result.json` (0600): written by a finished install. Domain, console,
+  studio, homeserver and call URLs, the owner's Matrix ID, the credentials file's path,
+  and whether the install is temporary or in demo mode. No secrets.
+- `MM_ADMIN_PASS=<password>`: the owner password, instead of `--admin-pass` (which
+  every local user can read in `ps`).
+- `MM_PUBLIC_IP=<ipv4>`: the server's public address, when the lookup through
+  ifconfig.me/ipify gives the wrong one or is blocked. With `MM_ALLOW_PRIVATE_IP=1` as
+  well, a private (RFC 1918) address is accepted: a lab or LAN install, whose calls and
+  streams reach only devices on that network. `--no-domain` then names it
+  `<ip-dashed>.sslip.io`. Neither is stored: set both again for every re-run and
+  `mmctl upgrade`, or a `--no-domain` install re-derives its name from the address
+  ifconfig.me sees and becomes a different server (the guided setup refuses that case).
+
+### Re-running the installer
+
+A re-run converges: it keeps secrets, data and the owner account. If an install
+already completed (`/opt/mm/admin.credentials` exists), it first runs
+`mmctl backup` and stops if that fails, because the one-liner fetches `main` and a
+newer release migrates the database forward. `MM_SKIP_BACKUP=1` skips that backup.
+
 ## Day-2 operations
 
 ```
 mmctl check                 health report; changes nothing
-mmctl backup                config + both databases → $MM_ROOT/backups/
-mmctl upgrade               backs up FIRST, then pulls + rolls + smokes
+mmctl backup [--media]      config + signing key + both databases → $MM_ROOT/backups/
+mmctl upgrade               backs up FIRST, then re-pulls the installed pins + rolls + smokes
+mmctl upgrade --to <tag>    moves to another release (downloads it, backs up, runs its installer)
 mmctl restore [archive]     roll back to a backup (destructive; asks first)
 mmctl secrets               which secrets exist (never prints a value)
 mmctl uninstall [--purge]   stop the stack; --purge destroys the data volumes
@@ -69,7 +136,26 @@ backup is not a courtesy taken alongside the upgrade — it IS the rollback, and
 that proceeded without one would have silently removed your only exit.
 
 If an upgrade rolls but the smoke test fails, mmctl prints the exact restore command. Do
-not "roll back" by starting an older image: the schema has already moved.
+not "roll back" by starting an older image: the schema has already moved. For the same
+reason `mmctl upgrade --to` refuses a release older than the installed one.
+
+`mmctl upgrade --to <tag>` downloads the tag into `$MM_ROOT/src.new` first (a wrong tag
+changes nothing), takes and verifies the backup, then replaces `$MM_ROOT/src` and runs
+that release's `install.sh` with this install's domain, email and mode (read from
+`.env`). The backup's config tarball carries `versions.env` and `docker-compose.yml`, so
+`mmctl restore` brings back the old release's image pins along with its databases. It
+re-runs without `--build`: a natively built install re-runs `install.sh --build` instead.
+
+### Backups
+
+`mmctl backup` writes one timestamped set to `$MM_ROOT/backups/`, every file 0600:
+`config-<ts>.tar.gz` (config, `.env`, `.env.secrets`, `versions.env`,
+`docker-compose.yml` and Synapse's signing key) and a `pg_dump` of each database.
+`--media` adds `media-<ts>.tar` with the `synapse-data` and `recordings-data` volumes
+(uploads, recordings); `mmctl restore` does not restore it (see
+[docs/install.md](../docs/install.md#backups) for the command). After a fully successful
+backup, sets older than `MM_BACKUP_KEEP_DAYS` days (default 14, `0` keeps all; set it in
+`.env`) are deleted.
 
 ## Topology
 
@@ -85,7 +171,8 @@ not "roll back" by starting an older image: the schema has already moved.
         Postgres ×2 · Redis · coturn · lk-jwt · (fakestripe in demo)
 ```
 
-Everything runs on a private `mm_network`; only Traefik publishes ports.
+Everything runs on a private `mm_network`. Traefik publishes the web ports (80/443);
+LiveKit, coturn and mm-switch publish their media ports (see the port table below).
 
 ## Hostnames & ports
 
@@ -93,7 +180,7 @@ Everything runs on a private `mm_network`; only Traefik publishes ports.
 |---|---|
 | `example.com` (apex) | `.well-known/matrix/{server,client}` |
 | `matrix.example.com` | Synapse, mm-core API, mm-switch, web SPAs, LiveKit, lk-jwt |
-| `call.example.com` | Element Call (docker-label router) |
+| `call.example.com` | Element Call (file-based router in `config/traefik-dynamic.yaml`) |
 | `:80` / `:443` | Traefik (HTTP→HTTPS redirect; ACME) |
 | `3478`, `5349`, UDP relay range | coturn (TURN/STUN) |
 
@@ -102,26 +189,33 @@ Everything runs on a private `mm_network`; only Traefik publishes ports.
 - **Bring your own domain** (`--domain example.com`): you point `example.com`,
   `matrix.`, and `call.` at this host's IP. The installer gates on DNS resolving
   before requesting certs.
-- **Vendor subdomain** (`--vendor-subdomain myorg`): yields
-  `myorg.matrixmedia.app`, already pointed at us — no DNS step.
+- **Vendor subdomain** (`--vendor-subdomain myorg`): **not available yet.** It is meant to
+  yield `myorg.matrixmedia.app` with no DNS step, but the vendor DNS behind it is not live,
+  so an install with this flag cannot get certificates. Use `--domain`.
 
 ## TLS: HTTP-01
 
 DNS-01/wildcard certificates arrive with the vendor-subdomain feature (P2) — today only HTTP-01 is supported.
 
-## Day-2 operations: `mmctl`
+## All `mmctl` commands
 
-Installed to `/usr/local/bin/mmctl`.
+Installed to `/usr/local/bin/mmctl` (a link into the installer's copy of `deploy/`). Run as root.
 
 | Command | Does |
 |---|---|
 | `mmctl status` | container/health table |
-| `mmctl start` / `stop` | bring the stack up / down |
+| `mmctl start` / `stop` | bring the stack up / down (data kept) |
 | `mmctl restart [svc]` | restart all or one service |
 | `mmctl logs [svc]` | tail logs |
-| `mmctl update` | pull newer image tags + re-up (no secret regen) |
-| `mmctl backup` | tar configs + `pg_dumpall` both Postgres instances |
 | `mmctl doctor` | re-run the self-smoke probes |
+| `mmctl check` | health report: containers, disk, backup age; changes nothing |
+| `mmctl backup [--media]` | tar config, env files, pins and the signing key, and `pg_dump` each database; `--media` adds the media volumes. Prunes sets older than `MM_BACKUP_KEEP_DAYS` (14) |
+| `mmctl upgrade` | backup FIRST, then re-pull the **installed** release's pins + roll + smoke |
+| `mmctl upgrade --to <tag>` | move to another release: download it, refuse a downgrade, backup FIRST, run its installer ([docs/install.md](../docs/install.md#upgrading-to-a-new-release)) |
+| `mmctl update` | pull + re-up **without** a backup; prefer `mmctl upgrade` |
+| `mmctl restore [archive]` | roll back to a backup (destructive; asks first) |
+| `mmctl secrets` | which secrets exist (never prints a value) |
+| `mmctl uninstall [--purge]` | stop the stack; `--purge` destroys the data volumes |
 | `mmctl rotate <secret> [--dry-run]` | rotate a generated secret in dependency order ([runbooks](docs/rotation-runbooks.md)) |
 | `mmctl rotate --list` | show the rotation dependency map |
 | `mmctl renew-certs` | restart Traefik to refresh ACME |

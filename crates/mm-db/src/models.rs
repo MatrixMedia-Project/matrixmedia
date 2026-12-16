@@ -81,6 +81,132 @@ pub struct Stream {
     /// incremented on every republish for the same stream id (resume,
     /// terminal event). Legacy rows read back as 1.
     pub marker_generation: i32,
+    /// Standing link-access posture (V058): `"members"` (default — a share
+    /// link alone grants nothing) or `"public"` (a live share grant for
+    /// this stream is honored). Legacy rows read back as `"members"`.
+    pub link_access: String,
+    /// Anonymous-paywall price in sats (V059). `None` = no price set (the
+    /// pre-V059 behavior); `Some(n)` with `n > 0` = share-link viewers
+    /// must pay `n` sats. Legacy rows read back as `None`.
+    pub paywall_price_sats: Option<i64>,
+    /// The media path state the stream was fixed in when it started (V066):
+    /// `"core"`, `"relay_after_threshold"` or `"relay_entry"`. Written once, at
+    /// create; a later change of the `fleet.media_path` setting never touches it.
+    /// Legacy rows read back as `"core"`.
+    #[serde(default = "default_media_path")]
+    pub media_path: String,
+    /// When this stream's relays were stopped (V067). `None` while they run, and
+    /// for rows from a database without the column.
+    #[serde(default)]
+    pub relays_stopped_at: Option<DateTime<Utc>>,
+    /// Discovery category (V069). `None` = uncategorised.
+    #[serde(default)]
+    pub category_id: Option<uuid::Uuid>,
+    /// Discovery tags (V069), normalised lowercase, at most 5.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// BCP-47 language tag (V069).
+    #[serde(default)]
+    pub language: Option<String>,
+    /// Content rating (V069): `"general"` or `"mature"`.
+    #[serde(default = "default_content_rating")]
+    pub content_rating: String,
+    /// A moderator forced the rating (V069); the creator cannot change it.
+    #[serde(default)]
+    pub rating_forced: bool,
+    /// Owner discoverability switch (V070): false = unlisted, never
+    /// written to the public catalogue / announced.
+    #[serde(default = "default_discoverable")]
+    pub discoverable: bool,
+    /// The host's "Allow Lightning tips" switch (V079), set at go-live: false =
+    /// `POST /donations` refuses the Lightning rail for this stream.
+    #[serde(default = "default_allow_lightning_tips")]
+    pub allow_lightning_tips: bool,
+    /// Since when the stream is paused (V068). `None` while it is not. A paused stream
+    /// keeps `status = "active"`.
+    #[serde(default)]
+    pub paused_since: Option<DateTime<Utc>>,
+    /// Why it is paused: `"host"` or `"publisher_gone"`. `None` while not paused.
+    #[serde(default)]
+    pub pause_reason: Option<String>,
+}
+
+fn default_discoverable() -> bool {
+    true
+}
+
+fn default_allow_lightning_tips() -> bool {
+    true
+}
+
+/// The choices a host makes at go-live that are stored in the same insert as
+/// the stream row, so it never exists, not even for a moment, without them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamSwitches {
+    /// V070: false = unlisted.
+    pub discoverable: bool,
+    /// V079: false = no Lightning tips.
+    pub allow_lightning_tips: bool,
+}
+
+impl Default for StreamSwitches {
+    /// What an app that sends neither field gets.
+    fn default() -> Self {
+        Self {
+            discoverable: default_discoverable(),
+            allow_lightning_tips: default_allow_lightning_tips(),
+        }
+    }
+}
+
+/// One row of the public discovery catalogue (V070). Only public,
+/// discoverable resources ever get a row; see `catalog_db`.
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct CatalogueEntry {
+    pub origin_server: String,
+    /// `live` | `vod` | `room` | `creator` | `category`
+    pub kind: String,
+    pub resource_id: String,
+    pub room_id: Option<String>,
+    pub host_user_id: Option<String>,
+    pub title: Option<String>,
+    pub category_slug: Option<String>,
+    pub tags: Vec<String>,
+    pub language: Option<String>,
+    pub content_rating: String,
+    pub min_tier_level: Option<i32>,
+    /// `live` | `available` | `stale`
+    pub status: String,
+    pub thumbnail_hint: Option<String>,
+    pub viewer_count: i32,
+    /// `local` | `feed` | `directory` | `catalog` | `publicrooms`
+    pub provenance: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+fn default_content_rating() -> String {
+    "general".to_string()
+}
+
+/// Normalise discovery tags: trim, remove leading `#`s (a `#` inside a
+/// tag, as in `c#`, stays), lowercase, drop empties and duplicates, cap
+/// at 5 (categories-tags spec).
+pub fn normalise_tags(tags: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for tag in tags {
+        let t = tag.trim().trim_start_matches('#').trim().to_lowercase();
+        if !t.is_empty() && !out.contains(&t) {
+            out.push(t);
+        }
+        if out.len() >= 5 {
+            break;
+        }
+    }
+    out
+}
+
+fn default_media_path() -> String {
+    "core".to_string()
 }
 
 impl Stream {
@@ -114,6 +240,43 @@ impl Stream {
                 .try_get::<i64, _>("marker_generation")
                 .map(|v| v as i32)
                 .unwrap_or(1),
+            link_access: row
+                .try_get("link_access")
+                .unwrap_or(None)
+                .unwrap_or_else(|| "members".to_string()),
+            paywall_price_sats: row.try_get("paywall_price_sats").unwrap_or(None),
+            media_path: row
+                .try_get("media_path")
+                .unwrap_or(None)
+                .unwrap_or_else(default_media_path),
+            relays_stopped_at: row
+                .try_get::<Option<String>, _>("relays_stopped_at")
+                .unwrap_or(None)
+                .as_deref()
+                .map(parse_datetime),
+            category_id: row
+                .try_get::<Option<String>, _>("category_id")
+                .unwrap_or(None)
+                .and_then(|s| uuid::Uuid::parse_str(&s).ok()),
+            tags: row
+                .try_get::<String, _>("tags")
+                .ok()
+                .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+                .unwrap_or_default(),
+            language: row.try_get("language").unwrap_or(None),
+            content_rating: row
+                .try_get("content_rating")
+                .unwrap_or(None)
+                .unwrap_or_else(default_content_rating),
+            rating_forced: row.try_get::<i64, _>("rating_forced").unwrap_or(0) != 0,
+            discoverable: row.try_get::<i64, _>("discoverable").unwrap_or(1) != 0,
+            allow_lightning_tips: row.try_get::<i64, _>("allow_lightning_tips").unwrap_or(1) != 0,
+            paused_since: row
+                .try_get::<Option<String>, _>("paused_since")
+                .unwrap_or(None)
+                .as_deref()
+                .map(parse_datetime),
+            pause_reason: row.try_get("pause_reason").unwrap_or(None),
         })
     }
 
@@ -141,6 +304,28 @@ impl Stream {
             min_tier_level: row.try_get("min_tier_level").unwrap_or(None),
             ended_event_id: row.try_get("ended_event_id").unwrap_or(None),
             marker_generation: row.try_get("marker_generation").unwrap_or(1),
+            link_access: row
+                .try_get("link_access")
+                .unwrap_or(None)
+                .unwrap_or_else(|| "members".to_string()),
+            paywall_price_sats: row.try_get("paywall_price_sats").unwrap_or(None),
+            media_path: row
+                .try_get("media_path")
+                .unwrap_or(None)
+                .unwrap_or_else(default_media_path),
+            relays_stopped_at: row.try_get("relays_stopped_at").unwrap_or(None),
+            category_id: row.try_get("category_id").unwrap_or(None),
+            tags: row.try_get("tags").unwrap_or_default(),
+            language: row.try_get("language").unwrap_or(None),
+            content_rating: row
+                .try_get("content_rating")
+                .unwrap_or(None)
+                .unwrap_or_else(default_content_rating),
+            rating_forced: row.try_get("rating_forced").unwrap_or(false),
+            discoverable: row.try_get("discoverable").unwrap_or(true),
+            allow_lightning_tips: row.try_get("allow_lightning_tips").unwrap_or(true),
+            paused_since: row.try_get("paused_since").unwrap_or(None),
+            pause_reason: row.try_get("pause_reason").unwrap_or(None),
         })
     }
 }
@@ -300,6 +485,34 @@ pub struct Recording {
     pub mp4_status: String,
     /// Storage key of the MP4 rendition (e.g. `/data/recordings/{id}.mp4`).
     pub mp4_key: Option<String>,
+    /// Standing link-access posture (V058): `"members"` (default — a share
+    /// link alone grants nothing) or `"public"` (a live share grant for
+    /// this recording is honored). Legacy rows read back as `"members"`.
+    pub link_access: String,
+    /// Anonymous-paywall price in sats (V059). `None` = no price set (the
+    /// pre-V059 behavior); `Some(n)` with `n > 0` = share-link viewers
+    /// must pay `n` sats. Legacy rows read back as `None`.
+    pub paywall_price_sats: Option<i64>,
+}
+
+/// One caption track for a recording (V057): a WebVTT sibling in one
+/// language, `source` or `translated`. The file lives next to the recording
+/// (e.g. `/data/recordings/{id}.en.vtt`) and is served by nginx on the
+/// existing `/_mm/recordings/` route as `text/vtt`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptionTrack {
+    /// mm-core `mm_recordings.id` this track belongs to.
+    pub recording_id: String,
+    /// BCP-47-ish language tag, e.g. `en`. Lowercase by convention.
+    pub lang: String,
+    /// `source` (transcribed) or `translated`.
+    pub kind: String,
+    /// `pending` | `ready` | `failed`. Only `ready` rows may be served.
+    pub status: String,
+    /// Storage key of the .vtt file, e.g. `/data/recordings/{id}.en.vtt`.
+    pub storage_key: Option<String>,
+    /// Per-language recording summary, once the summarisation step lands.
+    pub summary_text: Option<String>,
 }
 
 impl Recording {
@@ -331,6 +544,11 @@ impl Recording {
                 .try_get("mp4_status")
                 .unwrap_or_else(|_| "none".to_string()),
             mp4_key: row.try_get("mp4_key").unwrap_or(None),
+            link_access: row
+                .try_get("link_access")
+                .unwrap_or(None)
+                .unwrap_or_else(|| "members".to_string()),
+            paywall_price_sats: row.try_get("paywall_price_sats").unwrap_or(None),
         })
     }
 
@@ -360,6 +578,11 @@ impl Recording {
                 .try_get("mp4_status")
                 .unwrap_or_else(|_| "none".to_string()),
             mp4_key: row.try_get("mp4_key").unwrap_or(None),
+            link_access: row
+                .try_get("link_access")
+                .unwrap_or(None)
+                .unwrap_or_else(|| "members".to_string()),
+            paywall_price_sats: row.try_get("paywall_price_sats").unwrap_or(None),
         })
     }
 }
@@ -469,6 +692,16 @@ pub struct Donation {
     /// Hex-encoded SHA256 payment hash extracted from [bolt11] at insert
     /// time. The verification endpoint compares `SHA256(preimage)` to this.
     pub payment_hash: Option<String>,
+    /// Per-user sandbox marker (V047), set at WRITE time. Mock rows must
+    /// never reach real disbursement; clients badge them, never hide them.
+    #[serde(default)]
+    pub is_mock: bool,
+    /// The Stripe account the tip's checkout session lives on: the creator's
+    /// own account for a direct charge, `None` for the platform account.
+    /// Written with the row, so a webhook for the session never finds the
+    /// row without it.
+    #[serde(default)]
+    pub stripe_account_id: Option<String>,
 }
 
 /// Donation status enum (string representation for DB).
@@ -555,6 +788,20 @@ pub struct Subscription {
     pub cancelled_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Per-user sandbox marker (V047), set at WRITE time — see [Donation].
+    #[serde(default)]
+    pub is_mock: bool,
+}
+
+/// One row of the payments-sandbox allowlist (V047). Absent row = REAL
+/// provider (fail closed toward real money, never toward mock).
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct MockUser {
+    pub user_id: String,
+    pub enabled: bool,
+    pub auto_settle: bool,
+    pub updated_by: Option<String>,
+    pub updated_at: DateTime<Utc>,
 }
 
 /// Subscription status enum (string representation for DB).
@@ -628,6 +875,17 @@ pub enum InteractionType {
     Share,
 }
 
+/// Per-action interaction counts for one stream, plus whether a given
+/// user liked it. Backs `GET /streams/{id}/interactions` so clients can
+/// render like counts instead of hardcoding zero.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct InteractionSummary {
+    pub views: i64,
+    pub likes: i64,
+    pub shares: i64,
+    pub liked_by_me: bool,
+}
+
 impl InteractionType {
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -657,6 +915,26 @@ pub struct CreatorFollow {
     pub created_at: DateTime<Utc>,
 }
 
+/// The hidden personal Matrix room for one (follower, creator) pair (V065).
+/// The user never sees this room in any UI; membership in it IS the follow
+/// for notification purposes (follow = join, unfollow = leave).
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct FollowRoom {
+    pub follower_user_id: String,
+    pub creator_user_id: String,
+    pub room_id: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// A streamer-side block (V065): the blocked user cannot follow the
+/// creator and receives no follow-room updates.
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct CreatorBlock {
+    pub creator_user_id: String,
+    pub blocked_user_id: String,
+    pub created_at: DateTime<Utc>,
+}
+
 /// A cached trending entry (PostgreSQL).
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct TrendingEntry {
@@ -675,11 +953,26 @@ pub struct ContentCategory {
     pub description: Option<String>,
     pub icon_url: Option<String>,
     pub display_order: i32,
+    /// Stable slug so servers can match categories (V069).
+    #[serde(default)]
+    pub slug: Option<String>,
+    /// Optional external taxonomy id (V069).
+    #[serde(default)]
+    pub external_id: Option<String>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalise_tags_removes_only_leading_hashes() {
+        let raw: Vec<String> = ["#C#", "##Music", "# jazz", "lo#fi", "#", "c#"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(normalise_tags(&raw), vec!["c#", "music", "jazz", "lo#fi"]);
+    }
 
     #[test]
     fn test_donation_status_roundtrip() {
@@ -785,7 +1078,7 @@ mod tests {
 ///
 /// Supports RFC 3339 (`2026-04-03T12:00:00+00:00`) and SQLite's
 /// `datetime('now')` format (`2026-04-03 12:00:00`).
-fn parse_datetime(s: &str) -> DateTime<Utc> {
+pub(crate) fn parse_datetime(s: &str) -> DateTime<Utc> {
     // Try RFC 3339 first (our writes use this format).
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
         return dt.with_timezone(&Utc);

@@ -22,11 +22,11 @@
 pub mod bolt11;
 pub mod config;
 pub mod donations;
-pub mod lnbits;
 pub mod lnurl;
 pub mod mock;
 pub mod provider;
 pub mod registry;
+pub mod sats;
 pub mod stripe;
 
 // Phase 7b

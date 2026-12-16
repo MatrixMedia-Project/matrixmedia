@@ -24,6 +24,16 @@ use std::{num::NonZeroU32, sync::Arc};
 /// Sweeping every 1024 calls keeps the amortised cost negligible.
 const RETAIN_EVERY: u64 = 1024;
 
+/// Edits one stream's info accepts per minute (`PATCH /streams/{id}`), as a burst.
+pub const STREAM_EDITS_PER_MINUTE: u32 = 10;
+
+/// The window a quota of `n` calls is spread over.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Period {
+    Hour,
+    Minute,
+}
+
 #[derive(Clone)]
 pub struct SignupRateLimiter {
     inner: Arc<DefaultKeyedRateLimiter<String>>,
@@ -32,9 +42,23 @@ pub struct SignupRateLimiter {
 
 impl SignupRateLimiter {
     pub fn new(per_ip_per_hour: u32) -> Self {
-        let q = NonZeroU32::new(per_ip_per_hour.max(1)).expect("max(1) ensures non-zero");
+        Self::with_period(Period::Hour, per_ip_per_hour)
+    }
+
+    /// Same limiter, but a fixed `n` calls per minute: a burst of `n`, then one more
+    /// call every `60 / n` seconds as the quota refills.
+    pub fn per_minute(n: u32) -> Self {
+        Self::with_period(Period::Minute, n)
+    }
+
+    fn with_period(period: Period, n: u32) -> Self {
+        let q = NonZeroU32::new(n.max(1)).expect("max(1) ensures non-zero");
+        let quota = match period {
+            Period::Hour => Quota::per_hour(q),
+            Period::Minute => Quota::per_minute(q),
+        };
         Self {
-            inner: Arc::new(RateLimiter::keyed(Quota::per_hour(q))),
+            inner: Arc::new(RateLimiter::keyed(quota)),
             calls: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -80,19 +104,34 @@ impl SignupRateLimiter {
     }
 }
 
-/// A [`SignupRateLimiter`] whose per-hour quota follows the live config. A quota change
+/// A [`SignupRateLimiter`] whose quota (per hour, or per minute for
+/// [`LiveQuotaLimiter::per_minute`]) follows the live config. A quota change
 /// swaps in a fresh limiter (existing counters reset) — acceptable: the quota only
 /// changes when an operator saves a new value.
 pub struct LiveQuotaLimiter {
+    period: Period,
     current: arc_swap::ArcSwap<(u32, SignupRateLimiter)>,
 }
 
 impl LiveQuotaLimiter {
     pub fn new(per_hour: u32) -> Self {
-        Self { current: arc_swap::ArcSwap::from_pointee((per_hour, SignupRateLimiter::new(per_hour))) }
+        Self::with_period(Period::Hour, per_hour)
     }
 
-    /// `Ok(())` if allowed under `per_hour`; `Err(retry_after_ms)` if limited.
+    /// Same limiter, but `n` calls per minute instead of per hour.
+    pub fn per_minute(per_minute: u32) -> Self {
+        Self::with_period(Period::Minute, per_minute)
+    }
+
+    fn with_period(period: Period, n: u32) -> Self {
+        Self {
+            period,
+            current: arc_swap::ArcSwap::from_pointee((n, SignupRateLimiter::with_period(period, n))),
+        }
+    }
+
+    /// `Ok(())` if allowed under `n` calls per the limiter's period (hour for `new`,
+    /// minute for `per_minute`); `Err(retry_after_ms)` if limited.
     ///
     /// The swap to a fresh limiter on a quota change goes through `rcu`
     /// (compare-and-swap, retried on contention) rather than a plain
@@ -103,12 +142,12 @@ impl LiveQuotaLimiter {
     /// STALE one. `rcu` recomputes against the latest value on every retry, so the
     /// value it leaves in place is always consistent with a quota it actually saw,
     /// never a lost update.
-    pub fn allow(&self, key: &str, per_hour: u32) -> Result<(), u64> {
+    pub fn allow(&self, key: &str, n: u32) -> Result<(), u64> {
         self.current.rcu(|cur| {
-            if cur.0 == per_hour {
+            if cur.0 == n {
                 cur.clone()
             } else {
-                Arc::new((per_hour, SignupRateLimiter::new(per_hour)))
+                Arc::new((n, SignupRateLimiter::with_period(self.period, n)))
             }
         });
         self.current.load().1.allow(key)
@@ -146,6 +185,25 @@ mod tests {
     }
 
     #[test]
+    fn fixed_per_minute_quota_is_a_burst_per_key() {
+        let rl = SignupRateLimiter::per_minute(STREAM_EDITS_PER_MINUTE);
+        for _ in 0..STREAM_EDITS_PER_MINUTE {
+            assert!(rl.allow("stream-a").is_ok(), "within the burst");
+        }
+        let ms = rl
+            .allow("stream-a")
+            .expect_err("one past the burst is blocked");
+        assert!(
+            ms > 0 && ms <= 60_000,
+            "retry_after_ms {ms} must be in (0, 60s]"
+        );
+        assert!(
+            rl.allow("stream-b").is_ok(),
+            "another key has its own bucket"
+        );
+    }
+
+    #[test]
     fn live_quota_follows_the_configured_value() {
         let l = LiveQuotaLimiter::new(1);
         assert!(l.allow("1.2.3.4", 1).is_ok());
@@ -155,6 +213,35 @@ mod tests {
             assert!(l.allow("1.2.3.4", 3).is_ok());
         }
         assert!(l.allow("1.2.3.4", 3).is_err());
+    }
+
+    #[test]
+    fn per_minute_quota_allows_n_then_blocks() {
+        let l = LiveQuotaLimiter::per_minute(3);
+        for _ in 0..3 {
+            assert!(l.allow("A", 3).is_ok(), "within the per-minute quota");
+        }
+        let ms = l.allow("A", 3).expect_err("4th call in the minute is blocked");
+        assert!(ms > 0 && ms <= 60_000, "retry_after_ms {ms} must be in (0, 60s]");
+    }
+
+    #[test]
+    fn per_minute_keys_are_independent() {
+        let l = LiveQuotaLimiter::per_minute(1);
+        assert!(l.allow("A", 1).is_ok());
+        assert!(l.allow("A", 1).is_err());
+        assert!(l.allow("B", 1).is_ok(), "another key has its own bucket");
+    }
+
+    #[test]
+    fn per_minute_change_keeps_the_period() {
+        let l = LiveQuotaLimiter::per_minute(1);
+        assert!(l.allow("A", 1).is_ok());
+        // Raising the quota rebuilds the limiter but must stay per-minute.
+        assert!(l.allow("A", 2).is_ok());
+        assert!(l.allow("A", 2).is_ok());
+        let ms = l.allow("A", 2).expect_err("quota of 2 exhausted");
+        assert!(ms <= 60_000, "still a per-minute window, got {ms} ms");
     }
 
     #[test]

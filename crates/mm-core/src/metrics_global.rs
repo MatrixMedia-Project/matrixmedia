@@ -22,7 +22,10 @@
 
 use std::sync::LazyLock;
 
-use prometheus::{HistogramOpts, HistogramVec, IntCounterVec, IntGaugeVec, Registry, opts};
+use prometheus::{
+    CounterVec, Histogram, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec,
+    Registry, opts,
+};
 
 /// Buckets for inbound HTTP handler latency, in seconds.
 ///
@@ -257,16 +260,101 @@ pub static FLEET_REAPER_DEADLINE_KILLS: LazyLock<IntCounterVec> = LazyLock::new(
     .expect("mm_fleet_reaper_deadline_kills_total definition")
 });
 
+/// Seconds since the fleet runner last heartbeat; -1 when it never has. Set by mm-core from
+/// the database, so it keeps reporting when the runner is down (spec D-C8).
+pub static FLEET_RUNNER_HEARTBEAT_AGE: LazyLock<IntGauge> = LazyLock::new(|| {
+    IntGauge::new(
+        "mm_fleet_runner_heartbeat_age_seconds",
+        "Seconds since the fleet runner last heartbeat; -1 when it never has",
+    )
+    .expect("mm_fleet_runner_heartbeat_age_seconds definition")
+});
+
+/// Ad conversion (internal spec 2026-10-11, deviation 2): set by mm-core from the database every
+/// 30 s, because mm-media-worker has no port. Jobs waiting, including those in retry backoff.
+pub static AD_CONVERSION_QUEUED: LazyLock<IntGauge> = LazyLock::new(|| {
+    IntGauge::new("mm_ad_conversion_queued", "Ad conversion jobs waiting")
+        .expect("mm_ad_conversion_queued definition")
+});
+
+pub static AD_CONVERSION_OLDEST_QUEUED_SECONDS: LazyLock<IntGauge> = LazyLock::new(|| {
+    IntGauge::new("mm_ad_conversion_oldest_queued_seconds", "Seconds the oldest waiting ad conversion has waited")
+        .expect("mm_ad_conversion_oldest_queued_seconds definition")
+});
+
+pub static AD_CONVERSION_LONGEST_RUNNING_SECONDS: LazyLock<IntGauge> = LazyLock::new(|| {
+    IntGauge::new("mm_ad_conversion_longest_running_seconds", "Seconds the longest-running ad conversion attempt has run")
+        .expect("mm_ad_conversion_longest_running_seconds definition")
+});
+
+/// Always 17 series, once the first sample is in: the 16 ad conversion error codes plus `unknown`
+/// (a code outside that set). Each is set on every sample and the gauge is never reset, so a
+/// code that stops failing reads 0 and a scrape never finds the family half-empty.
+pub static AD_CONVERSION_FAILED_LAST_HOUR: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    IntGaugeVec::new(
+        opts!("mm_ad_conversion_failed_last_hour", "Ad conversions that failed in the last hour, by error code"),
+        &["error_code"],
+    )
+    .expect("mm_ad_conversion_failed_last_hour definition")
+});
+
+/// Seconds since mm-media-worker last reported; -1 when it never has.
+pub static AD_WORKER_HEARTBEAT_AGE: LazyLock<IntGauge> = LazyLock::new(|| {
+    IntGauge::new("mm_ad_worker_heartbeat_age_seconds", "Seconds since mm-media-worker last reported; -1 when it never has")
+        .expect("mm_ad_worker_heartbeat_age_seconds definition")
+});
+
+/// Rented machines not yet gone, any purpose. With a stale runner, nothing destroys them.
+pub static FLEET_RENTED_NODES_LIVE: LazyLock<IntGauge> = LazyLock::new(|| {
+    IntGauge::new(
+        "mm_fleet_rented_nodes_live",
+        "Rented fleet machines not yet gone",
+    )
+    .expect("mm_fleet_rented_nodes_live definition")
+});
+
+/// The largest overrun past a destroy deadline among the machines the runner made through a
+/// provider API and has not closed out; 0 when none. The runner's sweep destroys these, so a
+/// value that stays high means a destroy keeps failing, or the runner is down.
+pub static FLEET_NODE_OVERRUN: LazyLock<IntGauge> = LazyLock::new(|| {
+    IntGauge::new(
+        "mm_fleet_node_overrun_seconds",
+        "Largest overrun past destroy_deadline among API-made rented machines not yet gone",
+    )
+    .expect("mm_fleet_node_overrun_seconds definition")
+});
+
+/// Enabled GPU providers whose token was rejected or whose endpoint changed: only a human can
+/// fix them.
+pub static FLEET_PROVIDERS_NEED_ATTENTION: LazyLock<IntGauge> = LazyLock::new(|| {
+    IntGauge::new(
+        "mm_fleet_providers_need_attention",
+        "Enabled GPU providers whose token or endpoint a human must fix",
+    )
+    .expect("mm_fleet_providers_need_attention definition")
+});
+
+/// Enabled GPU providers with a token that rental placement does not treat as verified (no
+/// verdict, an unknown or waiting one, one that predates the token, or one older than the
+/// freshness window), leaving out those already counted as needing a human and those whose
+/// kind has no checks yet (they cannot be verified, and nothing is wrong with them).
+pub static FLEET_PROVIDERS_UNVERIFIED: LazyLock<IntGauge> = LazyLock::new(|| {
+    IntGauge::new(
+        "mm_fleet_providers_unverified",
+        "Enabled GPU providers with a token and no verified check newer than it, not already needing a human, and whose kind has checks",
+    )
+    .expect("mm_fleet_providers_unverified definition")
+});
+
 /// Metered usage that has not been charged yet.
 ///
-/// **The number to look at before enabling billing.** The rating queue is every
-/// unrated event ever metered, so it grows for as long as metering runs without
-/// `billing_enabled` — and the tick that turns billing on charges all of it. This
-/// gauge is how an operator sees the size of that bill in advance instead of
-/// discovering it from support tickets.
+/// While billing is off (`reason="billing_disabled"`) it counts usage metered
+/// without `billing_enabled`: usage that is never charged, because the tick that
+/// turns billing on writes all of it off. It is not a bill waiting to be sent; it
+/// is how much usage is being given away.
 ///
-/// Also the stall signal once billing IS on: a queue that only grows means rating
-/// is failing, and `reason` says why without needing the logs. Unlabelled by user
+/// While billing is on (`reason="billing_enabled"`) it is the stall signal: a queue
+/// that only grows means rating is behind or failing. Unlabelled by user
 /// or broadcast — both are unbounded.
 pub static BILLING_UNRATED_EVENTS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     IntGaugeVec::new(
@@ -307,9 +395,7 @@ pub static EGRESS_METERED_BYTES: LazyLock<IntCounterVec> = LazyLock::new(|| {
 ///
 /// `which="target"` is what the ladder decided; `which="applied"` is what was done.
 /// In the default observe-only mode every applied count is `healthy` and the target
-/// counts are a **forecast** — what the ladder would have done. That is the point —
-/// the watermarks are placeholders pending an owner decision (§17.7), and this gauge
-/// against real broadcasts is the evidence for setting them.
+/// counts are a **forecast** — what the credit rules would have done.
 pub static BROADCAST_DEMOTION: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     IntGaugeVec::new(
         opts!(
@@ -324,9 +410,9 @@ pub static BROADCAST_DEMOTION: LazyLock<IntGaugeVec> = LazyLock::new(|| {
 /// Statements of reasons that were issued for an applied restriction and never
 /// delivered to the broadcaster (CR-604).
 ///
-/// A compliance debt, not a performance metric. The delivery channel is not built, so
-/// this number only goes up once anything is actuated — which is exactly why it is
-/// counted rather than assumed away.
+/// A compliance debt, not a performance metric: restrictions imposed (the applied rung
+/// went up) without the credit notice that announces them having been delivered first.
+/// Lifts are never counted.
 pub static DEMOTION_STATEMENTS_UNDELIVERED: LazyLock<prometheus::IntGauge> =
     LazyLock::new(|| {
         prometheus::IntGauge::new(
@@ -357,11 +443,235 @@ pub static BROADCAST_VIEWERS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     .expect("mm_broadcast_viewers definition")
 });
 
+/// Broadcasts currently marked paused: the programme is held, so media from the source is
+/// not forwarded (the publisher is gone or the host asked).
+pub static STREAMS_PAUSED: LazyLock<IntGauge> = LazyLock::new(|| {
+    IntGauge::with_opts(opts!("mm_streams_paused", "Broadcasts currently paused"))
+        .expect("mm_streams_paused definition")
+});
+
+/// Pauses begun, by cause. `reason` is `host` (the broadcaster asked) or
+/// `publisher_gone` (the feed dropped).
+pub static STREAM_PAUSES_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        opts!("mm_stream_pauses_total", "Broadcast pauses begun, by reason"),
+        &["reason"],
+    )
+    .expect("mm_stream_pauses_total definition")
+});
+
+/// Go-lives the server refused, by reason. Today the only reason is `balance`: the credit
+/// rules are in force and the host's account balance is below zero (402
+/// `MM_BALANCE_TOO_LOW`). Each refusal also writes one log line; the edge's access log
+/// keeps no status codes, so without these a refusal leaves no trace.
+pub static GO_LIVE_REFUSALS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        opts!("mm_go_live_refusals_total", "Go-lives refused by the server, by reason"),
+        &["reason"],
+    )
+    .expect("mm_go_live_refusals_total definition")
+});
+
+/// How long a pause lasted, observed when it ends by a resume (the watcher clears the mark)
+/// or by the pause limit (the sweep ends the stream). Ends by the host or the duration cap
+/// are not observed. Label-free on purpose: the reason
+/// already splits the counter, and a stream id would be unbounded.
+pub static STREAM_PAUSE_SECONDS: LazyLock<Histogram> = LazyLock::new(|| {
+    Histogram::with_opts(
+        HistogramOpts::new("mm_stream_pause_seconds", "Seconds a broadcast stayed paused, observed when a resume or the pause limit ends the pause")
+            .buckets(vec![5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0]),
+    )
+    .expect("mm_stream_pause_seconds definition")
+});
+
+/// GPU-minutes metered, by who pays (GPU funding design §8). A float counter because a
+/// sweep records thousandths of a minute.
+pub static GPU_FUNDED_MINUTES: LazyLock<CounterVec> = LazyLock::new(|| {
+    CounterVec::new(
+        opts!("mm_gpu_funded_minutes_total", "GPU transcoder minutes metered, by payer"),
+        &["payer"],
+    )
+    .expect("mm_gpu_funded_minutes_total definition")
+});
+
+/// Planner funding decisions (GPU funding design §8): one per live broadcast per tick, by
+/// `FundingDecision::label` — an outcome (`order_wallet`, `keep`, …) or a not-funded reason.
+pub static GPU_FUNDING_DECISIONS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        opts!(
+            "mm_gpu_funding_decisions_total",
+            "Planner funding decisions per tick, by outcome or not-funded reason"
+        ),
+        &["decision"],
+    )
+    .expect("mm_gpu_funding_decisions_total definition")
+});
+
+/// Transcode nodes not yet gone, by who pays. Republished with `mm_fleet_nodes` by
+/// [`publish_fleet_nodes`].
+pub static GPU_TRANSCODERS_LIVE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    IntGaugeVec::new(
+        opts!("mm_gpu_transcoders_live", "Transcode nodes not gone, by payer"),
+        &["payer"],
+    )
+    .expect("mm_gpu_transcoders_live definition")
+});
+
+/// Fan-out relay capacity, estimate vs. observed (§8.2 R6): what a node is sized to carry
+/// (rent-time estimate, from the SKU's measured NIC where a provider exposes one, else the
+/// configured guess), and what the census actually counts on it right now. Labelled by node
+/// id: bounded cardinality, same reasoning as [`FLEET_NODES`] — a fan-out fleet is tens of
+/// machines, not the unbounded set of broadcasts [`BROADCAST_VIEWERS`] deliberately avoids.
+pub static RELAY_VIEWER_CAPACITY: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    IntGaugeVec::new(
+        opts!(
+            "mm_relay_viewer_capacity",
+            "Viewers a fan-out relay is sized to carry, by node"
+        ),
+        &["node"],
+    )
+    .expect("mm_relay_viewer_capacity definition")
+});
+
+/// The census's live count for the same node (§8.2 R6). Compared against
+/// [`RELAY_VIEWER_CAPACITY`], this is the estimate-vs-observed pair the spec asks for.
+pub static RELAY_VIEWERS_CURRENT: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    IntGaugeVec::new(
+        opts!(
+            "mm_relay_viewers_current",
+            "Live viewers counted on a fan-out relay, by node"
+        ),
+        &["node"],
+    )
+    .expect("mm_relay_viewers_current definition")
+});
+
 /// Register every global collector into `registry`.
 ///
 /// Called by [`crate::metrics::Metrics::new`] so the `/metrics` endpoint exposes these
 /// alongside the state-owned metrics.
+/// Client requests by app and version (ADR-0011 section 5.4, brief 2.5), from
+/// the `X-MM-Client` header. `client` is one of the four known app ids,
+/// `other` for a well-formed unknown id, or `unknown` for a missing or
+/// malformed header; `version` is bounded by [`client_label`].
+pub static CLIENT_REQUESTS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        opts!(
+            "mm_client_requests_total",
+            "Client API requests by X-MM-Client app id and version (unknown = no or malformed header)"
+        ),
+        &["client", "version"],
+    )
+    .expect("mm_client_requests_total definition")
+});
+
+/// Feed events the indexer saw from a sender that is neither the bot nor at
+/// the room's `state_default` power (ADR-0011 section 4, rule 5), by outcome:
+/// `logged` (mode `log`, indexed anyway), `dropped` (mode `enforce`) or
+/// `unchecked` (the power levels could not be read).
+pub static FEED_SENDER_CHECK: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        opts!(
+            "mm_feed_sender_check_total",
+            "Server-written feed events from unauthorised senders, by outcome"
+        ),
+        &["outcome"],
+    )
+    .expect("mm_feed_sender_check_total definition")
+});
+
+/// App ids `X-MM-Client` may carry (brief 2.5).
+pub const KNOWN_CLIENT_IDS: [&str; 4] = [
+    "matrixmedia-ios",
+    "matrixmedia-android",
+    "matrixmedia-fluffychat",
+    "matrixmedia-web",
+];
+
+/// Most distinct `(client, version)` pairs ever labelled; later new pairs are
+/// counted under version `other`, so a stream of made-up versions cannot grow
+/// the series without bound.
+pub const MAX_CLIENT_VERSION_SERIES: usize = 200;
+
+static CLIENT_SERIES_SEEN: LazyLock<std::sync::Mutex<std::collections::HashSet<(String, String)>>> =
+    LazyLock::new(Default::default);
+
+/// Longest version kept as a label value.
+pub const MAX_CLIENT_VERSION_LEN: usize = 40;
+
+/// Parse `X-MM-Client: <client-id>/<version> (<platform>; build <build>)` into
+/// bounded `(client, version)` labels. Only the part before the first space is
+/// used.
+///
+/// - No header, no `/`, or a malformed client id: `("unknown", "unknown")`,
+///   the bucket for apps that have not updated.
+/// - A well-formed id that is not one of [`KNOWN_CLIENT_IDS`]:
+///   `("other", "other")`.
+/// - A known id whose version does not parse (for example iOS's own fallback
+///   `matrixmedia-ios/unknown`): `(id, "other")`, never `unknown`, since that
+///   app has updated.
+/// - Otherwise `(id, version)`. A version is 1 to 4 dot-separated numbers of
+///   up to 6 digits, optionally followed by a suffix that starts with `-` or
+///   `+` and uses `[A-Za-z0-9.+-]` (so `1.0.3+13` and `1.0.3-beta-2` parse),
+///   at most [`MAX_CLIENT_VERSION_LEN`] characters in all.
+pub fn parse_client_header(header: Option<&str>) -> (String, String) {
+    let unknown = || ("unknown".to_string(), "unknown".to_string());
+    let Some(h) = header else { return unknown() };
+    let head = h.split_whitespace().next().unwrap_or("");
+    let Some((id, version)) = head.split_once('/') else { return unknown() };
+    let id_ok = !id.is_empty()
+        && id.len() <= 64
+        && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if !id_ok {
+        return unknown();
+    }
+    if !KNOWN_CLIENT_IDS.contains(&id) {
+        return ("other".to_string(), "other".to_string());
+    }
+    let version = if version_ok(version) { version } else { "other" };
+    (id.to_string(), version.to_string())
+}
+
+fn version_ok(v: &str) -> bool {
+    if v.is_empty() || v.len() > MAX_CLIENT_VERSION_LEN {
+        return false;
+    }
+    let split = v.find(['-', '+']).unwrap_or(v.len());
+    let (core, suffix) = v.split_at(split);
+    let parts: Vec<&str> = core.split('.').collect();
+    let core_ok = (1..=4).contains(&parts.len())
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.len() <= 6 && p.bytes().all(|b| b.is_ascii_digit()));
+    // `suffix` is empty or starts with `-` / `+`.
+    let suffix_ok = suffix.is_empty()
+        || (suffix.len() > 1
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-')));
+    core_ok && suffix_ok
+}
+
+/// Count one client request from its `X-MM-Client` header value.
+pub fn count_client_request(header: Option<&str>) {
+    let (client, mut version) = parse_client_header(header);
+    {
+        let mut seen = CLIENT_SERIES_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (client.clone(), version.clone());
+        if !seen.contains(&key) {
+            if seen.len() >= MAX_CLIENT_VERSION_SERIES {
+                version = "other".to_string();
+            } else {
+                seen.insert(key);
+            }
+        }
+    }
+    CLIENT_REQUESTS.with_label_values(&[&client, &version]).inc();
+}
+
 pub fn register_all(registry: &Registry) -> prometheus::Result<()> {
+    registry.register(Box::new(CLIENT_REQUESTS.clone()))?;
+    registry.register(Box::new(FEED_SENDER_CHECK.clone()))?;
     registry.register(Box::new(HTTP_REQUEST_DURATION.clone()))?;
     registry.register(Box::new(OUTBOUND_REQUEST_DURATION.clone()))?;
     registry.register(Box::new(AUTH_STAGE_TOTAL.clone()))?;
@@ -375,11 +685,30 @@ pub fn register_all(registry: &Registry) -> prometheus::Result<()> {
     registry.register(Box::new(FLEET_PROVISION_SECONDS.clone()))?;
     registry.register(Box::new(FLEET_ORPHANS_DESTROYED.clone()))?;
     registry.register(Box::new(FLEET_REAPER_DEADLINE_KILLS.clone()))?;
+    registry.register(Box::new(FLEET_RUNNER_HEARTBEAT_AGE.clone()))?;
+    registry.register(Box::new(AD_CONVERSION_QUEUED.clone()))?;
+    registry.register(Box::new(AD_CONVERSION_OLDEST_QUEUED_SECONDS.clone()))?;
+    registry.register(Box::new(AD_CONVERSION_LONGEST_RUNNING_SECONDS.clone()))?;
+    registry.register(Box::new(AD_CONVERSION_FAILED_LAST_HOUR.clone()))?;
+    registry.register(Box::new(AD_WORKER_HEARTBEAT_AGE.clone()))?;
+    registry.register(Box::new(FLEET_RENTED_NODES_LIVE.clone()))?;
+    registry.register(Box::new(FLEET_NODE_OVERRUN.clone()))?;
+    registry.register(Box::new(FLEET_PROVIDERS_NEED_ATTENTION.clone()))?;
+    registry.register(Box::new(FLEET_PROVIDERS_UNVERIFIED.clone()))?;
     registry.register(Box::new(BILLING_UNRATED_EVENTS.clone()))?;
     registry.register(Box::new(EGRESS_METERED_BYTES.clone()))?;
+    registry.register(Box::new(GPU_FUNDED_MINUTES.clone()))?;
+    registry.register(Box::new(GPU_FUNDING_DECISIONS.clone()))?;
+    registry.register(Box::new(GPU_TRANSCODERS_LIVE.clone()))?;
     registry.register(Box::new(BROADCAST_DEMOTION.clone()))?;
     registry.register(Box::new(DEMOTION_STATEMENTS_UNDELIVERED.clone()))?;
     registry.register(Box::new(BROADCAST_VIEWERS.clone()))?;
+    registry.register(Box::new(STREAMS_PAUSED.clone()))?;
+    registry.register(Box::new(STREAM_PAUSES_TOTAL.clone()))?;
+    registry.register(Box::new(STREAM_PAUSE_SECONDS.clone()))?;
+    registry.register(Box::new(GO_LIVE_REFUSALS_TOTAL.clone()))?;
+    registry.register(Box::new(RELAY_VIEWER_CAPACITY.clone()))?;
+    registry.register(Box::new(RELAY_VIEWERS_CURRENT.clone()))?;
     Ok(())
 }
 
@@ -396,6 +725,41 @@ pub fn publish_fleet_nodes(nodes: &[crate::fleet::FleetNode]) {
         FLEET_NODES
             .with_label_values(&[n.flavor.as_str(), n.state.as_str(), n.ownership.as_str()])
             .inc();
+    }
+    GPU_TRANSCODERS_LIVE.reset();
+    for n in nodes.iter().filter(|n| {
+        n.flavor == crate::fleet::NodeFlavor::Transcode && n.state != crate::fleet::NodeState::Gone
+    }) {
+        GPU_TRANSCODERS_LIVE
+            .with_label_values(&[n.funding.as_str()])
+            .inc();
+    }
+}
+
+/// Republish the fan-out estimate-vs-observed pair (§8.2 R6) from a complete observation of
+/// the fleet. Resets first, for the reason [`publish_fleet_nodes`] does: a decommissioned
+/// relay's last values must not freeze its series rather than disappear from it.
+///
+/// Every node publishes both series, not only fan-outs: a transcoder's `viewer_capacity` is
+/// always 0 (the planner never counts it as capacity, `FleetObservation::effective_capacity`),
+/// and reporting that zero is honest, not noise — a transcoder appearing in
+/// `mm_relay_viewer_capacity` at 0 is a different fact than a fan-out relay reporting 0 because
+/// its rent-time capacity was never recorded.
+///
+/// `gone` nodes are excluded, not published at their last values: the observation
+/// keeps every row ever written, so without the filter a destroyed relay's series
+/// would be re-created on every tick forever — frozen numbers and per-node-id
+/// label cardinality growing without bound.
+pub fn publish_relay_capacity(nodes: &[crate::fleet::FleetNode]) {
+    RELAY_VIEWER_CAPACITY.reset();
+    RELAY_VIEWERS_CURRENT.reset();
+    for n in nodes.iter().filter(|n| n.state != crate::fleet::NodeState::Gone) {
+        RELAY_VIEWER_CAPACITY
+            .with_label_values(&[n.id.as_str()])
+            .set(i64::from(n.viewer_capacity));
+        RELAY_VIEWERS_CURRENT
+            .with_label_values(&[n.id.as_str()])
+            .set(i64::from(n.viewers_current));
     }
 }
 
@@ -426,6 +790,36 @@ mod tests {
 
         assert!(!a.gather().is_empty());
         assert!(!b.gather().is_empty());
+    }
+
+    /// The three pause metrics reach the exposition. The counter is a vec, so it only
+    /// gathers once a series exists; touch one first.
+    #[test]
+    fn pause_metrics_are_registered() {
+        let r = Registry::new();
+        register_all(&r).expect("register");
+        STREAMS_PAUSED.set(0);
+        STREAM_PAUSES_TOTAL.with_label_values(&["host"]).inc();
+        STREAM_PAUSE_SECONDS.observe(1.0);
+
+        let names: Vec<String> = r.gather().iter().map(|f| f.get_name().to_string()).collect();
+        for want in ["mm_streams_paused", "mm_stream_pauses_total", "mm_stream_pause_seconds"] {
+            assert!(names.iter().any(|n| n == want), "{want} missing from {names:?}");
+        }
+    }
+
+    /// The go-live refusal counter reaches the exposition once a series exists.
+    #[test]
+    fn go_live_refusals_metric_is_registered() {
+        let r = Registry::new();
+        register_all(&r).expect("register");
+        GO_LIVE_REFUSALS_TOTAL.with_label_values(&["balance"]).inc_by(0);
+
+        let names: Vec<String> = r.gather().iter().map(|f| f.get_name().to_string()).collect();
+        assert!(
+            names.iter().any(|n| n == "mm_go_live_refusals_total"),
+            "mm_go_live_refusals_total missing from {names:?}"
+        );
     }
 
     /// Registering twice into the *same* registry is an error — this is what would bite
@@ -511,6 +905,7 @@ mod fleet_metric_tests {
             state,
             viewer_capacity: 250,
             viewers_current: 0,
+            funding: crate::fleet::funding::Funding::Wallet,
         }
     }
 
@@ -552,6 +947,159 @@ mod fleet_metric_tests {
                 names.contains(&expected),
                 "missing metric: {expected} (registered: {names:?})"
             );
+        }
+    }
+
+    /// A destroyed relay's series must disappear from the next publish, not stay
+    /// frozen at its last values: the observation keeps every row ever written
+    /// (gone included), so republishing them would grow per-node-id label
+    /// cardinality without bound and leave dead relays reporting capacity forever.
+    #[test]
+    fn a_gone_relays_capacity_series_disappears_after_the_next_publish() {
+        let _guard = metric_lock();
+        let mut relay = node(
+            "relay-1",
+            NodeFlavor::Fanout,
+            NodeState::Healthy,
+            Ownership::Rented,
+        );
+        relay.viewers_current = 42;
+        publish_relay_capacity(std::slice::from_ref(&relay));
+        let series = |vec: &IntGaugeVec, node_id: &str| {
+            vec.get_metric_with_label_values(&[node_id])
+                .ok()
+                .map(|g| g.get())
+        };
+        assert_eq!(series(&RELAY_VIEWER_CAPACITY, "relay-1"), Some(250));
+        assert_eq!(series(&RELAY_VIEWERS_CURRENT, "relay-1"), Some(42));
+
+        relay.state = NodeState::Gone;
+        publish_relay_capacity(std::slice::from_ref(&relay));
+        // `get_metric_with_label_values` CREATES a child, so gather and look at
+        // what a scrape would actually export.
+        let registry = Registry::new();
+        registry.register(Box::new(RELAY_VIEWER_CAPACITY.clone())).unwrap();
+        registry.register(Box::new(RELAY_VIEWERS_CURRENT.clone())).unwrap();
+        for family in registry.gather() {
+            assert!(
+                family.get_metric().iter().all(|m| {
+                    m.get_label().iter().all(|l| l.get_value() != "relay-1")
+                }),
+                "{}: a gone relay must not keep a series",
+                family.get_name()
+            );
+        }
+    }
+
+    /// The GPU-rental alerts (group `matrixmedia_fleet_gpu`) select on these five names. They are
+    /// plain gauges, so a registered one is exported before anything sets it; a name missing
+    /// here is an alert that can never fire.
+    #[test]
+    fn the_fleet_health_gauges_are_exported_under_the_names_the_alerts_select() {
+        let registry = Registry::new();
+        register_all(&registry).expect("register");
+        let families = registry.gather();
+        let names: Vec<&str> = families.iter().map(|f| f.get_name()).collect();
+        for expected in [
+            "mm_fleet_runner_heartbeat_age_seconds",
+            "mm_fleet_rented_nodes_live",
+            "mm_fleet_node_overrun_seconds",
+            "mm_fleet_providers_need_attention",
+            "mm_fleet_providers_unverified",
+        ] {
+            assert!(
+                names.contains(&expected),
+                "missing metric: {expected} (registered: {names:?})"
+            );
+        }
+    }
+
+    /// The ad-conversion alerts (group `matrixmedia_ad_conversion`) select on these five names.
+    /// The vec gauge exports nothing until a label value exists, so give it one; the plain gauges
+    /// are exported as soon as they are registered.
+    #[test]
+    fn the_ad_conversion_gauges_are_exported_under_the_names_the_alerts_select() {
+        let _guard = metric_lock();
+        let registry = Registry::new();
+        register_all(&registry).expect("register");
+        AD_CONVERSION_FAILED_LAST_HOUR.with_label_values(&["conformance_failed"]).set(0);
+        let families = registry.gather();
+        let names: Vec<&str> = families.iter().map(|f| f.get_name()).collect();
+        for expected in [
+            "mm_ad_conversion_queued",
+            "mm_ad_conversion_oldest_queued_seconds",
+            "mm_ad_conversion_longest_running_seconds",
+            "mm_ad_conversion_failed_last_hour",
+            "mm_ad_worker_heartbeat_age_seconds",
+        ] {
+            assert!(
+                names.contains(&expected),
+                "missing metric: {expected} (registered: {names:?})"
+            );
+        }
+    }
+
+    /// An alert that names a series nothing exports can never fire, and a description that names
+    /// one sends the operator to a graph that does not exist. Every `mm_ad_` token in the
+    /// ad-conversion group (rules, descriptions and comments) must be a name `register_all`
+    /// exports, apart from the table the stuck-job text points at. Reverse too: each of the five
+    /// gauges is used by some alert.
+    #[test]
+    fn the_ad_conversion_alerts_name_only_exported_series() {
+        // Tables the alert text refers to; they are not series.
+        const TABLES: [&str; 1] = ["mm_ad_conversion_jobs"];
+        const GAUGES: [&str; 5] = [
+            "mm_ad_conversion_queued",
+            "mm_ad_conversion_oldest_queued_seconds",
+            "mm_ad_conversion_longest_running_seconds",
+            "mm_ad_conversion_failed_last_hour",
+            "mm_ad_worker_heartbeat_age_seconds",
+        ];
+        const MARKER: &str = "- name: matrixmedia_ad_conversion";
+
+        let file = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../infra/prometheus/matrixmedia-alerts.yml"
+        ))
+        .expect("the alert rules");
+        assert_eq!(file.matches(MARKER).count(), 1, "the ad-conversion group exists once");
+        let (before, after) = file.split_once(MARKER).unwrap();
+        let group = after.split("\n  - name: ").next().unwrap();
+
+        // The group's header comment sits between the GPU group's last rule and its own `- name:`
+        // line, so a text slice of the GPU group (crates/mm-fleet/tests/health.rs) contains it.
+        // It must not hand that test a fleet series name to trip over.
+        let header = before.rsplit("\n\n").next().unwrap();
+        assert!(header.trim_start().starts_with('#'), "the header comment is a comment block: {header:?}");
+        assert!(!header.contains("mm_fleet_"), "the header comment must not name a fleet series: {header:?}");
+
+        let mut used = std::collections::BTreeSet::new();
+        let mut rest = group;
+        while let Some(at) = rest.find("mm_ad_") {
+            let tail = &rest[at..];
+            let end = tail
+                .find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
+                .unwrap_or(tail.len());
+            used.insert(tail[..end].to_string());
+            rest = &tail[end..];
+        }
+        used.retain(|t| !TABLES.contains(&t.as_str()));
+
+        let _guard = metric_lock();
+        let registry = Registry::new();
+        register_all(&registry).expect("register");
+        // A labelled family is exported only once it has a child.
+        AD_CONVERSION_FAILED_LAST_HOUR.with_label_values(&["unknown"]).set(0);
+        let exported: std::collections::BTreeSet<String> =
+            registry.gather().iter().map(|f| f.get_name().to_string()).collect();
+        for name in &used {
+            assert!(
+                exported.contains(name),
+                "the ad-conversion alerts name {name}, which nothing exports (exported: {exported:?})"
+            );
+        }
+        for name in GAUGES {
+            assert!(used.contains(name), "no ad-conversion alert uses {name} (used: {used:?})");
         }
     }
 
@@ -605,6 +1153,39 @@ mod fleet_metric_tests {
                 vec!["tier"],
                 "unexpected labels {labels:?} — a stream id here is a cardinality bomb"
             );
+        }
+    }
+
+    #[test]
+    fn the_client_header_is_parsed_into_bounded_labels() {
+        let p = |h: &str| super::parse_client_header(Some(h));
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(p("matrixmedia-ios/1.0.1 (ios; build 12)"), pair("matrixmedia-ios", "1.0.1"));
+        assert_eq!(p("matrixmedia-web/0.11.0-beta.2"), pair("matrixmedia-web", "0.11.0-beta.2"));
+        // Versions the clients may send (`[A-Za-z0-9._+-]`).
+        assert_eq!(p("matrixmedia-android/1.0.3+13 (android; build 13)"), pair("matrixmedia-android", "1.0.3+13"));
+        assert_eq!(p("matrixmedia-ios/1.0.3-beta-2"), pair("matrixmedia-ios", "1.0.3-beta-2"));
+        assert_eq!(p("matrixmedia-fluffychat/2.1.0-rc.1+build.7"), pair("matrixmedia-fluffychat", "2.1.0-rc.1+build.7"));
+        // A known app whose version does not parse has updated: (id, other).
+        let long = format!("matrixmedia-ios/1.0.0-{}", "x".repeat(60));
+        for odd in [
+            "matrixmedia-ios/unknown (ios; build 0)",
+            long.as_str(),
+            "matrixmedia-ios/",
+            "matrixmedia-ios/abc",
+            "matrixmedia-ios/1.2.3.4.5",
+            "matrixmedia-ios/1.0-x_y",
+            "matrixmedia-ios/1234567.0",
+            "matrixmedia-ios/1.0-",
+        ] {
+            assert_eq!(p(odd), pair("matrixmedia-ios", "other"), "{odd}");
+        }
+        // An unknown app id: other/other.
+        assert_eq!(p("someone-else/2.0 (x)"), pair("other", "other"));
+        // Missing or malformed header: unknown (brief 7.5: an app that has not updated).
+        assert_eq!(super::parse_client_header(None), pair("unknown", "unknown"));
+        for bad in ["", "matrixmedia-ios", "MatrixMedia-iOS/1.0", "/1.0"] {
+            assert_eq!(p(bad), pair("unknown", "unknown"), "{bad:?}");
         }
     }
 }

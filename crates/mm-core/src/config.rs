@@ -1,11 +1,45 @@
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
+/// A secret as `Debug` shows it: `"<redacted>"`, or `""` while it is unset, so "unset"
+/// stays visible.
+struct Redacted<'a, T>(&'a T);
+
+impl std::fmt::Debug for Redacted<'_, String> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(if self.0.is_empty() { "" } else { "<redacted>" }, f)
+    }
+}
+
+impl std::fmt::Debug for Redacted<'_, Option<String>> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0.as_ref().map(Redacted), f)
+    }
+}
+
+/// `Debug` for a config struct that holds secrets: what the derive prints, except that a
+/// `#[secret]` field prints as [`Redacted`]. The field list is exhaustive, so a new field
+/// does not compile until it is listed here, as a secret or not.
+macro_rules! redacting_debug {
+    (@show secret $field:ident) => { &Redacted($field) };
+    (@show $field:ident) => { $field };
+    ($ty:ident { $($(#[$secret:ident])? $field:ident),+ $(,)? }) => {
+        impl std::fmt::Debug for $ty {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                let Self { $($field),+ } = self;
+                f.debug_struct(stringify!($ty))
+                    $(.field(stringify!($field), redacting_debug!(@show $($secret)? $field)))+
+                    .finish()
+            }
+        }
+    };
+}
+
 /// Top-level configuration for MatrixMedia.
 ///
 /// Loaded from TOML file, with env var overrides using `MM_` prefix.
 /// Secrets (tokens, keys) are loaded from env vars only, never from TOML.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub server: ServerConfig,
@@ -60,7 +94,12 @@ pub struct Config {
     pub jwt_signing_key: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+redacting_debug!(Config {
+    server, matrix, sfu, database, media, video, storage, cdn, recording, streaming, e2ee,
+    federation, monetization, advertising, turn, fleet, #[secret] jwt_signing_key,
+});
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
     /// Bind address for client/widget API.
     #[serde(default = "default_client_bind")]
@@ -99,6 +138,9 @@ pub struct ServerConfig {
     /// Newsfeed endpoints on/off (MM_FEED_ENABLED; "false"/"0"/"off" disables).
     #[serde(default = "adcfg_true")]
     pub feed_enabled: bool,
+    /// Searches allowed per user per minute (MM_SEARCH_RATE_LIMIT_PER_MINUTE).
+    #[serde(default = "default_search_rate_limit_per_minute")]
+    pub search_rate_limit_per_minute: u32,
     /// Webhook notified when someone requests a server (MM_SERVER_REQUEST_WEBHOOK_URL).
     /// Treated as a secret: chat webhooks embed their token in the URL.
     #[serde(default, skip_serializing)]
@@ -113,6 +155,13 @@ pub struct ServerConfig {
     pub alert_webhook_token: String,
 }
 
+redacting_debug!(ServerConfig {
+    client_bind, admin_bind, metrics_port, drain_seconds, public_url, #[secret] admin_token,
+    cors_origins, widget_dir, feed_enabled, search_rate_limit_per_minute,
+    #[secret] request_webhook_url,
+    #[secret] alert_webhook_token,
+});
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
@@ -125,13 +174,14 @@ impl Default for ServerConfig {
             cors_origins: Vec::new(),
             widget_dir: None,
             feed_enabled: true,
+            search_rate_limit_per_minute: default_search_rate_limit_per_minute(),
             request_webhook_url: None,
             alert_webhook_token: String::new(),
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct MatrixConfig {
     /// Homeserver URL for server-side calls from mm-core (e.g.
     /// `http://synapse:8008` inside docker, or `http://localhost:8008`).
@@ -188,7 +238,68 @@ pub struct MatrixConfig {
     /// **Set via `MM_ALERT_MATRIX_ROOM` env var** (a `!roomid:server`).
     #[serde(default)]
     pub alert_matrix_room: Option<String>,
+
+    /// Namespace of the custom Matrix event types this server writes
+    /// (ADR-0011), e.g. `dev.matrixmedia` → `dev.matrixmedia.stream`. Every
+    /// namespace ever written stays announced to clients.
+    #[serde(default = "default_event_namespace")]
+    pub event_namespace: String,
+
+    /// Legacy wire contract (ADR-0011 section 5): `active` keeps writing the
+    /// legacy names the apps in the stores read (state events under both
+    /// names, timeline events under the legacy name); `retired` writes the
+    /// current namespace only.
+    #[serde(default = "default_event_legacy_contract")]
+    pub event_legacy_contract: String,
+
+    /// When the server writes the room marker, also pin the current-name state
+    /// types in the room's power levels at 100 (ADR-0011 section 4, rule 8).
+    /// Off by default (brief 8.2); the backfill never pins.
+    #[serde(default)]
+    pub pin_event_power_levels: bool,
+
+    /// Sender check for server-written feed events in the feed indexer:
+    /// `off`, `log` (count and log an unauthorised sender, index anyway) or
+    /// `enforce` (drop it).
+    #[serde(default = "default_feed_sender_check")]
+    pub feed_sender_check: String,
 }
+
+fn default_event_namespace() -> String {
+    crate::event_namespace::CURRENT_NAMESPACE.to_string()
+}
+
+fn default_event_legacy_contract() -> String {
+    crate::event_namespace::LEGACY_CONTRACT_ACTIVE.to_string()
+}
+
+fn default_feed_sender_check() -> String {
+    "log".to_string()
+}
+
+impl MatrixConfig {
+    /// Whether the legacy wire contract is in force (anything but `retired`).
+    pub fn legacy_contract_active(&self) -> bool {
+        self.event_legacy_contract != crate::event_namespace::LEGACY_CONTRACT_RETIRED
+    }
+
+    /// The bot's fully-qualified user id, as `ensure_bot_in_room` builds it.
+    pub fn bot_user_id(&self) -> String {
+        if self.server_name.is_empty() {
+            format!("@{}:localhost", self.bot_localpart)
+        } else {
+            format!("@{}:{}", self.bot_localpart, self.server_name)
+        }
+    }
+}
+
+redacting_debug!(MatrixConfig {
+    homeserver_url, public_homeserver_url, server_name, bot_localpart, #[secret] as_token,
+    #[secret] hs_token, #[secret] synapse_admin_token, #[secret] synapse_registration_secret,
+    signup_rate_limit_per_ip_per_hour, signup_tos_current_version, #[secret] signup_ip_hash_pepper,
+    alert_matrix_room, event_namespace, event_legacy_contract, pin_event_power_levels,
+    feed_sender_check,
+});
 
 impl Default for MatrixConfig {
     fn default() -> Self {
@@ -205,11 +316,15 @@ impl Default for MatrixConfig {
             signup_tos_current_version: default_signup_tos_version(),
             signup_ip_hash_pepper: String::new(),
             alert_matrix_room: None,
+            event_namespace: default_event_namespace(),
+            event_legacy_contract: default_event_legacy_contract(),
+            pin_event_power_levels: false,
+            feed_sender_check: default_feed_sender_check(),
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SfuConfig {
     /// LiveKit server URL.
     #[serde(default)]
@@ -232,6 +347,11 @@ pub struct SfuConfig {
     pub livekit_api_secret: String,
 }
 
+redacting_debug!(SfuConfig {
+    livekit_url, livekit_public_url, timeout_seconds, #[secret] livekit_api_key,
+    #[secret] livekit_api_secret,
+});
+
 impl Default for SfuConfig {
     fn default() -> Self {
         Self {
@@ -244,7 +364,7 @@ impl Default for SfuConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct DatabaseConfig {
     /// PostgreSQL connection URL. Defaults to a local dev database.
     /// Treated as a secret: may embed a password.
@@ -256,6 +376,10 @@ pub struct DatabaseConfig {
     #[serde(default = "default_db_path")]
     pub path: String,
 }
+
+redacting_debug!(DatabaseConfig {
+    #[secret] url, path,
+});
 
 impl Default for DatabaseConfig {
     fn default() -> Self {
@@ -317,7 +441,7 @@ fn default_storage_backend() -> String {
 }
 
 /// Configuration for an S3-compatible storage backend (AWS S3, Cloudflare R2, MinIO).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct S3Config {
     /// Custom S3-compatible endpoint URL (e.g. `http://localhost:9000` for MinIO).
     /// When `None`, the default AWS S3 endpoints are used.
@@ -346,6 +470,10 @@ pub struct S3Config {
     pub path_style: bool,
 }
 
+redacting_debug!(S3Config {
+    endpoint, bucket, region, #[secret] access_key, #[secret] secret_key, path_style,
+});
+
 impl Default for S3Config {
     fn default() -> Self {
         Self {
@@ -364,7 +492,7 @@ fn default_s3_region() -> String {
 }
 
 /// CDN configuration for signed-URL delivery of media objects.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct CdnConfig {
     /// Whether CDN URL signing is enabled.
     #[serde(default)]
@@ -382,6 +510,10 @@ pub struct CdnConfig {
     #[serde(default = "default_cdn_ttl_secs")]
     pub default_ttl_secs: u64,
 }
+
+redacting_debug!(CdnConfig {
+    enabled, base_url, #[secret] signing_key, default_ttl_secs,
+});
 
 impl Default for CdnConfig {
     fn default() -> Self {
@@ -506,7 +638,7 @@ impl Default for StreamingConfig {
 }
 
 /// Ephemeral TURN credentials handed to clients (`GET /turn-credentials`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct TurnConfig {
     /// TURN/STUN URIs returned with each credential (MM_TURN_URLS, comma-separated).
     #[serde(default)]
@@ -517,7 +649,22 @@ pub struct TurnConfig {
     /// coturn `static-auth-secret` (MM_TURN_SHARED_SECRET). Empty = feature off (404).
     #[serde(default, skip_serializing)]
     pub shared_secret: String,
+    /// Serve per-call credentials from the `turn_users` table (MM_TURN_DYNAMIC_USERDB,
+    /// "true"/"1"). Off by default: the legacy HMAC-REST path above is unchanged.
+    /// When on, provisioned rows authenticate against coturn's `--psql-userdb`
+    /// instead of the shared secret (which may then be left unset).
+    #[serde(default)]
+    pub dynamic_userdb: bool,
+    /// coturn `--realm` the `hmackey` rows are computed for (MM_TURN_REALM).
+    /// Must exactly equal coturn's realm: a mismatch rejects every allocation.
+    /// Required when `dynamic_userdb` is on; ignored otherwise.
+    #[serde(default)]
+    pub realm: String,
 }
+
+redacting_debug!(TurnConfig {
+    urls, ttl_secs, #[secret] shared_secret, dynamic_userdb, realm,
+});
 
 fn default_turn_ttl_secs() -> u64 {
     86_400 // 24h — long enough to outlast a single broadcast
@@ -525,7 +672,7 @@ fn default_turn_ttl_secs() -> u64 {
 
 impl Default for TurnConfig {
     fn default() -> Self {
-        Self { urls: Vec::new(), ttl_secs: default_turn_ttl_secs(), shared_secret: String::new() }
+        Self { urls: Vec::new(), ttl_secs: default_turn_ttl_secs(), shared_secret: String::new(), dynamic_userdb: false, realm: String::new() }
     }
 }
 
@@ -592,6 +739,12 @@ pub struct FederationConfig {
     #[serde(default)]
     pub allow_list: Vec<String>,
 
+    /// Directory rooms (Matrix room ids) this server announces public
+    /// stream starts/ends into and reads announcements from (federated
+    /// discovery, F1). Empty = no directory participation.
+    #[serde(default)]
+    pub directory_rooms: Vec<String>,
+
     /// Denylist: servers listed here are blocked even if allowlist is empty.
     #[serde(default)]
     pub deny_list: Vec<String>,
@@ -621,6 +774,7 @@ impl Default for FederationConfig {
             enabled: false,
             allow_list: vec![],
             deny_list: vec![],
+            directory_rooms: vec![],
             validation_timeout_secs: 10,
             validation_cache_ttl_secs: 300,
         }
@@ -630,7 +784,7 @@ impl Default for FederationConfig {
 /// Advertising configuration (Phase 9).
 ///
 /// Disabled by default. Enable via `MM_ADVERTISING_ENABLED=true`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AdvertisingConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -654,6 +808,16 @@ pub struct AdvertisingConfig {
     pub max_duration_secs: u32,
     #[serde(default = "adcfg_50")]
     pub max_ads_per_creator: u32,
+    /// Shortest ad accepted at upload, seconds (internal spec 2026-10-11 §5.6).
+    #[serde(default = "adcfg_5")]
+    pub min_duration_secs: u32,
+    /// Days a deleted creative's original upload is kept before mm-media-worker removes it (D10).
+    #[serde(default = "adcfg_30")]
+    pub source_retention_days: u32,
+    /// Directory inside the server for ad uploads (`incoming/` lives here). Must match the
+    /// compose mounts of mm-core and mm-media-worker. Set via `MM_ADS_MEDIA_DIR`.
+    #[serde(default = "adcfg_media_dir")]
+    pub media_dir: String,
     #[serde(default = "adcfg_platform_first")]
     pub priority_mode: String,
     #[serde(default = "adcfg_5")]
@@ -676,6 +840,14 @@ pub struct AdvertisingConfig {
     pub switch_legacy_lk_source: bool,
 }
 
+redacting_debug!(AdvertisingConfig {
+    enabled, streamer_ads_enabled, platform_ads_enabled, pre_roll_enabled, pre_roll_max_secs,
+    mid_roll_enabled, mid_roll_min_interval_secs, mid_roll_max_secs, max_file_size_mb,
+    max_duration_secs, max_ads_per_creator, min_duration_secs, source_retention_days, media_dir,
+    priority_mode, skip_after_secs, auto_restore_timeout_secs, switch_url,
+    #[secret] switch_auth_secret, switch_legacy_lk_source,
+});
+
 impl AdvertisingConfig {
     /// The mm-switch HMAC secret, or `None` when unset.
     pub fn switch_auth_secret_opt(&self) -> Option<&str> {
@@ -692,6 +864,7 @@ fn adcfg_100() -> u32 { 100 }
 fn adcfg_120() -> u32 { 120 }
 fn adcfg_1200() -> u32 { 1200 }
 fn adcfg_platform_first() -> String { "platform_first".into() }
+fn adcfg_media_dir() -> String { "/mm-ad-media".into() }
 
 impl Default for AdvertisingConfig {
     fn default() -> Self {
@@ -707,6 +880,9 @@ impl Default for AdvertisingConfig {
             max_file_size_mb: 100,
             max_duration_secs: 60,
             max_ads_per_creator: 50,
+            min_duration_secs: 5,
+            source_retention_days: 30,
+            media_dir: adcfg_media_dir(),
             priority_mode: "platform_first".into(),
             skip_after_secs: 5,
             auto_restore_timeout_secs: 120,
@@ -721,7 +897,7 @@ impl Default for AdvertisingConfig {
 ///
 /// When `enabled = false` (default), no PG connection is opened, no Stripe
 /// client is created, and all monetization endpoints return 501.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct MonetizationConfig {
     /// Master toggle. When false, all monetization features are disabled.
     #[serde(default)]
@@ -743,10 +919,21 @@ pub struct MonetizationConfig {
     #[serde(default = "default_max_donation_cents")]
     pub max_donation_cents: i64,
 
-    /// Platform fee percentage taken from each transaction.
-    /// 0.0 = self-hosted (no fee), 0.10 = 10% (managed).
+    /// Optional platform fee on tips and subscriptions, as a fraction
+    /// (0.10 = 10%). Defaults to 0.0: creators keep everything unless the
+    /// operator chooses to charge a fee (at most 0.50).
     #[serde(default = "default_platform_fee_pct")]
     pub platform_fee_pct: f64,
+
+    /// Public URL of the operator's creator terms. Linked from Creator Studio
+    /// and the payout-setup return page; no link when unset.
+    #[serde(default)]
+    pub creator_terms_url: Option<String>,
+
+    /// Public URL of the operator's subscriber terms. Linked from Creator
+    /// Studio and the subscription checkout return pages; no link when unset.
+    #[serde(default)]
+    pub subscriber_terms_url: Option<String>,
 
     /// PostgreSQL connection URL. **Set via `MM_POSTGRES_URL` env var.**
     #[serde(default, skip_serializing)]
@@ -764,6 +951,18 @@ pub struct MonetizationConfig {
     /// Stripe webhook signing secret. **Set via `MM_STRIPE_WEBHOOK_SECRET` env var.**
     #[serde(default, skip_serializing)]
     pub webhook_signing_secret: String,
+
+    /// Stripe Connect webhook signing secret (the endpoint that receives events from
+    /// creators' connected accounts). **Set via `MM_STRIPE_CONNECT_WEBHOOK_SECRET` env var.**
+    #[serde(default, skip_serializing)]
+    pub connect_webhook_signing_secret: String,
+
+    /// Which Stripe account type a creator is connected with: `"direct"` (default; the
+    /// creator's own Standard account holds every object of their sales) or
+    /// `"destination"` (legacy; the operator's account takes the payment and transfers it
+    /// on). Read only when a creator connects Stripe. **Set via `MM_STRIPE_CONNECT_MODE`.**
+    #[serde(default = "default_stripe_connect_mode")]
+    pub stripe_connect_mode: String,
 
     /// Stripe API base URL. Defaults to `https://api.stripe.com/`.
     /// Override via `MM_STRIPE_API_BASE` env var to point at a fake/test server
@@ -800,7 +999,23 @@ pub struct MonetizationConfig {
     /// true in real-money production. **Set via `MM_DEMO_MODE` env var.**
     #[serde(default)]
     pub demo_mode: bool,
+
+    /// Per-user payments-sandbox seed (V047). MXIDs listed here are merged
+    /// into the `mm_mock_users` allowlist at startup (admin endpoint manages
+    /// the list afterwards — no restarts). Empty by default: zero behavior
+    /// change. **Set via `MM_MOCK_USERS` env var (comma-separated MXIDs).**
+    #[serde(default)]
+    pub mock_users: Vec<String>,
 }
+
+redacting_debug!(MonetizationConfig {
+    enabled, donations_enabled, subscriptions_enabled, min_donation_cents, max_donation_cents,
+    platform_fee_pct, creator_terms_url, subscriber_terms_url, #[secret] postgres_url, #[secret] stripe_secret_key,
+    #[secret] stripe_publishable_key, #[secret] webhook_signing_secret,
+    #[secret] connect_webhook_signing_secret, stripe_connect_mode, stripe_api_base,
+    #[secret] redis_url, lnbits_enabled, lnbits_url, #[secret] lnbits_invoice_key,
+    #[secret] lnbits_admin_key, demo_mode, mock_users,
+});
 
 impl Default for MonetizationConfig {
     fn default() -> Self {
@@ -810,11 +1025,15 @@ impl Default for MonetizationConfig {
             subscriptions_enabled: false,
             min_donation_cents: 100,
             max_donation_cents: 10000,
-            platform_fee_pct: 0.10,
+            platform_fee_pct: 0.0,
+            creator_terms_url: None,
+            subscriber_terms_url: None,
             postgres_url: String::new(),
             stripe_secret_key: String::new(),
             stripe_publishable_key: String::new(),
             webhook_signing_secret: String::new(),
+            connect_webhook_signing_secret: String::new(),
+            stripe_connect_mode: default_stripe_connect_mode(),
             stripe_api_base: default_stripe_api_base(),
             redis_url: String::new(),
             lnbits_enabled: false,
@@ -822,8 +1041,13 @@ impl Default for MonetizationConfig {
             lnbits_invoice_key: String::new(),
             lnbits_admin_key: String::new(),
             demo_mode: false,
+            mock_users: Vec::new(),
         }
     }
+}
+
+fn default_stripe_connect_mode() -> String {
+    "direct".to_string()
 }
 
 fn default_stripe_api_base() -> String {
@@ -898,6 +1122,27 @@ impl MonetizationConfig {
         if self.webhook_signing_secret.is_empty() {
             return Err("MM_STRIPE_WEBHOOK_SECRET required when monetization enabled".into());
         }
+        if !matches!(self.stripe_connect_mode.as_str(), "direct" | "destination") {
+            return Err(format!(
+                "stripe_connect_mode must be \"direct\" or \"destination\", got {:?}",
+                self.stripe_connect_mode
+            ));
+        }
+        // The Connect endpoint is how events from creators' own accounts arrive; without
+        // its secret they could not be verified. Demo mode (fake Stripe) has no Connect.
+        if !self.demo_mode {
+            if self.connect_webhook_signing_secret.is_empty() {
+                return Err(
+                    "MM_STRIPE_CONNECT_WEBHOOK_SECRET required when monetization uses Stripe"
+                        .into(),
+                );
+            }
+            if self.connect_webhook_signing_secret.len() < 32 {
+                return Err(
+                    "MM_STRIPE_CONNECT_WEBHOOK_SECRET must be at least 32 characters".into(),
+                );
+            }
+        }
         if self.platform_fee_pct < 0.0 || self.platform_fee_pct > 0.50 {
             return Err("platform_fee_pct must be 0.0-0.50".into());
         }
@@ -953,7 +1198,7 @@ fn default_max_donation_cents() -> i64 {
     10000
 }
 fn default_platform_fee_pct() -> f64 {
-    0.10
+    0.0
 }
 
 /// Video streaming configuration.
@@ -1089,6 +1334,10 @@ fn is_allowed_from_file_path(canonical: &std::path::Path) -> bool {
     }
 
     false
+}
+
+fn default_search_rate_limit_per_minute() -> u32 {
+    60
 }
 
 fn default_signup_rate_limit_per_ip_per_hour() -> u32 {
@@ -1465,6 +1714,14 @@ impl Config {
                 .filter(|s| !s.is_empty())
                 .collect();
         }
+        if let Ok(v) = std::env::var("MM_FEDERATION_DIRECTORY_ROOMS") {
+            info!("Config override: MM_FEDERATION_DIRECTORY_ROOMS");
+            self.federation.directory_rooms = v
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
         if let Ok(v) = std::env::var("MM_FEDERATION_DENY_LIST") {
             info!("Config override: MM_FEDERATION_DENY_LIST");
             self.federation.deny_list = v
@@ -1515,6 +1772,14 @@ impl Config {
             info!("Config override: MM_STRIPE_WEBHOOK_SECRET");
             self.monetization.webhook_signing_secret = v;
         }
+        if let Some(v) = read_env_or_file("MM_STRIPE_CONNECT_WEBHOOK_SECRET") {
+            info!("Config override: MM_STRIPE_CONNECT_WEBHOOK_SECRET");
+            self.monetization.connect_webhook_signing_secret = v;
+        }
+        if let Ok(v) = std::env::var("MM_STRIPE_CONNECT_MODE") {
+            info!("Config override: MM_STRIPE_CONNECT_MODE = {v}");
+            self.monetization.stripe_connect_mode = v;
+        }
         if let Ok(v) = std::env::var("MM_STRIPE_API_BASE") {
             info!("Config override: MM_STRIPE_API_BASE = {v}");
             self.monetization.stripe_api_base = v;
@@ -1524,6 +1789,15 @@ impl Config {
         {
             info!("Config override: MM_MONETIZATION_PLATFORM_FEE_PCT");
             self.monetization.platform_fee_pct = n;
+        }
+        if let Ok(v) = std::env::var("MM_CREATOR_TERMS_URL") {
+            info!("Config override: MM_CREATOR_TERMS_URL");
+            self.monetization.creator_terms_url = if v.trim().is_empty() { None } else { Some(v) };
+        }
+        if let Ok(v) = std::env::var("MM_SUBSCRIBER_TERMS_URL") {
+            info!("Config override: MM_SUBSCRIBER_TERMS_URL");
+            self.monetization.subscriber_terms_url =
+                if v.trim().is_empty() { None } else { Some(v) };
         }
 
         // Redis cache URL (optional, works even when monetization is disabled).
@@ -1554,6 +1828,15 @@ impl Config {
             info!("Config override: MM_DEMO_MODE = {on}");
             self.monetization.demo_mode = on;
         }
+        if let Ok(v) = std::env::var("MM_MOCK_USERS") {
+            let users: Vec<String> = v
+                .split(',')
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty())
+                .collect();
+            info!("Config override: MM_MOCK_USERS ({} entries)", users.len());
+            self.monetization.mock_users = users;
+        }
 
         // --- Advertising ---
         if let Ok(v) = std::env::var("MM_ADVERTISING_ENABLED") {
@@ -1563,6 +1846,10 @@ impl Config {
         if let Ok(v) = std::env::var("MM_SWITCH_URL") {
             info!("Config override: MM_SWITCH_URL");
             self.advertising.switch_url = v;
+        }
+        if let Ok(v) = std::env::var("MM_ADS_MEDIA_DIR") {
+            info!("Config override: MM_ADS_MEDIA_DIR");
+            self.advertising.media_dir = v;
         }
 
         // ── Formerly read directly with env::var at their use sites ─────────
@@ -1582,12 +1869,29 @@ impl Config {
         if let Some(v) = read_env_or_file("MM_TURN_SHARED_SECRET") {
             self.turn.shared_secret = v;
         }
+        if let Ok(v) = std::env::var("MM_TURN_DYNAMIC_USERDB") {
+            info!("Config override: MM_TURN_DYNAMIC_USERDB");
+            self.turn.dynamic_userdb = v == "true" || v == "1";
+        }
+        if let Ok(v) = std::env::var("MM_TURN_REALM") {
+            info!("Config override: MM_TURN_REALM");
+            self.turn.realm = v;
+        }
         if let Some(v) = std::env::var("MM_SFU_LIVEKIT_PUBLIC_URL").ok().filter(|s| !s.is_empty()) {
             self.sfu.livekit_public_url = Some(v);
         }
         if let Ok(v) = std::env::var("MM_FEED_ENABLED") {
             self.server.feed_enabled =
                 !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "off");
+        }
+        if let Ok(v) = std::env::var("MM_SEARCH_RATE_LIMIT_PER_MINUTE") {
+            match v.trim().parse::<u32>() {
+                Ok(n) if n > 0 => {
+                    info!("Config override: MM_SEARCH_RATE_LIMIT_PER_MINUTE");
+                    self.server.search_rate_limit_per_minute = n;
+                }
+                _ => tracing::warn!("MM_SEARCH_RATE_LIMIT_PER_MINUTE must be a positive integer; ignoring"),
+            }
         }
         if let Some(v) = read_env_or_file("MM_SERVER_REQUEST_WEBHOOK_URL").filter(|s| !s.is_empty()) {
             self.server.request_webhook_url = Some(v);
@@ -1627,10 +1931,10 @@ impl Config {
         }
 
         // An unrecognised ladder mode holds `observe`, the position that changes
-        // nothing — the same shape as MM_FLEET_MODE falling back to `frozen`. The
-        // failure directions here are wildly asymmetric: observing when you meant to
-        // degrade costs nothing you cannot recover, and ending broadcasts because a
-        // typo parsed as `full` is unrecoverable for everyone watching.
+        // nothing — the same shape as MM_FLEET_MODE falling back to `frozen`. Observing
+        // when you meant to degrade costs nothing you cannot recover; a typo must not
+        // switch on notices, refused streams and stopped relay delivery. (No position
+        // ends a stream for balance reasons.)
         if let Ok(v) = std::env::var("MM_LADDER_MODE") {
             match crate::fleet::ladder::LadderMode::parse(&v) {
                 Some(mode) => {
@@ -1664,6 +1968,36 @@ impl Config {
                     "MM_LADDER_INTERVAL_SECS is not a number — keeping the configured \
                      interval"
                 ),
+            }
+        }
+
+        if let Ok(v) = std::env::var("MM_FLEET_MAX_FANOUT_NODES_PER_BROADCAST") {
+            match v.trim().parse::<u32>() {
+                Ok(nodes) => {
+                    info!("Config override: MM_FLEET_MAX_FANOUT_NODES_PER_BROADCAST={nodes}");
+                    self.fleet.max_fanout_nodes_per_broadcast = nodes;
+                }
+                Err(_) => tracing::error!(
+                    value = %v,
+                    "MM_FLEET_MAX_FANOUT_NODES_PER_BROADCAST is not a number — keeping \
+                     the configured fan-out ceiling"
+                ),
+            }
+        }
+
+        // Empty counts as absent (the runner refuses to rent without an
+        // image); case is preserved, image refs are case-sensitive.
+        if let Ok(v) = std::env::var("MM_FLEET_FANOUT_IMAGE") {
+            if !v.trim().is_empty() {
+                info!("Config override: MM_FLEET_FANOUT_IMAGE set");
+                self.fleet.fanout_image = v.trim().to_string();
+            }
+        }
+
+        if let Ok(v) = std::env::var("MM_FLEET_FANOUT_SSH_KEY") {
+            if !v.trim().is_empty() {
+                info!("Config override: MM_FLEET_FANOUT_SSH_KEY set");
+                self.fleet.fanout_ssh_key = v.trim().to_string();
             }
         }
 
@@ -1701,6 +2035,21 @@ impl Config {
             self.fleet.billing_enabled = on;
         }
 
+        // Outside the setting's range (0 to 1440) is refused like a typo.
+        if let Ok(v) = std::env::var("MM_CREDIT_NOTIFY_BEFORE_MINUTES") {
+            match v.trim().parse::<u32>() {
+                Ok(minutes) if minutes <= 1440 => {
+                    info!("Config override: MM_CREDIT_NOTIFY_BEFORE_MINUTES={minutes}");
+                    self.fleet.credit_notify_before_minutes = minutes;
+                }
+                _ => tracing::error!(
+                    value = %v,
+                    "MM_CREDIT_NOTIFY_BEFORE_MINUTES is not a number of minutes from 0 to 1440 \
+                     — keeping the configured notice time"
+                ),
+            }
+        }
+
         // --- Fleet kill-switch (FR-341) ---
         //
         // An unparseable value does NOT fall through to whatever was configured:
@@ -1719,6 +2068,57 @@ impl Config {
                     );
                     self.fleet.mode = FleetMode::Frozen;
                 }
+            }
+        }
+
+        // --- Media path ---
+        //
+        // Same shape as the kill-switch: an unparseable value lands in `core`,
+        // the state that rents nothing, and says so.
+        if let Ok(v) = std::env::var("MM_FLEET_MEDIA_PATH") {
+            match MediaPath::parse(&v) {
+                Some(path) => {
+                    info!("Config override: MM_FLEET_MEDIA_PATH={path}");
+                    self.fleet.media_path = path;
+                }
+                None => {
+                    tracing::error!(
+                        value = %v,
+                        "MM_FLEET_MEDIA_PATH is not one of core/relay_after_threshold/relay_entry \
+                         — using `core`"
+                    );
+                    self.fleet.media_path = MediaPath::Core;
+                }
+            }
+        }
+
+        // 0 is refused like a typo (the setting's range starts at 1): a threshold
+        // of 0 would send every stream to relays from its first viewer.
+        if let Ok(v) = std::env::var("MM_FLEET_RELAY_VIEWER_THRESHOLD") {
+            match v.trim().parse::<u32>() {
+                Ok(viewers) if viewers > 0 => {
+                    info!("Config override: MM_FLEET_RELAY_VIEWER_THRESHOLD={viewers}");
+                    self.fleet.relay_viewer_threshold = viewers;
+                }
+                _ => tracing::error!(
+                    value = %v,
+                    "MM_FLEET_RELAY_VIEWER_THRESHOLD is not a positive number — keeping the \
+                     configured relay viewer threshold"
+                ),
+            }
+        }
+
+        if let Ok(v) = std::env::var("MM_FLEET_MAX_RELAY_NODES") {
+            match v.trim().parse::<u32>() {
+                Ok(nodes) => {
+                    info!("Config override: MM_FLEET_MAX_RELAY_NODES={nodes}");
+                    self.fleet.max_relay_nodes = nodes;
+                }
+                Err(_) => tracing::error!(
+                    value = %v,
+                    "MM_FLEET_MAX_RELAY_NODES is not a number — keeping the configured \
+                     relay node ceiling"
+                ),
             }
         }
     }
@@ -1767,11 +2167,12 @@ pub struct FleetConfig {
     /// row in a table, and a row can arrive from a seed file, a fixture or a
     /// one-click template; money moving must require someone to say so.
     ///
-    /// ⚠️ **Enabling this charges the whole backlog.** The rating queue is every
-    /// unrated event ever metered, so flipping this after three weeks of metering
-    /// bills three weeks in one tick. The meter logs the pending count while
-    /// billing is off, and `mm_billing_unrated_events` reports it, precisely so an
-    /// operator can see what they are about to charge first.
+    /// **Usage metered while this is off is never charged.** The tick that enables
+    /// it writes off every usage event metered while it was off (rated without a
+    /// charge, `waived_reason = 'billing_off'`), and only usage metered from then on
+    /// is charged; switching it off and on again writes off the gap. The meter logs
+    /// the pending count while billing is off, and `mm_billing_unrated_events`
+    /// reports it, so an operator can see how much usage is being given away.
     #[serde(default)]
     pub billing_enabled: bool,
 
@@ -1780,17 +2181,16 @@ pub struct FleetConfig {
     #[serde(default = "default_rating_batch")]
     pub rating_batch: i64,
 
-    /// How much of the demotion ladder may act: `observe`, `degrade` or `full`.
+    /// How far the low-balance ladder acts on the credit rules: `observe`, `degrade`
+    /// or `full`.
     ///
-    /// **Default `observe`**, which evaluates and records and changes nothing. That
-    /// is not timidity: with no rate card and no funded wallets every broadcast
-    /// computes a zero balance, which is the ladder's `end_with_slate` — so an
-    /// actuator switched on by a deploy would end every live broadcast on the
-    /// platform. Observe-only is also how the placeholder watermarks (§17.7) get set
-    /// from real broadcasts instead of from first principles.
-    ///
-    /// `degrade` and `full` are separate positions because degrading a broadcast and
-    /// ending one are not the same decision.
+    /// **Default `observe`**: accounts are charged if billing is on and the ladder's
+    /// decisions are recorded, but nobody is notified, refused or moved, and anything
+    /// applied earlier is lifted. `degrade` puts the credit rules in force: notices,
+    /// no new stream below zero, and relay delivery stopped for a stream at the end of
+    /// its allowance once that was announced. `full` is the same as `degrade`, kept so
+    /// a stored value still loads. No position ends a stream or stops a recording for
+    /// balance reasons.
     #[serde(default)]
     pub ladder_mode: crate::fleet::ladder::LadderMode,
 
@@ -1802,6 +2202,19 @@ pub struct FleetConfig {
     /// Broadcasts evaluated per tick.
     #[serde(default = "default_ladder_batch")]
     pub ladder_batch: i64,
+
+    /// HIGHEST number of fan-out feeders the planner may order for one
+    /// broadcast. **Default 0 — fan-out provisioning OFF.**
+    ///
+    /// The fan-out ceiling is the hard stop between a viewer-count reader and
+    /// the provider invoice: `viewers_projected` comes from node-reported
+    /// counters, and a bug or retry storm there would otherwise turn directly
+    /// into an order for machines billed by the hour. 0 deliberately reproduces
+    /// the behaviour mm-server shipped with this value hardcoded, so
+    /// provisioning wakes only when an operator raises it — and even then only
+    /// for a broadcast whose wallet covers the projection (`wallet_covers`).
+    #[serde(default)]
+    pub max_fanout_nodes_per_broadcast: u32,
 
     /// The currency the rate card and every wallet are held in.
     ///
@@ -1826,6 +2239,86 @@ pub struct FleetConfig {
     /// are still spared).
     #[serde(default = "default_orphan_min_age_secs")]
     pub orphan_min_age_secs: u64,
+
+    /// How transcode (GPU) nodes are created: `api` (the runner calls the provider) or
+    /// `terraform` (the runner writes tfvars; a human applies). Spec D-C6.
+    #[serde(default = "default_create_backend_transcode")]
+    pub create_backend_transcode: String,
+
+    /// How fan-out nodes are created: `terraform` (today's path) or `api`.
+    #[serde(default = "default_create_backend_fanout")]
+    pub create_backend_fanout: String,
+
+    /// Region a rental is placed in until host-proximity routing (FR-320) exists.
+    #[serde(default = "default_fleet_region")]
+    pub default_region: String,
+
+    /// Docker image the runner boots on API-rented fan-out nodes.
+    ///
+    /// Empty (default) means the runner refuses to rent: a box without a
+    /// switch image can never join the fleet, and renting one anyway just
+    /// bills. Set to the mm-switch image the deployment runs, restart to change.
+    #[serde(default)]
+    pub fanout_image: String,
+
+    /// Hetzner SSH key installed at create time on API-rented fan-out nodes.
+    ///
+    /// Empty (default) means the runner refuses to rent: a box without
+    /// key-only access is a security posture failure, and the key is also
+    /// the emergency access to a node that never reports. Restart to change.
+    #[serde(default)]
+    pub fanout_ssh_key: String,
+
+    /// Global cap on concurrently rented GPU nodes, on top of each provider's own cap.
+    #[serde(default = "default_max_gpu_nodes")]
+    pub max_gpu_nodes: i64,
+
+    /// How many operator test boots may run per day.
+    #[serde(default = "default_test_boots_per_day")]
+    pub test_boots_per_day: i64,
+
+    /// How long a zone sits out after a stock-out before it is tried again.
+    #[serde(default = "default_capacity_cooldown_secs")]
+    pub capacity_cooldown_secs: u64,
+
+    /// Where live media flows for a new stream. **Default `core`**: every viewer
+    /// is served by the core's own switch, as before this setting existed. The
+    /// state is fixed per stream when it starts, so a change applies to new
+    /// streams only.
+    #[serde(default)]
+    pub media_path: MediaPath,
+
+    /// Under `relay_after_threshold`, the viewer count at which a stream's new
+    /// viewers go to a relay node instead of the core. Default 50.
+    #[serde(default = "default_relay_viewer_threshold")]
+    pub relay_viewer_threshold: u32,
+
+    /// The most relay nodes the media path may hold at once, across all
+    /// streams. **Default 0 — no relay nodes**, so choosing a relay state
+    /// rents nothing until an operator also raises this ceiling.
+    #[serde(default)]
+    pub max_relay_nodes: u32,
+
+    /// How many minutes ahead of running out a streamer is warned. Default 15.
+    /// Does nothing while billing is off.
+    #[serde(default = "default_credit_notify_before_minutes")]
+    pub credit_notify_before_minutes: u32,
+
+    /// Balances, in whole minor units of `wallet_currency`, that each get a
+    /// one-off notice when an account drops below them. Default empty. Read
+    /// through [`Self::credit_settings`], which drops entries that are not
+    /// positive whole numbers.
+    #[serde(default)]
+    pub credit_notify_at: Vec<String>,
+
+    /// How far below zero an ordinary account may go, in minor units. Default 0.
+    #[serde(default)]
+    pub credit_minus_allowance_minor: i64,
+
+    /// How far below zero a keep-active account may go, in minor units.
+    /// **Default 0 — no limit.**
+    #[serde(default)]
+    pub credit_keep_active_threshold_minor: i64,
 }
 
 impl FleetConfig {
@@ -1833,10 +2326,66 @@ impl FleetConfig {
     pub fn orphan_min_age(&self) -> chrono::Duration {
         chrono::Duration::seconds(i64::try_from(self.orphan_min_age_secs).unwrap_or(i64::MAX))
     }
+
+    /// The credit settings as the credit rules read them.
+    ///
+    /// The one place that guarantees what [`crate::fleet::credit`] trusts: a value
+    /// from the environment or a config file never passes the registry's ranges.
+    /// Notice balances that are not positive whole numbers are dropped, the rest
+    /// sorted descending without duplicates; a negative allowance is 0; a
+    /// keep-active threshold of 0 or below is no limit.
+    pub fn credit_settings(&self) -> crate::fleet::credit::CreditSettings {
+        let mut notify_at_minor: Vec<i64> = self
+            .credit_notify_at
+            .iter()
+            .filter_map(|s| s.trim().parse::<i64>().ok().filter(|n| *n > 0))
+            .collect();
+        notify_at_minor.sort_unstable_by(|a, b| b.cmp(a));
+        notify_at_minor.dedup();
+        crate::fleet::credit::CreditSettings {
+            notify_before_minutes: self.credit_notify_before_minutes,
+            notify_at_minor,
+            minus_allowance_minor: self.credit_minus_allowance_minor.max(0),
+            keep_active_threshold_minor: Some(self.credit_keep_active_threshold_minor)
+                .filter(|t| *t > 0),
+        }
+    }
 }
 
 fn default_orphan_min_age_secs() -> u64 {
     30 * 60
+}
+
+fn default_create_backend_transcode() -> String {
+    "api".to_string()
+}
+
+fn default_create_backend_fanout() -> String {
+    "terraform".to_string()
+}
+
+fn default_fleet_region() -> String {
+    "eu".to_string()
+}
+
+fn default_max_gpu_nodes() -> i64 {
+    1
+}
+
+fn default_test_boots_per_day() -> i64 {
+    5
+}
+
+fn default_capacity_cooldown_secs() -> u64 {
+    600
+}
+
+fn default_relay_viewer_threshold() -> u32 {
+    50
+}
+
+fn default_credit_notify_before_minutes() -> u32 {
+    15
 }
 
 fn default_wallet_currency() -> String {
@@ -1875,8 +2424,28 @@ impl Default for FleetConfig {
             ladder_mode: crate::fleet::ladder::LadderMode::Observe,
             ladder_interval_secs: default_ladder_interval_secs(),
             ladder_batch: default_ladder_batch(),
+            // 0 = off, see the field doc. The value mm-server hardcoded before
+            // this became an operator knob; only an explicit raise orders PCs.
+            max_fanout_nodes_per_broadcast: 0,
             wallet_currency: default_wallet_currency(),
             orphan_min_age_secs: default_orphan_min_age_secs(),
+            create_backend_transcode: default_create_backend_transcode(),
+            create_backend_fanout: default_create_backend_fanout(),
+            default_region: default_fleet_region(),
+            fanout_image: String::new(),
+            fanout_ssh_key: String::new(),
+            max_gpu_nodes: default_max_gpu_nodes(),
+            test_boots_per_day: default_test_boots_per_day(),
+            capacity_cooldown_secs: default_capacity_cooldown_secs(),
+            media_path: MediaPath::default(),
+            relay_viewer_threshold: default_relay_viewer_threshold(),
+            // 0 = no relay nodes, see the field doc.
+            max_relay_nodes: 0,
+            credit_notify_before_minutes: default_credit_notify_before_minutes(),
+            credit_notify_at: Vec::new(),
+            credit_minus_allowance_minor: 0,
+            // 0 = no limit, see the field doc.
+            credit_keep_active_threshold_minor: 0,
         }
     }
 }
@@ -1939,6 +2508,54 @@ impl std::fmt::Display for FleetMode {
             Self::Frozen => "frozen",
             Self::Off => "off",
         })
+    }
+}
+
+/// Where live media flows for a stream (`fleet.media_path`).
+///
+/// `Core` is the default because it is today's behaviour: the core's own switch
+/// serves every viewer and nothing is rented. The state is fixed per stream when
+/// it starts; with `fleet.mode` `frozen` or `off` every state behaves as `Core`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaPath {
+    /// **Default.** Every viewer is served by the core's own switch.
+    #[default]
+    Core,
+
+    /// Viewers start on the core; once a stream reaches
+    /// `fleet.relay_viewer_threshold` viewers, new viewers go to relay nodes.
+    RelayAfterThreshold,
+
+    /// Every viewer goes to a relay node from the start.
+    RelayEntry,
+}
+
+impl MediaPath {
+    /// Case-insensitive parse of the setting value. `None` for anything else;
+    /// the env override turns that into `Core` and logs an error.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "core" => Some(Self::Core),
+            "relay_after_threshold" => Some(Self::RelayAfterThreshold),
+            "relay_entry" => Some(Self::RelayEntry),
+            _ => None,
+        }
+    }
+
+    /// The setting value, as stored and as serialised.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::RelayAfterThreshold => "relay_after_threshold",
+            Self::RelayEntry => "relay_entry",
+        }
+    }
+}
+
+impl std::fmt::Display for MediaPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -2012,7 +2629,7 @@ mod tests {
             assert!(
                 !fleet.billing_enabled,
                 "{how}: billing defaulted ON — deploying this release would start \
-                 charging wallets, including the entire accumulated backlog"
+                 charging wallets"
             );
             assert!(fleet.rating_batch > 0, "{how}: a batch of 0 rates nothing, forever");
         }
@@ -2092,6 +2709,88 @@ mod tests {
             "a typo must not resolve to a mode; the caller holds it in frozen instead"
         );
         assert_eq!(FleetMode::parse(""), None);
+    }
+
+    #[test]
+    fn media_path_serializes_as_its_setting_value() {
+        use serde_json::json;
+        assert_eq!(
+            serde_json::to_value(MediaPath::RelayAfterThreshold).unwrap(),
+            json!("relay_after_threshold")
+        );
+        assert_eq!(serde_json::to_value(MediaPath::Core).unwrap(), json!("core"));
+        assert_eq!(serde_json::to_value(MediaPath::RelayEntry).unwrap(), json!("relay_entry"));
+        assert_eq!(MediaPath::parse("relay_entry"), Some(MediaPath::RelayEntry));
+        assert_eq!(MediaPath::parse("Relay"), None);
+        assert_eq!(MediaPath::default(), MediaPath::Core);
+        for path in [MediaPath::Core, MediaPath::RelayAfterThreshold, MediaPath::RelayEntry] {
+            assert_eq!(MediaPath::parse(path.as_str()), Some(path), "{path}");
+        }
+    }
+
+    /// Asserted through both paths, as the meter interval is: a derived `Default`
+    /// would make the viewer threshold 0.
+    #[test]
+    fn media_path_settings_default_to_core_fifty_and_no_relays() {
+        let parsed: Config = toml::from_str("[server]\nclient_bind = \"0.0.0.0:8080\"\n")
+            .expect("parse");
+        let in_code = FleetConfig::default();
+        for (how, fleet) in [("parsed from toml", &parsed.fleet), ("::default()", &in_code)] {
+            assert_eq!(fleet.media_path, MediaPath::Core, "{how}");
+            assert_eq!(fleet.relay_viewer_threshold, 50, "{how}");
+            assert_eq!(fleet.max_relay_nodes, 0, "{how}");
+        }
+    }
+
+    #[test]
+    fn the_credit_settings_default_to_the_owners_numbers() {
+        let parsed: Config = toml::from_str("[server]\nclient_bind = \"0.0.0.0:8080\"\n")
+            .expect("parse");
+        let in_code = FleetConfig::default();
+        for (how, fleet) in [("parsed from toml", &parsed.fleet), ("::default()", &in_code)] {
+            let c = fleet.credit_settings();
+            assert_eq!(
+                (c.notify_before_minutes, c.minus_allowance_minor, c.keep_active_threshold_minor),
+                (15, 0, None),
+                "{how}"
+            );
+            assert!(c.notify_at_minor.is_empty(), "{how}");
+        }
+    }
+
+    /// `credit_settings` is the one place that guarantees what the credit rules trust:
+    /// a value from the environment or a config file never passes the registry's ranges.
+    #[test]
+    fn listed_balances_are_parsed_sorted_and_cleaned() {
+        let mut fleet = FleetConfig {
+            credit_notify_at: ["500", "2000", "x", "0", "500"].map(String::from).to_vec(),
+            credit_keep_active_threshold_minor: 1000,
+            ..FleetConfig::default()
+        };
+        let c = fleet.credit_settings();
+        assert_eq!(c.notify_at_minor, vec![2000, 500]);
+        assert_eq!(c.keep_active_threshold_minor, Some(1000));
+
+        fleet.credit_notify_at = ["-300", "5.00", " 700 ", ""].map(String::from).to_vec();
+        assert_eq!(fleet.credit_settings().notify_at_minor, vec![700]);
+
+        fleet.credit_minus_allowance_minor = 250;
+        assert_eq!(fleet.credit_settings().minus_allowance_minor, 250);
+        fleet.credit_minus_allowance_minor = -250;
+        assert_eq!(
+            fleet.credit_settings().minus_allowance_minor,
+            0,
+            "a negative allowance is clamped to 0"
+        );
+
+        fleet.credit_keep_active_threshold_minor = 0;
+        assert_eq!(fleet.credit_settings().keep_active_threshold_minor, None);
+        fleet.credit_keep_active_threshold_minor = -1000;
+        assert_eq!(
+            fleet.credit_settings().keep_active_threshold_minor,
+            None,
+            "a negative keep-active threshold means no limit, as 0 does"
+        );
     }
 
     #[test]
@@ -2396,7 +3095,10 @@ max_bitrate = 1000000
         assert!(!cfg.subscriptions_enabled);
         assert_eq!(cfg.min_donation_cents, 100);
         assert_eq!(cfg.max_donation_cents, 10000);
-        assert!((cfg.platform_fee_pct - 0.10).abs() < f64::EPSILON);
+        assert_eq!(
+            cfg.platform_fee_pct, 0.0,
+            "creators keep everything by default"
+        );
         assert!(cfg.postgres_url.is_empty());
         assert!(cfg.stripe_secret_key.is_empty());
         assert!(cfg.stripe_publishable_key.is_empty());
@@ -2422,6 +3124,7 @@ max_bitrate = 1000000
             postgres_url: String::new(),
             stripe_secret_key: "sk_test_xxx".into(),
             webhook_signing_secret: "whsec_xxx".into(),
+            connect_webhook_signing_secret: "whsec_connect_0123456789abcdef0123456789".into(),
             ..Default::default()
         };
         let err = cfg.validate().unwrap_err();
@@ -2435,6 +3138,7 @@ max_bitrate = 1000000
             postgres_url: "postgres://localhost/mm".into(),
             stripe_secret_key: String::new(),
             webhook_signing_secret: "whsec_xxx".into(),
+            connect_webhook_signing_secret: "whsec_connect_0123456789abcdef0123456789".into(),
             ..Default::default()
         };
         let err = cfg.validate().unwrap_err();
@@ -2454,6 +3158,51 @@ max_bitrate = 1000000
         assert!(err.contains("MM_STRIPE_WEBHOOK_SECRET"), "got: {err}");
     }
 
+    /// A monetized config that passes every rule, for the connect-mode tests.
+    fn connect_ready() -> MonetizationConfig {
+        MonetizationConfig {
+            enabled: true,
+            postgres_url: "postgres://localhost/mm".into(),
+            stripe_secret_key: "sk_test_x".into(),
+            webhook_signing_secret: "whsec_xxx".into(),
+            connect_webhook_signing_secret: "whsec_connect_0123456789abcdef0123456789".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn connect_mode_defaults_to_direct() {
+        assert_eq!(MonetizationConfig::default().stripe_connect_mode, "direct");
+    }
+
+    #[test]
+    fn connect_mode_rejects_unknown_value() {
+        let mut cfg = connect_ready();
+        assert!(cfg.validate().is_ok());
+        cfg.stripe_connect_mode = "destination".into();
+        assert!(cfg.validate().is_ok());
+        cfg.stripe_connect_mode = "platform".into();
+        let err = cfg.validate().unwrap_err();
+        assert!(err.contains("stripe_connect_mode"), "got: {err}");
+    }
+
+    #[test]
+    fn connect_secret_required_with_stripe() {
+        let mut cfg = connect_ready();
+        cfg.connect_webhook_signing_secret = String::new();
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            err.contains("MM_STRIPE_CONNECT_WEBHOOK_SECRET required when monetization uses Stripe"),
+            "got: {err}"
+        );
+        cfg.connect_webhook_signing_secret = "short".into();
+        let err = cfg.validate().unwrap_err();
+        assert!(err.contains("at least 32 characters"), "got: {err}");
+        cfg.demo_mode = true;
+        cfg.connect_webhook_signing_secret = String::new();
+        assert!(cfg.validate().is_ok(), "demo mode has no Connect endpoint");
+    }
+
     #[test]
     fn test_live_stripe_key_rejects_demo_mode() {
         let cfg = MonetizationConfig {
@@ -2461,6 +3210,7 @@ max_bitrate = 1000000
             postgres_url: "postgres://localhost/mm".into(),
             stripe_secret_key: "sk_live_realkey".into(),
             webhook_signing_secret: "whsec_xxx".into(),
+            connect_webhook_signing_secret: "whsec_connect_0123456789abcdef0123456789".into(),
             demo_mode: true,
             ..Default::default()
         };
@@ -2475,6 +3225,7 @@ max_bitrate = 1000000
             postgres_url: "postgres://localhost/mm".into(),
             stripe_secret_key: "sk_live_realkey".into(),
             webhook_signing_secret: "whsec_xxx".into(),
+            connect_webhook_signing_secret: "whsec_connect_0123456789abcdef0123456789".into(),
             stripe_api_base: "http://mm-fakestripe:8787/".into(),
             ..Default::default()
         };
@@ -2489,6 +3240,7 @@ max_bitrate = 1000000
             postgres_url: "postgres://localhost/mm".into(),
             stripe_secret_key: "sk_live_realkey".into(),
             webhook_signing_secret: "whsec_xxx".into(),
+            connect_webhook_signing_secret: "whsec_connect_0123456789abcdef0123456789".into(),
             // stripe_api_base defaults to https://api.stripe.com/, demo_mode false
             ..Default::default()
         };
@@ -2503,6 +3255,7 @@ max_bitrate = 1000000
             postgres_url: "postgres://localhost/mm".into(),
             stripe_secret_key: "sk_test_fakestripe".into(),
             webhook_signing_secret: "whsec_xxx".into(),
+            connect_webhook_signing_secret: "whsec_connect_0123456789abcdef0123456789".into(),
             stripe_api_base: "http://mm-fakestripe:8787/".into(),
             demo_mode: true,
             ..Default::default()
@@ -2516,6 +3269,7 @@ max_bitrate = 1000000
             postgres_url: "postgres://localhost/mm".into(),
             stripe_secret_key: key.into(),
             webhook_signing_secret: "whsec_xxx".into(),
+            connect_webhook_signing_secret: "whsec_connect_0123456789abcdef0123456789".into(),
             ..Default::default()
         }
     }
@@ -2616,6 +3370,7 @@ max_bitrate = 1000000
             postgres_url: "postgres://localhost/mm".into(),
             stripe_secret_key: "sk_test_xxx".into(),
             webhook_signing_secret: "whsec_xxx".into(),
+            connect_webhook_signing_secret: "whsec_connect_0123456789abcdef0123456789".into(),
             ..Default::default()
         };
 
@@ -2647,6 +3402,7 @@ max_bitrate = 1000000
             postgres_url: "postgres://localhost/mm".into(),
             stripe_secret_key: "sk_test_xxx".into(),
             webhook_signing_secret: "whsec_xxx".into(),
+            connect_webhook_signing_secret: "whsec_connect_0123456789abcdef0123456789".into(),
             min_donation_cents: 5000,
             max_donation_cents: 1000,
             ..Default::default()
@@ -2667,10 +3423,14 @@ max_bitrate = 1000000
             min_donation_cents: 100,
             max_donation_cents: 10000,
             platform_fee_pct: 0.10,
+            creator_terms_url: None,
+            subscriber_terms_url: None,
             postgres_url: "postgres://localhost/mm".into(),
             stripe_secret_key: "sk_test_xxx".into(),
             stripe_publishable_key: "pk_test_xxx".into(),
             webhook_signing_secret: "whsec_xxx".into(),
+            connect_webhook_signing_secret: "whsec_connect_0123456789abcdef0123456789".into(),
+            stripe_connect_mode: default_stripe_connect_mode(),
             stripe_api_base: default_stripe_api_base(),
             redis_url: String::new(),
             lnbits_enabled: false,
@@ -2678,6 +3438,8 @@ max_bitrate = 1000000
             lnbits_invoice_key: String::new(),
             lnbits_admin_key: String::new(),
             demo_mode: false,
+            // V047: sandbox seed defaults to empty (zero behavior change).
+            mock_users: Vec::new(),
         };
         assert!(cfg.validate().is_ok());
     }
@@ -2738,6 +3500,8 @@ max_bitrate = 1000000
         config.monetization.postgres_url = "postgres://localhost/mm".into();
         config.monetization.stripe_secret_key = "sk_test_x".into();
         config.monetization.webhook_signing_secret = "whsec_x".into();
+        config.monetization.connect_webhook_signing_secret =
+            "whsec_connect_0123456789abcdef0123456789".into();
         assert!(config.monetization.validate().is_ok());
         let w = config.warnings();
         assert!(w.len() == 1 && w[0].contains("Redis URL has no authentication credentials"), "{w:?}");
@@ -2864,5 +3628,48 @@ max_bitrate = 1000000
         c.server.request_webhook_url = Some("https://hooks.example/mm-test-secret-7f3a".into());
         let json = serde_json::to_string(&c).unwrap();
         assert!(!json.contains("mm-test-secret-7f3a"), "secret leaked: {json}");
+    }
+
+    #[test]
+    fn debug_redacts_a_secret_and_prints_the_rest_as_before() {
+        let db = DatabaseConfig { url: "postgres://mm:hunter2@db/mm".into(), path: "data/mm.db".into() };
+        assert_eq!(format!("{db:?}"), r#"DatabaseConfig { url: "<redacted>", path: "data/mm.db" }"#);
+
+        let turn = TurnConfig { urls: vec!["turn:t.example:3478".into()], ttl_secs: 60, shared_secret: "s3cr3t".into(), dynamic_userdb: false, realm: String::new() };
+        assert_eq!(
+            format!("{turn:?}"),
+            r#"TurnConfig { urls: ["turn:t.example:3478"], ttl_secs: 60, shared_secret: "<redacted>", dynamic_userdb: false, realm: "" }"#
+        );
+    }
+
+    #[test]
+    fn debug_shows_an_unset_secret_as_empty() {
+        assert_eq!(
+            format!("{:?}", SfuConfig::default()),
+            r#"SfuConfig { livekit_url: None, livekit_public_url: None, timeout_seconds: 5, livekit_api_key: "", livekit_api_secret: "" }"#
+        );
+    }
+
+    #[test]
+    fn debug_redacts_an_optional_secret_only_when_it_is_set() {
+        let mut server = ServerConfig::default();
+        assert!(format!("{server:?}").contains("request_webhook_url: None"));
+        server.request_webhook_url = Some("https://hooks.example/mm-test-secret-7f3a".into());
+        let printed = format!("{server:?}");
+        assert!(printed.contains(r#"request_webhook_url: Some("<redacted>")"#), "{printed}");
+        assert!(!printed.contains("mm-test-secret-7f3a"), "{printed}");
+    }
+
+    #[test]
+    fn debug_of_the_whole_config_redacts_every_section() {
+        let mut c = Config { jwt_signing_key: "mm-test-secret-7f3a".into(), ..Config::default() };
+        c.database.url ="postgres://mm:mm-test-secret-7f3a@db/mm".into();
+        c.storage.s3.secret_key = "mm-test-secret-7f3a".into();
+        c.cdn.signing_key = "mm-test-secret-7f3a".into();
+        c.monetization.redis_url = "redis://:mm-test-secret-7f3a@redis:6379".into();
+        for printed in [format!("{c:?}"), format!("{c:#?}")] {
+            assert!(!printed.contains("mm-test-secret-7f3a"), "secret leaked: {printed}");
+            assert!(printed.contains("0.0.0.0:6167"), "non-secret fields still print: {printed}");
+        }
     }
 }

@@ -19,7 +19,8 @@ Every rotation follows the same skeleton:
 
 ```
 Phase 0  PRECHECK   mmctl doctor green; backup .env.secrets + $MM_ROOT/secrets/
-                    + $MM_ROOT/config/ to $MM_ROOT/rotate-backups/<ts>/ (mode 700)
+                    (not secrets/fleet-runner/) + $MM_ROOT/config/ to
+                    $MM_ROOT/rotate-backups/<ts>/ (mode 700)
 Phase 1  GENERATE   openssl rand -hex N -> _upsert_secret KEY NEWVAL
                     (gen_secret cannot be used: it refuses to overwrite);
                     then a copy of the updated .env.secrets is kept as
@@ -54,9 +55,11 @@ for you.
 | `POSTGRES_SYNAPSE_PASS` | no | yes (`homeserver.yaml`) | `ALTER ROLE synapse` | synapse (runbook C) |
 | `POSTGRES_APP_ADMIN_PASS` | yes | yes (init SQL, future rebuilds) | `ALTER ROLE mm_admin` | mm-core (runbook C) |
 | `POSTGRES_APP_PASS` | yes | yes (init SQL, future rebuilds) | `ALTER ROLE mm_app` | none (runbook C) |
+| `POSTGRES_FLEET_RUNNER_PASS` | no | no (compose interpolation) | `ALTER ROLE mm_fleet_runner` | mm-fleet-runner (runbook C) |
+| `POSTGRES_MEDIA_WORKER_PASS` | no | no (compose interpolation) | `ALTER ROLE mm_media_worker` | mm-media-worker (runbook C) |
 | `REDIS_PASSWORD` | no | yes (`livekit.yaml`) | — | lk-redis, livekit, livekit-egress, livekit-ingress |
 | `TURN_PASS` | no | no | — | coturn, mm-switch |
-| `MM_SYNAPSE_ADMIN_TOKEN` | no | no | owner re-login (`capture_admin_token`) | mm-core |
+| `MM_SYNAPSE_ADMIN_TOKEN` | no | no | `@mm-core` re-login (`capture_admin_token`), old token signed out | mm-core |
 | `LK_API_KEY`, `TURN_USER` | paired literals — rotate only together with their paired secret | | | |
 
 ---
@@ -122,7 +125,8 @@ cost is bounded by one re-login per user.
 
 ## Runbook C: Postgres passwords
 
-Covers `POSTGRES_SYNAPSE_PASS`, `POSTGRES_APP_ADMIN_PASS`, `POSTGRES_APP_PASS`.
+Covers `POSTGRES_SYNAPSE_PASS`, `POSTGRES_APP_ADMIN_PASS`, `POSTGRES_APP_PASS`,
+`POSTGRES_FLEET_RUNNER_PASS`, `POSTGRES_MEDIA_WORKER_PASS`.
 
 **Why tricky.** The compose env vars (`POSTGRES_PASSWORD`,
 `POSTGRES_PASSWORD_FILE`) are **initdb-only** — they set the password the
@@ -165,11 +169,254 @@ one Synapse restart; clients retry, federation queues.
 consumer in the compose file, so it is ALTER + secret-file refresh with no
 restarts.
 
+**`POSTGRES_FLEET_RUNNER_PASS`** (`mm_fleet_runner` — used live by
+mm-fleet-runner) has no secret file and no rendered template: only the compose
+file reads it, so it is ALTER, then recreate `mm-fleet-runner`. The role must
+already exist (`deploy/sql/mm_fleet_runner_role.sql` creates it without a
+password); on a host where it does not, the ALTER step fails and the rollback
+below applies. The runner restarts and takes the Postgres leader lock again.
+
+mm-fleet-runner is **opt-in**: it sits behind the compose profile `fleet`, which
+`MM_FLEET_RUNNER=true` in `.env` switches on for every `mmctl` verb (start, stop,
+update, upgrade, rotate). The installer does not create its role, set its password
+or create its key directory, so `mmctl rotate POSTGRES_FLEET_RUNNER_PASS` refuses
+(`the fleet runner is not enabled (MM_FLEET_RUNNER is not true); see runbook C`)
+before it writes a backup or touches `.env.secrets` until the switch is on.
+
+To enable it, as root on the host, in this order:
+
+```bash
+: "${MM_ROOT:=/opt/mm}"
+# the same compose call mmctl builds (its DC array)
+DC=(docker compose --env-file "$MM_ROOT/versions.env" --env-file "$MM_ROOT/.env"
+    --env-file "$MM_ROOT/.env.secrets" -f "$MM_ROOT/docker-compose.yml" -p matrixmedia)
+
+# 1. After mm-core has started once (it runs the migrations), from the checkout you
+#    installed from: create the role and its grants (idempotent), then set the password
+#    from .env.secrets. The password goes in on stdin (printf is a shell builtin), the
+#    same way `mmctl rotate` does it, never on a command line.
+"${DC[@]}" exec -T mm-postgres psql -q -v ON_ERROR_STOP=1 -U postgres \
+  -d matrixmedia -f - < deploy/sql/mm_fleet_runner_role.sql
+pw="$(grep '^POSTGRES_FLEET_RUNNER_PASS=' "$MM_ROOT/.env.secrets" | head -1 | cut -d= -f2-)"
+printf "ALTER ROLE mm_fleet_runner PASSWORD '%s';\n" "$pw" \
+  | "${DC[@]}" exec -T mm-postgres psql -q -v ON_ERROR_STOP=1 -U postgres -d postgres -f -
+unset pw
+
+# 2. The key directory: mode 0700, owned by the image's `matrixmedia` uid, on a
+#    filesystem with hard links (the runner writes its key via a temp file plus a hard
+#    link, so no FAT/NFS).
+uid="$("${DC[@]}" run --rm -T --no-deps --entrypoint id mm-core -u matrixmedia)"
+gid="$("${DC[@]}" run --rm -T --no-deps --entrypoint id mm-core -g matrixmedia)"
+install -d -m 0700 -o "$uid" -g "$gid" "$MM_ROOT/secrets/fleet-runner"
+
+# 3. Switch it on (edit the line instead if .env already has one).
+echo 'MM_FLEET_RUNNER=true' >> "$MM_ROOT/.env"
+
+# 4. Start it.
+mmctl start
+```
+
+The runner creates its private key (`secrets/fleet-runner/key.json`) on first start.
+Rotation backups skip `secrets/fleet-runner/` on purpose; see its row in
+`secrets-inventory.md` for how to back it up.
+
+**`POSTGRES_MEDIA_WORKER_PASS`** (`mm_media_worker` — used live by mm-media-worker, the
+sandboxed ad converter) works like the fleet runner's: no secret file, no rendered template,
+so it is ALTER, then recreate `mm-media-worker`; queued conversion jobs wait for the restart.
+The worker is **opt-in** too: the compose profile `ads`, switched on by `MM_MEDIA_WORKER=true`
+in `.env`, and `mmctl rotate POSTGRES_MEDIA_WORKER_PASS` refuses (`the ad media worker is not
+enabled (MM_MEDIA_WORKER is not true); see runbook C`) until it is on.
+
+**Enabling the ad media worker.** As root on the host, in this order. The installer has already
+created `$MM_ROOT/ad-media` and `$MM_ROOT/web/ads`; it does not create the role, set the
+password or touch the firewall.
+
+```bash
+: "${MM_ROOT:=/opt/mm}"
+# the same compose call mmctl builds (its DC array)
+DC=(docker compose --env-file "$MM_ROOT/versions.env" --env-file "$MM_ROOT/.env"
+    --env-file "$MM_ROOT/.env.secrets" -f "$MM_ROOT/docker-compose.yml" -p matrixmedia)
+
+# 1. After mm-core has started once (it runs the migrations), from the checkout you installed
+#    from: create the role and its grants (idempotent), then set the password from
+#    .env.secrets. The password goes in on stdin, never on a command line. An empty value
+#    would set a NULL password, so the check refuses it.
+"${DC[@]}" exec -T mm-postgres psql -q -v ON_ERROR_STOP=1 -U postgres \
+  -d matrixmedia -f - < deploy/sql/mm_media_worker_role.sql
+pw="$(grep '^POSTGRES_MEDIA_WORKER_PASS=' "$MM_ROOT/.env.secrets" | head -1 | cut -d= -f2-)"
+: "${pw:?POSTGRES_MEDIA_WORKER_PASS is missing from .env.secrets}"
+printf "ALTER ROLE mm_media_worker PASSWORD '%s';\n" "$pw" \
+  | "${DC[@]}" exec -T mm-postgres psql -q -v ON_ERROR_STOP=1 -U postgres -d postgres -f -
+unset pw
+
+# 2. Keep the worker off the host's own services (see the note below). Both rules match the
+#    fixed bridge name mm-ads0, so they can be loaded before the network exists.
+#    Prefer the nftables table below: it is a table of its own that ufw and firewalld do not
+#    manage. A rule inserted by hand into the INPUT chain (the iptables line) can be dropped
+#    by `ufw reload` or `firewall-cmd --reload`; if you use it, check it again after every reload.
+iptables -I INPUT -i mm-ads0 -m conntrack --ctstate NEW -j DROP
+#    or, with nftables (the robust choice):
+#    nft add table inet mm_ads
+#    nft add chain inet mm_ads input '{ type filter hook input priority 0; policy accept; }'
+#    nft add rule inet mm_ads input iifname "mm-ads0" ct state new drop
+#    Make the rule survive a reboot with your distribution's usual way (netfilter-persistent,
+#    /etc/nftables.conf, a systemd unit).
+
+# 3. Switch it on (edit the line instead if .env already has one).
+echo 'MM_MEDIA_WORKER=true' >> "$MM_ROOT/.env"
+
+# 4. Start it, and check the health column says healthy after a minute.
+mmctl start
+"${DC[@]}" ps mm-media-worker
+```
+
+**Why step 2.** `mm-ads-net` is `internal: true`, so the worker has no route to the internet or
+to the host's other networks, and no NAT. But the bridge's gateway address, `172.29.0.1`, is the
+host itself: without the rule a compromised ffmpeg could connect to anything the host listens on
+at `0.0.0.0` (sshd, an exporter, an admin port that relies on a firewall). The rule drops new
+connections that arrive on `mm-ads0`; replies to connections the host started still pass, and
+the worker-to-Postgres traffic never touches the host's INPUT chain because both are containers
+on the same bridge. Keep the rule in place: `ufw reload` and `firewall-cmd --reload` re-apply
+the firewall's own rules and can drop a rule you inserted into the INPUT chain by hand, which
+silently reopens the host to the worker. The `inet mm_ads` nftables table is not theirs, so a
+reload leaves it alone (it still has to be made persistent across reboots, as in the step).
+After any firewall reload or reboot, confirm the rule is there: `nft list table inet mm_ads`,
+or `iptables -S INPUT | grep mm-ads0`.
+
+Docker Engine 28.0 and later can remove the gateway address instead
+(`com.docker.network.bridge.gateway_mode_ipv4: isolated` on an internal network). It is not set
+in the compose file because Engine 27.x rejects that value and 26.x and older ignore the
+option, so the firewall rule is the version-independent answer. Engines older than 26.0.0
+(25.0.5 on the 25 line, 23.0.11 on the 23 line) also forward an internal network's DNS queries
+for external names through the host's resolver, a way out for a compromised container
+(CVE-2024-29018): keep the engine patched.
+
 **Interrupted mid-rotation?** env/DB mismatch → the consumer crash-loops on
 reconnect. Rollback: `ALTER ROLE ... PASSWORD` back to the old value via the
 container-local superuser socket (which never depends on the rotated value),
 restore `.env.secrets` from the backup, recreate the consumer — the uniform
 rollback below, whose step 2 has the command.
+
+---
+
+## Runbook D: GPU servers — test boot, release, runner down
+
+Covers the day-2 side of the GPU provider tool. It applies to a host that has the fleet
+runner switched on (runbook C). `DC` is the compose call defined there.
+
+**D1. Test boot.** Broadcast servers → Providers → a verified provider → *Test boot…*. Pick a zone
+with a GPU size, give a reason, type `test boot`. The runner rents one GPU on the provider's GPU
+image, waits up to 10 minutes for the machine's NVENC report, destroys it and checks the provider
+no longer lists it. The hard deadline is 15 minutes. The cost (list price × minutes) is shown and
+audited as an operator cost; no wallet is charged. One at a time; `fleet.test_boots_per_day`
+per UTC day; refused under `fleet.mode = off`, allowed under `frozen`.
+
+**D2. Release.** *Running GPU servers* → *Release* (give a reason). mm-core deletes the desired row
+and marks the server `destroying`; the runner destroys it within seconds. A released broadcast
+transcoder stays released until the broadcaster opts that broadcast in again.
+
+**D3. Runner down while servers run** (alert `MMFleetRunnerStaleWithRentedNodes`).
+1. If the runner is stopped, start it: `"${DC[@]}" up -d mm-fleet-runner`, then read
+   `"${DC[@]}" logs --tail=100 mm-fleet-runner`. If it is running but its heartbeat is stale, or
+   it is crash-looping, restart it with `MM_FLEET_FORCE=1 mmctl restart mm-fleet-runner`. A plain
+   `mmctl restart mm-fleet-runner` is refused while servers run (that is the point), and forcing
+   is right here because a runner that is not doing its job protects nothing.
+2. If it cannot start, delete the server in the provider console (its name is the node id,
+   tagged `mm-fleet-api`), then record it as gone. One transaction, in the order every teardown
+   uses: take the desired-set lock (the number is `DESIRED_WRITE_LOCK` in
+   `crates/mm-fleet/src/desired.rs`), delete the node's desired row so nothing plans or rents it
+   again, then close the node:
+   `"${DC[@]}" exec -T mm-postgres psql -v ON_ERROR_STOP=1 -U postgres -d matrixmedia -c "BEGIN; SELECT pg_advisory_xact_lock(30801059134137716); DELETE FROM mm_fleet_desired WHERE mm_node_id = '<node id>'; UPDATE mm_fleet_nodes SET state = 'gone' WHERE mm_node_id = '<node id>' AND state <> 'gone'; COMMIT;"`.
+   Without the DELETE, a broadcast transcoder's desired row lingers and the next tick plans a
+   replacement.
+3. Never stop or replace the runner while servers run: `mmctl stop|restart|update|upgrade|restore|uninstall`
+   refuse (`restore` recreates the app database, so the records of any rental made after the
+   backup would vanish while the machines kept billing); `MM_FLEET_FORCE=1` overrides only when
+   you accept the servers bill until the runner is back. `restart` refuses when it names
+   `mm-fleet-runner` or names no service (that means all of them); `mmctl restart mm-core` alone
+   goes through. The guard fails closed: if the database cannot be asked, or does not answer with
+   a count, every one of these refuses, says why, and tells you to set `MM_FLEET_FORCE=1` to
+   proceed. Only `stop` goes ahead then, with a warning, so a broken stack can still be stopped.
+4. Two verbs are not guarded and briefly replace the runner: `mmctl start` (it recreates the
+   runner when its image or environment changed) and `mmctl rotate POSTGRES_FLEET_RUNNER_PASS`.
+   That is accepted. A create the old runner was making is left with its node row in `requested`;
+   the next leader resolves it, and the orphan sweep reaps a machine that was never recorded
+   once it is older than `MM_FLEET_ORPHAN_MIN_AGE_SECS` (default 1800).
+
+**D4. After every upgrade,** once mm-core has migrated, re-run `deploy/sql/mm_fleet_runner_role.sql`
+(the same command as runbook C step 1). It is idempotent.
+
+**D5. Existing installs (one time).** The `mm-fleet-tfvars` volume was created root-owned before
+the image owned `/var/lib/mm-fleet`. Fix it once, as root, **before the new runner first starts**
+(before `mmctl upgrade`, `mmctl update` or `mmctl start` brings one up on the new image). It
+uses the image the stack already runs, so nothing is pulled from elsewhere, and it is idempotent:
+
+```bash
+: "${MM_ROOT:=/opt/mm}"
+set -a; . "$MM_ROOT/versions.env"; . "$MM_ROOT/.env"; set +a   # MM_REGISTRY, MM_VERSION
+docker run --rm --user 0 --entrypoint chown -v matrixmedia_mm-fleet-tfvars:/v \
+  "$MM_REGISTRY/matrixmedia-mm-core:$MM_VERSION" matrixmedia:matrixmedia /v
+```
+
+**D6. Metrics.** Folded into D8, which covers the runner's scrape job and the alerts that need it.
+
+**D7. Kill-switch and orphan grace.** `MM_FLEET_MODE` (`on`, `frozen` or `off`; default `frozen`)
+and `MM_FLEET_ORPHAN_MIN_AGE_SECS` (default `1800`) are `.env` values that reach both mm-core and
+the runner. Change them in `.env`, then `mmctl start` recreates both. `.env.example` has the
+details.
+
+**D8. Monitoring.** Two scrape jobs feed the GPU alerts in `infra/prometheus/matrixmedia-alerts.yml`.
+
+- **mm-core's own job.** Four alerts of the group `matrixmedia_fleet_gpu` read gauges that mm-core
+  publishes from the database every 15 seconds, so they fire with the runner down:
+  `MMFleetRunnerStaleWithRentedNodes`, `MMFleetNodePastDeadline`, `MMFleetProviderNeedsYou` and
+  `MMFleetProviderChecksFailing`.
+- **The runner's job, `mm-fleet-runner:9465`.** Only the runner creates and destroys GPU servers,
+  so only its own `/metrics` serves what these read. **Without this job they never fire:**
+  - `MMFleetCreateFailures` and `MMFleetCreateRefused` (`mm_fleet_create_total`): creates that
+    fail, or that a provider refuses for a reason only a human can fix;
+  - `MMFleetReapedByDeadline` (`mm_fleet_reaper_deadline_kills_total`) and
+    `MMFleetOrphanDestroyed` (`mm_fleet_orphans_destroyed_total`), in the group
+    `matrixmedia_fleet_cost`: the cost backstops had to destroy something. mm-core exports both
+    counters too, but they stay at 0 there;
+  - `MMBackgroundTaskStalled` for the runner's own loops (`task="fleet_loop"` and
+    `task="fleet_runner_heartbeat"`): a runner that is up but wedged.
+
+The repository ships no Prometheus config of its own; the scrape example in `docs/slo-sli.md` lists
+the jobs the alert file expects and includes the runner's. If you keep your own Prometheus
+configuration, add it beside your `mm-core` job. The runner listens on `0.0.0.0:9465` on the
+stack's docker networks only, so Prometheus must run on one of them:
+
+```yaml
+  - job_name: mm-fleet-runner
+    static_configs:
+      - targets: ['mm-fleet-runner:9465']
+```
+
+Reload Prometheus, then check Status → Targets shows `mm-fleet-runner` as up.
+
+**D9. Rotating the runner's key while GPU servers run** (`mm-fleet-runner rotate-key`). Rotation
+holds the leader lock from start to end, so it never runs beside a live runner, and while the
+runner is stopped nothing is rented, destroyed or swept.
+1. Release first if you can: *Running GPU servers* → *Release* each one (or let its broadcast
+   end), and wait until the card is empty. Then nothing bills while the runner is down.
+2. If they must keep running, stop the runner alone: `"${DC[@]}" stop mm-fleet-runner`. That is
+   compose, not `mmctl`, so no guard runs, and `MM_FLEET_FORCE=1` is not needed. The servers go
+   on billing with nothing to destroy them at their deadline, and
+   `MMFleetRunnerStaleWithRentedNodes` fires after about two minutes. Expect it, and keep this
+   window short.
+3. Rotate: `"${DC[@]}" run --rm --no-deps mm-fleet-runner rotate-key`. It prints
+   `resealed N credential(s); needs re-entry: [...]`. If it stops halfway, run it again: it
+   resumes with the staged key (the runner refuses to start while `key.json.next` exists).
+4. Start the runner again: `"${DC[@]}" up -d mm-fleet-runner`, and read
+   `"${DC[@]}" logs --tail=50 mm-fleet-runner` to see it take the leader lock. The stale alert
+   clears.
+5. Re-enter the token of every provider listed under "needs re-entry" (Broadcast servers →
+   Providers → *Replace token*). The token dialog warns that the runner's key fingerprint
+   changed: compare the one it shows with
+   `"${DC[@]}" run --rm --no-deps mm-fleet-runner fingerprint` before you continue.
+6. Back up the new `secrets/fleet-runner/key.json` offline (see its row in
+   `secrets-inventory.md`). The old key no longer opens any stored token.
 
 ---
 
@@ -225,14 +472,18 @@ rollback below, whose step 2 has the command.
   then livekit + egress + ingress together. Active calls drop.
 - `TURN_PASS`: upsert → recreate coturn, then mm-switch. Established relays
   drop and ICE-restart.
-- `MM_SYNAPSE_ADMIN_TOKEN`: not generated — `mmctl rotate` prompts for the
-  owner's credentials and re-logs-in (`capture_admin_token`), then recreates
-  mm-core. If you are rotating because the token leaked, also log out that
-  device via the Synapse admin API.
+- `MM_SYNAPSE_ADMIN_TOKEN`: not generated — it is a session of mm-core's own
+  Synapse account, `@mm-core:<domain>`. `mmctl rotate` signs that account in
+  again with `MM_SYNAPSE_SERVICE_PASS` (no prompt, no owner credentials),
+  recreates mm-core, and signs the old token out only once mm-core is healthy
+  on the new one (so the phase-0 rollback still restores a working token).
+  An install from before mm-core had
+  its own account refuses with a pointer: re-run `install.sh` once, which
+  creates it.
 - Paired literals (`LK_API_KEY`, `TURN_USER`): rotate only
   together with their paired secret; the tool refuses them with a pointer.
 - Operator-supplied (`MM_STRIPE_SECRET_KEY`, `MM_STRIPE_WEBHOOK_SECRET`,
-  `MM_LNBITS_INVOICE_KEY`, `MM_LNBITS_ADMIN_KEY`, S3 keys): rotate at the provider, then
+  `MM_STRIPE_CONNECT_WEBHOOK_SECRET`, `MM_LNBITS_INVOICE_KEY`, `MM_LNBITS_ADMIN_KEY`, S3 keys): rotate at the provider, then
   in Operator Console → System → **Settings** press **Replace**, enter the new value,
   **Save**, then **Apply & restart**. `.env` only seeds these: once mm-core has stored
   one (it does at the first start with `MM_SETTINGS_ENCRYPTION_KEY` and a non-empty
@@ -267,7 +518,8 @@ mmctl logs mm-switch | grep -i 'HMAC auth'
 
 Every rotation's Phase 0 writes
 `$MM_ROOT/rotate-backups/<timestamp>/{.env.secrets,secrets/,config/}`
-(mode 700 — it contains the OLD values; purge after the soak window). Right after
+(`secrets/` without `fleet-runner/`: the fleet runner's private key is not a rotation
+artifact; mode 700 — it contains the OLD values; purge after the soak window). Right after
 Phase 1 the same directory also gets `.env.secrets.after-generate`, holding the NEW
 value; purge it with the rest.
 
@@ -284,6 +536,7 @@ Rollback:
    ```bash
    # POSTGRES_APP_ADMIN_PASS: role=mm_admin svc=mm-postgres su=postgres db=postgres
    # POSTGRES_APP_PASS:       role=mm_app   svc=mm-postgres su=postgres db=postgres
+   # POSTGRES_FLEET_RUNNER_PASS: role=mm_fleet_runner svc=mm-postgres su=postgres db=postgres
    # POSTGRES_SYNAPSE_PASS:   role=synapse  svc=postgres    su=synapse  db=synapse
    key=POSTGRES_APP_ADMIN_PASS role=mm_admin svc=mm-postgres su=postgres db=postgres
    : "${MM_ROOT:=/opt/mm}"

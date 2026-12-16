@@ -6,7 +6,7 @@ info:
 
     GENERATED SPEC — produced from the Axum handlers and serde DTOs in `crates/mm-api` by `cargo run -p mm-api --bin mm-openapi`. Do not edit by hand.
 
-    Coverage: client streams/recordings module only so far; remaining modules are converted incrementally (the hand-written `mm_api_v1.yaml` still documents the rest).
+    Coverage: client streams/recordings module, `GET /discover/search` and the tier badge image routes so far; remaining modules are converted incrementally (the hand-written `mm_api_v1.yaml` still documents the rest).
 
     **Authentication:**
     - Client API endpoints require a Bearer MM JWT obtained via `/auth/token`.
@@ -18,7 +18,7 @@ info:
   license:
     name: Apache-2.0
     identifier: Apache-2.0
-  version: 0.10.0
+  version: 0.12.1
 servers:
 - url: http://localhost:6167
   description: Local development -- Client & Widget API
@@ -87,6 +87,261 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /_mm/client/v1/creator/tiers/{tier_id}/badge:
+    post:
+      tags:
+      - monetization-creator
+      summary: Upload a tier's badge image.
+      description: |-
+        The steps run in this order on purpose: the feature gates, then the tier owner, then the
+        size and rate limits, and only then is the body read.
+      operationId: upload_tier_badge
+      parameters:
+      - name: tier_id
+        in: path
+        description: The creator's own tier
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/BadgeUploadForm'
+        required: true
+      responses:
+        '200':
+          description: Stored; the tier's badge_url is now this server's URL for the image
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BadgeUploadResponse'
+        '400':
+          description: No `file` field; the file is empty; larger than 256 KiB ("The badge image is larger than 256 KiB."); not a PNG, JPEG, WebP or GIF ("The badge image must be a PNG, JPEG, WebP or GIF file."); or wider or taller than 512 pixels ("Badge images can be at most 512×512 pixels.")
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing JWT, or not the tier's owner (MM_FORBIDDEN, the same answer as PUT /creator/tiers/{tier_id})
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Tier not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: More than 30 uploads per creator per hour
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: Subscriptions off, or server.public_url is not a plain https URL
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+      security:
+      - mm_jwt: []
+  /_mm/client/v1/credits:
+    get:
+      tags:
+      - streams
+      summary: GET /credits -- the caller's own credit standing, for an in-app banner.
+      description: |-
+        Read-only, and only about the authenticated caller: no parameter names another
+        user. Always 200. Only `{"enforced": false}` while the credit rules are not in
+        force for the caller: billing off, the server only observing, no account, or an
+        account that cannot be read. The logic is `credit_gate::credits_for`.
+      operationId: get_credits
+      responses:
+        '200':
+          description: 'The caller''s own credit standing; only `enforced: false` while the credit rules are not in force'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreditsResponse'
+        '401':
+          description: Missing/invalid MM JWT
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+      security:
+      - mm_jwt: []
+  /_mm/client/v1/discover/search:
+    get:
+      tags:
+      - discovery
+      summary: |-
+        Search the public catalogue (S1+S2): live broadcasts, VOD, rooms,
+        creators, categories. Safety gates run in the query (blocks, mature
+        filter, visibility gates); tier-gated entries return `locked` with no
+        playable URL and their `min_tier_level`.
+      description: |-
+        Browse: an empty or absent `q` lists every row that `type` and/or
+        `category` select, live first, newest first (a "Live now" list with
+        `type=live`, a category page with `category=<slug>`), through the same
+        gates and without trending's cache. With neither filter it returns no
+        results. A blank filter counts as absent.
+      operationId: search_catalogue
+      parameters:
+      - name: q
+        in: query
+        description: |-
+          The search text. Empty or absent browses: with `type` or `category` it lists
+          what they select; with neither it returns no results.
+        required: false
+        schema:
+          type: string
+      - name: type
+        in: query
+        description: 'Result kind: `live`, `vod`, `room`, `creator` or `category`. Blank = any.'
+        required: false
+        schema:
+          type: string
+      - name: category
+        in: query
+        description: Category slug. Blank = any.
+        required: false
+        schema:
+          type: string
+      - name: tag
+        in: query
+        description: One tag (lowercased).
+        required: false
+        schema:
+          type: string
+      - name: lang
+        in: query
+        description: BCP-47 language tag.
+        required: false
+        schema:
+          type: string
+      - name: mature
+        in: query
+        description: Explicit per-request opt-in to mature-labelled results.
+        required: false
+        schema:
+          type: boolean
+      - name: limit
+        in: query
+        description: Page size, 1-50 (default 20).
+        required: false
+        schema:
+          type: integer
+          format: int64
+      - name: cursor
+        in: query
+        description: The `next_cursor` of the previous page.
+        required: false
+        schema:
+          type: integer
+          format: int64
+      responses:
+        '200':
+          description: Search results (empty when `q` is empty and neither `type` nor `category` is given)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SearchResponse'
+        '401':
+          description: Missing/invalid MM JWT
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Per-user search rate limit exceeded (MM_RATE_LIMITED)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+      security:
+      - mm_jwt: []
+  /_mm/client/v1/media/badges/{name}:
+    get:
+      tags:
+      - monetization-viewer
+      summary: 'Serve a stored badge image. Public: no auth, no monetization switch.'
+      operationId: get_badge_image
+      parameters:
+      - name: name
+        in: path
+        description: 64 lowercase hex characters plus .png, .jpg, .webp or .gif
+        required: true
+        schema:
+          type: string
+          pattern: ^[0-9a-f]{64}\.(png|jpg|webp|gif)$
+      responses:
+        '200':
+          description: The image; Content-Type image/png, image/jpeg, image/webp or image/gif; immutable
+          content:
+            image/png: {}
+            image/jpeg: {}
+            image/webp: {}
+            image/gif: {}
+        '404':
+          description: No such badge image
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+      security:
+      - {}
+  /_mm/client/v1/recordings/{id}/captions/rerun:
+    post:
+      tags:
+      - recordings
+      summary: |-
+        POST /recordings/:id/captions/rerun -- Reset the recording's English
+        source caption row to `pending` so mm-caption-worker transcribes it
+        again.
+      description: |-
+        Admin (operator) only: the demo role is refused, like every other
+        acting admin endpoint. A caller without a Postgres backend gets 501
+        (MM_FEATURE_DISABLED); an unknown recording id gets 404.
+      operationId: rerun_recording_captions
+      parameters:
+      - name: id
+        in: path
+        description: Recording id
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: The source caption row is pending again
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RerunCaptionsResponse'
+        '401':
+          description: Missing/invalid admin credential or demo role
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Recording not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: No PostgreSQL backend
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+      security:
+      - admin_token: []
   /_mm/client/v1/recordings/{recording_id}:
     get:
       tags:
@@ -94,6 +349,10 @@ paths:
       summary: |-
         GET /recordings/:recording_id -- Get recording details.
         When advertising is enabled, includes `ad_policy` with pre-roll decision.
+      description: |-
+        Only the recording's host and members of its room see it. Anyone else gets
+        the same 404 as for a recording that does not exist, as does a caller whose
+        membership cannot be resolved.
       operationId: get_recording
       parameters:
       - name: recording_id
@@ -122,7 +381,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '404':
-          description: Recording not found
+          description: Recording not found, or the caller is neither its host nor in its room
           content:
             application/json:
               schema:
@@ -168,10 +427,380 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
       security:
       - mm_jwt: []
+  /_mm/client/v1/recordings/{recording_id}/paywall:
+    put:
+      tags:
+      - recordings
+      summary: |-
+        PUT /recordings/{recording_id}/paywall -- Set (or clear) a
+        recording's anonymous share-link Lightning price. Requires auth;
+        host only. The recording counterpart of
+        [`put_stream_paywall_price`].
+      operationId: put_recording_paywall_price
+      parameters:
+      - name: recording_id
+        in: path
+        description: Recording id
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetPaywallPriceRequest'
+        required: true
+      responses:
+        '200':
+          description: The price as stored
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecordingPaywallPriceResponse'
+        '400':
+          description: paywall_price_sats is not positive
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing/invalid MM JWT
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Caller is not the recording host
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Recording not found, or the caller is neither its host nor in its room
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: Monetization is not enabled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+      security:
+      - mm_jwt: []
+  /_mm/client/v1/recordings/{recording_id}/paywall/invoice:
+    post:
+      tags:
+      - recordings
+      summary: |-
+        POST /recordings/{recording_id}/paywall/invoice -- A BOLT11 invoice
+        for a priced recording's share-link paywall. No auth: the grant id
+        in the body is the credential, checked exactly like the recording
+        `public-view` 404 half. The recording counterpart of
+        [`create_stream_paywall_invoice`].
+      operationId: create_recording_paywall_invoice
+      parameters:
+      - name: recording_id
+        in: path
+        description: Recording id
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PaywallInvoiceRequest'
+        required: true
+      responses:
+        '200':
+          description: Paywall claim and BOLT11 invoice
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaywallInvoiceResponse'
+        '400':
+          description: Recording has no Lightning paywall price
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '402':
+          description: Recording is subscription-gated, or the Lightning rail refused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Recording not found, not public, or the grant is unknown, revoked, expired, or for another recording
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '412':
+          description: The host has not added a Lightning Address
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: Monetization is not enabled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /_mm/client/v1/recordings/{recording_id}/paywall/proof:
+    post:
+      tags:
+      - recordings
+      summary: |-
+        POST /recordings/{recording_id}/paywall/proof -- Prove a recording
+        paywall invoice settled by presenting its preimage. The recording
+        counterpart of [`submit_stream_paywall_proof`].
+      operationId: submit_recording_paywall_proof
+      parameters:
+      - name: recording_id
+        in: path
+        description: Recording id
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PaywallProofRequest'
+        required: true
+      responses:
+        '200':
+          description: Claim settled (or already settled)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaywallProofResponse'
+        '400':
+          description: Preimage malformed or mismatched, or the claim expired
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: No such paywall claim for this grant and recording
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /_mm/client/v1/recordings/{recording_id}/paywall/status:
+    post:
+      tags:
+      - recordings
+      summary: |-
+        POST /recordings/{recording_id}/paywall/status -- Poll a recording
+        paywall claim. The recording counterpart of
+        [`get_stream_paywall_status`].
+      operationId: get_recording_paywall_status
+      parameters:
+      - name: recording_id
+        in: path
+        description: Recording id
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PaywallStatusRequest'
+        required: true
+      responses:
+        '200':
+          description: Claim status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaywallStatusResponse'
+        '404':
+          description: No such paywall claim for this grant and recording
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /_mm/client/v1/recordings/{recording_id}/public-view:
+    post:
+      tags:
+      - recordings
+      summary: |-
+        POST /recordings/{recording_id}/public-view -- View a recording as an
+        anonymous share-link holder. No auth: the grant id in the body is the
+        credential.
+      description: |-
+        Admits the caller through [`authorize_public_recording`] (a public
+        recording, a live grant for it, no subscription gate) and returns the
+        same [`RecordingResponse`] as the member GET, minus the ad policy
+        (there is no viewer identity to decide ads for). When the recording
+        is Lightning-priced and the caller has not paid, the gate's
+        `MM_PAYMENT_REQUIRED` refusal becomes a 200 with the playable URLs
+        and captions withheld ([`RecordingResponse::withhold_url`]) — the
+        metadata (title, thumbnail, `paywall_price_sats`) is what the viewer
+        renders the paywall tile from. Every other refusal stays an error.
+      operationId: public_view_recording
+      parameters:
+      - name: recording_id
+        in: path
+        description: Recording id
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PublicJoinRequest'
+        required: true
+      responses:
+        '200':
+          description: Recording details for the share-link holder; playable URLs withheld while a Lightning price is unpaid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecordingResponse'
+        '402':
+          description: Recording is subscription-gated; anonymous viewers cannot subscribe
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Recording not found, not public, or the grant is unknown, revoked, expired, or for another recording
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /_mm/client/v1/recordings/{recording_id}/share-grants:
+    post:
+      tags:
+      - recordings
+      summary: |-
+        POST /recordings/{recording_id}/share-grants -- Mint a public share
+        link for a recording. Requires auth; host only.
+      description: |-
+        1. The caller must see the recording ([`visible_recording_or_404`])
+           and be its host, else 403.
+        2. `share_type`, when given, must be one of the 4 types (else 400);
+           a `*_PAID` type needs an effective paywall price — the
+           recording's, or `paywall_price_sats` in the same request (else
+           400). All of this validates before anything is mutated.
+        3. `link_access` and `paywall_price_sats`, when given, are applied
+           (`link_access` must be `"members"` or `"public"`, else 400).
+        4. The effective posture must be `"public"` (else 400): a grant for a
+           members-only recording would authorize no one.
+      operationId: create_recording_share_grant
+      parameters:
+      - name: recording_id
+        in: path
+        description: Recording id
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateShareGrantRequest'
+        required: true
+      responses:
+        '200':
+          description: Share grant minted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecordingShareGrantResponse'
+        '400':
+          description: link_access is not "members"/"public", share_type is not one of the 4 types, a paid type has no paywall price, or the recording's link access is not public
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing/invalid MM JWT
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Caller is not the recording host
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Recording not found, or the caller is neither its host nor in its room
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+      security:
+      - mm_jwt: []
+  /_mm/client/v1/recordings/{recording_id}/share-grants/{grant_id}:
+    delete:
+      tags:
+      - recordings
+      summary: |-
+        DELETE /recordings/{recording_id}/share-grants/{grant_id} -- Revoke a
+        recording's share link. Requires auth; host only. Revoking an
+        already-revoked grant still succeeds.
+      operationId: delete_recording_share_grant
+      parameters:
+      - name: recording_id
+        in: path
+        description: Recording id
+        required: true
+        schema:
+          type: string
+      - name: grant_id
+        in: path
+        description: Share grant id
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Share grant revoked
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RevokeShareGrantResponse'
+        '401':
+          description: Missing/invalid MM JWT
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Caller is not the recording host
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Recording not found, or no such share grant for this recording
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+      security:
+      - mm_jwt: []
   /_mm/client/v1/rooms/{room_id}/recordings:
     get:
       tags:
       - recordings
+      summary: GET /rooms/:room_id/recordings -- List ready recordings in a room.
+      description: |-
+        Lists every ready recording when the caller has joined the room. Anyone
+        else gets only the recordings they host there, usually none. A failed
+        membership lookup counts as "not joined". Rows the caller's tier does not
+        cover keep their metadata but lose the playback URL.
       operationId: list_room_recordings
       parameters:
       - name: room_id
@@ -195,7 +824,7 @@ paths:
           type: string
       responses:
         '200':
-          description: Recordings in the room (gated rows have playback URLs withheld)
+          description: Recordings in the room when the caller has joined it, otherwise only the caller's own (gated rows have playback URLs withheld)
           content:
             application/json:
               schema:
@@ -219,6 +848,11 @@ paths:
       tags:
       - streams
       summary: GET /rooms/:room_id/streams -- List streams in a room.
+      description: |-
+        Returns the room's streams (all statuses, newest first, at most 50) when
+        the caller has joined the room. Anyone else gets only the streams they
+        host there, usually none. A failed membership lookup counts as "not
+        joined". A room MM has never seen answers with an empty list, not 404.
       operationId: list_room_streams
       parameters:
       - name: room_id
@@ -229,7 +863,7 @@ paths:
           type: string
       responses:
         '200':
-          description: Streams in the room (empty when MM has never seen the room)
+          description: Streams in the room when the caller has joined it; otherwise only the caller's own (empty when MM has never seen the room)
           content:
             application/json:
               schema:
@@ -248,7 +882,8 @@ paths:
       - streams
       summary: POST /streams -- Create/start a stream. Requires auth.
       description: |-
-        1. Validates the authenticated user.
+        1. Validates the authenticated user, the room id's shape, and that the caller
+           has joined the room (fails closed, SEARCH-18).
         2. Gets or creates the room in DB.
         3. Checks no active stream exists (409 if one does).
         4. Creates an SFU room.
@@ -271,8 +906,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CreateStreamResponse'
+        '400':
+          description: 'MM_INVALID_REQUEST: `room_id` is not a Matrix room id, or `content_rating` is not "general" or "mature". Nothing is created'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
-          description: Missing/invalid MM JWT
+          description: 'Missing/invalid MM JWT; or MM_FORBIDDEN: the caller has not joined the room, or membership could not be checked (fails closed)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '402':
+          description: The account balance is below zero (MM_BALANCE_TOO_LOW)
           content:
             application/json:
               schema:
@@ -303,19 +950,18 @@ paths:
       - streams
       summary: GET /streams/active-mine -- live streams the caller can see.
       description: |-
-        Phase R2 v0: returns *all* currently-active streams across the
-        platform, capped at 100. The client filters to "rooms I'm a member
-        of" by intersecting with its sliding-sync room list, so the
-        caller's privacy is preserved on the wire (we don't ship room ids
-        they don't already know about).
+        Returns the active streams in rooms the caller has joined, plus every
+        active stream the caller hosts. Membership comes from Synapse's admin API
+        (`GET /_synapse/admin/v1/users/{user_id}/joined_rooms`) and the filter runs
+        in the database query, so no other room's id, title or host leaves the
+        server.
 
-        Phase R2.1 will tighten this to a server-side join against
-        mm_room_members so the response is pre-filtered. Deferred until
-        the appservice's room-membership cache is exposed via the trait.
+        If membership cannot be resolved (no `MM_SYNAPSE_ADMIN_TOKEN`, or Synapse
+        is failing) the response fails closed to the caller's own streams.
       operationId: list_active_mine
       responses:
         '200':
-          description: Currently-active streams (client-side room filtering)
+          description: Active streams in rooms the caller has joined, plus the streams the caller hosts
           content:
             application/json:
               schema:
@@ -333,6 +979,9 @@ paths:
       tags:
       - streams
       summary: GET /streams/:id -- Get stream details.
+      description: |-
+        Only the host and members of the stream's room see it; anyone else gets the
+        same 404 as for a stream that does not exist.
       operationId: get_stream
       parameters:
       - name: id
@@ -355,7 +1004,168 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '404':
+          description: Stream not found, or the caller is neither its host nor in its room
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+      security:
+      - mm_jwt: []
+    patch:
+      tags:
+      - streams
+      summary: |-
+        PATCH /streams/{id} -- Edit title/category/tags/language/rating and the
+        unlist switch before, during or after a broadcast. Host, or a room manager
+        (power level >= 50 in the stream's room); listing an unlisted stream again
+        is the host's alone. An absent field is kept; `null` clears `category_id`
+        and `language`, `[]` clears `tags`. The title is trimmed and must be 1 to
+        140 characters; `"title": null` keeps it. A PATCH with no field to change
+        answers the stream as stored and changes nothing. At most 10 edits per
+        stream per minute (a burst; the quota refills over the minute). A live
+        stream's marker is republished with a bumped generation, keeping every
+        field the edit does not change, so viewers see the change without
+        reconnecting; the stream's comment anchor (`state_event_id`) does not move.
+        When the current marker cannot be read, the edit is still stored (200) but
+        the marker is not republished. Search follows the edit; followers' feed
+        items take a new title shortly after the answer.
+      operationId: update_stream_info
+      parameters:
+      - name: id
+        in: path
+        description: Stream id
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateStreamInfoRequest'
+        required: true
+      responses:
+        '200':
+          description: Updated stream info
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StreamResponse'
+        '400':
+          description: 'MM_INVALID_REQUEST: the trimmed title is empty or longer than 140 characters (`title must be 1 to 140 characters`), or `content_rating` is neither `general` nor `mature`. Nothing is stored'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: 'Missing/invalid MM JWT; or MM_FORBIDDEN: the caller is neither the host nor a room manager, or a moderator forced the stream''s rating and the PATCH carries a different `content_rating` (resending the stored one is accepted), or a room manager sends `discoverable: true` for an unlisted stream (only the host lists it again; resending `true` for a listed stream is accepted). Nothing is stored'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
           description: Stream not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: 'MM_RATE_LIMITED: more than 10 edits to this stream within a minute (`too many changes to this stream; try again in a minute`, with `retry_after_ms`). Counted per stream after every MM_FORBIDDEN refusal, so a refused caller spends none of the host''s edits; a PATCH with no field to change spends none either. Nothing is stored'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+      security:
+      - mm_jwt: []
+  /_mm/client/v1/streams/{id}/captions:
+    get:
+      tags:
+      - streams
+      summary: GET /streams/:id/captions -- The host's captions setting for this broadcast.
+      operationId: get_stream_captions
+      parameters:
+      - name: id
+        in: path
+        description: Stream id
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: The broadcast's captions setting
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StreamCaptionsResponse'
+        '401':
+          description: Missing/invalid MM JWT or caller is not the host
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Stream not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: No PostgreSQL backend
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+      security:
+      - mm_jwt: []
+    put:
+      tags:
+      - streams
+      summary: |-
+        PUT /streams/:id/captions -- Set the host's captions setting for this
+        broadcast.
+      description: |-
+        Captions are a consent feature, not a wallet feature, so only the host
+        may set it, and only while the broadcast is live.
+      operationId: put_stream_captions
+      parameters:
+      - name: id
+        in: path
+        description: Stream id
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetStreamCaptionsRequest'
+        required: true
+      responses:
+        '200':
+          description: The setting as stored
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StreamCaptionsResponse'
+        '401':
+          description: Missing/invalid MM JWT or caller is not the host
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Stream not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '410':
+          description: Stream already ended
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: No PostgreSQL backend
           content:
             application/json:
               schema:
@@ -411,11 +1221,12 @@ paths:
       - streams
       summary: POST /streams/:id/join -- Join as viewer (returns SFU token). Requires auth.
       description: |-
-        1. Validates the stream exists and is active.
-        2. Checks room capacity.
-        3. Adds participant to DB.
-        4. Generates SFU token with subscriber permissions.
-        5. Returns SFU URL + token + participant ID.
+        1. Admits the caller through [`authorize_viewer`]: membership (anyone but
+           the host and members of its room gets 404), not ended, the content and
+           tier gates, and capacity.
+        2. Adds participant to DB.
+        3. Generates SFU token with subscriber permissions.
+        4. Returns SFU URL + token + participant ID.
       operationId: join_stream
       parameters:
       - name: id
@@ -443,8 +1254,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: The caller's tier lacks can_join_live, or is below the stream's content gate
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '404':
-          description: Stream not found
+          description: Stream not found, or the caller is neither its host nor in its room
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Every seat is taken and the caller holds none
           content:
             application/json:
               schema:
@@ -497,13 +1320,9 @@ paths:
       - streams
       summary: GET /streams/:id/participants -- List participants.
       description: |-
-        SECURITY(L2): This endpoint requires authentication (`AuthUser`) but does
-        not verify that the caller is a member of the Matrix room or a participant
-        in the stream. This is intentional: stream participant lists are considered
-        semi-public information in the Matrix room model (similar to how room
-        membership is visible to other members). If stricter isolation is needed
-        in the future, add a room-membership check via the homeserver or verify
-        the caller appears in the stream's participant list.
+        The viewer list names who is watching, so it is gated like the stream
+        itself: only the host and members of the stream's room see it, and anyone
+        else gets the same 404 as for a stream that does not exist.
       operationId: list_participants
       parameters:
       - name: id
@@ -526,13 +1345,377 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '404':
-          description: Stream not found
+          description: Stream not found, or the caller is neither its host nor in its room
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
       security:
       - mm_jwt: []
+  /_mm/client/v1/streams/{id}/pause:
+    post:
+      tags:
+      - streams
+      summary: POST /streams/:id/pause -- The host pauses their own live broadcast.
+      description: |-
+        Marks the stream paused (reason `host`) and tells mm-switch to hold the
+        programme source. Idempotent: a repeat keeps the first `paused_since` and is not
+        counted again. No credit gate and no suspension check: pausing only stops a stream.
+        A switch failure is logged and does not fail the call: the mark stays, and the pause
+        watcher clears it within 5 s if the switch still lists the source live.
+      operationId: pause_stream
+      parameters:
+      - name: id
+        in: path
+        description: Stream id
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: The stream, paused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StreamResponse'
+        '401':
+          description: Missing/invalid MM JWT
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Caller is not the host
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Stream not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '410':
+          description: Stream already ended
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+      security:
+      - mm_jwt: []
+  /_mm/client/v1/streams/{id}/paywall:
+    put:
+      tags:
+      - streams
+      summary: |-
+        PUT /streams/{id}/paywall -- Set (or clear) a stream's anonymous
+        share-link Lightning price. Requires auth; host only. Setting a
+        price requires monetization; clearing one never does.
+      operationId: put_stream_paywall_price
+      parameters:
+      - name: id
+        in: path
+        description: Stream id
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetPaywallPriceRequest'
+        required: true
+      responses:
+        '200':
+          description: The price as stored
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StreamPaywallPriceResponse'
+        '400':
+          description: paywall_price_sats is not positive
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing/invalid MM JWT
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Caller is not the stream host
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Stream not found, or the caller is neither its host nor in its room
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: Monetization is not enabled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+      security:
+      - mm_jwt: []
+  /_mm/client/v1/streams/{id}/paywall/invoice:
+    post:
+      tags:
+      - streams
+      summary: |-
+        POST /streams/{id}/paywall/invoice -- A BOLT11 invoice for a priced
+        stream's share-link paywall. No auth: the grant id in the body is
+        the credential, checked exactly like `public-join`'s 404 half.
+        Subscription-gated streams refuse (402): never sell access the
+        buyer still could not use.
+      operationId: create_stream_paywall_invoice
+      parameters:
+      - name: id
+        in: path
+        description: Stream id
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PaywallInvoiceRequest'
+        required: true
+      responses:
+        '200':
+          description: Paywall claim and BOLT11 invoice
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaywallInvoiceResponse'
+        '400':
+          description: Stream has no Lightning paywall price
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '402':
+          description: Stream is subscription-gated, or the Lightning rail refused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Stream not found, not public, or the grant is unknown, revoked, expired, or for another stream
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '410':
+          description: Stream already ended
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '412':
+          description: The host has not added a Lightning Address
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: Monetization is not enabled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /_mm/client/v1/streams/{id}/paywall/proof:
+    post:
+      tags:
+      - streams
+      summary: |-
+        POST /streams/{id}/paywall/proof -- Prove a stream paywall invoice
+        settled by presenting its preimage. On the one true settlement the
+        response carries the bearer access token for `public-join`.
+      operationId: submit_stream_paywall_proof
+      parameters:
+      - name: id
+        in: path
+        description: Stream id
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PaywallProofRequest'
+        required: true
+      responses:
+        '200':
+          description: Claim settled (or already settled)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaywallProofResponse'
+        '400':
+          description: Preimage malformed or mismatched, or the claim expired
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: No such paywall claim for this grant and stream
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /_mm/client/v1/streams/{id}/paywall/status:
+    post:
+      tags:
+      - streams
+      summary: |-
+        POST /streams/{id}/paywall/status -- Read a stream paywall claim's
+        state (`pending`, `succeeded` or `expired`). It never settles a
+        claim; only the preimage proof does.
+      operationId: get_stream_paywall_status
+      parameters:
+      - name: id
+        in: path
+        description: Stream id
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PaywallStatusRequest'
+        required: true
+      responses:
+        '200':
+          description: Claim status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PaywallStatusResponse'
+        '404':
+          description: No such paywall claim for this grant and stream
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /_mm/client/v1/streams/{id}/public-join:
+    post:
+      tags:
+      - streams
+      summary: |-
+        POST /streams/{id}/public-join -- Join as an anonymous viewer via a
+        share link. No auth: the grant id in the body is the credential.
+      description: |-
+        1. Admits the caller through [`authorize_public_viewer`]: a public
+           stream, a live grant for it, not ended, no subscription gate, the
+           Lightning paywall settled when the stream is priced, capacity.
+        2. Seats the viewer as `guest:{grant_id}:{join}` (one seat per browser)
+           and returns the same credentials as the member join
+           ([`issue_viewer_join`]).
+      operationId: public_join
+      parameters:
+      - name: id
+        in: path
+        description: Stream id
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PublicJoinRequest'
+        required: true
+      responses:
+        '200':
+          description: Viewer credentials for the stream
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JoinStreamResponse'
+        '402':
+          description: Stream is subscription-gated (MM_CONTENT_GATED), or priced and unpaid (MM_PAYMENT_REQUIRED)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Stream not found, not public, or the grant is unknown, revoked, expired, or for another stream
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Every seat is taken
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '410':
+          description: Stream already ended
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /_mm/client/v1/streams/{id}/public-view:
+    post:
+      tags:
+      - streams
+      summary: |-
+        POST /streams/{id}/public-view -- Stream info for an anonymous
+        share-link holder. No auth: the grant id in the body is the credential.
+      description: |-
+        Admits the caller through [`authorize_public_stream_info`]: a public
+        stream and a live grant for it, no subscription gate. A Lightning
+        price does not block info — the response carries
+        `paywall_price_sats` for the paywall sheet. Unlike `public-join` an
+        ended stream is still viewable here (info only — the viewer shows its
+        ended state), and reading info stamps nothing and takes no seat, so
+        polling clients can call this while waiting for the stream to start.
+        Returns the same [`StreamResponse`] as the member GET.
+      operationId: public_view_stream
+      parameters:
+      - name: id
+        in: path
+        description: Stream id
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PublicJoinRequest'
+        required: true
+      responses:
+        '200':
+          description: Stream details for the share-link holder
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StreamResponse'
+        '402':
+          description: Stream is subscription-gated; anonymous viewers cannot subscribe
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Stream not found, not public, or the grant is unknown, revoked, expired, or for another stream
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /_mm/client/v1/streams/{id}/record:
     post:
       tags:
@@ -616,6 +1799,11 @@ paths:
         still be `active`. Reuses the existing SFU room, mm-switch source id, and
         Matrix state event -- a fresh SFU token + publisher token are issued for
         the SAME room, so viewers stay connected to the existing broadcast.
+
+        Resume writes no room event and leaves the pause mark alone: comments and
+        reactions hang on the stream's `state_event_id`, which must not move. The
+        "host is back" signal is the switch's `resumed` message; the pause watcher
+        clears the mark once the switch shows media from the new source.
       operationId: resume_stream
       parameters:
       - name: id
@@ -666,7 +1854,8 @@ paths:
         1. Verifies the stream exists, is E2EE-enabled, and the caller is the host.
         2. Generates a new key with `generation = prev_generation + 1`.
         3. Persists the new key (DB + history).
-        4. Publishes an updated `com.matrixmedia.stream.e2ee_key` state event.
+        4. Publishes the updated stream E2EE key state event (legacy
+           `com.matrixmedia.stream.e2ee_key` and `dev.matrixmedia.stream.e2ee_key`, ADR-0011).
         5. Returns the new key so the caller can immediately re-key.
       operationId: rotate_stream_key
       parameters:
@@ -703,21 +1892,243 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
       security:
       - mm_jwt: []
+  /_mm/client/v1/streams/{id}/share-grants:
+    post:
+      tags:
+      - streams
+      summary: |-
+        POST /streams/{id}/share-grants -- Mint a public share link for a
+        stream. Requires auth; host only.
+      description: |-
+        1. The caller must see the stream ([`visible_stream_or_404`]) and be its
+           host, else 403.
+        2. `share_type`, when given, must be one of the 4 types (else 400);
+           a `*_PAID` type needs an effective paywall price — the stream's,
+           or `paywall_price_sats` in the same request (else 400). All of
+           this validates before anything is mutated.
+        3. `link_access` and `paywall_price_sats`, when given, are applied
+           (`link_access` must be `"members"` or `"public"`, else 400).
+        4. The effective posture must be `"public"` (else 400): a grant for a
+           members-only stream would authorize no one.
+      operationId: create_share_grant
+      parameters:
+      - name: id
+        in: path
+        description: Stream id
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateShareGrantRequest'
+        required: true
+      responses:
+        '200':
+          description: Share grant minted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ShareGrantResponse'
+        '400':
+          description: link_access is not "members"/"public", share_type is not one of the 4 types, a paid type has no paywall price, or the stream's link access is not public
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing/invalid MM JWT
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Caller is not the stream host
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Stream not found, or the caller is neither its host nor in its room
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+      security:
+      - mm_jwt: []
+  /_mm/client/v1/streams/{id}/share-grants/{grant_id}:
+    delete:
+      tags:
+      - streams
+      summary: |-
+        DELETE /streams/{id}/share-grants/{grant_id} -- Revoke a stream's
+        share link. Requires auth; host only. Revoking an already-revoked
+        grant still succeeds.
+      operationId: delete_share_grant
+      parameters:
+      - name: id
+        in: path
+        description: Stream id
+        required: true
+        schema:
+          type: string
+      - name: grant_id
+        in: path
+        description: Share grant id
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Share grant revoked
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RevokeShareGrantResponse'
+        '401':
+          description: Missing/invalid MM JWT
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Caller is not the stream host
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Stream not found, or no such share grant for this stream
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+      security:
+      - mm_jwt: []
+  /_mm/client/v1/streams/{id}/transcode:
+    get:
+      tags:
+      - streams
+      summary: GET /streams/:id/transcode -- The host's transcode setting for this broadcast.
+      operationId: get_stream_transcode
+      parameters:
+      - name: id
+        in: path
+        description: Stream id
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: The broadcast's transcode setting
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StreamTranscodeResponse'
+        '401':
+          description: Missing/invalid MM JWT or caller is not the host
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Stream not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: No PostgreSQL backend
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+      security:
+      - mm_jwt: []
+    put:
+      tags:
+      - streams
+      summary: |-
+        PUT /streams/:id/transcode -- Set the host's transcode setting for this
+        broadcast.
+      description: |-
+        Transcoding spends the host's balance, so only the host may set it, and only
+        while the broadcast is live. `on` is also how a host opts back in after an
+        operator released the broadcast's transcoder.
+      operationId: put_stream_transcode
+      parameters:
+      - name: id
+        in: path
+        description: Stream id
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetStreamTranscodeRequest'
+        required: true
+      responses:
+        '200':
+          description: The setting as stored
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StreamTranscodeResponse'
+        '401':
+          description: Missing/invalid MM JWT or caller is not the host
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Stream not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '410':
+          description: Stream already ended
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: No PostgreSQL backend
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+      security:
+      - mm_jwt: []
   /_mm/client/v1/turn-credentials:
     get:
       tags:
       - streams
       summary: GET /turn-credentials -- mint short-lived coturn REST credentials.
       description: |-
-        Replaces the long-lived static TURN `username`/`password` that was hardcoded
-        in every client binary/bundle. The client fetches this just before creating
-        its `RTCPeerConnection`; on any non-2xx (including a server that predates
-        this endpoint, or one with no secret configured) the client falls back to
-        its static credential for one release.
+        Hands the client a credential for THIS deployment's own TURN servers, so no
+        TURN host or credential is ever built into a client. The client fetches this
+        just before creating its `RTCPeerConnection`; on any non-2xx (signed out, a
+        server that predates this endpoint, or one with no TURN configured) it
+        connects with STUN only.
 
         Requires `MM_TURN_SHARED_SECRET` (the same value coturn is given via
-        `use-auth-secret` / `--static-auth-secret`); returns 404 when unset.
+        `use-auth-secret` / `--static-auth-secret`) or `MM_TURN_DYNAMIC_USERDB`;
+        returns 404 when neither is configured.
       operationId: get_turn_credentials
+      parameters:
+      - name: stream_id
+        in: query
+        description: |-
+          Stream (or call) id the credential is for. Dynamic-userdb mode keys
+          the row by it so end-of-call revokes exactly this credential; omitted
+          means a per-user row reaped by expiry only.
+        required: false
+        schema:
+          type: string
       responses:
         '200':
           description: Ephemeral coturn REST credentials
@@ -747,6 +2158,9 @@ paths:
       description: |-
         Replaces the direct path's open `GET /api/viewers`, which returned every
         viewer id on the node to anyone who could reach it.
+
+        Members-only like the stream itself: a caller who neither hosts it nor has
+        joined its room gets what an unknown stream gets, a count of 0.
       operationId: proxy_viewer_count
       parameters:
       - name: id
@@ -776,6 +2190,14 @@ paths:
       - switch-proxy
       summary: POST /_mm/fleet/v1/streams/{id}/api/viewers/offer
       description: |-
+        Admitted by [`admit_offer`] for members (exactly as `POST
+        /streams/{id}/join` would refuse the caller), and by
+        [`crate::client::authorize_anonymous_offer`] for anonymous share-link
+        viewers: no member JWT, but the body carries the `grant_id` from their
+        watch link and the `viewer_token` their `public-join` minted (plus
+        `access_token` on a priced link). Either credential refuses exactly as
+        its join would, so the proxy is never a way around the paywall.
+
         The stream id is in the path rather than inferred, because a viewer id is
         per-stream and mm-core must know which broadcast to place the viewer on.
       operationId: proxy_viewer_offer
@@ -799,20 +2221,50 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProxyOfferResponse'
+        '400':
+          description: source_id names a source other than this stream's
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
-          description: Unauthenticated
+          description: 'No usable credential: neither a member JWT nor a body viewer token matching a live seat for grant_id'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '402':
+          description: Stream is tier-gated and the caller is not entitled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: The caller's tier lacks can_join_live, or is below the stream's content gate
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '404':
-          description: Stream not found
+          description: Stream not found or not public; the grant is unknown, revoked, or expired; or the member caller is neither the host nor in the room
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Every seat is taken and the caller holds none (members only; a guest's seat was taken at join)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '410':
+          description: Stream already ended
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '501':
-          description: Switch or auth secret not configured
+          description: The proxy is off for this stream (it needs the switch auth secret and fleet.proxy_viewers or a relay media path, now or the one the stream started in), or the switch or its auth secret is not configured
           content:
             application/json:
               schema:
@@ -835,6 +2287,7 @@ components:
       - host_user_id
       - participant_count
       - started_at
+      - paused
       properties:
         host_user_id:
           type: string
@@ -842,6 +2295,16 @@ components:
           type: integer
           format: int32
           minimum: 0
+        pause_reason:
+          type:
+          - string
+          - 'null'
+        paused:
+          type: boolean
+        paused_since:
+          type:
+          - string
+          - 'null'
         room_id:
           type: string
         started_at:
@@ -862,6 +2325,19 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ActiveStreamEntry'
+    AnnouncedNamespace:
+      type: object
+      description: One namespace a client should read, with its payload profile.
+      required:
+      - namespace
+      - profile
+      properties:
+        namespace:
+          type: string
+          description: Lower-case reverse-DNS namespace, e.g. `dev.matrixmedia`.
+        profile:
+          type: string
+          description: Payload profile of the events under it. Only `v1` exists.
     AuthRefreshRequest:
       type: object
       description: Request body for `POST /auth/refresh`.
@@ -887,6 +2363,14 @@ components:
       - user_id
       - expires_in
       properties:
+        event_namespaces:
+          $ref: '#/components/schemas/EventNamespaces'
+          description: |-
+            Which Matrix event names this server reads and writes (ADR-0011).
+            Clients write their own events (`feed.post`, account data) under
+            `write`, and recognise events under every namespace in `read`. Always
+            sent by this server, but absent from servers that predate it, so not
+            required in the contract.
         expires_in:
           type: integer
           format: int64
@@ -897,6 +2381,79 @@ components:
           type: string
         user_id:
           type: string
+    BadgeUploadForm:
+      type: object
+      description: 'The multipart body of the upload: one field named `file`.'
+      required:
+      - file
+      properties:
+        file:
+          type: string
+          format: binary
+          description: 'The image: PNG, JPEG, WebP or GIF.'
+    BadgeUploadResponse:
+      type: object
+      required:
+      - badge_url
+      properties:
+        badge_url:
+          type: string
+          description: This server's own URL for the stored image, now set as the tier's `badge_url`.
+    CaptionOverride:
+      type: string
+      description: |-
+        The per-broadcast caption setting (`mm_streams.captions_opt_in`).
+
+        Same three string forms as [`mm_core::fleet::transcode::TranscodeOverride`]
+        by design (streamer-facing `inherit|on|off` toggles look identical), but a
+        separate type: captions have no release veto, so sharing the transcode
+        type would smuggle fleet semantics into a consent column.
+      enum:
+      - inherit
+      - on
+      - off
+    CreateShareGrantRequest:
+      type: object
+      description: Request body for `POST /streams/{id}/share-grants`.
+      properties:
+        link_access:
+          type:
+          - string
+          - 'null'
+          description: |-
+            New standing link-access posture for the stream: `"members"` or
+            `"public"`. When present it is applied before the grant is minted.
+        paywall_price_sats:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: |-
+            New anonymous Lightning paywall price in sats for the target.
+            When present it is applied before the grant is minted (like
+            `link_access`; requires monetization, must be positive) — the
+            one-call way to mint a `*_PAID` link for an unpriced target.
+        share_type:
+          type:
+          - string
+          - 'null'
+          description: |-
+            One of the 4 share-link types (V060): `SHARE_FOR_ALL_FREE` and
+            `SHARE_FOR_ALL_PAID` admit unlimited viewers; `SINGLE_SHARE_FREE`
+            and `SINGLE_SHARE_PAID` admit exactly one connection and expire
+            as soon as it connects. `*_PAID` viewers first settle the
+            target's Lightning paywall price; `*_FREE` viewers never pay,
+            even for a priced target. Absent, the type follows the target's
+            price: priced mints `SHARE_FOR_ALL_PAID`, unpriced
+            `SHARE_FOR_ALL_FREE` (the pre-V060 behavior).
+        ttl_secs:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: |-
+            Grant lifetime in seconds. Defaults to 86400 (24h) and is clamped
+            to 60..=2592000 (1 minute..=30 days).
     CreateStreamRequest:
       type: object
       description: Request body for `POST /streams`.
@@ -904,9 +2461,43 @@ components:
       - room_id
       - media_type
       properties:
+        allow_lightning_tips:
+          type:
+          - boolean
+          - 'null'
+          description: |-
+            "Allow Lightning tips" (V079). `None` or `true` = viewers may tip with
+            Lightning. `false` = `POST /donations` refuses Lightning for this stream
+            (card tips are not affected). Fixed at go-live.
+        category_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+          description: Discovery category (V069). `None` keeps the creator default.
+        content_rating:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Content rating (V069): `"general"` or `"mature"`. `None` keeps
+            the creator default. Cannot override a moderator-forced rating.
+        discoverable:
+          type:
+          - boolean
+          - 'null'
+          description: |-
+            Discoverability switch (V070). `None` or `true` = listed: in a listed
+            channel the stream reaches search, trending and the directory. `false`
+            = unlisted: it is never catalogued; room members still see and join it.
         e2ee:
           type: boolean
           description: Enable E2EE for this stream.
+        language:
+          type:
+          - string
+          - 'null'
+          description: BCP-47 language tag (V069).
         media_type:
           type: string
           description: 'Media type: "audio", "video", or "screen".'
@@ -931,6 +2522,11 @@ components:
         room_id:
           type: string
           description: Matrix room ID where the stream is hosted.
+        tags:
+          type: array
+          items:
+            type: string
+          description: Discovery tags (V069), normalised server-side, at most 5.
         title:
           type:
           - string
@@ -978,6 +2574,76 @@ components:
             media directly to mm-switch via `POST {switch_url}/api/publish/offer`
             with `id = switch_source_id`. LiveKit is still connected for recording
             but viewers consume from mm-switch.
+    CreditNotice:
+      type: object
+      description: A credit notice the bot delivered to the caller.
+      required:
+      - kind
+      - message
+      - sent_at
+      properties:
+        kind:
+          type: string
+          description: The notice's kind, for example `below_zero` or `at_balance:500`.
+        message:
+          type: string
+          description: The text the bot sent.
+        sent_at:
+          type: string
+          description: RFC 3339 time the notice was delivered.
+    CreditsResponse:
+      type: object
+      description: |-
+        Response body for `GET /credits`: the caller's own account, for an in-app banner.
+
+        While the credit rules are not in force for the caller (billing off, the ladder
+        only observing, no account, or an account that cannot be read) only
+        `enforced: false` is sent; every other field is absent, never null.
+      required:
+      - enforced
+      properties:
+        balance_minor:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: |-
+            The account's position in minor currency units: the ledger balance, less usage
+            not yet charged, less the account's share of relay billing periods still open.
+            Below zero is credit extended.
+        can_go_live:
+          type:
+          - boolean
+          - 'null'
+          description: Whether the caller may start a new stream now.
+        currency:
+          type:
+          - string
+          - 'null'
+          description: The account's currency, lower-case (for example `eur`).
+        enforced:
+          type: boolean
+          description: Whether the credit rules are in force for the caller.
+        minutes_left:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: |-
+            Whole minutes until zero for a positive balance, until the end of the allowance
+            at or below zero. Absent when nothing is burning, when there is no limit, or
+            when the allowance has already ended.
+          minimum: 0
+        notice:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/CreditNotice'
+            description: The newest notice delivered to the caller that is still open.
+        standing:
+          type:
+          - string
+          - 'null'
+          description: '`served`, `in_allowance` or `allowance_ended`.'
     E2eeStreamInfo:
       type: object
       required:
@@ -1027,14 +2693,17 @@ components:
       - MM_INVALID_TOKEN
       - MM_INSUFFICIENT_TIER
       - MM_CONTENT_GATED
+      - MM_PAYMENT_REQUIRED
       - MM_PERMISSION_DENIED
       - MM_TIER_TOO_LOW
       - MM_SUBSCRIPTIONS_DISABLED
       - MM_TIER_LIMIT_REACHED
+      - MM_ALREADY_SUBSCRIBED
       - MM_BALANCE_TOO_LOW
       - MM_INVALID_PAYMENT_PROVIDER
       - MM_INVALID_LIGHTNING_ADDRESS
       - MM_INVALID_REQUEST
+      - MM_AD_CONFLICT
       - M_HONEYPOT_FILLED
       - M_USERNAME_RESERVED
       - M_LIMIT_EXCEEDED
@@ -1057,6 +2726,44 @@ components:
           - 'null'
           format: int64
           minimum: 0
+    EventNamespaces:
+      type: object
+      description: The `event_namespaces` block.
+      required:
+      - version
+      - write
+      - read
+      properties:
+        bot_user_id:
+          type:
+          - string
+          - 'null'
+          description: |-
+            The server's bot. Events under a namespace that is not built in are
+            honoured only from this sender. Omitted when the configured bot id is
+            not of the form `@localpart:server` or is longer than 255 characters
+            (brief 7.8: clients would ignore it).
+        read:
+          type: array
+          items:
+            $ref: '#/components/schemas/AnnouncedNamespace'
+          description: |-
+            Every namespace this server writes or has written, current first, then
+            the built-in ones, then older ones. At most 8 entries that are not
+            built in.
+        version:
+          type: integer
+          format: int32
+          description: |-
+            Format version of this block (`1`). A client ignores a version it does
+            not know.
+          minimum: 0
+        write:
+          type: string
+          description: |-
+            What a client writes for the events it sends itself (`feed.post`, the
+            account-data types): the literal `"legacy"` (use the legacy names) or a
+            namespace listed in `read`.
     JoinStreamResponse:
       type: object
       description: Response for `POST /streams/{id}/join`.
@@ -1152,11 +2859,145 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ParticipantEntry'
+    PaywallInvoiceRequest:
+      type: object
+      description: |-
+        Request body for the paywall invoice endpoints
+        (`POST /streams/{id}/paywall/invoice`,
+        `POST /recordings/{recording_id}/paywall/invoice`).
+      required:
+      - grant_id
+      properties:
+        grant_id:
+          type: string
+          description: The share grant id from the share link.
+    PaywallInvoiceResponse:
+      type: object
+      description: A fresh paywall claim and the invoice that settles it.
+      required:
+      - claim_id
+      - bolt11
+      - payment_hash
+      - amount_sats
+      - expires_at
+      - is_mock
+      properties:
+        amount_sats:
+          type: integer
+          format: int64
+        bolt11:
+          type: string
+          description: |-
+            BOLT11 invoice for exactly `amount_sats` (amount-asserted by the
+            server before it is handed out).
+        claim_id:
+          type: string
+        expires_at:
+          type: string
+          description: Claim expiry, RFC 3339.
+        is_mock:
+          type: boolean
+          description: |-
+            The invoice came from a mock provider (sandbox); clients must
+            badge it, never present it as real money.
+        payment_hash:
+          type: string
+    PaywallProofRequest:
+      type: object
+      description: Request body for the paywall proof endpoints.
+      required:
+      - grant_id
+      - claim_id
+      - preimage
+      properties:
+        claim_id:
+          type: string
+        grant_id:
+          type: string
+        preimage:
+          type: string
+          description: |-
+            Hex-encoded BOLT11 preimage (64 chars / 32 raw bytes) from the
+            paying wallet.
+    PaywallProofResponse:
+      type: object
+      description: Response for the paywall proof endpoints.
+      required:
+      - claim_id
+      - status
+      properties:
+        access_token:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Bearer access token, present exactly once: on the proof that
+            settles the claim. The server stores only its
+            hash, so clients must persist it immediately — it cannot be
+            re-issued.
+        claim_id:
+          type: string
+        status:
+          type: string
+    PaywallStatusRequest:
+      type: object
+      description: Request body for the paywall status endpoints.
+      required:
+      - grant_id
+      - claim_id
+      properties:
+        claim_id:
+          type: string
+        grant_id:
+          type: string
+    PaywallStatusResponse:
+      type: object
+      description: Response for the paywall status endpoints.
+      required:
+      - claim_id
+      - status
+      - amount_sats
+      - expires_at
+      properties:
+        access_token:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Never set: a claim settles only through the proof, which carries
+            the token (see [`PaywallProofResponse::access_token`]). The field
+            stays so existing clients keep parsing this response.
+        amount_sats:
+          type: integer
+          format: int64
+          description: Settled amount in sats.
+        claim_id:
+          type: string
+        expires_at:
+          type: string
+          description: Claim expiry, RFC 3339.
+        status:
+          type: string
+          description: '`pending` | `succeeded` | `expired`.'
     ProxyOfferRequest:
       type: object
       required:
       - offer
       properties:
+        access_token:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Anonymous share-link viewers on a priced link only: the bearer access
+            token from their settled Lightning paywall claim, as at join.
+        grant_id:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Anonymous share-link viewers only: the grant id from their watch link.
+            Present exactly when no member JWT is sent; ignored otherwise.
         id:
           type:
           - string
@@ -1172,6 +3013,15 @@ components:
           - string
           - 'null'
           description: Which source to attach to immediately. Optional, as on the direct path.
+        viewer_token:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Anonymous share-link viewers only: the switch viewer token their
+            `public-join` minted. Carried in the body (not the `Authorization`
+            header) because these callers hold no header credential, and routing
+            on its presence keeps the member extractor untouched.
     ProxyOfferResponse:
       type: object
       required:
@@ -1183,6 +3033,39 @@ components:
         id:
           type: string
           description: The viewer id mm-core assigned. Echoed so a client can keep using it.
+    PublicJoinRequest:
+      type: object
+      description: |-
+        Request body for `POST /streams/{id}/public-join`, and likewise for
+        `POST /streams/{id}/public-view` and
+        `POST /recordings/{recording_id}/public-view`.
+      required:
+      - grant_id
+      properties:
+        access_token:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Bearer access token minted when a Lightning paywall claim for
+            this grant settled (V059). Only needed for priced targets;
+            the server stores just its SHA-256 hash.
+        grant_id:
+          type: string
+          description: The share grant id from the share link.
+    RecordingPaywallPriceResponse:
+      type: object
+      description: Response for `PUT /recordings/{recording_id}/paywall`.
+      required:
+      - recording_id
+      properties:
+        paywall_price_sats:
+          type:
+          - integer
+          - 'null'
+          format: int64
+        recording_id:
+          type: string
     RecordingResponse:
       type: object
       description: Public representation of a recording for client API consumers.
@@ -1198,6 +3081,21 @@ components:
           description: |-
             Ad policy for VoD playback (pre-roll, mid-rolls, post-roll).
             `None` when advertising is disabled or viewer has ad-free perk.
+        caption_urls:
+          type: object
+          description: |-
+            Caption track URLs by language code (`{ "en": ".../rec_x.en.vtt" }`).
+            One entry per `ready` track row (`mm_recording_captions`, V057) with
+            a non-null storage key — a listed language always has a servable
+            `.vtt` sidecar on nginx's `/_mm/recordings/` route (`text/vtt`),
+            mirroring the `mp4_url` gating (never hand out a URL that 404s).
+            Empty when the recording is not `ready`, is not `local`, or has no
+            tracks yet. Render as `<track kind="subtitles">` (web), AVPlayer
+            sidecars (iOS), or `SingleSampleMediaSource` (Android).
+          additionalProperties:
+            type: string
+          propertyNames:
+            type: string
         created_at:
           type: string
         duration_ms:
@@ -1235,6 +3133,16 @@ components:
           type:
           - string
           - 'null'
+        paywall_price_sats:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: |-
+            Anonymous share-link Lightning price in sats (V059). `None` = no
+            anonymous paywall; `Some(n)` = a share-link viewer must settle an
+            n-sat invoice before the playable URLs are served (until then
+            `public-view` withholds them). Member viewers are unaffected.
         playback_url:
           type:
           - string
@@ -1251,6 +3159,25 @@ components:
           type: string
         stream_id:
           type: string
+        summaries:
+          type: object
+          description: |-
+            Per-language summaries (`{ "en": "..." }`), from `summary_text` on
+            the same V057 rows. Empty until the post-finalise summary step writes
+            them.
+          additionalProperties:
+            type: string
+          propertyNames:
+            type: string
+        summary:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Source-language summary convenience: the `"en"` entry of `summaries`
+            when present, else the first language alphabetically. Clients that
+            render one summary (web, dashboard, mobile) read this; clients with
+            a language picker read `summaries`.
         thumbnail_url:
           type:
           - string
@@ -1264,6 +3191,42 @@ components:
           type:
           - string
           - 'null'
+    RecordingShareGrantResponse:
+      type: object
+      description: |-
+        Response for `POST /recordings/{recording_id}/share-grants`. The
+        recording counterpart of [`ShareGrantResponse`], which names a
+        `stream_id` and so cannot be reused here.
+      required:
+      - grant_id
+      - recording_id
+      - expires_at
+      - link_access
+      - share_type
+      properties:
+        expires_at:
+          type: string
+          description: Grant expiry, RFC 3339.
+        grant_id:
+          type: string
+        link_access:
+          type: string
+        paywall_price_sats:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: |-
+            What a holder of *this link* pays in sats: the recording's
+            Lightning paywall price for a `*_PAID` link, `null` for a
+            `*_FREE` link (even when the recording itself is priced).
+        recording_id:
+          type: string
+        share_type:
+          type: string
+          description: |-
+            The minted link's type (V060): one of `SHARE_FOR_ALL_FREE`,
+            `SHARE_FOR_ALL_PAID`, `SINGLE_SHARE_FREE`, `SINGLE_SHARE_PAID`.
     RecordingsResponse:
       type: object
       description: Response for `GET /rooms/{room_id}/recordings`.
@@ -1277,6 +3240,24 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/RecordingResponse'
+    RerunCaptionsResponse:
+      type: object
+      description: |-
+        The re-run acknowledgement. The job itself stays asynchronous:
+        mm-caption-worker picks the reset row up on its next poll.
+      required:
+      - ok
+      properties:
+        ok:
+          type: boolean
+    RevokeShareGrantResponse:
+      type: object
+      description: Response for `DELETE /streams/{id}/share-grants/{grant_id}`.
+      required:
+      - revoked
+      properties:
+        revoked:
+          type: boolean
     RoomStreamsResponse:
       type: object
       description: Response for `GET /rooms/{room_id}/streams`.
@@ -1298,6 +3279,152 @@ components:
           $ref: '#/components/schemas/E2eeStreamInfo'
         stream_id:
           type: string
+    SearchResponse:
+      type: object
+      description: Response for `GET /discover/search`.
+      required:
+      - results
+      properties:
+        next_cursor:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: Pass as `cursor` for the next page; `null` when there is none.
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/SearchResultResponse'
+    SearchResultResponse:
+      type: object
+      description: One search result.
+      required:
+      - kind
+      - id
+      - origin_server
+      - tags
+      - content_rating
+      - live
+      - locked
+      properties:
+        category:
+          type:
+          - string
+          - 'null'
+          description: Category slug.
+        content_rating:
+          type: string
+          description: '`general` or `mature`.'
+        host_user_id:
+          type:
+          - string
+          - 'null'
+        id:
+          type: string
+          description: 'The resource id: stream id, recording id, room id, user id or category slug.'
+        kind:
+          type: string
+          description: '`live`, `vod`, `room`, `creator` or `category`.'
+        language:
+          type:
+          - string
+          - 'null'
+        live:
+          type: boolean
+        locked:
+          type: boolean
+          description: 'The requester is below the result''s tier gate: no room id, show a paywall.'
+        min_tier_level:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          description: |-
+            The row's tier gate (`None` = free), whether or not the requester is
+            below it, so a locked card can name the tier that opens it.
+        origin_server:
+          type: string
+        room_id:
+          type:
+          - string
+          - 'null'
+          description: '`null` when `locked`.'
+        tags:
+          type: array
+          items:
+            type: string
+        thumbnail_hint:
+          type:
+          - string
+          - 'null'
+        title:
+          type:
+          - string
+          - 'null'
+    SetPaywallPriceRequest:
+      type: object
+      description: |-
+        Request body for `PUT /streams/{id}/paywall` and
+        `PUT /recordings/{recording_id}/paywall`.
+      properties:
+        paywall_price_sats:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: |-
+            Anonymous share-link price in sats. `null` (or absent) clears
+            the paywall; a value must be positive.
+    SetStreamCaptionsRequest:
+      type: object
+      description: Body for `PUT /streams/{id}/captions`.
+      required:
+      - opt_in
+      properties:
+        opt_in:
+          $ref: '#/components/schemas/CaptionOverride'
+    SetStreamTranscodeRequest:
+      type: object
+      description: Body for `PUT /streams/{id}/transcode`.
+      required:
+      - opt_in
+      properties:
+        opt_in:
+          $ref: '#/components/schemas/TranscodeOverride'
+          description: '`on` also clears an operator release; `inherit` and `off` do not.'
+    ShareGrantResponse:
+      type: object
+      description: Response for `POST /streams/{id}/share-grants`.
+      required:
+      - grant_id
+      - stream_id
+      - expires_at
+      - link_access
+      - share_type
+      properties:
+        expires_at:
+          type: string
+          description: Grant expiry, RFC 3339.
+        grant_id:
+          type: string
+        link_access:
+          type: string
+        paywall_price_sats:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: |-
+            What a holder of *this link* pays in sats: the stream's
+            Lightning paywall price for a `*_PAID` link, `null` for a
+            `*_FREE` link (even when the stream itself is priced).
+        share_type:
+          type: string
+          description: |-
+            The minted link's type (V060): one of `SHARE_FOR_ALL_FREE`,
+            `SHARE_FOR_ALL_PAID`, `SINGLE_SHARE_FREE`, `SINGLE_SHARE_PAID`.
+        stream_id:
+          type: string
     StartRecordingResponse:
       type: object
       required:
@@ -1315,6 +3442,41 @@ components:
           format: int64
         status:
           type: string
+    StreamCaptionsResponse:
+      type: object
+      description: |-
+        A broadcast's captions setting and what it resolves to. English source
+        tracks only; there is no translation-target / MT surface here.
+      required:
+      - opt_in
+      - default_opt_in
+      - wants_captions
+      properties:
+        default_opt_in:
+          type: boolean
+          description: The host's default for their broadcasts (`PUT /creator/me/captions`).
+        opt_in:
+          $ref: '#/components/schemas/CaptionOverride'
+          description: This broadcast's setting. `inherit` follows `default_opt_in`.
+        wants_captions:
+          type: boolean
+          description: |-
+            Whether the host wants captions for this broadcast. Necessary, not
+            sufficient: the end path only enqueues the caption job for local
+            recordings of an opted-in broadcast.
+    StreamPaywallPriceResponse:
+      type: object
+      description: Response for `PUT /streams/{id}/paywall`.
+      required:
+      - stream_id
+      properties:
+        paywall_price_sats:
+          type:
+          - integer
+          - 'null'
+          format: int64
+        stream_id:
+          type: string
     StreamResponse:
       type: object
       description: Response for `GET /streams/{id}`.
@@ -1326,7 +3488,31 @@ components:
       - status
       - participant_count
       - started_at
+      - tags
+      - content_rating
+      - discoverable
+      - allow_lightning_tips
+      - paused
       properties:
+        allow_lightning_tips:
+          type: boolean
+          description: |-
+            Whether viewers may tip this stream with Lightning (V079). `false` =
+            the host turned it off at go-live: clients hide the Lightning option.
+        category_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+          description: Discovery category (V069).
+        content_rating:
+          type: string
+          description: 'Content rating (V069): `"general"` or `"mature"`.'
+        discoverable:
+          type: boolean
+          description: |-
+            Discoverability switch (V070): `false` = unlisted (never in search,
+            trending or the directory). Set at go-live or with `PATCH /streams/{id}`.
         ended_at:
           type:
           - string
@@ -1335,6 +3521,11 @@ components:
           type: string
         id:
           type: string
+        language:
+          type:
+          - string
+          - 'null'
+          description: BCP-47 language tag (V069).
         media_type:
           type: string
         min_tier_level:
@@ -1349,6 +3540,29 @@ components:
         participant_count:
           type: integer
           format: int32
+        pause_reason:
+          type:
+          - string
+          - 'null'
+          description: 'Why it is paused: `host` or `publisher_gone`. `None` while not paused.'
+        paused:
+          type: boolean
+          description: Whether the broadcast is paused (the stream stays `active`; no media flows).
+        paused_since:
+          type:
+          - string
+          - 'null'
+          description: When the pause began (RFC 3339). `None` while not paused.
+        paywall_price_sats:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: |-
+            Anonymous share-link Lightning price in sats (V059). `None` = no
+            anonymous paywall; `Some(n)` = a share-link viewer must settle an
+            n-sat invoice before `public-join` admits them. Member viewers
+            are unaffected. Clients show the paywall sheet from this.
         room_id:
           type: integer
           format: int64
@@ -1359,14 +3573,54 @@ components:
           - string
           - 'null'
           description: |-
-            STARTED `com.matrixmedia.stream` state-event id; clients anchor
-            the stream-comments thread on this. None for legacy streams.
+            STARTED stream state-event id; clients anchor the stream-comments
+            thread on this. The legacy `com.matrixmedia.stream` event while the
+            legacy contract is active, `dev.matrixmedia.stream` after (ADR-0011).
+            None for legacy streams.
         status:
           type: string
+        tags:
+          type: array
+          items:
+            type: string
+          description: Discovery tags (V069).
         title:
           type:
           - string
           - 'null'
+    StreamTranscodeResponse:
+      type: object
+      description: A broadcast's transcode (GPU ladder) setting and what it resolves to.
+      required:
+      - opt_in
+      - default_opt_in
+      - released
+      - wants_transcoder
+      properties:
+        default_opt_in:
+          type: boolean
+          description: The host's default for their broadcasts (`PUT /creator/me/transcode`).
+        opt_in:
+          $ref: '#/components/schemas/TranscodeOverride'
+          description: This broadcast's setting. `inherit` follows `default_opt_in`.
+        released:
+          type: boolean
+          description: |-
+            An operator released this broadcast's transcoder. It stays released until
+            the host sets `opt_in` to `on` again; changing the default does not clear it.
+        wants_transcoder:
+          type: boolean
+          description: |-
+            Whether the host wants a transcoder for this broadcast. Necessary, not
+            sufficient: one is only provisioned for a paying broadcaster whose live
+            programme is on air and whose balance covers it.
+    TranscodeOverride:
+      type: string
+      description: The per-broadcast setting (`mm_streams.transcode_opt_in`).
+      enum:
+      - inherit
+      - on
+      - off
     TurnCredentialsResponse:
       type: object
       description: Response body for `GET /turn-credentials`.
@@ -1379,6 +3633,16 @@ components:
         credential:
           type: string
           description: '`base64(HMAC-SHA1(shared_secret, username))`.'
+        expires_at:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: |-
+            Unix second the credential stops working. Dynamic-userdb mode only
+            (`None` on the legacy path): enforcement is row presence, swept by the
+            60s reaper, so clients should refetch by `expires_at - 60`.
+          minimum: 0
         ttl_secs:
           type: integer
           format: int64
@@ -1390,11 +3654,60 @@ components:
             type: string
           description: |-
             TURN/STUN ICE-server URIs the credential is valid for. Empty when the
-            server has no `MM_TURN_URLS` configured — the client then keeps its own
-            URL constant and applies only `username` / `credential`.
+            server has no `MM_TURN_URLS` configured — there is then no TURN to use,
+            and the client connects with STUN only.
+
+            HMAC-REST mode: the credential below is a short-lived HMAC. Dynamic-userdb
+            mode: it is a per-call row password (stored only as `hmackey` server-side).
         username:
           type: string
           description: 'coturn REST username: `"<unix_expiry>[:<mxid>]"`.'
+    UpdateStreamInfoRequest:
+      type: object
+      description: |-
+        Request body for `PATCH /streams/{id}` (stream-info editing).
+        Every field is optional: an absent field keeps the current value, a present
+        one replaces it.
+      properties:
+        category_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+          description: '`null` clears the category.'
+        content_rating:
+          type:
+          - string
+          - 'null'
+        discoverable:
+          type:
+          - boolean
+          - 'null'
+          description: |-
+            Discoverability switch (V070): `false` unlists the stream, `true`
+            lists it again; absent keeps it. Unlisting removes the live entry and
+            the stream's recordings from search at once; relisting restores them.
+            Only the host may list an unlisted stream again; a room manager may
+            only unlist.
+        language:
+          type:
+          - string
+          - 'null'
+          description: '`null` clears the language.'
+        tags:
+          type:
+          - array
+          - 'null'
+          items:
+            type: string
+          description: '`[]` clears the tags; `null` keeps them.'
+        title:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Trimmed, then 1 to 140 characters (Unicode scalar values, not bytes);
+            anything else is 400. The title cannot be cleared: `null` keeps it.
     ViewerCountResponse:
       type: object
       required:
@@ -1432,3 +3745,5 @@ tags:
   description: Stream lifecycle -- create, join, leave, end, resume, query
 - name: recordings
   description: Recording start/stop, listing, retrieval, and deletion
+- name: discovery
+  description: Search and browse the public catalogue

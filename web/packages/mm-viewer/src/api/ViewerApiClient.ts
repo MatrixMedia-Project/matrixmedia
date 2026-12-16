@@ -1,9 +1,13 @@
+import { clientHeaders } from '@matrixmedia/client';
+import { mapStreamInfo } from '../types';
 import type {
   StreamInfo,
   RecordingInfo,
   CreateDonationRequest,
   CreateDonationResponse,
-  LightningPaymentStatusResponse,
+  PaywallInvoiceResponse,
+  PaywallProofResponse,
+  PaywallStatusResponse,
 } from '../types';
 
 const BASE = '/_mm/client/v1';
@@ -12,7 +16,7 @@ const BASE = '/_mm/client/v1';
  * Viewer-specific REST client for endpoints not (yet) covered by
  * `@matrixmedia/client`'s MMClient: public single-stream/recording info,
  * and the Lightning-aware donation flow (provider selection, BOLT11 invoice,
- * status polling, preimage proof).
+ * preimage proof).
  *
  * Stream join (`/streams/{id}/join`) now goes through MMClient.joinStream
  * (see src/api/mmClient.ts).
@@ -31,6 +35,8 @@ export class ViewerApiClient {
   private headers(): HeadersInit {
     const h: Record<string, string> = {
       'Content-Type': 'application/json',
+      // Same origin (relative BASE): mm-core counts the viewer by version.
+      ...clientHeaders(BASE, { platform: 'viewer' }),
     };
     if (this.token) {
       h['Authorization'] = `Bearer ${this.token}`;
@@ -40,7 +46,8 @@ export class ViewerApiClient {
 
   /**
    * Get information about a stream.
-   * This endpoint is public -- no auth required.
+   * Requires auth: the server only answers the stream's host or a member of
+   * its room. Share-link holders use {@link getPublicStream} instead.
    */
   async getStream(streamId: string): Promise<StreamInfo> {
     const res = await fetch(`${BASE}/streams/${encodeURIComponent(streamId)}`, {
@@ -52,7 +59,31 @@ export class ViewerApiClient {
     if (!res.ok) {
       throw new ApiError(`Failed to fetch stream: ${res.statusText}`, res.status);
     }
-    return res.json() as Promise<StreamInfo>;
+    return mapStreamInfo((await res.json()) as Parameters<typeof mapStreamInfo>[0]);
+  }
+
+  /**
+   * Get information about a stream as an anonymous share-link holder.
+   * No auth required: the share grant id is the credential. An ended
+   * stream is still returned (info only), so the page can show its
+   * ended state.
+   */
+  async getPublicStream(streamId: string, grantId: string): Promise<StreamInfo> {
+    const res = await fetch(
+      `${BASE}/streams/${encodeURIComponent(streamId)}/public-view`,
+      {
+        method: 'POST',
+        headers: this.headers(),
+        body: JSON.stringify({ grant_id: grantId }),
+      },
+    );
+    if (res.status === 404) {
+      throw new ApiError('Stream not found', 404);
+    }
+    if (!res.ok) {
+      throw new ApiError(`Failed to fetch stream: ${res.statusText}`, res.status);
+    }
+    return mapStreamInfo((await res.json()) as Parameters<typeof mapStreamInfo>[0]);
   }
 
   /**
@@ -63,6 +94,39 @@ export class ViewerApiClient {
     const res = await fetch(
       `${BASE}/recordings/${encodeURIComponent(recordingId)}`,
       { headers: this.headers() },
+    );
+    if (res.status === 404) {
+      throw new ApiError('Recording not found', 404);
+    }
+    if (!res.ok) {
+      throw new ApiError(
+        `Failed to fetch recording: ${res.statusText}`,
+        res.status,
+      );
+    }
+    return res.json() as Promise<RecordingInfo>;
+  }
+
+  /**
+   * Get information about a single recording (VoD) as an anonymous
+   * share-link holder. No auth required: the share grant id is the
+   * credential.
+   */
+  async getPublicRecording(
+    recordingId: string,
+    grantId: string,
+    accessToken?: string | null,
+  ): Promise<RecordingInfo> {
+    const res = await fetch(
+      `${BASE}/recordings/${encodeURIComponent(recordingId)}/public-view`,
+      {
+        method: 'POST',
+        headers: this.headers(),
+        body: JSON.stringify({
+          grant_id: grantId,
+          ...(accessToken ? { access_token: accessToken } : {}),
+        }),
+      },
     );
     if (res.status === 404) {
       throw new ApiError('Recording not found', 404);
@@ -108,9 +172,9 @@ export class ViewerApiClient {
    * (defaults to "stripe" if omitted, for backward compat with v0 callers).
    *
    * Lightning responses include an `invoice` object containing the BOLT11
-   * string + payment_hash; the caller polls `pollLightningPayment(hash)`
-   * to detect settlement. Stripe responses give a `checkout_url` to
-   * redirect to.
+   * string + payment_hash; the donor's wallet settles it and the caller
+   * proves it with `submitLightningProof`. Stripe responses give a
+   * `checkout_url` to redirect to.
    *
    * Auth required (caller must have set a token).
    */
@@ -124,7 +188,13 @@ export class ViewerApiClient {
       throw new ApiError('Authentication required to donate', 401);
     }
     if (res.status === 412) {
-      throw new ApiError('Stream host has not completed payment onboarding', 412);
+      // The server says why (a host with no Lightning Address, or no Stripe
+      // account): show that, not a guess.
+      const body = await res.json().catch(() => ({}));
+      throw new ApiError(
+        body.message ?? 'Stream host has not completed payment onboarding',
+        412,
+      );
     }
     if (res.status === 400) {
       const body = await res.json().catch(() => ({}));
@@ -134,35 +204,6 @@ export class ViewerApiClient {
       throw new ApiError(`Failed to create donation: ${res.statusText}`, res.status);
     }
     return res.json() as Promise<CreateDonationResponse>;
-  }
-
-  /**
-   * Poll Lightning payment status. Web client typically calls this every
-   * ~2s after invoice display until `paid` flips true or the invoice
-   * times out (~15 min).
-   *
-   * Auth required.
-   */
-  async pollLightningPayment(
-    paymentHash: string,
-  ): Promise<LightningPaymentStatusResponse> {
-    const res = await fetch(
-      `${BASE}/payments/lightning/${encodeURIComponent(paymentHash)}`,
-      { headers: this.headers() },
-    );
-    if (res.status === 401) {
-      throw new ApiError('Authentication required', 401);
-    }
-    if (res.status === 501) {
-      throw new ApiError('Lightning payments not enabled on this server', 501);
-    }
-    if (!res.ok) {
-      throw new ApiError(
-        `Failed to check payment status: ${res.statusText}`,
-        res.status,
-      );
-    }
-    return res.json() as Promise<LightningPaymentStatusResponse>;
   }
 
   /**
@@ -200,6 +241,121 @@ export class ViewerApiClient {
       throw new ApiError(msg, res.status);
     }
     return res.json();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Share-link Lightning paywall (slice 2). All anonymous: the share grant
+  // id is the only credential. `kindPath` is `streams/{id}` or
+  // `recordings/{id}`.
+  // ---------------------------------------------------------------------------
+
+  private async paywallPost<T>(
+    kindPath: string,
+    action: 'invoice' | 'proof' | 'status',
+    body: Record<string, unknown>,
+  ): Promise<T> {
+    const res = await fetch(`${BASE}/${kindPath}/paywall/${action}`, {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      let msg = `Paywall request failed: ${res.statusText}`;
+      try {
+        const errBody = await res.json();
+        if (errBody?.message) msg = errBody.message;
+      } catch {
+        /* ignore */
+      }
+      throw new ApiError(msg, res.status);
+    }
+    return res.json() as Promise<T>;
+  }
+
+  private static streamPaywallPath(streamId: string): string {
+    return `streams/${encodeURIComponent(streamId)}`;
+  }
+
+  private static recordingPaywallPath(recordingId: string): string {
+    return `recordings/${encodeURIComponent(recordingId)}`;
+  }
+
+  /** Create a paywall invoice + claim for a priced stream. */
+  async createStreamPaywallInvoice(
+    streamId: string,
+    grantId: string,
+  ): Promise<PaywallInvoiceResponse> {
+    return this.paywallPost(
+      ViewerApiClient.streamPaywallPath(streamId),
+      'invoice',
+      { grant_id: grantId },
+    );
+  }
+
+  /** Create a paywall invoice + claim for a priced recording. */
+  async createRecordingPaywallInvoice(
+    recordingId: string,
+    grantId: string,
+  ): Promise<PaywallInvoiceResponse> {
+    return this.paywallPost(
+      ViewerApiClient.recordingPaywallPath(recordingId),
+      'invoice',
+      { grant_id: grantId },
+    );
+  }
+
+  /** Prove a stream paywall invoice settled (BOLT11 preimage). */
+  async submitStreamPaywallProof(
+    streamId: string,
+    grantId: string,
+    claimId: string,
+    preimage: string,
+  ): Promise<PaywallProofResponse> {
+    return this.paywallPost(
+      ViewerApiClient.streamPaywallPath(streamId),
+      'proof',
+      { grant_id: grantId, claim_id: claimId, preimage },
+    );
+  }
+
+  /** Prove a recording paywall invoice settled (BOLT11 preimage). */
+  async submitRecordingPaywallProof(
+    recordingId: string,
+    grantId: string,
+    claimId: string,
+    preimage: string,
+  ): Promise<PaywallProofResponse> {
+    return this.paywallPost(
+      ViewerApiClient.recordingPaywallPath(recordingId),
+      'proof',
+      { grant_id: grantId, claim_id: claimId, preimage },
+    );
+  }
+
+  /** Poll a stream paywall claim (settles LNBits invoices server-side). */
+  async pollStreamPaywallStatus(
+    streamId: string,
+    grantId: string,
+    claimId: string,
+  ): Promise<PaywallStatusResponse> {
+    return this.paywallPost(
+      ViewerApiClient.streamPaywallPath(streamId),
+      'status',
+      { grant_id: grantId, claim_id: claimId },
+    );
+  }
+
+  /** Poll a recording paywall claim. */
+  async pollRecordingPaywallStatus(
+    recordingId: string,
+    grantId: string,
+    claimId: string,
+  ): Promise<PaywallStatusResponse> {
+    return this.paywallPost(
+      ViewerApiClient.recordingPaywallPath(recordingId),
+      'status',
+      { grant_id: grantId, claim_id: claimId },
+    );
   }
 }
 

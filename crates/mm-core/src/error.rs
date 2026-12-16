@@ -44,6 +44,12 @@ pub enum ErrorCode {
     InsufficientTier,
     #[serde(rename = "MM_CONTENT_GATED")]
     ContentGated,
+    /// An anonymous share-link viewer must pay the target's Lightning
+    /// paywall price first (V059). Distinct from `ContentGated`, which
+    /// needs a subscription an anonymous viewer cannot buy: the remedy
+    /// here is the in-page paywall sheet.
+    #[serde(rename = "MM_PAYMENT_REQUIRED")]
+    PaymentRequired,
     /// The subscriber's tier permissions blob forbids this capability.
     #[serde(rename = "MM_PERMISSION_DENIED")]
     PermissionDenied,
@@ -54,6 +60,11 @@ pub enum ErrorCode {
     SubscriptionsDisabled,
     #[serde(rename = "MM_TIER_LIMIT_REACHED")]
     TierLimitReached,
+    /// The viewer already holds a live (`active` or `past_due`) subscription
+    /// to this creator in this room scope. Manage it (cancel, resume, change
+    /// tier) instead of subscribing again.
+    #[serde(rename = "MM_ALREADY_SUBSCRIBED")]
+    AlreadySubscribed,
     /// The broadcaster's balance does not cover this broadcast, and the demotion
     /// ladder has restricted it (design §17.4) — e.g. recording refused while the
     /// broadcast is on `reduce_quality`. Distinct from `PaymentFailed`, which means a
@@ -67,6 +78,10 @@ pub enum ErrorCode {
     InvalidLightningAddress,
     #[serde(rename = "MM_INVALID_REQUEST")]
     InvalidRequest,
+    /// The ad creative's lifecycle forbids the request (for example, it was deleted). The
+    /// same wire string the ad upload and conversion-retry routes answer with.
+    #[serde(rename = "MM_AD_CONFLICT")]
+    AdConflict,
     #[serde(rename = "M_HONEYPOT_FILLED")]
     HoneypotFilled,
     #[serde(rename = "M_USERNAME_RESERVED")]

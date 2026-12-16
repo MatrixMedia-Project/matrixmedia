@@ -23,6 +23,7 @@ import {
   mapRotateKeyResult,
   type MatrixOpenIdToken,
   type AuthResult,
+  type StreamInfoChanges,
   type StreamSummary,
   type CreateStreamResponse,
   type CreateStreamOptions,
@@ -40,6 +41,7 @@ import {
   type StopRecordingResult,
   type RotateKeyResult,
 } from "./types";
+import { formatClientHeader, isSameOrigin, X_MM_CLIENT, type ClientIdentity } from "./clientHeader";
 
 /** The API path prefix every request is mounted under. */
 const API_PREFIX = "/_mm/client/v1";
@@ -76,9 +78,34 @@ export interface MMClientOptions {
    * server `retryAfterMs` overrides this. Default: 250.
    */
   retryBaseMs?: number;
+  /**
+   * How this app identifies itself to mm-core in the `X-MM-Client` header
+   * (`<id>/<version> (<platform>; build <build>)`), which the server counts
+   * to tell updated apps from old ones. Defaults to
+   * `matrixmedia-web/<SDK_VERSION> (web; build 0)`; `false` sends none.
+   */
+  client?: ClientIdentity | false;
+  /**
+   * Send `X-MM-Client` to a server on another origin too. Off by default: an
+   * mm-core older than ADR-0011 does not list the header in its CORS
+   * allow-list, and a browser would block every request. Same-origin
+   * requests, and every request outside a browser, always carry it.
+   */
+  sendClientHeaderCrossOrigin?: boolean;
 }
 
-type HttpMethod = "GET" | "POST" | "DELETE" | "PUT";
+/** The `X-MM-Client` value for `opts.client`, or `undefined` for none. */
+export function clientHeader(client: MMClientOptions["client"]): string | undefined {
+  return client === false ? undefined : formatClientHeader(client ?? {});
+}
+
+type HttpMethod = "GET" | "POST" | "DELETE" | "PUT" | "PATCH";
+
+/** Per-call options for the internal request helper. */
+interface RequestOptions {
+  /** `false`: a `429` rejects at once instead of being retried. Default `true`. */
+  retryRateLimited?: boolean;
+}
 
 export class MMClient {
   private readonly baseUrl: string;
@@ -87,15 +114,24 @@ export class MMClient {
   private readonly timeoutMs: number;
   private readonly maxRetries: number;
   private readonly retryBaseMs: number;
+  private readonly clientHeader: string | undefined;
+  private readonly clientHeaderCrossOrigin: boolean;
 
   constructor(opts: MMClientOptions) {
     // Strip trailing slashes so we don't produce "//_mm/...".
     this.baseUrl = opts.baseUrl.replace(/\/+$/, "");
     this.getToken = opts.getToken;
-    this.fetchImpl = opts.fetch ?? globalThis.fetch;
+    // The native fetch must run with the global object as receiver:
+    // calling a stored copy as `this.fetchImpl(...)` throws
+    // ("'fetch' called on an object that does not implement interface
+    // Window" / Illegal invocation) before any request leaves the page.
+    // An injected fetch is used as provided (tests, custom agents).
+    this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
     this.timeoutMs = opts.timeoutMs ?? 15000;
     this.maxRetries = Math.max(0, opts.maxRetries ?? 2);
     this.retryBaseMs = Math.max(0, opts.retryBaseMs ?? 250);
+    this.clientHeader = clientHeader(opts.client);
+    this.clientHeaderCrossOrigin = opts.sendClientHeaderCrossOrigin ?? false;
   }
 
   // -------------------------------------------------------------------------
@@ -139,6 +175,28 @@ export class MMClient {
     return mapStreamSummary(body as Parameters<typeof mapStreamSummary>[0]);
   }
 
+  /**
+   * Edit a stream's title, category, tags and language. Only the keys given
+   * are sent: an absent key keeps the current value, `null` clears
+   * `category_id` / `language`, `[]` clears `tags`.
+   *
+   * A `429` (`MM_RATE_LIMITED`: too many edits to this stream) is not
+   * retried: it rejects at once, with the server's `retryAfterMs`, so the
+   * caller can tell the user.
+   */
+  async updateStreamInfo(
+    streamId: string,
+    changes: StreamInfoChanges,
+  ): Promise<StreamSummary> {
+    const body = await this.req<unknown>(
+      "PATCH",
+      `/streams/${encodeURIComponent(streamId)}`,
+      changes,
+      { retryRateLimited: false },
+    );
+    return mapStreamSummary(body as Parameters<typeof mapStreamSummary>[0]);
+  }
+
   /** Join an active stream as a viewer (subscribe-only). */
   async joinStream(streamId: string): Promise<JoinStreamResponse> {
     const body = await this.req<unknown>(
@@ -149,6 +207,47 @@ export class MMClient {
     return mapJoinStreamResponse(
       body as Parameters<typeof mapJoinStreamResponse>[0],
     );
+  }
+
+  /**
+   * Join an active stream as an anonymous share-link holder
+   * (subscribe-only). No session token is required server-side: the grant
+   * id from the share link is the credential. For a Lightning-priced
+   * stream, pass the `accessToken` a settled paywall claim minted.
+   */
+  async publicJoinStream(
+    streamId: string,
+    grantId: string,
+    accessToken?: string,
+  ): Promise<JoinStreamResponse> {
+    const body = await this.req<unknown>(
+      "POST",
+      `/streams/${encodeURIComponent(streamId)}/public-join`,
+      {
+        grant_id: grantId,
+        ...(accessToken ? { access_token: accessToken } : {}),
+      },
+    );
+    return mapJoinStreamResponse(
+      body as Parameters<typeof mapJoinStreamResponse>[0],
+    );
+  }
+
+  /**
+   * Fetch a single stream as an anonymous share-link holder. Info only:
+   * unlike {@link publicJoinStream}, an ended stream is still returned
+   * (so the viewer can show its ended state), and the call takes no seat.
+   */
+  async publicViewStream(
+    streamId: string,
+    grantId: string,
+  ): Promise<StreamSummary> {
+    const body = await this.req<unknown>(
+      "POST",
+      `/streams/${encodeURIComponent(streamId)}/public-view`,
+      { grant_id: grantId },
+    );
+    return mapStreamSummary(body as Parameters<typeof mapStreamSummary>[0]);
   }
 
   /** Leave a stream. */
@@ -223,7 +322,8 @@ export class MMClient {
   /**
    * Rotate a stream's E2EE key (host only). Returns the new key material so the
    * caller can immediately re-key; the server also publishes the updated
-   * `com.matrixmedia.stream.e2ee_key` state event.
+   * stream E2EE key state event (`dev.matrixmedia.stream.e2ee_key`, and the
+   * legacy `com.matrixmedia.stream.e2ee_key` while its legacy contract is active).
    */
   async rotateStreamKey(streamId: string): Promise<RotateKeyResult> {
     const body = await this.req<unknown>(
@@ -266,14 +366,22 @@ export class MMClient {
   // -------------------------------------------------------------------------
 
   /**
-   * Mint short-lived coturn REST credentials for the caller.
+   * Mint short-lived TURN credentials for the caller, for this deployment's
+   * own TURN servers.
    *
-   * Fetch this just before creating an `RTCPeerConnection`. The endpoint is
-   * opt-in server-side (`MM_TURN_SHARED_SECRET`) and returns 404 when unset, so
-   * callers should treat any failure as "fall back to the static credential".
+   * Fetch this just before creating an `RTCPeerConnection` (or hand it to
+   * `StreamViewer` as `turnCredentials`). The endpoint needs a signed-in user
+   * and is opt-in server-side: it answers 404 when the server has no TURN
+   * configured. Treat any failure as "connect with STUN only" — never fall
+   * back to a TURN host of your own. `streamId` ties the credential to that
+   * stream, so a server that issues per-call credentials can revoke it when
+   * the stream ends.
    */
-  async getTurnCredentials(): Promise<TurnCredentials> {
-    const body = await this.req<unknown>("GET", "/turn-credentials");
+  async getTurnCredentials(streamId?: string): Promise<TurnCredentials> {
+    const path = streamId
+      ? `/turn-credentials?stream_id=${encodeURIComponent(streamId)}`
+      : "/turn-credentials";
+    const body = await this.req<unknown>("GET", path);
     return mapTurnCredentials(
       body as Parameters<typeof mapTurnCredentials>[0],
     );
@@ -356,6 +464,7 @@ export class MMClient {
     method: HttpMethod,
     path: string,
     body?: unknown,
+    opts: RequestOptions = {},
   ): Promise<T> {
     const url = `${this.baseUrl}${API_PREFIX}${path}`;
     const bodyJson = body !== undefined ? JSON.stringify(body) : undefined;
@@ -369,6 +478,9 @@ export class MMClient {
       const token = await this.getToken();
       const headers: Record<string, string> = { Accept: "application/json" };
       if (token) headers.Authorization = `Bearer ${token}`;
+      if (this.clientHeader && (this.clientHeaderCrossOrigin || isSameOrigin(url))) {
+        headers[X_MM_CLIENT] = this.clientHeader;
+      }
       const init: RequestInit = { method, headers };
       if (bodyJson !== undefined) {
         headers["Content-Type"] = "application/json";
@@ -420,7 +532,11 @@ export class MMClient {
       if (!res.ok) {
         const err = await toMMError(res);
         lastError = err;
-        if (!isLastAttempt && isRetryable(method, res.status, false)) {
+        const retryable =
+          res.status === 429 && opts.retryRateLimited === false
+            ? false
+            : isRetryable(method, res.status, false);
+        if (!isLastAttempt && retryable) {
           // A 429 with a server hint takes precedence over local backoff, but
           // is capped so a large (or hostile) retry_after_ms can't strand the
           // caller far longer than the local backoff ceiling would.
@@ -507,7 +623,7 @@ async function toMMError(res: Response): Promise<MMError> {
     /* non-JSON body; fall through with empty data */
   }
 
-  const code = toErrorCode(data.error);
+  const code = toErrorCode(data.error, res.status);
   const message =
     typeof data.message === "string" && data.message
       ? data.message
@@ -517,5 +633,6 @@ async function toMMError(res: Response): Promise<MMError> {
   const retryAfterMs =
     typeof data.retry_after_ms === "number" ? data.retry_after_ms : null;
 
-  return new MMError(code, res.status, message, retryAfterMs, data);
+  const serverCode = typeof data.error === "string" ? data.error : null;
+  return new MMError(code, res.status, message, retryAfterMs, data, serverCode);
 }

@@ -831,6 +831,19 @@ pub(crate) mod fixtures {
             min_tier_level: None,
             ended_event_id: None,
             marker_generation: 1,
+            link_access: "members".into(),
+            paywall_price_sats: None,
+            media_path: "core".into(),
+            relays_stopped_at: None,
+            category_id: None,
+            tags: Vec::new(),
+            language: None,
+            content_rating: "general".into(),
+            rating_forced: false,
+            discoverable: true,
+            allow_lightning_tips: true,
+            paused_since: None,
+            pause_reason: None,
         }
     }
 
@@ -847,6 +860,8 @@ pub(crate) mod fixtures {
             id: id.into(),
             source_type: "webrtc".into(),
             active,
+            paused: false,
+            pause_reason: None,
         }
     }
 

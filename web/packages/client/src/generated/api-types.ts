@@ -63,11 +63,19 @@ export interface paths {
         /**
          * Create and start a stream
          * @description Creates a new live stream in the specified Matrix room. The authenticated user
-         *     becomes the host. The server creates an SFU room, publishes a
-         *     `com.matrixmedia.stream` state event, and sends an `m.notice` timeline message
-         *     with a web viewer link.
+         *     becomes the host. The server creates an SFU room, publishes the stream state
+         *     event (the legacy `com.matrixmedia.stream`, then `dev.matrixmedia.stream`;
+         *     ADR-0011) and a `feed.broadcast.started` timeline event, whose body is a
+         *     human-readable notice.
          *
          *     Only one stream may be active per room at a time (single-stream-per-room in v1).
+         *
+         *     **Room membership (SEARCH-18):** `room_id` must be a Matrix room id (else 400
+         *     MM_INVALID_REQUEST), and the caller must have joined that room, per the
+         *     homeserver's admin `joined_rooms`. Otherwise the answer is 401 MM_FORBIDDEN,
+         *     and nothing is stored or sent to Matrix. This fails closed: when the server
+         *     cannot check membership (no `MM_SYNAPSE_ADMIN_TOKEN`, or the lookup fails),
+         *     the start is refused with its own message.
          *
          *     **Rate limit:** 5 requests per minute per user.
          */
@@ -87,8 +95,11 @@ export interface paths {
         };
         /**
          * Get stream details
-         * @description Returns details for the specified stream. Accessible to any authenticated user,
-         *     including ended streams (for a limited retention period).
+         * @description Returns details for the specified stream, including ended streams (for a
+         *     limited retention period). Live streams are members-only: only the host and
+         *     users who have joined the stream's room see it. Anyone else, and a caller
+         *     whose room membership cannot be resolved, gets 404, as for a stream that
+         *     does not exist.
          */
         get: operations["getStream"];
         put?: never;
@@ -96,7 +107,18 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        patch?: never;
+        /**
+         * Edit a stream's title, category, tags and language
+         * @description Host, or a room manager, edits the stream before, during or after a
+         *     broadcast. An absent field is kept; `null` clears `category_id` and
+         *     `language`, `[]` clears `tags`. The title is trimmed and must be 1 to 140
+         *     characters; `title: null` keeps it. A request with no field to change
+         *     returns the stream as stored and changes nothing. At most 10 edits per
+         *     stream per minute; a refused request and a request with no field to
+         *     change spend none. Returns the updated stream. A live stream's marker is
+         *     republished so viewers see the change without reconnecting.
+         */
+        patch: operations["updateStreamInfo"];
         trace?: never;
     };
     "/_mm/client/v1/streams/{stream_id}/join": {
@@ -112,6 +134,16 @@ export interface paths {
          * Join a stream as viewer
          * @description Joins the authenticated user to the stream as a viewer and returns SFU
          *     credentials. The server enforces the room's maximum participant count.
+         *
+         *     Live streams are members-only: the caller must host the stream or have
+         *     joined its room. Anyone else, and a caller whose room membership cannot be
+         *     resolved, gets 404 -- not 403, which clients read as a tier gate.
+         *
+         *     A gated stream then needs an entitled caller (402/403 below); the host is
+         *     never gated from their own stream. A caller who already holds a seat (a
+         *     re-join) passes the capacity check. The fleet viewer proxy
+         *     (`POST {switch_url}/api/viewers/offer` when `switch_url` points at
+         *     mm-core) admits offers through this same gate and answers alike.
          *
          *     This endpoint is idempotent when the `Idempotency-Key` header is provided.
          *     Replayed requests return the original response.
@@ -158,8 +190,9 @@ export interface paths {
         /**
          * End a stream (host only)
          * @description Ends the stream. Only the stream host may call this endpoint. The server tears
-         *     down the SFU room, clears the `com.matrixmedia.stream` state event, and sends
-         *     an `m.notice` timeline message.
+         *     down the SFU room, writes the terminal stream state event (`status: "ended"`)
+         *     under the legacy `com.matrixmedia.stream` and `dev.matrixmedia.stream` names
+         *     (ADR-0011), and sends a `feed.broadcast.ended` timeline event.
          *
          *     This endpoint is idempotent when the `Idempotency-Key` header is provided.
          */
@@ -180,7 +213,9 @@ export interface paths {
         /**
          * List stream participants
          * @description Returns the list of current participants in the stream, including their roles
-         *     and join times.
+         *     and join times. Only the host and users who have joined the stream's room
+         *     see it; anyone else (and a caller whose membership cannot be resolved) gets
+         *     404, as for a stream that does not exist.
          */
         get: operations["listParticipants"];
         put?: never;
@@ -225,6 +260,11 @@ export interface paths {
          * @description Returns the list of completed recordings in the specified Matrix room.
          *     Only recordings whose `status = "ready"` are returned. Recordings are
          *     ordered newest-first and paginated via the `before_id` query parameter.
+         *     The caller must have joined the room; anyone else gets only the
+         *     recordings they host there (usually none), paged on those alone. If the
+         *     server cannot resolve the caller's room membership, it treats them as
+         *     not joined. Rows the caller's tier does not cover keep their metadata
+         *     but lose the playback URL.
          */
         get: operations["listRoomRecordings"];
         put?: never;
@@ -246,6 +286,9 @@ export interface paths {
          * Get recording details
          * @description Returns details for a single recording, including the preferred
          *     playback URL (signed CDN URL if available, otherwise the MXC URL).
+         *     Only the recording's host and members of its room see it; anyone else
+         *     (and a caller whose membership cannot be resolved) gets 404, as for a
+         *     recording that does not exist.
          */
         get: operations["getRecording"];
         put?: never;
@@ -270,13 +313,582 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * List active streams in a room
-         * @description Returns all active streams in the specified Matrix room. In v1 this returns
-         *     at most one stream (single-stream-per-room invariant).
+         * List streams in a room
+         * @description Returns the room's streams -- one row per broadcast, live and ended, newest
+         *     first, at most 50 -- when the caller has joined the room. Anyone else gets
+         *     only the streams they host there, usually none. If the server cannot
+         *     resolve the caller's room membership, it treats them as not joined. A
+         *     room the server has never seen answers with an empty list, not 404.
          */
         get: operations["listRoomStreams"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/creator/me/captions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get the broadcaster's captions default
+         * @description Returns the authenticated user's default captions opt-in for their
+         *     broadcasts. Lives on its own endpoint rather than on the tier
+         *     defaults: `PUT` on the defaults replaces the whole row, so folding
+         *     the field in there would let an older client reset it. A server
+         *     without a Postgres backend answers 501 (MM_FEATURE_DISABLED).
+         *     English source tracks only.
+         */
+        get: operations["getCaptionsDefault"];
+        /**
+         * Set the broadcaster's captions default
+         * @description Replaces the authenticated user's default captions opt-in for their
+         *     broadcasts. A server without a Postgres backend answers 501
+         *     (MM_FEATURE_DISABLED).
+         */
+        put: operations["putCaptionsDefault"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/creator/me/ingest-key": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get the creator's ingest key (masked)
+         * @description Returns the authenticated creator's ingest-key state with the key
+         *     masked (`mm_live_xxxxxxxx…`). The full key and its hash are never
+         *     returned here; the plaintext is shown once, by create/rotate.
+         */
+        get: operations["getIngestKey"];
+        put?: never;
+        /**
+         * Create the creator's ingest key
+         * @description Creates the creator's durable ingest key (or replaces a revoked
+         *     one) and returns the full key once in `key`. When an active key
+         *     already exists, answers 400 (MM_INVALID_REQUEST) — rotate instead.
+         *     A suspended creator is refused. A `default_room_id` must be a Matrix
+         *     room id the creator has joined (400 MM_INVALID_REQUEST, or 401
+         *     MM_FORBIDDEN, as for createStream).
+         */
+        post: operations["createIngestKey"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/creator/me/ingest-key/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rotate the creator's ingest key
+         * @description Atomically replaces the key; the old key stops resolving for new
+         *     connections at once. Returns the new full key once in `key`.
+         *     404 when the creator has no key. A `default_room_id` in the body is
+         *     checked like createIngestKey's.
+         */
+        post: operations["rotateIngestKey"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/creator/me/ingest-key/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Revoke the creator's ingest key
+         * @description Idempotent. 404 when the creator never had a key.
+         */
+        post: operations["revokeIngestKey"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/creator/me/ingest-key/default-room": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set the ingest key's default room
+         * @description Sets or clears (`null`) the room encoder broadcasts land in, without touching the key. 404 when the creator has no key. A room being set must be a Matrix room id the creator has joined (400 MM_INVALID_REQUEST, or 401 MM_FORBIDDEN, as for createStream).
+         */
+        put: operations["putIngestDefaultRoom"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/creator/me/keys": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the creator's labelled keys (masked)
+         * @description Every labelled key of the authenticated creator, revoked and expired
+         *     included, newest first, masked. An empty list when there are none.
+         *     The primary ingest key is not listed here (see getIngestKey).
+         */
+        get: operations["listCreatorKeys"];
+        put?: never;
+        /**
+         * Create a labelled scoped key
+         * @description Mints a labelled key beside the primary ingest key and returns the
+         *     full key once in `key`; revoking it never touches the primary key.
+         *     Checked in this order: suspended creator (401 MM_FORBIDDEN), label /
+         *     scopes / expiry shape (400), the `ingest.publish` room rule (a
+         *     joined Matrix room id is required for publish keys and refused on
+         *     others: 400 MM_INVALID_REQUEST, or 401 MM_FORBIDDEN as for
+         *     putIngestDefaultRoom), then the cap of `limits.max_keys` active
+         *     keys (400; revoked and expired keys do not count).
+         */
+        post: operations["createCreatorKey"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/creator/me/keys/{id}/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rotate a labelled key
+         * @description Atomically replaces the key (same label, scopes and room); the old
+         *     key stops resolving for new connections at once. Returns the new
+         *     full key once in `key` and clears `last_used_at`. Rotating a revoked
+         *     key re-activates it, so it is refused at the cap like a new key
+         *     (400). Rotating an expired key is refused (400 "key expired — create
+         *     a new key"). The body may be absent or `{}`; any field is refused
+         *     (400). A suspended creator is refused (401 MM_FORBIDDEN). 404 when
+         *     the creator has no key with this id (another creator's key is the
+         *     same 404).
+         */
+        post: operations["rotateCreatorKey"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/creator/me/keys/{id}/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Revoke a labelled key
+         * @description Idempotent. The key stops resolving for new connections at once; a
+         *     broadcast already running on it continues until it reconnects. The
+         *     row is kept and listed as `revoked` (there is no delete). The body
+         *     may be absent or `{}`; any field is refused (400). 404 when the
+         *     creator has no key with this id (another creator's key is the same
+         *     404).
+         */
+        post: operations["revokeCreatorKey"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/plugin-capabilities": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * What the plugin contract offers on this server
+         * @description The plugin contract version, usable plugin classes, the scopes a
+         *     labelled key may carry, the event kinds the contract pack documents,
+         *     and limits. Requires a signed-in user (labelled keys do not
+         *     authenticate this route).
+         */
+        get: operations["getPluginCapabilities"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/rooms/{room_id}/badges": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Chat badges for a batch of room members
+         * @description Badges are derived on the content server, never read from message
+         *     content: `creator` for power level >= 100, `moderator` for >= 50,
+         *     plus the subscriber tier (name, level, badge_url) from the active
+         *     subscription to a room creator. In room version 12 and later the
+         *     room's creators (the `m.room.create` sender and its
+         *     `additional_creators`) count as creators although
+         *     `m.room.power_levels` never lists them. Results are cached 30 s per
+         *     room and exact id list: a new subscription appears within 30 s and a
+         *     cancelled one drops when its entitlement ends. Users who hid their
+         *     tier badge (PUT /me/badge-prefs) return null tier fields to every
+         *     requester; the opt-out is applied fresh, not cached. At most 100
+         *     user_ids per request.
+         *
+         *     Members only: badges are answered only to a caller who has joined
+         *     the room, and only for users who have joined it. Any other id comes
+         *     back with empty `roles` and null tier fields, and so does every id
+         *     when the caller has not joined the room or their membership cannot
+         *     be looked up (fail closed). The caller's membership is checked on
+         *     every request; the room's member list is cached with the badges.
+         */
+        get: operations["getRoomBadges"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/me/badge-prefs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read my tier-badge visibility */
+        get: operations["getBadgePrefs"];
+        /**
+         * Hide or show my tier badge everywhere
+         * @description The opt-out ships with chat badges: subscription status becomes
+         *     visible to a room, so a user may hide their tier badge from every
+         *     viewer. Creator/moderator role badges are room-public and are not
+         *     affected. Takes effect immediately (not subject to the 30 s badge
+         *     cache).
+         */
+        put: operations["putBadgePrefs"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/creator/me/overlay-token": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get the creator's OBS overlay token (masked)
+         * @description Returns the overlay-token state with the token masked
+         *     (`mm_overlay_xxxxxxxx…`). The plaintext is shown once, by
+         *     create/rotate; only its SHA-256 hash is stored (V074).
+         */
+        get: operations["getOverlayToken"];
+        put?: never;
+        /**
+         * Create the creator's OBS overlay token
+         * @description Creates the token (or replaces a revoked one) and returns the full
+         *     token once in `token` plus the viewer-relative `overlay_path`.
+         *     When an active token already exists, answers 400 — rotate instead.
+         */
+        post: operations["createOverlayToken"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/creator/me/overlay-token/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rotate the OBS overlay token
+         * @description Atomically replaces the token; the old token stops resolving at
+         *     once and any connected overlay stream ends within one poll cycle.
+         *     Returns the new full token once. 404 when the creator has none.
+         */
+        post: operations["rotateOverlayToken"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/creator/me/overlay-token/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Revoke the OBS overlay token
+         * @description Connected overlay streams end within one poll cycle (1 s; budget 5 s). 404 when the creator has no token.
+         */
+        post: operations["revokeOverlayToken"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/creator/me/overlay-token/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Update overlay token kinds, settings, room scope
+         * @description `kinds` entries outside tip/subscription/test are dropped.
+         *     `settings` carries overlay rendering config (theme,
+         *     min_amount_cents, goal label/amount, sound). `room_id: null`
+         *     clears the room scope. 404 when the creator has no token.
+         */
+        put: operations["putOverlayTokenConfig"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/creator/me/overlay-token/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Queue a test overlay alert
+         * @description Queues a synthetic `test` event through the same delivery path as a real tip, so the creator can check OBS placement. 404 with no token; 400 when revoked.
+         */
+        post: operations["sendOverlayTestAlert"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/overlay/{token}/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Overlay alert stream (SSE, token-authenticated)
+         * @description Server-sent events for an OBS browser source. Authenticated by the
+         *     overlay token itself — no Matrix credentials. Emits queued tip,
+         *     subscription and test alerts (1 s poll; alert latency well under
+         *     3 s). The cursor starts at the newest event, so reconnects never
+         *     replay history. Revocation or rotation ends the stream within one
+         *     poll cycle. Payloads contain only overlay-safe fields.
+         */
+        get: operations["overlayEventStream"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/internal/v1/ingest/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Resolve an ingest key and ensure its live broadcast (internal)
+         * @description PINNED CONTRACT (stream-key plan §3.4) — the only ingest-key
+         *     resolution contract; the WHIP/mm-switch resolver builds against
+         *     this. Internal service-to-service call: `Authorization: Bearer
+         *     <server.alert_webhook_token>` (constant-time compared; when the
+         *     token is unset only direct private-network callers are accepted).
+         *     The body carries the plaintext key ONLY on this authenticated
+         *     internal channel; neither side may log it. A successful resolve
+         *     ensures a live broadcast exists for the creator (their live stream
+         *     in the key's default room, or a newly created WHIP-sourced,
+         *     not-E2EE broadcast with the creator's defaults applied) and
+         *     returns its `stream_id`/`room_id`. Failures: 400
+         *     MM_INVALID_REQUEST (malformed key, no default room configured, or
+         *     a default room that is not a Matrix room id), 401 MM_INVALID_TOKEN
+         *     (internal auth failed), 401 MM_FORBIDDEN (the creator is suspended,
+         *     or a new broadcast may not start because the creator has not joined
+         *     the default room or membership could not be checked; mm-core logs
+         *     which — the code, not the number, is the contract), 404
+         *     MM_NOT_FOUND (unknown, rotated-away or revoked key, deliberately
+         *     indistinguishable).
+         *
+         *     Labelled keys (V080, `/_mm/client/v1/creator/me/keys`) are accepted
+         *     too: the creator's primary key is looked up first, unchanged, and a
+         *     labelled key only on a primary miss. A labelled key publishes only
+         *     with the `ingest.publish` scope, into its own `default_room_id`. A
+         *     labelled key that is unknown, rotated away, revoked, expired or
+         *     without `ingest.publish` (for example an `mm_key_…` analytics key)
+         *     gets the same 404 MM_NOT_FOUND as an unknown key, before the
+         *     suspension check. Both minted shapes (`mm_live_` + 64 lowercase hex,
+         *     `mm_key_` + 64 lowercase hex) are well-formed; anything else is the
+         *     400 above. The response schema is unchanged.
+         */
+        post: operations["resolveIngestKey"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/internal/v1/ingest/end": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * End a WHIP broadcast whose publisher is gone (internal)
+         * @description Called by mm-switch when a WHIP publisher stops (session DELETE,
+         *     or the publisher PeerConnection Failed/Closed without one). Same
+         *     internal auth as `ingest/resolve`. Ends the stream through the
+         *     shared host end path only when it is still active and its
+         *     stream marker (`dev.matrixmedia.stream`, else the legacy
+         *     `com.matrixmedia.stream`) carries `source: "whip"`; an
+         *     app-published stream is refused (403 MM_PERMISSION_DENIED), an
+         *     already-ended stream is an idempotent `200 {ended:false}`, an
+         *     unknown stream is 404.
+         */
+        post: operations["endIngestStream"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/streams/{id}/captions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get a broadcast's captions setting (host only)
+         * @description Returns the broadcast's captions setting and what it resolves to
+         *     against the host's default. Only the host may read it: a non-host
+         *     gets 401 (MM_FORBIDDEN), an unknown stream 404. A server without a
+         *     Postgres backend answers 501 (MM_FEATURE_DISABLED).
+         */
+        get: operations["getStreamCaptions"];
+        /**
+         * Set a broadcast's captions setting (host only)
+         * @description Sets the broadcast's captions setting. Only the host may set it,
+         *     and only while the broadcast is live (410 once it ended). A server
+         *     without a Postgres backend answers 501 (MM_FEATURE_DISABLED).
+         */
+        put: operations["putStreamCaptions"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/recordings/{id}/captions/rerun": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Re-run a recording's caption job (admin only)
+         * @description Resets the recording's English source caption row to `pending` (with
+         *     a clear error) so mm-caption-worker transcribes it again; a recording
+         *     that never got a row gains a fresh pending one. Admin (operator)
+         *     only: the demo role is refused. An unknown recording id gets 404. A
+         *     server without a Postgres backend answers 501
+         *     (MM_FEATURE_DISABLED).
+         */
+        post: operations["rerunRecordingCaptions"];
         delete?: never;
         options?: never;
         head?: never;
@@ -355,7 +967,12 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /**
+         * Get one stream (admin)
+         * @description Returns one stream, active or ended, in the same shape as an item of
+         *     `adminListStreams`. Admin role only.
+         */
+        get: operations["adminGetStream"];
         put?: never;
         post?: never;
         /**
@@ -583,18 +1200,49 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Start Stripe Connect onboarding
-         * @description Creates a Stripe Connect Express account for the authenticated user and returns
-         *     a Stripe-hosted onboarding URL. The creator completes identity verification,
-         *     bank account setup, and tax info on Stripe. An `account.updated` webhook marks
-         *     onboarding as complete.
+         * Start or resume Stripe Connect onboarding
+         * @description Returns a Stripe-hosted onboarding URL for the authenticated user. The creator
+         *     completes identity verification, bank account setup, and tax info on Stripe. An
+         *     `account.updated` webhook marks onboarding as complete.
          *
-         *     Idempotent: if the creator already has a profile, returns the existing profile
-         *     with a fresh onboarding URL (if not yet complete).
+         *     What happens depends on the creator's stored Stripe account:
+         *
+         *     | Creator's state | Result |
+         *     |---|---|
+         *     | No account | A new account is created in the server's mode (`MM_STRIPE_CONNECT_MODE`): `direct` creates a Standard account, `destination` an Express account. |
+         *     | A connected account | A fresh onboarding link for the same account; no new account. |
+         *     | A pending replacement account (see `reconnect`), whether or not the current one is disconnected | A fresh link for the pending account. |
+         *     | A disconnected (deauthorized) account and no pending one | A new account is created and becomes the current one. |
+         *     | Any account, and `reconnect: true` | A new PENDING account is created. It becomes the current account when Stripe enables its charges; until then the current account keeps working. |
+         *
+         *     `display_name` is optional: an existing profile keeps its stored name, and a new
+         *     profile without one uses the creator's Matrix user id. The response shape is the
+         *     same in every case.
          *
          *     **Rate limit:** 3 requests per hour per user.
          */
         post: operations["creatorOnboard"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/legal": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Links to the operator's creator and subscriber terms
+         * @description Public. Each URL is the operator's setting, published only when it is a
+         *     valid http(s) URL; null when unset.
+         */
+        get: operations["getLegalLinks"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -634,9 +1282,16 @@ export interface paths {
         /**
          * Create a donation (tip)
          * @description Creates a donation to the host of the specified stream. Returns a Stripe
-         *     Checkout URL for payment. On successful payment, Stripe fires a
+         *     Checkout URL for payment, or, with `payment_provider: "lightning"`, a
+         *     BOLT11 invoice from the creator's own wallet. Lightning requires the
+         *     creator to have set a Lightning Address: there is no operator wallet to
+         *     fall back to, and a creator without one is refused with `412`. For a
+         *     Stripe tip, the Checkout Session is created on the creator's own Stripe
+         *     account when the creator connected in `direct` mode, and carries no tax.
+         *     On successful payment, Stripe fires a
          *     `checkout.session.completed` webhook which records the donation and emits
-         *     a Matrix `com.matrixmedia.donation` event for the overlay.
+         *     a Matrix donation event for the overlay (`com.matrixmedia.donation` while
+         *     the legacy contract is active, `dev.matrixmedia.donation` after; ADR-0011).
          *
          *     **Rate limit:** 5 requests per minute per user.
          */
@@ -718,6 +1373,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/_mm/client/v1/creator/tiers/{tier_id}/badge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Upload a tier's badge image
+         * @description Stores the image on this server and sets the tier's `badge_url` to this
+         *     server's URL for it. Only the tier's creator may upload.
+         *
+         *     Limits: PNG, JPEG, WebP or GIF only (never SVG; judged by the file's own
+         *     bytes, not its name or declared type); at most 262144 bytes (256 KiB); at
+         *     most 512×512 pixels; 30 uploads per creator per hour. Send one multipart
+         *     field named `file`.
+         *
+         *     400 messages: "The badge image must be a PNG, JPEG, WebP or GIF file.",
+         *     "The badge image is larger than 256 KiB." and "Badge images can be at most
+         *     512×512 pixels." (an empty file or a missing `file` field is 400 too).
+         *     501 when subscriptions are off or `server.public_url` is not a plain https URL.
+         */
+        post: operations["uploadTierBadgeImage"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/media/badges/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Fetch a tier badge image
+         * @description Public; no authentication. The URL names the image by its content hash, so it is served as immutable.
+         */
+        get: operations["getBadgeImage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/_mm/client/v1/creators/{creator_id}/tiers": {
         parameters: {
             query?: never;
@@ -755,10 +1461,22 @@ export interface paths {
          * Subscribe to a creator's tier
          * @description Creates a Stripe Checkout Session for a subscription to the specified tier.
          *     Returns a Checkout URL. On successful payment, Stripe fires a
-         *     `customer.subscription.created` webhook which records the subscription and
-         *     emits a Matrix `com.matrixmedia.subscription_proof` state event.
+         *     `checkout.session.completed` webhook which activates the subscription and
+         *     is meant to emit a Matrix `dev.matrixmedia.subscription_proof` state event
+         *     (not sent by the server today).
          *
-         *     Only one active subscription per creator per viewer.
+         *     A viewer holds at most one subscription per creator per room scope.
+         *     While it is `active` or `past_due`, a repeat call is refused with 409
+         *     `MM_ALREADY_SUBSCRIBED`. Once it is `incomplete` (an abandoned checkout),
+         *     `cancelled` or `expired`, a repeat call reuses it: a fresh checkout on the
+         *     same `subscription_id`. An `active` or `past_due` subscription with a
+         *     pending cancel whose `current_period_end` has passed counts as ended and
+         *     is reused the same way. The checkout the subscription held before is
+         *     closed at Stripe first, on a best-effort basis: if Stripe cannot close
+         *     it, the new checkout is created anyway. If that earlier checkout of an
+         *     `incomplete` subscription was already paid, the call is refused with
+         *     409 `MM_ALREADY_SUBSCRIBED`: the subscription is about to become
+         *     `active`.
          *
          *     **Rate limit:** 5 requests per minute per user.
          */
@@ -781,11 +1499,73 @@ export interface paths {
         post?: never;
         /**
          * Cancel a subscription
-         * @description Cancels the subscription at the end of the current billing period. Access
-         *     continues until `current_period_end`. Calls Stripe to cancel the underlying
-         *     billing subscription.
+         * @description Behavior depends on the subscription status:
+         *
+         *     - `active`: ends at the end of the current billing period. Stripe is told
+         *       to stop renewing, and access continues until `current_period_end`.
+         *       If Stripe has already ended the subscription, it ends at once.
+         *     - `active` with a cancel already pending: a no-op.
+         *     - `past_due` (a renewal payment failed): ends at once, at Stripe too.
+         *     - `incomplete` (never paid): its checkout is closed at Stripe so it can
+         *       no longer be paid (unless the creator's Stripe account is
+         *       disconnected), then it ends at once. If the checkout was paid a
+         *       moment earlier, the subscription that payment started is cancelled
+         *       at Stripe. If a new subscribe restarted it meanwhile, the call is
+         *       refused with 400 `MM_INVALID_REQUEST` (try again).
+         *     - `cancelled` or `expired`: refused with 400 `MM_INVALID_AMOUNT`
+         *       ("Subscription already cancelled").
+         *
+         *     A pending cancel whose period has passed counts as ended. If Stripe
+         *     fails, nothing changes and the call answers 402 `MM_PAYMENT_FAILED`.
          */
         delete: operations["cancelSubscription"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/subscriptions/{subscription_id}/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Resume a subscription
+         * @description With a pending cancellation (`cancel_at_period_end`), clears the
+         *     flag at Stripe and locally — access never lapses. When the
+         *     subscription already ended, starts a fresh checkout on the same tier
+         *     through the standard web checkout and returns its `checkout_url`
+         *     (purchases are web-checkout only; there is no store billing). The
+         *     subscription keeps its `subscription_id`.
+         */
+        post: operations["resumeSubscription"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/subscriptions/{subscription_id}/change-tier": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Change subscription tier
+         * @description Swaps the subscription to another active tier of the same creator.
+         *     Stripe prorates the change; the local tier follows immediately and
+         *     the `customer.subscription.updated` webhook re-syncs it.
+         */
+        post: operations["changeSubscriptionTier"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -822,18 +1602,68 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Stripe webhook handler
-         * @description Receives and processes Stripe webhook events. Signature verified using the
+         * Stripe webhook handler (the operator's own account)
+         * @description Receives and processes Stripe webhook events from the operator's own Stripe
+         *     account: destination-mode creators and objects on the platform account. Events
+         *     from creators' connected accounts arrive on `/_mm/webhooks/stripe/connect`.
+         *     Signature verified using the
          *     `stripe` crate's built-in `Webhook::construct_event`. Idempotent via
          *     `mm_webhook_log` table (dedup on `event.id`).
          *
          *     Handled events: `account.updated`, `checkout.session.completed`,
-         *     `customer.subscription.created`, `customer.subscription.updated`,
-         *     `customer.subscription.deleted`, `invoice.payment_failed`.
+         *     `customer.subscription.updated`, `customer.subscription.deleted`,
+         *     `invoice.paid`, `invoice.payment_failed`, `charge.refunded`,
+         *     `charge.dispute.created`.
+         *
+         *     A temporary failure answers 503 and Stripe redelivers; a permanent one is
+         *     recorded and answered 200.
          *
          *     **No MM auth required** -- verification via Stripe-Signature header.
          */
         post: operations["stripeWebhook"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/webhooks/stripe/connect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Stripe Connect webhook handler (creators' connected accounts)
+         * @description Receives Stripe Connect events from creators' connected accounts, in both modes:
+         *     every creator's account events (`account.updated`,
+         *     `account.application.deauthorized`), Express creators' included, and for
+         *     `direct`-mode creators every event about their sales. Signed with its own secret,
+         *     `MM_STRIPE_CONNECT_WEBHOOK_SECRET` (`monetization.connect_webhook_signing_secret`),
+         *     which is required whenever monetization uses Stripe and demo mode is off. Same
+         *     verification, de-duplication (`mm_webhook_log`) and retry behaviour as
+         *     `/_mm/webhooks/stripe`.
+         *
+         *     Create both webhook endpoints through the Stripe API with
+         *     `api_version=2023-10-16`, the version the server's Stripe library parses. On this
+         *     endpoint, set `connect=true` and register the events below.
+         *
+         *     Handled events: `checkout.session.completed`, `customer.subscription.updated`,
+         *     `customer.subscription.deleted`, `invoice.paid`, `invoice.payment_failed`,
+         *     `charge.refunded`, `charge.dispute.created`, `account.updated`,
+         *     `account.application.deauthorized`.
+         *
+         *     Every event must carry the connected account it came from; an event without one
+         *     is recorded and ignored. An event only changes data that belongs to that
+         *     account: a mismatch with the stored account is logged, recorded and answered
+         *     `200` as a permanent no-op.
+         *
+         *     **No MM auth required** -- verification via Stripe-Signature header.
+         */
+        post: operations["stripeConnectWebhook"];
         delete?: never;
         options?: never;
         head?: never;
@@ -849,12 +1679,40 @@ export interface paths {
         };
         /**
          * List currently-active streams visible to the caller
-         * @description Phase R2 v0 returns all currently-active streams (capped at 100); the
-         *     client intersects with its own room list. Response rows are the
-         *     narrower ActiveStreamEntry, wrapped in an `active_streams` envelope --
-         *     NOT `streams` (an SDK bug read the wrong key and silently returned []).
+         * @description Returns the active streams in rooms the caller has joined, plus every
+         *     active stream the caller hosts (the caller's own first). If the server
+         *     cannot resolve the caller's room membership, it returns only the
+         *     caller's own streams. Response rows are the narrower
+         *     ActiveStreamEntry, wrapped in an `active_streams` envelope -- NOT
+         *     `streams` (an SDK bug read the wrong key and silently returned []).
          */
         get: operations["listActiveMine"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/credits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The caller's own credit standing, for an in-app banner
+         * @description Read-only, and only about the authenticated caller: no parameter names
+         *     another user. Always 200. Only `{"enforced": false}` while the credit
+         *     rules are not in force for the caller: billing off, the server only
+         *     observing, no account, or an account that cannot be read. Otherwise the
+         *     balance, whether the caller may go live, their standing, the minutes
+         *     left, and the newest notice the bot delivered to them that is still
+         *     open. Apps built before this route never call it.
+         */
+        get: operations["getCredits"];
         put?: never;
         post?: never;
         delete?: never;
@@ -873,8 +1731,9 @@ export interface paths {
         /**
          * Mint short-lived coturn REST credentials
          * @description Fetch just before creating an RTCPeerConnection. Opt-in server-side
-         *     (`MM_TURN_SHARED_SECRET`); 404 when unset -- treat any failure as
-         *     "fall back to the static credential".
+         *     (`MM_TURN_SHARED_SECRET`, or `MM_TURN_DYNAMIC_USERDB`); 404 when
+         *     unset -- treat any failure as "connect with STUN only", never as a
+         *     reason to use a TURN host of the client's own.
          */
         get: operations["getTurnCredentials"];
         put?: never;
@@ -915,7 +1774,8 @@ export interface paths {
         /**
          * Rotate the E2EE key (host only)
          * @description Generates generation+1 key material, persists it, publishes the
-         *     updated `com.matrixmedia.stream.e2ee_key` state event, and returns
+         *     updated stream E2EE key state event (legacy `com.matrixmedia.stream.e2ee_key`
+         *     and `dev.matrixmedia.stream.e2ee_key`; ADR-0011), and returns
          *     the new key so the caller can immediately re-key.
          */
         post: operations["rotateStreamKey"];
@@ -954,7 +1814,7 @@ export interface components {
          * @description Machine-readable error code.
          * @enum {string}
          */
-        ErrorCode: "MM_NOT_FOUND" | "MM_STREAM_ACTIVE" | "MM_STREAM_NOT_FOUND" | "MM_STREAM_ENDED" | "MM_ROOM_FULL" | "MM_RATE_LIMITED" | "MM_SFU_UNAVAILABLE" | "MM_HOMESERVER_UNREACHABLE" | "MM_FORBIDDEN" | "MM_FEATURE_DISABLED" | "MM_INVALID_TOKEN" | "MM_MONETIZATION_DISABLED" | "MM_CREATOR_NOT_ONBOARDED" | "MM_INVALID_AMOUNT" | "MM_PAYMENT_FAILED" | "MM_WEBHOOK_INVALID" | "MM_NOT_SUBSCRIBED" | "MM_CONTENT_GATED" | "MM_INSUFFICIENT_TIER" | "MM_INVALID_REQUEST" | "MM_INTERNAL" | "MM_SETTINGS_READ_ONLY" | "MM_SETTINGS_NO_KEY" | "MM_SETTINGS_INVALID" | "MM_SETTINGS_CONFLICT" | "MM_SETTINGS_LOCKOUT" | "MM_SETTINGS_REENTER_SECRETS" | "MM_BALANCE_TOO_LOW";
+        ErrorCode: "MM_NOT_FOUND" | "MM_STREAM_ACTIVE" | "MM_STREAM_ENDED" | "MM_ROOM_FULL" | "MM_RATE_LIMITED" | "MM_SFU_UNAVAILABLE" | "MM_HOMESERVER_UNREACHABLE" | "MM_FORBIDDEN" | "MM_FEATURE_DISABLED" | "MM_INTERNAL" | "MM_MONETIZATION_DISABLED" | "MM_CREATOR_NOT_ONBOARDED" | "MM_INVALID_AMOUNT" | "MM_PAYMENT_FAILED" | "MM_WEBHOOK_INVALID" | "MM_INVALID_TOKEN" | "MM_INSUFFICIENT_TIER" | "MM_CONTENT_GATED" | "MM_PAYMENT_REQUIRED" | "MM_PERMISSION_DENIED" | "MM_TIER_TOO_LOW" | "MM_SUBSCRIPTIONS_DISABLED" | "MM_TIER_LIMIT_REACHED" | "MM_ALREADY_SUBSCRIBED" | "MM_BALANCE_TOO_LOW" | "MM_INVALID_PAYMENT_PROVIDER" | "MM_INVALID_LIGHTNING_ADDRESS" | "MM_INVALID_REQUEST" | "MM_AD_CONFLICT" | "M_HONEYPOT_FILLED" | "M_USERNAME_RESERVED" | "M_LIMIT_EXCEEDED" | "M_USERNAME_INVALID" | "M_USERNAME_TAKEN" | "MM_SETTINGS_READ_ONLY" | "MM_SETTINGS_NO_KEY" | "MM_SETTINGS_INVALID" | "MM_SETTINGS_CONFLICT" | "MM_SETTINGS_LOCKOUT" | "MM_SETTINGS_REENTER_SECRETS" | "MM_AD_UPLOAD_REJECTED" | "MM_AD_UPLOAD_TIMEOUT";
         OpenIdToken: {
             /** @description OpenID access token issued by the Matrix homeserver. */
             access_token: string;
@@ -979,7 +1839,53 @@ export interface components {
         AuthTokenRequest: {
             openid_token: components["schemas"]["OpenIdToken"];
         };
+        /**
+         * @description Which Matrix event names this server reads and writes (ADR-0011).
+         *     Absent from servers that predate it: a client then reads the
+         *     built-in namespaces and writes the legacy names. A client ignores
+         *     the block when `version` is unknown, drops invalid `read` entries,
+         *     keeps the built-in namespaces whatever is announced, and honours
+         *     `write` only when it is `"legacy"` or a namespace on `read`.
+         */
+        EventNamespaces: {
+            /**
+             * @description Format version of this block. Always 1.
+             * @example 1
+             */
+            version: number;
+            /**
+             * @description Names a client uses for the events it sends itself (`feed.post`):
+             *     `"legacy"` for the legacy names, or a namespace listed in `read`.
+             * @example legacy
+             */
+            write: string;
+            /**
+             * @description Every namespace this server writes or has written: the current one,
+             *     the built-in ones, then older ones. At most 8 entries that are not
+             *     built in.
+             */
+            read: components["schemas"]["AnnouncedNamespace"][];
+            /**
+             * @description The server's bot. Events under a namespace that is not built in are
+             *     honoured only from this sender. Omitted when not well-formed.
+             * @example @mmbot:example.org
+             */
+            bot_user_id?: string;
+        };
+        AnnouncedNamespace: {
+            /**
+             * @description Lower-case reverse-DNS namespace.
+             * @example dev.matrixmedia
+             */
+            namespace: string;
+            /**
+             * @description Payload profile of the events under it; only `v1` exists.
+             * @example v1
+             */
+            profile: string;
+        };
         AuthTokenResponse: {
+            event_namespaces?: components["schemas"]["EventNamespaces"];
             /** @description HS256 MM session JWT (15-minute TTL). Include as `Authorization: Bearer <mm_token>`. */
             mm_token: string;
             /** @description Opaque refresh token (24-hour TTL). Use with `POST /auth/refresh`. */
@@ -1048,6 +1954,13 @@ export interface components {
              *     level >= n.
              */
             min_tier_level?: number | null;
+            /**
+             * @description "Allow Lightning tips" (V079). Omitted, `null` or `true` = viewers
+             *     may tip with Lightning. `false` = `POST /donations` refuses
+             *     Lightning for this stream (card tips are not affected). Fixed at
+             *     go-live.
+             */
+            allow_lightning_tips?: boolean | null;
         };
         CreateStreamResponse: {
             /**
@@ -1063,7 +1976,7 @@ export interface components {
             /** @description Short-lived SFU access token (60s TTL). */
             sfu_token: string;
             /**
-             * @description Matrix event ID of the `com.matrixmedia.stream` state event.
+             * @description Matrix event ID of the stream's start state event. While the server's legacy contract is active this is the legacy `com.matrixmedia.stream` event (the comment-thread root); the server also writes `dev.matrixmedia.stream` (ADR-0011).
              * @example $abc123:example.com
              */
             state_event_id: string;
@@ -1124,8 +2037,10 @@ export interface components {
              */
             ended_at?: string | null;
             /**
-             * @description STARTED `com.matrixmedia.stream` state-event id; clients anchor the
-             *     stream-comments thread on this. `null` for legacy streams.
+             * @description STARTED stream state-event id; clients anchor the stream-comments
+             *     thread on this. The legacy `com.matrixmedia.stream` event while the
+             *     server's legacy contract is active, the `dev.matrixmedia.stream`
+             *     event after (ADR-0011). `null` for legacy streams.
              */
             state_event_id?: string | null;
             /**
@@ -1135,6 +2050,51 @@ export interface components {
              *     paywall before connecting.
              */
             min_tier_level?: number | null;
+            /**
+             * Format: int64
+             * @description Anonymous share-link Lightning price in sats (V059). `null` = no
+             *     anonymous paywall; `n` = a share-link viewer must settle an
+             *     n-sat invoice before `public-join` admits them. Member viewers
+             *     are unaffected. Clients show the paywall sheet from this.
+             */
+            paywall_price_sats?: number | null;
+            /**
+             * @description Whether viewers may tip this stream with Lightning (V079). `false` =
+             *     the host turned it off at go-live: clients hide the Lightning
+             *     option. Absent from older servers, which means `true`.
+             */
+            allow_lightning_tips?: boolean;
+            /**
+             * Format: uuid
+             * @description Discovery category. `null` = none.
+             */
+            category_id?: string | null;
+            /** @description Discovery tags. Empty = none. */
+            tags?: string[];
+            /** @description Spoken language code. `null` = none. */
+            language?: string | null;
+        };
+        /**
+         * @description Body of `PATCH /streams/{stream_id}`. Every field is optional: an absent
+         *     field keeps the current value. `category_id: null` and `language: null`
+         *     clear them, `tags: []` clears the tags. The title cannot be cleared.
+         */
+        UpdateStreamInfoRequest: {
+            /** @description New title. Trimmed; 1 to 140 characters after trimming. */
+            title?: string;
+            /**
+             * Format: uuid
+             * @description Discovery category. `null` clears it.
+             */
+            category_id?: string | null;
+            /** @description Discovery tags. `[]` clears them. */
+            tags?: string[];
+            /** @description Spoken language code. `null` clears it. */
+            language?: string | null;
+            /** @description `"general"` or `"mature"`. */
+            content_rating?: string | null;
+            /** @description `false` unlists the stream, `true` lists it again. */
+            discoverable?: boolean | null;
         };
         JoinStreamResponse: {
             /**
@@ -1242,6 +2202,42 @@ export interface components {
              */
             min_tier_level?: number | null;
             /**
+             * Format: int64
+             * @description Anonymous share-link Lightning price in sats (V059). `null` = no
+             *     anonymous paywall; `n` = a share-link viewer must settle an
+             *     n-sat invoice before the playable URLs are served (until then
+             *     `public-view` withholds them). Member viewers are unaffected.
+             */
+            paywall_price_sats?: number | null;
+            /**
+             * @description H264/AAC faststart MP4 sibling for native players. Present only
+             *     when `mp4_status` is `ready` (same gating rule: never a URL
+             *     that 404s).
+             */
+            mp4_url?: string | null;
+            /**
+             * @description Caption tracks by language code (`{ "en": ".../rec.en.vtt" }`),
+             *     served by nginx as `text/vtt` (V057). Only ready tracks with a
+             *     storage key are listed — never a URL that 404s.
+             */
+            caption_urls?: {
+                [key: string]: string;
+            };
+            /**
+             * @description Per-language recording summaries (`{ "en": "..." }`), from
+             *     `summary_text` on the V057 rows. Empty until the post-finalise
+             *     summary step writes them.
+             */
+            summaries?: {
+                [key: string]: string;
+            };
+            /**
+             * @description Source-language summary convenience: the `"en"` entry of
+             *     `summaries` when present, else the first language
+             *     alphabetically. Clients rendering one summary read this.
+             */
+            summary?: string | null;
+            /**
              * @description Ad policy for VoD playback (pre-roll, mid-rolls, post-roll).
              *     Absent/`null` when advertising is disabled or the viewer has the
              *     ad-free perk.
@@ -1333,8 +2329,13 @@ export interface components {
             events: components["schemas"]["MatrixEvent"][];
         };
         CreatorOnboardRequest: {
-            /** @description Creator display name shown to viewers. */
-            display_name: string;
+            /** @description Creator display name shown to viewers. Optional: when omitted, an existing profile keeps its stored name and a new one gets the creator's Matrix user id. */
+            display_name?: string;
+            /**
+             * @description Connect a NEW Stripe account in place of the current one. The new account is pending and becomes current when Stripe enables its charges; the current account keeps taking payments meanwhile.
+             * @default false
+             */
+            reconnect: boolean;
         };
         CreatorOnboardResponse: {
             /**
@@ -1348,6 +2349,24 @@ export interface components {
              */
             onboarding_url: string;
         };
+        /** @description The creator's Stripe connection. Present on `GET /creator/profile` once the creator has started onboarding. */
+        CreatorStripeStatus: {
+            /** @description An account is stored and has not been deauthorized. */
+            connected: boolean;
+            /**
+             * @description The account's mode while connected, else `null`.
+             * @enum {string|null}
+             */
+            mode: "direct" | "destination" | null;
+            /** @description Stripe has enabled charges on the current account. */
+            charges_enabled: boolean;
+            /** @description Stripe Tax is ready on a direct creator's account (subscriptions collect tax; tips never do). `false` for destination accounts and when Stripe's tax settings could not be read in time. */
+            tax_collection_active: boolean;
+            /** @description A replacement account is being connected. */
+            reconnect_pending: boolean;
+            /** @description The creator revoked MatrixMedia's access at Stripe. */
+            disconnected: boolean;
+        };
         CreatorProfile: {
             /** Format: uuid */
             id: string;
@@ -1355,9 +2374,15 @@ export interface components {
             display_name: string;
             /** @description Whether Stripe Connect onboarding is finished (charges_enabled). */
             onboarding_complete: boolean;
+            stripe?: components["schemas"]["CreatorStripeStatus"];
+            /**
+             * @description The mode (`MM_STRIPE_CONNECT_MODE`) a creator who connects Stripe now would get. Returned by `GET /creator/profile` only.
+             * @enum {string}
+             */
+            server_mode?: "direct" | "destination";
             /**
              * Format: double
-             * @description Platform fee percentage (0.0 = self-hosted, 0.10 = 10% managed).
+             * @description Optional platform fee as a fraction (0.10 = 10%). Defaults to 0: creators keep everything unless the operator sets a fee.
              */
             platform_fee_pct: number;
             /** Format: date-time */
@@ -1385,13 +2410,15 @@ export interface components {
         /**
          * @description Lightning invoice metadata returned for
          *     `payment_provider == "lightning"`. Sufficient for the client to render
-         *     a QR + poll payment status. Mirrors mm-api's `LightningInvoice` serde
+         *     a QR and pay from a wallet. The invoice is requested from the creator's
+         *     own wallet through their Lightning Address, and the server offers no
+         *     status endpoint for it. Mirrors mm-api's `LightningInvoice` serde
          *     struct (`crates/mm-api/src/monetization.rs`).
          */
         LightningInvoice: {
             /** @description BOLT11 invoice string (e.g. `lnbc500m1...`). */
             bolt11: string;
-            /** @description Payment hash (hex), used for status polling. */
+            /** @description Payment hash (hex) of the invoice. */
             payment_hash: string;
             /** @description QR code as `data:image/svg+xml;base64,...`. */
             qr_data_url?: string | null;
@@ -1451,7 +2478,7 @@ export interface components {
             currency: string;
             tier_level: number;
             perks?: string[];
-            /** Format: uri */
+            /** @description Chat badge image: an https URL, or an empty string when cleared. Apps show it only when its host is this server's host. Rows written before this rule may hold other values. */
             badge_url?: string | null;
             is_active: boolean;
         };
@@ -1462,7 +2489,7 @@ export interface components {
             price_cents: number;
             tier_level: number;
             perks?: string[];
-            /** Format: uri */
+            /** @description A URL starting with a lowercase `https://`, at most 2048 characters. Anything else is refused with 400 MM_INVALID_REQUEST. On this server's own host (any port) only an uploaded badge image is accepted: the path `/_mm/client/v1/media/badges/{name}` under `server.public_url`, with no query or fragment; any other URL there is refused with 400 MM_INVALID_REQUEST. Upload an image with POST /creator/tiers/{tier_id}/badge to get one on this server. */
             badge_url?: string;
         };
         CreateSubscriptionRequest: {
@@ -1487,6 +2514,16 @@ export interface components {
             tier: components["schemas"]["SubscriptionTier"];
             /** @enum {string} */
             status: "active" | "past_due" | "cancelled" | "expired";
+            /** Format: int64 */
+            price_cents?: number | null;
+            currency?: string | null;
+            /** @description Pending cancellation; access continues to current_period_end. Distinct from status cancelled. */
+            cancel_at_period_end?: boolean;
+            /**
+             * Format: uri
+             * @description Hosted invoice URL of the newest invoice (the receipt).
+             */
+            receipt_url?: string | null;
             /** Format: date-time */
             current_period_end: string;
             /** Format: date-time */
@@ -1560,6 +2597,49 @@ export interface components {
             active_streams: components["schemas"]["ActiveStreamEntry"][];
         };
         /**
+         * @description Body of `GET /credits`: the caller's own account, for an in-app banner.
+         *     While the credit rules are not in force for the caller (billing off,
+         *     the server only observing, no account, or an account that cannot be
+         *     read) only `enforced: false` is sent; every other field is absent,
+         *     never null. Mirrors mm-api's `CreditsResponse`
+         *     (crates/mm-api/src/client.rs).
+         */
+        CreditsResponse: {
+            /** @description Whether the credit rules are in force for the caller. */
+            enforced: boolean;
+            /**
+             * Format: int64
+             * @description The account's position in minor currency units: the ledger
+             *     balance, less usage not yet charged, less the account's share of
+             *     relay billing periods still open. Below zero is credit extended.
+             */
+            balance_minor?: number | null;
+            /** @description The account's currency, lower-case (for example `eur`). */
+            currency?: string | null;
+            /** @description Whether the caller may start a new stream now. */
+            can_go_live?: boolean | null;
+            /** @description `served`, `in_allowance` or `allowance_ended`. */
+            standing?: string | null;
+            /**
+             * Format: int32
+             * @description Whole minutes until zero for a positive balance, until the end of
+             *     the allowance at or below zero. Absent when nothing is burning,
+             *     when there is no limit, or when the allowance has already ended.
+             */
+            minutes_left?: number | null;
+            /** @description The newest notice delivered to the caller that is still open. */
+            notice?: null | components["schemas"]["CreditNotice"];
+        };
+        /** @description A credit notice the bot delivered to the caller. */
+        CreditNotice: {
+            /** @description The notice's kind, for example `below_zero` or `at_balance:500`. */
+            kind: string;
+            /** @description The text the bot sent. */
+            message: string;
+            /** @description RFC 3339 time the notice was delivered. */
+            sent_at: string;
+        };
+        /**
          * @description Short-lived coturn REST credentials from `GET /turn-credentials`.
          *     Endpoint is opt-in server-side (`MM_TURN_SHARED_SECRET`); returns
          *     404 when unset. Mirrors mm-api's `TurnCredentialsResponse`.
@@ -1567,8 +2647,8 @@ export interface components {
         TurnCredentialsResponse: {
             /**
              * @description TURN/STUN ICE-server URIs the credential is valid for. Empty when
-             *     the server has no `MM_TURN_URLS` configured -- the client then
-             *     keeps its own URL constant.
+             *     the server has no `MM_TURN_URLS` configured -- there is then no
+             *     TURN to use, and the client connects with STUN only.
              */
             urls: string[];
             /** @description coturn REST username: "<unix_expiry>[:<opaque_id>]". */
@@ -1638,6 +2718,209 @@ export interface components {
             stream_id: string;
             e2ee: components["schemas"]["E2eeStreamInfo"];
         };
+        /**
+         * @description A broadcast's captions setting. `inherit` follows the broadcaster's
+         *     default (`CaptionsDefault.default_opt_in`).
+         * @enum {string}
+         */
+        CaptionsOptIn: "inherit" | "on" | "off";
+        /**
+         * @description The creator's ingest-key state, masked. The full key and its hash
+         *     never appear here. Mirrors mm-api's ingest key view (V061).
+         */
+        IngestKeyView: {
+            has_key: boolean;
+            /** @example mm_live_0123abcd… */
+            masked_key?: string | null;
+            default_room_id?: string | null;
+            created_at?: string | null;
+            last_used_at?: string | null;
+            revoked: boolean;
+        };
+        /**
+         * @description The creator's overlay-token state, masked. The full token and its
+         *     hash never appear here. Mirrors mm-api's overlay token view (V074).
+         */
+        OverlayTokenView: {
+            has_token: boolean;
+            /** @example mm_overlay_0123abcd… */
+            masked_token?: string | null;
+            room_id?: string | null;
+            kinds?: string[];
+            settings?: Record<string, never>;
+            created_at?: string | null;
+            last_used_at?: string | null;
+            revoked: boolean;
+        };
+        OverlayTokenReveal: components["schemas"]["OverlayTokenView"] & {
+            /** @example mm_overlay_0123abcd... */
+            token?: string;
+            /** @example /overlay/mm_overlay_0123abcd... */
+            overlay_path?: string;
+        };
+        /**
+         * @description Internal ingest-key resolution (stream-key plan §3.4, the single
+         *     pinned contract). A successful resolve ensures a live broadcast
+         *     exists for the creator: `stream_id` is their live stream in the
+         *     default room or one created by this resolve, and `room_id` is its
+         *     Matrix room id. The switch registers source `stream-{stream_id}`.
+         */
+        IngestResolveResponse: {
+            creator_user_id: string;
+            stream_id: string;
+            room_id: string;
+            default_room_id?: string | null;
+            default_stream_min_tier: number;
+            default_recording_min_tier: number;
+            ads_enabled: boolean;
+        };
+        /**
+         * @description Create/rotate response: the IngestKeyView fields plus `key`, the
+         *     full plaintext key shown exactly once. It is stored hashed and
+         *     cannot be shown again; losing it means rotating.
+         */
+        IngestKeyReveal: {
+            /** @example mm_live_0123abcd... */
+            key?: string;
+            has_key?: boolean;
+            masked_key?: string | null;
+            default_room_id?: string | null;
+            created_at?: string | null;
+            last_used_at?: string | null;
+            revoked?: boolean;
+        };
+        /**
+         * @description A labelled scoped creator key (V080), masked. The full key and its
+         *     hash never appear here; the key is shown once, by create/rotate.
+         *     `state` is derived server-side: `revoked` when revoked, else
+         *     `expired` once `expires_at` has passed, else `active`. Revoked and
+         *     expired keys stay listed (there is no delete). Mirrors mm-api's
+         *     labelled key view.
+         */
+        CreatorKeyView: {
+            /** Format: uuid */
+            id: string;
+            /** @description Display name, 1–80 characters; need not be unique. */
+            label: string;
+            /** @example mm_live_0123abcd… */
+            masked_key: string;
+            /**
+             * @description In the canonical order of `PluginCapabilities.scopes`. Clients
+             *     must tolerate scopes they do not know (the set grows additively).
+             */
+            scopes: string[];
+            /** @description The room an `ingest.publish` key broadcasts into; null for other keys. */
+            default_room_id: string | null;
+            /** @description Always null for now (reserved for plugin installs; no client can set it). */
+            plugin_id: string | null;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            last_used_at: string | null;
+            /** Format: date-time */
+            expires_at: string | null;
+            revoked: boolean;
+            /** @enum {string} */
+            state: "active" | "revoked" | "expired";
+        };
+        CreatorKeyReveal: components["schemas"]["CreatorKeyView"] & {
+            /** @example mm_live_0123abcd... */
+            key: string;
+        };
+        /** @description Unknown fields (for example `plugin_id`) are refused with 400. */
+        CreateCreatorKeyRequest: {
+            /** @description 1–80 characters after trimming. */
+            label: string;
+            /**
+             * @description Non-empty, no duplicates, each one of `PluginCapabilities.scopes`.
+             *     `analytics.read` keys can be minted and listed but authenticate
+             *     nothing yet.
+             */
+            scopes: ("ingest.publish" | "analytics.read")[];
+            /**
+             * @description Required for `ingest.publish` keys: a Matrix room id the creator
+             *     has joined (400 MM_INVALID_REQUEST, or 401 MM_FORBIDDEN, as for
+             *     putIngestDefaultRoom). Must be absent or null for other keys.
+             */
+            default_room_id?: string | null;
+            /**
+             * Format: date-time
+             * @description RFC 3339, at least 60 seconds ahead; absent or null = no expiry.
+             */
+            expires_at?: string | null;
+        };
+        /**
+         * @description Machine-readable summary of the plugin contract this server offers
+         *     (`contracts/plugin/v1/`). Built from the constants the server
+         *     enforces.
+         */
+        PluginCapabilities: {
+            /** @example 1.0 */
+            contract_version: string;
+            /**
+             * @description Plugin classes usable today (`A` ingest, `C` Matrix bots).
+             * @example [
+             *       "A",
+             *       "C"
+             *     ]
+             */
+            classes: string[];
+            /**
+             * @description Scopes a labelled key may carry.
+             * @example [
+             *       "ingest.publish",
+             *       "analytics.read"
+             *     ]
+             */
+            scopes: string[];
+            /**
+             * @description Matrix event kinds the contract pack documents.
+             * @example [
+             *       "dev.matrixmedia.stream",
+             *       "dev.matrixmedia.donation",
+             *       "dev.matrixmedia.room_config"
+             *     ]
+             */
+            event_kinds: string[];
+            limits: {
+                /**
+                 * @description Most active labelled keys a creator may hold.
+                 * @example 25
+                 */
+                max_keys: number;
+            };
+        };
+        /**
+         * @description The broadcaster's default captions opt-in for their broadcasts
+         *     (`GET/PUT /_mm/client/v1/creator/me/captions`). A broadcast can
+         *     override it with `PUT /streams/{id}/captions`. English source tracks
+         *     only. Mirrors mm-api's `CaptionsDefault`.
+         */
+        CaptionsDefault: {
+            default_opt_in: boolean;
+            /**
+             * @description BCP-47 tags (e.g. `["de", "fr"]`) produced for every captioned
+             *     video. Empty keeps the spoken language only. On PUT either
+             *     field may be omitted; omitted fields keep their value.
+             */
+            default_target_langs: string[];
+        };
+        /**
+         * @description A broadcast's captions setting and what it resolves to
+         *     (`GET/PUT /_mm/client/v1/streams/{id}/captions`, host only).
+         *     `wants_captions` is necessary, not sufficient: the end path only
+         *     enqueues the caption job for local recordings of an opted-in
+         *     broadcast. Mirrors mm-api's `StreamCaptionsResponse`.
+         */
+        StreamCaptions: {
+            opt_in: components["schemas"]["CaptionsOptIn"];
+            default_opt_in: boolean;
+            wants_captions: boolean;
+        };
+        /** @description Body for `PUT /_mm/client/v1/streams/{id}/captions`. */
+        SetStreamCaptionsRequest: {
+            opt_in: components["schemas"]["CaptionsOptIn"];
+        };
     };
     responses: {
         /** @description The request body is malformed or missing required fields. */
@@ -1705,7 +2988,7 @@ export interface components {
             content: {
                 /**
                  * @example {
-                 *       "error": "MM_STREAM_NOT_FOUND",
+                 *       "error": "MM_NOT_FOUND",
                  *       "message": "The requested stream does not exist or has ended.",
                  *       "retry_after_ms": null
                  *     }
@@ -1843,7 +3126,7 @@ export interface components {
                 "application/json": components["schemas"]["ErrorResponse"];
             };
         };
-        /** @description The creator has not completed Stripe Connect onboarding. */
+        /** @description The creator cannot take this payment yet (HTTP 412): they have not completed Stripe Connect onboarding, or have no Lightning Address. */
         CreatorNotOnboarded: {
             headers: {
                 [name: string]: unknown;
@@ -1999,6 +3282,26 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
+            /**
+             * @description The account balance is below zero (`MM_BALANCE_TOO_LOW`): a new
+             *     stream cannot start until credits are added. Only while the
+             *     server's credit rules are in force.
+             */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "error": "MM_BALANCE_TOO_LOW",
+                     *       "message": "You cannot start a stream while your account balance is below zero. Add credits, then try again.",
+                     *       "retry_after_ms": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             403: components["responses"]["Forbidden"];
             409: components["responses"]["Conflict"];
             429: components["responses"]["RateLimited"];
@@ -2031,6 +3334,48 @@ export interface operations {
             404: components["responses"]["StreamNotFound"];
         };
     };
+    updateStreamInfo: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Unique stream identifier (server-assigned UUID). */
+                stream_id: components["parameters"]["stream_id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateStreamInfoRequest"];
+            };
+        };
+        responses: {
+            /** @description Updated stream. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StreamDetails"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            /**
+             * @description Missing or invalid token, or `MM_FORBIDDEN`: the caller is neither
+             *     the host nor a room manager.
+             */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            404: components["responses"]["StreamNotFound"];
+            429: components["responses"]["RateLimited"];
+        };
+    };
     joinStream: {
         parameters: {
             query?: never;
@@ -2056,6 +3401,32 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
+            /**
+             * @description The stream is gated and the caller is not entitled: `MM_CONTENT_GATED`
+             *     (no subscription to the creator) or `MM_TIER_TOO_LOW` (below the
+             *     stream's `min_tier_level`). Clients show the paywall.
+             */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description `MM_PERMISSION_DENIED` (the caller's tier lacks `can_join_live`) or
+             *     `MM_INSUFFICIENT_TIER` (below the content gate's level). Clients show
+             *     the paywall.
+             */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             404: components["responses"]["StreamNotFound"];
             409: components["responses"]["RoomFull"];
             410: components["responses"]["Gone"];
@@ -2255,7 +3626,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description List of active streams in the room. */
+            /** @description Streams in the room when the caller has joined it; otherwise only the caller's own. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -2265,6 +3636,713 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
+        };
+    };
+    getCaptionsDefault: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The broadcaster's captions default. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CaptionsDefault"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            501: components["responses"]["FeatureDisabled"];
+        };
+    };
+    putCaptionsDefault: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CaptionsDefault"];
+            };
+        };
+        responses: {
+            /** @description The default as stored. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CaptionsDefault"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            501: components["responses"]["FeatureDisabled"];
+        };
+    };
+    getIngestKey: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The ingest-key state (masked). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IngestKeyView"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    createIngestKey: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    default_room_id?: string | null;
+                };
+            };
+        };
+        responses: {
+            /** @description The new key, shown once. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IngestKeyReveal"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    rotateIngestKey: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The new key, shown once. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IngestKeyReveal"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    revokeIngestKey: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Revoked. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        revoked?: boolean;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    putIngestDefaultRoom: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    default_room_id?: string | null;
+                };
+            };
+        };
+        responses: {
+            /** @description The ingest-key state (masked). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IngestKeyView"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listCreatorKeys: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The creator's labelled keys. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        keys: components["schemas"]["CreatorKeyView"][];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    createCreatorKey: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateCreatorKeyRequest"];
+            };
+        };
+        responses: {
+            /** @description The new key, shown once. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreatorKeyReveal"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    rotateCreatorKey: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description The new key, shown once. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreatorKeyReveal"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    revokeCreatorKey: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description Revoked. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        revoked: boolean;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getPluginCapabilities: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The contract summary. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PluginCapabilities"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    getRoomBadges: {
+        parameters: {
+            query: {
+                /** @description Comma-separated Matrix user ids. */
+                user_ids: string;
+            };
+            header?: never;
+            path: {
+                room_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One entry per requested user, sorted by user id with duplicates and blank entries removed (not in request order). Key entries by user_id. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        room_id?: string;
+                        badges?: {
+                            user_id?: string;
+                            roles?: ("creator" | "moderator")[];
+                            tier_name?: string | null;
+                            tier_level?: number | null;
+                            badge_url?: string | null;
+                        }[];
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    getBadgePrefs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current preference. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        hide_tier_badge?: boolean;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    putBadgePrefs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    hide_tier_badge: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description Saved preference. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        hide_tier_badge?: boolean;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    getOverlayToken: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The overlay-token state (masked). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OverlayTokenView"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    createOverlayToken: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    room_id?: string | null;
+                };
+            };
+        };
+        responses: {
+            /** @description The new token, shown once. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OverlayTokenReveal"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    rotateOverlayToken: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The new token, shown once. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OverlayTokenReveal"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    revokeOverlayToken: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Revoked. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        revoked?: boolean;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    putOverlayTokenConfig: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    kinds?: string[] | null;
+                    settings?: Record<string, never> | null;
+                    room_id?: string | null;
+                };
+            };
+        };
+        responses: {
+            /** @description The overlay-token state (masked). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OverlayTokenView"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    sendOverlayTestAlert: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Queued. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        queued?: boolean;
+                        event_id?: number;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    overlayEventStream: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                token: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Event stream. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": string;
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    resolveIngestKey: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @example mm_live_0123abcd... */
+                    key: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Resolved creator, defaults, and the ensured live broadcast. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IngestResolveResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    endIngestStream: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    stream_id: string;
+                };
+            };
+        };
+        responses: {
+            /** @description `{ended:true}` on the active→ended transition, `{ended:false}` when already ended. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ended?: boolean;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getStreamCaptions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stream id. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The broadcast's captions setting. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StreamCaptions"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            501: components["responses"]["FeatureDisabled"];
+        };
+    };
+    putStreamCaptions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Stream id. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetStreamCaptionsRequest"];
+            };
+        };
+        responses: {
+            /** @description The setting as stored. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StreamCaptions"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            410: components["responses"]["Gone"];
+            501: components["responses"]["FeatureDisabled"];
+        };
+    };
+    rerunRecordingCaptions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Recording id. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The source caption row is pending again. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OkResponse"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            501: components["responses"]["FeatureDisabled"];
         };
     };
     healthCheck: {
@@ -2336,6 +4414,31 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
+        };
+    };
+    adminGetStream: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Unique stream identifier (server-assigned UUID). */
+                stream_id: components["parameters"]["stream_id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The stream. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StreamDetails"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["StreamNotFound"];
         };
     };
     adminForceStopStream: {
@@ -2695,7 +4798,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Onboarding URL created (or profile already complete). */
+            /** @description Onboarding URL created (a fresh link for an existing account, or a link for a new one). */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -2707,6 +4810,31 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             429: components["responses"]["RateLimited"];
             501: components["responses"]["MonetizationDisabled"];
+        };
+    };
+    getLegalLinks: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Terms links. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** Format: uri */
+                        creator_terms_url: string | null;
+                        /** Format: uri */
+                        subscriber_terms_url: string | null;
+                    };
+                };
+            };
         };
     };
     getCreatorProfile: {
@@ -2756,7 +4884,11 @@ export interface operations {
                     "application/json": components["schemas"]["CreateDonationResponse"];
                 };
             };
-            /** @description Invalid amount or stream not active. */
+            /**
+             * @description Invalid amount, stream not active, or an unusable `payment_provider`
+             *     (`MM_INVALID_PAYMENT_PROVIDER`), which includes `lightning` when the
+             *     host turned Lightning tips off for this stream.
+             */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -2773,8 +4905,43 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
-            403: components["responses"]["CreatorNotOnboarded"];
+            /** @description Legacy entry, kept because the committed contract baseline promises it. The server answers 412 (`MM_CREATOR_NOT_ONBOARDED`) in this case. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "error": "MM_CREATOR_NOT_ONBOARDED",
+                     *       "message": "The creator has not completed payment onboarding.",
+                     *       "retry_after_ms": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             404: components["responses"]["StreamNotFound"];
+            /**
+             * @description The creator cannot take this kind of payment yet: they have not
+             *     completed Stripe onboarding, or (for `payment_provider: "lightning"`)
+             *     they have not added a Lightning Address.
+             */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "error": "MM_CREATOR_NOT_ONBOARDED",
+                     *       "message": "This creator can't receive Lightning payments yet: they haven't added a Lightning Address.",
+                     *       "retry_after_ms": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             429: components["responses"]["RateLimited"];
             501: components["responses"]["MonetizationDisabled"];
         };
@@ -2833,7 +5000,23 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
-            403: components["responses"]["CreatorNotOnboarded"];
+            /** @description Legacy entry, kept because the committed contract baseline promises it. The server answers 412 (`MM_CREATOR_NOT_ONBOARDED`) in this case. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "error": "MM_CREATOR_NOT_ONBOARDED",
+                     *       "message": "The creator has not completed payment onboarding.",
+                     *       "retry_after_ms": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            412: components["responses"]["CreatorNotOnboarded"];
             501: components["responses"]["MonetizationDisabled"];
         };
     };
@@ -2852,7 +5035,7 @@ export interface operations {
                     name?: string;
                     description?: string;
                     perks?: string[];
-                    /** Format: uri */
+                    /** @description A URL starting with a lowercase `https://`, at most 2048 characters. Empty string clears the badge; omit to leave it unchanged. Anything else is refused with 400 MM_INVALID_REQUEST. On this server's own host (any port) only an uploaded badge image is accepted: the path `/_mm/client/v1/media/badges/{name}` under `server.public_url`, with no query or fragment; any other URL there is refused with 400 MM_INVALID_REQUEST. Upload an image with POST /creator/tiers/{tier_id}/badge to get one on this server. */
                     badge_url?: string;
                 };
             };
@@ -2867,6 +5050,7 @@ export interface operations {
                     "application/json": components["schemas"]["SubscriptionTier"];
                 };
             };
+            400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["NotFound"];
         };
@@ -2892,6 +5076,69 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    uploadTierBadgeImage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tier_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": {
+                    /** Format: binary */
+                    file: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Stored; the tier's badge_url is updated. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        badge_url: string;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+            429: components["responses"]["RateLimited"];
+            501: components["responses"]["MonetizationDisabled"];
+        };
+    };
+    getBadgeImage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description 64 lowercase hex characters plus .png, .jpg, .webp or .gif */
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The image. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/png": string;
+                    "image/jpeg": string;
+                    "image/webp": string;
+                    "image/gif": string;
+                };
+            };
             404: components["responses"]["NotFound"];
         };
     };
@@ -2966,7 +5213,11 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
-            /** @description Already subscribed to this creator. */
+            /**
+             * @description `MM_ALREADY_SUBSCRIBED`: the viewer already has a live (`active` or
+             *     `past_due`) subscription to this creator in this room scope, or an
+             *     `incomplete` one whose checkout was just paid.
+             */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -2999,6 +5250,111 @@ export interface operations {
                     "application/json": components["schemas"]["SubscriptionDetails"];
                 };
             };
+            /** @description Cancellation recorded; access continues to `current_period_end`. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /**
+             * @description Already ended (`MM_INVALID_AMOUNT`, "Subscription already cancelled"),
+             *     or the subscription changed while cancelling (`MM_INVALID_REQUEST`,
+             *     try again).
+             */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "error": "MM_INVALID_AMOUNT",
+                     *       "message": "Subscription already cancelled",
+                     *       "retry_after_ms": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description `MM_PAYMENT_FAILED`: Stripe failed; nothing was changed. */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            404: components["responses"]["NotFound"];
+        };
+    };
+    resumeSubscription: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                subscription_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Resumed, or a fresh checkout to complete. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** Format: uuid */
+                        subscription_id?: string;
+                        checkout_url?: string | null;
+                        resumed?: boolean;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    changeSubscriptionTier: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                subscription_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Format: uuid */
+                    tier_id: string;
+                };
+            };
+        };
+        responses: {
+            /** @description The subscription on its new tier. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** Format: uuid */
+                        subscription_id?: string;
+                        /** Format: uuid */
+                        tier_id?: string;
+                        tier_name?: string;
+                        tier_level?: number;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["NotFound"];
         };
@@ -3066,6 +5422,61 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description Temporary failure, empty body; Stripe redelivers the event. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    stripeConnectWebhook: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Stripe webhook signature header. */
+                "Stripe-Signature": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description Webhook processed (or duplicate skipped, or ignored). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid signature or malformed payload. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "error": "MM_WEBHOOK_INVALID",
+                     *       "message": "Invalid Stripe webhook signature.",
+                     *       "retry_after_ms": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Temporary failure, empty body; Stripe redelivers the event. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     listActiveMine: {
@@ -3077,7 +5488,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Currently-active streams. */
+            /** @description Active streams in rooms the caller has joined, plus the streams the caller hosts. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -3089,9 +5500,37 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
         };
     };
-    getTurnCredentials: {
+    getCredits: {
         parameters: {
             query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The caller's own credit standing; only `enforced` is present while the credit rules are not in force. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreditsResponse"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    getTurnCredentials: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Stream (or call) id the credential is for. With per-call
+                 *     credentials (`MM_TURN_DYNAMIC_USERDB`) the server revokes it when
+                 *     that stream ends; omitted, it lapses at its expiry.
+                 */
+                stream_id?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;

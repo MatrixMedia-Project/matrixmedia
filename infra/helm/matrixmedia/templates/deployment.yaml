@@ -94,6 +94,8 @@ spec:
               value: {{ .Values.config.monetization.donationsEnabled | quote }}
             - name: MM_MONETIZATION_PLATFORM_FEE_PCT
               value: {{ .Values.config.monetization.platformFeePct | quote }}
+            - name: MM_STRIPE_CONNECT_MODE
+              value: {{ .Values.config.monetization.stripeConnectMode | default "direct" | quote }}
             - name: MM_STRIPE_SECRET_KEY
               valueFrom:
                 secretKeyRef:
@@ -109,6 +111,11 @@ spec:
                 secretKeyRef:
                   name: {{ include "matrixmedia.fullname" . }}
                   key: MM_STRIPE_WEBHOOK_SECRET
+            - name: MM_STRIPE_CONNECT_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "matrixmedia.fullname" . }}
+                  key: MM_STRIPE_CONNECT_WEBHOOK_SECRET
             - name: MM_POSTGRES_URL
               valueFrom:
                 secretKeyRef:

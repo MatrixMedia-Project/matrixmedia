@@ -16,8 +16,15 @@
 //! reading the migration file and asserting agreement.
 
 pub mod billing;
+pub mod credit;
+pub mod funding;
 pub mod ladder;
+pub mod media_path;
 pub mod planner;
+pub mod transcode;
+
+#[cfg(test)]
+mod funding_scenarios;
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -190,6 +197,10 @@ pub enum NodeState {
     Healthy,
     /// Serving its existing viewers, accepting no new ones.
     Draining,
+    /// Teardown has deleted its desired row and ordered the destroy, which is not
+    /// confirmed yet: in flight, failed, or interrupted by the process dying.
+    /// Still probably billing, never desired again, and retried by the deadline
+    /// sweeper.
     Destroying,
     /// Confirmed gone at the provider. Kept as a row so billing can be closed.
     Gone,
@@ -262,6 +273,8 @@ pub struct FleetNode {
     /// one — which is why `headroom` saturates instead of trusting the number.
     pub viewer_capacity: u32,
     pub viewers_current: u32,
+    /// Who pays for this node, for its whole life (funding design §3.4).
+    pub funding: funding::Funding,
 }
 
 impl FleetNode {
@@ -300,6 +313,7 @@ impl FleetNode {
             state: NodeState::Healthy,
             viewer_capacity,
             viewers_current,
+            funding: funding::Funding::Wallet,
         }
     }
 }

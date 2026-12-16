@@ -1,16 +1,16 @@
-//! The demotion ladder's hold on recording, against a real database (§17.4).
+//! Recording and the low-balance ladder, against a real database (§17.4).
 //!
-//! Two things, both money: that the ladder's "stop recording" actually stops a LiveKit
+//! Two things: that finalising a stream's recordings actually stops a LiveKit
 //! recording (the first extraction marked the row `ready` and left the egress running
-//! and uploading), and that `start_recording`'s gate refuses a new one while a
-//! broadcast is demoted — and only then.
+//! and uploading), and that `start_recording`'s gate refuses nothing for balance
+//! reasons — no rung at which the programme continues stops or refuses a recording.
 //!
 //! Factored over narrow contexts rather than `AppState`, like
 //! `stream_lifecycle_test.rs`, because `AppState` has 30+ fields.
 
 use std::sync::{Mutex as StdMutex, OnceLock};
 
-use mm_api::ladder_actuator::{recording_refusal, RECORDING_REFUSED};
+use mm_api::ladder_actuator::recording_refusal;
 use mm_api::stream_lifecycle::finalise_open_recordings_with;
 use mm_sfu::{
     CreateRoomRequest, ParticipantInfo, ParticipantPermissions, RoomStats, SfuAdapter, SfuError,
@@ -144,9 +144,9 @@ macro_rules! pg_test {
 
 // ── The stop ─────────────────────────────────────────────────────────────────
 
-// REGRESSION. The ladder's stop marked a LiveKit recording `ready` and left its egress
-// recording and uploading — the storage charge ReduceQuality exists to stop.
-pg_test!(the_ladders_stop_stops_a_livekit_recording_at_the_sfu, pool, {
+// REGRESSION. Finalising marked a LiveKit recording `ready` and left its egress
+// recording and uploading.
+pg_test!(finalising_stops_a_livekit_recording_at_the_sfu, pool, {
     let s = fresh("lk");
     let rec = format!("{s}-rec");
     recording(&pool, &s, &rec, Some("EG_livekit_1"), "recording").await;
@@ -213,30 +213,24 @@ pg_test!(a_finished_recording_is_not_stopped_again, pool, {
 
 // ── The gate ─────────────────────────────────────────────────────────────────
 
-// THE GATE. Without it a recording the ladder stopped came back with one tap.
-pg_test!(recording_is_refused_while_the_stop_is_in_force, pool, {
-    let s = fresh("gate");
-    rung(&pool, &s, "reduce_quality", "reduce_quality").await;
-    assert_eq!(recording_refusal(Some(&pool), &s).await.as_deref(), Some(RECORDING_REFUSED));
-
-    let deeper = fresh("gate-drain");
-    rung(&pool, &deeper, "drain_to_origin", "drain_to_origin").await;
-    assert!(recording_refusal(Some(&pool), &deeper).await.is_some(), "and on every harsher rung");
+// A recording is never refused for balance reasons: not on any rung the programme
+// continues at, including rows written under the earlier rule, which stopped recording
+// at reduce_quality.
+pg_test!(no_live_rung_refuses_a_recording, pool, {
+    for step in ["stop_provisioning", "reduce_quality", "drain_to_origin"] {
+        let s = fresh("gate");
+        rung(&pool, &s, step, step).await;
+        assert_eq!(recording_refusal(Some(&pool), &s).await, None, "{step} refused a recording");
+    }
 });
 
-// It reads what is APPLIED, not what was decided — which is what makes observe mode,
-// where nothing is ever applied, refuse nothing.
 pg_test!(a_decided_but_unapplied_rung_does_not_refuse, pool, {
     let s = fresh("observe");
-    rung(&pool, &s, "reduce_quality", "healthy").await;
+    rung(&pool, &s, "drain_to_origin", "healthy").await;
     assert_eq!(recording_refusal(Some(&pool), &s).await, None);
 });
 
-pg_test!(a_milder_rung_or_no_rung_does_not_refuse, pool, {
-    let s = fresh("mild");
-    rung(&pool, &s, "stop_provisioning", "stop_provisioning").await;
-    assert_eq!(recording_refusal(Some(&pool), &s).await, None, "stop_provisioning allows recording");
-
+pg_test!(no_rung_does_not_refuse, pool, {
     assert_eq!(recording_refusal(Some(&pool), &fresh("none")).await, None, "never evaluated");
 });
 

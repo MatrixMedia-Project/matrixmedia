@@ -1,56 +1,159 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:html' as html;
+import 'dart:js_interop';
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
+import 'live_captions.dart';
+import 'publish_log.dart';
+import 'publish_watchdog.dart';
+import 'turn_config.dart';
+
+/// `dart:html` exposes no `addTransceiver` binding, so just that method is
+/// declared via `dart:js_interop`. The `dart:html` peer connection object is
+/// the underlying JS RTCPeerConnection, so this cast is sound on web.
+extension type _JsRtcPeerConnection._(JSObject _) implements JSObject {
+  external JSAny? addTransceiver(JSString kind, _RtcTransceiverInit init);
+}
+
+extension type _RtcTransceiverInit._(JSObject _) implements JSObject {
+  external factory _RtcTransceiverInit({JSString direction});
+}
 
 /// Web implementation of platform-specific WebRTC operations.
 ///
 /// Uses `dart:html` RtcPeerConnection and MediaStream for direct WebRTC
 /// connections to mm-switch. Only compiled on web targets.
 class PlatformWebRTC {
+  /// Wait until ICE gathering completes (or [timeout] elapses) before the
+  /// offer is read. A fixed short delay is not enough: STUN/TURN lookups
+  /// routinely take longer than a few hundred milliseconds, and an offer
+  /// sent without srflx/relay candidates leaves the switch with only the
+  /// browser's (unreachable) host candidates — publish and view both fail
+  /// silently with zero RTP flowing.
+  ///
+  /// `dart:html` exposes no gathering-state-change stream, so completion is
+  /// detected two ways: the null candidate at the end of [onIceCandidate],
+  /// plus polling [iceGatheringState] in case gathering already finished.
+  static Future<void> waitIceGatheringComplete(
+    html.RtcPeerConnection pc, {
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
+    if (pc.iceGatheringState == 'complete') return;
+    final completer = Completer<void>();
+    late StreamSubscription<html.RtcPeerConnectionIceEvent> sub;
+    Timer? timer;
+    Timer? poller;
+    void done() {
+      if (completer.isCompleted) return;
+      completer.complete();
+      timer?.cancel();
+      poller?.cancel();
+      sub.cancel();
+    }
+
+    sub = pc.onIceCandidate.listen((event) {
+      if (event.candidate == null) done();
+    });
+    poller = Timer.periodic(const Duration(milliseconds: 200), (_) {
+      if (pc.iceGatheringState == 'complete') done();
+    });
+    timer = Timer(timeout, done);
+    await completer.future;
+  }
+
   html.RtcPeerConnection? _switchPc;
   html.MediaStream? _switchMediaStream;
+
+  /// Video tracks received on the viewer PC, in arrival order. The switch
+  /// sends one track per codec (VP8 ads, H264 programme); a <video>
+  /// element renders only the first video track of its stream, so on a
+  /// codec change the exposed stream is rebuilt around the newest live
+  /// video track (see _handleCodecSwitch).
+  final List<html.MediaStreamTrack> _viewerVideoTracks = [];
   html.RtcPeerConnection? _publisherPc;
   html.MediaStream? _publisherMediaStream;
-
-  Timer? _viewerCountTimer;
-  bool _disposed = false;
+  Timer? _watchdogTimer;
+  bool _watchdogTickRunning = false;
+  final PublishWatchdog _watchdog = PublishWatchdog();
 
   /// Callback invoked when connection or track state changes.
   void Function()? onStateChanged;
+  bool _viewerConnecting = false;
   bool connected = false;
   bool cameraEnabled = false;
   bool micEnabled = false;
+
+  /// True when the publisher watchdog gave up after [PublishWatchdog.maxRestarts]
+  /// dead-uplink restarts. The host UI should surface this (check uplink/VPN)
+  /// instead of showing a silently black stream.
+  bool publisherFailed = false;
 
   bool get usesSwitch => _switchPc != null;
   html.MediaStream? get switchMediaStream => _switchMediaStream;
   html.MediaStream? get publisherStream => _publisherMediaStream;
 
-  static const _iceServers = [
-    {'urls': 'stun:stun.l.google.com:19302'},
-    {
-      'urls': 'turn:steegler.com:3478',
-      'username': 'mm',
-      'credential': 'mm_turn_secret_prod',
-    },
-  ];
+  final _captionController =
+      StreamController<List<LiveCaptionSegment>>.broadcast();
+
+  /// Live-caption batches pushed by mm-switch on the viewer's mm-control
+  /// data channel. Emits only for caption traffic the streamer opted into;
+  /// stays silent otherwise.
+  Stream<List<LiveCaptionSegment>> get captionBatches =>
+      _captionController.stream;
+
+  /// ICE servers for each new peer connection (viewer, publisher and every
+  /// watchdog re-publish). `MMStream` points this at the deployment's own
+  /// TURN credentials; on its own it is STUN only.
+  Future<List<Map<String, dynamic>>> Function() iceServers = () async =>
+      buildIceServers(null);
 
   /// Connect as a viewer via mm-switch (plain WebRTC).
+  ///
+  /// Media lines are added with explicit recvonly transceivers rather than
+  /// the legacy `offerToReceiveAudio/Video` flags: Safari ignores those
+  /// flags and produces an offer with zero m-lines, which the switch
+  /// rejects (`SetRemoteDescription called with no ice-ufrag`). This mirrors
+  /// the mobile implementation, which also uses explicit transceivers.
   Future<void> connectViaSwitch(
     String switchUrl,
     String sourceId, {
     String? viewerId,
     String? authToken,
   }) async {
+    if (connected || _viewerConnecting) return;
+    _viewerConnecting = true;
+    try {
+      await _connectViaSwitchImpl(
+        switchUrl,
+        sourceId,
+        viewerId: viewerId,
+        authToken: authToken,
+      );
+    } finally {
+      _viewerConnecting = false;
+    }
+  }
+
+  Future<void> _connectViaSwitchImpl(
+    String switchUrl,
+    String sourceId, {
+    String? viewerId,
+    String? authToken,
+  }) async {
+    // A re-connect (leave -> watch again, or a retry on the same
+    // MMStream) must not leak or reuse the previous peer connection:
+    // close it and drop its MediaStream before creating fresh ones.
+    _closeViewerPc();
     final id = (viewerId != null && viewerId.isNotEmpty)
         ? viewerId
         : 'v-${DateTime.now().millisecondsSinceEpoch}';
     debugPrint(
-        '[PlatformWebRTC] connecting to mm-switch: $switchUrl source=$sourceId viewer=$id');
+      '[PlatformWebRTC] connecting to mm-switch: $switchUrl source=$sourceId viewer=$id',
+    );
 
-    final pc = html.RtcPeerConnection({'iceServers': _iceServers});
+    final pc = html.RtcPeerConnection({'iceServers': await iceServers()});
     _switchPc = pc;
 
     // Single MediaStream accumulates all incoming tracks.
@@ -61,25 +164,78 @@ class PlatformWebRTC {
       final track = e.track;
       if (track == null) return;
       debugPrint(
-          '[PlatformWebRTC] onTrack: kind=${track.kind} (accumulating into shared stream)');
+        '[PlatformWebRTC] onTrack: kind=${track.kind} (accumulating into shared stream)',
+      );
+      if (track.kind == 'video') _viewerVideoTracks.add(track);
       ms.addTrack(track);
       onStateChanged?.call();
     });
     pc.onIceConnectionStateChange.listen((_) {
       debugPrint('[PlatformWebRTC] ICE: ${pc.iceConnectionState}');
-      connected = pc.iceConnectionState == 'connected' ||
+      connected =
+          pc.iceConnectionState == 'connected' ||
           pc.iceConnectionState == 'completed';
       onStateChanged?.call();
     });
 
-    final offer = await pc.createOffer({
-      'offerToReceiveAudio': true,
-      'offerToReceiveVideo': true,
+    // mm-control data channel: the viewer opens it, the switch pushes
+    // live-caption batches over it (`{"type":"caption",...}`). Mirrors iOS
+    // `MMSwitchViewer` and the flutter_webrtc mobile path below.
+    final control = pc.createDataChannel('mm-control');
+    control.onMessage.listen((event) {
+      final data = event.data;
+      if (data is! String) return;
+      // Codec handoff (ad <-> programme across VP8/H264): the switch
+      // announces the now-active codec; follow it or the element keeps
+      // rendering the ended ad track (frozen last frame).
+      try {
+        final msg = jsonDecode(data) as Map<String, dynamic>;
+        if (msg['type'] == 'codec') {
+          _handleCodecSwitch('${msg['video']}');
+          return;
+        }
+      } catch (_) {
+        // Not JSON: fall through to caption parsing.
+      }
+      final batch = parseCaptionBatch(data);
+      if (batch == null || batch.isEmpty) return;
+      if (!_captionController.isClosed) _captionController.add(batch);
     });
+
+    // (`dart:html` has no transceiver binding, so this goes through
+    // `dart:js_interop`; the object is the underlying JS RTCPeerConnection.)
+    final jsPc = JSObject.fromInteropObject(pc) as _JsRtcPeerConnection;
+    jsPc.addTransceiver(
+      'audio'.toJS,
+      _RtcTransceiverInit(direction: 'recvonly'.toJS),
+    );
+    // TWO video transceivers, one per codec the switch sends: it has a
+    // VP8 track (ads, app publishers) and an H264 track (OBS/WHIP), and
+    // SDP can only announce tracks bound to an offered transceiver.
+    // With a single video transceiver the second track is never
+    // announced and every client silently drops its RTP (proven live:
+    // audio decoded, zero video inbound-rtp in Chrome).
+    jsPc.addTransceiver(
+      'video'.toJS,
+      _RtcTransceiverInit(direction: 'recvonly'.toJS),
+    );
+    jsPc.addTransceiver(
+      'video'.toJS,
+      _RtcTransceiverInit(direction: 'recvonly'.toJS),
+    );
+    // (No codec preferences: pion binds its two tracks in order;
+    // the mm-control codec message drives track selection instead.)
+    final offer = await pc.createOffer({});
     await pc.setLocalDescription({'type': offer.type, 'sdp': offer.sdp});
-    await Future.delayed(const Duration(milliseconds: 500)); // ICE gathering
+    await waitIceGatheringComplete(pc);
 
     final localDesc = pc.localDescription;
+    debugPrint('[PlatformWebRTC] viewer offer SDP:\n${localDesc?.sdp}');
+    final mLines = RegExp(
+      r'^m=',
+      multiLine: true,
+    ).allMatches(localDesc?.sdp ?? '').length;
+    debugPrint('[PlatformWebRTC] viewer offer created, m-lines=$mLines');
     final viewerHeaders = <String, String>{'Content-Type': 'application/json'};
     if (authToken != null && authToken.isNotEmpty) {
       viewerHeaders['Authorization'] = 'Bearer $authToken';
@@ -94,41 +250,86 @@ class PlatformWebRTC {
       }),
     );
     if (resp.statusCode != 200) {
-      throw Exception('mm-switch: ${resp.statusCode}');
+      debugPrint(
+        '[PlatformWebRTC] offer rejected ${resp.statusCode}: ${resp.body}',
+      );
+      // Don't leave a half-negotiated PC behind for the next attempt.
+      _closeViewerPc();
+      throw Exception('mm-switch offer: ${resp.statusCode} ${resp.body}');
     }
 
     final result = jsonDecode(resp.body) as Map<String, dynamic>;
     final answer = result['answer'] as Map<String, dynamic>;
-    await pc.setRemoteDescription(
-        {'type': answer['type'], 'sdp': answer['sdp']});
+    final answerSdp = '${answer['sdp']}';
+    debugPrint(
+      '[PlatformWebRTC] answer m-lines: '
+      '${RegExp(r'^m=', multiLine: true).allMatches(answerSdp).length}',
+    );
+    await pc.setRemoteDescription({
+      'type': answer['type'],
+      'sdp': answer['sdp'],
+    });
     connected = true;
     debugPrint('[PlatformWebRTC] connected to mm-switch');
     onStateChanged?.call();
   }
 
   /// Host-side: capture camera+mic and publish directly to mm-switch.
-  Future<void> publishToSwitch(String switchUrl, String sourceId, {String? authToken}) async {
+  Future<void> publishToSwitch(
+    String switchUrl,
+    String sourceId, {
+    String? authToken,
+  }) async {
     debugPrint(
-        '[PlatformWebRTC] publishing to mm-switch: $switchUrl as $sourceId');
+      '[PlatformWebRTC] publishing to mm-switch: $switchUrl as $sourceId',
+    );
     final stream = await html.window.navigator.mediaDevices!.getUserMedia({
       'video': true,
       'audio': true,
     });
     _publisherMediaStream = stream;
+    publisherFailed = false;
 
-    final pc = html.RtcPeerConnection({'iceServers': _iceServers});
+    await _connectPublisherPc(switchUrl, sourceId, authToken: authToken);
+
+    cameraEnabled = stream.getVideoTracks().isNotEmpty;
+    micEnabled = stream.getAudioTracks().isNotEmpty;
+    connected = true;
+    debugPrint('[PlatformWebRTC] published to mm-switch as $sourceId');
+    _startPublisherWatchdog(switchUrl, sourceId, authToken);
+    onStateChanged?.call();
+  }
+
+  /// Creates a fresh publisher peer connection over the already-captured
+  /// [_publisherMediaStream] tracks and negotiates it with mm-switch as
+  /// `sourceId`. Reuses the captured tracks so no new permission prompt
+  /// appears on watchdog restarts and the preview element keeps its stream.
+  Future<void> _connectPublisherPc(
+    String switchUrl,
+    String sourceId, {
+    String? authToken,
+  }) async {
+    final stream = _publisherMediaStream;
+    if (stream == null) {
+      throw StateError('publish requested with no captured media stream');
+    }
+    final pc = html.RtcPeerConnection({'iceServers': await iceServers()});
     _publisherPc = pc;
 
     for (final t in stream.getTracks()) {
       pc.addTrack(t, stream);
     }
+    final capturedKinds = stream.getTracks().map((t) => '${t.kind}').toList();
     pc.onIceConnectionStateChange.listen((_) {
       debugPrint('[PlatformWebRTC] publisher ICE: ${pc.iceConnectionState}');
     });
 
     final offer = await pc.createOffer();
+    debugPrint(
+      '[PlatformWebRTC] publish ${describePublishCapture(trackKinds: capturedKinds, offerSdp: '${offer.sdp}')}',
+    );
     await pc.setLocalDescription({'type': offer.type, 'sdp': offer.sdp});
-    await Future.delayed(const Duration(milliseconds: 500)); // ICE gathering
+    await waitIceGatheringComplete(pc);
 
     final localDesc = pc.localDescription;
     final pubHeaders = <String, String>{'Content-Type': 'application/json'};
@@ -144,23 +345,97 @@ class PlatformWebRTC {
       }),
     );
     if (resp.statusCode != 200) {
-      throw Exception(
-          'mm-switch publish: ${resp.statusCode} ${resp.body}');
+      throw Exception('mm-switch publish: ${resp.statusCode} ${resp.body}');
     }
     final result = jsonDecode(resp.body) as Map<String, dynamic>;
     final answer = result['answer'] as Map<String, dynamic>;
-    await pc.setRemoteDescription(
-        {'type': answer['type'], 'sdp': answer['sdp']});
+    await pc.setRemoteDescription({
+      'type': answer['type'],
+      'sdp': answer['sdp'],
+    });
+  }
 
-    cameraEnabled = stream.getVideoTracks().isNotEmpty;
-    micEnabled = stream.getAudioTracks().isNotEmpty;
-    connected = true;
-    debugPrint('[PlatformWebRTC] published to mm-switch as $sourceId');
-    onStateChanged?.call();
+  /// Starts the dead-uplink watchdog: every 2.5s the publisher's
+  /// `outbound-rtp bytesSent` is sampled. ~10s of zero growth with ICE
+  /// "connected" means RTP is blackholed (UDP blocked) — the peer
+  /// connection is closed and re-published under the same stream id so
+  /// ICE restarts flow over the TURN/TCP fallback.
+  void _startPublisherWatchdog(
+    String switchUrl,
+    String sourceId,
+    String? authToken,
+  ) {
+    _cancelPublisherWatchdog();
+    _watchdog.reset();
+    _watchdogTimer = Timer.periodic(const Duration(milliseconds: 2500), (_) {
+      _watchdogTick(switchUrl, sourceId, authToken);
+    });
+  }
+
+  void _cancelPublisherWatchdog() {
+    _watchdogTimer?.cancel();
+    _watchdogTimer = null;
+  }
+
+  Future<void> _watchdogTick(
+    String switchUrl,
+    String sourceId,
+    String? authToken,
+  ) async {
+    final pc = _publisherPc;
+    if (pc == null || _watchdogTickRunning) return;
+    _watchdogTickRunning = true;
+    try {
+      final report = await pc.getStats();
+      final bytes = sumOutboundBytesSent(
+        report.values.whereType<Map>().toList(),
+      );
+      switch (_watchdog.sample(bytes)) {
+        case WatchdogAction.ok:
+          break;
+        case WatchdogAction.restart:
+          debugPrint(
+            '[PlatformWebRTC] publisher stalled '
+            '(outbound bytesSent=$bytes, no growth ~10s): re-publishing '
+            '$sourceId (attempt ${_watchdog.restarts}/${_watchdog.maxRestarts})',
+          );
+          _publisherPc?.close();
+          _publisherPc = null;
+          try {
+            await _connectPublisherPc(
+              switchUrl,
+              sourceId,
+              authToken: authToken,
+            );
+            connected = true;
+          } catch (e) {
+            debugPrint('[PlatformWebRTC] publisher restart failed: $e');
+          }
+          onStateChanged?.call();
+          break;
+        case WatchdogAction.failed:
+          _cancelPublisherWatchdog();
+          publisherFailed = true;
+          debugPrint(
+            '[PlatformWebRTC] publisher still stalled after '
+            '${_watchdog.maxRestarts} restarts (bytesSent=$bytes): giving '
+            'up — check uplink/VPN/firewall, then rejoin',
+          );
+          onStateChanged?.call();
+          break;
+      }
+    } catch (e) {
+      debugPrint('[PlatformWebRTC] publisher watchdog tick failed: $e');
+    } finally {
+      _watchdogTickRunning = false;
+    }
   }
 
   /// Host-side: stop the mm-switch publisher.
   void stopPublishing() {
+    _cancelPublisherWatchdog();
+    _watchdog.reset();
+    publisherFailed = false;
     _publisherMediaStream?.getTracks().forEach((t) => t.stop());
     _publisherPc?.close();
     _publisherPc = null;
@@ -188,57 +463,56 @@ class PlatformWebRTC {
     }
   }
 
-  /// Start polling mm-switch for viewer counts.
-  void startViewerCountPolling(
-    String baseUrl,
-    String sourceId,
-    void Function(int) onCount,
-  ) {
-    cancelViewerCountPolling();
-    Future<void> tick() async {
-      if (_disposed) return;
-      try {
-        final r = await http.get(Uri.parse('$baseUrl/api/viewers'));
-        if (r.statusCode != 200) return;
-        final body = jsonDecode(r.body) as Map<String, dynamic>;
-        final list = (body['viewers'] as List?) ?? const [];
-        int count = 0;
-        for (final v in list) {
-          if (v is Map) {
-            final src = v['current_source'] as String? ?? '';
-            if (src == sourceId || src.startsWith('ad-')) count++;
-          }
-        }
-        onCount(count);
-      } catch (_) {
-        /* ignore transient errors */
-      }
-    }
-
-    tick();
-    _viewerCountTimer =
-        Timer.periodic(const Duration(seconds: 3), (_) => tick());
+  /// Closes the viewer peer connection and drops its MediaStream so
+  /// the next connect (and its renderer) start from a clean slate.
+  void _closeViewerPc() {
+    _viewerVideoTracks.clear();
+    _switchPc?.close();
+    _switchPc = null;
+    _switchMediaStream?.getTracks().forEach((t) => t.stop());
+    _switchMediaStream = null;
+    connected = false;
   }
 
-  /// Cancel viewer count polling.
-  void cancelViewerCountPolling() {
-    _viewerCountTimer?.cancel();
-    _viewerCountTimer = null;
+  /// Rebuilds the exposed viewer stream around the newest live video
+  /// track after a codec change announced on mm-control. Audio tracks
+  /// carry over; older/ended video tracks are dropped so the element
+  /// cannot keep rendering a finished ad.
+  void _handleCodecSwitch(String codec) {
+    final pc = _switchPc;
+    if (pc == null) return;
+    final live = _viewerVideoTracks
+        .where((track) => track.readyState == 'live')
+        .toList();
+    if (live.isEmpty) return;
+    final active = live.last;
+    final rebuilt = html.MediaStream();
+    final old = _switchMediaStream;
+    if (old != null) {
+      for (final track in old.getAudioTracks()) {
+        rebuilt.addTrack(track);
+      }
+    }
+    rebuilt.addTrack(active);
+    _switchMediaStream = rebuilt;
+    debugPrint(
+      '[PlatformWebRTC] codec switch to $codec: rendering newest live video track',
+    );
+    onStateChanged?.call();
   }
 
   /// Disconnect and clean up all WebRTC resources.
   Future<void> disconnect({bool isHost = false}) async {
     // Publisher (host camera+mic)
+    _cancelPublisherWatchdog();
+    _watchdog.reset();
+    publisherFailed = false;
     _publisherMediaStream?.getTracks().forEach((t) => t.stop());
     _publisherPc?.close();
     _publisherPc = null;
     _publisherMediaStream = null;
     // Viewer
-    _switchPc?.close();
-    _switchPc = null;
-    _switchMediaStream = null;
-    // Polling
-    cancelViewerCountPolling();
+    _closeViewerPc();
     // State
     connected = false;
     cameraEnabled = false;
@@ -246,13 +520,16 @@ class PlatformWebRTC {
   }
 
   void dispose() {
-    _disposed = true;
-    cancelViewerCountPolling();
-    _switchPc?.close();
-    _switchPc = null;
+    _cancelPublisherWatchdog();
+    // Previously the viewer MediaStream and `connected` survived
+    // dispose(), so a renderer reading them after teardown could
+    // attach to the dead session's stream.
+    _closeViewerPc();
+    connected = false;
     _publisherMediaStream?.getTracks().forEach((t) => t.stop());
     _publisherPc?.close();
     _publisherPc = null;
     _publisherMediaStream = null;
+    _captionController.close();
   }
 }

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart';
+import 'event_namespaces.dart';
 import 'mm_types.dart';
 import 'mm_error.dart';
 import 'mm_api_client.dart';
@@ -17,8 +18,20 @@ class MMClient extends ChangeNotifier {
   final MMApiClient _api;
   String? _userId;
   MMStream? _activeStream;
+  Future<MMStream>? _joinInFlight;
+  String? _joinInFlightId;
 
-  MMClient({required String serverUrl}) : _api = MMApiClient(baseUrl: serverUrl);
+  MMClient({
+    required String serverUrl,
+    String? clientHeader,
+    Future<String?>? pendingClientHeader,
+    Duration clientHeaderWait = const Duration(seconds: 2),
+  }) : _api = MMApiClient(
+         baseUrl: serverUrl,
+         clientHeader: clientHeader,
+         pendingClientHeader: pendingClientHeader,
+         clientHeaderWait: clientHeaderWait,
+       );
 
   // -----------------------------------------------------------------------
   // State
@@ -28,6 +41,15 @@ class MMClient extends ChangeNotifier {
   String? get userId => _userId;
   MMStream? get activeStream => _activeStream;
   MMApiClient get api => _api;
+
+  /// The server's `event_namespaces` announcement from the latest token
+  /// exchange or refresh; null when it sent none. See [MMEventNamespaces]
+  /// for the read list and matcher built from it.
+  MMEventNamespaceAnnouncement? get eventNamespaces => _api.eventNamespaces;
+
+  /// The `X-MM-Client` header value sent on every mm-core request.
+  String? get clientHeader => _api.clientHeader;
+  set clientHeader(String? value) => _api.clientHeader = value;
 
   // -----------------------------------------------------------------------
   // Auth
@@ -77,15 +99,35 @@ class MMClient extends ChangeNotifier {
       title: config.title,
       e2ee: config.e2ee,
       minTier: config.minTier,
+      categoryId: config.categoryId,
+      tags: config.tags,
+      language: config.language,
+      discoverable: config.discoverable,
     );
 
     // Create MMStream
     final stream = MMStream(api: _api, info: info, isHost: true);
 
+    // Apply the go-live captions choice before publishing: a PUT failure
+    // aborts before anything is on air, so there is never a live stream
+    // whose consent state is unknown. Servers without the captions backend
+    // answer 501: go live anyway, without captions.
+    if (config.captionsOptIn != null) {
+      try {
+        await _api.setStreamCaptions(info.streamId, config.captionsOptIn!);
+      } on MMException catch (e) {
+        if (e.httpStatus != 501) rethrow;
+      }
+    }
+
     // Prefer mm-switch direct publish when available — gives mm-switch full
     // PLI control over the publisher (fast keyframes, fast viewer joins).
     if (info.useSwitchPublish) {
-      await stream.publishToSwitch(info.switchUrl!, info.switchSourceId!, authToken: info.switchPublisherToken);
+      await stream.publishToSwitch(
+        info.switchUrl!,
+        info.switchSourceId!,
+        authToken: info.switchPublisherToken,
+      );
     } else if (info.sfuUrl != null && info.sfuToken != null) {
       // Legacy fallback: publish via LiveKit
       await stream.connect(info.sfuUrl!, info.sfuToken!);
@@ -97,9 +139,24 @@ class MMClient extends ChangeNotifier {
   }
 
   /// Join an existing stream as viewer.
-  Future<MMStream> joinStream({required String roomId}) async {
+  Future<MMStream> joinStream({required String roomId}) {
     if (!isAuthenticated) throw MMException.notAuthenticated();
+    if (_joinInFlight != null && _joinInFlightId == 'room:$roomId') {
+      return _joinInFlight!;
+    }
+    final future = _joinStreamImpl(roomId: roomId);
+    _joinInFlight = future;
+    _joinInFlightId = 'room:$roomId';
+    future.whenComplete(() {
+      if (identical(_joinInFlight, future)) {
+        _joinInFlight = null;
+        _joinInFlightId = null;
+      }
+    }).ignore();
+    return future;
+  }
 
+  Future<MMStream> _joinStreamImpl({required String roomId}) async {
     // Find active stream in room
     final streams = await _api.listRoomStreams(roomId);
     final active = streams.where((s) => s.isActive).firstOrNull;
@@ -131,9 +188,43 @@ class MMClient extends ChangeNotifier {
 
   /// Join a specific stream by ID.
   /// Uses mm-switch (direct Pion WebRTC with keyframe caching) when available.
-  Future<MMStream> joinStreamById(String streamId) async {
+  Future<MMStream> joinStreamById(String streamId) {
     if (!isAuthenticated) throw MMException.notAuthenticated();
+    // One Watch = one viewer registration: a concurrent second join for
+    // the same stream (double tap / two widgets firing) must share the
+    // in-flight join, not register a second viewer that displaces the
+    // first server-side and re-triggers a pre-roll decision.
+    final active = _activeStream;
+    if (active != null &&
+        active.streamId == streamId &&
+        active.connected &&
+        !active.isDisposed) {
+      return Future.value(active);
+    }
+    if (active != null && active.streamId == streamId) {
+      // Same stream, but the previous viewing session is dead (overlay
+      // disposed without leave, PC closed): drop it and join fresh
+      // instead of handing back a black, never-reconnecting stream —
+      // the bug that used to need a hard reload to recover from.
+      active.dispose();
+      _activeStream = null;
+    }
+    if (_joinInFlight != null && _joinInFlightId == streamId) {
+      return _joinInFlight!;
+    }
+    final future = _joinStreamByIdImpl(streamId);
+    _joinInFlight = future;
+    _joinInFlightId = streamId;
+    future.whenComplete(() {
+      if (identical(_joinInFlight, future)) {
+        _joinInFlight = null;
+        _joinInFlightId = null;
+      }
+    }).ignore();
+    return future;
+  }
 
+  Future<MMStream> _joinStreamByIdImpl(String streamId) async {
     final joinResult = await _api.joinStream(streamId);
     final info = await _api.getStream(streamId);
 
@@ -174,6 +265,13 @@ class MMClient extends ChangeNotifier {
   /// List active streams in a Matrix room.
   Future<List<MMStreamInfo>> listRoomStreams(String roomId) =>
       _api.listRoomStreams(roomId);
+
+  /// Edit a stream's title, category, tags and language. Only the fields set
+  /// on [changes] are sent.
+  Future<MMStreamInfo> updateStreamInfo(
+    String streamId,
+    MMStreamInfoChanges changes,
+  ) => _api.updateStreamInfo(streamId, changes);
 
   /// List recordings in a Matrix room.
   Future<List<MMRecording>> listRoomRecordings(String roomId) =>

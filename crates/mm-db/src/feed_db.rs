@@ -18,6 +18,7 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::Serialize;
 use sqlx::{PgPool, Row};
+use uuid::Uuid;
 
 /// Keyset cursor used to paginate `GET /_mm/client/v1/feed`.
 ///
@@ -188,6 +189,55 @@ pub async fn insert_feed_items_batch(
         inserted += res.rows_affected();
     }
     Ok(inserted)
+}
+
+/// Carry a stream's edited title and category into its followers' feed items.
+///
+/// Go-live writes its notice once into the stream's room and once into each follower's
+/// follow room, and the feed indexer stores each as a `broadcast.started` row per member:
+/// an edit has to reach those rows, or the feed keeps the title the stream started with.
+/// Rows are found by room (the stream's room or one of the host's follow rooms, so a
+/// directory room's notice is left alone) and by the stream id inside the payload.
+///
+/// `title` and `body` (the line under the title, formatted by the caller with go-live's
+/// own formatter) replace those keys; `category_id` is set only where the row already
+/// carries one. `None` leaves a key alone, and every other key of the payload stays as
+/// written. Returns the number of rows updated.
+pub async fn update_stream_feed_items(
+    pool: &PgPool,
+    stream_id: &str,
+    title: Option<&str>,
+    body: Option<&str>,
+    category_id: Option<Uuid>,
+) -> Result<u64, sqlx::Error> {
+    if title.is_none() && category_id.is_none() {
+        return Ok(0);
+    }
+    let res = sqlx::query(
+        "UPDATE mm_feed_items f \
+         SET payload = f.payload \
+             || CASE WHEN $2::text IS NULL THEN '{}'::jsonb \
+                     ELSE jsonb_build_object('title', $2::text) END \
+             || CASE WHEN $4::text IS NULL THEN '{}'::jsonb \
+                     ELSE jsonb_build_object('body', $4::text) END \
+             || CASE WHEN $3::text IS NULL OR NOT f.payload ? 'category_id' THEN '{}'::jsonb \
+                     ELSE jsonb_build_object('category_id', $3::text) END \
+         WHERE f.kind = 'broadcast.started' \
+           AND f.payload->>'stream_id' = $1 \
+           AND f.room_id IN ( \
+               SELECT r.matrix_room_id FROM mm_streams s \
+               JOIN mm_rooms r ON r.id = s.room_id WHERE s.id = $1 \
+               UNION ALL \
+               SELECT fr.room_id FROM mm_streams s \
+               JOIN mm_follow_rooms fr ON fr.creator_user_id = s.host_user_id WHERE s.id = $1)",
+    )
+    .bind(stream_id)
+    .bind(title)
+    .bind(category_id.map(|c| c.to_string()))
+    .bind(body)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
 }
 
 /// Atomically increment `reactions_count` on every fan-out row for the

@@ -1,6 +1,9 @@
 /// MatrixMedia model types.
 ///
 /// Mirrors the Swift/Kotlin SDK API shapes for cross-platform consistency.
+library;
+
+import 'event_namespaces.dart';
 
 /// OpenID token from a Matrix homeserver.
 class MMOpenIdToken {
@@ -17,11 +20,11 @@ class MMOpenIdToken {
   });
 
   Map<String, dynamic> toJson() => {
-        'access_token': accessToken,
-        'token_type': tokenType,
-        'matrix_server_name': matrixServerName,
-        'expires_in': expiresIn,
-      };
+    'access_token': accessToken,
+    'token_type': tokenType,
+    'matrix_server_name': matrixServerName,
+    'expires_in': expiresIn,
+  };
 }
 
 /// Authenticated MM session info.
@@ -31,19 +34,28 @@ class MMAuthResult {
   final String userId;
   final int expiresIn;
 
+  /// The server's `event_namespaces` announcement, or null when the
+  /// response carried none (older servers) or the block was malformed or of
+  /// an unknown version.
+  final MMEventNamespaceAnnouncement? eventNamespaces;
+
   const MMAuthResult({
     required this.mmToken,
     required this.refreshToken,
     required this.userId,
     required this.expiresIn,
+    this.eventNamespaces,
   });
 
   factory MMAuthResult.fromJson(Map<String, dynamic> json) => MMAuthResult(
-        mmToken: json['mm_token'] as String,
-        refreshToken: json['refresh_token'] as String? ?? '',
-        userId: json['user_id'] as String,
-        expiresIn: json['expires_in'] as int? ?? 900,
-      );
+    mmToken: json['mm_token'] as String,
+    refreshToken: json['refresh_token'] as String? ?? '',
+    userId: json['user_id'] as String,
+    expiresIn: json['expires_in'] as int? ?? 900,
+    eventNamespaces: MMEventNamespaceAnnouncement.tryParse(
+      json['event_namespaces'],
+    ),
+  );
 }
 
 /// Stream media type.
@@ -101,12 +113,28 @@ class MMStreamInfo {
   final String? sfuUrl;
   final String? sfuToken;
   final MME2eeInfo? e2ee;
+
   /// mm-switch URL — set on stream creation when host should publish directly.
   final String? switchUrl;
+
   /// Source id host should publish as (e.g. `stream-{id}`).
   final String? switchSourceId;
+
   /// HMAC token for mm-switch publisher authentication.
   final String? switchPublisherToken;
+
+  /// Event id of the stream's start event in the room, as mm-core records
+  /// it (`state_event_id`); the root of the stream's comment thread.
+  final String? stateEventId;
+
+  /// Discovery category id, or null when none is set.
+  final String? categoryId;
+
+  /// Discovery tags; empty when none are set.
+  final List<String> tags;
+
+  /// Spoken language code, or null when none is set.
+  final String? language;
 
   const MMStreamInfo({
     required this.streamId,
@@ -124,29 +152,117 @@ class MMStreamInfo {
     this.switchUrl,
     this.switchSourceId,
     this.switchPublisherToken,
+    this.stateEventId,
+    this.categoryId,
+    this.tags = const [],
+    this.language,
   });
 
   bool get isActive => status == MMStreamStatus.active;
-  bool get useSwitchPublish => switchUrl != null && switchUrl!.isNotEmpty
-      && switchSourceId != null && switchSourceId!.isNotEmpty;
+  bool get useSwitchPublish =>
+      switchUrl != null &&
+      switchUrl!.isNotEmpty &&
+      switchSourceId != null &&
+      switchSourceId!.isNotEmpty;
+
+  /// This info with [update]'s stream fields, keeping the session fields
+  /// [update] lacks: the SFU and mm-switch connection details, E2EE and the
+  /// comment anchor ([stateEventId]). A `GET`/`PATCH /streams/{id}` reply
+  /// carries none of the connection details, and its null category or
+  /// language means "none", so those are taken from [update] as they are.
+  MMStreamInfo withStreamFieldsOf(MMStreamInfo update) => MMStreamInfo(
+    streamId: update.streamId,
+    roomId: update.roomId,
+    hostUserId: update.hostUserId,
+    mediaType: update.mediaType,
+    title: update.title,
+    status: update.status,
+    participantCount: update.participantCount,
+    startedAt: update.startedAt,
+    endedAt: update.endedAt,
+    sfuUrl: update.sfuUrl ?? sfuUrl,
+    sfuToken: update.sfuToken ?? sfuToken,
+    e2ee: update.e2ee ?? e2ee,
+    switchUrl: update.switchUrl ?? switchUrl,
+    switchSourceId: update.switchSourceId ?? switchSourceId,
+    switchPublisherToken: update.switchPublisherToken ?? switchPublisherToken,
+    stateEventId: update.stateEventId ?? stateEventId,
+    categoryId: update.categoryId,
+    tags: update.tags,
+    language: update.language,
+  );
 
   factory MMStreamInfo.fromJson(Map<String, dynamic> json) => MMStreamInfo(
-        streamId: (json['stream_id'] ?? json['id'] ?? '') as String,
-        roomId: (json['room_id'] ?? '').toString(),
-        hostUserId: (json['host_user_id'] ?? json['host'] ?? '') as String,
-        mediaType: MMMediaType.fromString(json['media_type'] as String? ?? 'audio'),
-        title: json['title'] as String?,
-        status: MMStreamStatus.fromString(json['status'] as String? ?? 'active'),
-        participantCount: json['participant_count'] as int? ?? 0,
-        startedAt: DateTime.tryParse(json['started_at'] as String? ?? '') ?? DateTime.now(),
-        endedAt: json['ended_at'] != null ? DateTime.tryParse(json['ended_at'] as String) : null,
-        sfuUrl: json['sfu_url'] as String?,
-        sfuToken: json['sfu_token'] as String?,
-        e2ee: json['e2ee'] != null ? MME2eeInfo.fromJson(json['e2ee'] as Map<String, dynamic>) : null,
-        switchUrl: json['switch_url'] as String?,
-        switchSourceId: json['switch_source_id'] as String?,
-        switchPublisherToken: json['switch_publisher_token'] as String?,
-      );
+    streamId: (json['stream_id'] ?? json['id'] ?? '') as String,
+    roomId: (json['room_id'] ?? '').toString(),
+    hostUserId: (json['host_user_id'] ?? json['host'] ?? '') as String,
+    mediaType: MMMediaType.fromString(json['media_type'] as String? ?? 'audio'),
+    title: json['title'] as String?,
+    status: MMStreamStatus.fromString(json['status'] as String? ?? 'active'),
+    participantCount: json['participant_count'] as int? ?? 0,
+    startedAt:
+        DateTime.tryParse(json['started_at'] as String? ?? '') ??
+        DateTime.now(),
+    endedAt: json['ended_at'] != null
+        ? DateTime.tryParse(json['ended_at'] as String)
+        : null,
+    sfuUrl: json['sfu_url'] as String?,
+    sfuToken: json['sfu_token'] as String?,
+    e2ee: json['e2ee'] != null
+        ? MME2eeInfo.fromJson(json['e2ee'] as Map<String, dynamic>)
+        : null,
+    switchUrl: json['switch_url'] as String?,
+    switchSourceId: json['switch_source_id'] as String?,
+    switchPublisherToken: json['switch_publisher_token'] as String?,
+    // "" when the stream's marker write failed: no anchor, same as absent.
+    stateEventId:
+        json['state_event_id'] is String &&
+            (json['state_event_id'] as String).isNotEmpty
+        ? json['state_event_id'] as String
+        : null,
+    categoryId: json['category_id'] is String
+        ? json['category_id'] as String
+        : null,
+    tags: json['tags'] is List
+        ? (json['tags'] as List).whereType<String>().toList()
+        : const [],
+    language: json['language'] is String ? json['language'] as String : null,
+  );
+}
+
+/// Changes for [MMApiClient.updateStreamInfo]. A field left unset is kept as
+/// is; [clearCategory] and [clearLanguage] clear the field; an empty [tags]
+/// list clears the tags. The title cannot be cleared.
+class MMStreamInfoChanges {
+  final String? title;
+  final String? categoryId;
+  final bool clearCategory;
+  final List<String>? tags;
+  final String? language;
+  final bool clearLanguage;
+
+  const MMStreamInfoChanges({
+    this.title,
+    this.categoryId,
+    this.clearCategory = false,
+    this.tags,
+    this.language,
+    this.clearLanguage = false,
+  });
+
+  /// Wire body: unset fields are omitted, cleared ones are written as null.
+  Map<String, dynamic> toJson() => {
+    if (title != null) 'title': title,
+    if (clearCategory)
+      'category_id': null
+    else if (categoryId != null)
+      'category_id': categoryId,
+    if (tags != null) 'tags': tags,
+    if (clearLanguage)
+      'language': null
+    else if (language != null)
+      'language': language,
+  };
 }
 
 /// Join stream response.
@@ -157,9 +273,11 @@ class MMJoinResult {
   final MME2eeInfo? e2ee;
   final String? switchUrl;
   final String? switchSourceId;
+
   /// Server-assigned viewer id. MUST be used verbatim as `id` when posting
   /// to `/api/viewers/offer` — server-side ad switching uses the same id.
   final String? switchViewerId;
+
   /// HMAC token for mm-switch viewer authentication.
   final String? switchViewerToken;
 
@@ -177,15 +295,17 @@ class MMJoinResult {
   bool get useSwitch => switchUrl != null && switchUrl!.isNotEmpty;
 
   factory MMJoinResult.fromJson(Map<String, dynamic> json) => MMJoinResult(
-        sfuUrl: json['sfu_url'] as String? ?? '',
-        sfuToken: json['sfu_token'] as String? ?? '',
-        participantId: json['participant_id'] as String? ?? '',
-        e2ee: json['e2ee'] != null ? MME2eeInfo.fromJson(json['e2ee'] as Map<String, dynamic>) : null,
-        switchUrl: json['switch_url'] as String?,
-        switchSourceId: json['switch_source_id'] as String?,
-        switchViewerId: json['switch_viewer_id'] as String?,
-        switchViewerToken: json['switch_viewer_token'] as String?,
-      );
+    sfuUrl: json['sfu_url'] as String? ?? '',
+    sfuToken: json['sfu_token'] as String? ?? '',
+    participantId: json['participant_id'] as String? ?? '',
+    e2ee: json['e2ee'] != null
+        ? MME2eeInfo.fromJson(json['e2ee'] as Map<String, dynamic>)
+        : null,
+    switchUrl: json['switch_url'] as String?,
+    switchSourceId: json['switch_source_id'] as String?,
+    switchViewerId: json['switch_viewer_id'] as String?,
+    switchViewerToken: json['switch_viewer_token'] as String?,
+  );
 }
 
 /// E2EE info for a stream.
@@ -205,12 +325,12 @@ class MME2eeInfo {
   });
 
   factory MME2eeInfo.fromJson(Map<String, dynamic> json) => MME2eeInfo(
-        enabled: json['enabled'] as bool? ?? false,
-        algorithm: json['algorithm'] as String? ?? 'aes-gcm-256',
-        keyId: json['key_id'] as String? ?? '',
-        keyGeneration: json['key_generation'] as int? ?? 0,
-        keyB64: json['key_b64'] as String? ?? '',
-      );
+    enabled: json['enabled'] as bool? ?? false,
+    algorithm: json['algorithm'] as String? ?? 'aes-gcm-256',
+    keyId: json['key_id'] as String? ?? '',
+    keyGeneration: json['key_generation'] as int? ?? 0,
+    keyB64: json['key_b64'] as String? ?? '',
+  );
 }
 
 /// Participant info.
@@ -230,11 +350,11 @@ class MMParticipant {
   bool get isHost => role == 'host';
 
   factory MMParticipant.fromJson(Map<String, dynamic> json) => MMParticipant(
-        id: json['id'] as String? ?? '',
-        userId: json['user_id'] as String? ?? '',
-        displayName: json['display_name'] as String?,
-        role: json['role'] as String? ?? 'viewer',
-      );
+    id: json['id'] as String? ?? '',
+    userId: json['user_id'] as String? ?? '',
+    displayName: json['display_name'] as String?,
+    role: json['role'] as String? ?? 'viewer',
+  );
 }
 
 /// Recording info.
@@ -249,7 +369,29 @@ class MMRecording {
   final int? sizeBytes;
   final String? playbackUrl;
   final String? mxcUrl;
+
+  /// H.264/AAC faststart MP4 rendition (`mp4_url`), present only once the
+  /// server's transcode is ready. Prefer it for playback — see
+  /// [preferredPlaybackUrl] — because browsers and native players decode it
+  /// everywhere, while the WebM `playbackUrl` does not play in every browser.
+  final String? mp4Url;
+
   final DateTime createdAt;
+
+  /// The URL to play: [mp4Url] when the server has one, else [playbackUrl]
+  /// (the server's documented client rule for recordings).
+  String? get preferredPlaybackUrl => mp4Url ?? playbackUrl;
+
+  /// Caption tracks by BCP-47 language tag (`caption_urls` in the recording
+  /// API response). Empty when the broadcast had captions off or the caption
+  /// job has not finished yet. Only consume the keys the server lists (same
+  /// gating rule as `mp4_url`): a listed language always has a servable
+  /// `.vtt` sidecar.
+  final Map<String, String> captionUrls;
+
+  /// Translatable per-video summary text, null until produced.
+  final String? summary;
+
   /// Ad policy for VoD playback (pre-roll, mid-rolls, post-roll).
   /// Null when advertising is disabled or viewer has ad-free perk.
   final MMAdPolicy? adPolicy;
@@ -265,26 +407,48 @@ class MMRecording {
     this.sizeBytes,
     this.playbackUrl,
     this.mxcUrl,
+    this.mp4Url,
     required this.createdAt,
+    this.captionUrls = const {},
+    this.summary,
     this.adPolicy,
   });
 
   factory MMRecording.fromJson(Map<String, dynamic> json) => MMRecording(
-        id: json['id'] as String? ?? '',
-        streamId: json['stream_id'] as String? ?? '',
-        hostUserId: json['host_user_id'] as String? ?? '',
-        mediaType: MMMediaType.fromString(json['media_type'] as String? ?? 'audio'),
-        title: json['title'] as String?,
-        status: json['status'] as String? ?? 'ready',
-        durationMs: json['duration_ms'] as int?,
-        sizeBytes: json['size_bytes'] as int?,
-        playbackUrl: json['playback_url'] as String?,
-        mxcUrl: json['mxc_url'] as String?,
-        createdAt: DateTime.tryParse(json['created_at'] as String? ?? '') ?? DateTime.now(),
-        adPolicy: json['ad_policy'] != null
-            ? MMAdPolicy.fromJson(json['ad_policy'] as Map<String, dynamic>)
-            : null,
-      );
+    id: json['id'] as String? ?? '',
+    streamId: json['stream_id'] as String? ?? '',
+    hostUserId: json['host_user_id'] as String? ?? '',
+    mediaType: MMMediaType.fromString(json['media_type'] as String? ?? 'audio'),
+    title: json['title'] as String?,
+    status: json['status'] as String? ?? 'ready',
+    durationMs: json['duration_ms'] as int?,
+    sizeBytes: json['size_bytes'] as int?,
+    playbackUrl: json['playback_url'] as String?,
+    mxcUrl: json['mxc_url'] as String?,
+    mp4Url: json['mp4_url'] as String?,
+    createdAt:
+        DateTime.tryParse(json['created_at'] as String? ?? '') ??
+        DateTime.now(),
+    captionUrls: _captionUrlsFromJson(json['caption_urls']),
+    summary: json['summary'] as String?,
+    adPolicy: json['ad_policy'] != null
+        ? MMAdPolicy.fromJson(json['ad_policy'] as Map<String, dynamic>)
+        : null,
+  );
+}
+
+/// Parse the recording `caption_urls` payload (`{ lang: vttUrl }`).
+///
+/// Lenient: missing or non-map payloads yield an empty map, null values are
+/// skipped, and remaining values are stringified.
+Map<String, String> _captionUrlsFromJson(Object? raw) {
+  if (raw is! Map) return const {};
+  final out = <String, String>{};
+  raw.forEach((key, value) {
+    if (value == null) return;
+    out['$key'] = '$value';
+  });
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -321,7 +485,9 @@ class MMAdDecision {
     final type = json['type'] as String? ?? 'no_ad';
     return MMAdDecision(
       type: type,
-      ad: json['ad'] != null ? MMAdDecisionAd.fromJson(json['ad'] as Map<String, dynamic>) : null,
+      ad: json['ad'] != null
+          ? MMAdDecisionAd.fromJson(json['ad'] as Map<String, dynamic>)
+          : null,
       impressionToken: json['impression_token'] as String?,
       challenge: json['challenge'] as String?,
       viewerSecret: json['viewer_secret'] as String?,
@@ -390,8 +556,14 @@ class MMAdCreative {
     durationSecs: json['duration_secs'] as int? ?? 15,
     status: json['status'] as String? ?? 'ready',
     ownerType: json['owner_type'] as String? ?? 'creator',
-    categories: (json['categories'] as List<dynamic>?)?.map((e) => e.toString()).toList() ?? [],
-    createdAt: DateTime.tryParse(json['created_at'] as String? ?? '') ?? DateTime.now(),
+    categories:
+        (json['categories'] as List<dynamic>?)
+            ?.map((e) => e.toString())
+            .toList() ??
+        [],
+    createdAt:
+        DateTime.tryParse(json['created_at'] as String? ?? '') ??
+        DateTime.now(),
   );
 }
 
@@ -436,13 +608,26 @@ class MMAdPolicy {
 
   factory MMAdPolicy.fromJson(Map<String, dynamic> json) => MMAdPolicy(
     preRoll: json['pre_roll'] != null
-        ? MMAdDecision.fromJson({'type': 'serve_ad', ...json['pre_roll'] as Map<String, dynamic>})
+        ? MMAdDecision.fromJson({
+            'type': 'serve_ad',
+            ...json['pre_roll'] as Map<String, dynamic>,
+          })
         : null,
-    midRolls: (json['mid_rolls'] as List<dynamic>?)
-        ?.map((e) => MMAdDecision.fromJson({'type': 'serve_ad', ...e as Map<String, dynamic>}))
-        .toList() ?? [],
+    midRolls:
+        (json['mid_rolls'] as List<dynamic>?)
+            ?.map(
+              (e) => MMAdDecision.fromJson({
+                'type': 'serve_ad',
+                ...e as Map<String, dynamic>,
+              }),
+            )
+            .toList() ??
+        [],
     postRoll: json['post_roll'] != null
-        ? MMAdDecision.fromJson({'type': 'serve_ad', ...json['post_roll'] as Map<String, dynamic>})
+        ? MMAdDecision.fromJson({
+            'type': 'serve_ad',
+            ...json['post_roll'] as Map<String, dynamic>,
+          })
         : null,
   );
 }
@@ -457,26 +642,50 @@ class MMStreamConfig {
   /// If `null`, the host's `default_stream_min_tier` is used server-side.
   final int? minTier;
 
+  /// Captions opt-in for this broadcast (`inherit`, `on`, `off`).
+  /// If `null`, nothing is sent and the creator default applies.
+  final String? captionsOptIn;
+
+  /// Category id (UUID from `discoverCategories`); omitted when null.
+  final String? categoryId;
+
+  /// Search tags (normalised by the caller: up to 5, lowercase, 1-24 chars).
+  final List<String> tags;
+
+  /// Language code (en, es, ...); omitted when null.
+  final String? language;
+
+  /// Whether the stream is listed in search. Always sent.
+  final bool discoverable;
+
   const MMStreamConfig({
     this.mediaType = MMMediaType.audio,
     this.title,
     this.e2ee = false,
     this.minTier,
+    this.captionsOptIn,
+    this.categoryId,
+    this.tags = const [],
+    this.language,
+    this.discoverable = true,
   });
 }
 
 // ---------------------------------------------------------------------------
-// Lightning Network types (Phase 10 — LNBits)
+// Lightning Network types
 // ---------------------------------------------------------------------------
 
 /// Lightning invoice for a donation.
 class MMLightningInvoice {
   /// BOLT11 invoice string (starts with "lnbc...")
   final String bolt11;
+
   /// Payment hash (unique identifier)
   final String paymentHash;
+
   /// Amount in satoshis
   final int amountSats;
+
   /// Approximate USD value
   final int approxUsdCents;
 
@@ -490,9 +699,12 @@ class MMLightningInvoice {
   /// Whether this looks like a valid bolt11 invoice
   bool get isValid => bolt11.startsWith('lnbc') || bolt11.startsWith('lntb');
 
-  factory MMLightningInvoice.fromJson(Map<String, dynamic> json) => MMLightningInvoice(
+  factory MMLightningInvoice.fromJson(
+    Map<String, dynamic> json,
+  ) => MMLightningInvoice(
     bolt11: json['checkout_url'] as String? ?? json['bolt11'] as String? ?? '',
-    paymentHash: json['session_id'] as String? ?? json['payment_hash'] as String? ?? '',
+    paymentHash:
+        json['session_id'] as String? ?? json['payment_hash'] as String? ?? '',
     amountSats: json['amount_sats'] as int? ?? 0,
     approxUsdCents: json['approx_usd_cents'] as int? ?? 0,
   );
@@ -505,8 +717,9 @@ class MMPaymentProviders {
 
   const MMPaymentProviders({this.stripe = true, this.lightning = false});
 
-  factory MMPaymentProviders.fromList(List<String> providers) => MMPaymentProviders(
-    stripe: providers.contains('stripe'),
-    lightning: providers.contains('lightning'),
-  );
+  factory MMPaymentProviders.fromList(List<String> providers) =>
+      MMPaymentProviders(
+        stripe: providers.contains('stripe'),
+        lightning: providers.contains('lightning'),
+      );
 }

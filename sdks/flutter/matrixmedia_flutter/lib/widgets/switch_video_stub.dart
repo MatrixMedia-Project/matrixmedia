@@ -6,10 +6,7 @@ Widget buildSwitchVideo(dynamic mediaStream, {bool alwaysMuted = false}) {
   if (mediaStream == null || mediaStream is! MediaStream) {
     return const SizedBox.shrink();
   }
-  return _SwitchVideoMobile(
-    mediaStream: mediaStream,
-    alwaysMuted: alwaysMuted,
-  );
+  return _SwitchVideoMobile(mediaStream: mediaStream, alwaysMuted: alwaysMuted);
 }
 
 class _SwitchVideoMobile extends StatefulWidget {
@@ -50,9 +47,9 @@ class _SwitchVideoMobileState extends State<_SwitchVideoMobile> {
   @override
   void didUpdateWidget(covariant _SwitchVideoMobile old) {
     super.didUpdateWidget(old);
-    if (old.mediaStream != widget.mediaStream) {
-      _renderer.srcObject = widget.mediaStream;
-    }
+    // Always re-assign: tracks can be added to the same stream object
+    // on a source swap, which an identity check would miss.
+    _renderer.srcObject = widget.mediaStream;
   }
 
   @override

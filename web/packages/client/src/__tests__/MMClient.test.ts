@@ -63,6 +63,80 @@ describe("MMClient", () => {
     expect(out.stateEventId).toBe("$evt");
   });
 
+  it("updateStreamInfo sends PATCH with only the given keys and null for clears", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse(
+        streamRow({ title: "New", category_id: null, tags: ["a"], language: null }),
+      ),
+    );
+    const c = new MMClient({
+      baseUrl: "https://x",
+      getToken: () => "tok",
+      fetch: fetchMock,
+    });
+    const out = await c.updateStreamInfo("s1", {
+      title: "New",
+      category_id: null,
+      tags: ["a"],
+    });
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("https://x/_mm/client/v1/streams/s1");
+    expect(init.method).toBe("PATCH");
+    expect(JSON.parse(init.body)).toEqual({
+      title: "New",
+      category_id: null,
+      tags: ["a"],
+    });
+    expect(out.title).toBe("New");
+    expect(out.tags).toEqual(["a"]);
+    expect(out.categoryId).toBeUndefined();
+  });
+
+  it("updateStreamInfo hands a 429 to the caller at once instead of retrying", async () => {
+    // Every edit counts against the stream's limit: a retry would only spend
+    // another one, so the caller gets MM_RATE_LIMITED (and the hint) at once.
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            error: "MM_RATE_LIMITED",
+            message: "too many changes to this stream; try again in a minute",
+            retry_after_ms: 1,
+          },
+          429,
+        ),
+      )
+      .mockResolvedValue(jsonResponse(streamRow({ title: "New" })));
+    const c = new MMClient({
+      baseUrl: "https://x",
+      getToken: () => "tok",
+      fetch: fetchMock,
+      retryBaseMs: 0,
+    });
+    await expect(c.updateStreamInfo("s1", { title: "New" })).rejects.toMatchObject({
+      status: 429,
+      code: "rate_limited",
+      serverCode: "MM_RATE_LIMITED",
+      retryAfterMs: 1,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("maps an empty state_event_id to undefined", async () => {
+    // create/resume answer "" when the marker write failed; the row can carry it too.
+    const fetchMock = vi
+      .fn()
+      .mockImplementation(async () => jsonResponse(streamRow({ state_event_id: "" })));
+    const c = new MMClient({
+      baseUrl: "https://x",
+      getToken: () => "tok",
+      fetch: fetchMock,
+    });
+    expect((await c.getStream("s1")).stateEventId).toBeUndefined();
+    expect((await c.updateStreamInfo("s1", { title: "T" })).stateEventId).toBeUndefined();
+  });
+
   it("listRoomStreams URL-encodes the room id in the path", async () => {
     const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ streams: [] }));
     const c = new MMClient({
@@ -117,9 +191,12 @@ describe("MMClient", () => {
   });
 
   it("throws MMError with .code from body and .status on non-2xx", async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValue(jsonResponse({ error: "stream_ended" }, 409));
+    // The envelope exactly as mm-core sends it: an MM_* code and HTTP 410. An
+    // earlier version of this test mocked `{ error: "stream_ended" }` — a shape no
+    // server produces — so it passed while every real error mapped to "unknown".
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse({ error: "MM_STREAM_ENDED", message: "stream has ended" }, 410),
+    );
     const c = new MMClient({
       baseUrl: "https://x",
       getToken: () => "tok",
@@ -127,12 +204,15 @@ describe("MMClient", () => {
     });
     await expect(c.resumeStream("s1")).rejects.toMatchObject({
       code: "stream_ended",
-      status: 409,
+      serverCode: "MM_STREAM_ENDED",
+      status: 410,
+      message: "stream has ended",
     });
     await expect(c.resumeStream("s1")).rejects.toBeInstanceOf(MMError);
   });
 
   it("maps unknown error codes to 'unknown'", async () => {
+    // Unrecognised code AND a status that says nothing specific.
     const fetchMock = vi
       .fn()
       .mockResolvedValue(jsonResponse({ error: "some_weird_thing" }, 500));
@@ -277,6 +357,95 @@ describe("MMClient", () => {
     // LiveKit credentials still mapped alongside.
     expect(out.sfuUrl).toBe("wss://sfu");
     expect(out.sfuToken).toBe("jwt");
+  });
+
+  it("publicJoinStream POSTs grant_id to public-join and maps sfu fields", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse({
+        sfu_url: "wss://sfu",
+        sfu_token: "jwt",
+        participant_id: "p1",
+        switch_url: "https://hs/_mm/switch",
+        switch_source_id: "stream-s1",
+        switch_viewer_id: "viewer-s1--guest",
+        switch_viewer_token: "hmac-token",
+      }),
+    );
+    const c = new MMClient({
+      baseUrl: "https://x",
+      // No session token: the grant id is the credential.
+      getToken: () => "",
+      fetch: fetchMock,
+    });
+    const out = await c.publicJoinStream("s1", "grant-abc");
+    expect(out.sfuUrl).toBe("wss://sfu");
+    expect(out.participantId).toBe("p1");
+    expect(out.switchUrl).toBe("https://hs/_mm/switch");
+    expect(out.switchViewerId).toBe("viewer-s1--guest");
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("https://x/_mm/client/v1/streams/s1/public-join");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(init.body)).toEqual({ grant_id: "grant-abc" });
+    expect(init.headers.Authorization).toBeUndefined();
+  });
+
+  it("publicJoinStream sends access_token when a paywall token is given", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse({
+        sfu_url: "wss://sfu",
+        sfu_token: "jwt",
+        participant_id: "p1",
+      }),
+    );
+    const c = new MMClient({
+      baseUrl: "https://x",
+      getToken: () => "",
+      fetch: fetchMock,
+    });
+    await c.publicJoinStream("s1", "grant-abc", "tok-123");
+    const [, init] = fetchMock.mock.calls[0];
+    expect(JSON.parse(init.body)).toEqual({
+      grant_id: "grant-abc",
+      access_token: "tok-123",
+    });
+  });
+
+  it("publicViewStream POSTs grant_id to public-view and maps an ended stream", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse(
+        streamRow({ id: "s7", room_id: 99, status: "ended", ended_at: "2026-06-07T01:00:00Z" }),
+      ),
+    );
+    const c = new MMClient({
+      baseUrl: "https://x",
+      getToken: () => "",
+      fetch: fetchMock,
+    });
+    const out = await c.publicViewStream("s7", "grant-abc");
+    expect(out.id).toBe("s7");
+    expect(out.roomId).toBe("99");
+    expect(out.isLive).toBe(false);
+    expect(out.endedAt).toBe("2026-06-07T01:00:00Z");
+    expect(out.stateEventId).toBe("$evt");
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("https://x/_mm/client/v1/streams/s7/public-view");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(init.body)).toEqual({ grant_id: "grant-abc" });
+  });
+
+  it("publicViewStream surfaces a dead grant as a 404 MMError", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse({ error: "MM_NOT_FOUND", message: "stream not found" }, 404),
+    );
+    const c = new MMClient({
+      baseUrl: "https://x",
+      getToken: () => "",
+      fetch: fetchMock,
+    });
+    await expect(c.publicViewStream("s1", "dead-grant")).rejects.toMatchObject({
+      status: 404,
+    });
+    await expect(c.publicViewStream("s1", "dead-grant")).rejects.toBeInstanceOf(MMError);
   });
 
   it("joinStream leaves switch fields undefined when absent (LiveKit fallback)", async () => {
@@ -539,7 +708,7 @@ describe("MMClient timeout + retry", () => {
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(
-        jsonResponse({ error: "rate_limited", retry_after_ms: 5 }, 429),
+        jsonResponse({ error: "MM_RATE_LIMITED", retry_after_ms: 5 }, 429),
       )
       .mockResolvedValueOnce(jsonResponse(okStream(), 200));
     const c = new MMClient({
@@ -559,7 +728,7 @@ describe("MMClient timeout + retry", () => {
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(
-        jsonResponse({ error: "rate_limited", retry_after_ms: 1 }, 429),
+        jsonResponse({ error: "MM_RATE_LIMITED", retry_after_ms: 1 }, 429),
       )
       .mockResolvedValueOnce(
         jsonResponse({ donation_id: "d1", checkout_url: "https://pay" }, 200),
@@ -670,8 +839,17 @@ describe("MMClient server-parity endpoints", () => {
     expect(out.credential).toBe("c2ln");
     expect(out.ttlSecs).toBe(3600);
     const [url, init] = fetchMock.mock.calls[0];
-    expect(url).toContain("/_mm/client/v1/turn-credentials");
+    expect(url).toMatch(/\/_mm\/client\/v1\/turn-credentials$/);
     expect(init.method).toBe("GET");
+  });
+
+  it("getTurnCredentials ties the credential to a stream when given one", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse({ urls: [], username: "u", credential: "c", ttl_secs: 60 }),
+    );
+    await client(fetchMock).getTurnCredentials("s 1/x");
+    const [url] = fetchMock.mock.calls[0];
+    expect(url).toMatch(/\/_mm\/client\/v1\/turn-credentials\?stream_id=s%201%2Fx$/);
   });
 
   it("getTurnCredentials surfaces 404 when the server has no TURN secret", async () => {
@@ -769,5 +947,42 @@ describe("MMClient server-parity endpoints", () => {
       .mockResolvedValue(jsonResponse({ participants: [] }));
     await client(fetchMock).listParticipants("s 1/x");
     expect(fetchMock.mock.calls[0][0]).toContain("s%201%2Fx/participants");
+  });
+
+  it("default (uninjected) fetch runs with the global receiver", async () => {
+    // Regression: the client stored `globalThis.fetch` unbound and called
+    // it as `this.fetchImpl(...)`, so browsers threw
+    // "'fetch' called on an object that does not implement interface
+    // Window" before any request left the page — breaking public joins
+    // (and member joins) in the web viewer. A strict-receiver stub
+    // reproduces the browser check.
+    const originalFetch = globalThis.fetch;
+    let receiver: unknown = undefined;
+    globalThis.fetch = function (this: unknown) {
+      receiver = this;
+      if (this !== globalThis) {
+        throw new TypeError(
+          "'fetch' called on an object that does not implement interface Window.",
+        );
+      }
+      return Promise.resolve(
+        jsonResponse({
+          sfu_url: "wss://sfu.example",
+          sfu_token: "t",
+          participant_id: "guest:g",
+        }),
+      );
+    } as unknown as typeof fetch;
+    try {
+      const c = new MMClient({
+        baseUrl: "https://mm.example",
+        getToken: () => "mm-token",
+      });
+      const out = await c.publicJoinStream("s1", "grant-abc");
+      expect(out.sfuToken).toBe("t");
+      expect(receiver).toBe(globalThis);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

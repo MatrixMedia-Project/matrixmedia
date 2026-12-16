@@ -4,8 +4,13 @@ import {
   listRecordings,
   deleteRecording,
   cleanupRecordings,
+  rerunRecordingCaptions,
 } from '../api/AdminApiClient';
 import { isAdmin } from '../auth/AdminAuth';
+import { PageHeader } from '../components/PageHeader';
+import { DataTable } from '../components/studio/DataTable';
+import { StatusPill } from '../components/studio/StatusPill';
+import { captionBadgeOf, rerunCaptionsErrorMessage, summaryPreview } from './captionStatus';
 
 // `active` is a UI-only meta-filter meaning "all except deleted" — it's
 // the default since deleted rows are noise for day-to-day operations.
@@ -52,22 +57,6 @@ function truncateId(id: string, max = 12): string {
   return `${id.slice(0, max - 4)}...`;
 }
 
-function statusBadgeClass(status: RecordingStatus): string {
-  switch (status) {
-    case 'ready':
-      return 'badge badge-active';
-    case 'processing':
-    case 'recording':
-      return 'badge badge-active';
-    case 'failed':
-      return 'badge badge-ended';
-    case 'deleted':
-      return 'badge badge-ended';
-    default:
-      return 'badge';
-  }
-}
-
 export function Recordings() {
   const [recordings, setRecordings] = useState<Recording[]>([]);
   const [loading, setLoading] = useState(true);
@@ -80,6 +69,7 @@ export function Recordings() {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [previewRecording, setPreviewRecording] = useState<Recording | null>(null);
+  const [rerunId, setRerunId] = useState<string | null>(null);
 
   const fetchRecordings = useCallback(async () => {
     try {
@@ -180,6 +170,20 @@ export function Recordings() {
     setBusy(false);
   };
 
+  const handleRerunCaptions = async (id: string) => {
+    setRerunId(id);
+    setError('');
+    try {
+      await rerunRecordingCaptions(id);
+      setMessage(`Caption job re-run for recording ${truncateId(id)}`);
+      await fetchRecordings();
+    } catch (err) {
+      setError(rerunCaptionsErrorMessage(err));
+    } finally {
+      setRerunId(null);
+    }
+  };
+
   const handleCleanup = async () => {
     setBusy(true);
     try {
@@ -202,39 +206,30 @@ export function Recordings() {
 
   return (
     <div>
-      <div
-        className="page-header"
-        style={{
-          display: 'flex',
-          alignItems: 'flex-start',
-          justifyContent: 'space-between',
-          gap: 'var(--mm-space-md)',
-          flexWrap: 'wrap',
-        }}
-      >
-        <div>
-          <h1>Recordings</h1>
-          <p>Stored recordings across all rooms — size, duration, and status. Auto-refreshes every 10 s.</p>
-        </div>
-        <div style={{ display: 'flex', gap: 'var(--mm-space-sm)', flexWrap: 'wrap' }}>
-          {selected.size > 0 && (
+      <PageHeader
+        title="Recordings"
+        description="Stored recordings across all rooms — size, duration, and status. Auto-refreshes every 10 s."
+        actions={
+          <div className="mm-page-actions">
+            {selected.size > 0 && (
+              <button
+                className="btn btn-danger"
+                onClick={() => setConfirmBulkDelete(true)}
+                disabled={busy || !isAdmin()}
+              >
+                Delete {selected.size} selected
+              </button>
+            )}
             <button
-              className="btn btn-danger"
-              onClick={() => setConfirmBulkDelete(true)}
+              className="btn btn-ghost"
+              onClick={() => setConfirmCleanup(true)}
               disabled={busy || !isAdmin()}
             >
-              Delete {selected.size} selected
+              Cleanup old recordings
             </button>
-          )}
-          <button
-            className="btn btn-ghost"
-            onClick={() => setConfirmCleanup(true)}
-            disabled={busy || !isAdmin()}
-          >
-            Cleanup old recordings
-          </button>
-        </div>
-      </div>
+          </div>
+        }
+      />
 
       <div
         style={{
@@ -281,31 +276,19 @@ export function Recordings() {
           <p style={{ color: 'var(--mm-color-text-secondary)' }}>No recordings</p>
         </div>
       ) : (
-        <div className="table-container">
-          <table>
-            <thead>
-              <tr>
-                <th style={{ width: '2rem' }}>
-                  <input
-                    type="checkbox"
-                    checked={allSelected}
-                    onChange={toggleAll}
-                    aria-label="Select all"
-                  />
-                </th>
-                <th>ID</th>
-                <th>Title</th>
-                <th>Host</th>
-                <th>Type</th>
-                <th>Duration</th>
-                <th>Size</th>
-                <th>Status</th>
-                <th>Created</th>
-                <th>Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {recordings.map((r) => (
+        <DataTable
+          columns={['', 'ID', 'Title', 'Host', 'Type', 'Duration', 'Size', 'Status', 'Captions', 'Created', 'Actions']}
+          headerCells={[
+            <input
+              type="checkbox"
+              checked={allSelected}
+              onChange={toggleAll}
+              aria-label="Select all"
+            />,
+          ]}
+          emptyTitle="No recordings"
+        >
+          {recordings.map((r) => (
                 <tr key={r.id}>
                   <td>
                     <input
@@ -324,6 +307,14 @@ export function Recordings() {
                     <span className="truncate" title={r.title ?? ''}>
                       {r.title ?? '-'}
                     </span>
+                    {summaryPreview(r.summary) && (
+                      <span
+                        className="truncate cc-summary"
+                        title={r.summary ?? ''}
+                      >
+                        {summaryPreview(r.summary)}
+                      </span>
+                    )}
                   </td>
                   <td>
                     <span className="truncate" title={r.host_user_id}>
@@ -334,7 +325,13 @@ export function Recordings() {
                   <td>{formatDuration(r.duration_ms)}</td>
                   <td>{formatBytes(r.size_bytes)}</td>
                   <td>
-                    <span className={statusBadgeClass(r.status)}>{r.status}</span>
+                    <StatusPill status={r.status} />
+                  </td>
+                  <td>
+                    {(() => {
+                      const badge = captionBadgeOf(r);
+                      return <StatusPill status={badge.state} label={badge.label} />;
+                    })()}
                   </td>
                   <td>{formatTimestamp(r.created_at)}</td>
                   <td>
@@ -345,6 +342,16 @@ export function Recordings() {
                         style={{ marginRight: 6 }}
                       >
                         Preview
+                      </button>
+                    )}
+                    {(r.status === 'ready' || r.status === 'failed') && (
+                      <button
+                        className="btn btn-ghost btn-sm cc-action-gap"
+                        onClick={() => void handleRerunCaptions(r.id)}
+                        disabled={rerunId !== null || !isAdmin()}
+                        title="Re-run the caption job (source captions, translations, summary)"
+                      >
+                        {rerunId === r.id ? 'Re-running…' : 'Re-run captions'}
                       </button>
                     )}
                     {r.status !== 'deleted' && (
@@ -359,9 +366,7 @@ export function Recordings() {
                   </td>
                 </tr>
               ))}
-            </tbody>
-          </table>
-        </div>
+        </DataTable>
       )}
 
       {previewRecording && (
@@ -375,6 +380,19 @@ export function Recordings() {
               playsInline
               style={{ width: '100%', maxHeight: '70vh', background: '#000' }}
             />
+            {previewRecording.summary && summaryPreview(previewRecording.summary, 500) && (
+              <p className="cc-summary-full">
+                {summaryPreview(previewRecording.summary, 500)}
+              </p>
+            )}
+            {(() => {
+              const badge = captionBadgeOf(previewRecording);
+              return badge.state === 'ready' && previewRecording.caption_urls ? (
+                <p className="cc-subs">
+                  Subtitles: {Object.keys(previewRecording.caption_urls).join(', ')}
+                </p>
+              ) : null;
+            })()}
             <div className="dialog-actions">
               <a
                 className="btn btn-sm"

@@ -10,17 +10,33 @@ import (
 // It manages sources (inputs) and viewers (outputs).
 // Any viewer can be switched to any source independently.
 type MediaSwitch struct {
+	// replaceMu serialises ReplaceProgramme and HoldProgramme, so two re-publishes racing
+	// under one id cannot interleave their moves, and a hold cannot land its side effects
+	// on what a replace has just moved. Taken before mu, never under it.
+	replaceMu sync.Mutex
+
 	mu        sync.RWMutex
 	sources   map[string]Source        // sourceID -> Source
 	viewers   map[string]*Viewer       // viewerID -> Viewer
 	recorders map[string]*WebMRecorder // sourceID -> recording session (one per source)
+
+	// Live captions (P2): consent per source + at most one tap per source.
+	captionCfg    captionConfig
+	captionFlags  map[string]bool // sourceID -> streamer opt-in
+	captionTaps   map[string]*captionTap
+	captionEpochs map[string]int // sourceID -> tap lifetime count (VTT time mapping)
+	captionEngine *captionEngine // supervised whisper-server sidecar
 }
 
 func NewMediaSwitch() *MediaSwitch {
 	return &MediaSwitch{
-		sources:   make(map[string]Source),
-		viewers:   make(map[string]*Viewer),
-		recorders: make(map[string]*WebMRecorder),
+		sources:       make(map[string]Source),
+		viewers:       make(map[string]*Viewer),
+		recorders:     make(map[string]*WebMRecorder),
+		captionCfg:    captionConfigFromEnv(),
+		captionFlags:  make(map[string]bool),
+		captionTaps:   make(map[string]*captionTap),
+		captionEpochs: make(map[string]int),
 	}
 }
 
@@ -95,14 +111,56 @@ func (ms *MediaSwitch) RecorderStats() map[string]int {
 // AddSource registers an input source.
 func (ms *MediaSwitch) AddSource(id string, src Source) {
 	ms.mu.Lock()
-	defer ms.mu.Unlock()
 	ms.sources[id] = src
 	log.Printf("[switch] source added: %s (%s)", id, src.Type())
+	ms.mu.Unlock()
+	// Consent may have arrived before publish (launch-time opt-in): the
+	// tap could not attach without a source, so try now.
+	ms.attachCaptionIfOptedIn(id)
+}
+
+// AddSourceIfAbsent registers src under id only if the id is free, reporting
+// whether it did. One lock acquisition — the atomic test-and-set a handler
+// with a fail-fast duplicate contract (409) needs: a GetSource-then-AddSource
+// sequence races, and two concurrent same-id requests could both pass the nil
+// check and silently overwrite each other.
+func (ms *MediaSwitch) AddSourceIfAbsent(id string, src Source) bool {
+	ms.mu.Lock()
+	if _, exists := ms.sources[id]; exists {
+		ms.mu.Unlock()
+		return false
+	}
+	ms.sources[id] = src
+	log.Printf("[switch] source added: %s (%s)", id, src.Type())
+	ms.mu.Unlock()
+	ms.attachCaptionIfOptedIn(id)
+	return true
 }
 
 // RemoveSource removes an input source and disconnects viewers using it.
 func (ms *MediaSwitch) RemoveSource(id string) {
-	ms.removeSource(id, nil)
+	ms.removeSource(id, nil, endViewer)
+}
+
+// RemoveSourceMovingViewers removes a programme source that is only leaving THIS node:
+// the broadcast goes on elsewhere. mm-core does this on a relay when relay delivery is
+// stopped for a stream, which continues from the origin.
+//
+// It is RemoveSource with one difference. The programme's viewers are told
+// {"type":"move"} (see programme_move.go) where RemoveSource tells them "ended", so an
+// app that understands it rejoins at once, and mm-core places it on a node that still
+// has the stream, instead of showing the end of a broadcast that is still live. An app
+// that does not sees the same hangup as after "ended".
+//
+// One call, not a move followed by a removal: the viewers are taken off the switch under
+// the same lock that removes the source, so none of them is left to hear "ended", and
+// none can join in between.
+func (ms *MediaSwitch) RemoveSourceMovingViewers(id, reason string) {
+	if reason == "" {
+		reason = "drain"
+	}
+	msg := moveMessage(id, reason)
+	ms.removeSource(id, nil, func(v *Viewer, sourceID string) { moveViewer(v, sourceID, msg) })
 }
 
 // RemoveSourceIf removes the source registered under `id` ONLY if it is still `want`.
@@ -116,32 +174,74 @@ func (ms *MediaSwitch) RemoveSource(id string) {
 // Any cleanup path that did not itself just create the source it is removing must use
 // this, not RemoveSource.
 func (ms *MediaSwitch) RemoveSourceIf(id string, want Source) {
-	ms.removeSource(id, want)
+	ms.removeSource(id, want, endViewer)
 }
 
 // want == nil means "remove whatever is there".
-func (ms *MediaSwitch) removeSource(id string, want Source) {
+//
+// Removing a programme source (`stream-…`) ends the broadcast for everyone watching it,
+// including viewers on an ad break that interrupted it: they are dropped from the switch
+// and told (Viewer.EndProgramme) instead of being left on a black picture until their app
+// next polls. Removing any other source (an ad, a file) only detaches its viewers; mm-core
+// moves them on.
+//
+// leave finishes each dropped viewer of a programme: endViewer when the broadcast is
+// over, moveViewer when the programme only leaves this node.
+func (ms *MediaSwitch) removeSource(id string, want Source, leave func(v *Viewer, sourceID string)) {
 	ms.mu.Lock()
-	defer ms.mu.Unlock()
-
 	src, ok := ms.sources[id]
 	if !ok {
+		ms.mu.Unlock()
 		return
 	}
 	if want != nil && src != want {
 		// The id belongs to someone else now. Not ours to remove.
+		ms.mu.Unlock()
 		return
 	}
 	src.Stop()
 	delete(ms.sources, id)
 
-	// Viewers on this source get disconnected (they'll see black until switched)
-	for _, v := range ms.viewers {
-		if v.CurrentSourceID() == id {
+	programme := isProgrammeSourceID(id)
+	var ended []*Viewer
+	for vid, v := range ms.viewers {
+		switch {
+		case programme && (v.CurrentSourceID() == id || v.ProgrammeSourceID() == id):
+			delete(ms.viewers, vid)
+			ended = append(ended, v)
+		case v.CurrentSourceID() == id:
 			v.DetachSource()
 		}
 	}
+	ms.mu.Unlock()
+	// A departing publisher takes its captions tap with it; finals already
+	// persisted stay on disk for finalise.
+	ms.StopCaptionTap(id)
 	log.Printf("[switch] source removed: %s", id)
+
+	// Outside ms.mu: telling the viewer waits for the message to go out and Close can block.
+	for _, v := range ended {
+		go leave(v, id)
+	}
+}
+
+// endViewer finishes what removeSource started for a viewer of an ended programme: tell
+// the app, hang up, then fold its egress into the meter exactly as removeViewer does for
+// any departing viewer (after Close, so the count includes everything drained).
+func endViewer(v *Viewer, sourceID string) {
+	v.EndProgramme(sourceID)
+	src, bytes := v.EgressSnapshot()
+	recordClosedViewerEgress(src, bytes)
+	log.Printf("[switch] viewer removed: %s (programme %s ended)", v.id, sourceID)
+}
+
+// moveViewer is endViewer for a programme that only leaves this node: the app is told to
+// move (msg), not that the broadcast ended.
+func moveViewer(v *Viewer, sourceID, msg string) {
+	v.moveProgramme(msg)
+	src, bytes := v.EgressSnapshot()
+	recordClosedViewerEgress(src, bytes)
+	log.Printf("[switch] viewer removed: %s (programme %s left this node, told to move)", v.id, sourceID)
 }
 
 // AddViewer registers a viewer output.
@@ -207,20 +307,27 @@ func (ms *MediaSwitch) removeViewer(id string, want *Viewer) {
 // This is the core operation: seamless source switching per viewer.
 func (ms *MediaSwitch) SwitchViewer(viewerID, sourceID string) error {
 	ms.mu.RLock()
-	defer ms.mu.RUnlock()
-
 	v, ok := ms.viewers[viewerID]
 	if !ok {
+		ms.mu.RUnlock()
 		return fmt.Errorf("viewer %s not found", viewerID)
 	}
 
 	src, ok := ms.sources[sourceID]
 	if !ok {
+		ms.mu.RUnlock()
 		return fmt.Errorf("source %s not found", sourceID)
 	}
 
 	v.SwitchTo(sourceID, src)
+	ms.mu.RUnlock()
 	log.Printf("[switch] viewer %s -> source %s", viewerID, sourceID)
+
+	// Onto a held programme (back from an ad, or a channel that opened before the
+	// switch): tell the viewer now. Outside ms.mu: it sends on the data channel.
+	if isProgrammeSourceID(sourceID) {
+		v.tellHoldIfHeld()
+	}
 	return nil
 }
 
@@ -231,10 +338,17 @@ func (ms *MediaSwitch) ListSources() []SourceInfo {
 
 	var result []SourceInfo
 	for id, src := range ms.sources {
+		var held holdReason
+		if w, ok := src.(*WebRTCSource); ok {
+			held = w.heldFor()
+		}
 		result = append(result, SourceInfo{
-			ID:     id,
-			Type:   src.Type(),
-			Active: src.IsActive(),
+			ID:   id,
+			Type: src.Type(),
+			// A held programme is not live, whatever its PeerConnection says.
+			Active:      src.IsActive() && held == "",
+			Paused:      held != "",
+			PauseReason: string(held),
 		})
 	}
 	return result
@@ -264,9 +378,9 @@ func (ms *MediaSwitch) ListViewers() []ViewerInfo {
 	var result []ViewerInfo
 	for id, v := range ms.viewers {
 		result = append(result, ViewerInfo{
-			ID:             id,
-			CurrentSource:  v.CurrentSourceID(),
-			Connected:      v.IsConnected(),
+			ID:            id,
+			CurrentSource: v.CurrentSourceID(),
+			Connected:     v.IsConnected(),
 		})
 	}
 	return result
@@ -276,6 +390,10 @@ type SourceInfo struct {
 	ID     string `json:"id"`
 	Type   string `json:"type"`
 	Active bool   `json:"active"`
+	// Paused is true while the programme is held (see HoldProgramme); PauseReason is the
+	// holdReason. Read by mm-core's switch reader.
+	Paused      bool   `json:"paused"`
+	PauseReason string `json:"pause_reason,omitempty"`
 }
 
 type ViewerInfo struct {

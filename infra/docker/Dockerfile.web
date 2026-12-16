@@ -10,15 +10,20 @@
 #
 # WHAT IS AND ISN'T BAKED
 # -----------------------
-# Baked: the two SPAs that are buildable from this repository —
+# Baked: the SPAs that are buildable from this repository —
 #   @matrixmedia/dashboard -> /_mm/dashboard/   (Creator Studio + Operator Console)
+#   @matrixmedia/dashboard -> /_mm/studio/      (studio-only build: Creator Studio only)
 #   @matrixmedia/viewer    -> /_mm/viewer/
 #
 # NOT baked: nginx.conf. deploy/templates/nginx.tmpl.conf is a real template
 # (it interpolates ${MM_DOMAIN}); the installer renders it and mounts the result.
 # Baking it raw would ship a literal "${MM_DOMAIN}" and break routing.
 #
-# The other paths nginx knows about (landing, hub, chat, brand, demo, …) are
+# NOT baked: the front page at / (/_mm/landing/). Compose bind-mounts
+# $MM_ROOT/web/landing there, which would mask a baked copy; the installer fills
+# that folder from deploy/landing instead (deploy/lib/landing.sh).
+#
+# The other paths nginx knows about (hub, chat, brand, demo, …) are
 # deployment-specific marketing/demo assets that don't live in this repo. nginx
 # 404s those individual paths when absent; the core UI is unaffected. Operators
 # who want them can mount them at /usr/share/nginx/html/<name> — do NOT mount
@@ -41,13 +46,23 @@ RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
 # developer's disk — the container has no such leftovers.)
 RUN npm run build --workspace @matrixmedia/client
 
+# The git commit the dashboard bundle shows in its sidebar footer (vite.config.ts bakes
+# it in). This context has no .git, so without the arg the footer reads "unknown". It is
+# declared after the dependency and client layers, so a new commit does not invalidate them.
+#   docker build --build-arg MM_BUILD_COMMIT="$(git rev-parse HEAD)" ...
+ARG MM_BUILD_COMMIT=
+
 # Vite needs the public base path at build time so hashed asset URLs resolve
-# under the /_mm/<app>/ prefixes nginx serves them from.
+# under the /_mm/<app>/ prefixes nginx serves them from. The dashboard is
+# built twice: the full app for /_mm/dashboard/ and the studio-only build
+# (Creator Studio routes only, mode `studio`) for /_mm/studio/.
 RUN npm run build --workspace @matrixmedia/dashboard -- --base=/_mm/dashboard/ \
+ && npm run build:studio --workspace @matrixmedia/dashboard \
  && npm run build --workspace @matrixmedia/viewer    -- --base=/_mm/viewer/
 
 # ---- stage 2: serve ---------------------------------------------------------
 FROM nginx:alpine
 COPY --from=build /src/packages/mm-dashboard/dist /usr/share/nginx/html/dashboard
+COPY --from=build /src/packages/mm-dashboard/dist-studio /usr/share/nginx/html/studio
 COPY --from=build /src/packages/mm-viewer/dist    /usr/share/nginx/html/viewer
 EXPOSE 80

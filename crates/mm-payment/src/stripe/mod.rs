@@ -71,6 +71,7 @@ impl PaymentProvider for StripeProvider {
         &self,
         req: CheckoutRequest,
     ) -> Result<CheckoutResponse, PaymentError> {
+        // The charge mode picks the account inside the checkout path.
         checkout::create_checkout_session(&self.client, req).await
     }
 

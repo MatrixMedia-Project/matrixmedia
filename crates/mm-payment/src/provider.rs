@@ -29,6 +29,51 @@ pub enum PaymentError {
     Internal(String),
 }
 
+/// Whose Stripe account holds the objects of a creator's sales.
+///
+/// `Direct`: the creator's own Standard connected account; the operator's
+/// account holds nothing. `Destination`: the operator's account takes the
+/// payment and transfers it on (legacy; a creator keeps the mode they
+/// onboarded with).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChargeMode {
+    Destination,
+    Direct,
+}
+
+impl ChargeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChargeMode::Destination => "destination",
+            ChargeMode::Direct => "direct",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<ChargeMode> {
+        match s {
+            "destination" => Some(ChargeMode::Destination),
+            "direct" => Some(ChargeMode::Direct),
+            _ => None,
+        }
+    }
+}
+
+/// The Stripe Connect account type a charge mode onboards creators with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectAccountType {
+    Standard,
+    Express,
+}
+
+impl ConnectAccountType {
+    pub fn for_mode(mode: ChargeMode) -> Self {
+        match mode {
+            ChargeMode::Direct => ConnectAccountType::Standard,
+            ChargeMode::Destination => ConnectAccountType::Express,
+        }
+    }
+}
+
 /// Request to create a checkout session (donation or subscription).
 #[derive(Debug, Clone)]
 pub struct CheckoutRequest {
@@ -42,6 +87,12 @@ pub struct CheckoutRequest {
     pub metadata: HashMap<String, String>,
     /// For subscription mode: the provider-specific price ID.
     pub price_id: Option<String>,
+    /// `Direct`: the session is created on `creator_account_id` itself (no
+    /// transfer). `Destination`: on the operator's account, transferring on.
+    pub charge_mode: ChargeMode,
+    /// Subscription mode only: ask Stripe to compute tax. Never applies to
+    /// one-time payments.
+    pub automatic_tax: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -63,6 +114,11 @@ pub struct OnboardingRequest {
     pub user_id: String,
     pub return_url: String,
     pub refresh_url: String,
+    /// The account type to create (ignored when `existing_account_id` is set).
+    pub account_type: ConnectAccountType,
+    /// When set, no account is created: the provider only issues an
+    /// onboarding link for this account.
+    pub existing_account_id: Option<String>,
 }
 
 /// Response from onboarding.

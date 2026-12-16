@@ -20,6 +20,83 @@ export interface StreamInfo {
   sfuUrl?: string;
   /** Matrix room ID that the stream belongs to. */
   roomId?: string;
+  /**
+   * Anonymous share-link Lightning price in sats (V059), wire-named as the
+   * API sends it. Null/absent = no anonymous paywall.
+   */
+  paywall_price_sats?: number | null;
+  /**
+   * False when the host turned "Allow Lightning tips" off at go-live (V079):
+   * the server refuses Lightning tips, so don't offer them.
+   */
+  allowLightningTips?: boolean;
+  /** Discovery category id, or null when none is set. */
+  categoryId?: string | null;
+  /** Discovery tags (empty when none). */
+  tags?: string[];
+  /** Language code, or null when none is set. */
+  language?: string | null;
+  /** Content rating, or null when none is set. */
+  contentRating?: string | null;
+}
+
+/**
+ * Wire shape of the API's `StreamResponse` (mm-api `StreamDetails` schema),
+ * as served by `GET /streams/{id}` and `POST /streams/{id}/public-view`.
+ * Exported so the mapper test pins it against a real server response.
+ */
+export interface StreamResponseWire {
+  id: string;
+  room_id: number;
+  host_user_id: string;
+  media_type: string;
+  title?: string | null;
+  status: string;
+  participant_count: number;
+  started_at: string;
+  ended_at?: string | null;
+  state_event_id?: string | null;
+  min_tier_level?: number | null;
+  paywall_price_sats?: number | null;
+  /** Absent from servers older than V079, which means allowed. */
+  allow_lightning_tips?: boolean;
+  category_id?: string | null;
+  tags?: string[] | null;
+  language?: string | null;
+  content_rating?: string | null;
+}
+
+/** Short display form of a Matrix user id (`@alice:hs` → `alice`). */
+export function shortUserId(userId: string): string {
+  const m = /^@?([^:]+)/.exec(userId);
+  return m?.[1] ?? userId;
+}
+
+/**
+ * Map the API wire shape to the camelCase {@link StreamInfo} the pages
+ * render. The client must never cast the raw JSON: the wire is
+ * snake_case with `status`, while the UI reads `active`, `viewerCount`,
+ * `hostDisplayName`, `startedAt` — an unmapped cast renders a live
+ * stream as "No active stream" and never joins it.
+ */
+export function mapStreamInfo(w: StreamResponseWire): StreamInfo {
+  return {
+    id: w.id,
+    title: w.title ?? '(untitled)',
+    hostDisplayName: shortUserId(w.host_user_id),
+    hostUserId: w.host_user_id,
+    active: w.status === 'active',
+    startedAt: w.started_at ?? null,
+    endedAt: w.ended_at ?? null,
+    viewerCount: w.participant_count ?? 0,
+    roomId: w.room_id != null ? String(w.room_id) : undefined,
+    paywall_price_sats: w.paywall_price_sats ?? null,
+    allowLightningTips: w.allow_lightning_tips ?? true,
+    categoryId: w.category_id ?? null,
+    tags: w.tags ?? [],
+    language: w.language ?? null,
+    contentRating: w.content_rating ?? null,
+  };
 }
 
 /** Payment provider supported by the donation flow. */
@@ -55,18 +132,6 @@ export interface CreateDonationResponse {
   pin_duration_secs: number;
 }
 
-/** Response body for `GET /payments/lightning/{hash}`. */
-export interface LightningPaymentStatusResponse {
-  payment_hash: string;
-  paid: boolean;
-  /** "pending" | "succeeded" | "failed" | "unknown" */
-  status: string;
-  /** RFC3339 timestamp; only populated when `paid` is true. */
-  paid_at?: string;
-  /** Hex preimage (M3 schema bump; absent in M1). */
-  preimage?: string;
-}
-
 /** Information about a recorded stream available for VoD playback. */
 export interface RecordingInfo {
   /** Unique recording identifier. */
@@ -87,10 +152,56 @@ export interface RecordingInfo {
   status: 'recording' | 'processing' | 'ready' | 'failed';
   /** CDN URL for playback (HLS manifest or direct file). */
   cdn_url?: string;
+  /** Caption tracks by BCP-47 language (e.g. `{ en: "…/rec.en.vtt" }`). */
+  caption_urls?: Record<string, string>;
+  /** AI-generated summary of the recording, in the source language. */
+  summary?: string;
   /** Matrix content URI. */
   mxc_url?: string;
   /** ISO-8601 creation timestamp. */
   created_at: string;
   /** Display name of the host (if resolved). */
   host_display_name?: string;
+  /**
+   * Anonymous share-link Lightning price in sats (V059). Null/absent = no
+   * anonymous paywall. While priced and unpaid, public-view withholds the
+   * playable URLs (cdn_url/mxc_url absent).
+   */
+  paywall_price_sats?: number | null;
+}
+
+/** Response body for `POST /streams/{id}/paywall/invoice` (and recordings). */
+export interface PaywallInvoiceResponse {
+  claim_id: string;
+  /** BOLT11 invoice for exactly `amount_sats`. */
+  bolt11: string;
+  payment_hash: string;
+  amount_sats: number;
+  /** Claim expiry, RFC 3339. */
+  expires_at: string;
+  /** Sandbox invoice from a mock provider; badge it, never show as real. */
+  is_mock: boolean;
+}
+
+/** Response body for the paywall proof endpoints. */
+export interface PaywallProofResponse {
+  claim_id: string;
+  status: string;
+  /**
+   * Bearer access token — present exactly once, on the proof (or status
+   * poll) that settles the claim. Only its hash is stored server-side,
+   * so persist it immediately; it cannot be re-issued.
+   */
+  access_token?: string;
+}
+
+/** Response body for the paywall status endpoints. */
+export interface PaywallStatusResponse {
+  claim_id: string;
+  /** "pending" | "succeeded" | "expired" */
+  status: string;
+  amount_sats: number;
+  expires_at: string;
+  /** Present only on the poll that settles the claim. */
+  access_token?: string;
 }

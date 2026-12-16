@@ -14,9 +14,11 @@ import { AudioVisualizer } from './components/AudioVisualizer';
 import { VideoPlayer } from './components/VideoPlayer';
 import { JoinLeaveButton } from './components/JoinLeaveButton';
 import { HostControls } from './components/HostControls';
+import { HostCaptionsControl } from './components/HostCaptionsControl';
 import { VolumeControl } from './components/VolumeControl';
 import { RecordingList } from './components/RecordingList';
 import { DonationOverlay } from './components/DonationOverlay';
+import { LiveCaptions, useTranscriptionSegments } from './components/LiveCaptions';
 import { DonateButton } from './components/DonateButton';
 import { PaywallOverlay } from './components/PaywallOverlay';
 
@@ -69,6 +71,7 @@ export function App(props: AppProps = {}) {
 
   // LiveKit room connection
   const livekit = useLiveKitRoom();
+  const captionSegments = useTranscriptionSegments(livekit.room);
 
   // Recordings (VoD)
   const recordings = useRecordings(api, () => params()?.roomId ?? null);
@@ -397,6 +400,9 @@ export function App(props: AppProps = {}) {
           <Show when={isActive()}>
             <DonationOverlay donations={donationFeed.donations()} />
           </Show>
+
+          {/* Live captions overlay (driven by transcription data-channel segments) */}
+          <LiveCaptions segments={captionSegments()} />
         </div>
 
         {/* LiveKit reconnecting indicator */}
@@ -442,6 +448,12 @@ export function App(props: AppProps = {}) {
           onToggleCamera={handleToggleCamera}
           onToggleScreen={handleToggleScreen}
         />
+
+        {/* Streamer live-captions opt-in (VOD captions E2E): the frozen
+            per-broadcast contract, shown only while hosting. */}
+        <Show when={state() === 'hosting' && currentStreamId() !== null}>
+          <HostCaptionsControl api={api} streamId={currentStreamId()} />
+        </Show>
 
         {/* Polling error (non-fatal) */}
         <Show when={streamState.error() && state() !== 'error'}>

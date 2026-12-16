@@ -100,7 +100,12 @@ function RoomStreams({ roomId }: { roomId: string }): ReactElement {
             joinable={watching.joinable}
             // A media node may let its viewers go while the stream is still
             // live; with `rejoin` the viewer joins again by itself.
-            viewerOptions={{ rejoin: () => client.joinStream(watching.streamId) }}
+            // `turnCredentials` relays through this deployment's own TURN on
+            // networks that block direct media (STUN only when it has none).
+            viewerOptions={{
+              rejoin: () => client.joinStream(watching.streamId),
+              turnCredentials: () => client.getTurnCredentials(watching.streamId),
+            }}
             controls
             className="mm-viewer"
           />

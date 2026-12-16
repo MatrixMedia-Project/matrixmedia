@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import type { JoinStreamResponse } from "../../types";
+import type { JoinStreamResponse, TurnCredentials } from "../../types";
 
 // ---------------------------------------------------------------------------
 // Mock livekit-client. The factory is hoisted above all module-level code, so
@@ -322,6 +322,26 @@ describe("StreamViewer switch transport selection", () => {
     await p;
     expect(onSwitchTrack).toHaveBeenCalledTimes(1);
     expect(v.mediaStream).toBe(stream);
+    expect(connectMock).not.toHaveBeenCalled();
+  });
+
+  it("a disconnect while waiting for TURN credentials connects nothing, LiveKit included", async () => {
+    let release: ((t: TurnCredentials) => void) | undefined;
+    const factory = vi.fn(() => fakePc() as unknown as RTCPeerConnection);
+    const v = new StreamViewer({
+      switchPeerConnectionFactory: factory,
+      switchFetch: okFetch(),
+      turnCredentials: () =>
+        new Promise<TurnCredentials>((resolve) => {
+          release = resolve;
+        }),
+    });
+    const connecting = v.connect(JOIN_SWITCH);
+    await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+    await v.disconnect();
+    release!({ urls: ["turn:media.example.org:3478"], username: "u", credential: "c", ttlSecs: 60 });
+    await expect(connecting).rejects.toThrow(/disconnected while connecting/);
+    expect(factory).not.toHaveBeenCalled();
     expect(connectMock).not.toHaveBeenCalled();
   });
 

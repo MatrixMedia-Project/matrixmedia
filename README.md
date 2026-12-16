@@ -80,7 +80,7 @@ One command installs everything on a fresh Ubuntu/Debian server (x86-64, 4 GB RA
 
 ```bash
 # Guided setup: checks the server, asks a few questions, then installs and shows progress:
-curl -fsSL https://raw.githubusercontent.com/MatrixMedia-Project/matrixmedia/main/deploy/install.sh | sudo bash
+sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/MatrixMedia-Project/matrixmedia/main/deploy/install.sh)"
 
 # Or with no questions. Try it (no domain needed; self-signed certificate, throwaway identity):
 curl -fsSL https://raw.githubusercontent.com/MatrixMedia-Project/matrixmedia/main/deploy/install.sh | sudo bash -s -- --no-domain --non-interactive

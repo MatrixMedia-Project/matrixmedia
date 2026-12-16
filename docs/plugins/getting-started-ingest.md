@@ -131,13 +131,10 @@ encoder and sends RTP to the gateway on your machine; the gateway (Go, using
 pion) does WebRTC and WHIP. It is also how you connect an RTMP-only encoder.
 
 ```sh
-git clone -b development https://github.com/MatrixMedia-Project/matrixmedia.git
+git clone https://github.com/MatrixMedia-Project/matrixmedia.git
 cd matrixmedia/examples/plugin-whip-gateway
 go build -o plugin-whip-gateway .
 ```
-
-The example is on the `development` branch until the next release; after
-that, the default branch (`main`) has it too and `-b development` can go.
 
 Terminal 1, the gateway:
 

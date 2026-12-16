@@ -26,21 +26,26 @@ if [ ! -f "$HERE/lib/common.sh" ]; then
   exec bash "$MM_ROOT/src/deploy/install.sh" "$@" </dev/null
 fi
 
-for f in common preflight dns secrets render up smoke bootstrap backup build landing; do
+for f in common preflight dns secrets render up smoke bootstrap backup build wizard landing; do
   # shellcheck disable=SC1090
   source "$HERE/lib/$f.sh"
 done
 
 DRY=0; DOMAIN=""; EMAIL=""; SUBDOMAIN=""; DEMO=false; NONINT=0; NODOMAIN=0
-ADMIN_USER=""; ADMIN_PASS=""; BUILD_NATIVE=false
+ADMIN_USER=""; BUILD_NATIVE=false; WIZARD=0; NONINT_FLAG=0
+# The owner password may come from the environment instead of --admin-pass, which every
+# local user can read in `ps`; the guided setup hands it over this way. Read once and
+# dropped, so no child (docker compose interpolates its environment) inherits it.
+ADMIN_PASS="${MM_ADMIN_PASS:-}"; unset MM_ADMIN_PASS
 while [ $# -gt 0 ]; do case "$1" in
   --dry-run) DRY=1;; --domain) DOMAIN="$2"; shift;; --email) EMAIL="$2"; shift;;
   --dns-token) die "--dns-token/DNS-01 is not implemented yet (tracked for P2 vendor-DNS). Omit the flag; HTTP-01 requires your A records to exist first.";; --vendor-subdomain) SUBDOMAIN="$2"; shift;;
   --admin-user) ADMIN_USER="$2"; shift;; --admin-pass) ADMIN_PASS="$2"; shift;;
   --support-email) MM_SUPPORT_EMAIL="$2"; shift;;
-  --demo) DEMO=true;; --non-interactive) NONINT=1;; --no-domain) NODOMAIN=1;;
-  --build) BUILD_NATIVE=true;;
-  -h|--help) echo "usage: install.sh --domain D --email E [--admin-user U --admin-pass P] [--support-email E] [--dns-token T (not yet implemented)] [--vendor-subdomain S] [--demo] [--no-domain] [--non-interactive] [--build] [--dry-run]"; exit 0;;
+  --demo) DEMO=true;; --non-interactive) NONINT=1; NONINT_FLAG=1;; --no-domain) NODOMAIN=1;;
+  --build) BUILD_NATIVE=true;; --wizard) WIZARD=1;;
+  -h|--help) echo "usage: install.sh [--wizard] | --domain D --email E [--admin-user U --admin-pass P] [--support-email E] [--dns-token T (not yet implemented)] [--vendor-subdomain S] [--demo] [--no-domain] [--non-interactive] [--build] [--dry-run]"
+             echo "With no --domain/--no-domain at a terminal, a guided setup asks for everything (--wizard forces it)."; exit 0;;
   *) die "unknown arg $1";; esac; shift; done
 
 # curl|bash leaves stdin attached to the script text, not a keyboard: any read
@@ -62,6 +67,15 @@ fi
 
 if [ "$DRY" -eq 1 ]; then log "dry-run OK (libs sourced, args parsed: domain=$DOMAIN demo=$DEMO)"; exit 0; fi
 
+# Guided setup (lib/wizard.sh): a run with no --domain/--no-domain/--vendor-subdomain, by a
+# person at a terminal, asks its questions there and then runs this script again with the
+# answers as ordinary flags. --non-interactive, any of those flags, or no terminal at all
+# (cloud-init, CI, ssh without a tty) keeps the flags-only path exactly as it was.
+if [ "$WIZARD" -eq 1 ] || wizard_wanted "$NONINT_FLAG" "$DOMAIN$SUBDOMAIN" "$NODOMAIN"; then
+  run_wizard; exit $?
+fi
+MM_INSTALL_STEPS=1   # announce steps (lib/common.sh: mm_step); MM_PROGRESS_FILE gets them too
+
 [ "$(id -u)" -eq 0 ] || die "run as root"
 mkdir -p "$MM_ROOT"; chmod 700 "$MM_ROOT"     # host-side guard: rendered configs hold secrets
 # Ad media (internal spec 2026-10-11 §5.10): private uploads/originals/work (0750), and the
@@ -74,10 +88,12 @@ install -d -m 0755 -o 100 -g 101 "$MM_ROOT/web/ads" "$MM_ROOT/web/ads/r"
 # The domain is known before preflight, except --no-domain's, which is derived from the
 # PUBLIC_IP preflight finds. preflight needs it for the AAAA check.
 if [ -n "$SUBDOMAIN" ]; then DOMAIN="$SUBDOMAIN.matrixmedia.app"; fi
+mm_step check
 preflight "$DOMAIN"
 # Before anything below changes the install: a re-run over a completed install is an
 # upgrade (main is the newest release), and the backup is its only way back.
 preinstall_backup
+mm_step config
 cp -r "$HERE/templates" "$MM_ROOT/"; cp "$HERE/docker-compose.tmpl.yml" "$MM_ROOT/"
 cp "$HERE/versions.env" "$MM_ROOT/"   # the pinned image set; passed to compose ahead of .env
 MM_TEMP_MODE=false
@@ -185,12 +201,14 @@ ln -sf "$HERE/mmctl" /usr/local/bin/mmctl
 # an operator's own site; refreshes the copy an earlier run wrote.
 seed_landing "$HERE/landing" "$DOMAIN" "$SUPPORT_EMAIL" \
   || die "could not put the front page into $MM_ROOT/web/landing (see above)"
+mm_step download   # stack_up marks `start` once the images are in
 stack_up matrixmedia
 
 # bootstrap: provision the OWNER's admin account (so the server owner logs into
 # their deployment with the username/password they choose — typically the same
 # as their main-service login), capture a token, re-render mm-core env, restart.
 # A re-run whose stored token still works keeps it and signs nobody in (lib/bootstrap.sh).
+mm_step owner
 bootstrap_owner "$DOMAIN"
 render_templates
 # Via compose_env_files, NOT a hand-rolled --env-file pair: this is the installer's LAST
@@ -207,6 +225,7 @@ wait_healthy matrixmedia 120 || die "mm-core did not become healthy after its re
 retire_old_admin_token "$DOMAIN"
 wait_http "https://matrix.$DOMAIN/mm/v1/announcements/active" 200 30 || true
 
+mm_step verify
 # shellcheck disable=SC1091
 source "$MM_ROOT/.env.secrets"
 self_smoke "$DOMAIN" "${MM_ADMIN_TOKEN:-}"
@@ -230,6 +249,10 @@ if [ "$PAYMENTS" = false ] && [ -n "${MM_STRIPE_SECRET_KEY:-}" ] && [ -n "${MM_S
   warn "payments stay off: the Stripe keys are set but MM_STRIPE_CONNECT_WEBHOOK_SECRET is not. mm-core will not start with Stripe on and that secret missing. Create the Connect webhook endpoint (/_mm/webhooks/stripe/connect, api_version 2023-10-16), set MM_STRIPE_CONNECT_WEBHOOK_SECRET (at least 32 characters) in the environment and re-run the installer, or enter it in Operator Console → System → Settings → Monetization."
 elif [ "$PAYMENTS" = false ]; then log "payments are off (no Stripe keys given). To take payments: Operator Console → System → Settings → Monetization, enter the Stripe secret key and the two webhook secrets (own account and Connect), turn payments on, then Apply & restart."; fi
 [ "$MM_TEMP_MODE" = "true" ] && warn "TEMP install: expect a browser certificate warning; this server cannot federate and its identity is disposable."
+# The machine-readable summary (lib/common.sh: the progress protocol). No secret in it:
+# where the owner's password is kept, never the password.
+write_install_result "$MM_ROOT/install-result.json" "$DOMAIN" "$ADMIN_USER" "$MM_TEMP_MODE" "$DEMO" "$PAYMENTS"
+if [ -n "${MM_PROGRESS_FILE:-}" ]; then printf 'done\t%s\n' "$DOMAIN" >> "$MM_PROGRESS_FILE"; fi
 # Not the bare https://matrix.$DOMAIN: that is the public front page (seed_landing above);
 # owners sign in at the Operator Console.
 log "DONE. Operator Console: https://matrix.$DOMAIN/_mm/dashboard/ (sign in as @$ADMIN_USER:$DOMAIN) | Matrix apps: homeserver https://matrix.$DOMAIN | calls: https://call.$DOMAIN | password: $MM_ROOT/admin.credentials | status: mmctl status"

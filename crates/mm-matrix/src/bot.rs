@@ -95,18 +95,18 @@ pub fn parse_command(body: &str) -> Option<BotCommand> {
 
 /// Replies to parsed bot commands.
 ///
-/// No command is wired to a real action yet, so every command except `help`
-/// says plainly that it is not available in chat, and `help` says the same
-/// for the command list. The reply is posted as `m.notice`.
+/// MatrixMedia has no chat commands: clients use the API. Every command
+/// except `help` answers that it is not available in chat, and `help` says
+/// there are none. The reply is posted as `m.notice`.
 #[derive(Clone)]
 pub struct BotExecutor {
     _hs_client: HomeserverClient,
 }
 
 const NOT_AVAILABLE: &str =
-    "This command isn't available in chat yet. Use the MatrixMedia app or Creator Studio.";
-const HELP_COMING_SOON: &str =
-    "Chat commands are coming soon. For now, use the MatrixMedia app or Creator Studio.";
+    "This command isn't available in chat. Use the MatrixMedia app or Creator Studio.";
+const HELP_NO_COMMANDS: &str =
+    "MatrixMedia has no chat commands. Use the MatrixMedia app or Creator Studio.";
 
 impl BotExecutor {
     /// Create a new bot executor.
@@ -126,7 +126,7 @@ impl BotExecutor {
         command: BotCommand,
     ) -> Result<String, mm_core::error::MMError> {
         let reply = match command {
-            BotCommand::Help => HELP_COMING_SOON,
+            BotCommand::Help => HELP_NO_COMMANDS,
             BotCommand::Live { .. }
             | BotCommand::End
             | BotCommand::Status
@@ -347,6 +347,16 @@ mod tests {
             .execute("!test:localhost", "@alice:localhost", BotCommand::Help)
             .await
             .unwrap();
-        assert_eq!(help, HELP_COMING_SOON);
+        assert_eq!(help, HELP_NO_COMMANDS);
+    }
+
+    /// Chat commands are not planned, so no reply may promise them.
+    #[test]
+    fn replies_promise_no_future_commands() {
+        for reply in [NOT_AVAILABLE, HELP_NO_COMMANDS] {
+            let lower = reply.to_lowercase();
+            assert!(!lower.contains("soon"), "{reply}");
+            assert!(!lower.contains(" yet"), "{reply}");
+        }
     }
 }

@@ -18,11 +18,11 @@ Items are grouped by area. Each limitation notes the planned resolution where ap
    SFU access tokens are cached for up to 60 seconds. A revoked token may remain
    valid for the remainder of the cache TTL.
 
-3. **No chat commands yet.**
-   Chat commands (`!mm live`, `!mm donate`, etc.) are coming soon; for now, use
-   the MatrixMedia app or Creator Studio. The bot answers a command with a
-   notice saying so. It does not perform Olm/Megolm decryption, so in encrypted
-   rooms it does not see commands at all.
+3. **No chat commands.**
+   MatrixMedia has no chat commands (`!mm live`, `!mm donate`, etc.); use the
+   MatrixMedia app or Creator Studio, which work through the API. The bot
+   answers a command with a notice saying so. It does not perform Olm/Megolm
+   decryption, so in encrypted rooms it does not see commands at all.
 
 4. **Widget support limited to Element Web/Desktop and SchildiChat.**
    The SolidJS streaming widget relies on the Matrix Widget API, which is currently

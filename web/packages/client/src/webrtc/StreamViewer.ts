@@ -233,7 +233,7 @@ export class StreamViewer {
   async connect(join: JoinStreamResponse, grant?: SwitchViewerGrant): Promise<void> {
     // A connect from outside supersedes a move rejoin still in flight, and
     // is a new start: it gets the full set of rejoin tries.
-    this.generation++;
+    const generation = ++this.generation;
     this.followingMove = false;
     this.moveTries = 0;
     if (!join.e2ee?.enabled && canConnectViaSwitch(join)) {
@@ -241,6 +241,11 @@ export class StreamViewer {
         await this.connectViaSwitch(join, grant);
         return;
       } catch (switchErr) {
+        // A disconnect() (or a newer connect()) while the switch attach was
+        // in flight — waiting for TURN credentials, say — superseded this
+        // connect: falling back to LiveKit now would connect a viewer the
+        // caller already let go.
+        if (this.generation !== generation) throw switchErr;
         try {
           await this.connectLiveKit(join);
           return;

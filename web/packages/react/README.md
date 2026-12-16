@@ -87,9 +87,16 @@ on from the node that join names — `state` goes `"reconnecting"`, then
 they all fail `state` ends as `"error"`. Without `rejoin` a move ends in
 `"disconnected"`. A stream that really ended is never rejoined.
 
+Pass `options.turnCredentials` for viewers behind networks that block direct
+media: before each connection the viewer fetches a short-lived credential for
+**your deployment's own** TURN servers (`GET /turn-credentials`, signed-in
+users only). The SDK has no TURN server of its own: without this option, or
+when the server has no TURN configured, viewers connect with STUN only.
+
 ```tsx
 const { mediaStream, state } = useViewer(joinable, {
   rejoin: () => client.joinStream(streamId),
+  turnCredentials: () => client.getTurnCredentials(streamId),
 });
 ```
 

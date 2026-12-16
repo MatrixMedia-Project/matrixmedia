@@ -96,7 +96,9 @@ is passed.
   ifconfig.me/ipify gives the wrong one or is blocked. With `MM_ALLOW_PRIVATE_IP=1` as
   well, a private (RFC 1918) address is accepted: a lab or LAN install, whose calls and
   streams reach only devices on that network. `--no-domain` then names it
-  `<ip-dashed>.sslip.io`.
+  `<ip-dashed>.sslip.io`. Neither is stored: set both again for every re-run and
+  `mmctl upgrade`, or a `--no-domain` install re-derives its name from the address
+  ifconfig.me sees and becomes a different server (the guided setup refuses that case).
 
 ### Re-running the installer
 

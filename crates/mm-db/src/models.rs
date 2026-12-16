@@ -188,12 +188,13 @@ fn default_content_rating() -> String {
     "general".to_string()
 }
 
-/// Normalise discovery tags: trim, lowercase, drop empties and
-/// duplicates, cap at 5 (categories-tags spec).
+/// Normalise discovery tags: trim, remove leading `#`s (a `#` inside a
+/// tag, as in `c#`, stays), lowercase, drop empties and duplicates, cap
+/// at 5 (categories-tags spec).
 pub fn normalise_tags(tags: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for tag in tags {
-        let t = tag.trim().to_lowercase();
+        let t = tag.trim().trim_start_matches('#').trim().to_lowercase();
         if !t.is_empty() && !out.contains(&t) {
             out.push(t);
         }
@@ -963,6 +964,15 @@ pub struct ContentCategory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalise_tags_removes_only_leading_hashes() {
+        let raw: Vec<String> = ["#C#", "##Music", "# jazz", "lo#fi", "#", "c#"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(normalise_tags(&raw), vec!["c#", "music", "jazz", "lo#fi"]);
+    }
 
     #[test]
     fn test_donation_status_roundtrip() {

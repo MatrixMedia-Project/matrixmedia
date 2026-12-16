@@ -79,7 +79,10 @@ When `docker ps` shows it `healthy`, run `docker exec matrixmedia mm-allinone cr
 One command installs everything on a fresh Ubuntu/Debian server (x86-64, 4 GB RAM, public IPv4): Synapse, LiveKit, mm-core, mm-switch, the dashboard and viewer, Element Call, HTTPS and the `mmctl` tool for backups and upgrades.
 
 ```bash
-# Try it (no domain needed; self-signed certificate, throwaway identity):
+# Guided setup: checks the server, asks a few questions, then installs and shows progress:
+curl -fsSL https://raw.githubusercontent.com/MatrixMedia-Project/matrixmedia/main/deploy/install.sh | sudo bash
+
+# Or with no questions. Try it (no domain needed; self-signed certificate, throwaway identity):
 curl -fsSL https://raw.githubusercontent.com/MatrixMedia-Project/matrixmedia/main/deploy/install.sh | sudo bash -s -- --no-domain --non-interactive
 
 # Your domain (point <domain>, matrix.<domain> and call.<domain> at the server first):

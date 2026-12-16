@@ -587,7 +587,9 @@ wz_screen_done() {
   fi
   if [ "$WZ_DEMO" = true ]; then wz_note "Demo payments: pretend money only. Never use it for a real audience."; fi
   wz_say ""
-  wz_say "  Next: take a first backup with  mmctl backup"
+  if ! ls "$MM_ROOT"/backups/config-*.gz >/dev/null 2>&1; then
+    wz_say "  Next: take a first backup with  mmctl backup"
+  fi
   wz_say "  Day to day:  mmctl status · mmctl check · mmctl logs <service>"
   wz_say "  Install log: $WZ_LOG"
   wz_say ""

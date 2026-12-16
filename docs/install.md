@@ -102,6 +102,25 @@ dig +short A matrix.<domain>     # must print <server-ip>
 
 ## Step 3: Run the installer
 
+**Guided (easiest):** run the installer with no options and answer its questions.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/MatrixMedia-Project/matrixmedia/main/deploy/install.sh | sudo bash
+```
+
+It checks the server first (processor, memory, disk, free ports, public IP, Docker), then asks:
+
+1. **Address:** *Try it now* (no domain needed) or *Use my own domain*. For your own domain it shows whether the three DNS records already point at this server, and lets you check again.
+2. **Owner account:** your username and password. Leave the password empty and the installer makes one and shows it at the end.
+3. **Payments:** off for now, or demo payments (pretend money, for trying tips and subscriptions).
+4. **Review:** a summary of your answers. Nothing changes until you confirm.
+
+It then installs, showing each step with a tick as it finishes, and ends with the addresses to open and the account to sign in with. The full log is in `/opt/mm/install.log`. If a step fails, it shows the step, the last lines of the log, and what to do next. Running the same command again is safe: it keeps your settings, secrets and data, and on a finished install it offers to update and repair it with the same settings.
+
+The guided setup needs a terminal. Over SSH that is the normal case; if it says it needs a terminal, use `ssh -t`, or one of the commands below.
+
+**Without questions:** pass the answers as options instead. The installer then asks nothing.
+
 **Try it:**
 
 ```bash
@@ -124,7 +143,7 @@ The installer:
 6. Creates your owner account.
 7. Tests itself.
 
-On the test server this took 3 to 4 minutes. When it's done, the last lines look like this:
+On the test server this took 3 to 4 minutes. The guided setup ends with a summary of the addresses and your sign-in. Run with options, the last lines look like this:
 
 ```text
 [mm] self-smoke passed

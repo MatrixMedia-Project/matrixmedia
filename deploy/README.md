@@ -8,6 +8,20 @@ suite — behind its own Traefik with automatic Let's Encrypt TLS.
 
 ## Install — pick one
 
+**Guided (asks a few questions):**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/MatrixMedia-Project/matrixmedia/main/deploy/install.sh | sudo bash
+```
+
+With no `--domain`/`--no-domain`/`--vendor-subdomain` and a terminal to ask in, the
+installer runs a guided setup (`lib/wizard.sh`): it checks the server, asks for the address
+(try-it or own domain, with a live DNS check), the owner account and payments, shows a
+review, then runs itself with the answers as the flags below and draws the steps as a
+checklist. `--wizard` forces it. `--non-interactive`, any mode flag, or no terminal at all
+(cloud-init, CI, `ssh host cmd` without `-t`) keeps the flags-only path. The questions are
+read from `/dev/tty`, so they work through `curl | sudo bash`.
+
 **Instant (nothing needed, throwaway):**
 
 ```bash
@@ -66,6 +80,23 @@ mm-core talks to Synapse's admin API with its own account, `@mm-core:<domain>`
 session. So the owner can change their password freely, and a re-run of the
 installer leaves the owner account alone unless `--admin-user`/`--admin-pass`
 is passed.
+
+### Driving the installer from a program
+
+- `MM_PROGRESS_FILE=<file>`: one tab-separated line per step as it starts
+  (`step <n> <total> <id> <label>`; ids `check config download start owner verify`) and
+  `done <domain>` at the end. A failed run ends after the step that failed, with a
+  non-zero exit code. The guided setup reads the same file.
+- `$MM_ROOT/install-result.json` (0600): written by a finished install. Domain, console,
+  studio, homeserver and call URLs, the owner's Matrix ID, the credentials file's path,
+  and whether the install is temporary or in demo mode. No secrets.
+- `MM_ADMIN_PASS=<password>`: the owner password, instead of `--admin-pass` (which
+  every local user can read in `ps`).
+- `MM_PUBLIC_IP=<ipv4>`: the server's public address, when the lookup through
+  ifconfig.me/ipify gives the wrong one or is blocked. With `MM_ALLOW_PRIVATE_IP=1` as
+  well, a private (RFC 1918) address is accepted: a lab or LAN install, whose calls and
+  streams reach only devices on that network. `--no-domain` then names it
+  `<ip-dashed>.sslip.io`.
 
 ### Re-running the installer
 

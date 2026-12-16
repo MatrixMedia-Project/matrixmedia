@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-16
+
 ### Added
 - **Direct Stripe charges: creators are the seller (default).** A creator who
   connects Stripe now gets a Standard account of their own, and their tips and
@@ -124,11 +126,489 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     (`parseEventNamespaces`, `matchEventType`), `AuthResult.eventNamespaces`, and
     the `X-MM-Client` header on every request (option `client`, `false` to omit
     it against an older mm-core whose CORS list lacks the header).
+  - Flutter SDK (`matrixmedia_flutter`): reads the
+    `event_namespaces` block from sign-in and refresh
+    (`MMAuthResult.eventNamespaces`, an `onEventNamespaces` callback), matches
+    event types under every announced name, and sends `X-MM-Client` on mm-core
+    requests. It waits at most 2 s for the app's version, and on the web sends
+    the header only to the page's own origin unless the app opts in. Against a
+    server that announces nothing it reads and writes the old names as before.
 - **Legacy wire-contract tests and REST compatibility check.** The legacy event
   names, payloads, stored ids and notice texts are pinned by tests, and the REST
   contracts are compared with a committed baseline
   (`contracts/api/baselines/`): a removed route or field, a changed type or a new
   required request field fails the build.
+- **Captions for recordings and live broadcasts (V057, V062), opt-in.** A
+  creator sets a default with `GET/PUT /_mm/client/v1/creator/me/captions`
+  (`default_opt_in`, off by default; `default_target_langs`), and a broadcast
+  overrides it with `GET/PUT /_mm/client/v1/streams/{id}/captions` (`opt_in`:
+  `inherit`, `on` or `off`; host only; 410 once the stream has ended). Nothing
+  is transcribed without opt-in, and a consent that cannot be read counts as
+  no. Without Postgres these routes answer 501 `MM_FEATURE_DISABLED`. Captions
+  are English source tracks only: `default_target_langs` is stored (V062) and
+  recordings carry `summaries` / `summary`, but nothing produces translations
+  or summaries yet.
+  - Recordings: when an opted-in broadcast's local recording is finalised, the
+    new `mm-caption-worker` transcribes it on CPU with whisper.cpp's small
+    model and writes a `.vtt` beside the recording, served as `text/vtt` under
+    `/_mm/recordings/`. Recording responses gain `caption_urls`, `summaries`
+    and `summary`, and the `feed.recording.available` event gains optional
+    `caption_url_hint` and `summary`. A video with no audio fails its caption
+    job at once with a clear error.
+    `POST /_mm/client/v1/recordings/{id}/captions/rerun` (admin only) queues a
+    recording again.
+  - Live: mm-switch taps an opted-in broadcast's audio from the moment it is
+    published, sends it to the new `mm-live-engine` (whisper-server), and sends
+    `{"type":"caption","segments":[…]}` to viewers on the `mm-control` data
+    channel. mm-core pushes the consent to the switch at stream start and when
+    it changes. While the engine is unreachable the broadcast runs without
+    captions; media is not affected. At finalise the switch saves a VTT of the
+    speech inside recorded spans only (record, pause, resume); when that is
+    empty the worker transcribes the recording instead.
+  - Apps and SDKs: the dashboard gets a Captions card under Profile →
+    Defaults, a per-broadcast switch in Creator Studio, and caption status and
+    a re-run on Recordings. The web viewer and widget show recording caption
+    tracks and a live overlay, and the widget's host view gets the
+    per-broadcast switch. The Android SDK gets caption tracks and a live
+    overlay. The Flutter SDK gets `getCreatorCaptions`, `getStreamCaptions`,
+    `setStreamCaptions`, `MMStreamConfig.captionsOptIn` (set before publish,
+    so a refused consent stops the go-live), `MMStream.captionBatches`, and
+    recording `caption_urls` / `summary`.
+  - **Upgrade note:** the compose template adds two always-on services,
+    `mm-caption-worker` (image `matrixmedia-mm-caption-worker`; Postgres, the
+    `mm-data` and `recordings-data` volumes, at most 2 CPUs and 2 GB) and
+    `mm-live-engine` (image `matrixmedia-mm-live-engine`), and sets
+    `MM_LIVE_CAPTIONS=1` and `MM_CAPTION_ENGINE_URL` on mm-switch.
+    `install.sh --build` and `mmctl build` build both images. The worker reads
+    its own settings from the environment only (`MM_CAPTION_MODEL`,
+    `MM_CAPTION_POLL_SECS`, `MM_CAPTION_STT_TIMEOUT_SECS`, …).
+- **Public share links for streams and recordings, with an optional Lightning
+  price (V058, V059, V060).** A host mints a link with
+  `POST /_mm/client/v1/streams/{id}/share-grants` or
+  `POST /_mm/client/v1/recordings/{recording_id}/share-grants` (`ttl_secs`,
+  `link_access`, `paywall_price_sats`, `share_type`) and revokes it with
+  `DELETE …/share-grants/{grant_id}`. Streams and recordings gain a
+  `link_access` posture, `members` (default) or `public`; a link works only on
+  a public one.
+  - Four link types (V060): `SHARE_FOR_ALL_FREE` and `SHARE_FOR_ALL_PAID`
+    admit any number of viewers; `SINGLE_SHARE_FREE` and `SINGLE_SHARE_PAID`
+    admit one connection and expire when it connects. A `*_FREE` link never
+    asks for payment, even on a priced target. Without `share_type` the type
+    follows the target's price; links minted before V060 keep their behaviour.
+  - Anonymous routes take the link's grant id as the only credential:
+    `POST /streams/{id}/public-join`, `POST /streams/{id}/public-view` and
+    `POST /recordings/{recording_id}/public-view`. An unknown, revoked, expired
+    or foreign link gets the same 404. A subscription-gated stream stays closed
+    to links (402 `MM_CONTENT_GATED`); a priced, unpaid one answers 402
+    `MM_PAYMENT_REQUIRED`, and an unpaid recording view withholds the media and
+    caption URLs. Each browser gets its own seat (`guest:{grant}:{join}`), so
+    mm-switch and the fleet census count every viewer.
+  - Lightning paywall: the host sets a price in sats with
+    `PUT /streams/{id}/paywall` or `PUT /recordings/{recording_id}/paywall`
+    (setting one needs monetization; clearing never does). A viewer gets an
+    invoice from `…/paywall/invoice`, paid to the host's Lightning Address
+    over LNURL-pay with its amount checked, and presents the preimage to
+    `…/paywall/proof`. Only the proof settles a claim; it returns an access
+    token for that link and target, stored only as a SHA-256 hash and dead
+    with the link. `…/paywall/status` reads a claim. Expired links and pending
+    claims are swept every 60 s.
+  - The fleet viewer proxy (`POST /_mm/fleet/v1/streams/{id}/api/viewers/offer`)
+    admits link viewers without a JWT: the offer carries `grant_id`, the
+    `viewer_token` from `public-join` and, on a priced link, the access token,
+    and the join gate runs again against them.
+  - Clients: `@matrixmedia/client` has `publicJoinStream` and
+    `publicViewStream`; the web viewer's Watch, Embed and Recording pages take
+    `?grant=` and show a paywall sheet (WebLN payment or a pasted
+    preimage). The Flutter SDK has `createStreamShareGrant`,
+    `revokeStreamShareGrant` and `shareWatchUrl`
+    (`/_mm/viewer/watch/<id>?grant=<g>`). In demo mode mm-fakestripe's fake
+    Lightning issues signed BOLT11 invoices with a documented test preimage,
+    and its LNURL callback uses plain HTTP for `.test`, `.local` and
+    `.localhost` hosts.
+- **Creator stream keys and WHIP ingest for OBS and other encoders (V061).** A
+  creator manages one stream key with `GET` / `POST
+  /_mm/client/v1/creator/me/ingest-key` (shown masked as `mm_live_…`; the full
+  key only once, at create or rotate), `POST …/ingest-key/rotate`,
+  `POST …/ingest-key/revoke` and `PUT …/ingest-key/default-room`, also from a
+  Creator Studio card. Keys are stored hashed.
+  - mm-switch accepts WHIP publishes (RFC 9725) at `POST /whip` with the key
+    as bearer token (or `POST /whip/{key}`), with `DELETE` and `PATCH
+    /whip/{session}`; behind the edge that is
+    `https://matrix.<domain>/_mm/switch/whip`. WHIP is on unless
+    `MM_WHIP_ENABLED=false`. The key is never logged or used as a metric
+    label.
+  - mm-switch resolves the key through mm-core's internal
+    `POST /_mm/internal/v1/ingest/resolve`, which starts a broadcast in the
+    key's default room or reuses the live one. When the encoder stops (WHIP
+    `DELETE`, or the publisher goes away) `POST /_mm/internal/v1/ingest/end`
+    ends it, once; that route refuses broadcasts started from the apps.
+  - H.264 from OBS: SPS/PPS sent as single NAL units are accepted, so late
+    joiners no longer get a black picture. Flutter SDK viewers offer two video
+    transceivers so both the VP8 and the H.264 switch track arrive, follow
+    `mm-control`'s codec choice, and never reuse a disposed stream on rejoin.
+- **Go-live and new-video posts reach followers through a personal room
+  (V065).** Following a creator now has mm-core's bot invite the follower into
+  a room of their own with that creator (room type `dev.matrixmedia.follow`);
+  only the bot posts there, and unfollowing removes the follower. When the
+  creator goes live (from an app or over WHIP) and when a recording is ready,
+  the bot posts the same `feed.*` events the feed already reads, so they show
+  in `GET /feed`. A post goes only to followers whose active tier is at least
+  the post's audience tier. Creators get `DELETE /discover/followers/{user_id}`
+  (remove a follower), `POST|DELETE /discover/block/{user_id}` (a blocked user
+  cannot follow and is banned from the room) and
+  `GET|PUT /discover/notify-prefs` (whether a new follower sees earlier posts;
+  on by default). Following is an MM API action, so only MatrixMedia apps get
+  these invites; hiding the rooms and joining them without a prompt are left
+  to the apps, which do not do it yet. Migration V065 adds `mm_follow_rooms`,
+  `mm_creator_blocks` and `mm_creator_notify_prefs`.
+- **Creator Studio on its own at `/_mm/studio/`.** The mm-web image now also
+  carries a build of the dashboard that holds only Creator Studio: Operator
+  Console pages are not in it, the role switcher is hidden, the root and
+  unknown paths open the Studio home, and a signed-in user who is not a creator
+  sees a notice instead of a page. The full dashboard at `/_mm/dashboard/` is
+  unchanged.
+- **Where live media flows is a server setting, with a shared relay pool
+  (V066).** `fleet.media_path` (`MM_FLEET_MEDIA_PATH`, live):
+  - `core` (default): the core's own switch serves every viewer and nothing is
+    rented.
+  - `relay_after_threshold`: once a stream has `fleet.relay_viewer_threshold`
+    viewers (`MM_FLEET_RELAY_VIEWER_THRESHOLD`, default 50), its new viewers go
+    to relays from one pool shared by all streams. A viewer stays on its relay
+    while that relay carries the stream, and is served by the core instead,
+    once, if the relay fails or does not answer within 8 s. A new relay pulls
+    the stream from the nearest relay that carries it, in chains of at most 3.
+    The pool follows demand up to `fleet.max_relay_nodes`
+    (`MM_FLEET_MAX_RELAY_NODES`, default 0, which rents nothing) and releases
+    idle relays.
+  - `relay_entry` is reserved and refused when saved.
+
+  A relay state can be saved only with `fleet.mode = on`, a switch auth secret,
+  `fleet.max_relay_nodes` of at least 1 and an enabled provider whose relays
+  can serve viewers, which today means Hetzner only; with another VPS provider
+  enabled beside it, a pool relay can be ordered there and never get a viewer.
+  Each stream keeps the
+  state in effect when it started, and with `fleet.mode` `frozen` or `off`
+  every state behaves as `core`. Per-stream viewer counts no longer count
+  relay-to-relay links. Migration V066 adds `mm_streams.media_path` and
+  `mm_fleet_relay_feeds`.
+  - **Upgrade note:** relays now serve viewers only in a relay state, so an
+    install that used `fleet.proxy_viewers` with manually leased relays must
+    select `relay_after_threshold`. `fleet.max_fanout_nodes_per_broadcast` is
+    no longer read. A relay in the shared pool cannot be released with drain
+    (409 `MM_LEASE_IN_SHARED_POOL`): lower `fleet.max_relay_nodes` or force
+    the release. A relay the core cannot reach for 5 minutes is treated as
+    empty.
+- **Streamer credits: relay delivery charged to the streamer's prepaid
+  account, off by default (V067).** The rules apply only when
+  `fleet.billing_enabled` is on and `fleet.ladder_mode` is not `observe`; with
+  the defaults nothing changes for streamers or viewers, and in `observe` the
+  account is charged and decisions are only logged. When they apply:
+  - An account's position is its balance, less usage metered but not yet
+    charged, less its share of relay billing periods still open.
+  - mm-core's bot writes notices into a private "MatrixMedia account" room: at
+    balances the operator lists (`fleet.credit_notify_at`), about
+    `fleet.credit_notify_before_minutes` (default 15) before the credits run
+    out, below zero, before and at the end of the minus allowance, and when a
+    top-up lifts the limits.
+  - Below zero a streamer cannot start a stream (402 `MM_BALANCE_TOO_LOW`; OBS
+    over WHIP sees a generic failure). A live stream carries on.
+  - At the end of the minus allowance (`fleet.credit_minus_allowance_minor`,
+    default 0) relay delivery stops for that stream and its viewers continue
+    from the core; the stream and its recording are untouched, and relays come
+    back after a top-up.
+  - Keep-active accounts are only notified and can go live below zero, down to
+    `fleet.credit_keep_active_threshold_minor` (default 0, no limit). A
+    streamer with no account is never refused and gets no relays.
+
+  `GET /_mm/client/v1/credits` gives the caller's balance, whether they can go
+  live, minutes left and the current notice. Operators get
+  `/_mm/admin/v1/streamer-accounts` (list, one account with its ledger, add
+  credits or an adjustment, the keep-active flag and per-streamer allowance;
+  every write audited) and a dashboard page, Streamer accounts, built on it.
+  Migration V067.
+  - **Upgrade note:** switching billing on no longer charges usage metered
+    while it was off: that backlog is written off, and an install that already
+    ran with billing on is treated as switching on for the first time. The
+    low-balance ladder no longer lowers quality, stops a recording or ends a
+    stream; `fleet.ladder_mode = full` behaves as `degrade`. One instance runs
+    the loop: while the rules are in force, stop the old instance before
+    starting the new one, or a notice can be sent twice. See also the Fixed
+    entry "The credit rules can be switched on from `.env`".
+- **Broadcasts can pause and resume (V068).** A paused stream stays `active`,
+  so apps keep treating it as live; the stream object, room list,
+  `active-mine` and widget answers gain `paused`, `paused_since` and
+  `pause_reason` (`host` or `publisher_gone`). The host pauses with
+  `POST /_mm/client/v1/streams/{id}/pause` (safe to repeat; 410 for an ended
+  stream; the switch refuses it for a WHIP source). When the host's app
+  connection drops, mm-switch holds the source instead of dropping it (WHIP
+  sources, such as OBS, are never held): it forwards nothing, pauses the
+  recording and sends
+  `{"type":"paused","source":…,"reason":…}` on `mm-control` to the
+  programme's viewers, late joiners included. A re-publish under the same id
+  now replaces the programme: viewers, the recorder (one file, the gap
+  collapsed) and the caption tap move to the new source, the old one is
+  stopped and viewers get `{"type":"resumed","source":…}`. This also fixes
+  resume for apps already in the stores, which were left on a dead source.
+  Resume no longer rewrites the room marker, so `state_event_id` stays the
+  same and comment threads no longer split. A 5 s watcher sets and clears the
+  pause from the switch's source list, the 60 s sweep ends a paused stream
+  once `auto_end_grace_secs` have passed since `paused_since` while its source
+  is not live, and a paused stream gets no ad. Apps in the stores ignore
+  `paused` and `resumed`. Metrics `mm_streams_paused`,
+  `mm_stream_pauses_total{reason}`, `mm_stream_pause_seconds` and
+  `mm_switch_programme_holds_total` (an upper bound: it also counts some
+  normal ends). Migration V068.
+- **Streams carry a category, tags, language and content rating, editable
+  while live (V069).** `POST /streams` takes `category_id`, `tags` (at most
+  5), `language` and `content_rating`, falling back to the creator's
+  defaults; stream answers and the room marker carry them.
+  `PATCH /streams/{id}` changes the title, category, tags, language or rating
+  for the host or a room manager (power level 50 or more) and republishes the
+  marker; a rating a moderator forced cannot be changed there.
+  `GET /discover/categories/{slug}` lists a category's live streams first,
+  then recordings, with `tag` and `lang` filters, and category answers include
+  `slug`. Migration V069 adds the fields to `mm_streams` and `mm_recordings`,
+  and `slug`, `external_id` and 9 seeded categories to
+  `mm_content_categories`.
+- **Search across the public catalogue (V071).** `GET /discover/search` finds
+  catalogue entries by title, host, category and tags, tolerating small typos,
+  and groups them by kind: an exact host match first, live before recordings.
+  Filters: category, tag, language. Mature content is hidden by default,
+  blocked creators are left out in both directions, and a tier-gated result
+  comes back `locked: true` without a room URL. Creator Studio gets a Discover
+  page (`/creator/discover`) on top of it, in the full and the studio-only
+  build. Migration V071 runs `CREATE EXTENSION IF NOT EXISTS pg_trgm`, which
+  the database owner can do on Postgres 13 and later; where it cannot, the
+  migration stops and the extension has to be granted once. It also adds
+  search indexes.
+- **Recommendations from the public catalogue (V072).** Trending now takes its
+  candidates from the catalogue, so a live public stream with no interactions
+  yet appears; before, it did not. For You is ranked from the same pool by the
+  user's own interactions with hosts and categories (never sent off the
+  homeserver), trending, freshness and quality, with at most 2 items per
+  creator, at most 40% from one category, a slot for a new creator and a
+  `reason` on every card (new value `new_creator`). Items from other servers
+  fill at most half a page and their reported viewer counts are capped at
+  100. A user can turn personalisation off (`GET|PUT /discover/prefs`); For
+  You then matches Trending. Related now tries the same creator, then the
+  same category, then trending, for recordings too. New
+  `GET /discover/continue-watching`, and `GET /discover/skeleton` (ordered ids
+  and reasons only: the contract for an external ranker). Search also matches
+  recordings' caption summaries, and `GET /_mm/federation/v1/search` answers
+  allow-listed servers in the shape of client search. Migration V072 adds
+  `mm_feed_impressions`, written for For You.
+- **Discovery across servers (V073).** While `federation.allow_list` is
+  empty, the catalogue endpoint and the puller below are closed, and while
+  `federation.directory_rooms` is empty nothing is announced.
+  - Feed events in rooms mm-core's bot has joined are mirrored into the
+    catalogue (live, recording, end), after the same checks as the feed. The
+    deny list (`federation.deny_list`) always wins; a non-empty allow list
+    limits whose streams are mirrored, and with an empty one every server not
+    denied is. An announcement is accepted only from the stream's own
+    server.
+  - `federation.directory_rooms` (`MM_FEDERATION_DIRECTORY_ROOMS`, restart,
+    empty by default): at stream start and when the host ends it, the bot
+    posts the same `feed.*` events into each listed room, for public,
+    discoverable, unencrypted streams only. Streams ended by the sweep are not
+    announced; other servers drop them when the entry expires.
+  - `GET /_mm/federation/v1/catalog?since=&limit=` returns the catalogue's
+    changes, deletions included (V073 adds `mm_catalogue_tombstones` and
+    `mm_catalogue_peers`). The caller names itself in an `x-mm-origin-server`
+    header, which is not authenticated; that name must be on the allow list,
+    and with an empty allow list every caller is refused. Every 5 minutes
+    mm-core pulls each allow-listed server, found through
+    `https://matrix.<server>/.well-known/matrix/matrixmedia`, keeps only
+    entries that server owns, and also mirrors its public room directory as
+    room entries. mm-core's own well-known now advertises
+    `catalog: {enabled, version: 1}`.
+  - The Traefik template routes `/_mm/federation/v1` to mm-core; it reached
+    mm-web and answered 404. An installed Traefik file gets the route at its
+    next render.
+  - The Helm chart's Synapse now sets `allow_public_rooms_over_federation:
+    true`, as the compose template already did, so other servers can list its
+    public rooms.
+- **OBS alert overlay (V074).** A creator makes an overlay link in Creator
+  Studio → Overlay (`/creator/overlay`, also in the studio-only build) and adds
+  it to OBS as a browser source: `/_mm/viewer/overlay/{token}` shows tip and
+  subscription alerts on a transparent page, with an optional chime, a
+  latest-supporters list and a goal bar. The page needs no sign-in: the token
+  is the only key, shown once and stored hashed. Routes under
+  `/_mm/client/v1/creator/me/overlay-token`: `GET`/`POST`, `POST …/rotate`,
+  `POST …/revoke`, `PUT …/config` (alert kinds, minimum tip, theme, sound,
+  goal, room scope) and `POST …/test` (a test alert through the real path).
+  The page reads `GET /_mm/client/v1/overlay/{token}/events` (server-sent
+  events from the newest event on, no replay on reconnect); revoking or
+  rotating the token ends it within about 5 s. Queuing an alert never fails a
+  payment. Migration V074 adds `mm_overlay_tokens` and `mm_overlay_events`.
+- **Chat badges for creators, moderators and subscribers (V075).**
+  `GET /_mm/client/v1/rooms/{room_id}/badges?user_ids=` (up to 100 ids)
+  returns each user's role in the room (creator at power level 100, moderator
+  at 50) and their tier badge from an active subscription to the room's
+  creator; the tier badge goes when the paid period ends. Who may ask, and
+  about whom, is limited (see Security). `GET|PUT /me/badge-prefs` lets a
+  user hide their own tier badge, at once. Tier `badge_url` is now saved and
+  returned by the tier create, update and list routes (the API dropped it
+  before), an empty `badge_url` means no badge, and the dashboard's My Tiers
+  page shows each tier's badge. Migration V075 adds the per-user opt-out.
+- **A switch node leaving the pool tells its viewers to move before it hangs
+  up.** When mm-core
+  evicts a node from its switch pool, it first has that node move each
+  programme's viewers: mm-switch sends
+  `{"type":"move","source":…,"reason":"drain"}` on `mm-control` and hangs
+  up, so an app that understands it can rejoin at once on a healthy node. New
+  switch route `POST /api/sources/{id}/move` (server role; `reason` `drain`
+  or `node_failed`; answers `{moved: n}`) and metric
+  `mm_switch_viewer_programme_moved_total{control}`. A node mm-core cannot
+  reach, the usual cause of an eviction, still just drops its viewers. Apps
+  do not act on `move` yet; the web viewer rejoins through its existing poll.
+- **Subscription lifecycle: failed payments, refunds, resume, tier changes,
+  receipts and a daily Stripe check (V076, V077).**
+  - Webhooks: `invoice.payment_failed` makes a subscription `past_due`, which
+    keeps access for 3 days past the period end; `invoice.paid` revives it and
+    records the hosted invoice as its receipt; `customer.subscription.updated`
+    syncs status, period, a pending cancellation and a tier change (matched by
+    `stripe_price_id`); `charge.refunded` and `charge.dispute.created` cancel
+    it and drop the access caches in the same request. Entitlements and the
+    tier gate now apply one rule.
+  - `POST /subscriptions/{id}/resume` clears a pending cancellation, or, for
+    an ended subscription, starts a new one on the same tier and returns a
+    `checkout_url` (purchases are web checkout only).
+    `POST /subscriptions/{id}/change-tier` moves to another active tier of the
+    same creator, prorated by Stripe. Only the subscriber can call either.
+  - `GET /_mm/client/v1/subscriptions` items add `price_cents`, `currency`,
+    `cancel_at_period_end` and `receipt_url`.
+  - A daily job compares each Stripe-backed subscription (active, past due or
+    incomplete; up to 500) with Stripe: status, period end and price.
+    Operators see the runs and start one with
+    `GET|POST /_mm/admin/v1/subscription-reconcile` or on the dashboard's
+    Subscriptions page; without Stripe a run records why it skipped.
+  - The README no longer labels monetization beta, and
+    `docs/legal/creator-terms.md` and `docs/legal/subscriber-terms.md` are
+    added as drafts pending legal review.
+  - Migrations V076 (`cancel_at_period_end`, `last_invoice_id`,
+    `last_invoice_url` on `mm_subscriptions`) and V077
+    (`mm_subscription_reconcile_runs`).
+- **Guided setup for the installer.** Run from a terminal with no options,
+  `install.sh` now asks its questions instead of failing with "domain
+  required": a server check (CPU, RAM, disk, ports 80/443, public IP, Docker),
+  the address (*Try it now* on `<ip>.sslip.io` with a self-signed certificate,
+  or your own domain, with a live DNS check for `D`, `matrix.D` and `call.D`
+  and the Let's Encrypt email), the owner account (an empty password generates
+  one, shown once at the end) and payments (off, or demo). After a review it
+  installs with a live step checklist and ends with the console and studio
+  URLs, the sign-in ID, the homeserver for apps and the call URL; a failed step
+  shows its last log lines and what to do next. Re-running over an existing
+  install offers update/repair with the same settings (backup first, owner
+  kept).
+  - The wizard re-runs `install.sh` with ordinary flags, so the flags path is
+    unchanged. It never starts with `--non-interactive`, with `--domain`,
+    `--no-domain` or `--vendor-subdomain`, or without a terminal (cloud-init,
+    CI, `ssh host cmd`).
+  - Start it with `sudo bash -c "$(curl -fsSL …/deploy/install.sh)"`. Piped
+    into sudo (`curl … | sudo bash`) the terminal cannot be read on Ubuntu
+    22.04+ and Debian 12 (sudo's `use_pty`); the wizard detects this and
+    prints the working command. `curl … | bash` as root works.
+  - `MM_ADMIN_PASS` passes the owner password from the environment instead of
+    `--admin-pass`, which shows in `ps`. `MM_PUBLIC_IP` overrides the public IP
+    lookup; with `MM_ALLOW_PRIVATE_IP=1` it may be an RFC1918 address for LAN
+    or lab installs (off by default). With `MM_PROGRESS_FILE` the installer
+    writes one line per step and `done <domain>` at the end. A finished
+    install writes `$MM_ROOT/install-result.json` (0600: URLs, owner ID,
+    credentials-file path, no secrets).
+- **Search on every server, with browse, unlist and privacy gates.** New
+  `GET /_mm/client/v1/discover/search` works with payments off. It is for
+  signed-in users, limited per user by `server.search_rate_limit_per_minute`
+  (`MM_SEARCH_RATE_LIMIT_PER_MINUTE`, default 60, live; 429 over it). Results
+  include streams, recordings and creators, listed public channels
+  (`kind=room`, kept current by a 60 s job) and categories (`kind=category`,
+  never federated); a creator is listed from their first stream. An empty `q`
+  with `type` or `category` browses ("Live now" with `type=live`, category
+  pages); with neither it answers 200 and `[]`. Results carry
+  `min_tier_level`, so locked cards can show the tier needed.
+  - Only listed public channels are catalogued: in the room directory, public
+    join rule, not encrypted, MatrixMedia on. Search, trending, related and
+    the catalogue export to peers hide suspended hosts, unlisted or E2EE
+    streams, and hidden or not-ready recordings. Feed events create no
+    catalogue rows; remote content arrives only through catalogue sync.
+  - Unlist switch: `POST /streams` and `PATCH /streams/{id}` take
+    `discoverable` (default true), and stream responses return it. A room
+    manager can unlist, but only the host can list a stream again (401
+    `MM_FORBIDDEN`). A `PATCH` updates the stream's search entry with its new
+    title, category, tags, language and rating.
+  - The catalogue is reconciled at startup, and admins can run
+    `POST /_mm/admin/v1/catalogue/backfill` (dry run by default). Hide,
+    delete, suspend and deactivate remove rows; undo restores them.
+    Deactivating an account (moderation or
+    `POST /_mm/admin/v1/synapse/deactivate/{user_id}`) also suspends it, and
+    a creator deactivated directly in Synapse is suspended at the next
+    reconcile (needs `MM_SYNAPSE_ADMIN_TOKEN`; skipped with a warning
+    without it).
+  - A creator's result shows their Synapse display name when the profile name
+    is only a placeholder (blank, their user id or its localpart).
+  - `GET /discover/categories/{slug}` is built from search and needs sign-in.
+    Trending counts only streams that can be catalogued, and related follows
+    the same rules as search. When a stream's rating is forced, a `PATCH` that
+    resends it is accepted and one that changes it is refused (401
+    `MM_FORBIDDEN`) before anything is written.
+- **Edit a live stream's title, category, tags and language; viewers see it
+  at once.** The host or a room manager (power level 50 or more) edits with
+  `PATCH /_mm/client/v1/streams/{id}`: at most 10 edits per stream per minute
+  (429 `MM_RATE_LIMITED`; refused callers and empty edits don't count), a
+  trimmed title of 1–140 characters, `null` clears `category_id` or
+  `language`, `[]` clears tags, and an absent field stays as it is. On go-live
+  and edit, tags lose their leading `#`s (`##Music` → `music`, `#C#` → `c#`);
+  a `#` inside a tag stays. An edit keeps the stream's comment anchor
+  (`state_event_id`) and every field of the re-posted stream announcement,
+  and the feed cards in the stream room and followers' follow rooms get the
+  new title. Creator Studio's "Live now" card gets "Edit info". The web viewer
+  re-reads a live stream every 4 s, and a share-link viewer whose single-use
+  link was spent on joining keeps watching. Client libraries:
+  `updateStreamInfo` in `@matrixmedia/client` and the Flutter SDK
+  (`MMStreamInfoChanges`, `MMStream.applyInfo`). Apps already in the stores
+  show one extra "stream started" card per edit until they are updated.
+- **A failed renewal keeps access for 3 days, counted from the failure
+  (V082).** Migration V082 adds `mm_subscriptions.past_due_since`, which a
+  trigger sets when a row becomes `past_due`, keeps through later failed
+  payments and clears when the row leaves `past_due`. Entitlement, the tier
+  gate and badges grant access while `past_due_since` is less than 3 days
+  old, rather than 3 days past `current_period_end`, which Stripe moves
+  forward when it attempts a renewal. Rows already `past_due` are backfilled
+  with the earlier of now and their period end.
+- **Operators can link their creator and subscriber terms.** New settings
+  `monetization.creator_terms_url` and `monetization.subscriber_terms_url`
+  (`MM_CREATOR_TERMS_URL`, `MM_SUBSCRIBER_TERMS_URL`; live; `http(s)` only)
+  and a public route `GET /_mm/client/v1/legal` that returns both, or `null`
+  when unset. The subscription checkout return pages link the subscriber
+  terms and the payout-setup return page the creator terms. Creator Studio's
+  My Tiers shows "Platform fee: N%" (or "No platform fee") with the terms
+  links, and My Earnings the creator terms link. A link that is not `http(s)`
+  is not shown.
+- **Creator Studio: labelled keys.** Profile → Defaults gets a card under the
+  stream key card to list, create, rotate and revoke labelled keys: label,
+  scopes (`ingest.publish`, `analytics.read`), a room for ingest keys and an
+  optional expiry. A new key is shown once and never stored by the browser;
+  revoked keys stay listed. On a server without the key routes the card says
+  labelled keys are not available.
+- **Plugin contract v1.0, developer guides and a WHIP gateway example.**
+  `contracts/plugin/v1/` states what a third-party plugin may rely on: WHIP
+  ingest (statuses, error bodies, one retry rule), primary and labelled keys,
+  the `dev.matrixmedia.*` events, the `<mm-stream>` widget and the change
+  policy (additive only; two minor versions or 90 days before a removal).
+  Webhooks and the plugin manifest are stubs. `conformance/run.sh` checks a
+  WHIP endpoint (`MM_SWITCH_URL`, `MM_TEST_KEY`). `docs/plugins/` adds an
+  ingest quick start, a contract reference, a chat-bot guide, the viewer embed
+  and an `llms.txt` for AI agents; `examples/plugin-whip-gateway/` is a Go
+  gateway that publishes an ffmpeg feed over WHIP. Known v1.0 issue:
+  mm-switch's WHIP `Location` header leaves out the `/_mm/switch` prefix, so
+  clients build the session URL from the WHIP endpoint.
+- **Flutter SDK: search, go-live discovery fields and MP4 playback.**
+  `discoverSearch({q, type, category, limit, cursor})` calls
+  `GET /_mm/client/v1/discover/search`. `MMStreamConfig` gains `categoryId`,
+  `tags`, `language` and `discoverable` (default `true`), which `createStream`
+  and `MMClient.startStream` send. `MMRecording` gains `mp4Url` and
+  `preferredPlaybackUrl` (the MP4 when there is one, else the WebM). A
+  non-JSON error body, such as a proxy's plain-text 429, now raises
+  `MMException` with the HTTP status instead of a `FormatException`.
 
 ### Changed
 - **Creator Lightning payments go only to the creator's own Lightning Address.**
@@ -157,6 +637,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   **Upgrade note:** a server that relied on the implicit 10% must now set the
   fee itself. Creators who already have a profile keep the fee stored on it;
   lowering it is the operator's call.
+- **A streamer can no longer join their own live stream as a viewer.**
+  `POST /_mm/client/v1/streams/{id}/join` and the fleet viewer proxy's offer
+  answer 403 `MM_FORBIDDEN` when the caller hosts the stream: a watcher seat
+  would count the host for ads, watch time and capacity. In 0.11.0 the host
+  could join their own gated stream. Host-side paths (resume, monitor) are not
+  affected.
+- **The smoke check also probes the front page.** `install.sh`, `mmctl check`,
+  `mmctl doctor` and `mmctl upgrade` now fail their smoke check when
+  `https://matrix.<domain>/` does not answer 200.
+- **Cancelling a subscription keeps access to the end of the paid period.**
+  `DELETE /_mm/client/v1/subscriptions/{id}` on an `active` subscription no
+  longer ends it at once: it sets Stripe's `cancel_at_period_end`, the status
+  stays `active`, access ends at `current_period_end`, and resume undoes the
+  cancel. `past_due` and `incomplete` subscriptions end at once, and
+  cancelling an `incomplete` one also expires its open Checkout Session. A
+  Stripe failure answers 402 and changes nothing; cancelling an `expired`
+  subscription answers 400. Lapsed pending cancels are ended by a sweep every
+  5 minutes and before `GET /subscriptions` answers.
+- **The chat bot no longer promises commands.** MatrixMedia has no chat
+  commands. A recognised `!mm` command now gets "This command isn't available
+  in chat. Use the MatrixMedia app or Creator Studio.", and `help` or an
+  unknown command gets "MatrixMedia has no chat commands. Use the MatrixMedia
+  app or Creator Studio." Before, some commands answered as if they had done
+  something ("Content gate set to Tier 3"). The README and docs no longer
+  tell people to use them.
 
 ### Breaking (library API)
 - `mm_matrix::feed_indexer::MemberResolver::power_levels` is replaced by
@@ -216,6 +721,152 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A go-live refused for balance leaves a trace.** A 402
   `MM_BALANCE_TOO_LOW` at stream start wrote no log line. mm-core now logs one
   `info` line and counts `mm_go_live_refusals_total{reason="balance"}`.
+- **The web viewer plays live streams on switch-native deployments.** Hosts
+  publish only to mm-switch, but the viewer subscribed only through LiveKit,
+  so every watch and embed page showed "No active stream". The new
+  `SwitchViewer` in `@matrixmedia/client` connects to mm-switch with the
+  join's switch credentials (audio then video, receive-only, the `mm-control`
+  channel opened before the offer) and falls back to LiveKit once; E2EE
+  streams stay on LiveKit. Its ICE list is fixed in the SDK and points at
+  `steegler.com`'s TURN server (UDP, then TCP), not the deployment's own.
+  Also fixed:
+  - `@matrixmedia/client` called the default `fetch` unbound, so every join
+    failed in strict browsers ("Illegal invocation");
+  - the viewer read the stream's snake_case JSON as camelCase, so every live
+    stream looked idle;
+  - switch audio is played, and `@matrixmedia/react`'s `useViewer` handles
+    switch tracks;
+  - playback the browser blocked before any user gesture starts on the first
+    tap, key press or volume change;
+  - Watch and Embed show join errors instead of failing silently.
+- **The fleet viewer proxy delivers media.** It returned the switch node's
+  whole `{"id","answer"}` body as its `answer`, so no proxied viewer got an
+  SDP answer (web viewers fell back to LiveKit); it now returns the inner
+  answer, and 503 when the node's has none. A room member who presented the
+  switch viewer token from `/join` in `Authorization`, as the shipped apps do,
+  got 401 `MM_INVALID_TOKEN` because the proxy accepted only an MM JWT. It now
+  verifies that token (signature, viewer role, stream), requires a live member
+  seat for the same viewer, then applies the room's usual viewer gate.
+- **Relay (fan-out) servers rented through a provider's API boot the switch
+  and serve viewers.** A rented server booted stock Ubuntu with nothing
+  listening, so it never became healthy. mm-fleet-runner now boots it with
+  cloud-init that installs Docker and runs the mm-switch image as a fan-out
+  node, with `MM_SWITCH_AUTH_SECRET` in the server's user data and an operator
+  SSH key installed at create (Hetzner `ssh_keys`, key-only access). It marks
+  a node healthy once its switch answers an authenticated `GET /api/sources`,
+  and orders the teardown of one still silent after 20 minutes. Also fixed:
+  - a node's address read back from Postgres with `/32`, which broke the URL
+    the runner probed and the pool dialed;
+  - relays were told to subscribe to the origin's docker-internal
+    `http://mm-switch:7890`; they now get `{public_url}/_mm/switch` when the
+    deployment has a public URL;
+  - Hetzner nodes were stored with no viewer capacity, so no viewer was ever
+    placed on them; they now get 80.
+  - **Upgrade note:** new settings `fleet.fanout_image`
+    (`MM_FLEET_FANOUT_IMAGE`) and `fleet.fanout_ssh_key`
+    (`MM_FLEET_FANOUT_SSH_KEY`, the key's name at Hetzner), both read at
+    start. The runner refuses to rent while the image, the key or
+    `MM_SWITCH_AUTH_SECRET` is missing. The compose template passes all three
+    to mm-fleet-runner and defaults the image to
+    `ghcr.io/matrixmedia-project/matrixmedia-mm-switch:latest`
+    (`deploy/versions.env`); set it in `.env` to pin a version.
+- **Flutter SDK: a broadcast recovers from a dead uplink, and connects where
+  UDP is blocked.** A publisher whose connection was up but sent nothing left
+  a broadcast with no media and an empty recording. The SDK now samples the
+  bytes sent every 2.5 s; after about 10 s without growth it closes the
+  connection and publishes the same stream again with the tracks it already
+  has (no new permission prompt), at most 3 times, then sets
+  `MMStream.publisherFailed` for the host UI. The ICE list gains a TCP TURN
+  entry after the UDP one, for networks that drop all UDP to the media host;
+  like the web viewer's, it is fixed in the SDK and points at `steegler.com`'s
+  TURN server. Concurrent joins of one stream are merged, a repeated switch
+  connect is a no-op, and each join makes one pre-roll decision.
+- **mm-switch limits resends, so a lossy link no longer multiplies traffic.**
+  mm-switch answered every resend request (NACK) in full, each time it was
+  asked, so on a lossy or congested link the resends caused more loss. A
+  packet is now sent again at most 3 times, at least 100 ms apart, and resends
+  per stream stay within a share of the programme's packet rate
+  (`MM_SWITCH_RESEND_BUDGET_PERCENT`, 0–100, default 25), with a floor and a
+  burst so a lost keyframe can still be repaired. Requests for packets never
+  sent or no longer buffered are dropped. New metric
+  `mm_switch_resend_requests_total{result}`; resends are still not counted in
+  `mm_switch_egress_bytes_total`. In a local test with pion viewers, a viewer
+  losing 50% drew 9.6× the stream before and 1.2× after; browser and phone
+  viewers were not tested.
+- **Subscribing again, Stripe webhooks, refunds and receipts.**
+  - A repeat `POST /_mm/client/v1/subscriptions` answered 500. A live
+    (`active`, `past_due`) subscription now answers 409
+    `MM_ALREADY_SUBSCRIBED` (new error code) before any checkout is created;
+    an `incomplete`, `cancelled` or `expired` one reuses its row with a fresh
+    checkout and keeps its `subscription_id`, resume included. Restarting a
+    row closes its previous checkout; if that one was already paid, the answer
+    is 409.
+  - Stripe webhooks are retried instead of lost: a failure that can pass
+    (database, Redis, homeserver, Stripe 5xx or network) answers 503 so
+    Stripe redelivers, and the event is recorded only once processing
+    finishes. `customer.subscription.updated`, `invoice.paid` and
+    `invoice.payment_failed` re-read the subscription from Stripe, so a late
+    event cannot roll a row back. At most a quarter of the database pool
+    (1–4) processes webhooks at once.
+  - A full refund or a dispute revokes access at once and cancels the Stripe
+    subscription, so it stops renewing. A partial refund changes nothing.
+  - A receipt is recorded only from the subscription's latest invoice, so a
+    late older `invoice.paid` cannot replace a newer one.
+  - A donation's side effects (metrics, overlay alert, Matrix event) run in a
+    task of their own, outside the webhook's 30 s limit, so a slow homeserver
+    no longer loses the donation event; a replayed checkout does not repeat
+    them.
+  - The subscription reconcile also checks `cancelled` subscriptions from the
+    last 35 days and reports those Stripe still bills; it stays report-only.
+- **Viewers of a stopped relay move instead of hearing the stream ended
+  (relays are experimental).** When relay delivery stops for a stream that is
+  still live, mm-core removes the source from each relay with
+  `?viewers=move`, and mm-switch tells those viewers `{"type":"move"}`
+  instead of `ended`; a rejoin lands on the origin. mm-core and mm-switch can
+  be updated in either order. The web viewer now follows a `move`:
+  `StreamViewer` in `@matrixmedia/client` takes a `rejoin` callback, emits
+  `moved`, `reconnecting` and `reconnected`, and tries at most four times
+  (after 0, 1, 2 and 4 s) before `disconnected`; `@matrixmedia/react`'s
+  `useViewer(joinable, { rejoin })` passes it through. Without `rejoin` a
+  move ends in `moved` then `disconnected`. `ended` is unchanged.
+- **Viewers on a relay see the join ad.** A relay could not fetch the ad file
+  from the main server's internal address, so its viewers saw only the app's
+  countdown while the ad was still counted. mm-core now gives a relay the
+  file's public address with its SHA-256 and size, and mm-switch downloads the
+  file before it answers `POST /api/sources/file` and caches it by hash (128
+  MiB, least recently used first). When the node cannot get the ad, the app
+  gets no ad (`ad_unavailable`) and no impression is counted. A failed
+  download is remembered for 30 s, and the first viewers on a node without
+  the file wait up to 5 s. An ad file over 128 MiB is now refused. New metrics
+  `mm_switch_ad_file_total{result}`, `mm_switch_ad_file_errors_total{reason}`
+  and `mm_switch_ad_file_cache_bytes`.
+- **A self-host's front page and Creator Studio no longer answer 403.**
+  `https://matrix.<domain>/` served an empty folder, and the compose template
+  mounted an empty host folder over the Creator Studio built into mm-web, so
+  `/_mm/studio/` answered 403 and its deep links 500. The installer now seeds
+  `$MM_ROOT/web/landing` with a small welcome page (server name, links to
+  Creator Studio and the Operator Console, how to sign in, a contact address;
+  no scripts, nothing loaded from other servers). It writes only into an empty
+  folder or its own unchanged copy, so an operator's own site is left alone.
+  New `--support-email` (kept as `MM_SUPPORT_EMAIL`) sets the public contact
+  address; without it the page shows `--email`. The studio mount is gone from
+  the template, and `self_smoke` probes `/_mm/studio/`. An existing install
+  keeps the old mount until `install.sh` is re-run (or `mmctl upgrade --to`);
+  until then `self_smoke` warns.
+- **Demo payments: subscriptions can be cancelled, resumed, changed and
+  renewed.** The fake Stripe (`mm-fakestripe`, demo mode only) kept no
+  subscription state. It now stores subscriptions (`MM_FAKESTRIPE_STATE_FILE`,
+  on the new `fakestripe-data` volume in the compose template), answers the
+  subscription and checkout-expiry routes mm-core calls, renews due periods,
+  and re-sends undelivered renewal webhooks with backoff (from 60 s doubling
+  to 1 h, for 3 days; with `MM_FAKESTRIPE_REDELIVERY_BACKOFF=off` it re-sends
+  every 60 s with no limit). `mmctl fakestripe-seed` adopts existing demo
+  subscriptions without sending webhooks. mm-core's subscription reconcile
+  runs its first pass 60 s after boot and counts an unparsable id as one
+  mismatch instead of aborting the run.
+- `mmctl check`, `mmctl restore` and `mmctl uninstall --purge` no longer exit
+  2 without a message when no backup exists yet; on a fresh install
+  `mmctl check` printed nothing.
 
 ### Security
 - **The edge re-attach helper keeps the ad media worker sandboxed.**
@@ -242,6 +893,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   joined it. Everyone else gets the same response shape with empty `roles`
   and null tier fields. Badges therefore need `MM_SYNAPSE_ADMIN_TOKEN`:
   without it every caller is treated as outside the room.
+- **Share-link access keys are kept out of mm-core's and mm-switch's logs.** A
+  share-link viewer is named after the link's share grant id, which is the
+  link's access key, and both services printed it in their logs: in viewer
+  and ad ids, and in the path of a revoke request. They now replace the grant
+  id in every line with `~` and the first 8 hex digits of its SHA-256, the
+  same tag in both, so one link's lines can still be followed. mm-server and
+  `mm-fleet-runner` log through the filter; the ids themselves, database rows,
+  API answers and metrics are unchanged. A guest seat is now always named with
+  the canonical spelling of the grant id: a seat named with another spelling
+  before (only if a client sent one) must join again, and a spent single-use
+  link then refuses it. Lines already written keep the ids until the grants
+  expire or are revoked, and the reverse proxy's access log (share links
+  carry `?grant=`), LiveKit and Synapse are not covered.
+- **lk-jwt-service's health route is closed to the internet, and its token
+  route is rate-limited.** The Traefik template answers `/lk-jwt/healthz`
+  only for addresses in `MM_VPN_CIDR`, set in the host `.env`; unset, it
+  defaults to loopback, so the route is closed from outside. Probe it on the
+  internal network instead (port 8080 of the lk-jwt-service container). The
+  token route stays public for Element Call and is limited to 20 requests a
+  second on average, with bursts of 40. Takes effect at the next render of
+  the Traefik template.
+- **Only a joined member of a room can go live in it.** `POST /streams` never
+  checked the caller's membership, so any signed-in user could start a stream
+  in any room, even one with an empty id, and the bot announced it there if
+  it was in the room. The caller must now have joined the room (Synapse admin
+  `joined_rooms`, failing closed); otherwise the answer is 401 `MM_FORBIDDEN`
+  with its own message for each case (not joined, no
+  `MM_SYNAPSE_ADMIN_TOKEN`, lookup failed). A malformed `room_id` (empty, an
+  alias, a user id, over 255 bytes) is 400 `MM_INVALID_REQUEST`. WHIP ingest
+  starts take the same check (the encoder sees 403 "stream key not accepted";
+  mm-core's log names the reason), and an ingest key's default room (create,
+  rotate, `PUT /creator/me/ingest-key/default-room`) must be a joined room.
+  **Upgrade note:** without `MM_SYNAPSE_ADMIN_TOKEN` no stream can start, from
+  the apps or from an encoder. The installer provisions it, and the self-host
+  example (`examples/selfhost/`) now sets it.
 
 ## [0.11.0] - 2026-11-08
 
@@ -1063,7 +1749,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - AGPL-3.0 + Commercial dual license
 - Security audit passed (see docs/security-audit.md)
 
-[Unreleased]: https://github.com/MatrixMedia-Project/matrixmedia/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/MatrixMedia-Project/matrixmedia/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/MatrixMedia-Project/matrixmedia/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/MatrixMedia-Project/matrixmedia/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/MatrixMedia-Project/matrixmedia/releases/tag/v0.10.0
 [0.1.0]: https://github.com/MatrixMedia-Project/matrixmedia/releases/tag/v0.1.0

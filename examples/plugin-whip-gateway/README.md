@@ -8,7 +8,7 @@ The normative rules are in the plugin contract:
 [`contracts/plugin/v1/ingest.md`](../../contracts/plugin/v1/ingest.md) and
 [`contracts/plugin/v1/keys.md`](../../contracts/plugin/v1/keys.md). Requires a
 MatrixMedia server with plugin contract v1.0 (the server release that
-contains migration V080: on `development` now, not yet in a tagged release)
+contains migration V080: v0.12.0 or later)
 for labelled keys; the creator's primary stream key works on any server with
 WHIP ingest.
 

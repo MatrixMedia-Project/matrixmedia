@@ -8,8 +8,7 @@ The machine-readable API description is
 [`contracts/api/mm_api_v1.yaml`](../../contracts/api/mm_api_v1.yaml).
 
 Requires a MatrixMedia server with plugin contract v1.0: the server release
-that contains migration V080 (on `development` now, not yet in a tagged
-release).
+that contains migration V080 (v0.12.0 or later).
 
 ## Conventions
 

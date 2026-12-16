@@ -6,8 +6,7 @@ with the example bridge in
 [`examples/plugin-whip-gateway/`](../../examples/plugin-whip-gateway/README.md).
 
 Requires a MatrixMedia server with plugin contract v1.0: the server release
-that contains migration V080 (on `development` now, not yet in a tagged
-release). The normative rules are in
+that contains migration V080 (v0.12.0 or later). The normative rules are in
 [`contracts/plugin/v1/ingest.md`](../../contracts/plugin/v1/ingest.md)
 and [`contracts/plugin/v1/keys.md`](../../contracts/plugin/v1/keys.md); this
 guide only shows how to use them.

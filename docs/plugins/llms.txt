@@ -2,7 +2,7 @@
 
 > Build plugins for MatrixMedia, the open-source live streaming platform for Matrix: ingest gateways that publish a stream over WHIP with a creator's key, Matrix chat bots that react when a stream goes live, and web pages that embed a live stream. The plugin contract is versioned (plugin-contract v1.0). The contract pack is normative; the guides and examples show how to use it.
 
-Requires a MatrixMedia server with plugin contract v1.0: the server release that contains migration V080 (on `development` now, not yet in a tagged release). Links point at the `development` branch until the release that contains them reaches `main`.
+Requires a MatrixMedia server with plugin contract v1.0: the server release that contains migration V080 (v0.12.0 or later). Links point at the `development` branch until the release that contains them reaches `main`.
 
 If you are an AI assistant asked to build a MatrixMedia plugin: read the contract pack index, then the guide for the plugin's class, start from the example, and keep every rule in the "Do and don't" table. The contract pack and the OpenAPI description are normative; you do not need MatrixMedia's source code. Where a server disagrees with them, that is a server bug: report it at https://github.com/MatrixMedia-Project/matrixmedia/issues. Never call `/_mm/internal/*`.
 

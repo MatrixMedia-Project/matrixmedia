@@ -539,7 +539,7 @@ wz_draw() {
 
 # wz_run_install -- run install.sh with WZ_ARGS, drawing its steps; returns its exit code.
 wz_run_install() {
-  local d pid rc=0 p n=0 cur=0 last_img=0 now t
+  local d pid rc=0 p n=0 cur=0 last_img=0 now t alive
   d="$WZ_DOMAIN"; [ -n "$d" ] || d="$(sslip_domain "$WZ_IP")"
   mkdir -p "$MM_ROOT"; chmod 700 "$MM_ROOT"
   WZ_LOG="$MM_ROOT/install.log"; WZ_PROGRESS="$MM_ROOT/install-progress"
@@ -554,7 +554,10 @@ wz_run_install() {
   pid=$!
   # shellcheck disable=SC2064
   trap "wz_kill_tree $pid; printf '\n' >&4; wz_err 'Setup stopped. Run the same command again to continue; it keeps what is done.'; exit 130" INT TERM
-  while kill -0 "$pid" 2>/dev/null; do
+  # Liveness first, then progress: the read after install.sh has exited still sees every
+  # step it wrote, so a step that fails between two polls is the one named.
+  while :; do
+    alive=0; if kill -0 "$pid" 2>/dev/null; then alive=1; fi
     p="$(wz_progress "$WZ_PROGRESS")"
     if [ "$p" != "done" ] && [ "$p" != "0 0 -" ]; then
       n="${p%% *}"
@@ -565,6 +568,7 @@ wz_run_install() {
         if [ "$WZ_FANCY" != 1 ]; then t="${p#* }"; wz_say "  [$n/${t%% *}] $(mm_step_label "${p##* }")…"; fi
       fi
     fi
+    [ "$alive" = 1 ] || break
     if [ "${p##* }" = download ] && [ $(( SECONDS - last_img )) -ge 2 ]; then
       WZ_IMG_COUNT="$(wz_count_images)"; last_img=$SECONDS
     fi

@@ -119,8 +119,11 @@ services:
       MM_SWITCH_LEGACY_LK_SOURCE: 'false'
       MM_SWITCH_AUTH_SECRET: ${MM_SWITCH_AUTH_SECRET}
       # Ephemeral TURN credentials — OFF by default (empty → GET /turn-credentials
-      # 404s → clients keep the static fallback pair, so existing flows are
-      # unchanged). To ENABLE: set MM_TURN_SHARED_SECRET in .env to the SAME
+      # 404s → clients connect with STUN only: no relay for viewers or hosts
+      # behind networks that block direct media). Clients ship no TURN server of
+      # their own; this is how they get THIS deployment's coturn (the URLs
+      # below, UDP first, TCP for networks that drop UDP).
+      # To ENABLE: set MM_TURN_SHARED_SECRET in .env to the SAME
       # value as coturn's --static-auth-secret AND enable coturn's use-auth-secret
       # (see the coturn service). These two MUST flip together: once mm-core
       # returns creds the client uses them (not the fallback), so a coturn still
@@ -130,7 +133,7 @@ services:
       # MM_SWITCH_TURN_USER/PASS below) still authenticates — else the SFU relay
       # breaks. See WorkingDirectory/docs/turn-ephemeral-creds-2026-07-15.md.
       MM_TURN_SHARED_SECRET: ${MM_TURN_SHARED_SECRET:-}
-      MM_TURN_URLS: turn:${MM_DOMAIN}:3478
+      MM_TURN_URLS: turn:${MM_DOMAIN}:3478,turn:${MM_DOMAIN}:3478?transport=tcp
       MM_TURN_TTL_SECS: ${MM_TURN_TTL_SECS:-86400}
       MM_SYNAPSE_REGISTRATION_SHARED_SECRET_FROM_FILE: /run/secrets/synapse_registration_shared_secret
       MM_SIGNUP_IP_HASH_PEPPER_FROM_FILE: /run/secrets/signup_ip_hash_pepper

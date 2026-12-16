@@ -839,8 +839,17 @@ describe("MMClient server-parity endpoints", () => {
     expect(out.credential).toBe("c2ln");
     expect(out.ttlSecs).toBe(3600);
     const [url, init] = fetchMock.mock.calls[0];
-    expect(url).toContain("/_mm/client/v1/turn-credentials");
+    expect(url).toMatch(/\/_mm\/client\/v1\/turn-credentials$/);
     expect(init.method).toBe("GET");
+  });
+
+  it("getTurnCredentials ties the credential to a stream when given one", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse({ urls: [], username: "u", credential: "c", ttl_secs: 60 }),
+    );
+    await client(fetchMock).getTurnCredentials("s 1/x");
+    const [url] = fetchMock.mock.calls[0];
+    expect(url).toMatch(/\/_mm\/client\/v1\/turn-credentials\?stream_id=s%201%2Fx$/);
   });
 
   it("getTurnCredentials surfaces 404 when the server has no TURN secret", async () => {

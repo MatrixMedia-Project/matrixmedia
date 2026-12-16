@@ -2109,15 +2109,26 @@ paths:
       - streams
       summary: GET /turn-credentials -- mint short-lived coturn REST credentials.
       description: |-
-        Replaces the long-lived static TURN `username`/`password` that was hardcoded
-        in every client binary/bundle. The client fetches this just before creating
-        its `RTCPeerConnection`; on any non-2xx (including a server that predates
-        this endpoint, or one with no secret configured) the client falls back to
-        its static credential for one release.
+        Hands the client a credential for THIS deployment's own TURN servers, so no
+        TURN host or credential is ever built into a client. The client fetches this
+        just before creating its `RTCPeerConnection`; on any non-2xx (signed out, a
+        server that predates this endpoint, or one with no TURN configured) it
+        connects with STUN only.
 
         Requires `MM_TURN_SHARED_SECRET` (the same value coturn is given via
-        `use-auth-secret` / `--static-auth-secret`); returns 404 when unset.
+        `use-auth-secret` / `--static-auth-secret`) or `MM_TURN_DYNAMIC_USERDB`;
+        returns 404 when neither is configured.
       operationId: get_turn_credentials
+      parameters:
+      - name: stream_id
+        in: query
+        description: |-
+          Stream (or call) id the credential is for. Dynamic-userdb mode keys
+          the row by it so end-of-call revokes exactly this credential; omitted
+          means a per-user row reaped by expiry only.
+        required: false
+        schema:
+          type: string
       responses:
         '200':
           description: Ephemeral coturn REST credentials
@@ -3643,8 +3654,8 @@ components:
             type: string
           description: |-
             TURN/STUN ICE-server URIs the credential is valid for. Empty when the
-            server has no `MM_TURN_URLS` configured — the client then keeps its own
-            URL constant and applies only `username` / `credential`.
+            server has no `MM_TURN_URLS` configured — there is then no TURN to use,
+            and the client connects with STUN only.
 
             HMAC-REST mode: the credential below is a short-lived HMAC. Dynamic-userdb
             mode: it is a per-call row password (stored only as `hmackey` server-side).

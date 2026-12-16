@@ -4,6 +4,7 @@ import 'package:http/http.dart' as http;
 import 'event_namespaces.dart';
 import 'mm_types.dart';
 import 'mm_error.dart';
+import 'turn_config.dart';
 
 /// HTTP client for the MatrixMedia backend API (/_mm/client/v1/).
 class MMApiClient {
@@ -493,6 +494,23 @@ class MMApiClient {
     if (viewers is int) return viewers;
     if (viewers is num) return viewers.toInt();
     throw MMException.network('Invalid viewer count response');
+  }
+
+  /// Short-lived credentials for this deployment's own TURN servers
+  /// (`GET /turn-credentials`). Needs a signed-in session; the server answers
+  /// 404 when it has no TURN configured. [streamId] ties the credential to
+  /// that stream, so a server issuing per-call credentials revokes it when the
+  /// stream ends. Callers treat any failure as "STUN only" — see
+  /// `resolveIceServers`.
+  Future<MMTurnCredentials> getTurnCredentials({String? streamId}) async {
+    final data = await _request(
+      'GET',
+      '/turn-credentials',
+      queryParameters: streamId == null || streamId.isEmpty
+          ? null
+          : {'stream_id': streamId},
+    );
+    return MMTurnCredentials.fromJson(data);
   }
 
   /// Rotate E2EE key (host only).

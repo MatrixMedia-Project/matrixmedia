@@ -366,14 +366,22 @@ export class MMClient {
   // -------------------------------------------------------------------------
 
   /**
-   * Mint short-lived coturn REST credentials for the caller.
+   * Mint short-lived TURN credentials for the caller, for this deployment's
+   * own TURN servers.
    *
-   * Fetch this just before creating an `RTCPeerConnection`. The endpoint is
-   * opt-in server-side (`MM_TURN_SHARED_SECRET`) and returns 404 when unset, so
-   * callers should treat any failure as "fall back to the static credential".
+   * Fetch this just before creating an `RTCPeerConnection` (or hand it to
+   * `StreamViewer` as `turnCredentials`). The endpoint needs a signed-in user
+   * and is opt-in server-side: it answers 404 when the server has no TURN
+   * configured. Treat any failure as "connect with STUN only" — never fall
+   * back to a TURN host of your own. `streamId` ties the credential to that
+   * stream, so a server that issues per-call credentials can revoke it when
+   * the stream ends.
    */
-  async getTurnCredentials(): Promise<TurnCredentials> {
-    const body = await this.req<unknown>("GET", "/turn-credentials");
+  async getTurnCredentials(streamId?: string): Promise<TurnCredentials> {
+    const path = streamId
+      ? `/turn-credentials?stream_id=${encodeURIComponent(streamId)}`
+      : "/turn-credentials";
+    const body = await this.req<unknown>("GET", path);
     return mapTurnCredentials(
       body as Parameters<typeof mapTurnCredentials>[0],
     );

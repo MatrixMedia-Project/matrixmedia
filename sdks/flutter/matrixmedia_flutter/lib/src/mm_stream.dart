@@ -6,6 +6,7 @@ import 'package:livekit_client/livekit_client.dart';
 import 'mm_types.dart';
 import 'live_captions.dart';
 import 'mm_api_client.dart';
+import 'turn_config.dart';
 import 'webrtc_platform.dart';
 
 /// Represents an active stream connection.
@@ -47,7 +48,19 @@ class MMStream extends ChangeNotifier {
   }) : _api = api,
        _info = info {
     _webrtc.onStateChanged = _onWebrtcStateChanged;
+    _webrtc.iceServers = _resolveIceServers;
   }
+
+  /// STUN plus this deployment's own TURN, with a credential fetched fresh
+  /// for each peer connection (watchdog re-publishes included). Signed out,
+  /// or when the server has no TURN, the connection runs on STUN alone.
+  Future<List<Map<String, dynamic>>> _resolveIceServers() => resolveIceServers(
+    _api.isAuthenticated
+        ? () => _api.getTurnCredentials(streamId: streamId)
+        : null,
+    onFallback: (reason) =>
+        debugPrint('[MMStream] no TURN from this server ($reason): STUN only'),
+  );
 
   // -----------------------------------------------------------------------
   // Getters

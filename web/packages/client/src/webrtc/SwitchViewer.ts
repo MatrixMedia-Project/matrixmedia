@@ -23,7 +23,7 @@
  * the channel never accept it).
  */
 import { Emitter, type Listener } from "./emitter";
-import type { JoinStreamResponse } from "../types";
+import type { JoinStreamResponse, TurnCredentials } from "../types";
 
 /** Control data-channel label. Must match mm-switch exactly. */
 export const SWITCH_CONTROL_LABEL = "mm-control";
@@ -73,26 +73,51 @@ export interface SwitchViewerEvents {
 type SwitchEventName = keyof SwitchViewerEvents;
 
 /**
- * ICE servers for mm-switch WebRTC viewers. Order matters: plain UDP TURN
- * first (lowest latency where the path is open), TCP fallback second. Some
- * networks blackhole all UDP toward the media host — without the TCP entry
- * ICE stays `waiting` forever and no media flows. Mirrors the checked-in
- * Flutter SDK list (sdks/flutter/.../turn_config.dart); the values are the
- * production TURN deployment's (a relay credential, not a server secret).
+ * STUN every mm-switch connection starts from. STUN only tells the client
+ * its public address: it relays no media and takes no credential.
  */
-export const SWITCH_ICE_SERVERS: ReadonlyArray<RTCIceServer> = Object.freeze([
+export const SWITCH_STUN_SERVERS: ReadonlyArray<RTCIceServer> = Object.freeze([
   Object.freeze({ urls: "stun:stun.l.google.com:19302" }),
-  Object.freeze({
-    urls: "turn:steegler.com:3478",
-    username: "mm",
-    credential: "mm_turn_secret_prod",
-  }),
-  Object.freeze({
-    urls: "turn:steegler.com:3478?transport=tcp",
-    username: "mm",
-    credential: "mm_turn_secret_prod",
-  }),
 ]);
+
+/**
+ * Default ICE servers for mm-switch connections: STUN only. No TURN server
+ * is built in — TURN belongs to the deployment the client talks to. Give
+ * {@link SwitchViewer} (or `StreamViewer`) a `turnCredentials` provider such
+ * as `() => client.getTurnCredentials()` and each connection adds that
+ * deployment's own TURN servers, with a fresh short-lived credential.
+ *
+ * The name is kept for compatibility; it used to carry a fixed TURN host.
+ */
+export const SWITCH_ICE_SERVERS: ReadonlyArray<RTCIceServer> =
+  SWITCH_STUN_SERVERS;
+
+/** How long connect() waits for TURN credentials before going on without. */
+export const SWITCH_TURN_TIMEOUT_MS = 5_000;
+
+/** ICE URL schemes a browser accepts (RFC 7064 / RFC 7065). */
+const ICE_URL = /^(stun|stuns|turn|turns):/i;
+
+/**
+ * ICE servers for one mm-switch connection: `base` (STUN by default) plus
+ * the deployment's TURN servers from `turn`. Without usable TURN — no
+ * credentials, no URLs, or an empty username or credential (which a browser
+ * would reject outright) — the result is `base` alone. Never adds a host of
+ * its own.
+ */
+export function switchIceServers(
+  turn: TurnCredentials | null | undefined,
+  base: ReadonlyArray<RTCIceServer> = SWITCH_STUN_SERVERS,
+): RTCIceServer[] {
+  const servers = base.map((s) => ({ ...s }));
+  if (!turn || !turn.username || !turn.credential) return servers;
+  const urls = (turn.urls ?? [])
+    .map((u) => u.trim())
+    .filter((u) => ICE_URL.test(u));
+  if (urls.length === 0) return servers;
+  servers.push({ urls, username: turn.username, credential: turn.credential });
+  return servers;
+}
 
 /** True when the join result carries everything a switch attach needs. */
 export function canConnectViaSwitch(join: JoinStreamResponse): boolean {
@@ -160,8 +185,24 @@ export function parseSwitchMoveMessage(text: string): SwitchMoveEvent | null {
 }
 
 export interface SwitchViewerOptions {
-  /** Override the default ICE server list (tests / other deployments). */
+  /**
+   * ICE servers every connection starts from. Defaults to
+   * {@link SWITCH_STUN_SERVERS}. TURN from `turnCredentials` is added on top.
+   */
   iceServers?: ReadonlyArray<RTCIceServer>;
+  /**
+   * The deployment's TURN credentials, fetched once per connect() just
+   * before the PeerConnection is made — typically
+   * `() => client.getTurnCredentials(streamId)` (mm-core's
+   * `GET /turn-credentials`). Any failure (signed out, not configured on
+   * the server, network error, no answer within
+   * {@link SWITCH_TURN_TIMEOUT_MS}) connects with `iceServers` alone, so
+   * TURN can only help, never block. Leave it out for anonymous viewers:
+   * the endpoint needs a signed-in user.
+   */
+  turnCredentials?: () => Promise<TurnCredentials | null | undefined>;
+  /** How long to wait for `turnCredentials` (ms). Tests shorten it. */
+  turnTimeoutMs?: number;
   /** Injectable RTCPeerConnection factory (tests). */
   peerConnectionFactory?: (config: RTCConfiguration) => RTCPeerConnection;
   /** Injectable fetch for the offer POST (tests). */
@@ -190,9 +231,17 @@ export interface SwitchViewerGrant {
 export class SwitchViewer {
   private readonly emitter = new Emitter<SwitchViewerEvents>();
   private readonly iceServers: ReadonlyArray<RTCIceServer>;
+  private readonly turnCredentials?: () => Promise<
+    TurnCredentials | null | undefined
+  >;
+  private readonly turnTimeoutMs: number;
   private readonly pcFactory: (config: RTCConfiguration) => RTCPeerConnection;
   private readonly fetchFn: typeof fetch;
   private pc: RTCPeerConnection | null = null;
+  /** connect() is waiting for TURN credentials (no PeerConnection yet). */
+  private resolvingIce = false;
+  /** disconnect() arrived while connect() was waiting for credentials. */
+  private cancelled = false;
   private disconnectedEmitted = false;
   private controlOpened = false;
   /** A "move" arrived: the hangup that follows is not the stream ending. */
@@ -200,7 +249,9 @@ export class SwitchViewer {
   private _mediaStream: MediaStream | null = null;
 
   constructor(opts: SwitchViewerOptions = {}) {
-    this.iceServers = opts.iceServers ?? SWITCH_ICE_SERVERS;
+    this.iceServers = opts.iceServers ?? SWITCH_STUN_SERVERS;
+    this.turnCredentials = opts.turnCredentials;
+    this.turnTimeoutMs = opts.turnTimeoutMs ?? SWITCH_TURN_TIMEOUT_MS;
     this.pcFactory =
       opts.peerConnectionFactory ??
       ((config) => new RTCPeerConnection(config));
@@ -230,7 +281,9 @@ export class SwitchViewer {
 
   /**
    * Attach to the stream's switch source using the viewer credentials from
-   * a join result: two recvonly transceivers (audio, then video), the
+   * a join result: ICE servers resolved (STUN, plus the deployment's TURN
+   * when `turnCredentials` yields it), two recvonly transceivers (audio,
+   * then video), the
    * `mm-control` channel created before the offer, full non-trickle ICE
    * gathering, then POST /api/viewers/offer and remote-description answer.
    * `Authorization: Bearer {switchViewerToken}` is sent when present.
@@ -239,7 +292,7 @@ export class SwitchViewer {
    * credential.
    */
   async connect(join: JoinStreamResponse, grant?: SwitchViewerGrant): Promise<void> {
-    if (this.pc) {
+    if (this.pc || this.resolvingIce) {
       throw new Error("SwitchViewer is already connected");
     }
     const { switchUrl, switchViewerId, switchViewerToken, switchSourceId } =
@@ -248,9 +301,21 @@ export class SwitchViewer {
       throw new Error("join result is missing mm-switch viewer credentials");
     }
 
-    const pc = this.pcFactory({
-      iceServers: this.iceServers.map((s) => ({ ...s })),
-    });
+    this.resolvingIce = true;
+    let iceServers: RTCIceServer[];
+    try {
+      iceServers = await this.resolveIceServers();
+    } finally {
+      this.resolvingIce = false;
+    }
+    if (this.cancelled) {
+      // disconnect() during the credential wait: never open a connection
+      // nobody is listening to.
+      this.cancelled = false;
+      throw new Error("SwitchViewer was disconnected while connecting");
+    }
+
+    const pc = this.pcFactory({ iceServers });
     this.pc = pc;
     this.wirePeerConnection(pc);
 
@@ -319,6 +384,7 @@ export class SwitchViewer {
 
   /** Disconnect and release the PeerConnection. Safe when not connected. */
   async disconnect(): Promise<void> {
+    if (this.resolvingIce) this.cancelled = true;
     const had = this.teardownPc();
     if (had && !this.disconnectedEmitted) {
       this.disconnectedEmitted = true;
@@ -330,6 +396,29 @@ export class SwitchViewer {
   async stats(): Promise<RTCStatsReport | null> {
     if (!this.pc) return null;
     return this.pc.getStats();
+  }
+
+  /**
+   * STUN plus the deployment's TURN when `turnCredentials` yields it in
+   * time. Never throws: without TURN the connection still works on every
+   * network that passes UDP (or where mm-switch is directly reachable), so
+   * a missing credential must not cost the viewer the stream.
+   */
+  private async resolveIceServers(): Promise<RTCIceServer[]> {
+    const provider = this.turnCredentials;
+    if (!provider) return switchIceServers(null, this.iceServers);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const timeout = new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), this.turnTimeoutMs);
+      });
+      const turn = await Promise.race([provider(), timeout]);
+      return switchIceServers(turn, this.iceServers);
+    } catch {
+      return switchIceServers(null, this.iceServers);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
 
   private teardownPc(): boolean {

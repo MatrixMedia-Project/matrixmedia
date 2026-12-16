@@ -548,6 +548,60 @@ describe("StreamViewer follows an mm-switch move", () => {
     expect(connectMock).not.toHaveBeenCalled();
   });
 
+  it("fetches a fresh TURN credential for every mm-switch connection, move rejoins included", async () => {
+    const net = fakeNodes();
+    const configs: RTCConfiguration[] = [];
+    let minted = 0;
+    const turnCredentials = vi.fn(async () => {
+      minted += 1;
+      return {
+        urls: ["turn:media.example.org:3478"],
+        username: `expiry-${minted}:opaque`,
+        credential: `hmac-${minted}`,
+        ttlSecs: 600,
+      };
+    });
+    const v = new StreamViewer({
+      switchPeerConnectionFactory: (config) => {
+        configs.push(config);
+        return net.factory();
+      },
+      switchFetch: net.fetchFn,
+      rejoin: vi.fn().mockResolvedValue(JOIN_B),
+      turnCredentials,
+    });
+    await v.connect(JOIN_A);
+    const events = record(v);
+
+    net.connections[0].move();
+    await vi.waitFor(() => expect(events).toContain("reconnected"));
+
+    expect(turnCredentials).toHaveBeenCalledTimes(2);
+    const turnOf = (c: RTCConfiguration) =>
+      (c.iceServers ?? []).find((s) => s.credential !== undefined);
+    expect(configs.map((c) => turnOf(c)?.username)).toEqual([
+      "expiry-1:opaque",
+      "expiry-2:opaque",
+    ]);
+  });
+
+  it("without a TURN provider every mm-switch connection is STUN only", async () => {
+    const net = fakeNodes();
+    const configs: RTCConfiguration[] = [];
+    const v = new StreamViewer({
+      switchPeerConnectionFactory: (config) => {
+        configs.push(config);
+        return net.factory();
+      },
+      switchFetch: net.fetchFn,
+    });
+    await v.connect(JOIN_A);
+    expect(configs).toHaveLength(1);
+    const urls = (configs[0].iceServers ?? []).flatMap((s) => [s.urls].flat());
+    expect(urls.length).toBeGreaterThan(0);
+    for (const u of urls) expect(u).toMatch(/^stuns?:/);
+  });
+
   it("a share-link viewer's rejoin offers with the same grant and the fresh viewer token", async () => {
     const net = fakeNodes();
     const rejoin = vi.fn().mockResolvedValue(JOIN_B);

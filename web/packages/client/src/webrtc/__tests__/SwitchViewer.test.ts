@@ -1,8 +1,11 @@
 import { describe, it, expect, vi } from "vitest";
-import type { JoinStreamResponse } from "../../types";
+import type { JoinStreamResponse, TurnCredentials } from "../../types";
 import {
   SwitchViewer,
   SWITCH_ICE_SERVERS,
+  SWITCH_STUN_SERVERS,
+  switchIceServers,
+  type SwitchViewerOptions,
   canConnectViaSwitch,
   isSwitchEndedMessage,
   parseSwitchCaptionMessage,
@@ -97,6 +100,39 @@ const JOIN_SWITCH: JoinStreamResponse = {
   switchViewerToken: "viewer-hmac",
 };
 
+/** What mm-core's GET /turn-credentials hands a signed-in viewer. */
+const TURN: TurnCredentials = {
+  urls: [
+    "turn:media.example.org:3478",
+    "turn:media.example.org:3478?transport=tcp",
+  ],
+  username: "1765000000:opaque-user",
+  credential: "hmac-of-the-username",
+  ttlSecs: 86400,
+};
+
+/** True when any ICE server in the config is a TURN server. */
+function hasTurn(config: RTCConfiguration | undefined): boolean {
+  return (config?.iceServers ?? []).some((s) =>
+    [s.urls].flat().some((u) => /^turns?:/i.test(u)),
+  );
+}
+
+/** A viewer whose RTCConfiguration is captured for inspection. */
+function capturingViewer(opts: Partial<SwitchViewerOptions> = {}) {
+  let captured: RTCConfiguration | undefined;
+  const fake = makePc();
+  const sw = new SwitchViewer({
+    peerConnectionFactory: (config) => {
+      captured = config;
+      return fake.pc;
+    },
+    fetchFn: answerFetch(),
+    ...opts,
+  });
+  return { sw, fake, config: () => captured };
+}
+
 function answerFetch(status = 200) {
   return vi.fn().mockResolvedValue({
     ok: status >= 200 && status < 300,
@@ -189,19 +225,112 @@ describe("SwitchViewer", () => {
     expect(sw.mediaStream).toBe(stream);
   });
 
-  it("uses the production ICE order (UDP TURN before TCP)", async () => {
-    let captured: RTCConfiguration | undefined;
+  it("connects with STUN only when no TURN provider is given", async () => {
+    const { sw, config } = capturingViewer();
+    await sw.connect(JOIN_SWITCH);
+    expect(config()?.iceServers).toEqual([
+      { urls: "stun:stun.l.google.com:19302" },
+    ]);
+    expect(hasTurn(config())).toBe(false);
+  });
+
+  it("adds the deployment's TURN, with its credential, from the provider", async () => {
+    const turnCredentials = vi.fn().mockResolvedValue(TURN);
+    const { sw, config } = capturingViewer({ turnCredentials });
+    await sw.connect(JOIN_SWITCH);
+    expect(turnCredentials).toHaveBeenCalledTimes(1);
+    expect(config()?.iceServers).toEqual([
+      { urls: "stun:stun.l.google.com:19302" },
+      {
+        urls: TURN.urls,
+        username: TURN.username,
+        credential: TURN.credential,
+      },
+    ]);
+  });
+
+  it("asks for credentials before the PeerConnection exists", async () => {
+    const order: string[] = [];
     const fake = makePc();
     const sw = new SwitchViewer({
-      peerConnectionFactory: (config) => {
-        captured = config;
+      peerConnectionFactory: () => {
+        order.push("pc");
         return fake.pc;
       },
       fetchFn: answerFetch(),
+      turnCredentials: () => {
+        order.push("turn");
+        return Promise.resolve(TURN);
+      },
     });
     await sw.connect(JOIN_SWITCH);
-    const urls = (captured?.iceServers ?? []).map((s) => String(s.urls));
-    expect(urls).toEqual(SWITCH_ICE_SERVERS.map((s) => String(s.urls)));
+    expect(order).toEqual(["turn", "pc"]);
+  });
+
+  it.each([
+    ["the provider rejects (401 / 404 / network)", () => Promise.reject(new Error("HTTP 404"))],
+    ["the provider returns null", () => Promise.resolve(null)],
+    ["the server lists no TURN URLs", () => Promise.resolve({ ...TURN, urls: [] })],
+    ["the credential is empty", () => Promise.resolve({ ...TURN, credential: "" })],
+    ["no URL is an ICE URL", () => Promise.resolve({ ...TURN, urls: ["https://turn.example.org"] })],
+  ])("falls back to STUN only when %s, and still connects", async (_name, provider) => {
+    const { sw, config, fake } = capturingViewer({ turnCredentials: provider });
+    await sw.connect(JOIN_SWITCH);
+    expect(fake.calls).toContain("setRemoteDescription");
+    expect(config()?.iceServers).toEqual([
+      { urls: "stun:stun.l.google.com:19302" },
+    ]);
+  });
+
+  it("does not wait past the timeout for a provider that never answers", async () => {
+    const { sw, config, fake } = capturingViewer({
+      turnCredentials: () => new Promise(() => {}),
+      turnTimeoutMs: 10,
+    });
+    await sw.connect(JOIN_SWITCH);
+    expect(fake.calls).toContain("setRemoteDescription");
+    expect(hasTurn(config())).toBe(false);
+  });
+
+  it("keeps a caller's base list and adds TURN on top", async () => {
+    const base = [{ urls: "stun:stun.example.org:3478" }];
+    const { sw, config } = capturingViewer({
+      iceServers: base,
+      turnCredentials: () => Promise.resolve(TURN),
+    });
+    await sw.connect(JOIN_SWITCH);
+    const urls = (config()?.iceServers ?? []).map((s) => s.urls);
+    expect(urls).toEqual(["stun:stun.example.org:3478", TURN.urls]);
+  });
+
+  it("opens no PeerConnection when disconnected while waiting for credentials", async () => {
+    let release: (t: TurnCredentials) => void = () => {};
+    const factory = vi.fn(() => makePc().pc);
+    const sw = new SwitchViewer({
+      peerConnectionFactory: factory,
+      fetchFn: answerFetch(),
+      turnCredentials: () =>
+        new Promise<TurnCredentials>((resolve) => {
+          release = resolve;
+        }),
+    });
+    const connecting = sw.connect(JOIN_SWITCH);
+    await sw.disconnect();
+    release(TURN);
+    await expect(connecting).rejects.toThrow(/disconnected while connecting/);
+    expect(factory).not.toHaveBeenCalled();
+  });
+
+  it("rejects a second connect while the first waits for credentials", async () => {
+    const sw = new SwitchViewer({
+      peerConnectionFactory: () => makePc().pc,
+      fetchFn: answerFetch(),
+      turnCredentials: () => new Promise(() => {}),
+      turnTimeoutMs: 50,
+    });
+    const first = sw.connect(JOIN_SWITCH);
+    await expect(sw.connect(JOIN_SWITCH)).rejects.toThrow(/already connected/);
+    await first;
   });
 
   it("emits captions and ended off the control channel", async () => {
@@ -317,6 +446,47 @@ describe("SwitchViewer default fetch receiver", () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+});
+
+describe("switch ICE servers", () => {
+  it("ships no TURN server of its own", () => {
+    expect(SWITCH_ICE_SERVERS).toBe(SWITCH_STUN_SERVERS);
+    for (const s of SWITCH_ICE_SERVERS) {
+      for (const u of [s.urls].flat()) expect(u).toMatch(/^stuns?:/);
+      expect(s).not.toHaveProperty("credential");
+    }
+  });
+
+  it("switchIceServers is the base list alone without usable TURN", () => {
+    expect(switchIceServers(null)).toEqual([...SWITCH_STUN_SERVERS]);
+    expect(switchIceServers(undefined)).toEqual([...SWITCH_STUN_SERVERS]);
+    expect(switchIceServers({ ...TURN, username: "" })).toEqual([
+      ...SWITCH_STUN_SERVERS,
+    ]);
+  });
+
+  it("switchIceServers keeps only ICE URLs, trimmed, under one credential", () => {
+    const out = switchIceServers({
+      ...TURN,
+      urls: [" turns:media.example.org:5349 ", "", "http://nope.example"],
+    });
+    expect(out).toEqual([
+      ...SWITCH_STUN_SERVERS,
+      {
+        urls: ["turns:media.example.org:5349"],
+        username: TURN.username,
+        credential: TURN.credential,
+      },
+    ]);
+  });
+
+  it("switchIceServers never mutates the base list", () => {
+    const base = Object.freeze([Object.freeze({ urls: "stun:a.example" })]);
+    const out = switchIceServers(TURN, base);
+    expect(out).toHaveLength(2);
+    expect(base).toHaveLength(1);
+    expect(out[0]).not.toBe(base[0]);
   });
 });
 

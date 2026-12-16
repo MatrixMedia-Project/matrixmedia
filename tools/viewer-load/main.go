@@ -10,6 +10,15 @@
 // Usage:
 //
 //	go run . -stream <stream-id> -grant <grant-id> -n 90 -ramp 10 -hold 10m
+//
+// Viewers use STUN only unless TURN is configured for the deployment under
+// test. Share-link viewers cannot ask mm-core for TURN credentials (that
+// needs a signed-in user), so pass them in; the credential comes from the
+// environment only:
+//
+//	MM_LOAD_TURN_CREDENTIAL=... go run . -stream ... -grant ... \
+//	  -turn turn:media.example.org:3478,turn:media.example.org:3478?transport=tcp \
+//	  -turn-user <username>
 package main
 
 import (
@@ -22,6 +31,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -30,10 +40,61 @@ import (
 	"github.com/pion/webrtc/v4"
 )
 
-var iceServers = []webrtc.ICEServer{
-	{URLs: []string{"stun:stun.l.google.com:19302"}},
-	{URLs: []string{"turn:steegler.com:3478"}, Username: "mm", Credential: "mm_turn_secret_prod"},
-	{URLs: []string{"turn:steegler.com:3478?transport=tcp"}, Username: "mm", Credential: "mm_turn_secret_prod"},
+// stunURL is the public STUN server every viewer starts from. STUN relays
+// nothing and needs no credential.
+const stunURL = "stun:stun.l.google.com:19302"
+
+// Environment variables for TURN. The credential is read from the
+// environment only: a flag value would show up in `ps` and shell history.
+const (
+	envTurnURLs       = "MM_LOAD_TURN_URLS"
+	envTurnUsername   = "MM_LOAD_TURN_USERNAME"
+	envTurnCredential = "MM_LOAD_TURN_CREDENTIAL"
+)
+
+// iceServers is what every viewer's PeerConnection uses; main sets it from
+// iceServersFrom. STUN only unless TURN is configured.
+var iceServers = []webrtc.ICEServer{{URLs: []string{stunURL}}}
+
+// iceServersFrom builds the viewers' ICE servers: STUN, plus one TURN entry
+// when turnURLs (comma-separated) names any. TURN needs both a username and
+// a credential; a credential or username with no TURN URL is a mistake too.
+// There is no default TURN server and no default credential.
+func iceServersFrom(turnURLs, username, credential string) ([]webrtc.ICEServer, error) {
+	servers := []webrtc.ICEServer{{URLs: []string{stunURL}}}
+	var urls []string
+	for _, u := range strings.Split(turnURLs, ",") {
+		u = strings.TrimSpace(u)
+		if u == "" {
+			continue
+		}
+		if !strings.HasPrefix(u, "turn:") && !strings.HasPrefix(u, "turns:") {
+			return nil, fmt.Errorf("TURN URL %q must start with turn: or turns:", u)
+		}
+		urls = append(urls, u)
+	}
+	if len(urls) == 0 {
+		if username != "" || credential != "" {
+			return nil, fmt.Errorf("a TURN username or credential was given but no TURN URL (-turn or %s)", envTurnURLs)
+		}
+		return servers, nil
+	}
+	if username == "" || credential == "" {
+		return nil, fmt.Errorf("TURN needs a username (-turn-user or %s) and a credential (%s)", envTurnUsername, envTurnCredential)
+	}
+	return append(servers, webrtc.ICEServer{
+		URLs:       urls,
+		Username:   username,
+		Credential: credential,
+	}), nil
+}
+
+// orEnv is the flag value when set, else the environment variable's.
+func orEnv(flagValue, env string) string {
+	if flagValue != "" {
+		return flagValue
+	}
+	return os.Getenv(env)
 }
 
 type joinResponse struct {
@@ -69,9 +130,25 @@ func main() {
 	n := flag.Int("n", 10, "number of concurrent viewers")
 	ramp := flag.Float64("ramp", 5, "viewers joining per second")
 	hold := flag.Duration("hold", 10*time.Minute, "how long to hold viewers before closing")
+	turnURLs := flag.String("turn", "", "TURN URLs of the deployment under test, comma-separated (or "+envTurnURLs+"); none = STUN only")
+	turnUser := flag.String("turn-user", "", "TURN username (or "+envTurnUsername+"); the credential is read from "+envTurnCredential+" only")
 	flag.Parse()
 	if *stream == "" || *grant == "" {
 		log.Fatal("-stream and -grant are required")
+	}
+	servers, err := iceServersFrom(
+		orEnv(*turnURLs, envTurnURLs),
+		orEnv(*turnUser, envTurnUsername),
+		os.Getenv(envTurnCredential),
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+	iceServers = servers
+	if len(servers) > 1 {
+		log.Printf("ICE: STUN + TURN %v", servers[1].URLs)
+	} else {
+		log.Printf("ICE: STUN only (no TURN configured)")
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

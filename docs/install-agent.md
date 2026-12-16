@@ -84,6 +84,8 @@ If DNS is wrong, ask the human to create A records for `DOMAIN`, `matrix.DOMAIN`
 
 ## Step 2: Install
 
+Always pass `--non-interactive` and a mode flag (`--no-domain` or `--domain`). Without them, at a terminal, the installer starts a guided setup that waits for keyboard answers.
+
 The install takes several minutes (3 to 4 on the test server, including installing Docker and pulling images). Run it in the background so neither a command timeout nor a dropped SSH session kills it. The `set -o pipefail` makes a failed download count as a failure.
 
 `try` mode:
@@ -97,6 +99,8 @@ nohup bash -c 'set -o pipefail; curl -fsSL https://raw.githubusercontent.com/Mat
 ```bash
 nohup bash -c 'set -o pipefail; curl -fsSL https://raw.githubusercontent.com/MatrixMedia-Project/matrixmedia/main/deploy/install.sh | bash -s -- --domain "$1" --email "$2" --non-interactive; echo "exit=$?"' _ "$DOMAIN" "$EMAIL" > /root/mm-install.log 2>&1 &
 ```
+
+To follow the steps, add `MM_PROGRESS_FILE=/root/mm-progress` before `bash -s` in either command. The installer appends one tab-separated line per step to that file (`step`, number, total, id, label) and a final `done <domain>` line when it finished; a run that fails stops after the step that failed. A finished install also writes `/opt/mm/install-result.json`: the domain, the console, studio, homeserver and call addresses, the owner's Matrix ID and where the generated password is kept (never the password itself).
 
 That installs the latest release. For a specific release, add `MM_DEPLOY_REF=<tag>` right before the second `bash`: `| MM_DEPLOY_REF=<tag> bash -s -- …`.
 

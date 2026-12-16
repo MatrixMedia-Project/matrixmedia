@@ -73,7 +73,11 @@ class PlatformWebRTC {
   Stream<List<LiveCaptionSegment>> get captionBatches =>
       _captionController.stream;
 
-  static const _iceConfig = {'iceServers': turnIceServers};
+  /// ICE servers for each new peer connection (viewer, publisher and every
+  /// watchdog re-publish). `MMStream` points this at the deployment's own
+  /// TURN credentials; on its own it is STUN only.
+  Future<List<Map<String, dynamic>>> Function() iceServers = () async =>
+      buildIceServers(null);
 
   /// Connect as a viewer via mm-switch (plain WebRTC).
   Future<void> connectViaSwitch(
@@ -115,7 +119,7 @@ class PlatformWebRTC {
       '[PlatformWebRTC-mobile] connecting to mm-switch: $switchUrl source=$sourceId viewer=$id',
     );
 
-    final pc = await createPeerConnection(_iceConfig);
+    final pc = await createPeerConnection({'iceServers': await iceServers()});
     _switchPc = pc;
 
     // Add recv-only transceivers for audio + video.
@@ -258,7 +262,7 @@ class PlatformWebRTC {
     if (stream == null) {
       throw StateError('publish requested with no captured media stream');
     }
-    final pc = await createPeerConnection(_iceConfig);
+    final pc = await createPeerConnection({'iceServers': await iceServers()});
     _publisherPc = pc;
 
     for (final t in stream.getTracks()) {

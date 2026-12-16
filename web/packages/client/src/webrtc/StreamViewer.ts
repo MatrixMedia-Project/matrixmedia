@@ -18,6 +18,7 @@ import {
   type SwitchMoveEvent,
   type SwitchTrackEvent,
   type SwitchViewerGrant,
+  type SwitchViewerOptions,
 } from "./SwitchViewer";
 
 /**
@@ -63,6 +64,17 @@ export interface StreamViewerOptions {
   switchPeerConnectionFactory?: (config: RTCConfiguration) => RTCPeerConnection;
   /** Injectable fetch for the mm-switch offer POST (tests). */
   switchFetch?: typeof fetch;
+  /**
+   * The deployment's TURN credentials for mm-switch connections, e.g.
+   * `() => client.getTurnCredentials(streamId)`. Called before every
+   * mm-switch connection (move rejoins included), so a short-lived
+   * credential is always fresh. Without it, or when it fails, mm-switch
+   * connects with STUN only; there is no built-in TURN server. Signed-in
+   * viewers only: the endpoint refuses anonymous callers.
+   */
+  turnCredentials?: SwitchViewerOptions["turnCredentials"];
+  /** ICE servers mm-switch connections start from (default: STUN only). */
+  switchIceServers?: ReadonlyArray<RTCIceServer>;
   /**
    * Fetch a fresh join for the same stream (e.g.
    * `() => client.joinStream(streamId)`). mm-switch moves viewers off a node
@@ -134,6 +146,8 @@ export class StreamViewer {
   private readonly e2eeWorkerOpt?: Worker | (() => Worker);
   private readonly switchPcFactory?: (config: RTCConfiguration) => RTCPeerConnection;
   private readonly switchFetch?: typeof fetch;
+  private readonly turnCredentials?: SwitchViewerOptions["turnCredentials"];
+  private readonly switchIceServers?: ReadonlyArray<RTCIceServer>;
   private readonly rejoin?: () => Promise<JoinStreamResponse>;
   private readonly emitter = new Emitter<StreamViewerEvents>();
   private _room: Room | null = null;
@@ -156,6 +170,8 @@ export class StreamViewer {
     this.e2eeWorkerOpt = opts.e2eeWorker;
     this.switchPcFactory = opts.switchPeerConnectionFactory;
     this.switchFetch = opts.switchFetch;
+    this.turnCredentials = opts.turnCredentials;
+    this.switchIceServers = opts.switchIceServers;
     this.rejoin = opts.rejoin;
   }
 
@@ -262,6 +278,8 @@ export class StreamViewer {
     const sw = new SwitchViewer({
       peerConnectionFactory: this.switchPcFactory,
       fetchFn: this.switchFetch,
+      iceServers: this.switchIceServers,
+      turnCredentials: this.turnCredentials,
     });
     this._switchViewer = sw;
     let attached = false;

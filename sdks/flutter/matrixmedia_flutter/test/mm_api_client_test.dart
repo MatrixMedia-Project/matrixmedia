@@ -470,4 +470,51 @@ void main() {
       expect(info.language, isNull);
     });
   });
+
+  group('turn credentials', () {
+    test('asks this deployment, signed in, for one stream', () async {
+      final requests = <http.Request>[];
+      final client = MockClient((request) async {
+        requests.add(request);
+        return http.Response(
+          '{"urls":["turn:media.example.org:3478"],"username":"u","credential":"c","ttl_secs":600}',
+          200,
+        );
+      });
+      final api = MMApiClient(baseUrl: 'https://mm.example', httpClient: client)
+        ..setToken('mm-token', 'refresh-token');
+
+      final turn = await api.getTurnCredentials(streamId: 's 1');
+      expect(turn.urls, ['turn:media.example.org:3478']);
+      expect(turn.username, 'u');
+      expect(turn.ttlSecs, 600);
+      expect(
+        requests.single.url.toString(),
+        'https://mm.example/_mm/client/v1/turn-credentials?stream_id=s+1',
+      );
+      expect(requests.single.headers['Authorization'], 'Bearer mm-token');
+    });
+
+    test('sends no stream id when none is given', () async {
+      final requests = <http.Request>[];
+      final api = apiWith(requests.add);
+      await api.getTurnCredentials();
+      expect(requests.single.url.query, isEmpty);
+    });
+
+    test('a server without TURN answers 404 as an MMException', () async {
+      final client = MockClient(
+        (_) async => http.Response(
+          '{"error":"MM_NOT_FOUND","message":"TURN credentials not configured"}',
+          404,
+        ),
+      );
+      final api = MMApiClient(baseUrl: 'https://mm.example', httpClient: client)
+        ..setToken('mm-token', 'refresh-token');
+      await expectLater(
+        api.getTurnCredentials(),
+        throwsA(isA<MMException>().having((e) => e.httpStatus, 'status', 404)),
+      );
+    });
+  });
 }

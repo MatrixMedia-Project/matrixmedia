@@ -872,8 +872,8 @@ export function mapActiveStream(w: ActiveStreamWire): ActiveStream {
 export interface TurnCredentials {
   /**
    * ICE server URIs the credential is valid for. Empty when the server has no
-   * `MM_TURN_URLS` configured — keep your own URL constant and apply only
-   * `username` / `credential`.
+   * `MM_TURN_URLS` configured — there is then no TURN to use: connect with
+   * STUN only.
    */
   urls: string[];
   /** coturn REST username: `"<unix_expiry>[:<opaque_id>]"`. */

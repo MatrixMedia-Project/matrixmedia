@@ -5940,8 +5940,8 @@ async fn list_room_streams(
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 struct TurnCredentialsResponse {
     /// TURN/STUN ICE-server URIs the credential is valid for. Empty when the
-    /// server has no `MM_TURN_URLS` configured — the client then keeps its own
-    /// URL constant and applies only `username` / `credential`.
+    /// server has no `MM_TURN_URLS` configured — there is then no TURN to use,
+    /// and the client connects with STUN only.
     ///
     /// HMAC-REST mode: the credential below is a short-lived HMAC. Dynamic-userdb
     /// mode: it is a per-call row password (stored only as `hmackey` server-side).
@@ -5961,6 +5961,7 @@ struct TurnCredentialsResponse {
 
 /// Query for `GET /turn-credentials`.
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct TurnCredentialsQuery {
     /// Stream (or call) id the credential is for. Dynamic-userdb mode keys
     /// the row by it so end-of-call revokes exactly this credential; omitted
@@ -5971,18 +5972,20 @@ struct TurnCredentialsQuery {
 
 /// GET /turn-credentials -- mint short-lived coturn REST credentials.
 ///
-/// Replaces the long-lived static TURN `username`/`password` that was hardcoded
-/// in every client binary/bundle. The client fetches this just before creating
-/// its `RTCPeerConnection`; on any non-2xx (including a server that predates
-/// this endpoint, or one with no secret configured) the client falls back to
-/// its static credential for one release.
+/// Hands the client a credential for THIS deployment's own TURN servers, so no
+/// TURN host or credential is ever built into a client. The client fetches this
+/// just before creating its `RTCPeerConnection`; on any non-2xx (signed out, a
+/// server that predates this endpoint, or one with no TURN configured) it
+/// connects with STUN only.
 ///
 /// Requires `MM_TURN_SHARED_SECRET` (the same value coturn is given via
-/// `use-auth-secret` / `--static-auth-secret`); returns 404 when unset.
+/// `use-auth-secret` / `--static-auth-secret`) or `MM_TURN_DYNAMIC_USERDB`;
+/// returns 404 when neither is configured.
 #[utoipa::path(
     get,
     path = "/turn-credentials",
     tag = "streams",
+    params(TurnCredentialsQuery),
     responses(
         (status = 200, description = "Ephemeral coturn REST credentials", body = TurnCredentialsResponse),
         (status = 401, description = "Missing/invalid MM JWT", body = ErrorResponse),

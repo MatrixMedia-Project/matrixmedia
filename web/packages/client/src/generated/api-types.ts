@@ -1731,8 +1731,9 @@ export interface paths {
         /**
          * Mint short-lived coturn REST credentials
          * @description Fetch just before creating an RTCPeerConnection. Opt-in server-side
-         *     (`MM_TURN_SHARED_SECRET`); 404 when unset -- treat any failure as
-         *     "fall back to the static credential".
+         *     (`MM_TURN_SHARED_SECRET`, or `MM_TURN_DYNAMIC_USERDB`); 404 when
+         *     unset -- treat any failure as "connect with STUN only", never as a
+         *     reason to use a TURN host of the client's own.
          */
         get: operations["getTurnCredentials"];
         put?: never;
@@ -2646,8 +2647,8 @@ export interface components {
         TurnCredentialsResponse: {
             /**
              * @description TURN/STUN ICE-server URIs the credential is valid for. Empty when
-             *     the server has no `MM_TURN_URLS` configured -- the client then
-             *     keeps its own URL constant.
+             *     the server has no `MM_TURN_URLS` configured -- there is then no
+             *     TURN to use, and the client connects with STUN only.
              */
             urls: string[];
             /** @description coturn REST username: "<unix_expiry>[:<opaque_id>]". */
@@ -5522,7 +5523,14 @@ export interface operations {
     };
     getTurnCredentials: {
         parameters: {
-            query?: never;
+            query?: {
+                /**
+                 * @description Stream (or call) id the credential is for. With per-call
+                 *     credentials (`MM_TURN_DYNAMIC_USERDB`) the server revokes it when
+                 *     that stream ends; omitted, it lapses at its expiry.
+                 */
+                stream_id?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;

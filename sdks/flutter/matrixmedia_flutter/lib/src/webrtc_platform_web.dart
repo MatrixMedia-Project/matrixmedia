@@ -103,7 +103,11 @@ class PlatformWebRTC {
   Stream<List<LiveCaptionSegment>> get captionBatches =>
       _captionController.stream;
 
-  static const _iceServers = turnIceServers;
+  /// ICE servers for each new peer connection (viewer, publisher and every
+  /// watchdog re-publish). `MMStream` points this at the deployment's own
+  /// TURN credentials; on its own it is STUN only.
+  Future<List<Map<String, dynamic>>> Function() iceServers = () async =>
+      buildIceServers(null);
 
   /// Connect as a viewer via mm-switch (plain WebRTC).
   ///
@@ -149,7 +153,7 @@ class PlatformWebRTC {
       '[PlatformWebRTC] connecting to mm-switch: $switchUrl source=$sourceId viewer=$id',
     );
 
-    final pc = html.RtcPeerConnection({'iceServers': _iceServers});
+    final pc = html.RtcPeerConnection({'iceServers': await iceServers()});
     _switchPc = pc;
 
     // Single MediaStream accumulates all incoming tracks.
@@ -309,7 +313,7 @@ class PlatformWebRTC {
     if (stream == null) {
       throw StateError('publish requested with no captured media stream');
     }
-    final pc = html.RtcPeerConnection({'iceServers': _iceServers});
+    final pc = html.RtcPeerConnection({'iceServers': await iceServers()});
     _publisherPc = pc;
 
     for (final t in stream.getTracks()) {

@@ -19,7 +19,7 @@ Live audio, video, and screen sharing in any Matrix room -- with VoD recordings,
 **Streaming**
 - Live audio, video, and screen sharing via WebRTC (LiveKit SFU)
 - In-room widget for Element Web/Desktop, standalone web viewer for all other clients
-- Chat commands (`!mm live`, `!mm end`, `!mm status`) are coming soon; for now, use the MatrixMedia app or Creator Studio
+- No chat commands: run streams from the MatrixMedia app or Creator Studio
 - MatrixRTC compatible -- Element Call users see streams as joinable calls
 - Host reconnect -- resume an interrupted broadcast (app crash / network drop)
   instead of orphaning it; the room timeline shows one tile per broadcast by
@@ -109,8 +109,7 @@ cd infra/docker && docker compose up -d
 curl http://localhost:6167/_mm/admin/v1/health
 
 # 5. Go live from the MatrixMedia app, or point an encoder (OBS, over WHIP) at the
-#    server with the stream key from Creator Studio. Chat commands such as
-#    `!mm live` are coming soon.
+#    server with the stream key from Creator Studio.
 ```
 
 The health endpoint returns component status for the database, homeserver, and SFU. See the [Quickstart Guide](docs/quickstart.md) for detailed setup instructions including TURN configuration and widget registration.

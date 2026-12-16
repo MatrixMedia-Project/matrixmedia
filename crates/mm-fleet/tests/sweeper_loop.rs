@@ -9,10 +9,10 @@ use std::sync::OnceLock;
 
 use chrono::{Duration, Utc};
 use mm_core::fleet::billing::BillingIncrement;
-use mm_core::fleet::{NodeState, Ownership};
+use mm_core::fleet::{NodeId, NodeState, Ownership};
 use mm_fleet::desired::DesiredStore;
 use mm_fleet::provider::{DryRunProvider, Intent, ProviderError};
-use mm_fleet::sweeper::{sweep_deadlines, sweep_orphans};
+use mm_fleet::sweeper::{sweep_deadlines, sweep_deadlines_skipping, sweep_orphans};
 use sqlx::PgPool;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -113,6 +113,77 @@ async fn an_overdue_rented_node_is_destroyed_and_an_early_one_is_not() {
     );
     assert_eq!(node_state(&pool, "late").await, NodeState::Gone.as_str());
     assert_eq!(node_state(&pool, "early").await, NodeState::Healthy.as_str());
+}
+
+/// The caller that can look a handle-less row up by its tag keeps it out of the sweep: `teardown`
+/// would mark it `gone` with no provider call. Everything else overdue is reaped as ever, and a
+/// skipped node that is not overdue is not an error.
+#[tokio::test]
+async fn a_node_the_caller_asks_to_skip_is_left_alone_and_the_rest_are_reaped() {
+    let Some(pool) = try_pool().await else {
+        eprintln!(
+            "MM_DATABASE_URL not set — skipping a_node_the_caller_asks_to_skip_is_left_alone_and_the_rest_are_reaped"
+        );
+        return;
+    };
+    let _guard = sweep_lock().lock().await;
+    ensure_migrations(&pool).await;
+    wipe(&pool).await;
+
+    insert_node(
+        &pool,
+        "a-skipped",
+        Ownership::Rented,
+        Duration::minutes(-5),
+        NodeState::Healthy,
+    )
+    .await;
+    insert_node(
+        &pool,
+        "b-reaped",
+        Ownership::Rented,
+        Duration::minutes(-5),
+        NodeState::Healthy,
+    )
+    .await;
+    insert_node(
+        &pool,
+        "c-early",
+        Ownership::Rented,
+        Duration::hours(2),
+        NodeState::Healthy,
+    )
+    .await;
+
+    let store = DesiredStore::new(pool.clone());
+    let provider = DryRunProvider::default();
+    let skip: std::collections::HashSet<NodeId> = ["a-skipped", "c-early"]
+        .into_iter()
+        .map(NodeId::new)
+        .collect();
+    let report = sweep_deadlines_skipping(
+        &store,
+        &provider,
+        BillingIncrement::PerHour,
+        Utc::now(),
+        &skip,
+    )
+    .await
+    .expect("sweep");
+
+    assert_eq!(report.reaped, vec!["b-reaped"]);
+    assert_eq!(
+        provider.intents(),
+        vec![Intent::Destroy("prov-b-reaped".into())]
+    );
+    assert_eq!(
+        node_state(&pool, "a-skipped").await,
+        NodeState::Healthy.as_str()
+    );
+    assert_eq!(
+        node_state(&pool, "b-reaped").await,
+        NodeState::Gone.as_str()
+    );
 }
 
 /// The guard, end to end through the database. An owned node with a 1970 deadline
@@ -322,6 +393,55 @@ async fn an_orphan_sweep_with_an_empty_provider_does_nothing() {
         .await
         .expect("sweep");
     assert_eq!(report, Default::default());
+}
+
+/// `increase()` cannot see a series' first sample: a provider whose destroy series were born
+/// at 1 would hide its first orphan destroy from MMFleetOrphanDestroyed.
+#[tokio::test]
+async fn an_orphan_sweep_makes_its_destroy_series_exist_at_zero() {
+    struct Empty;
+    #[async_trait::async_trait]
+    impl mm_fleet::provider::Provider for Empty {
+        fn name(&self) -> &'static str {
+            "orphan-zero-test"
+        }
+        async fn create(
+            &self,
+            _s: &mm_fleet::provider::InstanceSpec,
+        ) -> Result<mm_fleet::provider::InstanceHandle, ProviderError> {
+            unreachable!()
+        }
+        async fn destroy(&self, _id: &str) -> Result<(), ProviderError> {
+            unreachable!()
+        }
+        async fn list(&self) -> Result<Vec<mm_fleet::provider::InstanceHandle>, ProviderError> {
+            Ok(vec![])
+        }
+    }
+    let Some(pool) = try_pool().await else {
+        eprintln!("MM_DATABASE_URL not set — skipping an_orphan_sweep_makes_its_destroy_series_exist_at_zero");
+        return;
+    };
+    let _guard = sweep_lock().lock().await;
+    ensure_migrations(&pool).await;
+    wipe(&pool).await;
+
+    let store = DesiredStore::new(pool.clone());
+    sweep_orphans(&store, &Empty, Utc::now(), GRACE)
+        .await
+        .expect("sweep");
+
+    // `collect()` reads the series without creating one.
+    use prometheus::core::Collector;
+    let at_zero = mm_core::metrics_global::FLEET_ORPHANS_DESTROYED
+        .collect()
+        .iter()
+        .flat_map(|f| f.get_metric())
+        .any(|m| {
+            m.get_label().iter().any(|l| l.get_value() == "orphan-zero-test")
+                && m.get_counter().get_value() == 0.0
+        });
+    assert!(at_zero, "the provider's destroy series exists at 0 after its first sweep");
 }
 
 // ── Billing-hour alignment (§B.0: Scaleway CPU Instances bill per hour) ───────

@@ -56,11 +56,14 @@ export function App(): ReactElement {
 function RoomStreams({ roomId }: { roomId: string }): ReactElement {
   const client = useMMClient();
   const { streams, loading, error, refetch } = useRoomStreams(roomId);
-  const [joinable, setJoinable] = useState<JoinStreamResponse | null>(null);
+  const [watching, setWatching] = useState<{
+    streamId: string;
+    joinable: JoinStreamResponse;
+  } | null>(null);
 
   const join = async (streamId: string) => {
     // joinStream() needs the optional `livekit-client` peer at playback time.
-    setJoinable(await client.joinStream(streamId));
+    setWatching({ streamId, joinable: await client.joinStream(streamId) });
   };
 
   if (loading) return <p>Loading streams…</p>;
@@ -90,11 +93,18 @@ function RoomStreams({ roomId }: { roomId: string }): ReactElement {
         </ul>
       )}
 
-      {joinable ? (
+      {watching ? (
         <div>
           <h3>Now watching</h3>
-          <MMViewer joinable={joinable} controls className="mm-viewer" />
-          <button type="button" onClick={() => setJoinable(null)}>
+          <MMViewer
+            joinable={watching.joinable}
+            // A media node may let its viewers go while the stream is still
+            // live; with `rejoin` the viewer joins again by itself.
+            viewerOptions={{ rejoin: () => client.joinStream(watching.streamId) }}
+            controls
+            className="mm-viewer"
+          />
+          <button type="button" onClick={() => setWatching(null)}>
             Stop
           </button>
         </div>

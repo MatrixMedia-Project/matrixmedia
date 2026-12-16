@@ -40,11 +40,7 @@ class MMStreamControls extends StatelessWidget {
               ],
 
               // Leave / End button
-              _ActionButtons(
-                stream: stream,
-                onLeave: onLeave,
-                onEnd: onEnd,
-              ),
+              _ActionButtons(stream: stream, onLeave: onLeave, onEnd: onEnd),
             ],
           ),
         );
@@ -71,7 +67,11 @@ class _StreamInfoBar extends StatelessWidget {
             ),
             child: const Text(
               'LIVE',
-              style: TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.bold),
+              style: TextStyle(
+                color: Colors.white,
+                fontSize: 11,
+                fontWeight: FontWeight.bold,
+              ),
             ),
           ),
         if (!stream.connected)
@@ -92,17 +92,27 @@ class _StreamInfoBar extends StatelessWidget {
         Expanded(
           child: Text(
             stream.title,
-            style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600),
+            style: const TextStyle(
+              color: Colors.white,
+              fontWeight: FontWeight.w600,
+            ),
             overflow: TextOverflow.ellipsis,
           ),
         ),
 
         // Viewer count
-        Icon(Icons.people, color: Colors.white.withValues(alpha: 0.7), size: 16),
+        Icon(
+          Icons.people,
+          color: Colors.white.withValues(alpha: 0.7),
+          size: 16,
+        ),
         const SizedBox(width: 4),
         Text(
           '${stream.viewerCount}',
-          style: TextStyle(color: Colors.white.withValues(alpha: 0.7), fontSize: 13),
+          style: TextStyle(
+            color: Colors.white.withValues(alpha: 0.7),
+            fontSize: 13,
+          ),
         ),
       ],
     );
@@ -133,10 +143,13 @@ class _HostMediaControls extends StatelessWidget {
         ),
         const SizedBox(width: 12),
         _MediaButton(
-          icon: stream.screenShareEnabled ? Icons.stop_screen_share : Icons.screen_share,
+          icon: stream.screenShareEnabled
+              ? Icons.stop_screen_share
+              : Icons.screen_share,
           label: 'Screen',
           active: stream.screenShareEnabled,
-          onPressed: () => stream.setScreenShareEnabled(!stream.screenShareEnabled),
+          onPressed: () =>
+              stream.setScreenShareEnabled(!stream.screenShareEnabled),
         ),
       ],
     );
@@ -203,7 +216,9 @@ class _ActionButtons extends StatelessWidget {
           style: ElevatedButton.styleFrom(
             backgroundColor: Colors.red,
             foregroundColor: Colors.white,
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(8),
+            ),
           ),
         ),
       );

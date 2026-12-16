@@ -4,7 +4,7 @@ members = ["crates/*"]
 exclude = ["demo/fluffychat-mm/.vodozemac"]
 
 [workspace.package]
-version = "0.10.0"
+version = "0.12.0"
 edition = "2024"
 license = "Apache-2.0"
 
@@ -48,6 +48,9 @@ async-stripe = { version = "0.41", default-features = false, features = ["runtim
 utoipa = { version = "5", features = ["axum_extras", "chrono", "uuid", "yaml"] }
 utoipa-axum = "0.2"
 arc-swap = "1"
+wiremock = "0.6"
+# SRV lookups for Matrix server discovery (mm-matrix federation.rs).
+hickory-resolver = "0.26"
 
 # Internal crates
 mm-core = { path = "crates/mm-core" }

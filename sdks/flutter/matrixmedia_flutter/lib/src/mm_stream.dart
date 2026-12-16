@@ -1,7 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:livekit_client/livekit_client.dart';
 import 'mm_types.dart';
+import 'live_captions.dart';
 import 'mm_api_client.dart';
 import 'webrtc_platform.dart';
 
@@ -14,7 +17,7 @@ import 'webrtc_platform.dart';
 /// On mobile, falls back to LiveKit-only mode.
 class MMStream extends ChangeNotifier {
   final MMApiClient _api;
-  final MMStreamInfo info;
+  MMStreamInfo _info;
   final bool isHost;
 
   Room? _room;
@@ -23,8 +26,11 @@ class MMStream extends ChangeNotifier {
   // empty so the LK-based count is wrong; poll mm-switch instead).
   String? _switchBaseUrl;
   String? _switchSourceId;
+  Timer? _viewerCountTimer;
   bool _connected = false;
+  bool _connecting = false;
   bool _disposed = false;
+  bool preRollAdRequested = false;
   int _viewerCount = 0;
 
   // Track state
@@ -36,9 +42,10 @@ class MMStream extends ChangeNotifier {
 
   MMStream({
     required MMApiClient api,
-    required this.info,
+    required MMStreamInfo info,
     required this.isHost,
-  }) : _api = api {
+  }) : _api = api,
+       _info = info {
     _webrtc.onStateChanged = _onWebrtcStateChanged;
   }
 
@@ -47,13 +54,43 @@ class MMStream extends ChangeNotifier {
   // -----------------------------------------------------------------------
 
   bool get connected => _connected;
+
+  /// True after [dispose]: a disposed stream can never render again, and
+  /// callers holding it (MMClient's active-stream slot) must not hand it
+  /// back out as if it were live.
+  bool get isDisposed => _disposed;
+
+  /// True when the publisher watchdog gave up after repeated dead-uplink
+  /// restarts. The host UI should surface this instead of a black stream.
+  bool get publisherFailed => _webrtc.publisherFailed;
+
+  /// Live-caption batches for this viewing session, pushed by mm-switch on
+  /// the viewer's mm-control data channel. Silent when the streamer did not
+  /// opt into captions. Available on both web and mobile switch paths.
+  Stream<List<LiveCaptionSegment>> get captionBatches => _webrtc.captionBatches;
   int get viewerCount => _viewerCount;
   Room? get room => _room;
-  List<RemoteTrackPublication> get remoteTracks => List.unmodifiable(_remoteTracks);
-  List<LocalTrackPublication> get localTracks => List.unmodifiable(_localTracks);
+  List<RemoteTrackPublication> get remoteTracks =>
+      List.unmodifiable(_remoteTracks);
+  List<LocalTrackPublication> get localTracks =>
+      List.unmodifiable(_localTracks);
   bool get micEnabled => _micEnabled;
   bool get cameraEnabled => _cameraEnabled;
   bool get screenShareEnabled => _screenShareEnabled;
+
+  /// The stream's info. Changed only through [applyInfo], which tells
+  /// listeners.
+  MMStreamInfo get info => _info;
+
+  /// Take the stream's info from [newInfo] (an edit's reply, or a refresh from
+  /// the server) and tell listeners. The session fields [newInfo] lacks (SFU,
+  /// mm-switch and E2EE details, the comment anchor) are kept, so a reply
+  /// without them cannot cut the stream off; see
+  /// [MMStreamInfo.withStreamFieldsOf].
+  void applyInfo(MMStreamInfo newInfo) {
+    _info = _info.withStreamFieldsOf(newInfo);
+    if (!_disposed) notifyListeners();
+  }
 
   String get streamId => info.streamId;
   String get title => info.title ?? 'Untitled';
@@ -84,44 +121,80 @@ class MMStream extends ChangeNotifier {
 
   /// Connect to the LiveKit SFU.
   Future<void> connect(String sfuUrl, String sfuToken) async {
-    // Convert http:// to ws:// for LiveKit
-    final wsUrl = sfuUrl.replaceFirst('http:', 'ws:').replaceFirst('https:', 'wss:');
-
-    _room = Room();
-    _setupRoomListeners();
-
-    await _room!.connect(wsUrl, sfuToken);
-    _connected = true;
-    _notify();
+    if (_connected || _connecting) return;
+    _connecting = true;
+    try {
+      final wsUrl = sfuUrl
+          .replaceFirst('http:', 'ws:')
+          .replaceFirst('https:', 'wss:');
+      _room = Room();
+      _setupRoomListeners();
+      await _room!.connect(wsUrl, sfuToken);
+      _connected = true;
+      _notify();
+    } finally {
+      _connecting = false;
+    }
   }
 
   /// Connect via mm-switch (plain WebRTC).
   /// Forwards original VP8 RTP from the source. Per-viewer seq + ts rewriting
   /// ensures continuous timeline across source switches. See
   /// MM_SWITCH_IMPLEMENTATION_PLAN.md for the validated design.
-  Future<void> connectViaSwitch(String switchUrl, String sourceId, {String? viewerId, String? authToken}) async {
-    await _webrtc.connectViaSwitch(switchUrl, sourceId, viewerId: viewerId, authToken: authToken);
-    _connected = _webrtc.connected;
-    _switchBaseUrl = switchUrl;
-    _switchSourceId = sourceId;
-    _startViewerCountPolling();
-    _notify();
+  Future<void> connectViaSwitch(
+    String switchUrl,
+    String sourceId, {
+    String? viewerId,
+    String? authToken,
+  }) async {
+    if (_connected || _connecting) return;
+    _connecting = true;
+    try {
+      await _webrtc.connectViaSwitch(
+        switchUrl,
+        sourceId,
+        viewerId: viewerId,
+        authToken: authToken,
+      );
+      _connected = _webrtc.connected;
+      _switchBaseUrl = switchUrl;
+      _switchSourceId = sourceId;
+      _startViewerCountPolling();
+      _notify();
+    } finally {
+      _connecting = false;
+    }
   }
 
-  /// Poll mm-switch for accurate viewer counts. When using direct publish,
-  /// the LiveKit room is empty so the LK-based count is always 0.
+  /// Poll mm-core for accurate viewer counts. When using direct publish,
+  /// the LiveKit room is empty so the LK-based count is always 0. This uses
+  /// the authenticated fleet-proxy count rather than mm-switch's direct list,
+  /// which requires the switch server role and would otherwise return 401.
   void _startViewerCountPolling() {
-    if (_switchBaseUrl == null || _switchSourceId == null) return;
-    _webrtc.startViewerCountPolling(
-      _switchBaseUrl!,
-      _switchSourceId!,
-      (count) {
+    _viewerCountTimer?.cancel();
+    Future<void> tick() async {
+      if (_disposed) return;
+      try {
+        final count = await _api.getStreamViewerCount(streamId);
         if (count != _viewerCount) {
           _viewerCount = count;
           _notify();
         }
-      },
+      } catch (_) {
+        /* ignore transient errors */
+      }
+    }
+
+    tick();
+    _viewerCountTimer = Timer.periodic(
+      const Duration(seconds: 3),
+      (_) => tick(),
     );
+  }
+
+  void _cancelViewerCountPolling() {
+    _viewerCountTimer?.cancel();
+    _viewerCountTimer = null;
   }
 
   /// Host-side: capture camera+mic and publish directly to mm-switch as
@@ -129,7 +202,11 @@ class MMStream extends ChangeNotifier {
   /// PLI the publisher directly (no keyframe delay) and viewers see fast
   /// source switching. LiveKit may still be connected in parallel for
   /// recording purposes -- call `connect()` separately if needed.
-  Future<void> publishToSwitch(String switchUrl, String sourceId, {String? authToken}) async {
+  Future<void> publishToSwitch(
+    String switchUrl,
+    String sourceId, {
+    String? authToken,
+  }) async {
     await _webrtc.publishToSwitch(switchUrl, sourceId, authToken: authToken);
     _cameraEnabled = _webrtc.cameraEnabled;
     _micEnabled = _webrtc.micEnabled;
@@ -250,6 +327,7 @@ class MMStream extends ChangeNotifier {
   }
 
   Future<void> _disconnect() async {
+    _cancelViewerCountPolling();
     // LiveKit
     await _room?.disconnect();
     _room?.dispose();
@@ -269,6 +347,8 @@ class MMStream extends ChangeNotifier {
     _switchSourceId = null;
     // State
     _connected = false;
+    _connecting = false;
+    preRollAdRequested = false;
     _cameraEnabled = false;
     _micEnabled = false;
     _remoteTracks.clear();
@@ -283,6 +363,8 @@ class MMStream extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _connected = false;
+    _cancelViewerCountPolling();
     _webrtc.dispose();
     _room?.disconnect();
     _room?.dispose();

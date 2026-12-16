@@ -13,8 +13,38 @@ check_public_ip() {
   esac
 }
 
+# detect_public_ip -- this host's public IPv4: MM_PUBLIC_IP when the operator sets it (a
+# host whose outgoing traffic leaves through another address, or where ifconfig.me is
+# blocked), else the address ifconfig.me or ipify sees.
+detect_public_ip() {
+  if [ -n "${MM_PUBLIC_IP:-}" ]; then echo "$MM_PUBLIC_IP"; return 0; fi
+  curl -fsS4 --max-time 10 https://ifconfig.me || curl -fsS4 --max-time 10 https://api.ipify.org
+}
+
+# public_ip_usable IP -- check_public_ip, except that MM_ALLOW_PRIVATE_IP=1 with an explicit
+# MM_PUBLIC_IP also accepts a private address: a lab or LAN install (a test VM, a laptop),
+# whose calls and streams reach only devices on that network. Never the default.
+public_ip_usable() {
+  check_public_ip "$1" && return 0
+  [ "${MM_ALLOW_PRIVATE_IP:-0}" = 1 ] && [ -n "${MM_PUBLIC_IP:-}" ] || return 1
+  case "$1" in 10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[0-1].*) return 0 ;; esac
+  return 1
+}
+
 # check_min LABEL HAVE NEED -- 0 if HAVE>=NEED, else warn + 1.
 check_min() { local label="$1" have="$2" need="$3"; [ "$have" -ge "$need" ] || { warn "$label too low: have $have, need $need"; return 1; }; }
+
+# check_ram MEMTOTAL_KB NEED_GB -- 0 if this is at least a NEED_GB machine, else warn + 1.
+#
+# MemTotal is what is left after firmware and the kernel take their share (and a crash
+# kernel, where kdump is on, up to 512 MiB), so a "4 GB" VPS reports 3.4-3.9 GiB. Flooring
+# that to whole GiB and comparing against 4 rejected exactly the documented minimum.
+# Allow a 20% shortfall: a 4 GB plan always passes, a 3 GB plan (~2.8 GiB) never does.
+check_ram() {
+  local kb="$1" need="$2"
+  [ "$kb" -ge $(( need * 1048576 * 4 / 5 )) ] \
+    || { warn "RAM too low: have $(( kb / 1024 )) MiB, need a ${need} GB machine"; return 1; }
+}
 
 # ── Pure helpers (unit-tested) ────────────────────────────────────────────────
 
@@ -96,7 +126,8 @@ aaaa_is_a_trap() {
 check_aaaa() {
   local domain="$1" has_aaaa=no has_v6=no
   command -v getent >/dev/null 2>&1 || return 0
-  getent ahostsv6 "$domain" 2>/dev/null | grep -q . && has_aaaa=yes
+  # glibc answers an A-only name with IPv4-mapped addresses (::ffff:a.b.c.d): not an AAAA.
+  getent ahostsv6 "$domain" 2>/dev/null | grep -v '^::ffff:' | grep -q . && has_aaaa=yes
   curl -fsS6 --max-time 5 https://api64.ipify.org >/dev/null 2>&1 && has_v6=yes
   if aaaa_is_a_trap "$has_aaaa" "$has_v6"; then
     warn "$domain has an AAAA record but this host has no public IPv6 — v6-preferring clients and federating servers will reach nothing. Remove the AAAA, or give the host working IPv6."
@@ -130,20 +161,41 @@ install_docker() {
   systemctl enable --now docker 2>/dev/null || true
 }
 
-# preflight -- full host validation; sets/export PUBLIC_IP; die on hard failures.
+# check_arch MACHINE -- 0 for x86-64 (`uname -m`: x86_64, or amd64), else say why + 1.
+#
+# CI publishes the first-party images for linux/amd64 only (.github/workflows/
+# build-images.yml). On an ARM host the install got as far as the pull, minutes in, and
+# then failed on "no matching manifest", which says nothing about the architecture.
+check_arch() {
+  case "$1" in
+    x86_64|amd64) return 0 ;;
+    *) warn "this server's CPU is $1, but the MatrixMedia images are built for x86-64 (amd64) only, so they cannot run here. Use an x86-64 server (for example Hetzner cx/cpx/ccx, not cax; AWS non-Graviton)."
+       return 1 ;;
+  esac
+}
+
+# preflight [DOMAIN] -- full host validation; sets/export PUBLIC_IP; die on hard failures.
+#
+# DOMAIN is handed in, not read from MM_DOMAIN: install.sh writes MM_DOMAIN only after
+# preflight has run, so the AAAA check never ran. Empty (a --no-domain install, whose
+# sslip.io name is derived from the PUBLIC_IP found here) skips the DNS checks.
 preflight() {
+  local domain="${1:-}"
+  # First: nothing else is worth installing or probing on a host that cannot run the images.
+  check_arch "$(uname -m)" || die "unsupported CPU architecture: $(uname -m) (need x86-64/amd64)"
   require_cmd openssl; require_cmd curl
   if docker_install_needed; then install_docker; fi
   require_cmd docker
   { command -v envsubst >/dev/null && command -v dig >/dev/null; } || { log "installing gettext-base/jq/dnsutils"; apt-get update -qq && apt-get install -y -qq gettext-base jq dnsutils; }
   docker compose version >/dev/null 2>&1 || die "docker compose v2 plugin required"
-  local mem_gb disk_gb
-  mem_gb=$(( $(awk '/MemTotal/{print $2}' /proc/meminfo) / 1024 / 1024 ))
+  local mem_kb disk_gb
+  mem_kb=$(awk '/MemTotal/{print $2}' /proc/meminfo)
   disk_gb=$(( $(df -Pk /opt 2>/dev/null | awk 'NR==2{print $4}') / 1024 / 1024 ))
-  check_min "RAM(GB)" "$mem_gb" 4 || die "need >=4GB RAM"
+  check_ram "$mem_kb" 4 || die "need a server with at least 4 GB of RAM"
   check_min "Disk(GB)" "$disk_gb" 20 || die "need >=20GB free on /opt"
-  PUBLIC_IP="$(curl -fsS4 https://ifconfig.me || curl -fsS4 https://api.ipify.org)"
-  check_public_ip "$PUBLIC_IP" || die "host has no public IPv4 ($PUBLIC_IP); calls need a public IP"
+  PUBLIC_IP="$(detect_public_ip)" || true
+  public_ip_usable "$PUBLIC_IP" || die "host has no public IPv4 ($PUBLIC_IP); calls need a public IP"
+  check_public_ip "$PUBLIC_IP" || warn "LAN install on private address $PUBLIC_IP (MM_ALLOW_PRIVATE_IP=1): calls and streams work only for devices on this network"
   export PUBLIC_IP
   local p
   for p in 80 443; do
@@ -160,7 +212,7 @@ preflight() {
 
   check_clock_skew 30 || true          # warns; a skewed clock breaks federation silently
   check_all_udp_ranges
-  [ -n "${MM_DOMAIN:-}" ] && check_aaaa "$MM_DOMAIN"
+  if [ -n "$domain" ]; then check_aaaa "$domain"; fi
 
-  log "preflight OK: ${mem_gb}GB RAM, ${disk_gb}GB disk, public IP $PUBLIC_IP"
+  log "preflight OK: $(( mem_kb / 1024 ))MiB RAM, ${disk_gb}GB disk, public IP $PUBLIC_IP"
 }

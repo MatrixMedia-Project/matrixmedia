@@ -44,7 +44,10 @@ groups:
         # The supervisor restarts a panicking task, so "the process is up" no longer
         # implies "the loops are running". A task that is alive but wedged (a dependency
         # never answering, say) stops beating while everything else looks healthy.
-        # Slowest loop ticks at 60s; 5m without a beat is unambiguous.
+        # Slowest loop ticks at 60s; 5m without a beat is unambiguous. The GPU fleet
+        # runner's loops (task="fleet_loop", task="fleet_runner_heartbeat") beat on
+        # its own /metrics, so they are covered only if Prometheus scrapes the
+        # mm-fleet-runner job (runbook D8, deploy/docs/rotation-runbooks.md).
         expr: time() - mm_background_task_heartbeat_timestamp_seconds > 300
         for: 2m
         labels:
@@ -123,6 +126,41 @@ groups:
         annotations:
           summary: "Terminal stream marker writes are failing"
           description: "{{ $value }} terminal com.matrixmedia.stream write(s) failed permanently in the last 15m. Rooms may show stale 'live' markers."
+
+      - alert: MMLegacyEventWritesStopped
+        # ADR-0011 section 5.4: while the legacy wire contract is active the
+        # apps in the stores depend on the legacy event names
+        # (com.matrixmedia.*, com.steegler.matrixmedia.*). Current-name writes
+        # going out while no legacy write does means the legacy path broke (or
+        # the contract was retired without restarting with the setting).
+        # Only the dual-written state events are compared: `stream` and
+        # `stream.e2ee_key` go out under both names on every write, so a
+        # current-name write with no legacy twin is the failure. The marker
+        # (dev.matrixmedia.room_config) has no legacy twin and timeline events
+        # are never dual-written, so neither may appear here.
+        expr: |
+          max(mm_event_legacy_contract_active) == 1
+          and (sum(increase(mm_matrix_events_written_total{event_type=~"dev\\.matrixmedia\\.stream(\\.e2ee_key)?"}[1h])) or vector(0)) > 0
+          and (sum(increase(mm_matrix_events_written_total{event_type=~"com\\.matrixmedia\\.stream(\\.e2ee_key)?"}[1h])) or vector(0)) == 0
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Legacy Matrix event writes stopped while the legacy contract is active"
+          description: "dev.matrixmedia.stream / stream.e2ee_key state was written in the last hour but its legacy com.matrixmedia.* twin was not. Apps in the stores read only the legacy names."
+
+      - alert: MMCurrentNameEventWriteFailures
+        # ADR-0011 brief 8.1: a failed write under the current
+        # (dev.matrixmedia.*) name never fails the operation while the legacy
+        # name lands, so this counter is where it shows. Readers of the current
+        # name see a stale marker until the next stream start in that room.
+        expr: sum(increase(mm_matrix_current_name_write_failures_total[1h])) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Matrix event writes under the current name are failing"
+          description: "{{ $value }} dev.matrixmedia.* state write(s) failed in the last hour (the legacy writes decided the outcome)."
 
       - alert: MMStripeWebhookFailures
         # Money path: a dropped webhook means a payment that Stripe considers
@@ -272,6 +310,12 @@ groups:
   # than on a rate crossing a threshold: one orphaned hourly machine is a
   # finding, not noise, and a rate-based alert would let a slow leak sit below
   # the line indefinitely.
+  #
+  # The first two read counters that only the GPU fleet runner increments (its
+  # sweepers) and serves on its own /metrics (mm-fleet-runner:9465). mm-core
+  # exports them too, but at 0. So MMFleetOrphanDestroyed and
+  # MMFleetReapedByDeadline fire only if Prometheus scrapes the mm-fleet-runner
+  # job (runbook D8, deploy/docs/rotation-runbooks.md).
   # ---------------------------------------------------------------------------
   - name: matrixmedia_fleet_cost
     interval: 30s
@@ -286,7 +330,7 @@ groups:
           severity: critical
         annotations:
           summary: "A provider instance existed that mm-core did not know about"
-          description: "The orphan sweeper destroyed {{ $value }} unknown instance(s) in the last hour. mm-core was being billed for capacity it had no record of, which means the desired-set bookkeeping failed — find out how before trusting the sweeper to keep catching it."
+          description: "The orphan sweeper destroyed {{ $value }} unknown instance(s) in the last hour. mm-core was being billed for capacity it had no record of, which means the desired-set bookkeeping failed — find out how before trusting the sweeper to keep catching it. Needs the mm-fleet-runner scrape job (runbook D8)."
 
       - alert: MMFleetReapedByDeadline
         # A node should be torn down when its broadcast ends. Reaching the
@@ -297,7 +341,7 @@ groups:
           severity: critical
         annotations:
           summary: "A fleet node was destroyed by its deadline, not by teardown"
-          description: "{{ $value }} node(s) hit destroy_deadline in the last hour. Normal teardown happens when the broadcast ends; the deadline is the backstop. Every one of these was billed from the end of its broadcast until its deadline."
+          description: "{{ $value }} node(s) hit destroy_deadline in the last hour. Normal teardown happens when the broadcast ends; the deadline is the backstop. Every one of these was billed from the end of its broadcast until its deadline. Needs the mm-fleet-runner scrape job (runbook D8)."
 
       - alert: MMFleetRentedNodesWithNoLiveBroadcast
         # The cheapest possible check on the expensive failure: rented capacity
@@ -341,3 +385,145 @@ groups:
         annotations:
           summary: "Fleet {{ $labels.flavor }} nodes take p95 > 3min to become ready"
           description: "Nodes are billed from creation but serve nobody until healthy. A p95 above 3 minutes means viewers wait on the origin while paid capacity boots, and the planner's capacity assumptions drift."
+
+  # ---------------------------------------------------------------------------
+  # GPU rental (GPU provider tool, P-B).
+  #
+  # The first four read gauges mm-core publishes from the database every 15 s
+  # (mm_fleet::health), so they fire while the fleet runner is down, which is
+  # exactly when nothing else destroys a rented machine. They need no scrape job
+  # beyond mm-core's own.
+  #
+  # The last two read mm_fleet_create_total, which only the runner serves, on its
+  # own /metrics (mm-fleet-runner:9465, docker networks only). They work only if
+  # Prometheus scrapes that target; the job snippet is runbook D8
+  # (deploy/docs/rotation-runbooks.md). The same job feeds MMFleetReapedByDeadline
+  # and MMFleetOrphanDestroyed (group matrixmedia_fleet_cost) and
+  # MMBackgroundTaskStalled for the runner's loops.
+  #
+  # increase() cannot see the first sample of a series, so the runner makes every
+  # (provider, zone, outcome) series exist at 0 when it checks a provider, before
+  # anything can be created there: the first refusal in a zone is counted on a
+  # series that was already scraped.
+  # ---------------------------------------------------------------------------
+  - name: matrixmedia_fleet_gpu
+    interval: 30s
+    rules:
+      - alert: MMFleetRunnerStaleWithRentedNodes
+        # -1 is "the runner never reported": rented servers and no runner at all.
+        expr: |
+          (max(mm_fleet_runner_heartbeat_age_seconds) > 120 or max(mm_fleet_runner_heartbeat_age_seconds) < 0)
+          and on() max(mm_fleet_rented_nodes_live) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The fleet runner is not reporting while rented servers exist"
+          description: "Rented servers are running and nothing will destroy them until mm-fleet-runner is back. Broadcast servers → Providers shows \"Runner not reporting\" at the top and lists the servers under \"Running GPU servers\". Restart the runner; if it cannot start, delete the servers in the provider console and follow runbook D3 (deploy/docs/rotation-runbooks.md)."
+
+      - alert: MMFleetNodePastDeadline
+        expr: max(mm_fleet_node_overrun_seconds) > 120
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "A rented server is past its destroy deadline"
+          description: "A rented server has been past its destroy deadline for {{ $value }} s and is still billing. Broadcast servers → Providers lists it under \"Running GPU servers\" with its state and deadline, and shows \"Runner not reporting\" at the top when the runner is down (runbook D3). The runner retries the destroy every 10 s; check its log for the provider's error."
+
+      - alert: MMFleetProviderNeedsYou
+        expr: max(mm_fleet_providers_need_attention) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A GPU provider needs a human"
+          description: "The runner's last check of an enabled provider found its token rejected or its endpoint changed. Broadcast servers → Providers shows which. A refusal at create time is a separate alert (MMFleetCreateRefused)."
+
+      - alert: MMFleetProviderChecksFailing
+        # Verified is what rental placement requires: a passing check, newer than the token
+        # and no older than 15 minutes (three of the runner's 5-minute passes). So the gauge
+        # rises 15 minutes after the last good check and this waits 5 more: about 20 minutes.
+        # A provider whose kind has no checks yet is never counted (the gauge leaves it out).
+        expr: max(mm_fleet_providers_unverified) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A GPU provider is not verified"
+          description: "An enabled provider with a token has been unverified for 5 minutes: it has no verified check, or its last one is older than 15 minutes or older than its token. Usually that means the runner stopped verifying it about 20 minutes ago. No rental will use it until it is verified again. Either the runner has not reached the provider (is it running?) or its checks are failing; Broadcast servers → Providers shows the provider's last error."
+
+      - alert: MMFleetCreateFailures
+        expr: sum(increase(mm_fleet_create_total{outcome!="ok"}[10m])) >= 3
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Three or more GPU creates failed in 10 minutes"
+          description: "Creates are failing ({{ $value | printf \"%.0f\" }} in 10 minutes). Open the provider on Broadcast servers → Providers: its last error and each zone's stock show there. Needs the mm-fleet-runner scrape job (runbook D8)."
+
+      - alert: MMFleetCreateRefused
+        # A refusal only a human can fix flags the provider needs_you, but the next check
+        # (within 5 minutes) can flip it back to a passing verdict, which is sooner than
+        # MMFleetProviderNeedsYou waits. This one does not wait.
+        expr: sum(increase(mm_fleet_create_total{outcome="permanent"}[15m])) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A provider refused a GPU create for a reason only a human can fix"
+          description: "{{ $value | printf \"%.0f\" }} create(s) in 15 minutes were refused for a reason a retry will not fix: a token without the right scope, an account that cannot rent GPUs, or an image the provider rejects. Open the provider on Broadcast servers → Providers: its last error shows there. Needs the mm-fleet-runner scrape job (runbook D8)."
+
+  # ---------------------------------------------------------------------------
+  # Ad conversion (internal spec 2026-10-11). mm-media-worker has no port, so these
+  # series come from mm-core, which reads the conversion queue in Postgres every
+  # 30 s (the ad_conversion_health loop in mm-server). They keep reporting when the
+  # worker is down, which is what MMAdWorkerDown relies on.
+  # ---------------------------------------------------------------------------
+  - name: matrixmedia_ad_conversion
+    interval: 30s
+    rules:
+      - alert: MMAdConversionStuck
+        # A job waiting 10 min or one attempt running 15 min: the worker is down, starved of
+        # CPU, or ffmpeg hung (internal spec 2026-10-11 §5.16).
+        expr: |
+          max(mm_ad_conversion_oldest_queued_seconds) > 600
+          or max(mm_ad_conversion_longest_running_seconds) > 900
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Ad conversion is stuck"
+          description: "An ad conversion has waited over 10 minutes or run over 15. Check the mm-media-worker logs and mm_ad_conversion_jobs."
+
+      - alert: MMAdConversionFailing
+        # max by (error_code) first: each mm-core replica exports the same database reading, so a
+        # plain sum would count one failure once per replica.
+        expr: sum(max by (error_code) (mm_ad_conversion_failed_last_hour)) >= 3
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Ad conversions keep failing"
+          description: "Three or more ad conversions failed in the last hour. This alert does not carry the error code: break mm_ad_conversion_failed_last_hour down by error_code to see which."
+
+      - alert: MMAdConformanceFailed
+        # Our encoder produced a file mm-switch cannot play correctly: a profile bug, not the advertiser's.
+        expr: max(mm_ad_conversion_failed_last_hour{error_code="conformance_failed"}) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "An encoded ad failed the conformance check"
+          description: "Profile v1 produced a rendition that failed its own checks (keyframe gap, codec, block layout). Read error_message on the failed job."
+
+      - alert: MMAdWorkerDown
+        # Jobs are waiting and the worker has not reported for 2 minutes, or never has.
+        expr: |
+          max(mm_ad_conversion_queued) > 0
+          and on() (max(mm_ad_worker_heartbeat_age_seconds) > 120 or max(mm_ad_worker_heartbeat_age_seconds) < 0)
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Ad uploads are waiting and mm-media-worker is not running"
+          description: "Start the mm-media-worker service; uploads stay queued and nothing is lost meanwhile."

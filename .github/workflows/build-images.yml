@@ -1,7 +1,7 @@
 name: build-images
 
-# Build the matrixmedia container images (mm-core + mm-switch) and push
-# to ghcr.io. Push runs ONLY on main + v* tags; PR / feature-branch
+# Build the matrixmedia container images (mm-core, mm-media-worker, mm-switch,
+# mm-web, mm-fakestripe) and push to ghcr.io as matrixmedia-<image>. Push runs ONLY on main + v* tags; PR / feature-branch
 # builds validate the Dockerfile + base image fetch + COPY layout but
 # never publish — registry stays free of arbitrary-branch artefacts.
 #
@@ -13,7 +13,9 @@ name: build-images
 #
 # development never publishes: a PR's ref is refs/pull/N/merge and a
 # development dispatch's is refs/heads/development, so PUBLISH (below) is
-# false for both.
+# false for both. The two images that ARE built from development have their own
+# workflows and their own `dev` tag: allinone-image.yml (matrixmedia-allinone:dev)
+# and switch-dev-image.yml (matrixmedia-mm-switch:dev, for a dev server's relays).
 
 on:
   push:
@@ -22,6 +24,16 @@ on:
   pull_request:
     branches: [main, development]
   workflow_dispatch:
+
+# A new push to a pull request cancels that PR's older, now-superseded run of
+# this workflow. The group carries the workflow name and the PR number, so other
+# PRs and other workflows are never touched. Every other event (pushes to main or
+# development, v* tags, workflow_dispatch) gets a group of its own run id, so it
+# is never cancelled and never waits behind another run: a shared group would keep
+# only one run pending and cancel the rest, even with cancel-in-progress off.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   REGISTRY: ghcr.io
@@ -42,9 +54,27 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # mm-core and mm-media-worker are two targets of the same Dockerfile: the worker is
+          # the mm-core runtime plus ffmpeg, so the shared buildkitd reuses one Rust build.
           - image: mm-core
             dockerfile: infra/docker/Dockerfile
             context: .
+            target: mm-core
+          # The sandboxed ad converter (compose service mm-media-worker, profile `ads`).
+          - image: mm-media-worker
+            dockerfile: infra/docker/Dockerfile
+            context: .
+            target: media-worker
+          # Batch caption engine (compose service mm-caption-worker, always on).
+          - image: mm-caption-worker
+            dockerfile: infra/docker/Dockerfile
+            context: .
+            target: caption-worker
+          # Live caption engine (compose service mm-live-engine, always on).
+          - image: mm-live-engine
+            dockerfile: infra/docker/Dockerfile
+            context: .
+            target: live-engine
           - image: mm-switch
             dockerfile: services/mm-switch/Dockerfile
             context: services/mm-switch
@@ -59,16 +89,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Remote BuildKit driver — ARC ephemeral runner pods are
-      # daemonless (no /var/run/docker.sock), so the default
-      # docker-container buildx driver fails. Cluster-internal
-      # buildkitd Service handles actual image build + push; runner
-      # just talks gRPC to it. Endpoint shipped by platform per the
-      # buildkitd handoff (sipmesh uses the same path).
+      # Default docker-container buildx driver. Persistent self-hosted
+      # mm-runners on NEW have a local Docker daemon, so the stock driver
+      # works; the old remote ARC buildkitd endpoint
+      # (tcp://buildkitd.arc-buildkitd.svc.cluster.local:1234) is not
+      # resolvable outside the ARC cluster and failed with
+      # "context deadline exceeded".
+      #
+      # Both mm-runners run as the same host user, so they share ~/.docker, and with it
+      # buildx's "current builder" pointer. With `use: true` every job wrote that pointer,
+      # and build-push-action built on whatever it pointed at. On 2026-11-08 mm-core on
+      # new-mm-2 built on mm-switch's builder from new-mm-1 and died the moment mm-switch's
+      # post step removed it ("graceful_stop", then EOF). So this job's builder is never
+      # made current, and the build step names it explicitly.
       - uses: docker/setup-buildx-action@v3
+        id: buildx
         with:
-          driver: remote
-          endpoint: tcp://buildkitd.arc-buildkitd.svc.cluster.local:1234
+          use: false
 
       - name: Resolve image metadata
         id: meta
@@ -96,11 +133,18 @@ jobs:
         # Push on main + v* tags; PR / development builds validate without publishing.
         uses: docker/build-push-action@v6
         with:
+          builder: ${{ steps.buildx.outputs.name }}
           context: ${{ matrix.context }}
           file: ${{ matrix.dockerfile }}
+          # Empty for single-image Dockerfiles, which build their last stage.
+          target: ${{ matrix.target }}
           push: ${{ env.PUBLISH == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          # Dockerfiles that declare it bake the commit in (health + dashboard footer);
+          # the others ignore it.
+          build-args: |
+            MM_BUILD_COMMIT=${{ github.sha }}
           platforms: linux/amd64
           # No GHA cache layers — remote BuildKit's PVC-backed cache
           # handles layer reuse cluster-wide automatically.

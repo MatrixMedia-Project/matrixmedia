@@ -12,6 +12,17 @@ probe_http() {
   [ "$code" = "$want" ] || { warn "smoke: $url returned $code, expected $want"; return 1; }
 }
 
+# wait_http URL EXPECTED_CODE [TIMEOUT_SECS] -- poll URL, 1 s apart, until it answers
+# EXPECTED_CODE; 1 on timeout. Quiet: the probes that follow report what is wrong.
+wait_http() {
+  local url="$1" want="$2" timeout="${3:-30}" waited=0
+  while [ "$(curl -ksS -o /dev/null -m 10 -w '%{http_code}' "$url" 2>/dev/null || true)" != "$want" ]; do
+    waited=$((waited + 1))
+    [ "$waited" -lt "$timeout" ] || return 1
+    sleep 1
+  done
+}
+
 # body_looks_like_spa BODY -- 0 if BODY is a real SPA shell, not an error page.
 #
 # THE reason smoke was useless: it only ever checked status codes, and it never probed the
@@ -23,6 +34,13 @@ body_looks_like_spa() {
   # A built Vite/React SPA shell always has a mount point and a module script. An nginx
   # 404, a Traefik error page and an empty directory listing have neither.
   printf '%s' "$body" | grep -qiE '<div id="root"|<script[^>]+type="module"|<script[^>]+src="[^"]*assets/'
+}
+
+# compose_masks_studio -- 0 when this install's docker-compose.yml still mounts
+# $MM_ROOT/web/studio over the Creator Studio baked into mm-web (templates before
+# 2026-12-11 did). Only re-running install.sh refreshes that file.
+compose_masks_studio() {
+  grep -qs '^ *- .*/web/studio:/usr/share/nginx/html/studio' "${MM_ROOT:-/opt/mm}/docker-compose.yml"
 }
 
 # probe_spa URL -- 0 if URL serves a real SPA (200 AND a plausible shell body).
@@ -99,10 +117,27 @@ self_smoke() {
   # dashboard/viewer 404'd could pass smoke and be reported as a success.
   probe_spa "https://matrix.$domain/_mm/dashboard/" || fail=1
   probe_spa "https://matrix.$domain/_mm/viewer/"    || fail=1
+  # The Creator Studio was hidden behind an empty host mount on every self-host, and
+  # nothing probed it. An older docker-compose.yml still has that mount: then this only
+  # warns, so a plain `mmctl upgrade` does not fail after the database has migrated over
+  # a problem the upgrade did not cause.
+  if compose_masks_studio; then
+    warn "smoke: docker-compose.yml mounts ${MM_ROOT:-/opt/mm}/web/studio over the Creator Studio built into mm-web, so /_mm/studio/ serves that folder instead (403 when it is empty). Re-run install.sh to refresh docker-compose.yml."
+  else
+    probe_spa "https://matrix.$domain/_mm/studio/" || fail=1
+  fi
+
+  # The public face. matrix / 500'd for weeks (missing landing/ mount in the
+  # server compose) while every other probe passed — the SPAs are not evidence
+  # the root serves.
+  probe_http "https://matrix.$domain/" 200 || fail=1
 
   # mm-switch internals must NOT be on the public internet.
   probe_gated "https://matrix.$domain/_mm/switch/metrics" || fail=1
   probe_gated "https://matrix.$domain/_mm/switch/health"  || fail=1
+  # Nor is Synapse's admin API (Traefik leaves it unrouted). server_version answers without
+  # a token, so a 200 here means the route is open.
+  probe_gated "https://matrix.$domain/_synapse/admin/v1/server_version" || fail=1
 
   # Advisory: never fails the install, but it is the only probe that answers "can the rest
   # of Matrix actually reach me?"

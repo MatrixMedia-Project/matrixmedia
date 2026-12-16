@@ -1,6 +1,11 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import type { SubscriptionInfo, SubscriptionStatus } from '../types';
-import { getSubscriptions } from '../api/AdminApiClient';
+import { getSubscriptions, getReconcileRuns, runReconcile, type ReconcileRun } from '../api/AdminApiClient';
+import { SandboxBadge } from '../components/SandboxBadge';
+import { PageHeader } from '../components/PageHeader';
+import { DataTable } from '../components/studio/DataTable';
+import { KpiCard } from '../components/studio/KpiCard';
+import { StatusPill } from '../components/studio/StatusPill';
 
 type StatusFilter = 'all' | SubscriptionStatus;
 
@@ -27,25 +32,13 @@ function truncateId(id: string, max = 12): string {
   return `${id.slice(0, max - 4)}...`;
 }
 
-function statusBadgeClass(status: SubscriptionStatus): string {
-  switch (status) {
-    case 'active':
-    case 'trialing':
-      return 'badge badge-active';
-    case 'past_due':
-      return 'badge badge-ended';
-    case 'cancelled':
-      return 'badge badge-ended';
-    default:
-      return 'badge';
-  }
-}
-
 export function Subscriptions() {
   const [subscriptions, setSubscriptions] = useState<SubscriptionInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [reconcileRuns, setReconcileRuns] = useState<ReconcileRun[]>([]);
+  const [reconciling, setReconciling] = useState(false);
 
   const fetchData = useCallback(async () => {
     try {
@@ -58,6 +51,30 @@ export function Subscriptions() {
       setLoading(false);
     }
   }, [statusFilter]);
+
+  const fetchReconcile = useCallback(async () => {
+    try {
+      setReconcileRuns(await getReconcileRuns());
+    } catch {
+      // The report is secondary to the table; a failure stays silent.
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchReconcile();
+  }, [fetchReconcile]);
+
+  async function onRunReconcile() {
+    setReconciling(true);
+    try {
+      await runReconcile();
+      await fetchReconcile();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Reconcile failed');
+    } finally {
+      setReconciling(false);
+    }
+  }
 
   // Pause auto-refresh when the tab is hidden (Page Visibility API)
   const visibleRef = useRef(true);
@@ -114,7 +131,12 @@ export function Subscriptions() {
           <td>{sub.tier_name}</td>
           <td>{formatPrice(sub.price_cents, sub.currency)}</td>
           <td>
-            <span className={statusBadgeClass(sub.status)}>{sub.status}</span>
+            <StatusPill status={sub.status} />
+            {sub.is_mock ? (
+              <span className="sandbox-gap">
+                <SandboxBadge title="Sandbox: this subscription uses fake money" />
+              </span>
+            ) : null}
           </td>
           <td>{formatTimestamp(sub.current_period_end)}</td>
           <td>{formatTimestamp(sub.created_at)}</td>
@@ -125,35 +147,15 @@ export function Subscriptions() {
 
   return (
     <div>
-      <div className="page-header">
-        <h1>Subscriptions</h1>
-        <p>
-          Recurring paid subscriptions across all creators — status, tier, and billing
-          period at a glance. Auto-refreshes every 15 s.
-        </p>
-      </div>
+      <PageHeader
+        title="Subscriptions"
+        description="Recurring paid subscriptions across all creators — status, tier, and billing period at a glance. Auto-refreshes every 15 s."
+      />
 
       {/* Summary cards */}
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
-          gap: 'var(--mm-space-md)',
-          marginBottom: 'var(--mm-space-lg)',
-        }}
-      >
-        <div className="card" style={{ textAlign: 'center', padding: 'var(--mm-space-md)' }}>
-          <div style={{ fontSize: '2rem', fontWeight: 700 }}>{activeCount}</div>
-          <div style={{ color: 'var(--mm-color-text-secondary)', fontSize: '0.875rem' }}>
-            Active Subscriptions
-          </div>
-        </div>
-        <div className="card" style={{ textAlign: 'center', padding: 'var(--mm-space-md)' }}>
-          <div style={{ fontSize: '2rem', fontWeight: 700 }}>{mrrEstimate}</div>
-          <div style={{ color: 'var(--mm-color-text-secondary)', fontSize: '0.875rem' }}>
-            Estimated MRR
-          </div>
-        </div>
+      <div className="mm-kpi-row">
+        <KpiCard value={activeCount} label="Active Subscriptions" accent />
+        <KpiCard value={mrrEstimate} label="Estimated MRR" />
       </div>
 
       {/* Status filter */}
@@ -224,25 +226,39 @@ export function Subscriptions() {
           <p style={{ color: 'var(--mm-color-text-secondary)' }}>No subscriptions</p>
         </div>
       ) : (
-        <div className="table-container">
-          <table>
-            <thead>
-              <tr>
-                <th>ID</th>
-                <th>Subscriber</th>
-                <th>Creator</th>
-                <th>Tier</th>
-                <th>Price</th>
-                <th>Status</th>
-                <th>Period End</th>
-                <th>Created</th>
-              </tr>
-            </thead>
-            <tbody>
-              {tableRows}
-            </tbody>
-          </table>
-        </div>
+        <DataTable
+          columns={['ID', 'Subscriber', 'Creator', 'Tier', 'Price', 'Status', 'Period End', 'Created']}
+          emptyTitle="No subscriptions"
+        >
+          {tableRows}
+        </DataTable>
+      )}
+
+      <h2>Stripe reconcile</h2>
+      <p className="cc-sub">
+        Daily comparison of local subscriptions against Stripe. A clean run checks
+        subscriptions and finds no drift.
+      </p>
+      <button className="btn btn-sm" onClick={() => void onRunReconcile()} disabled={reconciling}>
+        {reconciling ? 'Running…' : 'Run reconcile now'}
+      </button>
+      {reconcileRuns.length === 0 ? (
+        <p className="cc-sub">No reconcile runs yet.</p>
+      ) : (
+        <DataTable columns={['Started', 'Checked', 'Mismatches', 'Error']} emptyTitle="No reconcile runs">
+          {reconcileRuns.map((r) => (
+            <tr key={r.id}>
+              <td>{formatTimestamp(r.started_at)}</td>
+              <td>{r.checked}</td>
+              <td>
+                {r.mismatches.length === 0
+                  ? '—'
+                  : r.mismatches.map((m) => `${m.field}: local ${m.local} vs stripe ${m.stripe}`).join('; ')}
+              </td>
+              <td>{r.error ?? '—'}</td>
+            </tr>
+          ))}
+        </DataTable>
       )}
     </div>
   );

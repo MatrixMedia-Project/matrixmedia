@@ -1,7 +1,11 @@
+use mm_core::http::SendTimed;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
 use tracing::debug;
-use mm_core::http::SendTimed;
+
+use crate::federation::{FederationResolver, MAX_BODY_BYTES, error_chain, read_capped};
 
 /// A Matrix homeserver HTTP client.
 ///
@@ -13,6 +17,29 @@ pub struct HomeserverClient {
     homeserver_url: String,
     as_token: String,
     bot_user_id: String,
+    /// Server discovery for federated OpenID validation.
+    federation: Arc<FederationResolver>,
+}
+
+/// One page of this homeserver's public room directory.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct PublicRoomsPage {
+    /// Required by the Matrix spec: a body without it is an error, not an empty directory.
+    pub chunk: Vec<PublicRoom>,
+    #[serde(default)]
+    pub next_batch: Option<String>,
+}
+
+/// A directory entry; unknown fields are ignored.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct PublicRoom {
+    pub room_id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub canonical_alias: Option<String>,
+    #[serde(default)]
+    pub join_rule: Option<String>,
 }
 
 /// Response from `/_matrix/client/v3/account/whoami`.
@@ -43,14 +70,68 @@ pub struct MessageRequest {
 }
 
 /// Power levels state event content (partial -- only the fields we need).
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct PowerLevelsContent {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "level_map")]
     pub users: std::collections::HashMap<String, i64>,
-    #[serde(default = "default_state_default")]
+    #[serde(default, deserialize_with = "level_map")]
+    pub events: std::collections::HashMap<String, i64>,
+    #[serde(
+        default = "default_state_default",
+        deserialize_with = "level_state_default"
+    )]
     pub state_default: i64,
-    #[serde(default = "default_events_default")]
+    #[serde(
+        default = "default_events_default",
+        deserialize_with = "level_events_default"
+    )]
     pub events_default: i64,
+    #[serde(default, deserialize_with = "level_users_default")]
+    pub users_default: i64,
+}
+
+/// One numeric level: an integer or an integer string (rooms before v10);
+/// anything else (float, null, junk) gives `default`.
+fn lenient_level<'de, D: serde::Deserializer<'de>>(d: D, default: i64) -> Result<i64, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(value
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+        })
+        .unwrap_or(default))
+}
+
+fn level_state_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+    lenient_level(d, default_state_default())
+}
+
+fn level_events_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+    lenient_level(d, default_events_default())
+}
+
+fn level_users_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+    lenient_level(d, 0)
+}
+
+/// A `users`/`events` map: integers, and integer strings as rooms before
+/// v10 allow; other entries are dropped.
+fn level_map<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<std::collections::HashMap<String, i64>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(d)?;
+    let Some(serde_json::Value::Object(map)) = value else {
+        return Ok(Default::default());
+    };
+    Ok(map
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let level = v
+                .as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))?;
+            Some((k, level))
+        })
+        .collect())
 }
 
 fn default_state_default() -> i64 {
@@ -61,31 +142,139 @@ fn default_events_default() -> i64 {
     0
 }
 
+/// A room's power levels together with its privileged creators.
+///
+/// From room version 12 (MSC4289) the room's creators -- the sender of
+/// `m.room.create` plus its `additional_creators` -- outrank every power
+/// level and are never listed in `m.room.power_levels`. Anything asking
+/// "what level does this user have here?" must go through
+/// [`RoomPower::level_of`], not `levels.users`.
+#[derive(Debug, Clone)]
+pub struct RoomPower {
+    pub levels: PowerLevelsContent,
+    /// Empty before room version 12.
+    pub privileged_creators: Vec<String>,
+}
+
+impl RoomPower {
+    /// Build from the raw `m.room.power_levels` content and the whole
+    /// `m.room.create` event.
+    pub fn from_raw(
+        power_levels: &serde_json::Value,
+        create: &serde_json::Value,
+    ) -> Result<RoomPower, serde_json::Error> {
+        Ok(RoomPower {
+            levels: serde_json::from_value(power_levels.clone())?,
+            privileged_creators: privileged_creators(create),
+        })
+    }
+
+    /// Whether `user_id` may send state of `event_type`: its own level in
+    /// `events`, else `state_default`; a room-v12 creator always may.
+    pub fn can_send_state(&self, user_id: &str, event_type: &str) -> bool {
+        self.level_of(user_id)
+            >= self
+                .levels
+                .events
+                .get(event_type)
+                .copied()
+                .unwrap_or(self.levels.state_default)
+    }
+
+    /// The user's effective power level: `i64::MAX` for a privileged
+    /// creator, else their listed level, else `users_default`.
+    pub fn level_of(&self, user_id: &str) -> i64 {
+        if self.privileged_creators.iter().any(|c| c == user_id) {
+            return i64::MAX;
+        }
+        self.levels
+            .users
+            .get(user_id)
+            .copied()
+            .unwrap_or(self.levels.users_default)
+    }
+
+    /// Users at power level 100 or above: the privileged creators plus the
+    /// users listed at 100+. Sorted, no duplicates. `users_default` never
+    /// counts, so a room cannot make every member a creator.
+    pub fn creators(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .levels
+            .users
+            .iter()
+            .filter(|(_, lvl)| **lvl >= 100)
+            .map(|(u, _)| u.clone())
+            .chain(self.privileged_creators.iter().cloned())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+}
+
+/// Whether a room version gives its creators unlimited power (MSC4289):
+/// numeric versions 12 and later, and the `org.matrix.hydra.11` preview.
+/// Unknown custom versions are assumed not to.
+fn room_version_privileges_creators(version: &str) -> bool {
+    version == "org.matrix.hydra.11" || version.parse::<u32>().is_ok_and(|v| v >= 12)
+}
+
+/// The privileged creators named by a room's `m.room.create` event: its
+/// sender plus `content.additional_creators`, sorted and without
+/// duplicates; empty before room version 12. Accepts the whole event or,
+/// from a homeserver that ignores `format=event`, the bare content (whose
+/// sender is then unknown).
+pub fn privileged_creators(create: &serde_json::Value) -> Vec<String> {
+    let content = create.get("content").unwrap_or(create);
+    // A create event without `room_version` is version 1.
+    let version = content
+        .get("room_version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("1");
+    if !room_version_privileges_creators(version) {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = create
+        .get("sender")
+        .and_then(|s| s.as_str())
+        .into_iter()
+        .chain(
+            content
+                .get("additional_creators")
+                .and_then(|a| a.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|u| u.as_str()),
+        )
+        .map(str::to_string)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Check whether an IP address is private, reserved, or otherwise not
 /// suitable for outbound federation requests (SSRF prevention).
 ///
-/// Blocks: loopback, private (RFC 1918), link-local (169.254.x -- includes
-/// AWS metadata endpoint), broadcast, unspecified, CGN (100.64-127.x),
-/// IPv6 loopback/unspecified, and IPv4-mapped IPv6 equivalents.
+/// The policy lives in [`mm_core::ssrf::ip_is_forbidden`], shared with
+/// mm-fleet: loopback, private (RFC 1918), link-local (169.254.x -- includes
+/// the AWS metadata endpoint), broadcast, unspecified, CGN (100.64-127.x),
+/// IPv6 loopback/unspecified/unique-local/link-local, and IPv6 forms that
+/// carry one of those IPv4 addresses (mapped, compatible, NAT64, 6to4).
 pub fn is_private_or_reserved_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()      // 127.0.0.0/8
-            || v4.is_private()    // 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
-            || v4.is_link_local() // 169.254.0.0/16 (AWS metadata!)
-            || v4.is_broadcast()  // 255.255.255.255
-            || v4.is_unspecified() // 0.0.0.0
-            || (v4.octets()[0] == 100
-                && v4.octets()[1] >= 64
-                && v4.octets()[1] <= 127) // CGN 100.64.0.0/10
-        }
-        IpAddr::V6(v6) => {
-            v6.is_loopback()      // ::1
-            || v6.is_unspecified() // ::
-            // IPv4-mapped IPv6 addresses (::ffff:10.x.x.x, etc.)
-            || v6.to_ipv4_mapped().is_some_and(|v4| is_private_or_reserved_ip(IpAddr::V4(v4)))
-        }
-    }
+    mm_core::ssrf::ip_is_forbidden(ip)
+}
+
+/// Whether `user_id` is exactly `@localpart:{server_name}`.
+///
+/// Stricter than "ends with `:{server_name}`": a localpart cannot contain
+/// `:`, so `@admin:victim.org:evil.org` -- which does end with `:evil.org` --
+/// is refused rather than accepted as a user of `evil.org`.
+fn is_user_on_server(user_id: &str, server_name: &str) -> bool {
+    user_id
+        .strip_prefix('@')
+        .and_then(|rest| rest.split_once(':'))
+        .is_some_and(|(localpart, server)| !localpart.is_empty() && server == server_name)
 }
 
 impl HomeserverClient {
@@ -100,6 +289,7 @@ impl HomeserverClient {
             homeserver_url: homeserver_url.trim_end_matches('/').to_string(),
             as_token,
             bot_user_id,
+            federation: FederationResolver::shared(),
         }
     }
 
@@ -191,103 +381,88 @@ impl HomeserverClient {
 
     /// Validate an OpenID token against a foreign homeserver (federation).
     ///
-    /// `GET https://{server_name}[:8448]/_matrix/federation/v1/openid/userinfo?access_token={token}`
+    /// `GET /_matrix/federation/v1/openid/userinfo?access_token={token}` on
+    /// the federation endpoint that Matrix server discovery finds for
+    /// `server_name` (well-known delegation, SRV, or `:8448`; see
+    /// [`crate::federation`]).
     ///
-    /// SECURITY: Caller MUST check the federation allow/deny list BEFORE calling
-    /// this method. This method makes an HTTP request to the server identified by
-    /// `server_name` -- typically the value from the token payload's
-    /// `matrix_server_name` field. A timeout is enforced to bound request latency.
+    /// Guard order:
+    /// 1. SECURITY: the caller MUST check the federation allow/deny list on
+    ///    `server_name` BEFORE calling this -- `server_name` is the token
+    ///    payload's `matrix_server_name`, so this method makes requests
+    ///    chosen by the client.
+    /// 2. Every address discovery yields -- the `.well-known` host, a
+    ///    delegated host, SRV targets -- is refused if private/reserved
+    ///    (SSRF), and the userinfo request is pinned to the vetted addresses.
+    /// 3. TLS must validate for the hostname discovery settled on (the
+    ///    delegated host, never an SRV target).
+    /// 4. The returned `sub` must be `@localpart:{server_name}` -- the name
+    ///    the client claimed, not the host it delegated to -- so a foreign
+    ///    homeserver cannot vouch for users of another server.
     ///
-    /// The returned Matrix user ID (`sub`) is verified to end with `:{server_name}`
-    /// so that a foreign homeserver cannot forge user IDs belonging to other
-    /// servers.
+    /// The whole of it, discovery included, is bounded by `timeout_secs`.
     pub async fn validate_openid_federated(
         &self,
         access_token: &str,
         server_name: &str,
         timeout_secs: u64,
     ) -> Result<OpenIdUserInfo, mm_core::error::MMError> {
-        // Construct foreign homeserver URL. For production this should do
-        // .well-known discovery; for v1 we assume https:// with the default
-        // federation port when none is specified.
-        let foreign_url = if server_name.contains(':') && !server_name.starts_with('[') {
-            // host:port (not a bracketed IPv6 literal)
-            format!("https://{server_name}")
-        } else if server_name.starts_with('[') && server_name.contains("]:") {
-            // [IPv6]:port
-            format!("https://{server_name}")
-        } else {
-            // bare hostname, IPv4, or [IPv6] -- use default federation port
-            format!("https://{server_name}:8448")
-        };
+        let budget = Duration::from_secs(timeout_secs);
+        tokio::time::timeout(
+            budget,
+            self.validate_openid_federated_within(access_token, server_name, budget),
+        )
+        .await
+        .map_err(|_| {
+            mm_core::error::MMError::Homeserver(format!(
+                "federated openid validation for {server_name} timed out after {timeout_secs}s"
+            ))
+        })?
+    }
 
-        let url = format!(
-            "{foreign_url}/_matrix/federation/v1/openid/userinfo?access_token={access_token}"
-        );
-        debug!("GET {url} (federated openid validation)");
-
-        // SSRF prevention: resolve hostname and reject private/reserved IPs.
-        // Extract host:port for DNS resolution from the foreign_url.
-        let resolve_target = if server_name.contains(':') && !server_name.starts_with('[') {
-            // already host:port
-            server_name.to_string()
-        } else if server_name.starts_with('[') && server_name.contains("]:") {
-            // [IPv6]:port -- strip brackets for ToSocketAddrs
-            server_name.to_string()
-        } else {
-            format!("{server_name}:8448")
-        };
-
-        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host(&resolve_target)
-            .await
-            .map_err(|e| {
-                mm_core::error::MMError::Homeserver(format!(
-                    "DNS resolution failed for {server_name}: {e}"
-                ))
-            })?
-            .collect();
-
-        if addrs.is_empty() {
-            return Err(mm_core::error::MMError::Homeserver(format!(
-                "DNS resolution returned no addresses for {server_name}"
-            )));
-        }
-
-        for addr in &addrs {
-            if is_private_or_reserved_ip(addr.ip()) {
-                return Err(mm_core::error::MMError::api(
-                    mm_core::error::ErrorCode::Forbidden,
-                    "Federation to private/internal addresses is not allowed",
-                ));
-            }
-        }
+    async fn validate_openid_federated_within(
+        &self,
+        access_token: &str,
+        server_name: &str,
+        budget: Duration,
+    ) -> Result<OpenIdUserInfo, mm_core::error::MMError> {
+        let target = self.federation.resolve(server_name, budget).await?;
+        // Never log the URL: the token is in its query.
+        debug!(%server_name, ?target, "federated openid validation");
 
         let resp = self
-            .http
-            .get(&url)
-            .timeout(std::time::Duration::from_secs(timeout_secs))
+            .federation
+            .get(&target, "/_matrix/federation/v1/openid/userinfo", budget)?
+            .query(&[("access_token", access_token)])
             .send_timed(mm_core::http::DEP_SYNAPSE)
             .await
             .map_err(|e| {
-                mm_core::error::MMError::Homeserver(format!("federated openid validation: {e}"))
+                // without_url: the URL carries the token, and this message
+                // goes back to the client.
+                mm_core::error::MMError::Homeserver(format!(
+                    "federated openid validation: {}",
+                    error_chain(&e.without_url())
+                ))
             })?;
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+        let status = resp.status();
+        let body = read_capped(resp, MAX_BODY_BYTES).await.map_err(|e| {
+            mm_core::error::MMError::Homeserver(format!("read openid response: {e}"))
+        })?;
+        if !status.is_success() {
+            // The message reaches the client: keep a foreign body short.
+            let body = String::from_utf8_lossy(&body);
+            let body: String = body.chars().take(200).collect();
             return Err(mm_core::error::MMError::Homeserver(format!(
                 "foreign homeserver returned {status}: {body}"
             )));
         }
 
-        let body: OpenIdUserInfo = resp.json().await.map_err(|e| {
+        let body: OpenIdUserInfo = serde_json::from_slice(&body).map_err(|e| {
             mm_core::error::MMError::Homeserver(format!("parse openid response: {e}"))
         })?;
 
-        // Verify the sub matches the claimed server name so a foreign
-        // homeserver cannot forge user IDs for other servers.
-        let expected_suffix = format!(":{server_name}");
-        if !body.sub.ends_with(&expected_suffix) {
+        if !is_user_on_server(&body.sub, server_name) {
             return Err(mm_core::error::MMError::api(
                 mm_core::error::ErrorCode::Forbidden,
                 format!("user_id {} does not match server {server_name}", body.sub),
@@ -548,6 +723,131 @@ impl HomeserverClient {
     }
 
     // ---------------------------------------------------------------
+    // Room lifecycle as the bot (follow rooms, V065)
+    // ---------------------------------------------------------------
+
+    /// Create a room as the bot user and return its room id.
+    ///
+    /// `POST /_matrix/client/v3/createRoom`
+    ///
+    /// `body` is the raw createRoom request (visibility, creation_content,
+    /// initial_state, invite, power_level_content_override, ...), so the
+    /// caller owns the room shape. Uses appservice impersonation so the
+    /// bot is the room creator.
+    pub async fn create_room(
+        &self,
+        body: &serde_json::Value,
+    ) -> Result<String, mm_core::error::MMError> {
+        let url = format!("{}/_matrix/client/v3/createRoom", self.homeserver_url);
+        debug!("POST {url}");
+
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.as_token)
+            .query(&[("user_id", &self.bot_user_id)])
+            .json(body)
+            .send_timed(mm_core::http::DEP_SYNAPSE)
+            .await
+            .map_err(|e| mm_core::error::MMError::Homeserver(format!("create room failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(mm_core::error::MMError::Homeserver(format!(
+                "create room returned {status}: {body}"
+            )));
+        }
+
+        #[derive(serde::Deserialize)]
+        struct CreateRoomResponse {
+            room_id: String,
+        }
+        let parsed: CreateRoomResponse = resp.json().await.map_err(|e| {
+            mm_core::error::MMError::Homeserver(format!("create room parse failed: {e}"))
+        })?;
+        Ok(parsed.room_id)
+    }
+
+    /// Shared helper for the bot room-membership mutations below.
+    async fn room_member_action(
+        &self,
+        room_id: &str,
+        action: &str,
+        user_id: &str,
+        reason: Option<&str>,
+    ) -> Result<(), mm_core::error::MMError> {
+        let url = format!(
+            "{}/_matrix/client/v3/rooms/{}/{action}",
+            self.homeserver_url, room_id
+        );
+        debug!("POST {url} ({action} {user_id})");
+
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.as_token)
+            .query(&[("user_id", &self.bot_user_id)])
+            .json(&serde_json::json!({ "user_id": user_id, "reason": reason }))
+            .send_timed(mm_core::http::DEP_SYNAPSE)
+            .await
+            .map_err(|e| {
+                mm_core::error::MMError::Homeserver(format!("room {action} failed: {e}"))
+            })?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(mm_core::error::MMError::Homeserver(format!(
+                "room {action} returned {status}: {body}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Invite a user to a room as the bot.
+    /// `POST /_matrix/client/v3/rooms/{room_id}/invite`
+    pub async fn invite_user(
+        &self,
+        room_id: &str,
+        user_id: &str,
+    ) -> Result<(), mm_core::error::MMError> {
+        self.room_member_action(room_id, "invite", user_id, None).await
+    }
+
+    /// Kick a user from a room as the bot (bot needs sufficient power).
+    /// `POST /_matrix/client/v3/rooms/{room_id}/kick`
+    pub async fn kick_user(
+        &self,
+        room_id: &str,
+        user_id: &str,
+        reason: Option<&str>,
+    ) -> Result<(), mm_core::error::MMError> {
+        self.room_member_action(room_id, "kick", user_id, reason).await
+    }
+
+    /// Ban a user from a room as the bot (also drops any pending invite).
+    /// `POST /_matrix/client/v3/rooms/{room_id}/ban`
+    pub async fn ban_user(
+        &self,
+        room_id: &str,
+        user_id: &str,
+        reason: Option<&str>,
+    ) -> Result<(), mm_core::error::MMError> {
+        self.room_member_action(room_id, "ban", user_id, reason).await
+    }
+
+    /// Unban a user from a room as the bot.
+    /// `POST /_matrix/client/v3/rooms/{room_id}/unban`
+    pub async fn unban_user(
+        &self,
+        room_id: &str,
+        user_id: &str,
+    ) -> Result<(), mm_core::error::MMError> {
+        self.room_member_action(room_id, "unban", user_id, None).await
+    }
+
+    // ---------------------------------------------------------------
     // get_power_levels
     // ---------------------------------------------------------------
 
@@ -591,14 +891,240 @@ impl HomeserverClient {
         })
     }
 
-    /// Check whether the bot has a power level >= 50 (required for state events).
+    /// A room's power levels plus its privileged creators (room version
+    /// 12+, MSC4289), for deciding what level a user really has.
+    ///
+    /// Reads `m.room.power_levels` and the whole `m.room.create` event
+    /// (`?format=event`, so its sender comes back too).
+    pub async fn get_room_power(
+        &self,
+        room_id: &str,
+    ) -> Result<RoomPower, mm_core::error::MMError> {
+        let levels = self.get_power_levels(room_id).await?;
+        let create = self.get_create_event(room_id).await?;
+        Ok(RoomPower {
+            levels,
+            privileged_creators: privileged_creators(&create),
+        })
+    }
+
+    /// Fetch the whole `m.room.create` event (`?format=event`, so its
+    /// sender comes back too).
+    ///
+    /// `GET /_matrix/client/v3/rooms/{room_id}/state/m.room.create/`
+    pub async fn get_create_event(
+        &self,
+        room_id: &str,
+    ) -> Result<serde_json::Value, mm_core::error::MMError> {
+        let url = format!(
+            "{}/_matrix/client/v3/rooms/{}/state/m.room.create/",
+            self.homeserver_url, room_id
+        );
+        debug!("GET {url}");
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.as_token)
+            .query(&[("user_id", self.bot_user_id.as_str()), ("format", "event")])
+            .send_timed(mm_core::http::DEP_SYNAPSE)
+            .await
+            .map_err(|e| {
+                mm_core::error::MMError::Homeserver(format!("get create event failed: {e}"))
+            })?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(mm_core::error::MMError::Homeserver(format!(
+                "get create event returned {status}: {body}"
+            )));
+        }
+        resp.json().await.map_err(|e| {
+            mm_core::error::MMError::Homeserver(format!("get create event parse failed: {e}"))
+        })
+    }
+
+    /// Fetch the current legacy `com.matrixmedia.stream` state event for a room.
+    ///
+    /// `GET /_matrix/client/v3/rooms/{room_id}/state/com.matrixmedia.stream/`
+    ///
+    /// Returns `None` when the room has no such state event (404). Used by
+    /// the internal ingest-end endpoint to verify a broadcast is
+    /// WHIP-sourced (its marker carries `source: "whip"`) before ending it.
+    pub async fn get_stream_state(
+        &self,
+        room_id: &str,
+    ) -> Result<Option<crate::events::StreamEventContent>, mm_core::error::MMError> {
+        self.get_stream_state_of(room_id, crate::events::LEGACY_STREAM_EVENT_TYPE)
+            .await
+    }
+
+    /// [`Self::get_stream_state`] for the stream marker under `event_type`.
+    pub async fn get_stream_state_of(
+        &self,
+        room_id: &str,
+        event_type: &str,
+    ) -> Result<Option<crate::events::StreamEventContent>, mm_core::error::MMError> {
+        let url = format!(
+            "{}/_matrix/client/v3/rooms/{}/state/{}/",
+            self.homeserver_url, room_id, event_type
+        );
+        debug!("GET {url}");
+
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.as_token)
+            .query(&[("user_id", &self.bot_user_id)])
+            .send_timed(mm_core::http::DEP_SYNAPSE)
+            .await
+            .map_err(|e| {
+                mm_core::error::MMError::Homeserver(format!("get stream state failed: {e}"))
+            })?;
+
+        if resp.status().as_u16() == 404 {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(mm_core::error::MMError::Homeserver(format!(
+                "get stream state returned {status}: {body}"
+            )));
+        }
+
+        resp.json().await.map(Some).map_err(|e| {
+            mm_core::error::MMError::Homeserver(format!("get stream state parse failed: {e}"))
+        })
+    }
+
+    /// Whether the bot reaches `state_default` (its listed level, else
+    /// `users_default`; a room-v12 creator always does).
+    ///
+    /// Reads the create event as well as the power levels, so a failed read
+    /// of either is an error, not a lack of power.
     pub async fn bot_has_state_power(
         &self,
         room_id: &str,
     ) -> Result<bool, mm_core::error::MMError> {
-        let pls = self.get_power_levels(room_id).await?;
-        let bot_pl = pls.users.get(&self.bot_user_id).copied().unwrap_or(0);
-        Ok(bot_pl >= pls.state_default)
+        let p = self.get_room_power(room_id).await?;
+        Ok(p.level_of(&self.bot_user_id) >= p.levels.state_default)
+    }
+
+    /// Whether the bot may send a state event of `event_type` (the
+    /// event's own level, else `state_default`; a room-v12 creator always
+    /// may).
+    pub async fn bot_can_send_state(
+        &self,
+        room_id: &str,
+        event_type: &str,
+    ) -> Result<bool, mm_core::error::MMError> {
+        Ok(self
+            .get_room_power(room_id)
+            .await?
+            .can_send_state(&self.bot_user_id, event_type))
+    }
+
+    /// Read a room state event's raw content as the bot.
+    ///
+    /// `GET /_matrix/client/v3/rooms/{room_id}/state/{event_type}/{state_key}`
+    ///
+    /// `None` on 404. Used where the whole content must be written back
+    /// unchanged apart from one field (power-level pinning, ADR-0011).
+    pub async fn get_state_raw(
+        &self,
+        room_id: &str,
+        event_type: &str,
+        state_key: &str,
+    ) -> Result<Option<serde_json::Value>, mm_core::error::MMError> {
+        let url = format!(
+            "{}/_matrix/client/v3/rooms/{}/state/{}/{}",
+            self.homeserver_url, room_id, event_type, state_key
+        );
+        debug!("GET {url}");
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.as_token)
+            .query(&[("user_id", &self.bot_user_id)])
+            .send_timed(mm_core::http::DEP_SYNAPSE)
+            .await
+            .map_err(|e| mm_core::error::MMError::Homeserver(format!("get state failed: {e}")))?;
+        if resp.status().as_u16() == 404 {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            return Err(mm_core::error::MMError::Homeserver(format!(
+                "get state returned {status}"
+            )));
+        }
+        resp.json()
+            .await
+            .map(Some)
+            .map_err(|e| mm_core::error::MMError::Homeserver(format!("get state parse failed: {e}")))
+    }
+
+    /// Rooms the bot is joined to.
+    ///
+    /// `GET /_matrix/client/v3/joined_rooms`
+    pub async fn joined_rooms(&self) -> Result<Vec<String>, mm_core::error::MMError> {
+        let url = format!("{}/_matrix/client/v3/joined_rooms", self.homeserver_url);
+        debug!("GET {url}");
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.as_token)
+            .query(&[("user_id", &self.bot_user_id)])
+            .send_timed(mm_core::http::DEP_SYNAPSE)
+            .await
+            .map_err(|e| mm_core::error::MMError::Homeserver(format!("joined_rooms failed: {e}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            return Err(mm_core::error::MMError::Homeserver(format!(
+                "joined_rooms returned {status}"
+            )));
+        }
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| mm_core::error::MMError::Homeserver(format!("joined_rooms parse failed: {e}")))?;
+        Ok(body
+            .get("joined_rooms")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default())
+    }
+
+    /// One page of this server's own public room directory.
+    ///
+    /// `POST /_matrix/client/v3/publicRooms` with `{"limit", "since"}` and no
+    /// `server` field, so Synapse answers from its own directory.
+    pub async fn public_rooms(
+        &self,
+        since: Option<&str>,
+        limit: u32,
+    ) -> Result<PublicRoomsPage, mm_core::error::MMError> {
+        let url = format!("{}/_matrix/client/v3/publicRooms", self.homeserver_url);
+        debug!("POST {url}");
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.as_token)
+            .query(&[("user_id", &self.bot_user_id)])
+            .json(&serde_json::json!({ "limit": limit, "since": since }))
+            .send_timed(mm_core::http::DEP_SYNAPSE)
+            .await
+            .map_err(|e| mm_core::error::MMError::Homeserver(format!("publicRooms failed: {e}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(mm_core::error::MMError::Homeserver(format!(
+                "publicRooms returned {status}: {body}"
+            )));
+        }
+        resp.json::<PublicRoomsPage>().await.map_err(|e| {
+            mm_core::error::MMError::Homeserver(format!("publicRooms parse failed: {e}"))
+        })
     }
 
     // ---------------------------------------------------------------
@@ -705,6 +1231,7 @@ impl HomeserverClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn whoami_response_deserializes() {
@@ -879,5 +1406,573 @@ mod tests {
         // ::ffff:8.8.8.8 (public) should be allowed
         let mapped_public: Ipv6Addr = "::ffff:8.8.8.8".parse().unwrap();
         assert!(!is_private_or_reserved_ip(IpAddr::V6(mapped_public)));
+    }
+
+    #[test]
+    fn test_ipv6_private_ranges_blocked() {
+        for ip in ["fd00::1", "fc00::1", "fe80::1", "febf::1"] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert!(is_private_or_reserved_ip(ip), "{ip}");
+        }
+        // Neighbours of those ranges stay public.
+        for ip in ["fe00::1", "fec0::1", "2001:db8::1"] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert!(!is_private_or_reserved_ip(ip), "{ip}");
+        }
+    }
+
+    /// The shared mm-core policy also judges IPv4 carried inside IPv6.
+    #[test]
+    fn test_ipv4_embedded_in_ipv6_blocked() {
+        for ip in [
+            "64:ff9b::a9fe:a9fe", // NAT64 -> 169.254.169.254
+            "64:ff9b::a00:5",     // NAT64 -> 10.0.0.5
+            "2002:a9fe:a9fe::1",  // 6to4 -> 169.254.169.254
+            "::10.0.0.1",         // IPv4-compatible
+        ] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert!(is_private_or_reserved_ip(ip), "{ip}");
+        }
+        let nat64_public: IpAddr = "64:ff9b::808:808".parse().unwrap();
+        assert!(!is_private_or_reserved_ip(nat64_public));
+    }
+
+    // ---------------------------------------------------------------
+    // Federated OpenID validation over server discovery
+    // ---------------------------------------------------------------
+
+    use crate::federation::testing::{MockDns, MockWellKnown, blocks_ten_net, resolver};
+    use mm_core::error::{ErrorCode, MMError};
+    use wiremock::matchers::{header, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const USERINFO: &str = "/_matrix/federation/v1/openid/userinfo";
+
+    /// A client whose discovery answers from `dns` / `well_known` and speaks
+    /// plain HTTP, so it can reach a local mock server. `.test` names never
+    /// resolve for real: a request only arrives through the pinned address.
+    fn federated_client(
+        dns: MockDns,
+        well_known: MockWellKnown,
+        blocked: fn(IpAddr) -> bool,
+    ) -> HomeserverClient {
+        let mut client = HomeserverClient::new(
+            "http://localhost:8008".to_string(),
+            "token".to_string(),
+            "@mmbot:localhost".to_string(),
+        );
+        client.federation = Arc::new(resolver(
+            Arc::new(dns),
+            Arc::new(well_known),
+            "http",
+            blocked,
+        ));
+        client
+    }
+
+    #[tokio::test]
+    async fn public_rooms_reads_local_directory() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/_matrix/client/v3/publicRooms"))
+            .and(header("authorization", "Bearer tok"))
+            .and(query_param("user_id", "@bot:x"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "chunk": [
+                    {"room_id": "!a:x", "name": "A", "join_rule": "public", "num_joined_members": 3},
+                    {"room_id": "!b:x", "canonical_alias": "#b:x"}
+                ],
+                "next_batch": "n2",
+                "total_room_count_estimate": 2
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = HomeserverClient::new(server.uri(), "tok".into(), "@bot:x".into());
+        let page = client.public_rooms(Some("n1"), 100).await.unwrap();
+        assert_eq!(page.chunk.len(), 2);
+        assert_eq!(page.chunk[0].name.as_deref(), Some("A"));
+        assert_eq!(page.chunk[1].canonical_alias.as_deref(), Some("#b:x"));
+        assert_eq!(page.next_batch.as_deref(), Some("n2"));
+        let reqs = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        assert_eq!(body["limit"], 100);
+        assert_eq!(body["since"], "n1");
+        assert!(body.get("server").is_none(), "must read our own directory");
+    }
+
+    #[tokio::test]
+    async fn public_rooms_without_chunk_is_an_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/_matrix/client/v3/publicRooms"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+        let client = HomeserverClient::new(server.uri(), "tok".into(), "@bot:x".into());
+        assert!(matches!(
+            client.public_rooms(None, 100).await,
+            Err(MMError::Homeserver(_))
+        ));
+    }
+
+    fn sub(user_id: &str) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({ "sub": user_id }))
+    }
+
+    fn is_forbidden(e: &MMError) -> bool {
+        matches!(
+            e,
+            MMError::Api {
+                code: ErrorCode::Forbidden,
+                ..
+            }
+        )
+    }
+
+    #[tokio::test]
+    async fn federated_validation_follows_srv_and_pins_the_vetted_address() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(USERINFO))
+            .and(query_param("access_token", "tok&en"))
+            // SRV keeps the server name as Host header (and TLS name).
+            .and(header("host", "example.test"))
+            .respond_with(sub("@alice:example.test"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dns = MockDns::default()
+            .srv(
+                "_matrix-fed._tcp.example.test",
+                10,
+                server.address().port(),
+                "fed.example.test.",
+            )
+            .ip("fed.example.test", "127.0.0.1");
+        let client = federated_client(dns, MockWellKnown::default(), blocks_ten_net);
+
+        let info = client
+            .validate_openid_federated("tok&en", "example.test", 5)
+            .await
+            .unwrap();
+        assert_eq!(info.sub, "@alice:example.test");
+    }
+
+    #[tokio::test]
+    async fn federated_validation_follows_well_known_delegation() {
+        let server = MockServer::start().await;
+        let delegated = format!("matrix.example.test:{}", server.address().port());
+        Mock::given(path(USERINFO))
+            .and(header("host", delegated.as_str()))
+            .respond_with(sub("@alice:example.test"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dns = MockDns::default().ip("matrix.example.test", "127.0.0.1");
+        let wk = MockWellKnown::default().delegate("example.test", &delegated);
+        let client = federated_client(dns, wk, blocks_ten_net);
+
+        let info = client
+            .validate_openid_federated("tok", "example.test", 5)
+            .await
+            .unwrap();
+        assert_eq!(info.sub, "@alice:example.test");
+    }
+
+    /// The delegate answers for the claimed server only: a user ID on the
+    /// delegate's own name is refused.
+    #[tokio::test]
+    async fn federated_validation_checks_sub_against_the_claimed_server_name() {
+        let server = MockServer::start().await;
+        let delegated = format!("matrix.example.test:{}", server.address().port());
+        Mock::given(path(USERINFO))
+            .respond_with(sub("@alice:matrix.example.test"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dns = MockDns::default().ip("matrix.example.test", "127.0.0.1");
+        let wk = MockWellKnown::default().delegate("example.test", &delegated);
+        let client = federated_client(dns, wk, blocks_ten_net);
+
+        let e = client
+            .validate_openid_federated("tok", "example.test", 5)
+            .await
+            .unwrap_err();
+        assert!(is_forbidden(&e), "{e:?}");
+    }
+
+    /// The mock server is reachable, but the production SSRF policy must
+    /// stop discovery from ever connecting to it.
+    #[tokio::test]
+    async fn federated_validation_refuses_a_private_delegated_target() {
+        let server = MockServer::start().await;
+        Mock::given(path(USERINFO))
+            .respond_with(sub("@alice:example.test"))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let delegated = format!("matrix.example.test:{}", server.address().port());
+        let dns = MockDns::default().ip("matrix.example.test", "127.0.0.1");
+        let wk = MockWellKnown::default().delegate("example.test", &delegated);
+        let client = federated_client(dns, wk, is_private_or_reserved_ip);
+
+        let e = client
+            .validate_openid_federated("tok", "example.test", 5)
+            .await
+            .unwrap_err();
+        assert!(is_forbidden(&e), "{e:?}");
+    }
+
+    #[tokio::test]
+    async fn federated_validation_refuses_a_malformed_server_name() {
+        let client = federated_client(MockDns::default(), MockWellKnown::default(), blocks_ten_net);
+        let e = client
+            .validate_openid_federated("tok", "evil.test/x?", 5)
+            .await
+            .unwrap_err();
+        assert!(is_forbidden(&e), "{e:?}");
+    }
+
+    #[tokio::test]
+    async fn federated_validation_is_bounded_by_the_timeout() {
+        let server = MockServer::start().await;
+        Mock::given(path(USERINFO))
+            .respond_with(sub("@alice:example.test").set_delay(Duration::from_secs(5)))
+            .mount(&server)
+            .await;
+        let dns = MockDns::default()
+            .srv(
+                "_matrix-fed._tcp.example.test",
+                10,
+                server.address().port(),
+                "fed.example.test",
+            )
+            .ip("fed.example.test", "127.0.0.1");
+        let client = federated_client(dns, MockWellKnown::default(), blocks_ten_net);
+
+        let started = std::time::Instant::now();
+        assert!(
+            client
+                .validate_openid_federated("tok", "example.test", 1)
+                .await
+                .is_err()
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    /// reqwest's error text includes the URL, and the URL carries the token;
+    /// the error goes back to the client.
+    #[tokio::test]
+    async fn federated_validation_errors_never_contain_the_token() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let dns = MockDns::default()
+            .srv(
+                "_matrix-fed._tcp.example.test",
+                10,
+                port,
+                "fed.example.test",
+            )
+            .ip("fed.example.test", "127.0.0.1");
+        let client = federated_client(dns, MockWellKnown::default(), blocks_ten_net);
+
+        let e = client
+            .validate_openid_federated("s3cret-token", "example.test", 5)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("federated openid validation"), "{e}");
+        assert!(!e.to_string().contains("s3cret-token"), "{e}");
+    }
+
+    #[test]
+    fn sub_must_be_a_user_of_exactly_the_claimed_server() {
+        assert!(is_user_on_server("@alice:example.org", "example.org"));
+        assert!(is_user_on_server(
+            "@alice:example.org:8448",
+            "example.org:8448"
+        ));
+        assert!(!is_user_on_server(
+            "@alice:matrix.example.org",
+            "example.org"
+        ));
+        assert!(!is_user_on_server("@alice:evil-example.org", "example.org"));
+        assert!(!is_user_on_server("@admin:victim.org:evil.org", "evil.org"));
+        assert!(!is_user_on_server("@:example.org", "example.org"));
+        assert!(!is_user_on_server("alice:example.org", "example.org"));
+        assert!(!is_user_on_server("@alice:example.org", "example.org:8448"));
+    }
+
+    // ---------------------------------------------------------------
+    // Effective power levels: room version 12 creators (MSC4289)
+    // ---------------------------------------------------------------
+
+    fn levels(v: serde_json::Value) -> PowerLevelsContent {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn v12_creators_are_the_create_sender_and_additional_creators() {
+        let create = serde_json::json!({
+            "type": "m.room.create",
+            "sender": "@owner:x",
+            "content": {"room_version": "12", "additional_creators": ["@co:x", 7, "@owner:x"]}
+        });
+        assert_eq!(privileged_creators(&create), vec!["@co:x", "@owner:x"]);
+    }
+
+    #[test]
+    fn creators_have_no_privilege_before_v12() {
+        let v10 = serde_json::json!({
+            "sender": "@owner:x",
+            "content": {"room_version": "10", "creator": "@owner:x"}
+        });
+        assert!(privileged_creators(&v10).is_empty());
+        // A create event without room_version is version 1.
+        let v1 = serde_json::json!({"sender": "@owner:x", "content": {"creator": "@owner:x"}});
+        assert!(privileged_creators(&v1).is_empty());
+        // Unknown custom versions are not assumed to privilege creators.
+        let custom = serde_json::json!({"sender": "@owner:x", "content": {"room_version": "com.example.12"}});
+        assert!(privileged_creators(&custom).is_empty());
+    }
+
+    #[test]
+    fn later_numeric_versions_and_hydra_privilege_creators() {
+        for version in ["13", "org.matrix.hydra.11"] {
+            let create =
+                serde_json::json!({"sender": "@owner:x", "content": {"room_version": version}});
+            assert_eq!(privileged_creators(&create), vec!["@owner:x"], "{version}");
+        }
+    }
+
+    #[test]
+    fn a_content_only_create_body_still_yields_additional_creators() {
+        // A homeserver that ignores `format=event` answers with the content
+        // alone: the sender is unknown, but additional_creators still count.
+        let content = serde_json::json!({"room_version": "12", "additional_creators": ["@co:x"]});
+        assert_eq!(privileged_creators(&content), vec!["@co:x"]);
+    }
+
+    #[test]
+    fn a_privileged_creator_outranks_every_listed_level() {
+        let power = RoomPower {
+            levels: levels(serde_json::json!({"users": {"@bot:x": 100, "@mod:x": 50}})),
+            privileged_creators: vec!["@owner:x".into()],
+        };
+        assert_eq!(power.level_of("@owner:x"), i64::MAX);
+        assert_eq!(power.level_of("@bot:x"), 100);
+        assert_eq!(power.level_of("@mod:x"), 50);
+    }
+
+    #[test]
+    fn an_unlisted_user_gets_users_default() {
+        let none = RoomPower {
+            levels: levels(serde_json::json!({"users": {}})),
+            privileged_creators: vec![],
+        };
+        assert_eq!(none.level_of("@fan:x"), 0);
+        let raised = RoomPower {
+            levels: levels(serde_json::json!({"users": {}, "users_default": 10})),
+            privileged_creators: vec![],
+        };
+        assert_eq!(raised.level_of("@fan:x"), 10);
+    }
+
+    #[test]
+    fn creators_are_privileged_creators_plus_users_listed_at_100() {
+        let power = RoomPower {
+            levels: levels(serde_json::json!({
+                "users": {"@bot:x": 100, "@mod:x": 50, "@owner:x": 100},
+                "users_default": 100
+            })),
+            privileged_creators: vec!["@owner:x".into(), "@co:x".into()],
+        };
+        // users_default never makes everyone a creator: only named users count.
+        assert_eq!(power.creators(), vec!["@bot:x", "@co:x", "@owner:x"]);
+    }
+
+    #[test]
+    fn level_maps_accept_integer_strings_and_drop_other_entries() {
+        let pl = levels(json!({
+            "users": {"@a:x": "50", "@b:x": true, "@c:x": 75},
+            "events": {"m.room.name": "75", "m.room.topic": null, "dev.matrixmedia.room_config": 100}
+        }));
+        assert_eq!(pl.users.get("@a:x"), Some(&50));
+        assert_eq!(pl.users.get("@b:x"), None);
+        assert_eq!(pl.users.get("@c:x"), Some(&75));
+        assert_eq!(pl.events.get("m.room.name"), Some(&75));
+        assert_eq!(pl.events.get("m.room.topic"), None);
+        assert_eq!(pl.events.get("dev.matrixmedia.room_config"), Some(&100));
+        assert!(levels(json!({"events": null})).events.is_empty());
+        assert!(levels(json!({})).events.is_empty());
+    }
+
+    #[test]
+    fn default_levels_are_lenient_through_from_raw() {
+        let power = RoomPower::from_raw(
+            &json!({"state_default": "50", "events_default": 0.0, "users_default": null,
+                    "users": {"@a:x": "100"}}),
+            &json!({"sender": "@owner:x", "content": {"room_version": "6"}}),
+        )
+        .unwrap();
+        assert_eq!(power.levels.state_default, 50);
+        assert_eq!(power.levels.events_default, 0);
+        assert_eq!(power.levels.users_default, 0);
+        assert_eq!(power.level_of("@a:x"), 100);
+        let junk =
+            levels(json!({"state_default": "x", "events_default": " 25 ", "users_default": true}));
+        assert_eq!(
+            (junk.state_default, junk.events_default, junk.users_default),
+            (50, 25, 0)
+        );
+    }
+
+    #[test]
+    fn can_send_state_uses_the_event_level_then_state_default() {
+        let mut power = RoomPower {
+            levels: levels(json!({"users": {"@bot:x": 50}, "state_default": 50,
+                                  "events": {"dev.matrixmedia.room_config": 100}})),
+            privileged_creators: vec![],
+        };
+        assert!(!power.can_send_state("@bot:x", "dev.matrixmedia.room_config"));
+        assert!(power.can_send_state("@bot:x", "m.room.topic"));
+        assert!(!power.can_send_state("@fan:x", "m.room.topic"));
+        power.privileged_creators = vec!["@bot:x".into()];
+        assert!(power.can_send_state("@bot:x", "dev.matrixmedia.room_config"));
+    }
+
+    #[test]
+    fn from_raw_reads_the_levels_and_the_creators() {
+        let power = RoomPower::from_raw(
+            &json!({"users": {"@a:x": 100}}),
+            &json!({"sender": "@bot:x", "content": {"room_version": "12"}}),
+        )
+        .unwrap();
+        assert_eq!(power.level_of("@bot:x"), i64::MAX);
+        assert_eq!(power.level_of("@a:x"), 100);
+        assert_eq!(power.levels.state_default, 50);
+        assert!(RoomPower::from_raw(&json!("x"), &json!({})).is_err());
+    }
+
+    #[tokio::test]
+    async fn room_power_reads_power_levels_and_the_whole_create_event() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/_matrix/client/v3/rooms/!r/state/m.room.power_levels/",
+            ))
+            .and(header("authorization", "Bearer tok"))
+            .and(query_param("user_id", "@bot:x"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"users": {"@bot:x": 100}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/_matrix/client/v3/rooms/!r/state/m.room.create/"))
+            .and(header("authorization", "Bearer tok"))
+            .and(query_param("user_id", "@bot:x"))
+            .and(query_param("format", "event"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "type": "m.room.create",
+                "state_key": "",
+                "sender": "@owner:x",
+                "content": {"room_version": "12"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = HomeserverClient::new(server.uri(), "tok".into(), "@bot:x".into());
+        let power = client.get_room_power("!r").await.unwrap();
+        assert_eq!(power.privileged_creators, vec!["@owner:x"]);
+        assert_eq!(power.level_of("@owner:x"), i64::MAX);
+        assert_eq!(power.level_of("@bot:x"), 100);
+    }
+
+    /// Mounts the power-levels and create GETs for `!r` (bot `@bot:x`,
+    /// token `tok`).
+    async fn room_stub(
+        pl: serde_json::Value,
+        create: serde_json::Value,
+    ) -> (MockServer, HomeserverClient) {
+        room_stub_status(pl, 200, create).await
+    }
+
+    async fn room_stub_status(
+        pl: serde_json::Value,
+        create_status: u16,
+        create: serde_json::Value,
+    ) -> (MockServer, HomeserverClient) {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/_matrix/client/v3/rooms/!r/state/m.room.power_levels/",
+            ))
+            .and(header("authorization", "Bearer tok"))
+            .and(query_param("user_id", "@bot:x"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(pl))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/_matrix/client/v3/rooms/!r/state/m.room.create/"))
+            .and(header("authorization", "Bearer tok"))
+            .and(query_param("user_id", "@bot:x"))
+            .and(query_param("format", "event"))
+            .respond_with(ResponseTemplate::new(create_status).set_body_json(create))
+            .mount(&server)
+            .await;
+        let client = HomeserverClient::new(server.uri(), "tok".into(), "@bot:x".into());
+        (server, client)
+    }
+
+    #[tokio::test]
+    async fn bot_state_power_counts_a_v12_creator_and_users_default() {
+        let v =
+            |sender: &str, ver: &str| json!({"sender": sender, "content": {"room_version": ver}});
+        // v12, the bot created the room: never listed, infinite power.
+        let (_s, c) = room_stub(
+            json!({"users": {"@alice:x": 100}, "state_default": 50}),
+            v("@bot:x", "12"),
+        )
+        .await;
+        assert!(c.bot_has_state_power("!r").await.unwrap());
+        // v10, bot unlisted, users_default 50 (false before this change).
+        let (_s, c) = room_stub(json!({"users_default": 50}), v("@alice:x", "10")).await;
+        assert!(c.bot_has_state_power("!r").await.unwrap());
+        // v10, bot at 0; v12, a person created it and the bot is unlisted.
+        let (_s, c) = room_stub(json!({"users": {"@bot:x": 0}}), v("@alice:x", "10")).await;
+        assert!(!c.bot_has_state_power("!r").await.unwrap());
+        let (_s, c) = room_stub(json!({"users": {}}), v("@alice:x", "12")).await;
+        assert!(!c.bot_has_state_power("!r").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn bot_can_send_state_uses_the_event_level() {
+        let (_s, c) = room_stub(
+            json!({"users": {"@bot:x": 50}, "events": {"dev.matrixmedia.room_config": 100}}),
+            json!({"sender": "@alice:x", "content": {"room_version": "10"}}),
+        )
+        .await;
+        assert!(
+            !c.bot_can_send_state("!r", "dev.matrixmedia.room_config")
+                .await
+                .unwrap()
+        );
+        assert!(c.bot_can_send_state("!r", "m.room.topic").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_failed_create_read_is_an_error_not_a_lack_of_power() {
+        let (_s, c) = room_stub_status(
+            json!({"users": {"@bot:x": 100}}),
+            502,
+            json!({"errcode": "M_UNKNOWN"}),
+        )
+        .await;
+        assert!(c.bot_has_state_power("!r").await.is_err());
+        assert!(c.bot_can_send_state("!r", "m.room.topic").await.is_err());
     }
 }

@@ -168,7 +168,101 @@ ALTER TABLE mm_streams ADD COLUMN ended_event_id TEXT;
 ALTER TABLE mm_streams ADD COLUMN marker_generation INTEGER NOT NULL DEFAULT 1;
 "#;
 
+/// Share-link standing access posture (V058 parity for the SQLite dev/test
+/// backend).
+///
+/// Only the `link_access` columns are mirrored here: the grants table
+/// (`mm_share_grants`) is Postgres-only and lives solely in
+/// `migrations/V058__share_links.sql`, like the V029 moderation tables.
+/// SQLite lacks `ADD COLUMN IF NOT EXISTS`, so the runner treats the
+/// "duplicate column name" error as a no-op for idempotency.
+pub const V058_SHARE_LINKS: &str = r#"
+ALTER TABLE mm_streams ADD COLUMN link_access TEXT NOT NULL DEFAULT 'members';
+ALTER TABLE mm_recordings ADD COLUMN link_access TEXT NOT NULL DEFAULT 'members';
+"#;
+
+/// Paywall price columns (V059 parity for the SQLite dev/test backend).
+///
+/// Only the `paywall_price_sats` columns are mirrored here: the claims
+/// table (`mm_paywall_claims`) is Postgres-only and lives solely in
+/// `migrations/V059__paywall.sql`, like the V058 grants table. NULL = no
+/// price set. SQLite lacks `ADD COLUMN IF NOT EXISTS`, so the runner
+/// treats the "duplicate column name" error as a no-op for idempotency.
+pub const V059_PAYWALL: &str = r#"
+ALTER TABLE mm_streams ADD COLUMN paywall_price_sats INTEGER;
+ALTER TABLE mm_recordings ADD COLUMN paywall_price_sats INTEGER;
+"#;
+
 /// Return all migrations in order.
+/// ADR-0011 event names (V063 parity for the SQLite dev/test backend): the
+/// current-name event ids on the stream row and the namespace history.
+pub const V063_EVENT_NAMESPACES: &str = r#"
+ALTER TABLE mm_streams ADD COLUMN current_state_event_id TEXT;
+ALTER TABLE mm_streams ADD COLUMN current_ended_event_id TEXT;
+CREATE TABLE IF NOT EXISTS mm_event_namespace_history (
+    namespace        TEXT PRIMARY KEY,
+    profile          TEXT NOT NULL DEFAULT 'v1',
+    first_written_at TEXT NOT NULL
+);
+"#;
+
+/// ADR-0011 room marker bookkeeping (V064 parity for SQLite).
+pub const V064_ROOM_MARKER: &str = r#"
+CREATE TABLE IF NOT EXISTS mm_room_marker (
+    matrix_room_id TEXT PRIMARY KEY,
+    event_id       TEXT NOT NULL,
+    content_hash   TEXT NOT NULL,
+    written_at     TEXT NOT NULL,
+    pin_hash       TEXT
+);
+"#;
+
+/// Media path state per stream (V066 parity for SQLite). Only the column:
+/// `mm_fleet_relay_feeds` is Postgres-only, like the rest of the fleet.
+pub const V066_MEDIA_PATH: &str = r#"
+ALTER TABLE mm_streams ADD COLUMN media_path TEXT NOT NULL DEFAULT 'core';
+"#;
+
+/// When a stream's relays were stopped (V067 parity for SQLite). Only the
+/// column: the wallet, notice and account-room tables are Postgres-only.
+pub const V067_STREAMER_CREDITS: &str = r#"
+ALTER TABLE mm_streams ADD COLUMN relays_stopped_at TEXT;
+"#;
+
+/// The stream pause mark (V068 parity for SQLite). Only the columns: the
+/// marker table and the index are Postgres-only.
+pub const V068_STREAM_PAUSE: &str = r#"
+ALTER TABLE mm_streams ADD COLUMN paused_since TEXT;
+ALTER TABLE mm_streams ADD COLUMN pause_reason TEXT;
+"#;
+
+/// Discovery metadata (V069 parity for SQLite): category/tags/language/
+/// rating columns on streams and recordings. Tags are a JSON array in
+/// TEXT here; Postgres uses TEXT[].
+pub const V069_STREAM_METADATA: &str = r#"
+ALTER TABLE mm_streams ADD COLUMN category_id TEXT;
+ALTER TABLE mm_streams ADD COLUMN tags TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE mm_streams ADD COLUMN language TEXT;
+ALTER TABLE mm_streams ADD COLUMN content_rating TEXT NOT NULL DEFAULT 'general';
+ALTER TABLE mm_streams ADD COLUMN rating_forced INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE mm_recordings ADD COLUMN category_id TEXT;
+ALTER TABLE mm_recordings ADD COLUMN tags TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE mm_recordings ADD COLUMN language TEXT;
+ALTER TABLE mm_recordings ADD COLUMN content_rating TEXT NOT NULL DEFAULT 'general';
+ALTER TABLE mm_recordings ADD COLUMN rating_forced INTEGER NOT NULL DEFAULT 0;
+"#;
+
+/// Discoverability switch (V070 parity for SQLite). The catalogue table
+/// itself is Postgres-only, like follow rooms.
+pub const V070_PUBLIC_CATALOGUE: &str = r#"
+ALTER TABLE mm_streams ADD COLUMN discoverable INTEGER NOT NULL DEFAULT 1;
+"#;
+
+/// The "Allow Lightning tips" go-live switch (V079 parity for SQLite).
+pub const V079_STREAM_ALLOW_LIGHTNING_TIPS: &str = r#"
+ALTER TABLE mm_streams ADD COLUMN allow_lightning_tips INTEGER NOT NULL DEFAULT 1;
+"#;
+
 pub fn all_migrations() -> Vec<(&'static str, &'static str)> {
     vec![
         ("V001_initial", V001_INITIAL),
@@ -178,5 +272,15 @@ pub fn all_migrations() -> Vec<(&'static str, &'static str)> {
         ("V029_recordings_hidden", V029_RECORDINGS_HIDDEN),
         ("V030_recording_mp4", V030_RECORDING_MP4),
         ("V031_stream_marker_lifecycle", V031_STREAM_MARKER_LIFECYCLE),
+        ("V058_share_links", V058_SHARE_LINKS),
+        ("V059_paywall", V059_PAYWALL),
+        ("V063_event_namespaces", V063_EVENT_NAMESPACES),
+        ("V064_room_marker", V064_ROOM_MARKER),
+        ("V066_media_path", V066_MEDIA_PATH),
+        ("V067_streamer_credits", V067_STREAMER_CREDITS),
+        ("V068_stream_pause", V068_STREAM_PAUSE),
+        ("V069_stream_metadata", V069_STREAM_METADATA),
+        ("V070_public_catalogue", V070_PUBLIC_CATALOGUE),
+        ("V079_stream_allow_lightning_tips", V079_STREAM_ALLOW_LIGHTNING_TIPS),
     ]
 }

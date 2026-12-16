@@ -9,7 +9,11 @@ export interface MMViewerProps {
   joinable: JoinStreamResponse | null;
   /** Render audio-only (no `<video>`). Defaults to false. */
   audioOnly?: boolean;
-  /** Options forwarded to the underlying StreamViewer. */
+  /**
+   * Options forwarded to the underlying StreamViewer (read once per
+   * `joinable`). Pass `rejoin: () => client.joinStream(streamId)` so the
+   * viewer can follow a move to another media node while the stream is live.
+   */
   viewerOptions?: StreamViewerOptions;
   className?: string;
   autoPlay?: boolean;

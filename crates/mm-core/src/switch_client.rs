@@ -1,7 +1,66 @@
 //! HTTP client for the mm-switch media switching service.
 
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Deserializer, Serialize};
+use sha2::Sha256;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::http::SendTimed;
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// Mint a cascade capability token (R2): the credential a relay node presents to the
+/// *origin* when it cascades a broadcast as a viewer (see `CascadeSource.postOffer`,
+/// `services/mm-switch/source_cascade.go`). This is deliberately NOT
+/// `switch_auth::generate_switch_token` reused with role `viewer`: that token's subject is
+/// an opaque string the origin trusts verbatim, whereas a cascade token's claim is
+/// SELF-DESCRIBING — the broadcast id is signed into the token itself, so
+/// `validateCascadeToken` on the Go side can refuse a token minted for one broadcast being
+/// replayed against another, with no separate lookup.
+///
+/// Wire format: `{claim}.{hmac_hex}` where
+/// `claim = "cascade:{broadcast_id}:{relay_node_id}:{exp_unix}"`, HMAC-SHA256 over the
+/// claim bytes using the SAME secret mm-switch's HMAC auth already shares with mm-core
+/// (`switch_auth::generate_switch_token`'s key). Two dot-separated parts, not three — this
+/// is what lets mm-switch's `validateToken` immediately recognise a cascade token as "not
+/// an ordinary token" (3 parts expected) and route it to `validateCascadeToken` instead,
+/// without look-alike collisions with `cascade`-prefixed ordinary subjects.
+///
+/// The claim format is a cross-language contract: `mint_cascade_token_roundtrip` below and
+/// Go's `TestCascadeTokenValid` assert the IDENTICAL token string for the same inputs, so a
+/// format drift between the two languages fails a test instead of failing in production.
+pub fn mint_cascade_token(
+    secret: &str,
+    broadcast_id: &str,
+    relay_node_id: &str,
+    ttl: Duration,
+    now: SystemTime,
+) -> String {
+    let now_secs = now
+        .duration_since(UNIX_EPOCH)
+        .expect("now must not be before the Unix epoch")
+        .as_secs();
+    let exp = now_secs + ttl.as_secs();
+    let claim = format!("cascade:{broadcast_id}:{relay_node_id}:{exp}");
+
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
+        .expect("HMAC accepts a key of any length");
+    mac.update(claim.as_bytes());
+    let sig = hex::encode(mac.finalize().into_bytes());
+
+    format!("{claim}.{sig}")
+}
+
+/// Result of [`SwitchClient::add_cascade_source`]. Not a plain `Result<(), String>`
+/// because the pool-sync loop treats three outcomes differently: `Created` and
+/// `AlreadyExists` both mean "the relay has the source, move on"; `Unauthorized`
+/// means the relay rejected our token and the caller should mint a fresh one and
+/// retry — the renewal path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CascadeSeedOutcome {
+    Created,
+    AlreadyExists,
+    Unauthorized,
+}
 
 /// Client for mm-switch API.
 pub struct SwitchClient {
@@ -32,12 +91,39 @@ pub struct RecordMp4Status {
     pub duration_ms: Option<i64>,
 }
 
+/// Why [`SwitchClient::switch_viewer`] failed. Both variants carry the message to log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SwitchViewerError {
+    /// The node does not hold this viewer: their connection ended and mm-switch removed
+    /// them, keeping no record of when, or they were never on this node.
+    ViewerNotFound(String),
+    /// Anything else. An unknown *source* is one of these: mm-switch looks the viewer up
+    /// first (`SwitchViewer`, services/mm-switch/switch.go), so that 404 means the viewer
+    /// is still connected.
+    Other(String),
+}
+
+impl std::fmt::Display for SwitchViewerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ViewerNotFound(msg) | Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SwitchSource {
     pub id: String,
     #[serde(rename = "type")]
     pub source_type: String,
     pub active: bool,
+    /// The programme is held: media from the source is not forwarded (its publisher is
+    /// gone or the host asked). Absent from an older mm-switch, hence the default.
+    #[serde(default)]
+    pub paused: bool,
+    /// Why it is paused (`host`, `publisher_gone`); mm-switch omits it when not paused.
+    #[serde(default)]
+    pub pause_reason: Option<String>,
 }
 
 /// One source's cumulative egress within one epoch.
@@ -84,6 +170,68 @@ where
     D: Deserializer<'de>,
 {
     Ok(Option::<std::collections::BTreeMap<String, u64>>::deserialize(d)?.unwrap_or_default())
+}
+
+/// A live-captions VTT the switch rendered from its tap finals, if the
+/// stream opted into live captions and produced any final lines. mm-core
+/// marks the matching caption row ready (skipping worker STT); absent
+/// means the VOD worker path owns this recording.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct LiveVtt {
+    pub recording_id: String,
+    pub storage_key: String,
+}
+
+/// The SHA-256 and size in bytes of a file a node is told to play (`POST /api/sources/file`), so
+/// the node can check what it downloads and cache it by hash. Only a well-formed value exists: 64
+/// lower-case hex characters and a positive size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileIntegrity {
+    sha256: String,
+    bytes: u64,
+}
+
+impl FileIntegrity {
+    /// `None` unless `sha256` is 64 lower-case hex characters and `bytes` is positive.
+    pub fn new(sha256: &str, bytes: i64) -> Option<Self> {
+        let well_formed = sha256.len() == 64
+            && sha256
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        let bytes = u64::try_from(bytes).ok().filter(|&n| n > 0)?;
+        well_formed.then(|| Self {
+            sha256: sha256.to_string(),
+            bytes,
+        })
+    }
+
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+/// The body of `POST /api/sources/file`: `id`, `path` and `loop`, plus `sha256` and `bytes` when
+/// the file's integrity is known. Both keys are left out entirely when it is not.
+fn file_source_body(
+    id: &str,
+    path: &str,
+    loop_playback: bool,
+    integrity: Option<&FileIntegrity>,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "id": id,
+        "path": path,
+        "loop": loop_playback,
+    });
+    if let Some(i) = integrity {
+        body["sha256"] = serde_json::Value::from(i.sha256.as_str());
+        body["bytes"] = serde_json::Value::from(i.bytes);
+    }
+    body
 }
 
 impl SwitchClient {
@@ -191,21 +339,21 @@ impl SwitchClient {
         Ok(())
     }
 
-    /// Register a file/URL as a media source.
+    /// Register a file/URL as a media source. `integrity`, when known, is the file's SHA-256 and
+    /// size: the node downloads the file when the source is added, checks it against them and
+    /// caches it by hash, and answers with an error (registering nothing) when it cannot. Without
+    /// it the body carries only `id`, `path` and `loop`, as before.
     pub async fn add_file_source(
         &self,
         id: &str,
         path: &str,
         loop_playback: bool,
+        integrity: Option<&FileIntegrity>,
     ) -> Result<(), String> {
         let req = self
             .http
             .post(format!("{}/api/sources/file", self.base_url))
-            .json(&serde_json::json!({
-                "id": id,
-                "path": path,
-                "loop": loop_playback,
-            }));
+            .json(&file_source_body(id, path, loop_playback, integrity));
         let resp = self.apply_auth(req)
             .send_timed(crate::http::DEP_SWITCH)
             .await
@@ -252,6 +400,98 @@ impl SwitchClient {
         Ok(())
     }
 
+    /// Register a cascade viewer source on a relay node (R2): the relay cascades a
+    /// broadcast by posting its own viewer offer to the origin, authenticated with
+    /// `token` (a [`mint_cascade_token`] capability). Mirrors `add_livekit_source`'s
+    /// shape, but posts to `node_base_url` rather than `self.base_url` — this is
+    /// called from the pool-sync loop, which holds one `SwitchClient` per relay and
+    /// wants to reuse its connection pool rather than mint a throwaway client per call.
+    ///
+    /// `services/mm-switch/source_cascade.go`'s `POST /api/sources/cascade` is
+    /// idempotent by design: a duplicate id answers 409, which this maps to
+    /// [`CascadeSeedOutcome::AlreadyExists`] rather than an error, so a caller that
+    /// re-seeds every tick does not have to special-case "already there".
+    ///
+    /// B2: this route is `wrapAuth(authSecret, serverOnly, …)` on the relay — it demands
+    /// mm-core's own server-role bearer, a COMPLETELY DIFFERENT credential from `token`
+    /// (which the relay will present to the ORIGIN, not to us). `apply_auth` attaches that
+    /// bearer, following `add_file_source`/`add_livekit_source`'s precedent. Without it
+    /// every seed 401s before `handleAddCascadeSource` ever runs — see the `self.auth_secret`
+    /// requirement on `self` (the caller must build this client via [`Self::with_auth`]).
+    ///
+    /// `relay_node_id` (M1) is forwarded in its own body field so the relay's
+    /// `CascadeSource` can fold it into the per-relay viewer id it presents to the origin
+    /// without ever having to parse it back out of an opaque string.
+    pub async fn add_cascade_source(
+        &self,
+        node_base_url: &str,
+        id: &str,
+        origin_url: &str,
+        token: &str,
+        relay_node_id: &str,
+    ) -> Result<CascadeSeedOutcome, String> {
+        let req = self
+            .http
+            .post(format!(
+                "{}/api/sources/cascade",
+                node_base_url.trim_end_matches('/')
+            ))
+            .json(&serde_json::json!({
+                "id": id,
+                "origin_url": origin_url,
+                "token": token,
+                "relay_node_id": relay_node_id,
+            }));
+        let resp = self
+            .apply_auth(req)
+            .send_timed(crate::http::DEP_SWITCH)
+            .await
+            .map_err(|e| format!("cascade source request failed: {e}"))?;
+
+        match resp.status() {
+            s if s.is_success() => Ok(CascadeSeedOutcome::Created),
+            reqwest::StatusCode::CONFLICT => Ok(CascadeSeedOutcome::AlreadyExists),
+            reqwest::StatusCode::UNAUTHORIZED => Ok(CascadeSeedOutcome::Unauthorized),
+            status => {
+                let text = resp.text().await.unwrap_or_default();
+                Err(format!("cascade source rejected: {status}: {text}"))
+            }
+        }
+    }
+
+    /// M3: push a freshly minted cascade token into an already-registered `CascadeSource`
+    /// on a relay (`POST /api/sources/{id}/cascade-token`), for the pool-sync loop's
+    /// `AlreadyExists` branch — the source is already there, but its ORIGINAL token
+    /// (pinned at seed time, `CASCADE_TOKEN_TTL` = 120 s) may be stale by the time the
+    /// relay next needs to reconnect to the origin. Server-role auth, same as
+    /// [`Self::add_cascade_source`].
+    pub async fn update_cascade_token(
+        &self,
+        node_base_url: &str,
+        id: &str,
+        token: &str,
+    ) -> Result<(), String> {
+        let req = self
+            .http
+            .post(format!(
+                "{}/api/sources/{}/cascade-token",
+                node_base_url.trim_end_matches('/'),
+                id
+            ))
+            .json(&serde_json::json!({ "token": token }));
+        let resp = self
+            .apply_auth(req)
+            .send_timed(crate::http::DEP_SWITCH)
+            .await
+            .map_err(|e| format!("cascade token update request failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!("cascade token update rejected: {status}: {text}"));
+        }
+        Ok(())
+    }
+
     /// Remove a source. 404 (nothing to remove) is success; any other non-2xx — e.g. a 401
     /// from a mismatched auth secret — is an error.
     pub async fn remove_source(&self, id: &str) -> Result<(), String> {
@@ -269,12 +509,83 @@ impl SwitchClient {
         Ok(())
     }
 
+    /// Remove a programme source that is only leaving this node while the broadcast goes
+    /// on, telling its viewers there to move instead of "ended" (mm-switch
+    /// `RemoveSourceMovingViewers`): an app that understands it rejoins at once and is
+    /// placed again. Same result contract as [`Self::remove_source`]. A switch build
+    /// without it ignores the query and removes the source the plain way.
+    pub async fn remove_source_moving_viewers(&self, id: &str, reason: &str) -> Result<(), String> {
+        let req = self
+            .http
+            .delete(format!("{}/api/sources/{}", self.base_url, id))
+            .query(&[("viewers", "move"), ("reason", reason)]);
+        let resp = self.apply_auth(req)
+            .send_timed(crate::http::DEP_SWITCH)
+            .await
+            .map_err(|e| format!("switch request failed: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() && status.as_u16() != 404 {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!("switch remove_source error {status}: {text}"));
+        }
+        Ok(())
+    }
+
+    /// Pause a programme source. `Ok(false)` when the switch has no such source (404);
+    /// any other non-2xx — including 400 for a non-programme source — is an error.
+    pub async fn pause_source(&self, id: &str) -> Result<bool, String> {
+        let req = self
+            .http
+            .post(format!("{}/api/sources/{}/pause", self.base_url, id));
+        let resp = self.apply_auth(req)
+            .send_timed(crate::http::DEP_SWITCH)
+            .await
+            .map_err(|e| format!("switch pause request failed: {e}"))?;
+        let status = resp.status();
+        if status.as_u16() == 404 {
+            return Ok(false);
+        }
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!("switch pause_source error {status}: {text}"));
+        }
+        Ok(true)
+    }
+
+    /// Move every viewer of a programme off this switch (relay drain or
+    /// node failure, TWITCH-68). Returns how many viewers were moved;
+    /// `Ok(0)` also when the switch has no such source (404) — a node being
+    /// drained may legitimately not carry the programme.
+    pub async fn move_source(&self, id: &str, reason: &str) -> Result<usize, String> {
+        let req = self
+            .http
+            .post(format!("{}/api/sources/{}/move", self.base_url, id))
+            .json(&serde_json::json!({ "reason": reason }));
+        let resp = self.apply_auth(req)
+            .send_timed(crate::http::DEP_SWITCH)
+            .await
+            .map_err(|e| format!("switch move request failed: {e}"))?;
+        let status = resp.status();
+        if status.as_u16() == 404 {
+            return Ok(0);
+        }
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!("switch move_source error {status}: {text}"));
+        }
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("switch move reply not JSON: {e}"))?;
+        Ok(body.get("moved").and_then(|v| v.as_u64()).unwrap_or(0) as usize)
+    }
+
     /// Switch a viewer to a different source.
     pub async fn switch_viewer(
         &self,
         viewer_id: &str,
         source_id: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), SwitchViewerError> {
         let req = self
             .http
             .post(format!("{}/api/switch", self.base_url))
@@ -285,12 +596,21 @@ impl SwitchClient {
         let resp = self.apply_auth(req)
             .send_timed(crate::http::DEP_SWITCH)
             .await
-            .map_err(|e| format!("switch request failed: {e}"))?;
+            .map_err(|e| SwitchViewerError::Other(format!("switch request failed: {e}")))?;
 
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
-            return Err(format!("switch error {status}: {text}"));
+            let msg = format!("switch error {status}: {text}");
+            // mm-switch answers 404 to an unknown viewer and an unknown source alike;
+            // only `handleSwitch`'s body tells them apart.
+            let viewer_gone =
+                status == reqwest::StatusCode::NOT_FOUND && text.starts_with("viewer ");
+            return Err(if viewer_gone {
+                SwitchViewerError::ViewerNotFound(msg)
+            } else {
+                SwitchViewerError::Other(msg)
+            });
         }
         Ok(())
     }
@@ -301,15 +621,20 @@ impl SwitchClient {
     /// existing paused recording — the file handle stays open and the
     /// timeline collapses out the gap. The first call must include a
     /// recording_id to use in the file name.
+    ///
+    /// `captions` carries the streamer's effective opt-in (override wins,
+    /// else the creator default), computed by mm-core which owns both.
+    /// mm-switch attaches its live-captions tap only on an explicit true.
     pub async fn record_start_or_resume(
         &self,
         source_id: &str,
         recording_id: &str,
+        captions: bool,
     ) -> Result<(), String> {
-        let req = self
-            .http
-            .post(format!("{}/api/sources/{}/record", self.base_url, source_id))
-            .json(&serde_json::json!({"recording_id": recording_id}));
+        let req = self.http.post(format!(
+            "{}/api/sources/{}/record",
+            self.base_url, source_id
+        )).json(&serde_json::json!({"recording_id": recording_id, "captions": captions}));
         let resp = self.apply_auth(req)
             .send_timed(crate::http::DEP_SWITCH)
             .await
@@ -344,7 +669,11 @@ impl SwitchClient {
 
     /// Finalise an active recording — closes the trailer, flushes the
     /// file, drops the recorder. Called by mm-core on stream end.
-    pub async fn record_finalise(&self, source_id: &str) -> Result<(), String> {
+    /// Returns the live VTT the switch rendered, if any (see [`LiveVtt`]).
+    pub async fn record_finalise(
+        &self,
+        source_id: &str,
+    ) -> Result<Option<LiveVtt>, String> {
         let req = self
             .http
             .post(format!(
@@ -360,6 +689,45 @@ impl SwitchClient {
         if !status.is_success() && status.as_u16() != 404 {
             let text = resp.text().await.unwrap_or_default();
             return Err(format!("switch record_finalise error {status}: {text}"));
+        }
+        if !status.is_success() {
+            return Ok(None);
+        }
+        let v: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("switch record_finalise decode failed: {e}"))?;
+        match v.get("live_vtt") {
+            None => Ok(None),
+            Some(lv) => serde_json::from_value(lv.clone())
+                .map(Some)
+                .map_err(|e| format!("switch live_vtt decode failed: {e}")),
+        }
+    }
+
+    /// Push a mid-stream captions consent change to a live source.
+    /// Best-effort: the stored consent rides the next record-start anyway,
+    /// so callers log and continue on error.
+    pub async fn set_source_captions(
+        &self,
+        source_id: &str,
+        on: bool,
+    ) -> Result<(), String> {
+        let req = self
+            .http
+            .post(format!(
+                "{}/api/sources/{}/captions",
+                self.base_url, source_id
+            ))
+            .json(&serde_json::json!({"on": on}));
+        let resp = self.apply_auth(req)
+            .send_timed(crate::http::DEP_SWITCH)
+            .await
+            .map_err(|e| format!("switch captions push failed: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!("switch set_source_captions error {status}: {text}"));
         }
         Ok(())
     }
@@ -584,6 +952,16 @@ pub fn switch_viewer_id(stream_id: &str, user_id: &str) -> String {
     )
 }
 
+/// Whether a session a switch lists among its viewers is a relay node pulling a stream
+/// from it rather than a person. mm-switch's cascade source registers on the switch it
+/// feeds from as `cascade-{source id}-{relay node id}` (see `services/mm-switch/auth.go`),
+/// through the same viewer path a person uses, so `GET /api/viewers` lists both. Every
+/// viewer count leaves these out: a relay is a connection between switches, not
+/// audience.
+pub fn is_cascade_session(viewer_id: &str) -> bool {
+    viewer_id.starts_with("cascade-")
+}
+
 #[cfg(test)]
 mod id_tests {
     use super::*;
@@ -599,6 +977,20 @@ mod id_tests {
     }
 
     #[test]
+    fn a_relay_cascade_session_is_told_apart_from_a_viewer() {
+        assert!(is_cascade_session("cascade-stream-b1-lease-1-0"));
+        assert!(!is_cascade_session(&switch_viewer_id(
+            "b1",
+            "@alice:example.org"
+        )));
+        // A user id that merely contains the word is still a person.
+        assert!(!is_cascade_session(&switch_viewer_id(
+            "b1",
+            "@cascade-:example.org"
+        )));
+    }
+
+    #[test]
     fn a_viewer_id_starts_with_its_own_broadcast_prefix_only() {
         let a = "3f2a1c9e-0000-4000-8000-00000000000a";
         let b = "3f2a1c9e-0000-4000-8000-00000000000b";
@@ -610,5 +1002,156 @@ mod id_tests {
     #[test]
     fn source_id_is_stream_dash_id() {
         assert_eq!(switch_source_id("abc"), "stream-abc");
+    }
+}
+
+#[cfg(test)]
+mod file_source_tests {
+    use super::*;
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn keys(body: &serde_json::Value) -> Vec<&str> {
+        let mut k: Vec<&str> = body
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        k.sort_unstable();
+        k
+    }
+
+    #[test]
+    fn a_known_file_is_sent_with_its_hash_and_size() {
+        let integrity = FileIntegrity::new(SHA, 6_000_000).unwrap();
+        let body = file_source_body(
+            "ad-1",
+            "http://mm-web/_mm/ads/x.webm",
+            false,
+            Some(&integrity),
+        );
+        assert_eq!(keys(&body), ["bytes", "id", "loop", "path", "sha256"]);
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "id": "ad-1",
+                "path": "http://mm-web/_mm/ads/x.webm",
+                "loop": false,
+                "sha256": SHA,
+                "bytes": 6_000_000,
+            })
+        );
+        assert!(body["bytes"].is_u64(), "the size is a JSON integer: {body}");
+    }
+
+    #[test]
+    fn an_unknown_file_is_sent_with_the_three_old_keys_only() {
+        let body = file_source_body("ad-1", "http://mm-web/_mm/ads/x.webm", true, None);
+        assert_eq!(keys(&body), ["id", "loop", "path"]);
+        assert_eq!(
+            body,
+            serde_json::json!({ "id": "ad-1", "path": "http://mm-web/_mm/ads/x.webm", "loop": true })
+        );
+    }
+
+    #[test]
+    fn only_a_well_formed_hash_and_a_positive_size_make_an_integrity() {
+        assert!(FileIntegrity::new(SHA, 1).is_some());
+        let got = FileIntegrity::new(SHA, 42).unwrap();
+        assert_eq!((got.sha256(), got.bytes()), (SHA, 42));
+        for bad in [
+            "",
+            &SHA[1..],                  // 63
+            &format!("{SHA}0"),         // 65
+            &SHA.to_uppercase(),        // upper case
+            &format!("{}g", &SHA[1..]), // not hex
+            &format!(" {}", &SHA[1..]),
+        ] {
+            assert!(FileIntegrity::new(bad, 42).is_none(), "{bad:?}");
+        }
+        assert!(
+            FileIntegrity::new(SHA, 0).is_none(),
+            "an empty file is not an ad"
+        );
+        assert!(FileIntegrity::new(SHA, -1).is_none());
+    }
+}
+
+#[cfg(test)]
+mod cascade_token_tests {
+    use super::*;
+
+    /// Fixed secret/broadcast/relay/timestamp shared byte-for-byte with Go's
+    /// `TestCascadeTokenValid` (services/mm-switch/auth_cascade_test.go). If either side's
+    /// claim format or HMAC construction drifts, this exact string stops matching and the
+    /// test fails — cross-language compatibility proven by a shared fixture, not hope.
+    const FIXTURE_SECRET: &str = "test-secret";
+    const FIXTURE_BROADCAST_ID: &str = "broadcast-abc";
+    const FIXTURE_RELAY_NODE_ID: &str = "relay-1";
+    const FIXTURE_NOW_UNIX: u64 = 1_700_000_000;
+    const FIXTURE_TTL_SECS: u64 = 300;
+    const FIXTURE_EXPECTED_TOKEN: &str = "cascade:broadcast-abc:relay-1:1700000300.3949d0a0c51268ae143e46f8d4d4c88233736f72abf6a191c9bf73053350c475";
+
+    fn fixture_now() -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(FIXTURE_NOW_UNIX)
+    }
+
+    #[test]
+    fn mint_cascade_token_roundtrip() {
+        let token = mint_cascade_token(
+            FIXTURE_SECRET,
+            FIXTURE_BROADCAST_ID,
+            FIXTURE_RELAY_NODE_ID,
+            Duration::from_secs(FIXTURE_TTL_SECS),
+            fixture_now(),
+        );
+
+        // Byte-for-byte: this is the exact string Go's TestCascadeTokenValid feeds into
+        // validateCascadeToken and expects to accept.
+        assert_eq!(token, FIXTURE_EXPECTED_TOKEN);
+
+        // Shape sanity: claim then signature, dot-separated into exactly two parts (not
+        // three, unlike an ordinary switch_auth token).
+        let parts: Vec<&str> = token.split('.').collect();
+        assert_eq!(parts.len(), 2);
+        assert!(parts[0].starts_with("cascade:"));
+        assert_eq!(parts[0], format!(
+            "cascade:{FIXTURE_BROADCAST_ID}:{FIXTURE_RELAY_NODE_ID}:{}",
+            FIXTURE_NOW_UNIX + FIXTURE_TTL_SECS
+        ));
+    }
+
+    #[test]
+    fn different_broadcasts_or_relays_mint_different_tokens() {
+        let a = mint_cascade_token(FIXTURE_SECRET, "broadcast-a", FIXTURE_RELAY_NODE_ID, Duration::from_secs(FIXTURE_TTL_SECS), fixture_now());
+        let b = mint_cascade_token(FIXTURE_SECRET, "broadcast-b", FIXTURE_RELAY_NODE_ID, Duration::from_secs(FIXTURE_TTL_SECS), fixture_now());
+        let c = mint_cascade_token(FIXTURE_SECRET, "broadcast-a", "relay-2", Duration::from_secs(FIXTURE_TTL_SECS), fixture_now());
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn expired_token_has_past_exp() {
+        // ttl = 0 means exp == now; a consumer checking `now > exp` must treat this instant
+        // as still valid and the next second as expired. Assert the claim actually encodes
+        // `now`, not `now - 1` or some other off-by-one, so that boundary holds on both
+        // sides of the HMAC.
+        let now = fixture_now();
+        let token = mint_cascade_token(FIXTURE_SECRET, FIXTURE_BROADCAST_ID, FIXTURE_RELAY_NODE_ID, Duration::from_secs(0), now);
+        let claim = token.split('.').next().unwrap();
+        let exp_str = claim.rsplit(':').next().unwrap();
+        let exp: u64 = exp_str.parse().expect("exp must be numeric");
+        assert_eq!(exp, FIXTURE_NOW_UNIX);
+
+        // A token minted with a timestamp already in the past is, by construction, already
+        // expired — no separate "is it expired" helper needed on the mint side; validation
+        // owns that decision (Go's validateCascadeToken, mirrored by a future Rust check if
+        // mm-core ever needs to pre-validate its own mint).
+        let past = UNIX_EPOCH + Duration::from_secs(FIXTURE_NOW_UNIX - 1000);
+        let past_token = mint_cascade_token(FIXTURE_SECRET, FIXTURE_BROADCAST_ID, FIXTURE_RELAY_NODE_ID, Duration::from_secs(10), past);
+        let past_claim = past_token.split('.').next().unwrap();
+        let past_exp: u64 = past_claim.rsplit(':').next().unwrap().parse().unwrap();
+        assert!(past_exp < FIXTURE_NOW_UNIX);
     }
 }

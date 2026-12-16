@@ -1,17 +1,21 @@
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use sqlx::Row;
 use tracing::{debug, info};
 use uuid::Uuid;
 
 use mm_core::error::MMError;
-use mm_core::types::{ParticipantId, ParticipantRole, RoomId, StreamId, StreamStatus, UserId};
+use mm_core::types::{
+    ParticipantId, ParticipantRole, PauseReason, RoomId, StreamId, StreamStatus, UserId,
+};
 
 use crate::Database;
 use crate::models::{
-    ContentCategory, ContentGate, CreatorFollow, CreatorProfile, Donation, DonationStatus,
-    Participant, Recording, RecordingStatus, Room, ServerConfigEntry, Stream, Subscription,
-    SubscriptionStatus, SubscriptionTier, TrendingEntry, UserInteraction,
+    CaptionTrack, ContentCategory, ContentGate, CreatorBlock, CreatorFollow, CreatorProfile,
+    Donation, FollowRoom,
+    DonationStatus, InteractionSummary, MockUser, Participant, Recording, RecordingStatus, Room,
+    ServerConfigEntry, Stream, StreamSwitches, Subscription, SubscriptionStatus, SubscriptionTier,
+    TrendingEntry, UserInteraction,
 };
 
 /// SQLite-backed database implementation.
@@ -176,7 +180,7 @@ impl Database for SqliteDatabase {
     // Streams
     // -----------------------------------------------------------------------
 
-    async fn create_stream(
+    async fn create_stream_with_switches(
         &self,
         room_id: i64,
         host_user_id: &UserId,
@@ -184,13 +188,15 @@ impl Database for SqliteDatabase {
         media_type: &str,
         sfu_room_id: Option<&str>,
         min_tier_level: Option<i32>,
+        media_path: &str,
+        switches: StreamSwitches,
     ) -> Result<Stream, MMError> {
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
 
         sqlx::query(
-            "INSERT INTO mm_streams (id, room_id, host_user_id, media_type, title, status, participant_count, started_at, sfu_room_id, min_tier_level)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'active', 0, ?6, ?7, ?8)",
+            "INSERT INTO mm_streams (id, room_id, host_user_id, media_type, title, status, participant_count, started_at, sfu_room_id, min_tier_level, media_path, discoverable, allow_lightning_tips)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'active', 0, ?6, ?7, ?8, ?9, ?10, ?11)",
         )
         .bind(&id)
         .bind(room_id)
@@ -200,6 +206,9 @@ impl Database for SqliteDatabase {
         .bind(&now)
         .bind(sfu_room_id)
         .bind(min_tier_level)
+        .bind(media_path)
+        .bind(i64::from(switches.discoverable))
+        .bind(i64::from(switches.allow_lightning_tips))
         .execute(&self.pool)
         .await
         .map_err(db_err)?;
@@ -253,6 +262,128 @@ impl Database for SqliteDatabase {
             .await
             .map_err(db_err)?;
         Ok(())
+    }
+
+    async fn set_stream_current_state_event_id(
+        &self,
+        stream_id: &StreamId,
+        event_id: &str,
+    ) -> Result<(), MMError> {
+        sqlx::query("UPDATE mm_streams SET current_state_event_id = ?1 WHERE id = ?2")
+            .bind(event_id)
+            .bind(&stream_id.0)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn set_stream_current_ended_event_id(
+        &self,
+        stream_id: &StreamId,
+        event_id: &str,
+    ) -> Result<(), MMError> {
+        sqlx::query("UPDATE mm_streams SET current_ended_event_id = ?1 WHERE id = ?2")
+            .bind(event_id)
+            .bind(&stream_id.0)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn get_stream_current_event_ids(
+        &self,
+        stream_id: &StreamId,
+    ) -> Result<(Option<String>, Option<String>), MMError> {
+        let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT current_state_event_id, current_ended_event_id FROM mm_streams WHERE id = ?1",
+        )
+        .bind(&stream_id.0)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row.unwrap_or((None, None)))
+    }
+
+    async fn get_room_marker(
+        &self,
+        matrix_room_id: &str,
+    ) -> Result<Option<(String, String)>, MMError> {
+        sqlx::query_as("SELECT event_id, content_hash FROM mm_room_marker WHERE matrix_room_id = ?1")
+            .bind(matrix_room_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)
+    }
+
+    async fn set_room_marker(
+        &self,
+        matrix_room_id: &str,
+        event_id: &str,
+        content_hash: &str,
+    ) -> Result<(), MMError> {
+        sqlx::query(
+            "INSERT INTO mm_room_marker (matrix_room_id, event_id, content_hash, written_at) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT (matrix_room_id) DO UPDATE SET event_id = excluded.event_id, \
+             content_hash = excluded.content_hash, written_at = excluded.written_at",
+        )
+        .bind(matrix_room_id)
+        .bind(event_id)
+        .bind(content_hash)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn get_room_marker_pin(&self, matrix_room_id: &str) -> Result<Option<String>, MMError> {
+        let row: Option<(Option<String>,)> =
+            sqlx::query_as("SELECT pin_hash FROM mm_room_marker WHERE matrix_room_id = ?1")
+                .bind(matrix_room_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_err)?;
+        Ok(row.and_then(|r| r.0))
+    }
+
+    async fn set_room_marker_pin(
+        &self,
+        matrix_room_id: &str,
+        pin_hash: &str,
+    ) -> Result<(), MMError> {
+        sqlx::query("UPDATE mm_room_marker SET pin_hash = ?2 WHERE matrix_room_id = ?1")
+            .bind(matrix_room_id)
+            .bind(pin_hash)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn record_event_namespace(&self, namespace: &str, profile: &str) -> Result<(), MMError> {
+        sqlx::query(
+            "INSERT OR IGNORE INTO mm_event_namespace_history (namespace, profile, first_written_at) \
+             VALUES (?1, ?2, ?3)",
+        )
+        .bind(namespace)
+        .bind(profile)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn list_event_namespaces(&self) -> Result<Vec<(String, String)>, MMError> {
+        sqlx::query_as(
+            "SELECT namespace, profile FROM mm_event_namespace_history \
+             ORDER BY first_written_at, namespace",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)
     }
 
     async fn bump_stream_marker_generation(
@@ -310,7 +441,8 @@ impl Database for SqliteDatabase {
 
         if status == StreamStatus::Ended {
             let now = Utc::now().to_rfc3339();
-            sqlx::query("UPDATE mm_streams SET status = ?1, ended_at = ?2 WHERE id = ?3")
+            sqlx::query("UPDATE mm_streams SET status = ?1, ended_at = ?2, \
+                 paused_since = NULL, pause_reason = NULL WHERE id = ?3")
                 .bind(status_text)
                 .bind(&now)
                 .bind(&stream_id.0)
@@ -329,10 +461,118 @@ impl Database for SqliteDatabase {
         Ok(())
     }
 
+    async fn update_stream_metadata(
+        &self,
+        stream_id: &StreamId,
+        category_id: Option<uuid::Uuid>,
+        tags: Vec<String>,
+        language: Option<String>,
+        content_rating: Option<String>,
+        discoverable: Option<bool>,
+    ) -> Result<bool, MMError> {
+        let tags_json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_string());
+        let category = category_id.map(|u| u.to_string());
+        // The switch's previous value is read in the same transaction as the write.
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let before: Option<(i64,)> =
+            sqlx::query_as("SELECT discoverable FROM mm_streams WHERE id = ?1")
+                .bind(&stream_id.0)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        let changed = matches!((before, discoverable), (Some((b,)), Some(d)) if (b != 0) != d);
+        let discoverable = discoverable.map(i64::from);
+        if let Some(rating) = &content_rating {
+            let updated = sqlx::query(
+                "UPDATE mm_streams
+                 SET category_id = ?1, tags = ?2, language = ?3, content_rating = ?4,
+                     discoverable = COALESCE(?6, discoverable)
+                 WHERE id = ?5 AND rating_forced = 0",
+            )
+            .bind(&category)
+            .bind(&tags_json)
+            .bind(&language)
+            .bind(rating)
+            .bind(&stream_id.0)
+            .bind(discoverable)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+            if updated.rows_affected() == 0 {
+                let exists: Option<(i64,)> =
+                    sqlx::query_as("SELECT rating_forced FROM mm_streams WHERE id = ?1")
+                        .bind(&stream_id.0)
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(db_err)?;
+                return match exists {
+                    Some((1,)) => Err(MMError::api(
+                        mm_core::error::ErrorCode::Forbidden,
+                        "content rating is forced by a moderator",
+                    )),
+                    Some(_) => Ok(false),
+                    None => Err(MMError::api(
+                        mm_core::error::ErrorCode::NotFound,
+                        "stream not found",
+                    )),
+                };
+            }
+            tx.commit().await.map_err(db_err)?;
+            return Ok(changed);
+        }
+        sqlx::query(
+            "UPDATE mm_streams SET category_id = ?1, tags = ?2, language = ?3,
+                 discoverable = COALESCE(?5, discoverable)
+             WHERE id = ?4",
+        )
+        .bind(&category)
+        .bind(&tags_json)
+        .bind(&language)
+        .bind(&stream_id.0)
+        .bind(discoverable)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(changed)
+    }
+
+    async fn force_stream_rating(
+        &self,
+        stream_id: &StreamId,
+        content_rating: &str,
+    ) -> Result<(), MMError> {
+        sqlx::query(
+            "UPDATE mm_streams SET content_rating = ?1, rating_forced = 1 WHERE id = ?2",
+        )
+        .bind(content_rating)
+        .bind(&stream_id.0)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn update_stream_title(
+        &self,
+        stream_id: &StreamId,
+        title: Option<&str>,
+    ) -> Result<(), MMError> {
+        sqlx::query("UPDATE mm_streams SET title = ?1 WHERE id = ?2")
+            .bind(title)
+            .bind(&stream_id.0)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(())
+    }
+
     async fn end_stream_if_active(&self, stream_id: &StreamId) -> Result<bool, MMError> {
         let now = Utc::now().to_rfc3339();
         let result = sqlx::query(
-            "UPDATE mm_streams SET status = 'ended', ended_at = ?1 WHERE id = ?2 AND status = 'active'",
+            "UPDATE mm_streams SET status = 'ended', ended_at = ?1, \
+             paused_since = NULL, pause_reason = NULL \
+             WHERE id = ?2 AND status = 'active'",
         )
         .bind(&now)
         .bind(&stream_id.0)
@@ -340,6 +580,65 @@ impl Database for SqliteDatabase {
         .await
         .map_err(db_err)?;
         Ok(result.rows_affected() > 0)
+    }
+
+    async fn mark_stream_paused(
+        &self,
+        stream_id: &StreamId,
+        reason: PauseReason,
+        since: DateTime<Utc>,
+    ) -> Result<bool, MMError> {
+        let result = sqlx::query(
+            "UPDATE mm_streams SET paused_since = ?2, pause_reason = ?3 \
+             WHERE id = ?1 AND status = 'active' AND paused_since IS NULL",
+        )
+        .bind(&stream_id.0)
+        .bind(since.to_rfc3339())
+        .bind(reason.as_str())
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn clear_stream_pause(
+        &self,
+        stream_id: &StreamId,
+    ) -> Result<Option<DateTime<Utc>>, MMError> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let old: Option<String> =
+            sqlx::query_scalar("SELECT paused_since FROM mm_streams WHERE id = ?1")
+                .bind(&stream_id.0)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?
+                .flatten();
+        if old.is_some() {
+            sqlx::query(
+                "UPDATE mm_streams SET paused_since = NULL, pause_reason = NULL WHERE id = ?1",
+            )
+            .bind(&stream_id.0)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        }
+        tx.commit().await.map_err(db_err)?;
+        Ok(old.as_deref().map(crate::models::parse_datetime))
+    }
+
+    async fn list_paused_streams(&self, limit: u32) -> Result<Vec<Stream>, MMError> {
+        let rows = sqlx::query(
+            "SELECT * FROM mm_streams WHERE status = 'active' AND paused_since IS NOT NULL \
+             ORDER BY paused_since ASC LIMIT ?1",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        rows.iter()
+            .map(|r| Stream::from_row(r).map_err(db_err))
+            .collect()
     }
 
     async fn list_streams(&self, room_id: i64, limit: u32) -> Result<Vec<Stream>, MMError> {
@@ -369,6 +668,41 @@ impl Database for SqliteDatabase {
         rows.iter()
             .map(|r| Stream::from_row(r).map_err(db_err))
             .collect()
+    }
+
+    async fn list_active_streams_visible_to(
+        &self,
+        user_id: &UserId,
+        joined_matrix_room_ids: &[String],
+        limit: u32,
+    ) -> Result<Vec<(Stream, String)>, MMError> {
+        let rows = sqlx::query(
+            "SELECT s.*, r.matrix_room_id FROM mm_streams s \
+             JOIN mm_rooms r ON r.id = s.room_id \
+             WHERE s.status = 'active' \
+             ORDER BY (s.host_user_id = ?1) DESC, s.started_at DESC",
+        )
+        .bind(&user_id.0)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        // SQLite cannot bind an array, so the membership filter runs here —
+        // still before the limit, in the same order as the Postgres query.
+        let joined: std::collections::HashSet<&str> =
+            joined_matrix_room_ids.iter().map(String::as_str).collect();
+        let mut visible = Vec::new();
+        for r in &rows {
+            let stream = Stream::from_row(r).map_err(db_err)?;
+            let matrix_room_id: String = r.try_get("matrix_room_id").map_err(db_err)?;
+            if stream.host_user_id == user_id.0 || joined.contains(matrix_room_id.as_str()) {
+                visible.push((stream, matrix_room_id));
+                if visible.len() == limit as usize {
+                    break;
+                }
+            }
+        }
+        Ok(visible)
     }
 
     // -----------------------------------------------------------------------
@@ -646,6 +980,62 @@ impl Database for SqliteDatabase {
             .collect()
     }
 
+    async fn get_ready_caption_tracks(
+        &self,
+        recording_ids: &[String],
+    ) -> Result<Vec<CaptionTrack>, MMError> {
+        if recording_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        // The sqlite schema only embeds V001-V003 (see migrations.rs), so the
+        // V057 captions table may not exist on a dev database. Ensure it here
+        // (idempotent): the sqlite file is always writable by this process,
+        // and the same shape lets captions work without Postgres.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS mm_recording_captions ( \
+                 recording_id TEXT NOT NULL REFERENCES mm_recordings(id) ON DELETE CASCADE, \
+                 lang TEXT NOT NULL DEFAULT 'en', \
+                 kind TEXT NOT NULL DEFAULT 'source', \
+                 status TEXT NOT NULL DEFAULT 'pending', \
+                 storage_key TEXT, \
+                 summary_text TEXT, \
+                 error TEXT, \
+                 created_at TEXT NOT NULL DEFAULT (datetime('now')), \
+                 updated_at TEXT NOT NULL DEFAULT (datetime('now')), \
+                 PRIMARY KEY (recording_id, lang, kind) \
+             )",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let placeholders = vec!["?"; recording_ids.len()].join(",");
+        let sql = format!(
+            "SELECT recording_id, lang, kind, status, storage_key, summary_text \
+             FROM mm_recording_captions \
+             WHERE recording_id IN ({placeholders}) AND status = 'ready' \
+               AND storage_key IS NOT NULL"
+        );
+        let mut q = sqlx::query(&sql);
+        for id in recording_ids {
+            q = q.bind(id);
+        }
+        let rows = q.fetch_all(&self.pool).await.map_err(db_err)?;
+
+        rows.iter()
+            .map(|r| {
+                Ok(CaptionTrack {
+                    recording_id: r.try_get("recording_id")?,
+                    lang: r.try_get("lang")?,
+                    kind: r.try_get("kind")?,
+                    status: r.try_get("status")?,
+                    storage_key: r.try_get("storage_key")?,
+                    summary_text: r.try_get("summary_text")?,
+                })
+            })
+            .collect::<Result<Vec<_>, sqlx::Error>>()
+            .map_err(db_err)
+    }
+
     async fn update_recording_status(
         &self,
         recording_id: &str,
@@ -753,6 +1143,7 @@ impl Database for SqliteDatabase {
         room_id: i64,
         limit: u32,
         before_id: Option<&str>,
+        hosted_by: Option<&str>,
     ) -> Result<Vec<Recording>, MMError> {
         let rows = match before_id {
             Some(before) => sqlx::query(
@@ -761,23 +1152,27 @@ impl Database for SqliteDatabase {
                      AND status = 'ready'
                      AND hidden = 0
                      AND created_at < (SELECT created_at FROM mm_recordings WHERE id = ?2)
+                     AND (?4 IS NULL OR host_user_id = ?4)
                    ORDER BY created_at DESC
                    LIMIT ?3",
             )
             .bind(room_id)
             .bind(before)
             .bind(limit as i64)
+            .bind(hosted_by)
             .fetch_all(&self.pool)
             .await
             .map_err(db_err)?,
             None => sqlx::query(
                 "SELECT * FROM mm_recordings
                    WHERE room_id = ?1 AND status = 'ready' AND hidden = 0
+                     AND (?3 IS NULL OR host_user_id = ?3)
                    ORDER BY created_at DESC
                    LIMIT ?2",
             )
             .bind(room_id)
             .bind(limit as i64)
+            .bind(hosted_by)
             .fetch_all(&self.pool)
             .await
             .map_err(db_err)?,
@@ -972,16 +1367,6 @@ impl Database for SqliteDatabase {
         ))
     }
 
-    async fn record_webhook_event(
-        &self,
-        _stripe_event_id: &str,
-        _event_type: &str,
-    ) -> Result<bool, MMError> {
-        Err(MMError::Internal(
-            "Monetization not available in SQLite mode".into(),
-        ))
-    }
-
     #[allow(clippy::too_many_arguments)]
     async fn create_tier(
         &self,
@@ -1168,6 +1553,57 @@ impl Database for SqliteDatabase {
         ))
     }
 
+    async fn interaction_summary(
+        &self,
+        _user_id: &str,
+        _stream_id: &str,
+    ) -> Result<InteractionSummary, MMError> {
+        Err(MMError::Internal(
+            "Discovery not available in SQLite mode".into(),
+        ))
+    }
+
+    async fn mock_payments_enabled(&self, _user_id: &str) -> Result<bool, MMError> {
+        // Fail closed toward the real provider: without the flag store
+        // there is no mock user.
+        Ok(false)
+    }
+
+    async fn mock_auto_settle(&self, _user_id: &str) -> Result<bool, MMError> {
+        Ok(false)
+    }
+
+    async fn set_mock_payments(
+        &self,
+        _user_id: &str,
+        _enabled: bool,
+        _auto_settle: bool,
+        _updated_by: &str,
+    ) -> Result<MockUser, MMError> {
+        Err(MMError::Internal(
+            "Payments sandbox not available in SQLite mode".into(),
+        ))
+    }
+
+    async fn list_mock_users(&self) -> Result<Vec<MockUser>, MMError> {
+        Ok(Vec::new())
+    }
+
+    async fn seed_mock_user(&self, _user_id: &str) -> Result<(), MMError> {
+        Ok(())
+    }
+
+    async fn record_audit_event(
+        &self,
+        _event_type: &str,
+        _user_id: Option<&str>,
+        _details: serde_json::Value,
+    ) -> Result<(), MMError> {
+        Err(MMError::Internal(
+            "Audit log not available in SQLite mode".into(),
+        ))
+    }
+
     async fn follow_creator(
         &self,
         _user_id: &str,
@@ -1191,6 +1627,88 @@ impl Database for SqliteDatabase {
     async fn get_followed_creators(&self, _user_id: &str) -> Result<Vec<CreatorFollow>, MMError> {
         Err(MMError::Internal(
             "Discovery not available in SQLite mode".into(),
+        ))
+    }
+
+    async fn get_creator_followers(
+        &self,
+        _creator_user_id: &str,
+    ) -> Result<Vec<CreatorFollow>, MMError> {
+        Err(MMError::Internal(
+            "Discovery not available in SQLite mode".into(),
+        ))
+    }
+
+    async fn upsert_follow_room(
+        &self,
+        _follower_user_id: &str,
+        _creator_user_id: &str,
+        _room_id: &str,
+    ) -> Result<FollowRoom, MMError> {
+        Err(MMError::Internal(
+            "Follow rooms not available in SQLite mode".into(),
+        ))
+    }
+
+    async fn get_follow_room(
+        &self,
+        _follower_user_id: &str,
+        _creator_user_id: &str,
+    ) -> Result<Option<FollowRoom>, MMError> {
+        Err(MMError::Internal(
+            "Follow rooms not available in SQLite mode".into(),
+        ))
+    }
+
+    async fn delete_follow_room(
+        &self,
+        _follower_user_id: &str,
+        _creator_user_id: &str,
+    ) -> Result<(), MMError> {
+        Err(MMError::Internal(
+            "Follow rooms not available in SQLite mode".into(),
+        ))
+    }
+
+    async fn block_user(
+        &self,
+        _creator_user_id: &str,
+        _blocked_user_id: &str,
+    ) -> Result<CreatorBlock, MMError> {
+        Err(MMError::Internal(
+            "Creator blocks not available in SQLite mode".into(),
+        ))
+    }
+
+    async fn unblock_user(
+        &self,
+        _creator_user_id: &str,
+        _blocked_user_id: &str,
+    ) -> Result<(), MMError> {
+        Err(MMError::Internal(
+            "Creator blocks not available in SQLite mode".into(),
+        ))
+    }
+
+    async fn is_blocked_by(&self, _creator_user_id: &str, _user_id: &str) -> Result<bool, MMError> {
+        Err(MMError::Internal(
+            "Creator blocks not available in SQLite mode".into(),
+        ))
+    }
+
+    async fn get_notify_history_visible(&self, _creator_user_id: &str) -> Result<bool, MMError> {
+        Err(MMError::Internal(
+            "Notify prefs not available in SQLite mode".into(),
+        ))
+    }
+
+    async fn set_notify_history_visible(
+        &self,
+        _creator_user_id: &str,
+        _history_visible: bool,
+    ) -> Result<(), MMError> {
+        Err(MMError::Internal(
+            "Notify prefs not available in SQLite mode".into(),
         ))
     }
 
@@ -1322,6 +1840,7 @@ mod tests {
                 "audio",
                 Some("mm-test-room"),
                 None,
+                "core",
             )
             .await
             .unwrap();
@@ -1466,6 +1985,7 @@ mod tests {
                 "video",
                 Some("mm-e2ee-room"),
                 None,
+                "core",
             )
             .await
             .unwrap();
@@ -1521,7 +2041,15 @@ mod tests {
 
         // Gated stream: min_tier_level = 2 persists and reads back.
         let gated = db
-            .create_stream(room.id, &host, Some("Insiders"), "video", None, Some(2))
+            .create_stream(
+                room.id,
+                &host,
+                Some("Insiders"),
+                "video",
+                None,
+                Some(2),
+                "core",
+            )
             .await
             .unwrap();
         assert_eq!(gated.min_tier_level, Some(2));
@@ -1544,7 +2072,7 @@ mod tests {
 
         // No gate → NULL = free, backwards compatible.
         let free = db
-            .create_stream(room.id, &host, Some("Open"), "audio", None, None)
+            .create_stream(room.id, &host, Some("Open"), "audio", None, None, "core")
             .await
             .unwrap();
         assert_eq!(free.min_tier_level, None);
@@ -1565,7 +2093,7 @@ mod tests {
             .unwrap();
         let host = UserId("@host:example.com".to_string());
         let stream = db
-            .create_stream(room.id, &host, Some("S"), "video", None, Some(3))
+            .create_stream(room.id, &host, Some("S"), "video", None, Some(3), "core")
             .await
             .unwrap();
 
@@ -1591,10 +2119,53 @@ mod tests {
             min_tier_level: Some(3),
             mp4_status: "none".to_string(),
             mp4_key: None,
+            link_access: "members".to_string(),
+            paywall_price_sats: None,
         };
         db.create_recording(&rec).await.unwrap();
 
         let fetched = db.get_recording("rec_gated_1").await.unwrap().unwrap();
         assert_eq!(fetched.min_tier_level, Some(3));
+    }
+
+    /// Parity with the Postgres query behind `GET /streams/active-mine`: the
+    /// membership filter, own-streams-first, and the limit applied last.
+    #[tokio::test]
+    async fn test_list_active_streams_visible_to() {
+        let db = test_db().await;
+        let caller = UserId("@caller:example.com".to_string());
+        let live = |matrix_room_id: &'static str, host: &'static str| {
+            let db = &db;
+            async move {
+                let room = db
+                    .get_or_create_room(&RoomId(matrix_room_id.to_string()))
+                    .await
+                    .unwrap();
+                db.create_stream(room.id, &UserId(host.to_string()), None, "video", None, None, "core")
+                    .await
+                    .unwrap()
+            }
+        };
+        let own = live("!own:example.com", "@caller:example.com").await;
+        let joined = live("!joined:example.com", "@other:example.com").await;
+        let private = live("!private:example.com", "@other:example.com").await;
+        let joined_rooms = vec!["!joined:example.com".to_string()];
+
+        let visible = db
+            .list_active_streams_visible_to(&caller, &joined_rooms, 10)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = visible.iter().map(|(s, _)| s.id.as_str()).collect();
+        assert_eq!(ids[0], own.id, "own stream first");
+        assert!(ids.contains(&joined.id.as_str()));
+        assert!(!ids.contains(&private.id.as_str()), "a room the caller has not joined");
+
+        let capped = db
+            .list_active_streams_visible_to(&caller, &joined_rooms, 1)
+            .await
+            .unwrap();
+        assert_eq!(capped.len(), 1);
+        assert_eq!(capped[0].0.id, own.id, "the limit never cuts the caller's own stream");
+        assert_eq!(capped[0].1, "!own:example.com");
     }
 }

@@ -1,18 +1,38 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
-import { Track } from 'livekit-client';
+import { Track, type Room } from 'livekit-client';
 import { StreamViewer } from '@matrixmedia/client/webrtc';
-import type { ViewerTrackEvent } from '@matrixmedia/client/webrtc';
+import type {
+  ViewerTrackEvent,
+  SwitchTrackEvent,
+  SwitchCaptionSegment,
+  SwitchViewerGrant,
+} from '@matrixmedia/client/webrtc';
 import type { JoinStreamResponse } from '@matrixmedia/client';
+import { reduceSegments, type TranscriptionSegment } from '../captions';
 
 export interface LiveKitViewerHandle {
   connected: boolean;
   reconnecting: boolean;
   e2eeEnabled: boolean;
   analyserNode: AnalyserNode | null;
+  /** LiveKit room, for data-channel consumers (e.g. live captions). */
+  room: Room | null;
   videoElement: HTMLVideoElement | null;
   isScreenShare: boolean;
+  /** Live-caption segments off the mm-switch control channel (empty on LiveKit). */
+  captionSegments: TranscriptionSegment[];
   error: string | null;
-  connect: (join: JoinStreamResponse) => Promise<void>;
+  /**
+   * Connect with a join result. `rejoin` fetches a fresh join for the same
+   * stream: when mm-switch moves this viewer off its node while the stream
+   * is still live, the viewer uses it to join again by itself
+   * (`reconnecting` is true meanwhile).
+   */
+  connect: (
+    join: JoinStreamResponse,
+    grant?: SwitchViewerGrant,
+    rejoin?: () => Promise<JoinStreamResponse>,
+  ) => Promise<void>;
   disconnect: () => Promise<void>;
   setVolume: (volume: number) => void;
   setMuted: (muted: boolean) => void;
@@ -33,13 +53,18 @@ export function useLiveKitViewer(): LiveKitViewerHandle {
   const [reconnecting, setReconnecting] = useState(false);
   const [e2eeEnabled, setE2eeEnabled] = useState(false);
   const [analyserNode, setAnalyserNode] = useState<AnalyserNode | null>(null);
+  const [room, setRoom] = useState<Room | null>(null);
   const [videoElement, setVideoElement] = useState<HTMLVideoElement | null>(null);
   const [isScreenShare, setIsScreenShare] = useState(false);
+  const [captionSegments, setCaptionSegments] = useState<TranscriptionSegment[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   const viewerRef = useRef<StreamViewer | null>(null);
   const audioElementRef = useRef<HTMLAudioElement | null>(null);
+  const switchVideoRef = useRef<HTMLVideoElement | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
+  const volumeRef = useRef(1);
+  const mutedRef = useRef(false);
 
   // -------------------------------------------------------------------------
   // Internal helpers
@@ -52,6 +77,11 @@ export function useLiveKitViewer(): LiveKitViewerHandle {
       audioElementRef.current.remove();
       audioElementRef.current = null;
     }
+    if (switchVideoRef.current) {
+      switchVideoRef.current.pause();
+      switchVideoRef.current.srcObject = null;
+      switchVideoRef.current = null;
+    }
     if (audioContextRef.current) {
       audioContextRef.current.close().catch(() => {});
       audioContextRef.current = null;
@@ -59,6 +89,7 @@ export function useLiveKitViewer(): LiveKitViewerHandle {
     setAnalyserNode(null);
     setVideoElement(null);
     setIsScreenShare(false);
+    setCaptionSegments([]);
   }, []);
 
   const createAnalyser = useCallback((stream: MediaStream): AnalyserNode => {
@@ -78,6 +109,30 @@ export function useLiveKitViewer(): LiveKitViewerHandle {
   const ensureAudioContext = useCallback(async () => {
     if (audioContextRef.current && audioContextRef.current.state === 'suspended') {
       await audioContextRef.current.resume();
+    }
+  }, []);
+
+  // Autoplay policy: Chrome rejects audible play() (and suspends the
+  // AudioContext) until a user gesture. The join happens on page load
+  // with no gesture, so the first play() calls fail silently and media
+  // would stay paused forever. Retrying on any gesture (volume/mute
+  // control, or a tap/keypress anywhere) starts picture and sound.
+  const unlockPlayback = useCallback(async () => {
+    if (audioContextRef.current && audioContextRef.current.state === 'suspended') {
+      try {
+        await audioContextRef.current.resume();
+      } catch {
+        /* still blocked; the next gesture retries */
+      }
+    }
+    for (const el of [audioElementRef.current, switchVideoRef.current]) {
+      if (el && el.paused) {
+        try {
+          await el.play();
+        } catch {
+          /* still blocked; the next gesture retries */
+        }
+      }
     }
   }, []);
 
@@ -110,6 +165,65 @@ export function useLiveKitViewer(): LiveKitViewerHandle {
     [createAnalyser, ensureAudioContext],
   );
 
+  // mm-switch transport: tracks arrive as bare MediaStreams, one per
+  // track — the server forwards video (`mm-video-*` stream id) and audio
+  // (`mm-switch` stream id) separately. So the <video> element gets a
+  // video-only stream: like the LiveKit path, audio needs its own hidden
+  // <audio> element or a video stream plays silently.
+  const onSwitchTrack = useCallback(
+    ({ kind, mediaStream }: SwitchTrackEvent) => {
+      if (kind === 'video') {
+        let el = switchVideoRef.current;
+        if (!el) {
+          el = document.createElement('video');
+          el.autoplay = true;
+          el.playsInline = true;
+          switchVideoRef.current = el;
+        }
+        el.srcObject = mediaStream;
+        el.volume = volumeRef.current;
+        el.muted = mutedRef.current;
+        void el.play().catch(() => {});
+        setIsScreenShare(false);
+        setVideoElement(el);
+        return;
+      }
+      if (mediaStream.getAudioTracks().length === 0) return;
+      // Shared-stream guard: if the <video> element already plays this
+      // exact stream, it already outputs its audio — a second element
+      // would double-play it.
+      if (switchVideoRef.current?.srcObject === mediaStream) return;
+      let el = audioElementRef.current;
+      if (!el) {
+        el = document.createElement('audio');
+        el.autoplay = true;
+        el.style.display = 'none';
+        document.body.appendChild(el);
+        audioElementRef.current = el;
+      }
+      el.srcObject = mediaStream;
+      el.volume = volumeRef.current;
+      el.muted = mutedRef.current;
+      void el.play().catch(() => {});
+      const analyser = createAnalyser(mediaStream);
+      setAnalyserNode(analyser);
+      void ensureAudioContext();
+    },
+    [createAnalyser, ensureAudioContext],
+  );
+
+  const onSwitchCaptions = useCallback((segments: SwitchCaptionSegment[]) => {
+    for (const s of segments) {
+      const seg: TranscriptionSegment = {
+        id: s.id,
+        text: s.text,
+        final: s.final,
+        language: s.language || undefined,
+      };
+      setCaptionSegments((prev) => reduceSegments(prev, seg));
+    }
+  }, []);
+
   // -------------------------------------------------------------------------
   // Public API
   // -------------------------------------------------------------------------
@@ -124,11 +238,16 @@ export function useLiveKitViewer(): LiveKitViewerHandle {
     setConnected(false);
     setReconnecting(false);
     setE2eeEnabled(false);
+    setRoom(null);
     setError(null);
   }, [cleanupAudio]);
 
   const connect = useCallback(
-    async (join: JoinStreamResponse) => {
+    async (
+      join: JoinStreamResponse,
+      grant?: SwitchViewerGrant,
+      rejoin?: () => Promise<JoinStreamResponse>,
+    ) => {
       setError(null);
 
       try {
@@ -139,9 +258,12 @@ export function useLiveKitViewer(): LiveKitViewerHandle {
             new Worker(new URL('livekit-client/e2ee-worker', import.meta.url), {
               type: 'module',
             }),
+          rejoin,
         });
 
         viewer.on('track', onTrack);
+        viewer.on('switchTrack', onSwitchTrack);
+        viewer.on('switchCaptions', onSwitchCaptions);
         viewer.on('disconnected', () => {
           setConnected(false);
           setReconnecting(false);
@@ -155,8 +277,9 @@ export function useLiveKitViewer(): LiveKitViewerHandle {
 
         viewerRef.current = viewer;
 
-        await viewer.connect(join);
+        await viewer.connect(join, grant);
         if (join.e2ee?.enabled) setE2eeEnabled(true);
+        setRoom(viewer.room);
         setConnected(true);
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Failed to connect to stream';
@@ -164,20 +287,52 @@ export function useLiveKitViewer(): LiveKitViewerHandle {
         setE2eeEnabled(false);
       }
     },
-    [disconnect, onTrack],
+    [disconnect, onTrack, onSwitchTrack, onSwitchCaptions],
   );
 
-  const setVolume = useCallback((volume: number) => {
-    if (audioElementRef.current) {
-      audioElementRef.current.volume = Math.max(0, Math.min(1, volume));
-    }
-  }, []);
+  const setVolume = useCallback(
+    (volume: number) => {
+      volumeRef.current = Math.max(0, Math.min(1, volume));
+      if (audioElementRef.current) {
+        audioElementRef.current.volume = volumeRef.current;
+      }
+      if (switchVideoRef.current) {
+        switchVideoRef.current.volume = volumeRef.current;
+      }
+      // A control interaction is a user gesture: retry blocked playback.
+      void unlockPlayback();
+    },
+    [unlockPlayback],
+  );
 
-  const setMuted = useCallback((muted: boolean) => {
-    if (audioElementRef.current) {
-      audioElementRef.current.muted = muted;
-    }
-  }, []);
+  const setMuted = useCallback(
+    (muted: boolean) => {
+      mutedRef.current = muted;
+      if (audioElementRef.current) {
+        audioElementRef.current.muted = muted;
+      }
+      if (switchVideoRef.current) {
+        switchVideoRef.current.muted = muted;
+      }
+      // A control interaction is a user gesture: retry blocked playback.
+      void unlockPlayback();
+    },
+    [unlockPlayback],
+  );
+
+  // Any tap or keypress is a gesture: retry blocked playback and resume
+  // the visualiser's AudioContext. No-ops once everything is playing.
+  useEffect(() => {
+    const onGesture = () => {
+      void unlockPlayback();
+    };
+    window.addEventListener('pointerdown', onGesture);
+    window.addEventListener('keydown', onGesture);
+    return () => {
+      window.removeEventListener('pointerdown', onGesture);
+      window.removeEventListener('keydown', onGesture);
+    };
+  }, [unlockPlayback]);
 
   // Cleanup on unmount
   useEffect(() => {
@@ -202,8 +357,10 @@ export function useLiveKitViewer(): LiveKitViewerHandle {
     reconnecting,
     e2eeEnabled,
     analyserNode,
+    room,
     videoElement,
     isScreenShare,
+    captionSegments,
     error,
     connect,
     disconnect,

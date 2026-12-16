@@ -3,7 +3,11 @@ import { Link, useSearchParams } from 'react-router-dom';
 import type { BroadcastServersView } from '../../types';
 import { getBroadcastServers } from '../../api/AdminApiClient';
 import { PageHeader } from '../../components/PageHeader';
+import { DataTable } from '../../components/studio/DataTable';
+import { StatusPill } from '../../components/studio/StatusPill';
 import { DEMO_HIDDEN_REASON } from '../settings/model';
+import { LeasesCard } from './leases/LeasesCard';
+import { ProvidersTab } from './providers/ProvidersTab';
 import { SettingsPage } from '../settings/SettingsPage';
 import {
   SERVER_NAMES,
@@ -23,24 +27,28 @@ import {
 
 const POLL_MS = 5_000;
 
-type Tab = 'overview' | 'configuration';
+type Tab = 'overview' | 'configuration' | 'providers';
 const TABS: readonly { id: Tab; label: string }[] = [
   { id: 'overview', label: 'Overview' },
   { id: 'configuration', label: 'Configuration' },
+  { id: 'providers', label: 'Providers' },
 ];
 const COLUMNS = ['Broadcast', 'Host', 'Ingest on switch', 'Viewers (switch)', 'LiveKit participants', 'Recording', 'Warnings'];
 
 export function BroadcastServersPage() {
-  // In the URL, so a link can open the Configuration tab directly.
+  // In the URL, so a link can open the Configuration or Providers tab directly.
   const [params, setParams] = useSearchParams();
-  const tab: Tab = params.get('tab') === 'configuration' ? 'configuration' : 'overview';
+  const raw = params.get('tab');
+  const tab: Tab = raw === 'configuration' || raw === 'providers' ? raw : 'overview';
   const [view, setView] = useState<BroadcastServersView | null>(null);
   const [error, setError] = useState('');
-  // Configuration mounts on its first visit and then stays mounted (hidden when not shown),
+  // Configuration and Providers mount on their first visit and then stay mounted (hidden when not shown),
   // so unsaved edits survive a look at the Overview. Set during render, not in an effect,
   // so the first visit has no frame without the panel.
   const [configOpened, setConfigOpened] = useState(tab === 'configuration');
   if (tab === 'configuration' && !configOpened) setConfigOpened(true);
+  const [providersOpened, setProvidersOpened] = useState(tab === 'providers');
+  if (tab === 'providers' && !providersOpened) setProvidersOpened(true);
 
   const load = useCallback(async () => {
     try {
@@ -66,7 +74,9 @@ export function BroadcastServersPage() {
         description={
           tab === 'overview'
             ? 'The servers that carry broadcasts, their health and load. Collected every 10 s on the server; this page refreshes every 5 s.'
-            : 'Settings for the servers that carry broadcasts. The same settings are under Settings → Fleet.'
+            : tab === 'configuration'
+              ? 'Settings for the servers that carry broadcasts. The same settings are under Settings → Fleet.'
+              : 'GPU providers, their tokens and priority. Tokens are sealed in this browser to the fleet runner\'s key.'
         }
       />
       <div role="tablist" className="settings-tabs">
@@ -111,6 +121,11 @@ export function BroadcastServersPage() {
           <SettingsPage only={['fleet']} embedded />
         </div>
       )}
+      {providersOpened && (
+        <div role="tabpanel" id="broadcast-servers-panel-providers" aria-labelledby="broadcast-servers-tab-providers" hidden={tab !== 'providers'}>
+          <ProvidersTab />
+        </div>
+      )}
     </div>
   );
 }
@@ -130,7 +145,11 @@ function Body({ view }: { view: BroadcastServersView }) {
             <div className={dotClass(s.status)} />
             <div className="health-info">
               <h3>{SERVER_NAMES[s.kind]}</h3>
-              <span className="health-status">{s.status ? STATUS_LABEL[s.status] : '—'}</span>
+              {s.status ? (
+                <StatusPill status={s.status} label={STATUS_LABEL[s.status]} />
+              ) : (
+                <span className="health-status">—</span>
+              )}
               {s.consecutive_failures !== null && s.consecutive_failures > 0 && (
                 <span className="health-latency"> · {s.consecutive_failures} failed probe(s)</span>
               )}
@@ -160,6 +179,7 @@ function Body({ view }: { view: BroadcastServersView }) {
         </div>
       )}
       <BroadcastTable view={view} />
+      <LeasesCard demo={false} />
       <p className="page-desc">
         Switch and LiveKit URLs: Settings → Network (read-only, set on the host). Capacity estimate: the Configuration tab (also Settings → Fleet).
         Host CPU and network: Server Analytics.
@@ -184,44 +204,38 @@ function BroadcastTable({ view }: { view: BroadcastServersView }) {
     );
   }
   return (
-    <div className="table-container">
-      <table>
-        <thead>
-          <tr>
-            {COLUMNS.map((c) => (
-              <th key={c}>{c}</th>
-            ))}
+    <>
+      <DataTable
+        columns={COLUMNS}
+        emptyTitle="No live broadcasts"
+      >
+        {view.broadcasts.map((b) => (
+          <tr key={b.stream_id}>
+            <td>
+              <Link to="/streams">{b.title ?? b.stream_id}</Link>
+            </td>
+            <td className="mono">{b.host}</td>
+            <td>{yesNo(b.switch_source)}</td>
+            <td>{num(b.switch_viewers)}</td>
+            <td>{num(b.livekit_participants)}</td>
+            <td>{recordingText(b.recording)}</td>
+            <td>
+              {b.warnings.map((w) => {
+                // A code this build does not know (an older or newer mm-core during a deploy
+                // window) shows as itself, never as an empty badge.
+                const text: string = WARNING_TEXT[w] ?? w;
+                return (
+                  <span key={w} className="badge badge-warning" title={text} aria-label={text} style={{ marginRight: 4 }}>
+                    {WARNING_LABEL[w] ?? w}
+                  </span>
+                );
+              })}
+            </td>
           </tr>
-        </thead>
-        <tbody>
-          {view.broadcasts.map((b) => (
-            <tr key={b.stream_id}>
-              <td>
-                <Link to="/streams">{b.title ?? b.stream_id}</Link>
-              </td>
-              <td className="mono">{b.host}</td>
-              <td>{yesNo(b.switch_source)}</td>
-              <td>{num(b.switch_viewers)}</td>
-              <td>{num(b.livekit_participants)}</td>
-              <td>{recordingText(b.recording)}</td>
-              <td>
-                {b.warnings.map((w) => {
-                  // A code this build does not know (an older or newer mm-core during a deploy
-                  // window) shows as itself, never as an empty badge.
-                  const text: string = WARNING_TEXT[w] ?? w;
-                  return (
-                    <span key={w} className="badge badge-warning" title={text} aria-label={text} style={{ marginRight: 4 }}>
-                      {WARNING_LABEL[w] ?? w}
-                    </span>
-                  );
-                })}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+        ))}
+      </DataTable>
       {view.truncated && <p className="page-desc">Showing the newest 100 live broadcasts.</p>}
-    </div>
+    </>
   );
 }
 
@@ -245,21 +259,14 @@ function DemoBody({ view }: { view: BroadcastServersView }) {
         <h3>Capacity</h3>
         <p>{DEMO_HIDDEN_REASON}</p>
       </div>
-      <div className="table-container">
-        <table>
-          <thead>
-            <tr>
-              {COLUMNS.map((c) => (
-                <th key={c}>{c}</th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td colSpan={COLUMNS.length}>{DEMO_HIDDEN_REASON}</td>
-            </tr>
-          </tbody>
-        </table>
+      <DataTable columns={COLUMNS} emptyTitle={DEMO_HIDDEN_REASON}>
+        <tr>
+          <td colSpan={COLUMNS.length}>{DEMO_HIDDEN_REASON}</td>
+        </tr>
+      </DataTable>
+      <div className="card">
+        <h3>Leases</h3>
+        <p>{DEMO_HIDDEN_REASON}</p>
       </div>
     </>
   );

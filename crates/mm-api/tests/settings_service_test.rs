@@ -291,6 +291,7 @@ fn monetized() -> Config {
     c.monetization.postgres_url = "postgres://x".into();
     c.monetization.stripe_secret_key = "sk_test_x".into();
     c.monetization.webhook_signing_secret = "whsec_x".into();
+    c.monetization.connect_webhook_signing_secret = "whsec_connect_0123456789abcdef0123456789".into();
     c
 }
 

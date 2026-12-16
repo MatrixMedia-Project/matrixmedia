@@ -77,7 +77,10 @@ config:
     enabled: false
     donationsEnabled: false
     subscriptionsEnabled: false
-    platformFeePct: 0.10
+    platformFeePct: 0.0
+    # How a creator who connects Stripe is set up: direct (their own Standard account;
+    # the operator never holds the money) or destination (older mode). Read at connect time.
+    stripeConnectMode: direct
     postgres:
       # External PostgreSQL URL (if not using subchart)
       url: ""
@@ -101,6 +104,8 @@ secrets:
   stripeSecretKey: ""
   stripePublishableKey: ""
   stripeWebhookSecret: ""
+  # Connect endpoint secret (events from creators' own accounts); at least 32 characters
+  stripeConnectWebhookSecret: ""
   # PostgreSQL (monetization)
   postgresUrl: ""
 

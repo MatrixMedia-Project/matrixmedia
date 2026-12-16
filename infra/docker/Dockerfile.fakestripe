@@ -10,6 +10,12 @@
 #     -e MM_FAKESTRIPE_WEBHOOK_URL=http://mm-core:6167/_mm/webhooks/stripe \
 #     -e MM_FAKESTRIPE_WEBHOOK_SECRET=whsec_xxx \
 #     argiad/mm-fakestripe:0.1.0
+#
+# Optional (events about creators' own connected accounts): add
+#   -e MM_FAKESTRIPE_CONNECT_WEBHOOK_URL=http://mm-core:6167/_mm/webhooks/stripe/connect
+#   -e MM_FAKESTRIPE_CONNECT_WEBHOOK_SECRET=whsec_yyy
+# Unset, those events go to MM_FAKESTRIPE_WEBHOOK_URL under the platform secret
+# (still carrying `account`).
 
 # ---------------------------------------------------------------------------
 # Stage 1: Build
@@ -50,6 +56,10 @@ RUN apt-get update && \
 COPY --from=builder /usr/local/bin/mm-fakestripe /usr/local/bin/mm-fakestripe
 
 RUN adduser --system --no-create-home --group fakestripe
+
+# State dir owned by the runtime user. A fresh named volume copies this ownership;
+# without it the volume mounts root-owned and the fake refuses to start.
+RUN install -d -o fakestripe -g fakestripe -m 0750 /var/lib/mm-fakestripe
 
 USER fakestripe
 

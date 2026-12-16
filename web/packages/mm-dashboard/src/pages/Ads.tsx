@@ -1,29 +1,50 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import type {
   AdCreativeInfo,
+  AdWorkerStatus,
   CreateAdRequest,
   UpdateAdRequest,
   AdStatsResponse,
   AdAnalyticsResponse,
 } from '../types';
 import {
-  listAds,
+  listAdsWithWorker,
   createAd,
   updateAd,
   deleteAd,
   uploadAdFile,
+  retryAdConversion,
+  getAdUploadLimitMb,
   getAdStats,
   getAdAnalytics,
 } from '../api/AdminApiClient';
 import { isAdmin } from '../auth/AdminAuth';
+import { PageHeader } from '../components/PageHeader';
+import { DataTable } from '../components/studio/DataTable';
+import { KpiCard } from '../components/studio/KpiCard';
+import { StatusPill } from '../components/studio/StatusPill';
+import {
+  anyBusy,
+  durationText,
+  factLine,
+  isBusy,
+  isLegacyFile,
+  NO_WORKER_TEXT,
+  oversizeText,
+  progressText,
+  uploadedText,
+  uploadErrorText,
+  warningText,
+  workerMissing,
+} from './ads/conversion';
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-type StatusFilter = 'all' | 'ready' | 'paused' | 'processing';
+type StatusFilter = 'all' | 'draft' | 'processing' | 'ready' | 'failed' | 'paused';
 
-const STATUS_OPTIONS: StatusFilter[] = ['all', 'ready', 'paused', 'processing'];
+const STATUS_OPTIONS: StatusFilter[] = ['all', 'draft', 'processing', 'ready', 'failed', 'paused'];
 
 const PLACEMENT_OPTIONS = ['pre_roll', 'mid_roll', 'post_roll', 'any'] as const;
 
@@ -34,11 +55,6 @@ function formatTimestamp(iso: string): string {
 function truncateId(id: string, max = 12): string {
   if (id.length <= max) return id;
   return `${id.slice(0, max - 4)}...`;
-}
-
-function formatDuration(secs: number): string {
-  if (secs <= 0) return '--';
-  return `${secs}s`;
 }
 
 function formatFileSize(bytes: number): string {
@@ -54,20 +70,6 @@ function formatPct(value: number): string {
 
 function formatNumber(n: number): string {
   return n.toLocaleString();
-}
-
-function statusBadgeClass(status: string): string {
-  switch (status) {
-    case 'ready':
-      return 'badge badge-active';
-    case 'paused':
-    case 'processing':
-      return 'badge badge-ended';
-    case 'deleted':
-      return 'badge badge-ended';
-    default:
-      return 'badge';
-  }
 }
 
 function ownerLabel(ownerType: string, ownerId: string): string {
@@ -192,6 +194,87 @@ function StatsInline({ stats, onClose }: StatsInlineProps) {
   );
 }
 
+/** How often the list refreshes: fast while a conversion runs (backing off on failures), else slow. */
+const FAST_POLL_MS = 2_000;
+const SLOW_POLL_MS = 15_000;
+
+function ProgressBar({ pct, label }: { pct: number; label: string }) {
+  const clamped = Math.max(0, Math.min(100, pct));
+  return (
+    <div
+      role="progressbar"
+      aria-label={label}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={clamped}
+      style={{ height: 4, borderRadius: 2, marginTop: 2, overflow: 'hidden', background: 'var(--mm-color-surface-elevated)' }}
+    >
+      <div style={{ width: `${clamped}%`, height: '100%', background: 'var(--mm-color-primary)' }} />
+    </div>
+  );
+}
+
+const secondaryLine: React.CSSProperties = {
+  color: 'var(--mm-color-text-secondary)',
+  fontSize: '0.8em',
+};
+
+/**
+ * The Media column: the live preview with its measured facts, then what the newest conversion is
+ * doing or why it failed. The two are independent: an ad that is live keeps its preview while a
+ * re-upload converts (it plays the old media until the new one is published) or fails.
+ */
+function MediaCell({ ad }: { ad: AdCreativeInfo }) {
+  const job = ad.media?.job ?? null;
+  const busy = isBusy(job);
+  const failure = job?.error ?? null;
+  // The live media's warnings are the creative's own. The newest job's are that attempt's: while a
+  // newer upload converts or fails they describe the new upload, not what is playing.
+  const liveWarnings = ad.media?.media_warnings ?? [];
+  const newUploadWarnings = job && (busy || job.state === 'failed') ? job.warnings : [];
+  return (
+    <>
+      {ad.preview_url && (
+        <div>
+          <a
+            href={ad.preview_url}
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label={`View ${ad.title}`}
+            style={{ color: 'var(--mm-color-primary)' }}
+          >
+            View
+          </a>
+          {ad.media?.vp8 && <div style={secondaryLine}>{factLine(ad.media.vp8)}</div>}
+        </div>
+      )}
+      {liveWarnings.map((w, i) => (
+        <div key={`live-${i}-${w}`} style={secondaryLine}>{warningText(w)}</div>
+      ))}
+      {job && busy && (
+        <div>
+          <div style={{ color: 'var(--mm-color-text-secondary)' }}>{progressText(job)}</div>
+          <ProgressBar pct={job.progress_pct} label={`Conversion progress for ${ad.title}`} />
+        </div>
+      )}
+      {failure && (
+        <div>
+          <div>{failure.message}</div>
+          <div style={secondaryLine}>{failure.hint}</div>
+        </div>
+      )}
+      {newUploadWarnings.map((w, i) => (
+        <div key={`new-${i}-${w}`} style={secondaryLine}>New upload: {warningText(w)}</div>
+      ))}
+      {!ad.preview_url && !busy && !failure && (
+        <span style={{ color: 'var(--mm-color-text-secondary)' }}>
+          {isLegacyFile(ad) ? 'Legacy file (re-encoding pending)' : 'No file'}
+        </span>
+      )}
+    </>
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Main component
 // ---------------------------------------------------------------------------
@@ -200,8 +283,16 @@ export function Ads() {
   // Data
   const [ads, setAds] = useState<AdCreativeInfo[]>([]);
   const [analytics, setAnalytics] = useState<AdAnalyticsResponse | null>(null);
+  // The last analytics fetch failed: the cards are missing or out of date, and the list is fine.
+  const [analyticsFailed, setAnalyticsFailed] = useState(false);
+  // The conversion worker's status from the latest list; null until one arrives.
+  const [worker, setWorker] = useState<AdWorkerStatus | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
+  // Two kinds of error. A failed fetch or poll is `loadError`: the next good fetch clears it.
+  // A failed action (delete, retry, stats) is `actionError`: polling never clears it, only the
+  // next user action or the Dismiss button does.
+  const [loadError, setLoadError] = useState('');
+  const [actionError, setActionError] = useState('');
   const [message, setMessage] = useState('');
 
   // Filters
@@ -224,10 +315,10 @@ export function Ads() {
   // Create form
   const [createTitle, setCreateTitle] = useState('');
   const [createPlacement, setCreatePlacement] = useState<string>('pre_roll');
-  const [createMediaUrl, setCreateMediaUrl] = useState('');
   const [createClickUrl, setCreateClickUrl] = useState('');
   const [createCategories, setCreateCategories] = useState('');
   const [createFile, setCreateFile] = useState<File | null>(null);
+  const [createError, setCreateError] = useState('');
 
   // Edit form
   const [editTitle, setEditTitle] = useState('');
@@ -235,31 +326,88 @@ export function Ads() {
   const [editClickUrl, setEditClickUrl] = useState('');
   const [editCategories, setEditCategories] = useState('');
   const [editStatus, setEditStatus] = useState<string>('ready');
+  const [editError, setEditError] = useState('');
 
   // Upload
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
-  const [uploadResult, setUploadResult] = useState<{ cdn_url: string; duration_secs: number } | null>(null);
+  const [uploadPct, setUploadPct] = useState(0);
+  // Dialog errors are shown inside the dialog: a page-level one sits behind its overlay.
+  const [uploadError, setUploadError] = useState('');
 
   // Last created ad ID (for post-create UX)
   const [lastCreatedId, setLastCreatedId] = useState<string | null>(null);
+
+  // A failed action replaces the success message: an old "Uploaded" must not sit beside the error.
+  const reportActionError = useCallback((text: string) => {
+    setMessage('');
+    setActionError(text);
+  }, []);
 
   // -----------------------------------------------------------------------
   // Data fetching
   // -----------------------------------------------------------------------
 
-  const fetchData = useCallback(async () => {
+  // Every fetch takes a sequence number when it starts. An answer older than one already on
+  // screen is dropped, so a poll that began before a retry cannot overwrite the retry's fresh list.
+  const sequenceRef = useRef(0);
+  const appliedRef = useRef(0);
+  const inFlightRef = useRef(0);
+  const failuresRef = useRef(0);
+  const analyticsAtRef = useRef(0);
+  const analyticsInFlightRef = useRef(false);
+
+  // The analytics cards are secondary and change slowly. They are fetched on their own: a failing
+  // analytics endpoint must not fail the list or start its back-off, so it only marks the cards as
+  // unavailable (the last good ones stay). The time of the attempt, not of a success, paces the
+  // next one, so a failing endpoint is tried every slow tick and not every fast one.
+  const fetchAnalytics = useCallback(async () => {
+    if (analyticsInFlightRef.current) return;
+    analyticsInFlightRef.current = true;
+    analyticsAtRef.current = Date.now();
     try {
-      const [adList, analyticsData] = await Promise.all([listAds(), getAdAnalytics()]);
-      setAds(adList);
-      setAnalytics(analyticsData);
-      setError('');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to fetch ads');
+      setAnalytics(await getAdAnalytics());
+      setAnalyticsFailed(false);
+    } catch {
+      setAnalyticsFailed(true);
     } finally {
-      setLoading(false);
+      analyticsInFlightRef.current = false;
     }
   }, []);
+
+  // Only a slow tick or an explicit refresh asks for the analytics cards as well.
+  const fetchData = useCallback(async (withAnalytics = true) => {
+    const seq = ++sequenceRef.current;
+    inFlightRef.current += 1;
+    if (withAnalytics) void fetchAnalytics();
+    try {
+      const listed = await listAdsWithWorker();
+      if (seq < appliedRef.current) return;
+      appliedRef.current = seq;
+      failuresRef.current = 0;
+      setAds(listed.ads);
+      setWorker(listed.worker);
+      setLoadError('');
+    } catch (err) {
+      if (seq < appliedRef.current) return;
+      failuresRef.current += 1;
+      setLoadError(err instanceof Error ? err.message : 'Failed to fetch ads');
+    } finally {
+      inFlightRef.current -= 1;
+      setLoading(false);
+    }
+  }, [fetchAnalytics]);
+
+  // Which dialog is open, for outcomes that arrive after the user has moved on: an error goes
+  // inside its dialog while that dialog is still open, and to the page otherwise.
+  const openDialogsRef = useRef<{ create: boolean; editId: string | null; uploadId: string | null }>({
+    create: false,
+    editId: null,
+    uploadId: null,
+  });
+  useEffect(() => {
+    openDialogsRef.current = { create: showCreate, editId: editingAd?.id ?? null, uploadId: uploadTarget?.id ?? null };
+  }, [showCreate, editingAd, uploadTarget]);
 
   // Pause auto-refresh when the tab is hidden
   const visibleRef = useRef(true);
@@ -274,11 +422,30 @@ export function Ads() {
   useEffect(() => {
     setLoading(true);
     void fetchData();
-    const interval = setInterval(() => {
-      if (visibleRef.current) void fetchData();
-    }, 15_000);
-    return () => clearInterval(interval);
   }, [fetchData]);
+
+  // Poll faster while a conversion is running or queued, backing off 2, 4, 8, 15 s while the
+  // fetches keep failing and starting again at 2 s after a good one; 15 s when nothing is
+  // converting. Depend on the boolean, not on `ads`: a new list arrives on every poll, and
+  // re-running the effect on it would refetch at once. A tick never starts while another fetch
+  // is in flight, and the next one is scheduled only after this one has finished.
+  const converting = anyBusy(ads);
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stopped = false;
+    const delay = () => (converting ? Math.min(FAST_POLL_MS * 2 ** failuresRef.current, SLOW_POLL_MS) : SLOW_POLL_MS);
+    const tick = async () => {
+      if (visibleRef.current && inFlightRef.current === 0) {
+        await fetchData(Date.now() - analyticsAtRef.current >= SLOW_POLL_MS - 500);
+      }
+      if (!stopped) timer = setTimeout(tick, delay());
+    };
+    timer = setTimeout(tick, delay());
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [fetchData, converting]);
 
   // -----------------------------------------------------------------------
   // Filtered list
@@ -300,19 +467,20 @@ export function Ads() {
         setAdStats(null);
         return;
       }
+      setActionError('');
       setStatsAdId(adId);
       setStatsLoading(true);
       try {
         const s = await getAdStats(adId);
         setAdStats(s);
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Failed to fetch ad stats');
+        reportActionError(err instanceof Error ? err.message : 'Failed to fetch ad stats');
         setStatsAdId(null);
       } finally {
         setStatsLoading(false);
       }
     },
-    [statsAdId],
+    [statsAdId, reportActionError],
   );
 
   // -----------------------------------------------------------------------
@@ -322,10 +490,10 @@ export function Ads() {
   const resetCreateForm = useCallback(() => {
     setCreateTitle('');
     setCreatePlacement('pre_roll');
-    setCreateMediaUrl('');
     setCreateClickUrl('');
     setCreateCategories('');
     setCreateFile(null);
+    setCreateError('');
     setLastCreatedId(null);
   }, []);
 
@@ -337,12 +505,22 @@ export function Ads() {
   const handleCreate = useCallback(async () => {
     if (!createTitle.trim()) return;
     setBusy(true);
+    setUploadPct(0);
+    setCreateError('');
+    setActionError('');
     try {
+      // Refuse an over-size file before creating anything: a refused upload would leave a draft.
+      if (createFile) {
+        const tooBig = oversizeText(createFile, await getAdUploadLimitMb());
+        if (tooBig) {
+          setCreateError(tooBig);
+          return;
+        }
+      }
       const req: CreateAdRequest = {
         title: createTitle.trim(),
         placement: createPlacement,
       };
-      if (createMediaUrl.trim()) req.cdn_url = createMediaUrl.trim();
       if (createClickUrl.trim()) req.click_through_url = createClickUrl.trim();
       if (createCategories.trim()) {
         req.categories = createCategories
@@ -353,12 +531,17 @@ export function Ads() {
       const result = await createAd(req);
       // If a file was selected, upload it immediately after creation
       if (createFile) {
-        setMessage(`Ad created. Uploading video file...`);
+        setMessage('Ad created. Uploading video file…');
         try {
-          const uploadResult = await uploadAdFile(result.id, createFile);
-          setMessage(`Ad created with video (${uploadResult.duration_secs}s). ID: ${truncateId(result.id)}`);
+          const accepted = await uploadAdFile(result.id, createFile, (f) => {
+            setUploadPct(Math.round(f * 100));
+            setMessage(`Ad created. Uploading video file… ${Math.round(f * 100)}%`);
+          });
+          setMessage(uploadedText(accepted));
         } catch (uploadErr) {
-          setMessage(`Ad created but upload failed: ${uploadErr instanceof Error ? uploadErr.message : 'unknown error'}. You can upload later.`);
+          // Server sentences end with a full stop already; do not double it.
+          const why = uploadErrorText(uploadErr).replace(/\.+$/, '');
+          setMessage(`Ad created as a draft, but the upload failed: ${why}. You can upload again from the list.`);
         }
         // Auto-close dialog after file upload completes
         setShowCreate(false);
@@ -368,11 +551,13 @@ export function Ads() {
       }
       await fetchData();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to create ad');
+      const text = err instanceof Error ? err.message : 'Failed to create ad';
+      if (openDialogsRef.current.create) setCreateError(text);
+      else reportActionError(text);
     } finally {
       setBusy(false);
     }
-  }, [createTitle, createPlacement, createMediaUrl, createClickUrl, createCategories, createFile, fetchData]);
+  }, [createTitle, createPlacement, createClickUrl, createCategories, createFile, fetchData, reportActionError]);
 
   const handleCloseCreate = useCallback(() => {
     setShowCreate(false);
@@ -403,11 +588,14 @@ export function Ads() {
     setEditClickUrl(ad.click_through_url ?? '');
     setEditCategories(ad.categories.join(', '));
     setEditStatus(ad.status);
+    setEditError('');
   }, []);
 
   const handleEdit = useCallback(async () => {
     if (!editingAd) return;
     setBusy(true);
+    setEditError('');
+    setActionError('');
     try {
       const updates: UpdateAdRequest = {};
       if (editTitle.trim() !== editingAd.title) updates.title = editTitle.trim();
@@ -424,16 +612,26 @@ export function Ads() {
       if (JSON.stringify(newCats) !== JSON.stringify(editingAd.categories)) {
         updates.categories = newCats;
       }
-      await updateAd(editingAd.id, updates);
+      const res = await updateAd(editingAd.id, updates);
       setEditingAd(null);
-      setMessage(`Ad updated: ${truncateId(editingAd.id)}`);
+      // Lifting a pause from an ad with no converted media is a success that does not make it
+      // ready: say where it landed rather than assume the status that was asked for.
+      if (updates.status === 'ready' && res.status && res.status !== 'ready') {
+        setMessage(`Ad ${truncateId(editingAd.id)} is no longer paused, but it is ${res.status}: it has no converted media to play yet.`);
+      } else {
+        setMessage(`Ad updated: ${truncateId(editingAd.id)}`);
+      }
       await fetchData();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to update ad');
+      // Inside the dialog, which is still open: the 400s (slot cap, bad placement) and the 409
+      // "This ad was deleted." are what the admin has to read before trying again.
+      const text = err instanceof Error ? err.message : 'Failed to update ad';
+      if (openDialogsRef.current.editId === editingAd.id) setEditError(text);
+      else reportActionError(text);
     } finally {
       setBusy(false);
     }
-  }, [editingAd, editTitle, editPlacement, editClickUrl, editCategories, editStatus, fetchData]);
+  }, [editingAd, editTitle, editPlacement, editClickUrl, editCategories, editStatus, fetchData, reportActionError]);
 
   // -----------------------------------------------------------------------
   // Upload
@@ -442,29 +640,73 @@ export function Ads() {
   const handleOpenUpload = useCallback((ad: AdCreativeInfo) => {
     setUploadTarget(ad);
     setUploadFile(null);
-    setUploadResult(null);
+    setUploadPct(0);
+    setUploadError('');
   }, []);
 
   const handleUpload = useCallback(async () => {
     if (!uploadTarget || !uploadFile) return;
+    const targetId = uploadTarget.id;
+    // The dialog can be closed or pointed at another ad while the file goes up (the overlay does
+    // not close it, but keyboard focus is not trapped). The outcome is then reported on the page.
+    const stillOpen = () => openDialogsRef.current.uploadId === targetId;
     setUploading(true);
+    setUploadPct(0);
+    setUploadError('');
+    setActionError('');
     try {
-      const result = await uploadAdFile(uploadTarget.id, uploadFile);
-      setUploadResult({ cdn_url: result.cdn_url, duration_secs: result.duration_secs });
-      setMessage(`File uploaded for ad ${truncateId(uploadTarget.id)}`);
+      const tooBig = oversizeText(uploadFile, await getAdUploadLimitMb());
+      if (tooBig) {
+        setUploadError(tooBig);
+        return;
+      }
+      // Deliberately not aborted when the user navigates away: the upload keeps going, and its
+      // outcome is reported only while this page is mounted.
+      const accepted = await uploadAdFile(targetId, uploadFile, (f) => {
+        if (stillOpen()) setUploadPct(Math.round(f * 100));
+      });
+      if (stillOpen()) {
+        setUploadTarget(null);
+        setUploadFile(null);
+      }
+      setMessage(uploadedText(accepted));
       await fetchData();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to upload file');
+      const text = uploadErrorText(err);
+      if (stillOpen()) setUploadError(text);
+      else reportActionError(`Upload for ad ${truncateId(targetId)} failed: ${text}`);
     } finally {
       setUploading(false);
     }
-  }, [uploadTarget, uploadFile, fetchData]);
+  }, [uploadTarget, uploadFile, fetchData, reportActionError]);
 
   const handleCloseUpload = useCallback(() => {
     setUploadTarget(null);
     setUploadFile(null);
-    setUploadResult(null);
+    setUploadPct(0);
+    setUploadError('');
   }, []);
+
+  // -----------------------------------------------------------------------
+  // Retry a failed conversion
+  // -----------------------------------------------------------------------
+
+  const handleRetry = useCallback(
+    async (adId: string) => {
+      setBusy(true);
+      setActionError('');
+      try {
+        await retryAdConversion(adId);
+        setMessage('Retrying the conversion.');
+        await fetchData();
+      } catch (err) {
+        reportActionError(err instanceof Error ? err.message : 'Retry failed');
+      } finally {
+        setBusy(false);
+      }
+    },
+    [fetchData, reportActionError],
+  );
 
   // -----------------------------------------------------------------------
   // Delete
@@ -473,6 +715,7 @@ export function Ads() {
   const handleDelete = useCallback(async () => {
     if (!deleteTarget) return;
     setBusy(true);
+    setActionError('');
     try {
       await deleteAd(deleteTarget.id);
       setDeleteTarget(null);
@@ -484,11 +727,13 @@ export function Ads() {
       }
       await fetchData();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to delete ad');
+      // Close the confirmation so the error, which stays until dismissed, is not behind it.
+      setDeleteTarget(null);
+      reportActionError(err instanceof Error ? err.message : 'Failed to delete ad');
     } finally {
       setBusy(false);
     }
-  }, [deleteTarget, statsAdId, fetchData]);
+  }, [deleteTarget, statsAdId, fetchData, reportActionError]);
 
   // -----------------------------------------------------------------------
   // Table rows
@@ -508,23 +753,12 @@ export function Ads() {
             </span>
           </td>
           <td>{placementLabel(ad.placement)}</td>
-          <td>{formatDuration(ad.duration_secs)}</td>
+          <td>{durationText(ad.media?.vp8)}</td>
           <td>
-            <span className={statusBadgeClass(ad.status)}>{ad.status}</span>
+            <StatusPill status={ad.status} />
           </td>
           <td>
-            {ad.cdn_url ? (
-              <a
-                href={ad.cdn_url}
-                target="_blank"
-                rel="noopener noreferrer"
-                style={{ color: 'var(--mm-color-primary)' }}
-              >
-                View
-              </a>
-            ) : (
-              <span style={{ color: 'var(--mm-color-text-secondary)' }}>No file</span>
-            )}
+            <MediaCell ad={ad} />
           </td>
           <td>
             <span style={{ fontSize: '0.8125rem' }} title={formatFileSize(ad.file_size_bytes)}>
@@ -554,6 +788,15 @@ export function Ads() {
               >
                 Upload
               </button>
+              {ad.media?.job?.error?.retryable && (
+                <button
+                  className="btn btn-sm btn-ghost"
+                  onClick={() => void handleRetry(ad.id)}
+                  disabled={!isAdmin() || busy}
+                >
+                  Retry
+                </button>
+              )}
               <button
                 className="btn btn-sm btn-danger"
                 onClick={() => setDeleteTarget(ad)}
@@ -580,7 +823,7 @@ export function Ads() {
       }
     }
     return rows;
-  }, [filteredAds, statsAdId, adStats, statsLoading, handleToggleStats, handleOpenEdit, handleOpenUpload]);
+  }, [filteredAds, statsAdId, adStats, statsLoading, busy, handleToggleStats, handleOpenEdit, handleOpenUpload, handleRetry]);
 
   // -----------------------------------------------------------------------
   // Skeleton rows for loading state
@@ -615,51 +858,33 @@ export function Ads() {
   return (
     <div>
       {/* Page header */}
-      <div className="page-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: 'var(--mm-space-md)' }}>
-        <div>
-          <h1>Ads</h1>
-          <p>Platform ad creatives — upload, schedule, and track impressions. Auto-refreshes every 15 s.</p>
-        </div>
-        <button className="btn btn-primary" onClick={handleOpenCreate} disabled={!isAdmin()}>
-          Create Ad
-        </button>
-      </div>
+      <PageHeader
+        title="Ads"
+        description="Platform ad creatives — upload, schedule, and track impressions. Auto-refreshes every 15 s, every 2 s while a conversion runs."
+        actions={
+          <button className="btn btn-primary" onClick={handleOpenCreate} disabled={!isAdmin()}>
+            Create Ad
+          </button>
+        }
+      />
+
+      {/* Conversions wait for a worker; say so when none is running */}
+      {converting && workerMissing(worker) && (
+        <div className="banner banner-warning" role="status">{NO_WORKER_TEXT}</div>
+      )}
 
       {/* Analytics summary cards */}
+      {analyticsFailed && (
+        <p style={{ fontSize: 12, opacity: 0.8 }} role="status">
+          Summary totals are unavailable right now.{analytics ? ' The figures shown may be out of date.' : ''}
+        </p>
+      )}
       {analytics && (
-        <div className="card-grid">
-          <div className="card" style={{ textAlign: 'center', padding: 'var(--mm-space-md)' }}>
-            <div style={{ fontSize: '2rem', fontWeight: 700 }}>
-              {formatNumber(analytics.total_ads)}
-            </div>
-            <div style={{ color: 'var(--mm-color-text-secondary)', fontSize: '0.875rem' }}>
-              Total Ads
-            </div>
-          </div>
-          <div className="card" style={{ textAlign: 'center', padding: 'var(--mm-space-md)' }}>
-            <div style={{ fontSize: '2rem', fontWeight: 700 }}>
-              {formatNumber(analytics.total_impressions)}
-            </div>
-            <div style={{ color: 'var(--mm-color-text-secondary)', fontSize: '0.875rem' }}>
-              Impressions
-            </div>
-          </div>
-          <div className="card" style={{ textAlign: 'center', padding: 'var(--mm-space-md)' }}>
-            <div style={{ fontSize: '2rem', fontWeight: 700 }}>
-              {formatPct(analytics.completion_rate)}
-            </div>
-            <div style={{ color: 'var(--mm-color-text-secondary)', fontSize: '0.875rem' }}>
-              Completion Rate
-            </div>
-          </div>
-          <div className="card" style={{ textAlign: 'center', padding: 'var(--mm-space-md)' }}>
-            <div style={{ fontSize: '2rem', fontWeight: 700 }}>
-              {formatPct(analytics.ctr)}
-            </div>
-            <div style={{ color: 'var(--mm-color-text-secondary)', fontSize: '0.875rem' }}>
-              CTR
-            </div>
-          </div>
+        <div className="mm-kpi-row">
+          <KpiCard value={formatNumber(analytics.total_ads)} label="Total Ads" accent />
+          <KpiCard value={formatNumber(analytics.total_impressions)} label="Impressions" />
+          <KpiCard value={formatPct(analytics.completion_rate)} label="Completion Rate" />
+          <KpiCard value={formatPct(analytics.ctr)} label="CTR" />
         </div>
       )}
 
@@ -687,13 +912,35 @@ export function Ads() {
         ))}
       </div>
 
-      {/* Error */}
-      {error && (
+      {/* Fetch / poll failure: the next good fetch clears it */}
+      {loadError && (
         <div
           className="card"
+          role="alert"
           style={{ marginBottom: 'var(--mm-space-lg)', color: 'var(--mm-color-error)' }}
         >
-          {error}
+          {loadError}
+        </div>
+      )}
+
+      {/* Failed action: stays until the next action or Dismiss */}
+      {actionError && (
+        <div
+          className="card"
+          role="alert"
+          style={{
+            marginBottom: 'var(--mm-space-lg)',
+            color: 'var(--mm-color-error)',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: 'var(--mm-space-md)',
+          }}
+        >
+          <span>{actionError}</span>
+          <button className="btn btn-sm btn-ghost" onClick={() => setActionError('')}>
+            Dismiss
+          </button>
         </div>
       )}
 
@@ -705,7 +952,7 @@ export function Ads() {
       )}
 
       {/* Ad listing table */}
-      {loading && !error && ads.length === 0 ? (
+      {loading && !loadError && ads.length === 0 ? (
         <div className="table-container">
           <table>
             <thead>
@@ -724,28 +971,17 @@ export function Ads() {
           </p>
         </div>
       ) : (
-        <div className="table-container">
-          <table>
-            <thead>
-              <tr>
-                <th>Title</th>
-                <th>Owner</th>
-                <th>Placement</th>
-                <th>Duration</th>
-                <th>Status</th>
-                <th>Media</th>
-                <th>Created</th>
-                <th>Actions</th>
-              </tr>
-            </thead>
-            <tbody>{tableContent}</tbody>
-          </table>
-        </div>
+        <DataTable
+          columns={['Title', 'Owner', 'Placement', 'Duration', 'Status', 'Media', 'Created', 'Actions']}
+          emptyTitle={ads.length === 0 ? 'No ads created yet' : 'No ads match the selected filter'}
+        >
+          {tableContent}
+        </DataTable>
       )}
 
       {/* ---- Create Ad Dialog ---- */}
       {showCreate && (
-        <div className="dialog-overlay" onClick={handleCloseCreate}>
+        <div className="dialog-overlay" onClick={busy ? undefined : handleCloseCreate}>
           <div className="dialog" style={{ maxWidth: 500 }} onClick={(e) => e.stopPropagation()}>
             <h2>{lastCreatedId ? 'Ad Created' : 'Create Ad'}</h2>
 
@@ -798,21 +1034,18 @@ export function Ads() {
                     type="file"
                     accept="video/*"
                     style={{ ...inputStyle, padding: '8px' }}
-                    onChange={(e) => setCreateFile(e.target.files?.[0] ?? null)}
+                    onChange={(e) => {
+                      setCreateFile(e.target.files?.[0] ?? null);
+                      setCreateError('');
+                    }}
                   />
                   <div style={{ fontSize: 11, color: 'var(--mm-color-text-secondary)', marginTop: 4 }}>
-                    MP4 or WebM. Server transcodes to WebM and auto-detects duration.
+                    MP4, MOV, MKV or WebM. The server converts it to the ad format and measures the duration.
                   </div>
-                </div>
-
-                <div style={formGroupStyle}>
-                  <label style={labelStyle}>Or paste a media URL</label>
-                  <input
-                    style={inputStyle}
-                    value={createMediaUrl}
-                    onChange={(e) => setCreateMediaUrl(e.target.value)}
-                    placeholder="https://cdn.example.com/ad.mp4"
-                  />
+                  {createError && (
+                    <div role="alert" style={{ color: 'var(--mm-color-error)', marginTop: 4 }}>{createError}</div>
+                  )}
+                  {busy && uploadPct > 0 && <ProgressBar pct={uploadPct} label="Upload progress" />}
                 </div>
 
                 <div style={formGroupStyle}>
@@ -844,7 +1077,7 @@ export function Ads() {
                     onClick={handleCreate}
                     disabled={busy || !createTitle.trim()}
                   >
-                    {busy ? 'Creating...' : 'Create'}
+                    {busy ? (uploadPct > 0 ? `Uploading… ${uploadPct}%` : 'Creating...') : 'Create'}
                   </button>
                 </div>
               </>
@@ -855,7 +1088,7 @@ export function Ads() {
 
       {/* ---- Edit Ad Dialog ---- */}
       {editingAd && (
-        <div className="dialog-overlay" onClick={() => setEditingAd(null)}>
+        <div className="dialog-overlay" onClick={busy ? undefined : () => setEditingAd(null)}>
           <div className="dialog" style={{ maxWidth: 500 }} onClick={(e) => e.stopPropagation()}>
             <h2>Edit Ad</h2>
             <p style={{ marginBottom: 'var(--mm-space-sm)' }}>
@@ -889,14 +1122,23 @@ export function Ads() {
 
             <div style={formGroupStyle}>
               <label style={labelStyle}>Status</label>
-              <select
-                style={selectStyle}
-                value={editStatus}
-                onChange={(e) => setEditStatus(e.target.value)}
-              >
-                <option value="ready">Ready</option>
-                <option value="paused">Paused</option>
-              </select>
+              {editingAd.status === 'ready' || editingAd.status === 'paused' ? (
+                <select
+                  style={selectStyle}
+                  value={editStatus}
+                  onChange={(e) => setEditStatus(e.target.value)}
+                >
+                  <option value="ready">Ready</option>
+                  <option value="paused">Paused</option>
+                </select>
+              ) : (
+                <div>
+                  <StatusPill status={editingAd.status} />
+                  <div style={{ fontSize: 11, color: 'var(--mm-color-text-secondary)', marginTop: 4 }}>
+                    Set by conversion. An ad becomes ready once a file has been converted.
+                  </div>
+                </div>
+              )}
             </div>
 
             <div style={formGroupStyle}>
@@ -919,6 +1161,11 @@ export function Ads() {
               />
             </div>
 
+            {editError && (
+              <div role="alert" style={{ color: 'var(--mm-color-error)', marginBottom: 'var(--mm-space-md)' }}>
+                {editError}
+              </div>
+            )}
             <div className="dialog-actions">
               <button className="btn btn-ghost" onClick={() => setEditingAd(null)} disabled={busy}>
                 Cancel
@@ -937,77 +1184,55 @@ export function Ads() {
 
       {/* ---- Upload Dialog ---- */}
       {uploadTarget && (
-        <div className="dialog-overlay" onClick={handleCloseUpload}>
+        <div className="dialog-overlay" onClick={uploading ? undefined : handleCloseUpload}>
           <div className="dialog" style={{ maxWidth: 480 }} onClick={(e) => e.stopPropagation()}>
             <h2>Upload Media</h2>
             <p>
               Upload a video file for ad{' '}
               <span className="mono">{truncateId(uploadTarget.id)}</span>.
-              The server will detect the duration automatically.
+              The server converts it to the ad format and measures the duration.
             </p>
 
-            {uploadResult ? (
-              <>
-                <div
-                  className="card"
-                  style={{
-                    marginBottom: 'var(--mm-space-md)',
-                    padding: 'var(--mm-space-md)',
-                  }}
-                >
-                  <div style={{ marginBottom: 4 }}>
-                    <strong>CDN URL:</strong>{' '}
-                    <a
-                      href={uploadResult.cdn_url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      style={{ color: 'var(--mm-color-primary)', wordBreak: 'break-all' }}
-                    >
-                      {uploadResult.cdn_url}
-                    </a>
-                  </div>
-                  <div>
-                    <strong>Duration:</strong> {formatDuration(uploadResult.duration_secs)}
-                  </div>
-                </div>
-                <div className="dialog-actions">
-                  <button className="btn btn-primary" onClick={handleCloseUpload}>
-                    Done
-                  </button>
-                </div>
-              </>
-            ) : (
-              <>
-                <div style={formGroupStyle}>
-                  <label style={labelStyle}>Video file</label>
-                  <input
-                    type="file"
-                    accept="video/*"
-                    style={{ ...inputStyle, padding: '8px' }}
-                    onChange={(e) => setUploadFile(e.target.files?.[0] ?? null)}
-                  />
-                </div>
-                <div className="dialog-actions">
-                  <button className="btn btn-ghost" onClick={handleCloseUpload} disabled={uploading}>
-                    Cancel
-                  </button>
-                  <button
-                    className="btn btn-primary"
-                    onClick={handleUpload}
-                    disabled={uploading || !uploadFile}
-                  >
-                    {uploading ? 'Uploading...' : 'Upload'}
-                  </button>
-                </div>
-              </>
+            <div style={formGroupStyle}>
+              <label style={labelStyle}>Video file</label>
+              <input
+                type="file"
+                accept="video/*"
+                style={{ ...inputStyle, padding: '8px' }}
+                onChange={(e) => {
+                  setUploadFile(e.target.files?.[0] ?? null);
+                  setUploadError('');
+                }}
+              />
+              <div style={{ fontSize: 11, color: 'var(--mm-color-text-secondary)', marginTop: 4 }}>
+                MP4, MOV, MKV or WebM.
+              </div>
+            </div>
+            {uploading && <ProgressBar pct={uploadPct} label="Upload progress" />}
+            {uploadError && (
+              <div role="alert" style={{ color: 'var(--mm-color-error)', marginBottom: 'var(--mm-space-md)' }}>
+                {uploadError}
+              </div>
             )}
+            <div className="dialog-actions">
+              <button className="btn btn-ghost" onClick={handleCloseUpload} disabled={uploading}>
+                Cancel
+              </button>
+              <button
+                className="btn btn-primary"
+                onClick={handleUpload}
+                disabled={uploading || !uploadFile}
+              >
+                {uploading ? `Uploading… ${uploadPct}%` : 'Upload'}
+              </button>
+            </div>
           </div>
         </div>
       )}
 
       {/* ---- Delete Confirmation Dialog ---- */}
       {deleteTarget && (
-        <div className="dialog-overlay" onClick={() => setDeleteTarget(null)}>
+        <div className="dialog-overlay" onClick={busy ? undefined : () => setDeleteTarget(null)}>
           <div className="dialog" onClick={(e) => e.stopPropagation()}>
             <h2>Delete Ad?</h2>
             <p>

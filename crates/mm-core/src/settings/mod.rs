@@ -163,6 +163,22 @@ pub const EXCLUDED: &[Excluded] = entries::EXCLUDED;
 
 pub const ENV_ONLY: &[EnvOnly] = &[
     EnvOnly { var: "MM_ALLOW_MOCK", reason: "release-build safety override for mock payment keys; must never be switchable from the dashboard" },
+    EnvOnly { var: "MM_BUILD_COMMIT", reason: "build metadata baked into the image by the Dockerfile (git commit, reported by /health); not configuration" },
+    EnvOnly { var: "MM_DNS_CF_TOKEN_FILE", reason: "read by the separate mm-dns service's own Config::from_env (Cloudflare token file); never a dashboard setting — mm-dns must not depend on mm-core's settings store for its own credentials and paths" },
+    EnvOnly { var: "MM_DNS_CF_ZONE_ID", reason: "read by the separate mm-dns service's own Config::from_env (Cloudflare zone id); never a dashboard setting — mm-dns must not depend on mm-core's settings store for its own credentials and paths" },
+    EnvOnly { var: "MM_DNS_CLAIM_SECRET_FILE", reason: "read by the separate mm-dns service's own Config::from_env (claim secret file); never a dashboard setting — mm-dns must not depend on mm-core's settings store for its own credentials and paths" },
+    EnvOnly { var: "MM_DNS_DB_PATH", reason: "read by the separate mm-dns service's own Config::from_env (its sqlite path); never a dashboard setting — mm-dns must not depend on mm-core's settings store for its own credentials and paths" },
+    EnvOnly { var: "MM_FLEET_RUNNER_DATABASE_URL", reason: "read by the separate mm-fleet-runner process at start (its own database role, key file, metrics bind and tfvars path); never a dashboard setting — the runner must not depend on mm-core's settings store for its own credentials" },
+    EnvOnly { var: "MM_CAPTION_DATABASE_URL", reason: "read by the separate mm-caption-worker process at start (database role for claiming caption jobs); never a dashboard setting — the worker must not depend on mm-core's settings store for its own credentials" },
+    EnvOnly { var: "MM_CAPTION_WHISPER_BIN", reason: "read by the separate mm-caption-worker process at start (own STT binary path); never a dashboard setting — the worker must not depend on mm-core's settings store for its own paths" },
+    EnvOnly { var: "MM_CAPTION_MODEL", reason: "read by the separate mm-caption-worker process at start (own whisper model path); never a dashboard setting — the worker must not depend on mm-core's settings store for its own paths" },
+    EnvOnly { var: "MM_CAPTION_FFMPEG", reason: "read by the separate mm-caption-worker process at start (own ffmpeg path); never a dashboard setting — the worker must not depend on mm-core's settings store for its own paths" },
+    EnvOnly { var: "MM_CAPTION_POLL_SECS", reason: "read by the separate mm-caption-worker process at start (own poll interval); never a dashboard setting — the worker must not depend on mm-core's settings store for its own tuning" },
+    EnvOnly { var: "MM_CAPTION_STT_TIMEOUT_SECS", reason: "read by the separate mm-caption-worker process at start (own per-job timeout); never a dashboard setting — the worker must not depend on mm-core's settings store for its own tuning" },
+    EnvOnly { var: "MM_FLEET_RUNNER_KEY_FILE", reason: "read by the separate mm-fleet-runner process at start (its own database role, key file, metrics bind and tfvars path); never a dashboard setting — the runner must not depend on mm-core's settings store for its own credentials" },
+    EnvOnly { var: "MM_FLEET_RUNNER_LISTEN", reason: "read by the separate mm-fleet-runner process at start (its own database role, key file, metrics bind and tfvars path); never a dashboard setting — the runner must not depend on mm-core's settings store for its own credentials" },
+    EnvOnly { var: "MM_FLEET_TFVARS_PATH", reason: "read by the separate mm-fleet-runner process at start (its own database role, key file, metrics bind and tfvars path); never a dashboard setting — the runner must not depend on mm-core's settings store for its own credentials" },
+    EnvOnly { var: "MM_SWITCH_AUTH_SECRET", reason: "read by the separate mm-fleet-runner process when renting a fan-out node (baked into its cloud-init); never a dashboard setting — a switch credential must not live in the settings store" },
     EnvOnly { var: "MM_JWT_TTL_SECS", reason: "read inside mm-core::auth token issuance, which has no config access (phase 2)" },
     EnvOnly { var: "MM_PG_MAX_CONNS", reason: "database pool size; needed before the database can be read" },
     EnvOnly { var: "MM_SETTINGS_ENCRYPTION_KEY", reason: "bootstrap of the settings system itself" },
@@ -251,6 +267,25 @@ fn validate_kind(kind: ValueKind, v: &Value, allow_userinfo: bool) -> Result<(),
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn terms_urls_are_live_optional_http_urls() {
+        for (key, env) in [
+            ("monetization.creator_terms_url", "MM_CREATOR_TERMS_URL"),
+            ("monetization.subscriber_terms_url", "MM_SUBSCRIBER_TERMS_URL"),
+        ] {
+            let def = find(key).unwrap_or_else(|| panic!("{key} is not registered"));
+            assert_eq!(def.kind, ValueKind::OptUrl, "{key}");
+            assert_eq!(def.class, ApplyClass::Live, "{key}");
+            assert_eq!(def.group, Group::Monetization, "{key}");
+            assert!(!def.secret, "{key}");
+            assert_eq!(def.env, Some(env), "{key}");
+            assert_eq!((def.get)(&Config::default()), Value::Null, "{key} must default to unset");
+            assert!(def.validate(&Value::Null).is_ok(), "{key}: null clears it");
+            assert!(def.validate(&json!("https://steegler.com/creator-terms.html")).is_ok(), "{key}");
+            assert!(def.validate(&json!("javascript:alert(1)")).is_err(), "{key}");
+        }
+    }
 
     #[test]
     fn keys_are_unique() {

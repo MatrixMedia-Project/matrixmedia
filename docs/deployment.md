@@ -2,6 +2,8 @@
 
 Production deployment guide for MatrixMedia, covering Docker Compose, monetization setup, Stripe integration, and Kubernetes/Helm.
 
+> **Installing on a server?** Use the one-command installer and follow [install.md](install.md). It sets up everything below, including TLS, the appservice registration, secrets and backups. This document describes assembling the stack by hand from `infra/docker`, and Kubernetes/Helm.
+
 ---
 
 ## Table of Contents
@@ -234,13 +236,26 @@ All configuration uses environment variables with the `MM_` prefix. Secrets supp
 | Variable | Default | Required | Description |
 |---|---|---|---|
 | `MM_STORAGE_BACKEND` | `local` | No | Storage backend: `local` or `s3` |
-| `MM_STORAGE_LOCAL_PATH` | `./data/media` | No | Local filesystem path (when backend=local) |
+| `MM_STORAGE_LOCAL_PATH` | `./data/media` | No | Local filesystem path (when backend=local). Tier badge images live here, so it must persist; the compose template pins it to `/data/media` on the `mm-data` volume |
 | `MM_STORAGE_S3_ENDPOINT` | (none) | If s3 | S3-compatible endpoint URL (e.g., `https://<account>.r2.cloudflarestorage.com`, or `http://localhost:9000` for the dev store) |
 | `MM_STORAGE_S3_BUCKET` | (none) | If s3 | S3 bucket name |
 | `MM_STORAGE_S3_REGION` | `us-east-1` | No | AWS region |
 | `MM_STORAGE_S3_ACCESS_KEY` | (none) | If s3 | S3 access key. Supports `_FROM_FILE`. |
 | `MM_STORAGE_S3_SECRET_KEY` | (none) | If s3 | S3 secret key. Supports `_FROM_FILE`. |
 | `MM_STORAGE_S3_PATH_STYLE` | `false` | No | Use path-style addressing (required for most self-hosted stores — SeaweedFS, MinIO, Garage) |
+
+Tier badge images are stored under `badges/` in this storage and served by mm-core at
+`{server.public_url}/_mm/client/v1/media/badges/<name>`. A tier stores that absolute URL, so
+after a `server.public_url` change creators must re-upload their badges.
+
+With the `s3` backend, the access key also needs `s3:ListBucket` on the bucket. Without it, S3
+answers 403 instead of 404 for a missing key, and every badge upload fails with 500.
+
+**Taking a badge image down.** Delete `badges/<name>` from `MM_STORAGE_LOCAL_PATH` (or from the
+S3 bucket); mm-core then answers 404 for it. mm-core logs every upload at `info` as
+`badge image stored`, with the uploader's user id, the tier id, the object name and its size,
+so the log names who uploaded an image. Clients may keep a cached copy: the image is served
+as immutable.
 
 ### CDN
 
@@ -298,16 +313,20 @@ All configuration uses environment variables with the `MM_` prefix. Secrets supp
 |---|---|---|---|
 | `MM_MONETIZATION_ENABLED` | `false` | No | Master toggle for all monetization features |
 | `MM_MONETIZATION_DONATIONS_ENABLED` | `false` | No | Enable donation/tip flow |
-| `MM_MONETIZATION_PLATFORM_FEE_PCT` | `0.10` | No | Platform fee (0.0 = self-hosted, 0.10 = 10%) |
+| `MM_MONETIZATION_PLATFORM_FEE_PCT` | `0.0` | No | Optional platform fee on tips and subscriptions (0.0 = none, creators keep everything; 0.10 = 10%) |
+| `MM_CREATOR_TERMS_URL` | (none) | No | Public URL of your creator terms; linked from Creator Studio and the payout-setup return page, hidden when unset. Dashboard setting `monetization.creator_terms_url` (applies at once). |
+| `MM_SUBSCRIBER_TERMS_URL` | (none) | No | Public URL of your subscriber terms; linked from Creator Studio and the subscription checkout return pages, hidden when unset. Dashboard setting `monetization.subscriber_terms_url` (applies at once). |
 | `MM_POSTGRES_URL` | (none) | If monetization | PostgreSQL connection URL. Supports `_FROM_FILE`. |
 | `MM_POSTGRES_PASSWORD` | (none) | If monetization | PostgreSQL password (used by docker-compose) |
 | `MM_STRIPE_SECRET_KEY` | (none) | If monetization | Stripe secret API key. Supports `_FROM_FILE`. |
 | `MM_STRIPE_PUBLISHABLE_KEY` | (none) | If monetization | Stripe publishable key. Supports `_FROM_FILE`. |
-| `MM_STRIPE_WEBHOOK_SECRET` | (none) | If monetization | Stripe webhook signing secret. Supports `_FROM_FILE`. |
+| `MM_STRIPE_WEBHOOK_SECRET` | (none) | If monetization | Signing secret of the webhook endpoint for your own Stripe account (`/_mm/webhooks/stripe`). Supports `_FROM_FILE`. |
+| `MM_STRIPE_CONNECT_WEBHOOK_SECRET` | (none) | If monetization uses Stripe and demo mode is off | Signing secret (at least 32 characters) of the Connect webhook endpoint (`/_mm/webhooks/stripe/connect`), which receives events from creators' connected accounts. mm-core refuses to start without it. Supports `_FROM_FILE`. |
+| `MM_STRIPE_CONNECT_MODE` | `direct` | No | How a creator who connects Stripe is set up: `direct` (a Standard account of the creator's own; every payment is made on that account and the operator never holds the money) or `destination` (older: an Express account, payments pass through your Stripe account first). Dashboard setting `monetization.stripe_connect_mode`; it applies at once, and is read only when a creator connects, so creators already connected keep their mode. |
 
 Except for `MM_POSTGRES_URL`, `MM_POSTGRES_PASSWORD` and `MM_STRIPE_PUBLISHABLE_KEY`, these
 only seed Operator Console → Settings → Monetization at the first start (the two Stripe
-secrets only when `MM_SETTINGS_ENCRYPTION_KEY` is set). After that, change them there.
+secrets only when `MM_SETTINGS_ENCRYPTION_KEY` is set; the same goes for the Connect secret). After that, change them there.
 
 ---
 
@@ -327,11 +346,12 @@ You should see `healthy` status. The container creates a `matrixmedia` database 
 
 ### Step 2: Get Stripe API keys
 
-See [Section 5: Stripe Setup](#5-stripe-setup) for detailed instructions. You need three values:
+See [Section 5: Stripe Setup](#5-stripe-setup) for detailed instructions. You need four values:
 
 - `sk_test_...` -- Secret key
 - `pk_test_...` -- Publishable key
-- `whsec_...` -- Webhook signing secret
+- `whsec_...` -- Signing secret of the webhook endpoint for your own account
+- `whsec_...` -- Signing secret of the Connect webhook endpoint (required unless demo mode is on)
 
 ### Step 3: Set the monetization values
 
@@ -342,14 +362,16 @@ monetization off): the database owns these settings, and editing `.env` changes 
 Open Operator Console → System → **Settings** → **Monetization** and:
 
 1. turn on `monetization.enabled` and `monetization.donations_enabled`;
-2. set `monetization.platform_fee_pct` (0.0 = no fee for self-hosted, 0.10 = 10% for managed);
-3. for `monetization.stripe_secret_key` and `monetization.webhook_signing_secret`, press
-   **Replace** and enter the `sk_test_...` key and the `whsec_...` secret;
+2. optionally set `monetization.platform_fee_pct` (default 0.0 = no fee; 0.10 = 10%);
+3. for `monetization.stripe_secret_key`, `monetization.webhook_signing_secret` and
+   `monetization.connect_webhook_signing_secret`, press **Replace** and enter the
+   `sk_test_...` key and the two `whsec_...` secrets;
 4. press **Save**.
 
-The two Stripe secrets are dashboard settings only when `MM_SETTINGS_ENCRYPTION_KEY` is
+The Stripe secrets are dashboard settings only when `MM_SETTINGS_ENCRYPTION_KEY` is
 set (see [Section 3](#3-configuration-reference)). Without it they are read-only in the
-dashboard: set `MM_STRIPE_SECRET_KEY` and `MM_STRIPE_WEBHOOK_SECRET` in `infra/docker/.env`
+dashboard: set `MM_STRIPE_SECRET_KEY`, `MM_STRIPE_WEBHOOK_SECRET` and
+`MM_STRIPE_CONNECT_WEBHOOK_SECRET` in `infra/docker/.env`
 instead. `MM_POSTGRES_URL` and `MM_STRIPE_PUBLISHABLE_KEY` always stay in `.env`.
 
 **Before mm-core's first start** (a new install): set them in `infra/docker/.env`. At the
@@ -369,8 +391,12 @@ MM_POSTGRES_PASSWORD=mm_dev_password  # Change in production
 MM_STRIPE_SECRET_KEY=sk_test_YOUR_KEY_HERE
 MM_STRIPE_PUBLISHABLE_KEY=pk_test_YOUR_KEY_HERE
 MM_STRIPE_WEBHOOK_SECRET=whsec_YOUR_SECRET_HERE
+# Secret of the Connect endpoint (creators' own accounts), at least 32 characters
+MM_STRIPE_CONNECT_WEBHOOK_SECRET=whsec_YOUR_CONNECT_SECRET_HERE
+# direct (default): creators connect their own Standard accounts; destination: older mode
+MM_STRIPE_CONNECT_MODE=direct
 
-# Platform fee (0.0 = no fee for self-hosted, 0.10 = 10% for managed)
+# Optional platform fee (default 0.0 = no fee; 0.10 = 10%)
 MM_MONETIZATION_PLATFORM_FEE_PCT=0.0
 ```
 
@@ -418,6 +444,9 @@ first start, or in safe mode) break them:
 - `MM_MONETIZATION_ENABLED=true` but `MM_POSTGRES_URL` is empty
 - `MM_MONETIZATION_ENABLED=true` but `MM_STRIPE_SECRET_KEY` is empty
 - `MM_MONETIZATION_ENABLED=true` but `MM_STRIPE_WEBHOOK_SECRET` is empty
+- `MM_MONETIZATION_ENABLED=true` with a Stripe key, demo mode off, but
+  `MM_STRIPE_CONNECT_WEBHOOK_SECRET` is empty or shorter than 32 characters
+- `MM_STRIPE_CONNECT_MODE` is neither `direct` nor `destination`
 - `MM_MONETIZATION_PLATFORM_FEE_PCT` is outside range 0.0-0.50
 - `min_donation_cents` < 100 (minimum $1.00)
 - `max_donation_cents` < `min_donation_cents`
@@ -441,31 +470,57 @@ first start, or in safe mode) break them:
    mm-core's first start or when `MM_SETTINGS_ENCRYPTION_KEY` is not set
    (see [Section 4, Step 3](#step-3-set-the-monetization-values))
 
-### Step 3: Set up the webhook endpoint
+### Step 3: Set up the webhook endpoints
 
-MatrixMedia receives Stripe events at a webhook endpoint. Configure it in the Stripe Dashboard:
+MatrixMedia needs two Stripe webhook endpoints, one for your own account and one for
+the creators' connected accounts. Each has its own signing secret. Create both through
+the Stripe API with `api_version=2023-10-16`: that is the event version the server's
+Stripe library parses, and an endpoint on a newer default version delivers events it
+cannot read.
 
-1. Go to [https://dashboard.stripe.com/test/webhooks](https://dashboard.stripe.com/test/webhooks)
-2. Click **Add endpoint**
-3. Set the URL to:
-   ```
-   https://your-domain.com/_mm/webhooks/stripe
-   ```
-   (Replace `your-domain.com` with your actual public URL)
-4. Select the following events to listen for:
-   - `checkout.session.completed`
-   - `account.updated`
-   - `customer.subscription.created`
-   - `customer.subscription.updated`
-   - `customer.subscription.deleted`
-5. Click **Add endpoint**
-6. On the endpoint detail page, click **Reveal** next to **Signing secret**
-7. Copy the signing secret (`whsec_...`) into `monetization.webhook_signing_secret` the
-   same way (or `MM_STRIPE_WEBHOOK_SECRET`, as in Step 2)
+```bash
+# Your own account: subscriptions and payments on the operator's account
+curl https://api.stripe.com/v1/webhook_endpoints -u "$STRIPE_SECRET_KEY:" \
+  -d url=https://your-domain.com/_mm/webhooks/stripe \
+  -d api_version=2023-10-16 \
+  -d "enabled_events[]"=checkout.session.completed \
+  -d "enabled_events[]"=customer.subscription.updated \
+  -d "enabled_events[]"=customer.subscription.deleted \
+  -d "enabled_events[]"=invoice.paid \
+  -d "enabled_events[]"=invoice.payment_failed \
+  -d "enabled_events[]"=charge.refunded \
+  -d "enabled_events[]"=charge.dispute.created \
+  -d "enabled_events[]"=account.updated
+
+# Creators' connected accounts: the same events, plus the deauthorization
+curl https://api.stripe.com/v1/webhook_endpoints -u "$STRIPE_SECRET_KEY:" \
+  -d url=https://your-domain.com/_mm/webhooks/stripe/connect \
+  -d connect=true \
+  -d api_version=2023-10-16 \
+  -d "enabled_events[]"=checkout.session.completed \
+  -d "enabled_events[]"=customer.subscription.updated \
+  -d "enabled_events[]"=customer.subscription.deleted \
+  -d "enabled_events[]"=invoice.paid \
+  -d "enabled_events[]"=invoice.payment_failed \
+  -d "enabled_events[]"=charge.refunded \
+  -d "enabled_events[]"=charge.dispute.created \
+  -d "enabled_events[]"=account.updated \
+  -d "enabled_events[]"=account.application.deauthorized
+```
+
+Replace `your-domain.com` with your public URL. Each response carries the endpoint's
+`secret` (`whsec_...`). Put the first into `monetization.webhook_signing_secret`
+(or `MM_STRIPE_WEBHOOK_SECRET`) and the second into
+`monetization.connect_webhook_signing_secret` (or `MM_STRIPE_CONNECT_WEBHOOK_SECRET`),
+as in Step 2. mm-core does not start with Stripe on and the Connect secret missing
+(demo mode excepted). The endpoint for your own account is used by creators in
+`destination` mode and for any object on your account; with the default `direct` mode,
+creators' payments arrive on the Connect endpoint.
 
 ### Step 4: Test with the Stripe CLI (optional but recommended)
 
-For local development without a public URL, use the Stripe CLI to forward events:
+For local development without a public URL, use the Stripe CLI to forward events
+(run it twice, once per endpoint, to test the Connect one with `--forward-connect-to`):
 
 ```bash
 # Install Stripe CLI
@@ -476,40 +531,63 @@ brew install stripe/stripe-cli/stripe   # macOS
 stripe login
 
 # Forward events to local mm-core
-stripe listen --forward-to http://localhost:6167/_mm/webhooks/stripe
+stripe listen --forward-to http://localhost:6167/_mm/webhooks/stripe \
+  --forward-connect-to http://localhost:6167/_mm/webhooks/stripe/connect
 ```
 
-The CLI will print a webhook signing secret (`whsec_...`). Use this value as the webhook signing secret during local testing (entered as in Step 3).
+The CLI prints one webhook signing secret (`whsec_...`) for the session. Use it for both
+`monetization.webhook_signing_secret` and `monetization.connect_webhook_signing_secret`
+during local testing (the Connect one must be at least 32 characters).
 
 ### Step 5: Going to production
 
 When ready for real payments:
 
 1. Complete Stripe account verification (business details, bank account)
-2. Create a **new** webhook endpoint for the live mode with the same URL and events, and
-   copy its signing secret (`whsec_...`)
+2. Create **new** live-mode webhook endpoints (both, as in Step 3, with
+   `api_version=2023-10-16`) and copy their signing secrets (`whsec_...`)
 3. In Operator Console → System → **Settings** → **Monetization**:
    - **Replace** `monetization.stripe_secret_key` with the `sk_live_...` key;
-   - **Replace** `monetization.webhook_signing_secret` with the live endpoint's `whsec_...` secret;
-   - set `monetization.platform_fee_pct` to your desired fee (0.0 for self-hosted, up to 0.50);
+   - **Replace** `monetization.webhook_signing_secret` and
+     `monetization.connect_webhook_signing_secret` with the live endpoints' `whsec_...` secrets;
+   - optionally set `monetization.platform_fee_pct` (default 0.0 = no fee, up to 0.50);
    - press **Save**, then **Apply & restart**.
 
    Do not do this in `.env`: once mm-core has stored the keys, new values there are
    ignored, and mm-core would keep sending customers to test-mode Checkout. Only when
    `MM_SETTINGS_ENCRYPTION_KEY` is not set do the two keys stay in `.env`: change
-   `MM_STRIPE_SECRET_KEY` and `MM_STRIPE_WEBHOOK_SECRET` there and recreate mm-core
+   `MM_STRIPE_SECRET_KEY`, `MM_STRIPE_WEBHOOK_SECRET` and `MM_STRIPE_CONNECT_WEBHOOK_SECRET` there and recreate mm-core
    (`docker compose -f infra/docker/docker-compose.yml up -d mm-core`).
 4. Set `MM_STRIPE_PUBLISHABLE_KEY=pk_live_...` in `.env` (it is not a dashboard setting)
 
 ### Stripe Connect flow overview
 
-1. Creator runs `!mm setup` in a Matrix room (or uses the dashboard)
-2. mm-core creates a Stripe Connect onboarding link
+1. Creator presses **Connect Stripe** in Creator Studio
+2. mm-core creates a Stripe account for the creator in the mode set by
+   `MM_STRIPE_CONNECT_MODE` (`direct`: a Standard account the creator owns; `destination`:
+   an Express account) and returns an onboarding link. A creator who already has an account
+   gets a fresh link for it; a creator can also connect a replacement account, which takes
+   over when Stripe enables its charges.
 3. Creator completes Stripe onboarding (identity verification, bank account)
-4. Stripe sends `account.updated` webhook to mm-core
+4. Stripe sends `account.updated` to mm-core (the Connect endpoint in `direct` mode)
 5. Viewers can now donate/subscribe to the creator
-6. Donations use Stripe Checkout Sessions with destination charges
-7. Stripe handles payouts to creators directly
+6. In `direct` mode, tips and subscriptions are Checkout Sessions on the creator's own
+   Stripe account: the creator is the seller, pays Stripe's fees, and handles refunds,
+   disputes and tax; the operator never holds the money. An optional platform fee
+   (`MM_MONETIZATION_PLATFORM_FEE_PCT`, default 0) is added only when it is above zero.
+   In `destination` mode, charges are made on your Stripe account and passed on to the
+   creator; you then take the seller's role, and the terms in `docs/legal` must be adapted.
+7. Stripe pays creators out directly
+8. A creator who revokes access at Stripe is marked disconnected; their subscribers get a
+   message and keep access to the end of the period they paid for.
+
+A creator's mode is fixed when they connect. Changing `MM_STRIPE_CONNECT_MODE` affects only
+creators who connect afterwards; every payment keeps using the account stored with it.
+
+**Lightning tips** go straight from the viewer's wallet to the creator's own Lightning
+Address (LNURL-pay). There is no operator wallet: a creator without a Lightning Address
+cannot receive Lightning tips or paywall payments, and the server answers 412
+`MM_CREATOR_NOT_ONBOARDED`.
 
 ---
 
@@ -556,7 +634,9 @@ command in [Install](#install):
   --set secrets.postgresUrl="$MM_POSTGRES_URL" \
   --set secrets.stripeSecretKey="$STRIPE_SECRET_KEY" \
   --set secrets.stripePublishableKey="$STRIPE_PUBLISHABLE_KEY" \
-  --set secrets.stripeWebhookSecret="$STRIPE_WEBHOOK_SECRET"
+  --set secrets.stripeWebhookSecret="$STRIPE_WEBHOOK_SECRET" \
+  --set secrets.stripeConnectWebhookSecret="$STRIPE_CONNECT_WEBHOOK_SECRET" \
+  --set config.monetization.stripeConnectMode=direct
 ```
 
 (The variables hold your values; keep them out of shell history and version control.)
@@ -568,7 +648,7 @@ System → **Settings** → **Monetization** instead: turn on `monetization.enab
 **Apply & restart** (see [deploy/docs/settings.md](../deploy/docs/settings.md)).
 
 `secrets.postgresUrl` and `secrets.stripePublishableKey` stay chart-managed. The Stripe
-secret key and webhook signing secret stay chart-managed too unless mm-core is given
+secret key and the two webhook signing secrets stay chart-managed too unless mm-core is given
 `MM_SETTINGS_ENCRYPTION_KEY`; with it, they are seeds as well, and are replaced in
 Settings → Monetization after the first start (**Replace**, **Save**, **Apply & restart**).
 
@@ -723,6 +803,7 @@ docker compose -f infra/docker/docker-compose.yml logs mm-core --tail=50
 | `MM_POSTGRES_URL required when monetization enabled` | Monetization enabled but no PG URL | Set `MM_POSTGRES_URL` or disable monetization |
 | `MM_STRIPE_SECRET_KEY required when monetization enabled` | Missing Stripe key | Set `MM_STRIPE_SECRET_KEY` |
 | `MM_STRIPE_WEBHOOK_SECRET required when monetization enabled` | Missing webhook secret | Set `MM_STRIPE_WEBHOOK_SECRET` |
+| `MM_STRIPE_CONNECT_WEBHOOK_SECRET required when monetization uses Stripe` | Missing Connect webhook secret | Create the Connect endpoint (Section 5, Step 3) and set `MM_STRIPE_CONNECT_WEBHOOK_SECRET`; it is required in both connect modes |
 | `platform_fee_pct must be 0.0-0.50` | Fee out of range | Set `MM_MONETIZATION_PLATFORM_FEE_PCT` between 0.0 and 0.50 |
 | `min_donation_cents must be >= 100` | Donation minimum below $1.00 | Use default (100) or set >= 100 |
 
@@ -842,10 +923,10 @@ Before going live, verify:
 - [ ] Admin API port (6168) is **not** exposed to the public internet
 - [ ] TLS is terminated at the reverse proxy for all public endpoints
 - [ ] Stripe is in **live mode** (not test mode) with completed account verification
-- [ ] `monetization.webhook_signing_secret` (Settings → Monetization) is from the **live mode** webhook endpoint
+- [ ] `monetization.webhook_signing_secret` and `monetization.connect_webhook_signing_secret` (Settings → Monetization) are from the **live mode** webhook endpoints, both created with `api_version=2023-10-16`
 - [ ] PostgreSQL password is strong and not the default `mm_dev_password`
 - [ ] Backups are configured for PostgreSQL and SQLite data
 - [ ] Prometheus metrics endpoint (9090) is scraped by your monitoring stack
 - [ ] coturn `--external-ip` is set to your public IP for non-LAN deployments
 - [ ] LiveKit API key/secret are production values (not `devkey`/`devsecret`)
-- [ ] `monetization.platform_fee_pct` (Settings → Monetization) is set to your desired fee
+- [ ] `monetization.platform_fee_pct` (Settings → Monetization) is 0.0 (the default) unless you chose a fee

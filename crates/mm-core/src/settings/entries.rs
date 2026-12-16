@@ -118,6 +118,10 @@ fn check_turn_uris(v: &Value) -> Result<(), String> {
     Ok(())
 }
 
+fn check_event_namespace(v: &Value) -> Result<(), String> {
+    crate::event_namespace::validate_namespace(v.as_str().unwrap_or_default())
+}
+
 fn check_redis_url(v: &Value) -> Result<(), String> {
     match v.as_str() {
         None | Some("") => Ok(()),
@@ -137,10 +141,26 @@ pub(super) fn all() -> Vec<SettingDef> {
             "Directory of built widget files served at /_mm/widget/ (empty = not served)."),
         setting!(server.feed_enabled; General, Bool, LIVE, secret: false, env: Some("MM_FEED_ENABLED"),
             "Newsfeed endpoints on or off."),
+        setting!(server.search_rate_limit_per_minute; General, int(1, 6000), LIVE, secret: false, env: Some("MM_SEARCH_RATE_LIMIT_PER_MINUTE"),
+            "Searches per user per minute."),
         setting!(server.request_webhook_url; General, OptUrl, LIVE, secret: true, env: Some("MM_SERVER_REQUEST_WEBHOOK_URL"),
             "Webhook notified when someone requests a server (chat webhook URLs contain a token)."),
         setting!(matrix.alert_matrix_room; General, OptText, LIVE, secret: false, env: Some("MM_ALERT_MATRIX_ROOM"),
             "Matrix room that receives operator alerts."),
+        // ── Matrix event names (ADR-0011) ─────────────────────────────────
+        setting!(matrix.event_namespace; General, Text, RESTART, secret: false, env: None,
+            "Namespace of the custom Matrix event types this server writes (default dev.matrixmedia). \
+             Lower-case reverse-DNS. Every namespace ever written stays announced to clients, so a \
+             change never hides events already in rooms.", check: check_event_namespace),
+        setting!(matrix.event_legacy_contract; General, ValueKind::Choice { options: &["active", "retired"] },
+            bootstrap("retiring the legacy event names cuts off apps already in the stores; it is a deliberate release step (ADR-0011), set in the config file"),
+            secret: false, env: None,
+            "active (default): keep writing the legacy event names the apps in the stores read. retired: write the current namespace only."),
+        setting!(matrix.pin_event_power_levels; General, Bool, LIVE, secret: false, env: None,
+            "Off (default): leave room power levels alone. On: when the room marker is checked at enable-mm, a switch change or a stream start, require power level 100 for the current-name MatrixMedia state events in that room (skipped, and tried again at the next check, where the bot lacks the power). The backfill never pins."),
+        setting!(matrix.feed_sender_check; General, ValueKind::Choice { options: &["off", "log", "enforce"] }, RESTART,
+            secret: false, env: None,
+            "Who may send server-written feed events into the feed index. log (default): count and log a sender that is neither the bot nor at the room's state_default power, index anyway. enforce: drop it. off: no check."),
         setting!(monetization.redis_url; General, Text, RESTART, secret: true, env: Some("MM_REDIS_URL"),
             "Shared cache across instances (redis://…). Empty = in-process cache only.", check: check_redis_url),
         // ── Network ───────────────────────────────────────────────────────
@@ -177,6 +197,10 @@ pub(super) fn all() -> Vec<SettingDef> {
             "TURN/STUN servers handed to clients with ephemeral credentials (turn:host:3478).", check: check_turn_uris),
         setting!(turn.ttl_secs; Network, int(60, 604_800), LIVE, secret: false, env: Some("MM_TURN_TTL_SECS"),
             "Lifetime of an issued TURN credential, seconds."),
+        setting!(turn.dynamic_userdb; Network, Bool, ApplyClass::Restart, secret: false, env: Some("MM_TURN_DYNAMIC_USERDB"),
+            "Serve per-call TURN credentials from the turn_users table (coturn --psql-userdb) instead of HMAC-REST. Restart required: flipping invalidates the other mode's in-flight credentials."),
+        setting!(turn.realm; Network, Text, host("coturn"), secret: false, env: Some("MM_TURN_REALM"),
+            "coturn --realm the dynamic-userdb hmackey rows are computed for; must match exactly. Restart required."),
         // ── Streaming & Media ─────────────────────────────────────────────
         setting!(streaming.auto_end_grace_secs; Streaming, int(0, 86_400), LIVE, secret: false, env: Some("MM_STREAMING_AUTO_END_GRACE_SECS"),
             "End a stream this many seconds after it stops being live — no active mm-switch publisher and no LiveKit participants (0 = never)."),
@@ -186,7 +210,8 @@ pub(super) fn all() -> Vec<SettingDef> {
             "Estimated viewers the origin mm-switch can serve (0 = not measured). Shown on Broadcast servers; nothing enforces it."),
         // ── Broadcast fleet (group Fleet: Broadcast servers → Configuration and Settings → Fleet).
         // Metering applies on restart (the meter reads it once at boot). The rest stay
-        // read-only until the ops page's live controls (configuration page Phase B).
+        // read-only until the ops page's live controls (configuration page Phase B), except the
+        // GPU-provider knobs at the end of this block, which apply live.
         setting!(fleet.mode; Fleet, ValueKind::Choice { options: &["on", "frozen", "off"] },
             bootstrap(FLEET_AT_BOOT), secret: false, env: Some("MM_FLEET_MODE"),
             "Fleet kill-switch (FR-341). on: provision nodes and place broadcasts on them. frozen (default): neither, and viewers already on a fan-out node stay. off: drain fan-out viewers back to the origin."),
@@ -198,12 +223,12 @@ pub(super) fn all() -> Vec<SettingDef> {
             "How often the egress meter polls the switches' byte counters, in seconds (0 = no metering, so egress goes unrecorded)."),
         setting!(fleet.billing_enabled; Fleet, Bool, bootstrap(FLEET_AT_BOOT), secret: false,
             env: Some("MM_BILLING_ENABLED"),
-            "Charge broadcaster wallets for metered usage. Off by default. Turning it on charges the whole unrated backlog in one go."),
+            "Charge streamers' accounts for metered usage. Off by default. Usage metered while this is off is written off when it is turned on, never charged. Restart to change."),
         setting!(fleet.rating_batch; Fleet, int(1, 100_000), RESTART, secret: false, env: None,
             "Usage events priced per meter tick; the rest wait for the next tick."),
         setting!(fleet.ladder_mode; Fleet, ValueKind::Choice { options: &["observe", "degrade", "full"] },
             bootstrap(FLEET_AT_BOOT), secret: false, env: Some("MM_LADDER_MODE"),
-            "How much of the demotion ladder may act on a low balance. observe (default): record only. degrade: stop recording and drain. full: may also end the broadcast."),
+            "How far the credit rules act once billing is on. observe (default): accounts are charged and decisions recorded; nobody is notified, refused or moved. degrade: in force: warnings are sent, an account below zero cannot start a stream, and at the end of its allowance a live stream continues from the core. full: the same as degrade, kept so a stored value loads; a stream is never ended for balance reasons. Restart to change."),
         setting!(fleet.ladder_interval_secs; Fleet, int(0, 86_400), bootstrap(FLEET_AT_BOOT), secret: false,
             env: Some("MM_LADDER_INTERVAL_SECS"),
             "How often the demotion ladder is evaluated, in seconds (0 = never, not even observe-only)."),
@@ -215,6 +240,49 @@ pub(super) fn all() -> Vec<SettingDef> {
         setting!(fleet.orphan_min_age_secs; Fleet, int(0, 86_400), bootstrap(FLEET_AT_BOOT), secret: false,
             env: Some("MM_FLEET_ORPHAN_MIN_AGE_SECS"),
             "How old a machine must be before the orphan sweeper may destroy it for having no record, in seconds. A create in flight has no record yet; too short kills a broadcast's node, too long lets a real orphan bill a little longer. Default 1800."),
+        setting!(fleet.create_backend_transcode; Fleet, ValueKind::Choice { options: &["api", "terraform"] }, LIVE,
+            secret: false, env: None,
+            "How GPU transcode servers are created. api: the fleet runner calls the provider directly and fails over by priority. terraform: the runner writes the desired set and a human applies it. Only providers with a Terraform module (Scaleway) can be used under terraform."),
+        setting!(fleet.create_backend_fanout; Fleet, ValueKind::Choice { options: &["terraform", "api"] }, LIVE,
+            secret: false, env: None,
+            "How fan-out servers are created. terraform (default) keeps today's path; api lets the runner create them directly."),
+        setting!(fleet.default_region; Fleet, ValueKind::Choice { options: &["eu", "us", "asia"] }, LIVE,
+            secret: false, env: None,
+            "Region a rented server is placed in until host-proximity routing exists."),
+        setting!(fleet.media_path; Fleet, ValueKind::Choice { options: &["core", "relay_after_threshold", "relay_entry"] }, LIVE,
+            secret: false, env: Some("MM_FLEET_MEDIA_PATH"),
+            "Where live media flows. core (default): the core's own switch serves every viewer. relay_after_threshold: once a stream reaches the relay viewer threshold, its new viewers go to relay nodes. relay_entry: every viewer goes to a relay node from the start. A change applies to new streams only."),
+        setting!(fleet.relay_viewer_threshold; Fleet, int(1, 100_000), LIVE, secret: false,
+            env: Some("MM_FLEET_RELAY_VIEWER_THRESHOLD"),
+            "Under relay_after_threshold, the viewer count at which a stream's new viewers go to relay nodes instead of the core. Default 50."),
+        setting!(fleet.max_relay_nodes; Fleet, int(0, 100), LIVE, secret: false,
+            env: Some("MM_FLEET_MAX_RELAY_NODES"),
+            "The most relay nodes the media path may hold at once, across all streams. 0 (default) means none."),
+        // Credit rules for streamers' accounts. Amounts are whole minor units of fleet.wallet_currency.
+        setting!(fleet.credit_notify_before_minutes; Fleet, int(0, 1440), LIVE, secret: false,
+            env: Some("MM_CREDIT_NOTIFY_BEFORE_MINUTES"),
+            "How many minutes before an account runs out its streamer is warned, and how long a stop must have been announced before relays are taken away. Default 15; does nothing while billing is off."),
+        setting!(fleet.credit_notify_at; Fleet, List, LIVE, secret: false, env: None,
+            "Balances, in whole minor units of the wallet currency (500 = 5.00), that each send the streamer a one-off notice when the account drops below them. Empty (default) sends none; does nothing while billing is off."),
+        setting!(fleet.credit_minus_allowance_minor; Fleet, int(0, 1_000_000_000), LIVE, secret: false, env: None,
+            "How far below zero an ordinary account may go, in whole minor units of the wallet currency. Default 0; does nothing while billing is off."),
+        setting!(fleet.credit_keep_active_threshold_minor; Fleet, int(0, 1_000_000_000), LIVE, secret: false, env: None,
+            "How far below zero a keep-active account may go, in whole minor units of the wallet currency; 0 (default) means no limit. Does nothing while billing is off."),
+        setting!(fleet.max_gpu_nodes; Fleet, int(0, 100), LIVE, secret: false, env: None,
+            "Global cap on GPU servers rented at once, on top of each provider's own cap. 0 = rent none."),
+        setting!(fleet.test_boots_per_day; Fleet, int(0, 100), LIVE, secret: false, env: None,
+            "How many operator test boots may run per day. Each one rents a GPU for at most 15 minutes."),
+        setting!(fleet.capacity_cooldown_secs; Fleet, int(0, 86_400), LIVE, secret: false, env: None,
+            "After a zone reports no stock, how long it sits out before it is tried again, in seconds."),
+        // No longer read: mm-server builds the planner policy with no per-broadcast fan-out
+        // (relays come from the shared pool, bounded by fleet.max_relay_nodes). Kept, as a
+        // bootstrap setting, so a stored or environment value still loads.
+        setting!(fleet.max_fanout_nodes_per_broadcast; Fleet, int(0, 100), bootstrap(FLEET_AT_BOOT), secret: false, env: Some("MM_FLEET_MAX_FANOUT_NODES_PER_BROADCAST"),
+            "No longer read: relays no longer come from a per-broadcast ceiling, but from one shared pool the operator pays for, which fleet.max_relay_nodes bounds. Kept so an existing value still loads."),
+        setting!(fleet.fanout_image; Fleet, Text, bootstrap(FLEET_AT_BOOT), secret: false, env: Some("MM_FLEET_FANOUT_IMAGE"),
+            "Docker image the runner boots on API-rented fan-out nodes (the mm-switch image the deployment runs, e.g. ghcr.io/matrixmedia-project/matrixmedia-mm-switch:0.5.4). Empty (default) means the runner refuses to rent: a box without a switch image can never join the fleet, and renting one anyway just bills. Restart to change."),
+        setting!(fleet.fanout_ssh_key; Fleet, Text, bootstrap(FLEET_AT_BOOT), secret: false, env: Some("MM_FLEET_FANOUT_SSH_KEY"),
+            "Hetzner SSH key installed at create time on API-rented fan-out nodes. Empty (default) means the runner refuses to rent: a box without key-only access is a security posture failure, and the key is also the emergency access to a node that never reports. Restart to change."),
         setting!(video.max_bitrate; Streaming, int(100_000, 100_000_000), LIVE, secret: false, env: Some("MM_VIDEO_MAX_BITRATE"),
             "Maximum publish bitrate, bits per second."),
         setting!(video.max_resolution_width; Streaming, int(16, 7680), LIVE, secret: false, env: Some("MM_VIDEO_MAX_WIDTH"),
@@ -264,11 +332,20 @@ pub(super) fn all() -> Vec<SettingDef> {
         setting!(monetization.max_donation_cents; Monetization, int(100, 100_000_000), LIVE, secret: false, env: None,
             "Largest donation, in cents."),
         setting!(monetization.platform_fee_pct; Monetization, ValueKind::Float { min: 0.0, max: 0.5 }, LIVE, secret: false,
-            env: Some("MM_MONETIZATION_PLATFORM_FEE_PCT"), "Platform fee as a fraction (0.10 = 10%)."),
+            env: Some("MM_MONETIZATION_PLATFORM_FEE_PCT"), "Optional platform fee on tips and subscriptions, as a fraction (0.10 = 10%). Default 0: creators keep everything."),
+        setting!(monetization.creator_terms_url; Monetization, OptUrl, LIVE, secret: false, env: Some("MM_CREATOR_TERMS_URL"),
+            "Public URL of your creator terms (https://…). Linked from Creator Studio and the payout-setup return page. Empty = no link."),
+        setting!(monetization.subscriber_terms_url; Monetization, OptUrl, LIVE, secret: false, env: Some("MM_SUBSCRIBER_TERMS_URL"),
+            "Public URL of your subscriber terms (https://…). Linked from Creator Studio and the subscription checkout return pages. Empty = no link."),
         setting!(monetization.stripe_secret_key; Monetization, Text, RESTART, secret: true, env: Some("MM_STRIPE_SECRET_KEY"),
             "Stripe secret key (sk_…)."),
         setting!(monetization.webhook_signing_secret; Monetization, Text, RESTART, secret: true, env: Some("MM_STRIPE_WEBHOOK_SECRET"),
             "Stripe webhook signing secret (whsec_…)."),
+        setting!(monetization.connect_webhook_signing_secret; Monetization, Text, RESTART, secret: true, env: Some("MM_STRIPE_CONNECT_WEBHOOK_SECRET"),
+            "Stripe Connect webhook signing secret (whsec_…), for events from creators' connected accounts."),
+        setting!(monetization.stripe_connect_mode; Monetization, ValueKind::Choice { options: &["direct", "destination"] }, LIVE, secret: false,
+            env: Some("MM_STRIPE_CONNECT_MODE"),
+            "How creators connect Stripe: direct (their own account holds every payment; default) or destination (legacy: payments go through your Stripe account first). Read when a creator connects."),
         setting!(monetization.stripe_api_base; Monetization, Url,
             bootstrap("the Stripe secret key is sent to this host; change it in .env, only for a test double"),
             secret: false, env: Some("MM_STRIPE_API_BASE"),
@@ -283,6 +360,8 @@ pub(super) fn all() -> Vec<SettingDef> {
             "LNbits admin key."),
         setting!(monetization.demo_mode; Monetization, Bool, LIVE, secret: false, env: Some("MM_DEMO_MODE"),
             "Demo mode: auto-attach test Stripe accounts. Refused together with a live Stripe key."),
+        setting!(monetization.mock_users; Monetization, List, RESTART, secret: false, env: Some("MM_MOCK_USERS"),
+            "Per-user payments-sandbox seed: MXIDs merged into the mock allowlist at startup. Admin endpoint manages the list afterwards."),
         // ── Advertising ───────────────────────────────────────────────────
         setting!(advertising.enabled; Advertising, Bool, RESTART, secret: false, env: Some("MM_ADVERTISING_ENABLED"),
             "Ads on or off."),
@@ -292,6 +371,24 @@ pub(super) fn all() -> Vec<SettingDef> {
             "Run platform ads."),
         setting!(advertising.skip_after_secs; Advertising, int(0, 120), RESTART, secret: false, env: None,
             "Viewers may skip an ad after this many seconds."),
+        setting!(advertising.max_file_size_mb; Advertising, int(1, 2048), LIVE, secret: false, env: None,
+            "Largest ad upload accepted, in MB."),
+        setting!(advertising.max_duration_secs; Advertising, int(5, 120), LIVE, secret: false, env: None,
+            "Longest ad accepted in any slot, in seconds."),
+        setting!(advertising.pre_roll_max_secs; Advertising, int(5, 120), LIVE, secret: false, env: None,
+            "Longest pre-roll ad accepted at upload, in seconds."),
+        setting!(advertising.mid_roll_max_secs; Advertising, int(5, 120), LIVE, secret: false, env: None,
+            "Longest mid-roll ad accepted at upload, in seconds."),
+        setting!(advertising.min_duration_secs; Advertising, int(1, 60), LIVE, secret: false, env: None,
+            "Shortest ad accepted at upload, in seconds."),
+        setting!(advertising.max_ads_per_creator; Advertising, int(0, 10000), LIVE, secret: false, env: None,
+            "Most ads one creator may keep (deleted ones don't count; 0 = no limit)."),
+        setting!(advertising.source_retention_days; Advertising, int(0, 3650), LIVE, secret: false, env: None,
+            "Days a deleted ad's original upload is kept before it is removed."),
+        setting!(advertising.media_dir; Advertising, Text,
+            bootstrap("a path inside the server that must match the compose mounts of mm-core and mm-media-worker"),
+            secret: false, env: Some("MM_ADS_MEDIA_DIR"),
+            "Directory for ad uploads inside the server (incoming/ lives here)."),
         // ── Federation ────────────────────────────────────────────────────
         setting!(federation.enabled; Federation, Bool, LIVE, secret: false, env: Some("MM_FEDERATION_ENABLED"),
             "Let users from other homeservers join streams."),
@@ -299,6 +396,8 @@ pub(super) fn all() -> Vec<SettingDef> {
             "Only these homeservers (empty = any not denied)."),
         setting!(federation.deny_list; Federation, List, LIVE, secret: false, env: Some("MM_FEDERATION_DENY_LIST"),
             "Never these homeservers."),
+        setting!(federation.directory_rooms; Federation, List, RESTART, secret: false, env: Some("MM_FEDERATION_DIRECTORY_ROOMS"),
+            "Directory rooms (Matrix room ids) for federated discovery announcements."),
         setting!(federation.validation_timeout_secs; Federation, int(1, 60), LIVE, secret: false, env: Some("MM_FEDERATION_VALIDATION_TIMEOUT_SECS"),
             "Timeout for validating a remote user's token, seconds."),
         setting!(federation.validation_cache_ttl_secs; Federation, int(0, 86_400), RESTART, secret: false, env: Some("MM_FEDERATION_VALIDATION_CACHE_TTL_SECS"),
@@ -343,7 +442,8 @@ pub(super) fn all() -> Vec<SettingDef> {
 }
 
 const NO_CONSUMER: &str = "no code reads this field";
-const UNUSED_STORAGE: &str = "only builds the storage object at startup, which no route uses yet";
+const UNUSED_STORAGE: &str =
+    "read once at startup to build the storage object; a change needs a restart";
 
 pub(super) const EXCLUDED: &[Excluded] = &[
     Excluded { key: "sfu.timeout_seconds", reason: NO_CONSUMER },
@@ -358,13 +458,8 @@ pub(super) const EXCLUDED: &[Excluded] = &[
         reason: "no code reads this field; streaming.max_broadcast_secs bounds a recording's length",
     },
     Excluded { key: "advertising.pre_roll_enabled", reason: NO_CONSUMER },
-    Excluded { key: "advertising.pre_roll_max_secs", reason: NO_CONSUMER },
     Excluded { key: "advertising.mid_roll_enabled", reason: NO_CONSUMER },
     Excluded { key: "advertising.mid_roll_min_interval_secs", reason: NO_CONSUMER },
-    Excluded { key: "advertising.mid_roll_max_secs", reason: NO_CONSUMER },
-    Excluded { key: "advertising.max_file_size_mb", reason: NO_CONSUMER },
-    Excluded { key: "advertising.max_duration_secs", reason: NO_CONSUMER },
-    Excluded { key: "advertising.max_ads_per_creator", reason: NO_CONSUMER },
     Excluded { key: "advertising.priority_mode", reason: NO_CONSUMER },
     Excluded { key: "advertising.auto_restore_timeout_secs", reason: NO_CONSUMER },
     Excluded {

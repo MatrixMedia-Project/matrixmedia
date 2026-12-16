@@ -34,6 +34,11 @@ _render_defaults() {
   : "${MM_RETENTION_MIN_LIFETIME:=1d}"
   : "${MM_RETENTION_MAX_LIFETIME:=90d}"
   export MM_RETENTION_ENABLED MM_RETENTION_MIN_LIFETIME MM_RETENTION_MAX_LIFETIME
+  # lk-jwt /healthz allowlist: loopback-only until the operator sets their
+  # VPN/monitoring CIDR in .env. The real range is infra material and must
+  # never be committed (secret-scan rejects it); loopback fails closed.
+  : "${MM_VPN_CIDR:=127.0.0.1/32}"
+  export MM_VPN_CIDR
 }
 
 # Allow-list: the ${VAR}s in the template that are SET in the env. envsubst then

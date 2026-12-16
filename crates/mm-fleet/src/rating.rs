@@ -78,6 +78,9 @@ pub fn charge_minor(quantity_milli: i64, price_minor: i64) -> i64 {
 ///
 /// Prefixed rather than reused verbatim so a ledger row can never collide with some
 /// future non-charge movement that happens to quote a usage key.
+///
+/// `PgMeteringDb::sync_charging` derives the same key in SQL (`'rate:' || key`) so
+/// the write-off never marks a charged event as given away; the two must agree.
 pub fn charge_idempotency_key(usage_key: &str) -> String {
     format!("rate:{usage_key}")
 }

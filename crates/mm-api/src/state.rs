@@ -4,6 +4,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use mm_core::cache::{RedisCache, TokenCache};
+use mm_core::media::MediaStorage;
 use mm_core::metrics::Metrics;
 use mm_db::Database;
 use mm_matrix::appservice::AppserviceHandler;
@@ -89,6 +90,9 @@ pub struct AppState {
     /// PostgreSQL pool always available for signup audit writes (independent of
     /// `monetization.enabled`; mirrors `pg_pool` but is never `None`).
     pub signup_pool: sqlx::PgPool,
+    /// Media storage (`storage.backend`, optionally behind the CDN). Today only tier badge
+    /// images use it.
+    pub media_storage: Arc<dyn MediaStorage>,
     /// Moka cache for the single active announcement.
     ///
     /// 30s TTL + max capacity 1 — this is a single hot row that every active
@@ -105,14 +109,22 @@ pub struct AppState {
     pub feed_cache: Arc<moka::future::Cache<String, Vec<String>>>,
     /// Per-user rate limiter for `/feed` reads (30 req/min ≈ 1800/hr).
     pub feed_limiter: crate::rate_limit::SignupRateLimiter,
+    /// Per-user rate limiter for `GET /discover/search`; the quota is
+    /// `server.search_rate_limit_per_minute`, read live on every call.
+    pub search_limiter: crate::rate_limit::LiveQuotaLimiter,
     /// Per-reporter rate limit for POST /_mm/client/v1/moderation/report.
     pub moderation_report_limiter: crate::rate_limit::SignupRateLimiter,
+    /// Per-stream limit for `PATCH /_mm/client/v1/streams/{id}`, keyed by stream id:
+    /// [`crate::rate_limit::STREAM_EDITS_PER_MINUTE`] edits as a burst, then the quota
+    /// refills over the minute. An edit of a live stream republishes its room marker.
+    pub stream_edit_limiter: crate::rate_limit::SignupRateLimiter,
     /// 60s cache for the (subscriber, room) → effective `TierPermissions`
     /// resolution used by the `require_permission` gate. Permission/tier
-    /// changes propagate within a minute (no realtime push, by design).
-    /// Key: `(subscriber_user_id, room_id)`.
-    pub permissions_cache:
-        Arc<moka::future::Cache<(String, String), mm_core::permissions::TierPermissions>>,
+    /// changes propagate within a minute (no realtime push, by design); a
+    /// subscription starting or ending invalidates its entries at once.
+    /// Key: `(subscriber_user_id, room_id)`. Build with
+    /// `tier_gate::new_permissions_cache`.
+    pub permissions_cache: Arc<crate::middleware::tier_gate::PermissionsCache>,
     /// Trending engine, built once at startup.
     ///
     /// It owns a 5-minute moka cache AND rewrites the `mm_trending_cache` table on every
@@ -124,6 +136,11 @@ pub struct AppState {
     /// `None` when `monetization.enabled = false` — the engine needs the PG pool, and the
     /// handlers that use it already return early in that case.
     pub trending_engine: Option<Arc<mm_recommendations::trending::TrendingEngine>>,
+    /// The bot's direct messages to subscribers, such as the notice that a
+    /// creator disconnected their Stripe account. Startup sets
+    /// [`crate::account_notices::BotNotifier`]; `None` without Postgres. With
+    /// `None` a notice is skipped with a WARN.
+    pub subscriber_notifier: Option<crate::account_notices::SubscriberNotifier>,
 }
 
 impl AppState {

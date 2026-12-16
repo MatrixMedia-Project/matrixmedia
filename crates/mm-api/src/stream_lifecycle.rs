@@ -80,6 +80,12 @@ pub struct EndContext<'a> {
     pub switch: Option<&'a Arc<SwitchClient>>,
     /// `None` when mm-core runs without the raw pool (monetization off): no recording rows.
     pub pg_pool: Option<&'a sqlx::PgPool>,
+    /// The public catalogue's pool (`signup_pool`): present with payments off too.
+    /// `None` only where a test builds the context by hand.
+    pub catalogue_pool: Option<&'a sqlx::PgPool>,
+    /// Trending's engine, whose cache the end drops with the live row. `None` with
+    /// payments off (no engine) and where a test builds the context by hand.
+    pub trending: Option<&'a mm_recommendations::trending::TrendingEngine>,
     /// `server.public_url` ("" when unset), for the recording.available thumbnail hint.
     pub public_url: &'a str,
     /// Time limit of each mm-switch call in the end path ([`END_SWITCH_CALL_TIMEOUT`]).
@@ -102,6 +108,8 @@ impl<'a> EndContext<'a> {
             // origin, where the publisher publishes.
             switch: state.origin_switch_ref(),
             pg_pool: state.pg_pool.as_ref(),
+            catalogue_pool: Some(crate::guards::catalogue_pool(state)),
+            trending: state.trending_engine.as_deref(),
             public_url: cfg.server.public_url.as_deref().unwrap_or(""),
             switch_call_timeout: END_SWITCH_CALL_TIMEOUT,
         }
@@ -142,7 +150,8 @@ pub struct EndOutcome {
 /// [`RecordingRelease::Withhold`]. So a crashed host's broadcast is finalised exactly like
 /// one the host ended, and no end leaves a recorder writing.
 ///
-/// Media first, in `end_stream`'s historical order, every step best-effort:
+/// Media first, in `end_stream`'s historical order, every step best-effort, with the DB
+/// transition between steps 4 and 5:
 /// 1. LiveKit egress cleanup — only when an open recording row names a LiveKit egress
 ///    (`crate::client::cleanup_livekit_egresses`);
 /// 2. mm-switch `record/finalise` for `stream-{id}` — writes the WebM trailer and closes the
@@ -150,19 +159,28 @@ pub struct EndOutcome {
 ///    mm-core has no pool and keeps no recording row, but the switch still records. The
 ///    call is idempotent (404 when nothing records);
 /// 3. open recording rows flip to `ready`;
-/// 4. MP4 rendition tracking for the mm-switch rows just finalised;
+/// 4. MP4 rendition tracking for the mm-switch rows just finalised, plus
+///    caption-job enqueue for every just-finalised local recording
+///    (`caption_tracker`: a stub outcome until the STT backend lands);
+///
+/// then the DB transition, guarded on `status = 'active'`;
+///
 /// 5. the `stream-{id}` source is removed from the switch (it never removes one itself; a
-///    crashed host's source lingered forever);
+///    crashed host's source lingered forever). mm-switch tells every viewer of the source
+///    at once that the broadcast is over, and the apps confirm by re-reading the room's
+///    streams, which is why the row must already say `ended` here;
 /// 6. the SFU room is deleted.
 ///
 /// Each mm-switch call is limited to `ctx.switch_call_timeout`.
 ///
-/// Then the DB transition, guarded on `status = 'active'` — the only step whose failure is
-/// returned (the host gets an error, the sweep retries next tick; steps 1-6 are
-/// idempotent). Only the call that actually ends the stream goes on to the metrics, the
-/// terminal marker, `feed.broadcast.ended`, and `feed.recording.available` per ready
-/// recording: a second end (the host tapping Stop after the sweep ended the broadcast, or
-/// the sweep acting on a row the host ended meanwhile) repeats the media cleanup only.
+/// The DB transition is the only step whose failure is returned (the host gets an error,
+/// the sweep retries next tick — the row is still active — and every media step is
+/// idempotent), and it is returned only after steps 5-6, so the media is cut regardless.
+/// Only the call that actually ends the stream goes on to the metrics, the terminal
+/// marker, `feed.broadcast.ended`, and `feed.recording.available` per ready recording: a
+/// second end (the host tapping Stop after the sweep ended the broadcast, or the sweep
+/// acting on a row the host ended meanwhile) repeats the media cleanup only, steps 5-6
+/// included.
 pub async fn end_and_finalise_stream(
     ctx: &EndContext<'_>,
     stream: &Stream,
@@ -207,13 +225,16 @@ pub async fn end_and_finalise_stream_with_reason(
         }
     }
 
-    // 2. Close the switch recorder before the row says `ready`.
-    if let Some(switch) = ctx.switch
-        && let Err(e) =
-            switch_call(ctx.switch_call_timeout, switch.record_finalise(&source_id)).await
-    {
-        tracing::warn!(stream_id = %stream.id, source = %source_id, error = %e,
-            "end: mm-switch record finalise failed");
+    // 2. Close the switch recorder before the row says `ready`. A live
+    // captions VTT rendered from tap finals rides back here (None when the
+    // stream never opted in or stayed silent).
+    let mut live_vtt: Option<mm_core::switch_client::LiveVtt> = None;
+    if let Some(switch) = ctx.switch {
+        match switch_call_value(ctx.switch_call_timeout, switch.record_finalise(&source_id)).await {
+            Ok(v) => live_vtt = v,
+            Err(e) => tracing::warn!(stream_id = %stream.id, source = %source_id, error = %e,
+                "end: mm-switch record finalise failed"),
+        }
     }
 
     // 3-4. Recording rows.
@@ -226,7 +247,49 @@ pub async fn end_and_finalise_stream_with_reason(
         if let Some(switch) = ctx.switch {
             track_switch_mp4s(pool, switch, &stream.id).await;
         }
+        // Live captions VTT (P2): the switch rendered it from tap finals,
+        // so mark the row ready directly — the worker only polls `pending`
+        // and the enqueue below no-ops on the existing row. Must precede
+        // the enqueue: a pending row first would invite a redundant worker
+        // transcription over the same storage key.
+        if let Some(vtt) = live_vtt {
+            crate::caption_tracker::mark_live_vtt_ready(
+                pool,
+                &vtt.recording_id,
+                &vtt.storage_key,
+            )
+            .await;
+        }
+        // Caption consent (V057): only schedule STT work when the streamer
+        // opted in (per-broadcast override wins, else the creator default).
+        // Unknown/error reads fail closed — no STT without a clear yes.
+        match mm_db::captions_db::for_broadcast(pool, &stream.id).await {
+            Ok(Some(b)) if b.opt_in.opted_in() => {
+                crate::caption_tracker::enqueue_caption_jobs(pool, &stream.id).await;
+            }
+            Ok(_) => {
+                tracing::info!(stream_id = %stream.id, "captions not opted in; skipping caption jobs");
+            }
+            Err(e) => {
+                tracing::warn!(stream_id = %stream.id, error = %e,
+                    "caption consent unreadable; skipping caption jobs");
+            }
+        }
+        // Dynamic TURN rows for this stream die here (fast path; the 60s
+        // reaper is the backstop for crashed hosts and non-stream calls).
+        // Best-effort like every media step: a missed revoke only costs one
+        // row lifetime, never a stuck credential.
+        if let Err(e) = mm_db::turn_db::revoke_turn_users_for_call(pool, &stream.id).await {
+            tracing::warn!(stream_id = %stream.id, error = %e,
+                "end: TURN row revoke failed, reaper will clean up");
+        }
     }
+
+    // The DB transition, before the switch source goes (see the doc comment: removing it
+    // tells the viewers, and what they re-read must already say ended). Its error waits
+    // until steps 5-6 have run: the media is cut whatever the database does — a
+    // force-stopped broadcast must not keep reaching viewers until the sweep retries.
+    let ended = mctx.db.end_stream_if_active(&stream_id).await;
 
     // 5. The switch source. After finalise: removing a source does not close its recorder.
     if let Some(switch) = ctx.switch
@@ -243,7 +306,7 @@ pub async fn end_and_finalise_stream_with_reason(
         tracing::debug!(stream_id = %stream.id, error = %e, "end: SFU room delete failed");
     }
 
-    if !mctx.db.end_stream_if_active(&stream_id).await? {
+    if !ended? {
         tracing::info!(stream_id = %stream.id,
             "end: stream was already ended; repeated the media cleanup only");
         return Ok(EndOutcome { ended_now: false, marker_written: false, withheld_recordings: Vec::new() });
@@ -288,7 +351,7 @@ pub async fn end_and_finalise_stream_with_reason(
         stream.feed_started_event_id.clone(),
     );
     if let Err(e) =
-        events::emit_feed_broadcast_ended(mctx.hs_client, &room.matrix_room_id, &feed_ended_content)
+        crate::matrix_writes::emit_feed_broadcast_ended(mctx, &room.matrix_room_id, &feed_ended_content)
             .await
     {
         tracing::warn!(
@@ -305,6 +368,21 @@ pub async fn end_and_finalise_stream_with_reason(
         announce_ready_recordings(ctx, pool, stream, &room.matrix_room_id, duration_ms).await;
     }
 
+    // Public catalogue (V070, C1): the live entry dies with the stream, and trending's
+    // cached list with it.
+    if let Some(pool) = ctx.catalogue_pool
+        && let Err(e) = mm_db::catalog_db::tombstone(
+            pool,
+            &mctx.matrix.server_name,
+            "live",
+            &stream.id,
+        )
+        .await
+    {
+        tracing::warn!(stream_id = %stream.id, error = %e, "catalogue live tombstone failed");
+    }
+    crate::catalogue::invalidate_trending(ctx.trending).await;
+
     Ok(EndOutcome { ended_now: true, marker_written: terminal.is_some(), withheld_recordings })
 }
 
@@ -313,6 +391,17 @@ async fn switch_call(
     limit: Duration,
     call: impl std::future::Future<Output = Result<(), String>>,
 ) -> Result<(), String> {
+    tokio::time::timeout(limit, call)
+        .await
+        .unwrap_or_else(|_| Err(format!("no answer within {} ms", limit.as_millis())))
+}
+
+/// [`switch_call`] for calls that return a value (record finalise hands
+/// back the live VTT the switch rendered, if any).
+async fn switch_call_value<T>(
+    limit: Duration,
+    call: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
     tokio::time::timeout(limit, call)
         .await
         .unwrap_or_else(|_| Err(format!("no answer within {} ms", limit.as_millis())))
@@ -408,6 +497,28 @@ async fn announce_ready_recordings(
             return;
         }
     };
+    // Ready caption tracks for this stream's recordings (V057): the feed
+    // carries the source-language VTT hint + summary alongside the
+    // thumbnail hint. Best-effort like everything here — a captions table
+    // that predates V057 (or any query failure) just means no hints.
+    let captions: Vec<(String, String, String, Option<String>, Option<String>)> =
+        match sqlx::query_as(
+            "SELECT c.recording_id, c.lang, c.kind, c.storage_key, c.summary_text \
+             FROM mm_recording_captions c JOIN mm_recordings r ON r.id = c.recording_id \
+             WHERE r.stream_id = $1 AND c.status = 'ready' AND c.storage_key IS NOT NULL \
+             ORDER BY c.recording_id, c.lang, c.kind",
+        )
+        .bind(&stream.id)
+        .fetch_all(pool)
+        .await
+        {
+            Ok(tracks) => tracks,
+            Err(e) => {
+                tracing::warn!(stream_id = %stream.id, error = %e,
+                    "Failed to query caption tracks for feed.recording.available emission");
+                Vec::new()
+            }
+        };
     let public_url = ctx.public_url.trim_end_matches('/');
     for (rec_id, title, rec_duration_ms, storage_key, storage_backend) in rows {
         let thumbnail_url_hint = if storage_backend == "local" && !public_url.is_empty() {
@@ -421,6 +532,27 @@ async fn announce_ready_recordings(
         } else {
             None
         };
+        // Prefer the English source track; fall back to the first ready
+        // track by (lang, kind). Same for the summary text.
+        let mut caption_url_hint: Option<String> = None;
+        let mut summary: Option<String> = None;
+        for (track_rec, lang, kind, key, track_summary) in &captions {
+            if *track_rec != rec_id {
+                continue;
+            }
+            if !public_url.is_empty()
+                && let Some(k) = key.as_deref()
+                && let Some(url) = crate::caption_tracker::vtt_url(public_url, k)
+                && (caption_url_hint.is_none() || (lang == "en" && kind == "source"))
+            {
+                caption_url_hint = Some(url);
+            }
+            if let Some(s) = track_summary.as_deref().filter(|s| !s.is_empty())
+                && (summary.is_none() || lang == "en")
+            {
+                summary = Some(s.to_string());
+            }
+        }
         let content = events::build_feed_recording_available(
             &stream.id,
             &rec_id,
@@ -428,12 +560,94 @@ async fn announce_ready_recordings(
             title.as_deref(),
             rec_duration_ms.unwrap_or(stream_duration_ms),
             thumbnail_url_hint,
+            caption_url_hint,
+            summary,
         );
         if let Err(e) =
-            events::emit_feed_recording_available(ctx.marker.hs_client, matrix_room_id, &content).await
+            crate::matrix_writes::emit_feed_recording_available(&ctx.marker, matrix_room_id, &content)
+                .await
         {
             tracing::warn!(stream_id = %stream.id, recording_id = %rec_id, error = %e,
                 "Failed to emit feed recording.available event");
+        }
+        // New-video follow fan-out (V065): same content into qualifying
+        // followers' personal rooms. Best-effort like the emit above.
+        crate::follow_rooms::notify_new_video(&ctx.marker, stream, &content).await;
+        // Public catalogue (V070, C1): VOD entry for this recording, only when the
+        // stream's room is a listed channel (its `kind=room` row exists; a failed
+        // lookup writes nothing) and the stream, as stored now, is discoverable and
+        // not E2EE: `stream` was read when the end began, and an unlist may have
+        // landed since. A failed read writes nothing.
+        let current = match ctx.marker.db.get_stream(&StreamId(stream.id.clone())).await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(stream_id = %stream.id, error = %e,
+                    "catalogue: stream re-read failed, no vod row");
+                None
+            }
+        };
+        if let Some(pool) = ctx.catalogue_pool
+            && let Some(stream) = current.as_ref()
+            && stream.discoverable
+            && !stream.e2ee_enabled
+            && room_listed_for_vod(
+                pool,
+                &ctx.marker.matrix.server_name,
+                matrix_room_id,
+                &rec_id,
+            )
+            .await
+        {
+            let category_slug = match stream.category_id {
+                Some(cid) => ctx.marker.db.get_categories().await.ok().and_then(|cats| {
+                    cats.into_iter().find(|c| c.id == cid).and_then(|c| c.slug)
+                }),
+                None => None,
+            };
+            if let Some(entry) = mm_db::catalog_db::vod_entry(
+                &ctx.marker.matrix.server_name,
+                stream,
+                &rec_id,
+                title.as_deref(),
+                matrix_room_id,
+                category_slug,
+                content.thumbnail_url_hint.clone(),
+            ) && let Err(e) = mm_db::catalog_db::upsert_entry(pool, &entry).await
+            {
+                tracing::warn!(stream_id = %stream.id, recording_id = %rec_id, error = %e,
+                    "catalogue vod upsert failed");
+            }
+        }
+    }
+}
+
+/// Is `matrix_room_id` a listed channel of `origin` (so its recordings may be
+/// catalogued)? Fails closed: a lookup error is logged and counts as "no".
+async fn room_listed_for_vod(
+    pool: &sqlx::PgPool,
+    origin: &str,
+    matrix_room_id: &str,
+    recording_id: &str,
+) -> bool {
+    match mm_db::catalog_db::local_room_listed(pool, origin, matrix_room_id).await {
+        Ok(listed) => {
+            if !listed {
+                tracing::debug!(
+                    recording_id,
+                    room_id = matrix_room_id,
+                    "catalogue: room is not a listed channel, no vod row"
+                );
+            }
+            listed
+        }
+        Err(e) => {
+            tracing::warn!(
+                recording_id,
+                room_id = matrix_room_id,
+                error = %e,
+                "catalogue: channel lookup failed, no vod row"
+            );
+            false
         }
     }
 }
@@ -531,16 +745,17 @@ pub async fn finalise_open_recordings_with(
     .await
     .unwrap_or_default();
 
+    let mut live_vtts: Vec<mm_core::switch_client::LiveVtt> = Vec::new();
     for eid in open.into_iter().flatten() {
         if let Some(source) = eid.strip_prefix("mm-switch:") {
             // Idempotent on 404, so finalising an already-finalised recording is a
             // no-op rather than an error — which is what lets the ladder retry.
-            if let Some(switch) = switch
-                && let Err(e) =
-                    switch_call(END_SWITCH_CALL_TIMEOUT, switch.record_finalise(source)).await
-            {
-                tracing::warn!(source = %source, error = %e,
-                    "mm-switch record finalise failed");
+            if let Some(switch) = switch {
+                match switch_call_value(END_SWITCH_CALL_TIMEOUT, switch.record_finalise(source)).await {
+                    Ok(v) => live_vtts.extend(v),
+                    Err(e) => tracing::warn!(source = %source, error = %e,
+                        "mm-switch record finalise failed"),
+                }
             }
         } else if let Some(sfu) = sfu
             && let Err(e) = sfu.stop_egress(&eid).await
@@ -552,7 +767,13 @@ pub async fn finalise_open_recordings_with(
 
     // Publish: the ladder stops a recording to stop its cost; the VOD stays the
     // broadcaster's, exactly as when the host stops it.
-    mark_recordings_ready(pool, stream_id, RecordingRelease::Publish).await.len() as u64
+    let n = mark_recordings_ready(pool, stream_id, RecordingRelease::Publish).await.len() as u64;
+    // Live tap finals rendered by the switch: mark ready directly (same
+    // skip-the-worker reasoning as the host end path).
+    for vtt in live_vtts {
+        crate::caption_tracker::mark_live_vtt_ready(pool, &vtt.recording_id, &vtt.storage_key).await;
+    }
+    n
 }
 
 /// `finalize_stream_marker`, carrying an explanation for the viewer.
@@ -598,45 +819,74 @@ pub async fn finalize_stream_marker_with_reason(
         }
     };
 
+    // ADR-0011: a stream that started with a legacy write ends with one, and
+    // its key is cleared under both names, even if the legacy contract was
+    // retired in between.
+    let with_legacy = crate::matrix_writes::legacy_for_stream(ctx, stream).await;
+
     // 3. Clear the E2EE key state event (best-effort, independent of the
     //    terminal marker outcome).
-    if stream.e2ee_enabled
-        && let Err(e) = events::clear_e2ee_key(ctx.hs_client, matrix_room_id, &stream.id).await
-    {
-        tracing::warn!(
-            stream_id = %stream.id,
-            room_id = %matrix_room_id,
-            error = %e,
-            "finalize: failed to clear E2EE key state event"
-        );
+    if stream.e2ee_enabled {
+        let clear = crate::matrix_writes::clear_stream_e2ee_key(ctx, matrix_room_id, stream).await;
+        if let Some(e) = clear.first_error() {
+            tracing::warn!(
+                stream_id = %stream.id,
+                room_id = %matrix_room_id,
+                error = %e,
+                "finalize: failed to clear E2EE key state event"
+            );
+        }
     }
 
-    // 4. Terminal event with retry.
+    // 4. Terminal event with retry. Brief 8.1: the anchor write (the legacy
+    //    name while one is written, else the current name) alone decides the
+    //    return value, the success / failure metrics, the retry and the
+    //    backoff. The other name gets one attempt after it; a failure there is
+    //    counted (`mm_matrix_current_name_write_failures_total`) and logged,
+    //    and never delays or fails an end that landed under the legacy name.
     let content = match reason {
         Some(r) => events::StreamEndedEventContent::new(&stream.id, generation).with_reason(r),
         None => events::StreamEndedEventContent::new(&stream.id, generation),
     };
+    let names = crate::matrix_writes::write_names(ctx)
+        .state_names(mm_core::event_namespace::EventSuffix::Stream, with_legacy);
+    let Some((anchor, others)) = names.split_first() else {
+        return None;
+    };
+    let mut anchor_result: Option<String> = None;
     for attempt in 0..TERMINAL_WRITE_ATTEMPTS {
-        match events::publish_stream_ended(ctx.hs_client, matrix_room_id, &content).await {
+        match crate::matrix_writes::send_state(
+            ctx,
+            matrix_room_id,
+            &anchor.event_type,
+            crate::matrix_writes::StatePayload::Ended(&content),
+        )
+        .await
+        {
             Ok(event_id) => {
                 ctx.metrics.stream_terminal_events_total.inc();
-                if let Err(e) = ctx
-                    .db
-                    .set_stream_ended_event_id(&stream_id, &event_id)
-                    .await
-                {
+                let persisted = ctx.db.set_stream_ended_event_id(&stream_id, &event_id).await;
+                let persisted_current = if anchor.legacy {
+                    Ok(())
+                } else {
+                    ctx.db.set_stream_current_ended_event_id(&stream_id, &event_id).await
+                };
+                if let Err(e) = persisted.and(persisted_current) {
                     tracing::warn!(
                         stream_id = %stream.id,
+                        event_type = %anchor.event_type,
                         error = %e,
                         "finalize: failed to persist ended_event_id"
                     );
                 }
-                return Some(event_id);
+                anchor_result = Some(event_id);
+                break;
             }
             Err(e) if attempt + 1 < TERMINAL_WRITE_ATTEMPTS => {
                 tracing::warn!(
                     stream_id = %stream.id,
                     attempt,
+                    event_type = %anchor.event_type,
                     error = %e,
                     "finalize: terminal state event write failed; retrying"
                 );
@@ -647,24 +897,90 @@ pub async fn finalize_stream_marker_with_reason(
                 tracing::error!(
                     stream_id = %stream.id,
                     room_id = %matrix_room_id,
+                    event_type = %anchor.event_type,
                     error = %e,
                     "finalize: terminal state event PERMANENTLY failed — \
                      clients will reconcile via REST"
                 );
-                return None;
             }
         }
     }
-    unreachable!("retry loop returns on every arm")
+    // The current name, once. Nothing later rewrites a current-name marker
+    // left `active` by a failure here: the next stream start in the room
+    // replaces it, and until then content-capable readers see its stale
+    // `updated_at_ms` and reconcile over REST.
+    for name in others {
+        match crate::matrix_writes::send_state(
+            ctx,
+            matrix_room_id,
+            &name.event_type,
+            crate::matrix_writes::StatePayload::Ended(&content),
+        )
+        .await
+        {
+            Ok(event_id) => {
+                if let Err(e) = ctx.db.set_stream_current_ended_event_id(&stream_id, &event_id).await {
+                    tracing::warn!(stream_id = %stream.id, error = %e,
+                        "finalize: failed to persist current_ended_event_id");
+                }
+            }
+            Err(e) => {
+                crate::matrix_writes::note_current_name_failure(ctx, &name.event_type);
+                tracing::warn!(
+                    stream_id = %stream.id,
+                    room_id = %matrix_room_id,
+                    event_type = %name.event_type,
+                    error = %e,
+                    "finalize: terminal write under the current name failed (the legacy one \
+                     decides the end)"
+                );
+            }
+        }
+    }
+    anchor_result
 }
 
-/// Republish the ACTIVE marker for a stream (host resume, S5).
+/// The stream's ACTIVE marker as the room holds it now: the current name first, then the
+/// legacy one (a stream started while the legacy contract was active has both; one started
+/// after it was retired has only the current name). `None` when neither marker in the room
+/// is this stream's (the room has none, or a newer stream's). An error only when no read
+/// found it and a read failed.
+pub async fn read_active_marker(
+    ctx: &MarkerContext<'_>,
+    stream_id: &str,
+    matrix_room_id: &str,
+) -> Result<Option<events::StreamEventContent>, MMError> {
+    let names = crate::matrix_writes::write_names(ctx);
+    let current = names.current(mm_core::event_namespace::EventSuffix::Stream);
+    let legacy = mm_core::event_namespace::EventSuffix::Stream.legacy_name();
+    let mut failure = None;
+    for event_type in std::iter::once(current.as_str()).chain(legacy) {
+        match ctx
+            .hs_client
+            .get_stream_state_of(matrix_room_id, event_type)
+            .await
+        {
+            Ok(Some(marker)) if marker.stream_id == stream_id => return Ok(Some(marker)),
+            Ok(_) => {}
+            Err(e) => failure = Some(e),
+        }
+    }
+    match failure {
+        Some(e) => Err(e),
+        None => Ok(None),
+    }
+}
+
+/// Republish the ACTIVE marker for a stream (stream-info edit, `PATCH /streams/{id}`).
+/// Host resume no longer calls this: it keeps the stored marker and its id.
 ///
 /// Bumps `marker_generation`, stamps `updated_at_ms`/`started_at_ms` onto
-/// the provided base content, publishes it, and persists the new state-event
-/// id. Returns `(event_id, generation)` on success; `None` on publish
-/// failure (best-effort — a resume must not fail because the marker write
-/// did).
+/// the provided base content and publishes it under the names the stream's
+/// writes use. Neither stored id moves: comments and reactions hang off
+/// `state_event_id`, and moving only `current_state_event_id` would make the
+/// stream look legacy-anchored ([`crate::matrix_writes::stream_is_legacy_anchored`]).
+/// Returns `(event_id, generation)` on success; `None` on publish failure
+/// (best-effort — an edit must not fail because the marker write did).
 pub async fn republish_active_marker(
     ctx: &MarkerContext<'_>,
     stream: &Stream,
@@ -687,27 +1003,24 @@ pub async fn republish_active_marker(
     content.started_at_ms = stream.started_at.timestamp_millis();
     content.updated_at_ms = chrono::Utc::now().timestamp_millis();
 
-    match events::publish_stream_active(ctx.hs_client, matrix_room_id, &content).await {
-        Ok(event_id) => {
-            if let Err(e) = ctx
-                .db
-                .set_stream_state_event_id(&stream_id, &event_id)
-                .await
-            {
-                tracing::warn!(
-                    stream_id = %stream.id,
-                    error = %e,
-                    "republish: failed to persist new state_event_id"
-                );
-            }
-            Some((event_id, generation))
-        }
-        Err(e) => {
+    // ADR-0011: both names while the stream's writes include the legacy one.
+    let with_legacy = crate::matrix_writes::legacy_for_stream(ctx, stream).await;
+    let write = crate::matrix_writes::write_state(
+        ctx,
+        matrix_room_id,
+        crate::matrix_writes::write_names(ctx)
+            .state_names(mm_core::event_namespace::EventSuffix::Stream, with_legacy),
+        crate::matrix_writes::StatePayload::Active(&content),
+    )
+    .await;
+    match write.anchor_id() {
+        Some(event_id) => Some((event_id.to_string(), generation)),
+        None => {
             tracing::warn!(
                 stream_id = %stream.id,
                 room_id = %matrix_room_id,
-                error = %e,
-                "republish: failed to publish resumed active marker"
+                error = ?write.first_error(),
+                "republish: failed to publish the edited active marker"
             );
             None
         }
@@ -761,9 +1074,6 @@ pub fn sweep_considers_occupied(room: RoomLookup, switch_live: Option<bool>) -> 
     switch_live == Some(true) || matches!(room, RoomLookup::Participants(n) if n > 0)
 }
 
-/// mm-switch's `type` of a source fed by a host's WebRTC publish (`WebRTCSource.Type()`).
-const WEBRTC_SOURCE_TYPE: &str = "webrtc";
-
 /// Time limit of the sweep's one mm-switch source listing per tick.
 pub const SWITCH_LIST_TIMEOUT_SECS: u64 = 5;
 
@@ -789,30 +1099,19 @@ pub async fn switch_live_sources_within(
     switch: Option<&SwitchClient>,
     limit: Duration,
 ) -> Option<HashSet<String>> {
-    let client = switch?;
-    match tokio::time::timeout(limit, client.list_sources()).await {
-        Ok(Ok(sources)) => Some(
-            sources
-                .into_iter()
-                .filter(|s| s.active && s.source_type == WEBRTC_SOURCE_TYPE)
-                .map(|s| s.id)
-                .collect(),
-        ),
-        Ok(Err(error)) => {
-            tracing::warn!(
-                error = %error,
-                "stream sweep: mm-switch source list unavailable; judging liveness by LiveKit alone this tick"
-            );
-            None
-        }
-        Err(_) => {
-            tracing::warn!(
-                limit_ms = limit.as_millis() as u64,
-                "stream sweep: mm-switch source list timed out; judging liveness by LiveKit alone this tick"
-            );
-            None
-        }
-    }
+    let states = crate::stream_pause::switch_source_states_within(
+        switch,
+        limit,
+        "the sweep judges unmarked streams by LiveKit alone and leaves paused streams as they are",
+    )
+    .await?;
+    Some(
+        states
+            .into_iter()
+            .filter(|(_, state)| state.active)
+            .map(|(id, _)| id)
+            .collect(),
+    )
 }
 
 /// Outcome of one liveness sweep tick.
@@ -826,6 +1125,8 @@ pub struct SweepReport {
     pub marker_failures: usize,
     /// The subset of `ended` ended for running past `streaming.max_broadcast_secs`.
     pub over_max_duration: Vec<String>,
+    /// The subset of `ended` ended for being paused past `streaming.auto_end_grace_secs`.
+    pub ended_paused: Vec<String>,
 }
 
 /// The two rules one sweep tick enforces; `None` turns a rule off. They are independent:
@@ -986,6 +1287,42 @@ impl StreamSweeper {
                 continue;
             };
             let switch_live = live_sources.map(|live| live.contains(&switch_source_id(&stream.id)));
+
+            // A marked (paused) stream is judged by its DB mark, which survives restarts:
+            // no in-memory clock, and never ended while its source is live again.
+            if let Some(paused_since) = stream.paused_since {
+                self.empty_since.remove(&stream.id);
+                // Live or unknown (switch list unreadable) both skip: a round that cannot
+                // read the list changes nothing.
+                if switch_live != Some(false) {
+                    continue;
+                }
+                let paused_for = chrono::Utc::now()
+                    .signed_duration_since(paused_since)
+                    .to_std()
+                    .unwrap_or(Duration::ZERO);
+                if paused_for < grace {
+                    continue;
+                }
+                tracing::info!(
+                    stream_id = %stream.id,
+                    host = %stream.host_user_id,
+                    paused_secs = paused_for.as_secs(),
+                    "stream sweep: auto-ending stream paused past the grace window"
+                );
+                if let Some(outcome) = self.auto_end_stream(ectx, stream).await
+                    && outcome.ended_now
+                {
+                    mm_core::metrics_global::STREAM_PAUSE_SECONDS.observe(paused_for.as_secs_f64());
+                    report.ended.push(stream.id.clone());
+                    report.ended_paused.push(stream.id.clone());
+                    if !outcome.marker_written {
+                        report.marker_failures += 1;
+                    }
+                }
+                continue;
+            }
+
             let occupied =
                 sweep_considers_occupied(lookup_room(ectx.sfu, stream).await, switch_live);
 
@@ -1085,7 +1422,12 @@ pub async fn sweep_tick(
 pub async fn run_stream_sweep(state: &SharedState, sweeper: &mut StreamSweeper) -> SweepReport {
     let cfg = state.config();
     let live_sources = if sweep_grace(&cfg).is_some() {
-        switch_live_sources(state.origin_switch_ref().map(|c| c.as_ref())).await
+        match state.origin_switch_ref() {
+            Some(switch) => switch_live_sources(Some(switch.as_ref())).await,
+            // No switch configured: nothing is live there, so a paused stream still ends at
+            // the limit. For an unmarked stream `None` and `Some(false)` judge the same.
+            None => Some(HashSet::new()),
+        }
     } else {
         None
     };

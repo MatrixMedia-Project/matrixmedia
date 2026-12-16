@@ -3,7 +3,9 @@
 //! Resolves the effective [`TierPermissions`] for a `(subscriber, room)` pair
 //! and enforces a single capability against it. The result is cached for 60s in
 //! `AppState::permissions_cache` so tier/permission edits propagate within a
-//! minute without a realtime push (the V1 contract).
+//! minute without a realtime push (the V1 contract). A subscription that starts
+//! or ends is visible at once: every path that changes one calls
+//! [`invalidate_subscription`].
 //!
 //! ## Resolution rule
 //! 1. Find the subscriber's highest-level active subscription in this room
@@ -21,7 +23,7 @@
 //! governs *which paid tier* may access a specific stream/recording. Handlers
 //! apply both where relevant.
 
-use std::sync::Arc;
+use std::time::Duration;
 
 use mm_core::error::{ErrorCode, MMError};
 use mm_core::permissions::TierPermissions;
@@ -38,14 +40,37 @@ pub async fn effective_permissions(
     creator_user_id: &str,
     room_id: &str,
 ) -> Result<TierPermissions, ApiError> {
+    Ok(effective_permissions_in(
+        &state.permissions_cache,
+        state.pg_pool.as_ref(),
+        subscriber_user_id,
+        creator_user_id,
+        room_id,
+    )
+    .await)
+}
+
+/// [`effective_permissions`] over the two things it reads, the cache and the
+/// pool, for callers factored over their dependencies rather than the whole
+/// state (the live viewer gate, `client::authorize_viewer`).
+pub async fn effective_permissions_in(
+    cache: &moka::future::Cache<(String, String), TierPermissions>,
+    pg_pool: Option<&sqlx::PgPool>,
+    subscriber_user_id: &str,
+    creator_user_id: &str,
+    room_id: &str,
+) -> TierPermissions {
     let key = (subscriber_user_id.to_owned(), room_id.to_owned());
-    if let Some(cached) = state.permissions_cache.get(&key).await {
-        return Ok(cached);
+    if let Some(cached) = cache.get(&key).await {
+        return cached;
     }
-    let resolved =
-        resolve_effective_permissions(state, subscriber_user_id, creator_user_id, room_id).await?;
-    state.permissions_cache.insert(key, resolved).await;
-    Ok(resolved)
+    let resolved = match pg_pool {
+        Some(pool) => resolve_with_pool(pool, subscriber_user_id, creator_user_id, room_id).await,
+        // No monetization backend — fail open to spectator (read + tip).
+        None => TierPermissions::spectator_default(),
+    };
+    cache.insert(key, resolved).await;
+    resolved
 }
 
 /// Enforce a single capability for `(subscriber, room)`. Returns
@@ -57,7 +82,30 @@ pub async fn require_permission(
     room_id: &str,
     predicate: fn(&TierPermissions) -> bool,
 ) -> Result<(), ApiError> {
-    let perms = effective_permissions(state, subscriber_user_id, creator_user_id, room_id).await?;
+    require_permission_in(
+        &state.permissions_cache,
+        state.pg_pool.as_ref(),
+        subscriber_user_id,
+        creator_user_id,
+        room_id,
+        predicate,
+    )
+    .await
+}
+
+/// [`require_permission`] over the cache and the pool; see
+/// [`effective_permissions_in`].
+pub async fn require_permission_in(
+    cache: &moka::future::Cache<(String, String), TierPermissions>,
+    pg_pool: Option<&sqlx::PgPool>,
+    subscriber_user_id: &str,
+    creator_user_id: &str,
+    room_id: &str,
+    predicate: fn(&TierPermissions) -> bool,
+) -> Result<(), ApiError> {
+    let perms =
+        effective_permissions_in(cache, pg_pool, subscriber_user_id, creator_user_id, room_id)
+            .await;
     if predicate(&perms) {
         Ok(())
     } else {
@@ -93,8 +141,9 @@ pub async fn resolve_with_pool(
 ) -> TierPermissions {
     // 1. Highest active subscription in this room (room-scoped first; fall back
     //    to the creator-wide ladder when the subscription is not room-scoped).
-    //    `current_period_end > now()` and `status = 'active'` mirror the
-    //    EntitlementService contract.
+    //    The status/period predicate mirrors the EntitlementService contract
+    //    exactly, including the past_due grace (TWITCH-70): keep the two in
+    //    lockstep or the gate and the entitlement check will disagree.
     let active: Option<serde_json::Value> = sqlx::query_scalar(
         "SELECT t.permissions
            FROM mm_subscriptions s
@@ -102,14 +151,16 @@ pub async fn resolve_with_pool(
           WHERE s.subscriber_user_id = $1
             AND s.creator_user_id = $2
             AND COALESCE(s.room_id, '') IN ($3, '')
-            AND s.status = 'active'
-            AND s.current_period_end > now()
+            AND ((s.status = 'active' AND s.current_period_end > now())
+              OR (s.status = 'past_due'
+                  AND s.past_due_since + ($4 || ' days')::interval > now()))
           ORDER BY (COALESCE(s.room_id, '') = $3) DESC, t.tier_level DESC
           LIMIT 1",
     )
     .bind(subscriber_user_id)
     .bind(creator_user_id)
     .bind(room_id)
+    .bind(mm_payment::entitlement::PAST_DUE_GRACE_DAYS.to_string())
     .fetch_optional(pool)
     .await
     .ok()
@@ -149,15 +200,78 @@ fn perms_from_blob(blob: serde_json::Value) -> TierPermissions {
     serde_json::from_value(blob).unwrap_or_else(|_| TierPermissions::spectator_default())
 }
 
+/// The cache behind `AppState::permissions_cache`, keyed
+/// `(subscriber_user_id, matrix_room_id)`.
+pub type PermissionsCache = moka::future::Cache<(String, String), TierPermissions>;
+
+/// Build the permissions cache: a 60s TTL, with invalidation closures enabled
+/// so [`invalidate_subscription`] can drop every room of one subscriber.
+pub fn new_permissions_cache() -> PermissionsCache {
+    moka::future::Cache::builder()
+        .max_capacity(50_000)
+        .time_to_live(Duration::from_secs(60))
+        .support_invalidation_closures()
+        .build()
+}
+
 /// Invalidate the cached permissions for a `(subscriber, room)` pair. Call
 /// after a subscription or tier-permission change to drop the ≤60s staleness
 /// window for that user.
-pub async fn invalidate(
-    cache: &Arc<moka::future::Cache<(String, String), TierPermissions>>,
-    subscriber_user_id: &str,
-    room_id: &str,
-) {
+pub async fn invalidate(cache: &PermissionsCache, subscriber_user_id: &str, room_id: &str) {
     cache
         .invalidate(&(subscriber_user_id.to_owned(), room_id.to_owned()))
         .await;
+}
+
+/// Drop what a subscription's change of state makes stale, so the next gate
+/// check re-resolves from the database. `room_id` is the subscription's own
+/// scope: a room-scoped one touches only that room. A creator-wide one (`None`)
+/// applies to every room of its creator, and since the key holds no creator,
+/// every cached room of the subscriber goes; a needless re-resolve elsewhere is
+/// cheap next to serving a paid (or cancelled) user the old answer.
+pub async fn invalidate_subscription(
+    cache: &PermissionsCache,
+    subscriber_user_id: &str,
+    room_id: Option<&str>,
+) {
+    if let Some(room_id) = room_id {
+        return invalidate(cache, subscriber_user_id, room_id).await;
+    }
+    let subscriber = subscriber_user_id.to_owned();
+    if let Err(e) = cache.invalidate_entries_if(move |key, _| key.0 == subscriber) {
+        // Only a cache not built by `new_permissions_cache` lands here.
+        tracing::error!(error = %e, "permissions cache cannot invalidate by subscriber; clearing it");
+        cache.invalidate_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(subscriber: &str, room: &str) -> (String, String) {
+        (subscriber.to_owned(), room.to_owned())
+    }
+
+    #[tokio::test]
+    async fn a_creator_wide_change_drops_every_room_of_that_subscriber_and_no_one_else() {
+        let cache = new_permissions_cache();
+        let perms = TierPermissions::spectator_default();
+        for k in [
+            key("@bob:s", "!a:s"),
+            key("@bob:s", "!b:s"),
+            key("@carol:s", "!a:s"),
+        ] {
+            cache.insert(k, perms).await;
+        }
+
+        invalidate_subscription(&cache, "@bob:s", None).await;
+
+        assert!(cache.get(&key("@bob:s", "!a:s")).await.is_none());
+        assert!(cache.get(&key("@bob:s", "!b:s")).await.is_none());
+        assert!(
+            cache.get(&key("@carol:s", "!a:s")).await.is_some(),
+            "another subscriber's entries stay cached"
+        );
+    }
 }

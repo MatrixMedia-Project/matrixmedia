@@ -17,17 +17,36 @@
 //! gate lets a broadcast continue that a longer horizon would have stopped. Getting
 //! that backwards would stop broadcasts that could afford to run.
 //!
-//! **There is no broadcaster tier.** Design §20's Open / Verified / Funded ladder is
-//! not in the schema, so `transcode_enabled` uses the only signal that exists: a
-//! funded wallet. That matches the owner's decision — *"transcode only for payed
-//! users; for free, a single rate"* — but it is a proxy, not the model.
+//! **The broadcaster tier is not this quote's business.** It used to be: with
+//! design §20's Open / Verified / Funded ladder absent from the schema, this quote
+//! answered `broadcaster_is_paying` from the only signal there was, a funded wallet.
+//! That proxy is gone. The tier now reaches the planner through the funding inputs
+//! (`FundingInputs`, built by the runner per broadcast), and this quote answers only what the
+//! wallet can spend and what the wallet pays for.
+//!
+//! **It counts what the wallet pays for, and only that.** A transcoder funded by the
+//! platform (`mm_fleet_nodes.funding <> 'wallet'`) is not in the projection, and the
+//! balance is net of usage already metered but not yet charged — the same backlog the
+//! ladder's quote subtracts (review A11) — so the planner does not order capacity on
+//! money already owed.
 
 use async_trait::async_trait;
 use mm_core::fleet::billing::BillingIncrement;
 use mm_db::wallet_db::PgWalletDb;
 use sqlx::PgPool;
 
+use crate::ladder_billing::{available_after_owed, owed_minor, UNRATED_USAGE_SQL};
 use crate::runner::{BillingSource, BroadcastBilling};
+
+/// Nodes serving a broadcast **that the wallet pays for**, per flavor. A transcoder
+/// funded by anyone else (`funding <> 'wallet'`, e.g. `platform_ads`) is not the
+/// wallet's cost, so neither quote may project it against the wallet (design §4.3).
+/// Fan-out and edge nodes are always counted. Shared by both billing quotes.
+pub(crate) const WALLET_NODE_COUNTS_SQL: &str = "SELECT flavor, count(*)::BIGINT
+   FROM mm_fleet_nodes
+  WHERE mm_node_id LIKE $1 AND state <> 'gone'
+    AND (flavor <> 'transcode' OR funding = 'wallet')
+  GROUP BY flavor";
 
 /// Per-unit prices for one currency, as read from `mm_rate_card`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -36,6 +55,8 @@ pub struct RateCard {
     pub node_minute_minor: i64,
     pub gpu_minute_minor: i64,
     pub egress_gb_minor: i64,
+    /// One relay-hour (the relay-hour meter's unit); 0 when the card has no such row.
+    pub relay_hour_minor: i64,
 }
 
 pub struct WalletBillingSource {
@@ -104,10 +125,10 @@ impl WalletBillingSource {
 ///
 /// Split out because the two callers need different rules. The planner must refuse a
 /// card with no `node_minute` price: it projects fan-out nodes, and a zero projection
-/// authorises an empty wallet to provision. The ladder must not: on the origin-only
-/// fleet (`frozen`, the default) a broadcast runs no nodes, and an egress-only card
-/// prices everything it actually uses. The ladder's own rule — every unit IN USE must
-/// have a price — lives in [`project_run_cost_minor`].
+/// authorises an empty wallet to provision. The account quote must not: on the
+/// origin-only fleet (`frozen`, the default) a broadcast runs no nodes, and an
+/// egress-only card prices everything it actually uses. The account quote's own rule — every unit IN USE
+/// must have a price — lives in [`crate::credit_source`].
 pub async fn read_rate_card(pool: &PgPool, currency: &str) -> Result<RateCard, String> {
     let rows: Vec<(i32, String, i64)> = sqlx::query_as(
         "SELECT version, unit, price_minor
@@ -138,6 +159,7 @@ pub async fn read_rate_card(pool: &PgPool, currency: &str) -> Result<RateCard, S
             "node_minute" => card.node_minute_minor = *price,
             "gpu_minute" => card.gpu_minute_minor = *price,
             "egress_gb" => card.egress_gb_minor = *price,
+            "relay_hour" => card.relay_hour_minor = *price,
             // storage_gb_month is a recurring charge on the recording, not part
             // of a live broadcast's burn rate (§17.2).
             _ => {}
@@ -216,17 +238,12 @@ impl BillingSource for WalletBillingSource {
 
         // Nodes already serving this broadcast. Node ids are `bc-{broadcast}-…`
         // (planner::DesiredNode), which is the link — and it survives teardown
-        // deleting the desired row.
-        let counts: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT flavor, count(*)::BIGINT
-               FROM mm_fleet_nodes
-              WHERE mm_node_id LIKE $1 AND state <> 'gone'
-              GROUP BY flavor",
-        )
-        .bind(format!("bc-{broadcast_id}-%"))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| format!("counting fleet nodes failed: {e}"))?;
+        // deleting the desired row. Only what the wallet pays for.
+        let counts: Vec<(String, i64)> = sqlx::query_as(WALLET_NODE_COUNTS_SQL)
+            .bind(format!("bc-{broadcast_id}-%"))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| format!("counting fleet nodes failed: {e}"))?;
 
         let mut fanout = 0u32;
         let mut transcode = 0u32;
@@ -251,13 +268,29 @@ impl BillingSource for WalletBillingSource {
             BillingIncrement::PerHour,
         );
 
+        // Usage metered and not yet charged is owed from the same balance (review
+        // A11). Non-wallet rows are written already rated, so they are not in it.
+        let unrated: Vec<(String, i64)> = sqlx::query_as(UNRATED_USAGE_SQL)
+            .bind(&host)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| format!("reading unrated usage failed: {e}"))?;
+        let owed = owed_minor(&card, &unrated);
+
         Ok(BroadcastBilling {
-            // spendable, not balance: a wallet at zero with a credit limit can pay.
-            available_balance_minor: wallet.spendable_minor(),
+            // spendable, not balance: a wallet at zero with a credit limit can pay —
+            // less what it already owes.
+            available_balance_minor: available_after_owed(wallet.spendable_minor(), owed),
             projected_cost_minor: projected,
-            // Proxy for design §20's tier ladder, which is not in the schema. Matches
-            // the owner's decision that transcode is for paying broadcasters only.
-            transcode_enabled: wallet.spendable_minor() > 0,
+            // The GPU the planner may be about to order, priced over the same
+            // horizon. Zero on a card without `gpu_minute`, which the planner refuses.
+            transcoder_cost_minor: project_cost_minor(
+                &card,
+                0,
+                1,
+                self.horizon_secs,
+                BillingIncrement::PerHour,
+            ),
         })
     }
 }
@@ -274,6 +307,7 @@ mod tests {
             node_minute_minor: 1,
             gpu_minute_minor: 4,
             egress_gb_minor: 9,
+            relay_hour_minor: 0,
         }
     }
 

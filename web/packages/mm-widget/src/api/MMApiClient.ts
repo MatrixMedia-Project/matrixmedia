@@ -1,4 +1,5 @@
-import type { StreamInfo, AuthResponse, JoinResponse, CreateStreamResponse, MMError, MatrixOpenIdToken, RecordingInfo, RecordingsResponse, DonationFeedResponse, EntitlementCheck, AdDecision, AdCreative, AdStats } from '../types';
+import { clientHeaders } from '@matrixmedia/client';
+import type { StreamInfo, AuthResponse, JoinResponse, CreateStreamResponse, MMError, MatrixOpenIdToken, RecordingInfo, RecordingsResponse, DonationFeedResponse, EntitlementCheck, AdDecision, AdCreative, AdStats, CaptionsOptIn, StreamCaptions } from '../types';
 
 /** Default request timeout in milliseconds. */
 const REQUEST_TIMEOUT_MS = 15_000;
@@ -20,10 +21,18 @@ export class MMApiClient {
   /** In-flight GET dedup map: URL -> Promise. Cleared when the request settles. */
   private inflightGets = new Map<string, Promise<unknown>>();
 
-  constructor(baseUrl: string, getToken: () => string | null) {
+  /** Send `X-MM-Client` to a cross-origin mm-core too (see `clientHeaders`). */
+  private sendClientHeaderCrossOrigin: boolean;
+
+  constructor(
+    baseUrl: string,
+    getToken: () => string | null,
+    opts: { sendClientHeaderCrossOrigin?: boolean } = {},
+  ) {
     // Strip trailing slash
     this.baseUrl = baseUrl.replace(/\/+$/, '');
     this.getToken = getToken;
+    this.sendClientHeaderCrossOrigin = opts.sendClientHeaderCrossOrigin ?? false;
   }
 
   // ---------------------------------------------------------------------------
@@ -86,6 +95,30 @@ export class MMApiClient {
   /** End a stream (host only). */
   async endStream(streamId: string): Promise<void> {
     await this.post<void>(`/streams/${encodeURIComponent(streamId)}/end`, {});
+  }
+
+  // ---------------------------------------------------------------------------
+  // Live captions opt-in
+  // ---------------------------------------------------------------------------
+  //
+  // Frozen contract shared with Creator Studio (mm-dashboard CreatorApiClient):
+  // GET/PUT /streams/{id}/captions answers StreamCaptions. A server without a
+  // captions backend answers 501; non-hosts get 401; unknown streams 404;
+  // a PUT on an ended stream gets 410.
+
+  /** Read this broadcast's captions setting (host only). */
+  async getStreamCaptions(streamId: string): Promise<StreamCaptions> {
+    return this.get<StreamCaptions>(
+      `/streams/${encodeURIComponent(streamId)}/captions`,
+    );
+  }
+
+  /** Save this broadcast's captions setting (host only, active streams). */
+  async putStreamCaptions(streamId: string, optIn: CaptionsOptIn): Promise<StreamCaptions> {
+    return this.put<StreamCaptions>(
+      `/streams/${encodeURIComponent(streamId)}/captions`,
+      { opt_in: optIn },
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -296,6 +329,13 @@ export class MMApiClient {
   private headers(withAuth: boolean): Record<string, string> {
     const h: Record<string, string> = {
       'Content-Type': 'application/json',
+      // ADR-0011: identify the widget to mm-core; only same-origin unless
+      // opted in, since an older mm-core's CORS list lacks the header.
+      ...clientHeaders(
+        this.baseUrl || '/',
+        { platform: 'widget' },
+        { crossOrigin: this.sendClientHeaderCrossOrigin },
+      ),
     };
     if (withAuth) {
       const token = this.getToken();
@@ -343,6 +383,25 @@ export class MMApiClient {
       const res = await fetch(url, {
         method: 'POST',
         headers: this.headers(withAuth),
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      return await this.handleResponse<T>(res);
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
+  private async put<T>(path: string, body: unknown): Promise<T> {
+    const url = `${this.baseUrl}/_mm/client/v1${path}`;
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+    try {
+      const res = await fetch(url, {
+        method: 'PUT',
+        headers: this.headers(true),
         body: JSON.stringify(body),
         signal: controller.signal,
       });

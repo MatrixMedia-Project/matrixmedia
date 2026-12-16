@@ -25,10 +25,26 @@ pub fn routes(state: SharedState) -> Router {
         .route("/creator/me", get(get_my_status))
         .route("/creator/me/defaults", get(get_my_defaults))
         .route("/creator/me/defaults", put(put_my_defaults))
+        .route("/creator/me/transcode", get(get_my_transcode_default))
+        .route("/creator/me/transcode", put(put_my_transcode_default))
+        .route("/creator/me/captions", get(get_my_captions_default))
+        .route("/creator/me/captions", put(put_my_captions_default))
         .route("/creator/me/tiers", get(list_my_tiers))
         .route("/creator/me/tiers/adopt/{platform_tier_id}", post(adopt_platform_tier))
         .route("/creator/me/earnings", get(get_my_earnings))
         .route("/creator/me/subscribers", get(list_my_subscribers))
+        .route("/creator/me/ingest-key", get(get_my_ingest_key))
+        .route("/creator/me/ingest-key", post(create_my_ingest_key))
+        .route("/creator/me/ingest-key/rotate", post(rotate_my_ingest_key))
+        .route("/creator/me/ingest-key/revoke", post(revoke_my_ingest_key))
+        .route(
+            "/creator/me/ingest-key/default-room",
+            put(put_my_ingest_default_room),
+        )
+        .route("/creator/me/keys", get(list_my_keys).post(create_my_key))
+        .route("/creator/me/keys/{id}/rotate", post(rotate_my_key))
+        .route("/creator/me/keys/{id}/revoke", post(revoke_my_key))
+        .route("/plugin-capabilities", get(get_plugin_capabilities))
         .with_state(state)
 }
 
@@ -140,7 +156,7 @@ async fn get_my_status(
     }))
 }
 
-/// Demo-mode helper: create a Stripe Express Connect account against
+/// Demo-mode helper: create a Stripe Connect account (the server mode's type) against
 /// whatever `MM_STRIPE_API_BASE` points at (on the demo server this is
 /// `mm-fakestripe`), then upsert it onto the user's `mm_creator_profiles`
 /// row with `onboarding_complete = true`. Returns the new account id.
@@ -157,8 +173,14 @@ async fn ensure_demo_stripe_account(
         .as_ref()
         .ok_or_else(|| MMError::api(ErrorCode::MonetizationDisabled, "Stripe client not configured"))?;
 
+    let mode = crate::stripe_accounts::server_charge_mode(state);
+    if mode == mm_payment::provider::ChargeMode::Destination {
+        crate::stripe_accounts::warn_destination_mode();
+    }
     let mut params = stripe::CreateAccount::new();
-    params.type_ = Some(stripe::AccountType::Express);
+    params.type_ = Some(mm_payment::stripe::connect::stripe_account_type(
+        mm_payment::provider::ConnectAccountType::for_mode(mode),
+    ));
     params.metadata = Some(std::collections::HashMap::from([
         ("mm_user_id".to_string(), user_id.to_string()),
         ("mm_demo_mode".to_string(), "true".to_string()),
@@ -171,18 +193,24 @@ async fn ensure_demo_stripe_account(
 
     // Single statement: insert the row if missing, otherwise patch the
     // stripe fields on the existing row. display_name defaults to the
-    // MXID since we have nothing better at this point.
+    // MXID since we have nothing better at this point. The fee is the
+    // configured one, as on every other creator insert — never the
+    // column's own default.
     sqlx::query(
         "INSERT INTO mm_creator_profiles
-            (user_id, display_name, stripe_account_id, onboarding_complete)
-         VALUES ($1, $1, $2, true)
+            (user_id, display_name, stripe_account_id, stripe_connect_mode,
+             onboarding_complete, platform_fee_pct)
+         VALUES ($1, $1, $2, $4, true, $3)
          ON CONFLICT (user_id) DO UPDATE
             SET stripe_account_id = EXCLUDED.stripe_account_id,
+                stripe_connect_mode = EXCLUDED.stripe_connect_mode,
                 onboarding_complete = true,
                 updated_at = now()",
     )
     .bind(user_id)
     .bind(&account_id)
+    .bind(state.config().monetization.platform_fee_pct)
+    .bind(mode.as_str())
     .execute(pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
@@ -286,6 +314,138 @@ async fn put_my_defaults(
 }
 
 // ---------------------------------------------------------------------------
+// Transcode default (FR-314a)
+// ---------------------------------------------------------------------------
+//
+// Its own endpoint rather than a field on `CreatorDefaults`: `PUT /defaults`
+// replaces the whole row, so a client built before the field existed would reset
+// the broadcaster's transcode choice every time it saved its tier defaults.
+
+/// The broadcaster's default transcode (GPU ladder) opt-in for their broadcasts.
+/// A broadcast can override it with `PUT /streams/{id}/transcode`. Transcoding
+/// spends the broadcaster's balance and is only provisioned for paying
+/// broadcasters.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TranscodeDefault {
+    pub default_opt_in: bool,
+}
+
+async fn get_my_transcode_default(
+    auth: AuthUser,
+    State(state): State<SharedState>,
+) -> Result<Json<TranscodeDefault>, ApiError> {
+    let pool = state
+        .pg_pool
+        .as_ref()
+        .ok_or_else(|| MMError::api(ErrorCode::FeatureDisabled, "transcode opt-in requires the PostgreSQL backend"))?;
+
+    let default_opt_in = mm_db::transcode_db::broadcaster_default(pool, auth.user_id.0.as_str())
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?;
+    Ok(Json(TranscodeDefault { default_opt_in }))
+}
+
+async fn put_my_transcode_default(
+    auth: AuthUser,
+    State(state): State<SharedState>,
+    Json(req): Json<TranscodeDefault>,
+) -> Result<Json<TranscodeDefault>, ApiError> {
+    let pool = state
+        .pg_pool
+        .as_ref()
+        .ok_or_else(|| MMError::api(ErrorCode::FeatureDisabled, "transcode opt-in requires the PostgreSQL backend"))?;
+
+    mm_db::transcode_db::set_broadcaster_default(pool, auth.user_id.0.as_str(), req.default_opt_in)
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?;
+    tracing::info!(
+        user_id = %auth.user_id.0,
+        default_opt_in = req.default_opt_in,
+        "broadcaster transcode default changed"
+    );
+    Ok(Json(req))
+}
+
+// ---------------------------------------------------------------------------
+// Captions default (VOD captions E2E)
+// ---------------------------------------------------------------------------
+//
+// Its own endpoint rather than a field on `CreatorDefaults`, for the same
+// reason as the transcode default above: `PUT /defaults` replaces the whole
+// row, so a client built before the field existed would reset the
+// broadcaster's captions choice every time it saved its tier defaults.
+// English source tracks only; there is no translation-target / MT surface
+// here. A server without a Postgres backend answers 501
+// (MM_FEATURE_DISABLED), like the transcode default.
+
+/// The broadcaster's default captions opt-in for their broadcasts,
+/// plus the BCP-47 translation targets produced for every captioned
+/// video (V062). A broadcast can override it with
+/// `PUT /streams/{id}/captions`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CaptionsDefault {
+    pub default_opt_in: bool,
+    pub default_target_langs: Vec<String>,
+}
+
+/// PUT accepts either field alone (the dashboard saves the toggle and
+/// the language list separately); omitted fields keep their value.
+#[derive(Debug, Deserialize)]
+pub struct CaptionsDefaultUpdate {
+    pub default_opt_in: Option<bool>,
+    pub default_target_langs: Option<Vec<String>>,
+}
+
+async fn get_my_captions_default(
+    auth: AuthUser,
+    State(state): State<SharedState>,
+) -> Result<Json<CaptionsDefault>, ApiError> {
+    let pool = state
+        .pg_pool
+        .as_ref()
+        .ok_or_else(|| MMError::api(ErrorCode::FeatureDisabled, "captions opt-in requires the PostgreSQL backend"))?;
+
+    let (default_opt_in, default_target_langs) =
+        mm_db::captions_db::captions_default(pool, auth.user_id.0.as_str())
+            .await
+            .map_err(|e| MMError::Database(e.to_string()))?;
+    Ok(Json(CaptionsDefault {
+        default_opt_in,
+        default_target_langs,
+    }))
+}
+
+async fn put_my_captions_default(
+    auth: AuthUser,
+    State(state): State<SharedState>,
+    Json(req): Json<CaptionsDefaultUpdate>,
+) -> Result<Json<CaptionsDefault>, ApiError> {
+    let pool = state
+        .pg_pool
+        .as_ref()
+        .ok_or_else(|| MMError::api(ErrorCode::FeatureDisabled, "captions opt-in requires the PostgreSQL backend"))?;
+
+    let (default_opt_in, default_target_langs) = mm_db::captions_db::set_captions_default(
+        pool,
+        auth.user_id.0.as_str(),
+        req.default_opt_in,
+        req.default_target_langs.as_deref(),
+    )
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
+    tracing::info!(
+        user_id = %auth.user_id.0,
+        default_opt_in,
+        target_langs = ?default_target_langs,
+        "broadcaster captions default changed"
+    );
+    Ok(Json(CaptionsDefault {
+        default_opt_in,
+        default_target_langs,
+    }))
+}
+
+// ---------------------------------------------------------------------------
 // Tiers (own + platform-default fallback)
 // ---------------------------------------------------------------------------
 
@@ -317,7 +477,7 @@ async fn list_my_tiers(
     let room_specific = if let Some(room) = q.room_id.as_deref() {
         sqlx::query(
             "SELECT id, creator_user_id, room_id, name, description, tier_level, price_cents,
-                    currency, perks_json, permissions, is_active, created_at
+                    currency, perks_json, permissions, badge_url, is_active, created_at
              FROM mm_subscription_tiers
              WHERE creator_user_id = $1 AND room_id = $2 AND is_active = true
              ORDER BY tier_level ASC",
@@ -337,14 +497,14 @@ async fn list_my_tiers(
         sqlx::query(
             "WITH own AS (
                  SELECT id, creator_user_id, room_id, name, description, tier_level, price_cents,
-                        currency, perks_json, permissions, is_active, created_at
+                        currency, perks_json, permissions, badge_url, is_active, created_at
                  FROM mm_subscription_tiers
                  WHERE creator_user_id = $1 AND room_id IS NULL AND is_active = true
              )
              SELECT * FROM own
              UNION ALL
              SELECT id, creator_user_id, room_id, name, description, tier_level, price_cents,
-                    currency, perks_json, permissions, is_active, created_at
+                    currency, perks_json, permissions, badge_url, is_active, created_at
              FROM mm_subscription_tiers
              WHERE creator_user_id IS NULL AND room_id IS NULL AND is_active = true
                AND tier_level NOT IN (SELECT tier_level FROM own)
@@ -374,6 +534,7 @@ async fn list_my_tiers(
                 "currency": r.try_get::<String, _>("currency").unwrap_or_else(|_| "usd".to_owned()),
                 "perks": r.try_get::<serde_json::Value, _>("perks_json").unwrap_or(json!([])),
                 "permissions": r.try_get::<serde_json::Value, _>("permissions").unwrap_or(json!({})),
+                "badge_url": r.try_get::<Option<String>, _>("badge_url").unwrap_or(None),
                 "active": r.try_get::<bool, _>("is_active").unwrap_or(false),
             })
         })
@@ -473,8 +634,9 @@ async fn get_my_earnings(
     .map_err(|e| MMError::Database(e.to_string()))?;
 
     // Lightning split. Stripe sessions are prefixed `cs_`; the LNURL-pay
-    // path stores the donation UUID instead, and LNBits stores the BOLT11
-    // payment hash. So `stripe_session_id NOT LIKE 'cs_%'` is a reliable
+    // path stores the donation UUID instead (rows from the removed
+    // operator-wallet rail hold the BOLT11 payment hash). So
+    // `stripe_session_id NOT LIKE 'cs_%'` is a reliable
     // proxy for "this donation went via Lightning" until V018 adds a
     // dedicated `payment_provider` column.
     //
@@ -579,4 +741,480 @@ async fn list_my_subscribers(
         "subscribers": subscribers,
         "count": subscribers.len(),
     })))
+}
+
+// ---------------------------------------------------------------------------
+// Ingest key (stream key, V061)
+// ---------------------------------------------------------------------------
+//
+// One durable key per creator for external encoders. Only its SHA-256 hash
+// is stored (mm_ingest_keys); the plaintext leaves the server exactly once,
+// in the create/rotate response. Every query is scoped by `auth.user_id` —
+// there is no path parameter naming another creator, so another user's key
+// is unreachable by construction. Uses `signup_pool` (always present), not
+// the monetization-gated `pg_pool`: a broadcast credential must work with
+// monetization off.
+
+async fn refuse_if_suspended(state: &SharedState, user_id: &str) -> Result<(), ApiError> {
+    let suspended = mm_db::moderation_db::is_user_suspended(&state.signup_pool, user_id)
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?;
+    if suspended {
+        return Err(MMError::api(ErrorCode::Forbidden, "account suspended").into());
+    }
+    Ok(())
+}
+
+fn ingest_key_view(row: &mm_db::ingest_db::IngestKeyRow) -> Value {
+    json!({
+        "has_key": true,
+        "masked_key": mm_db::ingest_db::mask(&row.key_prefix),
+        "default_room_id": row.default_room_id,
+        "created_at": row.created_at.to_rfc3339(),
+        "last_used_at": row.last_used_at.map(|d| d.to_rfc3339()),
+        "revoked": row.revoked_at.is_some(),
+    })
+}
+
+async fn get_my_ingest_key(
+    auth: AuthUser,
+    State(state): State<SharedState>,
+) -> Result<Json<Value>, ApiError> {
+    let row = mm_db::ingest_db::get_for_creator(&state.signup_pool, auth.user_id.0.as_str())
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?;
+    Ok(Json(match row {
+        Some(r) => ingest_key_view(&r),
+        None => json!({ "has_key": false, "masked_key": null, "default_room_id": null,
+                        "created_at": null, "last_used_at": null, "revoked": false }),
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct IngestKeyCreateRequest {
+    pub default_room_id: Option<String>,
+}
+
+async fn create_my_ingest_key(
+    auth: AuthUser,
+    State(state): State<SharedState>,
+    body: Option<Json<IngestKeyCreateRequest>>,
+) -> Result<(axum::http::StatusCode, Json<Value>), ApiError> {
+    refuse_if_suspended(&state, auth.user_id.0.as_str()).await?;
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    // A default room must be one the creator could go live in (SEARCH-18): checked
+    // here so the dashboard says so, instead of a WHIP start failing later.
+    if let Some(room) = req.default_room_id.as_deref() {
+        crate::client::require_joined_room(&state.config(), auth.user_id.0.as_str(), room).await?;
+    }
+    let existing = mm_db::ingest_db::get_for_creator(&state.signup_pool, auth.user_id.0.as_str())
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?;
+    if let Some(r) = &existing
+        && r.revoked_at.is_none()
+    {
+        return Err(MMError::api(
+            ErrorCode::InvalidRequest,
+            "an active ingest key already exists; rotate it instead",
+        )
+        .into());
+    }
+    let generated = mm_db::ingest_db::generate_key();
+    let row = mm_db::ingest_db::upsert_key(
+        &state.signup_pool,
+        auth.user_id.0.as_str(),
+        &generated,
+        req.default_room_id.as_deref(),
+    )
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
+    let mut view = ingest_key_view(&row);
+    // The one and only response that ever carries the plaintext key.
+    view["key"] = json!(generated.plaintext);
+    Ok((axum::http::StatusCode::CREATED, Json(view)))
+}
+
+async fn rotate_my_ingest_key(
+    auth: AuthUser,
+    State(state): State<SharedState>,
+    body: Option<Json<IngestKeyCreateRequest>>,
+) -> Result<Json<Value>, ApiError> {
+    refuse_if_suspended(&state, auth.user_id.0.as_str()).await?;
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    // A default room must be one the creator could go live in (SEARCH-18): checked
+    // here so the dashboard says so, instead of a WHIP start failing later.
+    if let Some(room) = req.default_room_id.as_deref() {
+        crate::client::require_joined_room(&state.config(), auth.user_id.0.as_str(), room).await?;
+    }
+    let existing = mm_db::ingest_db::get_for_creator(&state.signup_pool, auth.user_id.0.as_str())
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?;
+    if existing.is_none() {
+        return Err(MMError::api(ErrorCode::NotFound, "no ingest key to rotate").into());
+    }
+    let generated = mm_db::ingest_db::generate_key();
+    let row = mm_db::ingest_db::upsert_key(
+        &state.signup_pool,
+        auth.user_id.0.as_str(),
+        &generated,
+        req.default_room_id.as_deref(),
+    )
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
+    tracing::info!(user_id = %auth.user_id.0, "ingest key rotated");
+    let mut view = ingest_key_view(&row);
+    view["key"] = json!(generated.plaintext);
+    Ok(Json(view))
+}
+
+async fn revoke_my_ingest_key(
+    auth: AuthUser,
+    State(state): State<SharedState>,
+) -> Result<Json<Value>, ApiError> {
+    let existed = mm_db::ingest_db::revoke(&state.signup_pool, auth.user_id.0.as_str())
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?;
+    if !existed {
+        return Err(MMError::api(ErrorCode::NotFound, "no ingest key to revoke").into());
+    }
+    tracing::info!(user_id = %auth.user_id.0, "ingest key revoked");
+    Ok(Json(json!({ "revoked": true })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct IngestDefaultRoomRequest {
+    /// `null` clears the default room.
+    pub default_room_id: Option<String>,
+}
+
+async fn put_my_ingest_default_room(
+    auth: AuthUser,
+    State(state): State<SharedState>,
+    Json(req): Json<IngestDefaultRoomRequest>,
+) -> Result<Json<Value>, ApiError> {
+    // A default room must be one the creator could go live in (SEARCH-18): checked
+    // here so the dashboard says so, instead of a WHIP start failing later.
+    if let Some(room) = req.default_room_id.as_deref() {
+        crate::client::require_joined_room(&state.config(), auth.user_id.0.as_str(), room).await?;
+    }
+    let updated = mm_db::ingest_db::set_default_room(
+        &state.signup_pool,
+        auth.user_id.0.as_str(),
+        req.default_room_id.as_deref(),
+    )
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
+    if !updated {
+        return Err(MMError::api(ErrorCode::NotFound, "no ingest key").into());
+    }
+    let row = mm_db::ingest_db::get_for_creator(&state.signup_pool, auth.user_id.0.as_str())
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?;
+    Ok(Json(match row {
+        Some(r) => ingest_key_view(&r),
+        None => json!({ "has_key": false }),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Labelled scoped keys (V080) + plugin capabilities
+// ---------------------------------------------------------------------------
+//
+// Many labelled keys per creator beside the primary ingest key above, each
+// revocable on its own: a bridge or a phone gets its own key, and revoking it
+// never touches OBS on the primary. Same rules as the primary key: only the
+// SHA-256 hash is stored, the plaintext appears once (create/rotate), every
+// query is scoped by `auth.user_id` (no path parameter names another creator;
+// someone else's key id is the same 404 as one that never existed), and the
+// handlers use `signup_pool` so keys work with monetization off. Revoked rows
+// are kept and listed; there is no delete.
+
+/// Version of the plugin contract pack (`contracts/plugin/v1/README.md`,
+/// `plugin-contract v1.0`). Bumped only together with the pack.
+pub const PLUGIN_CONTRACT_VERSION: &str = "1.0";
+
+/// Plugin classes a plugin can use today: `A` (ingest) and `C` (Matrix bots).
+pub const PLUGIN_CLASSES: &[&str] = &["A", "C"];
+
+/// Event kinds the contract pack documents (`contracts/events/`).
+pub const PLUGIN_EVENT_KINDS: &[&str] = &[
+    "dev.matrixmedia.stream",
+    "dev.matrixmedia.donation",
+    "dev.matrixmedia.room_config",
+];
+
+/// The machine-readable contract summary, built from the constants the
+/// server enforces (never a second literal).
+pub fn plugin_capabilities() -> Value {
+    json!({
+        "contract_version": PLUGIN_CONTRACT_VERSION,
+        "classes": PLUGIN_CLASSES,
+        "scopes": mm_db::creator_keys::KNOWN_SCOPES,
+        "event_kinds": PLUGIN_EVENT_KINDS,
+        "limits": { "max_keys": mm_db::creator_keys::MAX_ACTIVE_KEYS_PER_CREATOR },
+    })
+}
+
+/// `GET /_mm/client/v1/plugin-capabilities` — what a plugin can rely on.
+async fn get_plugin_capabilities(_auth: AuthUser) -> Json<Value> {
+    Json(plugin_capabilities())
+}
+
+/// `POST /creator/me/keys` body. Unknown fields are refused, so a client
+/// cannot set `plugin_id` (or anything else the server owns).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateCreatorKeyRequest {
+    /// Display name, 1–80 characters after trimming; need not be unique.
+    pub label: String,
+    /// Non-empty subset of `KNOWN_SCOPES`.
+    pub scopes: Vec<String>,
+    /// Required for `ingest.publish` keys (a room the creator has joined);
+    /// must be absent or null otherwise.
+    #[serde(default)]
+    pub default_room_id: Option<String>,
+    /// RFC 3339, at least 60 s ahead; absent or null = no expiry.
+    #[serde(default)]
+    pub expires_at: Option<String>,
+}
+
+/// The body of rotate and revoke: none, or `{}`. Unknown fields are refused.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RotateCreatorKeyRequest {}
+
+/// Expiry closer than this is refused, to allow for clock skew.
+const MIN_EXPIRY_LEAD_SECONDS: i64 = 60;
+
+fn invalid_key_request(message: impl Into<String>) -> ApiError {
+    MMError::api(ErrorCode::InvalidRequest, message).into()
+}
+
+/// The one 404 for "no key of yours with that id": never created, someone
+/// else's, or not a key id at all.
+fn creator_key_not_found() -> ApiError {
+    MMError::api(ErrorCode::NotFound, "key not found").into()
+}
+
+fn parse_key_id(id: &str) -> Result<uuid::Uuid, ApiError> {
+    uuid::Uuid::parse_str(id).map_err(|_| creator_key_not_found())
+}
+
+fn parse_key_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, ApiError> {
+    serde_json::from_slice(body)
+        .map_err(|e| invalid_key_request(format!("invalid request body: {e}")))
+}
+
+/// An empty (or all-whitespace) body is the default, whatever its content
+/// type says; anything else must be valid JSON for `T`.
+fn parse_optional_key_body<T: serde::de::DeserializeOwned + Default>(
+    body: &[u8],
+) -> Result<T, ApiError> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(T::default());
+    }
+    parse_key_body(body)
+}
+
+fn parse_key_expiry(
+    raw: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, ApiError> {
+    let Some(raw) = raw else { return Ok(None) };
+    let at = chrono::DateTime::parse_from_rfc3339(raw)
+        .map_err(|_| invalid_key_request("expires_at must be an RFC 3339 timestamp"))?
+        .with_timezone(&chrono::Utc);
+    if at <= now + chrono::Duration::seconds(MIN_EXPIRY_LEAD_SECONDS) {
+        return Err(invalid_key_request(
+            "expires_at must be at least 60 seconds in the future",
+        ));
+    }
+    Ok(Some(at))
+}
+
+/// Refuses when the creator already holds the maximum of active keys. Count
+/// then insert: two racing requests can both pass (accepted; the cap is an
+/// abuse bound, not a security boundary).
+async fn refuse_if_at_key_cap(state: &SharedState, user_id: &str) -> Result<(), ApiError> {
+    let max = mm_db::creator_keys::MAX_ACTIVE_KEYS_PER_CREATOR;
+    let active = mm_db::creator_keys::count_active(&state.signup_pool, user_id)
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?;
+    if active >= max as i64 {
+        return Err(invalid_key_request(format!(
+            "at most {max} active keys per creator; revoke one first"
+        )));
+    }
+    Ok(())
+}
+
+fn creator_key_view(
+    row: &mm_db::creator_keys::CreatorKeyRow,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Value {
+    json!({
+        "id": row.id.to_string(),
+        "label": row.label,
+        "masked_key": mm_db::ingest_db::mask(&row.key_prefix),
+        "scopes": row.scopes,
+        "default_room_id": row.default_room_id,
+        "plugin_id": row.plugin_id,
+        "created_at": row.created_at.to_rfc3339(),
+        "last_used_at": row.last_used_at.map(|d| d.to_rfc3339()),
+        "expires_at": row.expires_at.map(|d| d.to_rfc3339()),
+        "revoked": row.revoked_at.is_some(),
+        "state": row.state(now).as_str(),
+    })
+}
+
+/// `GET /creator/me/keys` — every labelled key, revoked and expired
+/// included, newest first; masked only.
+async fn list_my_keys(
+    auth: AuthUser,
+    State(state): State<SharedState>,
+) -> Result<Json<Value>, ApiError> {
+    let rows = mm_db::creator_keys::list_for_creator(&state.signup_pool, auth.user_id.0.as_str())
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?;
+    let now = chrono::Utc::now();
+    let keys: Vec<Value> = rows.iter().map(|r| creator_key_view(r, now)).collect();
+    Ok(Json(json!({ "keys": keys })))
+}
+
+/// `POST /creator/me/keys` — mint a labelled key; the full key is in the
+/// response once. Checks, in this order: suspended → shape (label, scopes,
+/// expiry) → ingest room (required for `ingest.publish`, and one the creator
+/// has joined, exactly as for the primary key's default room) → cap → insert.
+async fn create_my_key(
+    auth: AuthUser,
+    State(state): State<SharedState>,
+    body: axum::body::Bytes,
+) -> Result<(axum::http::StatusCode, Json<Value>), ApiError> {
+    use mm_db::creator_keys as keys;
+    let user = auth.user_id.0.as_str();
+    refuse_if_suspended(&state, user).await?;
+
+    let req: CreateCreatorKeyRequest = parse_key_body(&body)?;
+    let label = req.label.trim();
+    if label.is_empty() || label.chars().count() > keys::MAX_LABEL_CHARS {
+        return Err(invalid_key_request(format!(
+            "label must be 1 to {} characters",
+            keys::MAX_LABEL_CHARS
+        )));
+    }
+    let scopes =
+        keys::canonical_scopes(&req.scopes).map_err(|e| invalid_key_request(e.to_string()))?;
+    let expires_at = parse_key_expiry(req.expires_at.as_deref(), chrono::Utc::now())?;
+
+    // A key that publishes lands in its own default room, which must be one
+    // the creator could go live in (SEARCH-18), checked as the primary key's
+    // default room is. Without a room a publish key could never resolve.
+    let publishes = keys::has_scope(&scopes, keys::SCOPE_INGEST_PUBLISH);
+    match (publishes, req.default_room_id.as_deref()) {
+        (true, Some(room)) => {
+            crate::client::require_joined_room(&state.config(), user, room).await?;
+        }
+        (true, None) => {
+            return Err(invalid_key_request(
+                "an ingest.publish key needs a default_room_id",
+            ));
+        }
+        (false, Some(_)) => {
+            return Err(invalid_key_request(
+                "default_room_id is only for ingest.publish keys",
+            ));
+        }
+        (false, None) => {}
+    }
+
+    refuse_if_at_key_cap(&state, user).await?;
+
+    let generated = keys::generate_scoped_key(&scopes);
+    let new = keys::NewCreatorKey {
+        label: label.to_string(),
+        scopes,
+        default_room_id: req.default_room_id,
+        expires_at,
+    };
+    let row = keys::create_key(&state.signup_pool, user, &generated, &new)
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?;
+    tracing::info!(user_id = %user, key_id = %row.id, "labelled key created");
+    let mut view = creator_key_view(&row, chrono::Utc::now());
+    // The one response besides rotate that ever carries the plaintext key.
+    view["key"] = json!(generated.plaintext);
+    Ok((axum::http::StatusCode::CREATED, Json(view)))
+}
+
+/// `POST /creator/me/keys/{id}/rotate` — replace the key in one statement;
+/// the old key stops resolving at once. Rotating a revoked key revives it,
+/// so it must fit under the cap like a new key; rotating an expired key is
+/// refused (the new key would be dead on arrival).
+async fn rotate_my_key(
+    auth: AuthUser,
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, ApiError> {
+    use mm_db::creator_keys as keys;
+    let user = auth.user_id.0.as_str();
+    refuse_if_suspended(&state, user).await?;
+    let RotateCreatorKeyRequest {} = parse_optional_key_body(&body)?;
+    let id = parse_key_id(&id)?;
+
+    let existing = keys::get_owned(&state.signup_pool, user, id)
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?
+        .ok_or_else(creator_key_not_found)?;
+    if existing.expires_at.is_some_and(|t| t <= chrono::Utc::now()) {
+        return Err(invalid_key_request("key expired — create a new key"));
+    }
+    if existing.revoked_at.is_some() {
+        refuse_if_at_key_cap(&state, user).await?;
+    }
+
+    // Same scopes, so the same key shape (mm_live_ for ingest keys).
+    let generated = keys::generate_scoped_key(&existing.scopes);
+    let Some(row) = keys::rotate_key(&state.signup_pool, user, id, &generated)
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?
+    else {
+        // The UPDATE refuses expired rows itself. The row was owned and
+        // unexpired at the read above, so an owned row now means it expired
+        // in between: same answer as the up-front expiry check.
+        let still_owned = keys::get_owned(&state.signup_pool, user, id)
+            .await
+            .map_err(|e| MMError::Database(e.to_string()))?
+            .is_some();
+        return Err(if still_owned {
+            invalid_key_request("key expired — create a new key")
+        } else {
+            creator_key_not_found()
+        });
+    };
+    tracing::info!(user_id = %user, key_id = %row.id, "labelled key rotated");
+    let mut view = creator_key_view(&row, chrono::Utc::now());
+    view["key"] = json!(generated.plaintext);
+    Ok(Json(view))
+}
+
+/// `POST /creator/me/keys/{id}/revoke` — idempotent. Allowed while suspended:
+/// it only takes access away.
+async fn revoke_my_key(
+    auth: AuthUser,
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let user = auth.user_id.0.as_str();
+    let RotateCreatorKeyRequest {} = parse_optional_key_body(&body)?;
+    let id = parse_key_id(&id)?;
+    let existed = mm_db::creator_keys::revoke_key(&state.signup_pool, user, id)
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?;
+    if !existed {
+        return Err(creator_key_not_found());
+    }
+    tracing::info!(user_id = %user, key_id = %id, "labelled key revoked");
+    Ok(Json(json!({ "revoked": true })))
 }

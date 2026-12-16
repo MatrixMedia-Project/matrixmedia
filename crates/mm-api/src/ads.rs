@@ -10,7 +10,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use mm_ads::{AdDecision, AdSlot, StreamAdContext};
-use mm_ads::enforcement::AdCompletionProof;
+use mm_ads::enforcement::{AdCompletionProof, ChallengeData, validate_proof};
 use mm_ads::impression::AdEvent;
 use mm_core::error::{ErrorCode, MMError};
 use mm_core::types::StreamId;
@@ -53,6 +53,93 @@ fn require_advertising(state: &SharedState) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Switch a viewer off an ad and back to the programme, drop the ad's source, and record
+/// the server-attested watch time (M1): how long their pipe carried the ad. Shared by both
+/// switch-back paths, the `/ads/events` skip/complete and the safety-net timer.
+///
+/// No time is attested if mm-switch no longer holds the viewer. They left at a moment it
+/// does not record, and crediting the whole interval paid for time nobody watched (live
+/// test 2026-10-13: an app killed 6 s into a 25 s ad was credited 25 s), so that
+/// impression keeps no server value. A missing programme source is not that: mm-switch
+/// found the viewer first, still on the ad. Not caught: a viewer who left and rejoined
+/// before the switch-back is held again under the same id and is credited as if they
+/// stayed; telling them apart needs mm-switch to report the source it switched them from.
+///
+/// The interval ends when the switch-back is sent; it is written after, because
+/// measurement must never hold up the switch-back. A failure is logged, not returned.
+async fn switch_back(
+    state: &SharedState,
+    switch: &mm_core::switch_client::SwitchClient,
+    token: &str,
+    ad: &AdSwitchEntry,
+    trigger: &str,
+) {
+    let carried = ad.started_at.elapsed();
+    let switched = switch
+        .switch_viewer(&ad.viewer_id, &ad.stream_source_id)
+        .await;
+    let _ = switch.remove_source(&ad.ad_source_id).await;
+    match &switched {
+        Ok(()) => {
+            tracing::info!(viewer = %ad.viewer_id, trigger, "Ad ended, viewer back to stream")
+        }
+        Err(err) => tracing::warn!(viewer = %ad.viewer_id, trigger, error = %err,
+            "Ad ended, but the switch-back to the stream failed"),
+    }
+    if let Err(mm_core::switch_client::SwitchViewerError::ViewerNotFound(_)) = switched {
+        tracing::info!(viewer = %ad.viewer_id, "The viewer left during the ad: no watch time attested");
+        return;
+    }
+    let Some(engine) = state.ad_engine.as_ref() else {
+        return;
+    };
+    if let Err(e) = engine
+        .impression_service()
+        .record_server_watch(token, carried)
+        .await
+    {
+        tracing::warn!(error = %e, "Recording the ad's watch time failed");
+    }
+}
+
+/// The safety-net timer's switch-back, once the ad's `duration + grace` has passed. A
+/// no-op if a skip or completion already ended the ad. Public so the tests can fire it
+/// without waiting the timer out.
+pub async fn switch_back_on_timer(state: &SharedState, token: &str) {
+    let pending = {
+        let mut map = state.ad_switches.lock().await;
+        map.remove(token)
+    };
+    let Some(pending) = pending else {
+        return; // already handled by skip/complete
+    };
+    // Deliberately NOT a client captured at setup. The timer fires up to duration+grace
+    // seconds later, and the viewer may have been re-placed; resolving at fire time is
+    // what makes the affinity check meaningful.
+    let Some(pool) = state.switch_pool.clone() else {
+        return;
+    };
+    let switch = match crate::ad_affinity::resolve_switch_back(
+        &pool,
+        &mm_core::fleet::ViewerId::new(&pending.viewer_id),
+        pending.node_id.as_ref(),
+    )
+    .await
+    {
+        Ok(client) => client,
+        Err(err) => {
+            tracing::warn!(
+                viewer = %pending.viewer_id, reason = err.reason(), error = %err,
+                "Ad switch-back timer skipped: viewer is no longer on the \
+                 node the ad was set up on"
+            );
+            return;
+        }
+    };
+    // MD2: timer expiry records the watch time, never a completion.
+    switch_back(state, &switch, token, &pending, "timer").await;
+}
+
 // ---------------------------------------------------------------------------
 // POST /ads — Upload ad creative
 // ---------------------------------------------------------------------------
@@ -61,11 +148,9 @@ fn require_advertising(state: &SharedState) -> Result<(), ApiError> {
 struct UploadAdRequest {
     title: String,
     placement: String,
-    /// Duration in seconds. If 0 or omitted, auto-detected from media_url.
-    #[serde(default)]
-    duration_secs: i32,
+    // A `duration_secs` in the body is ignored: conversion measures the real one.
     click_through_url: Option<String>,
-    /// Optional: provide a URL to an existing hosted video instead of uploading.
+    /// Refused since conversion (D8): upload a file instead.
     media_url: Option<String>,
     #[serde(default)]
     categories: Vec<String>,
@@ -91,50 +176,41 @@ async fn upload_ad(
     require_advertising(&state)?;
     let engine = state.ad_engine.as_ref().unwrap();
 
+    if req.media_url.is_some() {
+        return Err(MMError::api(ErrorCode::InvalidRequest,
+            "media_url is no longer accepted: create the ad, then upload a file to /ads/{id}/upload").into());
+    }
+    if mm_ads::AdSlot::from_str(&req.placement).is_none() {
+        return Err(MMError::api(ErrorCode::InvalidRequest,
+            "placement must be one of pre_roll, mid_roll, post_roll, any").into());
+    }
+    let cfg = state.config();
+    let max = cfg.advertising.max_ads_per_creator;
+    if max > 0 {
+        let have = engine.creative_service().count_live_by_owner("creator", &auth.user_id.0).await
+            .map_err(|e| MMError::Database(e.to_string()))?;
+        if have >= max as i64 {
+            return Err(MMError::api(ErrorCode::InvalidRequest,
+                format!("You already have {have} ads; the limit is {max}. Delete one first.")).into());
+        }
+    }
     let id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now();
-    let cfg = state.config();
-    let public_url = cfg.server.public_url.as_deref().unwrap_or("");
-
-    // If media_url provided, use it as cdn_url. Otherwise, storage_key points
-    // to local file (file upload endpoint can be added later for actual binary uploads).
-    let (cdn_url, storage_key, file_size) = if let Some(ref url) = req.media_url {
-        (Some(url.clone()), format!("external/{id}"), 0i64)
-    } else {
-        (None, format!("/data/ads/{id}.mp4"), 0i64)
-    };
-
-    let media_url = cdn_url.clone().unwrap_or_else(|| {
-        format!("{public_url}/_mm/ads/{id}.mp4")
-    });
-
-    // Auto-detect duration from the media file if not provided.
-    // Probes the first 128KB of the WebM/MP4 header — no ffprobe needed.
-    let duration_secs = if req.duration_secs > 0 {
-        req.duration_secs
-    } else {
-        let probed = mm_ads::media_probe::probe_duration(&media_url).await;
-        let dur = probed.unwrap_or(30); // default 30s if probe fails
-        tracing::info!(media_url = %media_url, probed_duration = dur,
-            "Auto-detected ad duration from media file");
-        dur
-    };
-
     let creative = mm_ads::AdCreative {
         id: id.clone(),
         owner_type: "creator".to_string(),
         owner_id: auth.user_id.0.clone(),
         title: req.title.clone(),
         placement: req.placement.clone(),
-        duration_secs,
-        storage_key,
-        storage_backend: if req.media_url.is_some() { "external" } else { "local" }.to_string(),
-        cdn_url,
-        mime_type: "video/mp4".to_string(),
-        file_size_bytes: file_size,
+        duration_secs: 15, // placeholder until conversion measures it
+        storage_key: format!("ads/{id}"),
+        storage_backend: "local".to_string(),
+        cdn_url: None,
+        mime_type: "video/webm".to_string(),
+        file_size_bytes: 0,
         click_through_url: req.click_through_url,
         categories: serde_json::json!(req.categories),
-        status: "ready".to_string(),
+        status: "draft".to_string(),
         created_at: now,
         updated_at: now,
     };
@@ -146,10 +222,10 @@ async fn upload_ad(
         id,
         title: req.title,
         placement: req.placement,
-        duration_secs,
-        status: "ready".to_string(),
+        duration_secs: 15,
+        status: "draft".to_string(),
         owner_type: "creator".to_string(),
-        media_url,
+        media_url: String::new(),
         created_at: now.to_rfc3339(),
     }))
 }
@@ -188,15 +264,18 @@ async fn list_my_ads(
 // ---------------------------------------------------------------------------
 
 async fn get_ad(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<SharedState>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_advertising(&state)?;
     let engine = state.ad_engine.as_ref().unwrap();
 
+    // Someone else's creative, platform ones included, answers exactly like a
+    // missing one: the row is not leaked and the id is not confirmed to exist.
     let ad = engine.creative_service().get(&id).await
         .map_err(|e| MMError::Database(e.to_string()))?
+        .filter(|ad| ad.owner_type == "creator" && ad.owner_id == auth.user_id.0)
         .ok_or_else(|| MMError::api(ErrorCode::NotFound, "ad not found"))?;
 
     Ok(Json(serde_json::json!(ad)))
@@ -214,15 +293,14 @@ async fn delete_ad(
     require_advertising(&state)?;
     let engine = state.ad_engine.as_ref().unwrap();
 
-    let ad = engine.creative_service().get(&id).await
+    // Someone else's creative answers exactly like a missing one, as in `get_ad`.
+    engine.creative_service().get(&id).await
         .map_err(|e| MMError::Database(e.to_string()))?
+        .filter(|ad| ad.owner_type == "creator" && ad.owner_id == auth.user_id.0)
         .ok_or_else(|| MMError::api(ErrorCode::NotFound, "ad not found"))?;
 
-    if ad.owner_id != auth.user_id.0 {
-        return Err(MMError::api(ErrorCode::Forbidden, "not your ad").into());
-    }
-
-    engine.creative_service().soft_delete(&id).await
+    let retention = state.config().advertising.source_retention_days;
+    mm_ads::conversion_db::delete_creative(engine.creative_service().pool(), &id, retention).await
         .map_err(|e| MMError::Database(e.to_string()))?;
 
     Ok(Json(serde_json::json!({ "ok": true })))
@@ -243,11 +321,12 @@ async fn serve_ad_media(
         .map_err(|e| MMError::Database(e.to_string()))?
         .ok_or_else(|| MMError::api(ErrorCode::NotFound, "ad not found"))?;
 
-    let cfg = state.config();
-    let public_url = cfg.server.public_url.as_deref().unwrap_or("");
-    let media_url = ad.cdn_url.unwrap_or_else(|| {
-        format!("{public_url}/_mm/ads/{}.mp4", ad.id)
-    });
+    // Only the creative's own file under mm-web's /_mm/ads (D8): the worker's role can write
+    // `cdn_url`, so a value anywhere else is not handed out, and there is no fallback address.
+    let Some(media_url) = mm_ads::decision::servable_media_url(&ad) else {
+        tracing::warn!(creative = %ad.id, "creative has no servable media URL; not handing one out");
+        return Err(MMError::api(ErrorCode::NotFound, "ad has no playable media").into());
+    };
 
     Ok(Json(serde_json::json!({ "url": media_url })))
 }
@@ -264,31 +343,29 @@ async fn get_ad_stats(
     require_advertising(&state)?;
     let engine = state.ad_engine.as_ref().unwrap();
 
-    let ad = engine.creative_service().get(&id).await
+    // Someone else's creative answers exactly like a missing one, as in `get_ad`.
+    // A platform creative's stats are its advertiser's, not any creator's.
+    engine.creative_service().get(&id).await
         .map_err(|e| MMError::Database(e.to_string()))?
+        .filter(|ad| ad.owner_type == "creator" && ad.owner_id == auth.user_id.0)
         .ok_or_else(|| MMError::api(ErrorCode::NotFound, "ad not found"))?;
 
-    if ad.owner_id != auth.user_id.0 && ad.owner_type != "platform" {
-        return Err(MMError::api(ErrorCode::Forbidden, "not your ad").into());
-    }
-
-    // For now, query impressions directly (stats rollup runs hourly).
-    let impressions = engine.impression_service().list_by_ad(&id, 1000, 0).await
+    // Aggregated in SQL; the hourly rollup (`StatsService`) is deliberately unwired (MD3).
+    let s = engine.impression_service().delivery_stats(Some(&id)).await
         .map_err(|e| MMError::Database(e.to_string()))?;
-
-    let total = impressions.len();
-    let completed = impressions.iter().filter(|i| i.completed_at.is_some()).count();
-    let skipped = impressions.iter().filter(|i| i.skipped_at.is_some()).count();
-    let clicked = impressions.iter().filter(|i| i.clicked_at.is_some()).count();
 
     Ok(Json(serde_json::json!({
         "ad_id": id,
-        "total_impressions": total,
-        "completions": completed,
-        "skips": skipped,
-        "clicks": clicked,
-        "completion_rate": if total > 0 { completed as f64 / total as f64 } else { 0.0 },
-        "ctr": if total > 0 { clicked as f64 / total as f64 } else { 0.0 },
+        "total_impressions": s.impressions,
+        "decisions": s.decisions,
+        "completions": s.completions,
+        "skips": s.skips,
+        "clicks": s.clicks,
+        "viewables": s.viewables,
+        "completion_rate": s.completion_rate(),
+        "ctr": s.ctr(),
+        "viewability_rate": s.viewability_rate(),
+        "avg_watch_secs": s.avg_watch_secs,
     })))
 }
 
@@ -306,6 +383,137 @@ fn default_pre_roll() -> String {
     "pre_roll".to_string()
 }
 
+/// The `NoAd` reason the app gets when the decided ad could not be registered on the node that
+/// holds the viewer. Machine-read, like `stream_paused` and `creator_opt_out`.
+pub(crate) const AD_UNAVAILABLE: &str = "ad_unavailable";
+
+/// The address the node holding the viewer is told to fetch the ad from. The main server's own
+/// switch (`on_relay == false`) keeps the internal address it can reach; a rented relay is another
+/// machine and gets the public address of the same file, `{public_base}/{rest}`. Only an address
+/// `classify_cdn_url` accepts for this creative is ever handed to a node.
+///
+/// `Err` (the text to log) when the node cannot be given an address: the decided address is not
+/// the creative's own file, or the viewer is on a relay and no public URL is configured.
+pub(crate) fn ad_address_for_node(
+    creative_id: &str,
+    media_url: &str,
+    on_relay: bool,
+    public_base: &str,
+) -> Result<String, &'static str> {
+    if on_relay {
+        mm_ads::conversion::public_media_url(creative_id, media_url, public_base)
+            .ok_or("no public address of this ad for a relay (server.public_url unset?)")
+    } else if mm_ads::conversion::local_rel_path(creative_id, media_url).is_some() {
+        Ok(media_url.to_string())
+    } else {
+        Err("ad has no playable URL")
+    }
+}
+
+/// The SHA-256 and size of exactly the file `media_url` names, if it is a converted rendition.
+/// A failed lookup is logged and sends neither: the node then fetches the file unchecked, as it
+/// does a legacy upload.
+async fn ad_file_integrity(
+    engine: &mm_ads::AdDecisionEngine,
+    creative_id: &str,
+    media_url: &str,
+) -> Option<mm_core::switch_client::FileIntegrity> {
+    let pool = engine.creative_service().pool();
+    match mm_ads::conversion_db::rendition_integrity(pool, creative_id, media_url).await {
+        Ok(integrity) => integrity,
+        Err(e) => {
+            tracing::warn!(error = %e, ad = %creative_id,
+                "Reading the ad file's hash failed; registering it without one");
+            None
+        }
+    }
+}
+
+/// The decided ad could not be registered on the viewer's node. Its decision row is marked as an
+/// error (`error_at`) and is never counted as an impression; the app is told there is no ad.
+async fn ad_not_registered(
+    engine: &mm_ads::AdDecisionEngine,
+    impression_token: &str,
+) -> AdDecision {
+    if let Err(e) = engine
+        .impression_service()
+        .update_event(impression_token, AdEvent::Error)
+        .await
+    {
+        tracing::warn!(error = %e, "Marking the unregistered ad as an error failed");
+    }
+    AdDecision::NoAd {
+        reason: AD_UNAVAILABLE.into(),
+    }
+}
+
+/// Armed across the `add_file_source` await, which can last seconds: the node downloads the file
+/// before it answers. If the app drops `ad-decision` meanwhile, axum drops the handler there, and
+/// without this the decision row would stay open (`/ad-status` reports an ad break for minutes)
+/// while the node may still register a source nobody removes. Dropped while armed, it spawns a
+/// detached task that marks the row as an error and asks the SAME node to remove the source. Both
+/// are best effort and only logged. [`Self::disarm`] as soon as the await returns, Ok or Err: the
+/// normal paths then behave exactly as without it.
+struct AbandonedAdGuard {
+    armed: Option<AbandonedAd>,
+}
+
+struct AbandonedAd {
+    engine: std::sync::Arc<mm_ads::AdDecisionEngine>,
+    switch: std::sync::Arc<mm_core::switch_client::SwitchClient>,
+    impression_token: String,
+    ad_source_id: String,
+}
+
+impl AbandonedAdGuard {
+    fn arm(
+        engine: std::sync::Arc<mm_ads::AdDecisionEngine>,
+        switch: std::sync::Arc<mm_core::switch_client::SwitchClient>,
+        impression_token: &str,
+        ad_source_id: &str,
+    ) -> Self {
+        Self {
+            armed: Some(AbandonedAd {
+                engine,
+                switch,
+                impression_token: impression_token.to_string(),
+                ad_source_id: ad_source_id.to_string(),
+            }),
+        }
+    }
+
+    fn disarm(mut self) {
+        self.armed = None;
+    }
+}
+
+impl Drop for AbandonedAdGuard {
+    fn drop(&mut self) {
+        let Some(ad) = self.armed.take() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!(ad = %ad.ad_source_id, "Ad registration abandoned with no runtime to clean up on");
+            return;
+        };
+        tracing::warn!(ad = %ad.ad_source_id, "Ad decision abandoned while the node registered the ad; cleaning up");
+        runtime.spawn(async move {
+            if let Err(e) = ad
+                .engine
+                .impression_service()
+                .update_event(&ad.impression_token, AdEvent::Error)
+                .await
+            {
+                tracing::warn!(error = %e, "Marking the abandoned ad as an error failed");
+            }
+            if let Err(e) = ad.switch.remove_source(&ad.ad_source_id).await {
+                // A not-found is expected: the node may never have registered it.
+                tracing::warn!(error = %e, ad = %ad.ad_source_id, "Removing the abandoned ad source failed");
+            }
+        });
+    }
+}
+
 async fn ad_decision(
     auth: AuthUser,
     State(state): State<SharedState>,
@@ -317,6 +525,12 @@ async fn ad_decision(
 
     let stream = state.db.get_stream(&StreamId(stream_id.clone())).await?
         .ok_or_else(|| MMError::api(ErrorCode::NotFound, "stream not found"))?;
+
+    // A paused stream has no programme to cut away from: an ad break must never start
+    // during a pause.
+    if stream.paused_since.is_some() {
+        return Ok(Json(AdDecision::NoAd { reason: "stream_paused".into() }));
+    }
 
     // Creator opt-out: skip ads entirely if the host has disabled advertising.
     if let Some(pool) = state.pg_pool.as_ref() {
@@ -379,25 +593,43 @@ async fn ad_decision(
             if let Some(route) = route {
                 let switch = route.client.clone();
                 // mm-switch path: register a per-viewer FileSource pointing at
-                // the ad's IVF, route the viewer to it, schedule switch-back.
+                // the ad's converted WebM, route the viewer to it, schedule switch-back.
                 //
-                // ad.media_url should be an HTTP URL reachable by mm-switch.
-                // For local testing, falls back to bunny.ivf (the only ad we have).
-                // TODO: ad transcoding pipeline must produce IVF and set
-                //       cdn_url to an internal URL like http://mm-web/_mm/ads/<id>.ivf
-                // The ad's media_url must be an HTTP URL reachable by mm-switch.
-                // Uploaded ads get "http://mm-web/_mm/ads/{id}.webm" stored in cdn_url.
-                // External URLs are used as-is. Fallback to bunny for test ads.
-                let media_url = if ad.media_url.starts_with("http://") || ad.media_url.starts_with("https://") {
-                    ad.media_url.clone()
-                } else {
-                    "http://mm-web/_mm/ads/bunny.webm".to_string()
-                };
+                // Every servable creative has a converted WebM (internal spec 2026-10-11 §6.3):
+                // there is no fallback clip. The engine only decides on a creative whose URL is one
+                // of its own two local forms (D8); `ad_address_for_node` checks it again and picks
+                // the form the viewer's node can fetch. The node downloads and checks the file when
+                // the source is added and answers with an error when it cannot.
+                let on_relay = route.node_id.is_some();
+                let public_base = crate::ads_media::public_ads_base(&state.config());
+                let add_result =
+                    match ad_address_for_node(&ad.ad_id, &ad.media_url, on_relay, &public_base) {
+                        Ok(url) => {
+                            let integrity =
+                                ad_file_integrity(engine, &ad.ad_id, &ad.media_url).await;
+                            let guard = AbandonedAdGuard::arm(
+                                engine.clone(),
+                                switch.clone(),
+                                impression_token,
+                                &ad_source_id,
+                            );
+                            let added = switch
+                                .add_file_source(&ad_source_id, &url, false, integrity.as_ref())
+                                .await;
+                            guard.disarm();
+                            added.map(|()| url)
+                        }
+                        Err(e) => Err(e.to_string()),
+                    };
 
-                match switch.add_file_source(&ad_source_id, &media_url, false).await {
-                    Ok(()) => {
-                        // FileSource caches the first keyframe and replays it
-                        // to new subscribers immediately — no delay needed.
+                match add_result {
+                    Ok(media_url) => {
+                        // No delay needed: mm-switch's FileSource starts playing at its
+                        // first subscriber, so this viewer's switch starts the ad, and the
+                        // first video packet it gets is the opening keyframe (a WebM's
+                        // keyframe cache fills during that first parse, so there is nothing
+                        // to replay to its first subscriber; an IVF's preloaded keyframe is
+                        // replayed at once).
                         if let Err(e) = switch.switch_viewer(&viewer_id, &ad_source_id).await {
                             tracing::warn!(error = %e, viewer = %viewer_id, "Switch to ad failed");
                         } else if !route.billable {
@@ -438,12 +670,6 @@ async fn ad_decision(
                         // If the viewer skipped / the ad completed client-side, the
                         // /ads/events handler already triggered the switch and removed
                         // the entry — this task then becomes a no-op.
-                        // Deliberately NOT a captured client. The timer fires up to
-                        // duration+grace seconds later, and the viewer may have been
-                        // re-placed; resolving at fire time is what makes the
-                        // affinity check meaningful.
-                        let pool_for_timer = state.switch_pool.clone();
-                        let node_at_setup = route.node_id.clone();
                         // Use the file's actual duration. ad.duration_secs is
                         // from the DB record which may be shorter than the file.
                         // Add generous grace so the file can play to EOF naturally.
@@ -454,47 +680,22 @@ async fn ad_decision(
                         // the client event is lost.
                         let dur = (ad.duration_secs as u64).max(30);
                         let grace: u64 = 10;
-                        let viewer_back = viewer_id.clone();
-                        let stream_src = stream_source_id.clone();
-                        let ad_src = ad_source_id.clone();
                         let token = impression_token.clone();
                         let state2 = state.clone();
                         tokio::spawn(async move {
                             tokio::time::sleep(std::time::Duration::from_secs(dur + grace)).await;
-                            let still_pending = {
-                                let mut map = state2.ad_switches.lock().await;
-                                map.remove(&token).is_some()
-                            };
-                            if !still_pending {
-                                return; // already handled by skip/complete
-                            }
-                            let Some(pool) = pool_for_timer else { return };
-                            let switch2 = match crate::ad_affinity::resolve_switch_back(
-                                &pool,
-                                &mm_core::fleet::ViewerId::new(&viewer_back),
-                                node_at_setup.as_ref(),
-                            )
-                            .await
-                            {
-                                Ok(client) => client,
-                                Err(err) => {
-                                    tracing::warn!(
-                                        viewer = %viewer_back, reason = err.reason(), error = %err,
-                                        "Ad switch-back timer skipped: viewer is no longer on the \
-                                         node the ad was set up on"
-                                    );
-                                    return;
-                                }
-                            };
-                            if let Err(e) = switch2.switch_viewer(&viewer_back, &stream_src).await {
-                                tracing::warn!(error = %e, "Switch-back to stream failed");
-                            }
-                            let _ = switch2.remove_source(&ad_src).await;
-                            tracing::info!(viewer = %viewer_back, "Ad ended (timer), back to stream");
+                            switch_back_on_timer(&state2, &token).await;
                         });
                     }
-                    Err(e) => tracing::warn!(error = %e, ad_url = %media_url,
-                        "Ad source creation in mm-switch failed"),
+                    Err(e) => {
+                        // Nothing was registered on the node, so the viewer stays on the
+                        // programme: no switch, no impression, nothing remembered, no timer.
+                        // The app is told there is no ad, or it would draw its ad countdown
+                        // over the live picture.
+                        tracing::warn!(error = %e, ad = %ad.ad_id, ad_url = %ad.media_url,
+                            on_relay, "Ad source creation in mm-switch failed: serving no ad");
+                        return Ok(Json(ad_not_registered(engine, impression_token).await));
+                    }
                 }
             } else if let Some(ref sfu_room) = stream.sfu_room_id {
                 // Fallback: canSubscribe revocation (no mm-switch configured)
@@ -520,15 +721,43 @@ async fn ad_complete(
     require_advertising(&state)?;
     let engine = state.ad_engine.as_ref().unwrap();
 
-    // Look up the impression.
-    let impression = engine.impression_service()
+    // Look up the impression. Someone else's answers exactly like an unknown
+    // token, as on `/ads/events`. A token bound to another stream answers the
+    // same way: completion proof is stream-scoped.
+    let imp = engine.impression_service()
         .get_by_token(&proof.impression_token)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?
+        .filter(|imp| imp.viewer_user_id == auth.user_id.0)
+        .filter(|imp| imp.stream_id == stream_id)
         .ok_or_else(|| MMError::api(ErrorCode::NotFound, "impression not found"))?;
 
-    if impression.viewer_user_id != auth.user_id.0 {
-        return Err(MMError::api(ErrorCode::Forbidden, "not your impression").into());
+    // Idempotent: an already-ended impression (completed or skipped) answers
+    // 200 with no further side effects — every shipped player treats this
+    // call as best-effort and retries it.
+    if imp.completed_at.is_some() || imp.skipped_at.is_some() {
+        return Ok(Json(serde_json::json!({ "ok": true })));
+    }
+
+    // Proof (P0 #A1): impressions decided with a stored HMAC challenge must
+    // present a valid response. Rows decided before the challenge was stored
+    // (pre-V045, both columns NULL) take the legacy accept-once path; the
+    // server-side safety-net timer still restores the stream for players
+    // that have not implemented proof computation yet.
+    match (imp.challenge_nonce, imp.viewer_secret) {
+        (Some(nonce), Some(secret)) => {
+            let challenge = ChallengeData {
+                nonce,
+                ad_id: imp.ad_id.clone(),
+                viewer_secret: secret,
+            };
+            validate_proof(&proof, &challenge).map_err(|_| {
+                MMError::api(ErrorCode::PermissionDenied, "invalid proof")
+            })?;
+        }
+        // Legacy row without a stored challenge: accept once. The row lands
+        // completed_at below, so this path cannot be replayed.
+        _ => {}
     }
 
     // Mark as completed.
@@ -541,9 +770,6 @@ async fn ad_complete(
     let stream = state.db.get_stream(&StreamId(stream_id)).await?;
     if let Some(stream) = stream {
         if stream.status == "active" {
-            let ad_source_id = format!("ad-{}", &proof.impression_token[..8.min(proof.impression_token.len())]);
-            let stream_source_id = mm_core::switch_client::switch_source_id(&stream.id);
-
             // Source switching disabled until FileSource produces real video.
             // Stream plays uninterrupted through mm-switch.
             tracing::info!(viewer = %auth.user_id.0, "Ad complete acknowledged");
@@ -594,10 +820,19 @@ struct AdEventRequest {
     event: String,
     #[serde(default)]
     position_secs: Option<i32>,
+    /// Player viewability heartbeat (MM_ADS_PLAN.md §2.5). All optional so
+    /// existing clients keep working; a signal is recorded only when the
+    /// player reports coverage.
+    #[serde(default)]
+    coverage_pct: Option<f32>,
+    #[serde(default)]
+    audible: Option<bool>,
+    #[serde(default)]
+    continuous_visible_secs: Option<f32>,
 }
 
 async fn report_ad_event(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<SharedState>,
     Json(req): Json<AdEventRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -607,15 +842,51 @@ async fn report_ad_event(
     let event = AdEvent::from_str(&req.event)
         .ok_or_else(|| MMError::api(ErrorCode::InvalidAmount, "unknown event type"))?;
 
+    // Only the viewer the ad was decided for may report on it. Checked before
+    // anything is written or switched: someone else's skip would otherwise
+    // stamp their impression and switch them back to the programme. A foreign
+    // token answers exactly like an unknown one.
     engine.impression_service()
-        .update_event(&req.impression_token, event.clone())
+        .get_by_token(&req.impression_token)
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?
+        .filter(|imp| imp.viewer_user_id == auth.user_id.0)
+        .ok_or_else(|| MMError::api(ErrorCode::NotFound, "impression not found"))?;
+
+    engine.impression_service()
+        .update_event(&req.impression_token, event)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?;
 
-    // "skip" and "complete" both mean "stop the ad NOW" as far as mm-switch
+    // M2: the client's position only counts where the server cannot attest.
+    if let Some(position_secs) = req.position_secs {
+        engine.impression_service()
+            .record_client_position(&req.impression_token, position_secs)
+            .await
+            .map_err(|e| MMError::Database(e.to_string()))?;
+    }
+
+    // MM Ads P0: player viewability heartbeat. The client reports geometry;
+    // the server judges the MRC rule (record_viewability). Partial heartbeats
+    // record what they carry; only a full qualifying signal stamps viewable.
+    // A missing span defaults to 0, which never qualifies.
+    if let Some(coverage_pct) = req.coverage_pct {
+        engine.impression_service()
+            .record_viewability(
+                &req.impression_token,
+                coverage_pct,
+                req.audible,
+                req.continuous_visible_secs.unwrap_or(0.0),
+            )
+            .await
+            .map_err(|e| MMError::Database(e.to_string()))?;
+    }
+
+    // A skip and a completion both mean "stop the ad NOW" as far as mm-switch
     // is concerned. Remove the scheduled timer entry and trigger switch-back
     // immediately so the viewer returns to the live stream without waiting.
-    let should_end = matches!(req.event.as_str(), "skip" | "skipped" | "complete" | "completed");
+    // Decided on the parsed event, so every spelling `from_str` accepts counts.
+    let should_end = matches!(event, AdEvent::Skipped | AdEvent::Completed);
     if should_end {
         {
             let entry: Option<AdSwitchEntry> = {
@@ -660,11 +931,7 @@ async fn report_ad_event(
                     tokio::time::sleep(wait).await;
                 }
 
-                if let Err(err) = switch.switch_viewer(&e.viewer_id, &e.stream_source_id).await {
-                    tracing::warn!(error = %err, viewer = %e.viewer_id, "Skip/complete switch-back failed");
-                }
-                let _ = switch.remove_source(&e.ad_source_id).await;
-                tracing::info!(viewer = %e.viewer_id, event = %req.event, "Ad ended, viewer back to stream");
+                switch_back(&state, &switch, &req.impression_token, &e, &req.event).await;
             }
         }
     }
@@ -725,4 +992,79 @@ async fn trigger_ad_break(
         "ok": true,
         "message": "mid-roll trigger registered"
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: &str = "391aca35-fad3-4d39-a8f0-9dfaa53f6380";
+    const OTHER: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+    const NAME: &str = "01234567-webrtc_vp8-0123456789abcdef.webm";
+    const PUBLIC: &str = "https://matrix.example.org/_mm/ads";
+    /// What `public_ads_base` answers when no public URL is configured.
+    const UNSET: &str = "/_mm/ads";
+
+    #[derive(Debug, Clone, Copy)]
+    enum Form {
+        Converted,
+        Legacy,
+        Refused,
+    }
+
+    fn address(form: Form) -> String {
+        match form {
+            Form::Converted => format!("http://mm-web/_mm/ads/r/{ID}/{NAME}"),
+            Form::Legacy => format!("http://mm-web/_mm/ads/{ID}.webm"),
+            Form::Refused => format!("http://mm-web/_mm/ads/r/{OTHER}/{NAME}"),
+        }
+    }
+
+    /// Every cell of node kind x address form x public base.
+    #[test]
+    fn each_node_gets_the_address_it_can_fetch_or_none() {
+        for on_relay in [false, true] {
+            for form in [Form::Converted, Form::Legacy, Form::Refused] {
+                for base in [PUBLIC, UNSET] {
+                    let got = ad_address_for_node(ID, &address(form), on_relay, base);
+                    let want = match (on_relay, form, base) {
+                        (_, Form::Refused, _) => None,
+                        // The main server's own switch keeps the internal address, with or
+                        // without a public URL.
+                        (false, _, _) => Some(address(form)),
+                        // A relay gets the public form of the same file, only when there is one.
+                        (true, _, UNSET) => None,
+                        (true, Form::Converted, _) => Some(format!("{PUBLIC}/r/{ID}/{NAME}")),
+                        (true, Form::Legacy, _) => Some(format!("{PUBLIC}/{ID}.webm")),
+                    };
+                    assert_eq!(
+                        got.as_ref().ok(),
+                        want.as_ref(),
+                        "relay={on_relay} form={form:?} base={base}: {got:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The scheme guard the handler had before stays: nothing but the creative's own file, on
+    /// either kind of node.
+    #[test]
+    fn an_address_that_is_not_the_creatives_own_file_is_never_handed_to_a_node() {
+        for url in [
+            "https://cdn.example.org/ad.webm".to_string(),
+            format!("http://mm-web:8080/_mm/ads/{ID}.webm"),
+            format!("http://mm-web/_mm/ads/{ID}.webm?next=http://evil.example"),
+            format!("http://mm-web/_mm/ads/r/{ID}/../../../etc/passwd"),
+            format!("{PUBLIC}/r/{ID}/{NAME}"),
+            String::new(),
+        ] {
+            for on_relay in [false, true] {
+                assert!(
+                    ad_address_for_node(ID, &url, on_relay, PUBLIC).is_err(),
+                    "{url:?} relay={on_relay}"
+                );
+            }
+        }
+    }
 }

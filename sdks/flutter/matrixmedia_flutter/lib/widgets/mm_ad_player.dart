@@ -10,8 +10,7 @@ import '../src/mm_types.dart';
 
 // Conditional import: web gets real HTML video element helpers,
 // mobile gets no-op stubs.
-import 'mm_ad_player_stub.dart'
-    if (dart.library.html) 'mm_ad_player_web.dart';
+import 'mm_ad_player_stub.dart' if (dart.library.html) 'mm_ad_player_web.dart';
 
 /// Reusable ad player widget for MatrixMedia.
 ///
@@ -126,11 +125,13 @@ class _MMAdPlayerState extends State<MMAdPlayer> {
     if (_reportedEvents.contains(event)) return;
     _reportedEvents.add(event);
 
-    widget.api.reportAdEvent(
-      impressionToken: _impressionToken,
-      event: event,
-      positionSecs: _elapsed,
-    ).catchError((_) {}); // best-effort
+    widget.api
+        .reportAdEvent(
+          impressionToken: _impressionToken,
+          event: event,
+          positionSecs: _elapsed,
+        )
+        .catchError((_) {}); // best-effort
   }
 
   void _onVideoEnded() {
@@ -164,16 +165,19 @@ class _MMAdPlayerState extends State<MMAdPlayer> {
     final timestamp = DateTime.now().millisecondsSinceEpoch ~/ 1000;
     final response = _computeHmac(_challenge, _adId, timestamp, _viewerSecret);
 
-    widget.api.submitAdComplete(
-      widget.streamId,
-      impressionToken: _impressionToken,
-      challengeResponse: response,
-      timestamp: timestamp,
-    ).then((_) {
-      if (mounted) widget.onComplete();
-    }).catchError((_) {
-      if (mounted) widget.onComplete(); // complete anyway on proof failure
-    });
+    widget.api
+        .submitAdComplete(
+          widget.streamId,
+          impressionToken: _impressionToken,
+          challengeResponse: response,
+          timestamp: timestamp,
+        )
+        .then((_) {
+          if (mounted) widget.onComplete();
+        })
+        .catchError((_) {
+          if (mounted) widget.onComplete(); // complete anyway on proof failure
+        });
   }
 
   String _computeHmac(String nonce, String adId, int timestamp, String secret) {
@@ -213,15 +217,17 @@ class _MMAdPlayerState extends State<MMAdPlayer> {
         children: [
           // Video player
           if (kIsWeb)
-            Positioned.fill(
-              child: HtmlElementView(viewType: _viewType),
-            )
+            Positioned.fill(child: HtmlElementView(viewType: _viewType))
           else
             Center(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  const Icon(Icons.play_circle_outline, color: Colors.white54, size: 48),
+                  const Icon(
+                    Icons.play_circle_outline,
+                    color: Colors.white54,
+                    size: 48,
+                  ),
                   const SizedBox(height: 8),
                   Text(
                     widget.decision.ad?.title ?? 'Advertisement',
@@ -239,12 +245,22 @@ class _MMAdPlayerState extends State<MMAdPlayer> {
             child: Row(
               children: [
                 Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
                   decoration: BoxDecoration(
                     color: Colors.amber.shade700,
                     borderRadius: BorderRadius.circular(4),
                   ),
-                  child: const Text('AD', style: TextStyle(color: Colors.black, fontWeight: FontWeight.bold, fontSize: 12)),
+                  child: const Text(
+                    'AD',
+                    style: TextStyle(
+                      color: Colors.black,
+                      fontWeight: FontWeight.bold,
+                      fontSize: 12,
+                    ),
+                  ),
                 ),
                 const SizedBox(width: 8),
                 Text(
@@ -258,7 +274,10 @@ class _MMAdPlayerState extends State<MMAdPlayer> {
                       _reportEvent('clicked');
                       openClickThrough(widget.decision.ad!.clickThroughUrl!);
                     },
-                    child: const Text('Learn More', style: TextStyle(color: Colors.amber)),
+                    child: const Text(
+                      'Learn More',
+                      style: TextStyle(color: Colors.amber),
+                    ),
                   ),
               ],
             ),
@@ -297,7 +316,10 @@ class _MMAdPlayerState extends State<MMAdPlayer> {
               bottom: 16,
               right: 16,
               child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 6,
+                ),
                 decoration: BoxDecoration(
                   color: Colors.black54,
                   borderRadius: BorderRadius.circular(4),

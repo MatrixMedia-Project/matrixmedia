@@ -27,7 +27,8 @@ use mm_api::state::{AppState, SharedState};
 use mm_core::cache::TokenCache;
 use mm_core::config::Config;
 use mm_core::metrics::Metrics;
-use mm_db::PgDatabase;
+use mm_core::types::{RoomId, UserId};
+use mm_db::{Database, PgDatabase};
 use mm_db::test_support::require_or_try_pool;
 use mm_matrix::appservice::AppserviceHandler;
 use mm_matrix::client::HomeserverClient;
@@ -47,7 +48,7 @@ const REFUSED: StatusCode = StatusCode::UNAUTHORIZED;
 /// Which router the test server mounts. Both nest `admin::routes` under `/_mm/admin/v1`.
 #[derive(Clone, Copy)]
 enum Surface {
-    /// The admin port: `mm_api::admin_router`.
+    /// The admin port: `mm_api::admin_router`, monetization off (`pg_pool` None).
     Admin,
     /// The public client port: `mm_api::client_router`. The three ad reads were exposed here.
     Client,
@@ -113,9 +114,17 @@ async fn start_on(surface: Surface) -> Option<String> {
         announcement_cache: Arc::new(moka::future::Cache::builder().max_capacity(1).build()),
         feed_cache: Arc::new(moka::future::Cache::builder().max_capacity(10).build()),
         feed_limiter: mm_api::rate_limit::SignupRateLimiter::new(1800),
+        search_limiter: mm_api::rate_limit::LiveQuotaLimiter::per_minute(60),
         moderation_report_limiter: mm_api::rate_limit::SignupRateLimiter::new(10),
+        stream_edit_limiter: mm_api::rate_limit::SignupRateLimiter::per_minute(
+            mm_api::rate_limit::STREAM_EDITS_PER_MINUTE,
+        ),
         permissions_cache: Arc::new(moka::future::Cache::builder().max_capacity(10).build()),
         trending_engine: None,
+        subscriber_notifier: None,
+        media_storage: std::sync::Arc::new(mm_core::media::LocalStorage::new(
+            std::env::temp_dir().join("mm-test-media"),
+        )),
     });
 
     let auth = AuthConfig {
@@ -213,6 +222,7 @@ fn denied_reads() -> Vec<Route> {
     vec![
         // Reads the dashboard's demo pages never fetch (ruling F15).
         get("/streams"),
+        get("/streams/some-stream"),
         get("/recordings"),
         get("/donations"),
         get("/lightning-stats"),
@@ -226,6 +236,7 @@ fn denied_reads() -> Vec<Route> {
         get("/ads"),
         get("/ads/some-ad/stats"),
         get("/ads/analytics"),
+        get("/ads/some-ad/conversion"),
         get("/announcements"),
         // Reads that were already refused.
         get("/synapse/users"),
@@ -269,6 +280,8 @@ fn denied_writes() -> Vec<Route> {
         send("PUT", "/ads/some-ad", Payload::Json("{}")),
         send("DELETE", "/ads/some-ad", Payload::None),
         send("POST", "/ads/some-ad/upload", Payload::Multipart),
+        send("POST", "/ads/some-ad/conversion/retry", Payload::None),
+        send("POST", "/ads/rerender", Payload::None),
         send(
             "POST",
             "/announcements",
@@ -523,6 +536,100 @@ async fn the_ad_reads_need_a_token_on_the_public_client_router_too() {
     );
 }
 
+/// The GPU provider routes (`admin_fleet_providers`) are on the admin router whether or not
+/// monetization is on: the state here has no `pg_pool`, as with monetization off, and they
+/// still answer. They follow the role contract: the demo role reads the structure and acts
+/// on nothing, and no token reads nothing. Paths and bodies are valid, so every refusal
+/// comes from the handler's own check.
+#[tokio::test]
+async fn the_gpu_provider_routes_follow_the_role_contract_with_monetization_off() {
+    let Some(base) = start().await else { return };
+    let demo = jwt("demo");
+    let (status, body) = call(&base, get("/broadcast-servers/providers"), Some(&demo)).await;
+    assert_eq!(status, StatusCode::OK, "{}", short(&body));
+    assert_eq!(body["demo"], true, "{}", short(&body));
+    for token in [jwt("admin"), ADMIN_TOKEN.to_string()] {
+        let (status, body) = call(&base, get("/broadcast-servers/providers"), Some(&token)).await;
+        assert_eq!(status, StatusCode::OK, "{}", short(&body));
+        assert_eq!(body["demo"], false, "{}", short(&body));
+    }
+
+    let credential = r#"{"key_id":"ab12cd34ef567890","enc":"00","ciphertext":"00"}"#;
+    let provider = r#"{"label":"x","kind":"runpod","enabled":true,"endpoint_display":"https://api.runpod.io/v2","account_display":null,"image":"i","gpu_image":"g","transcode_image":null,"max_gpu_nodes":1,"zones":[]}"#;
+    let routes = [
+        send(
+            "POST",
+            "/broadcast-servers/providers",
+            Payload::Json(provider),
+        ),
+        send(
+            "PUT",
+            "/broadcast-servers/providers/order",
+            Payload::Json(r#"{"ids":[]}"#),
+        ),
+        send(
+            "PUT",
+            "/broadcast-servers/providers/p-x",
+            Payload::Json(provider),
+        ),
+        send("DELETE", "/broadcast-servers/providers/p-x", Payload::None),
+        send(
+            "PUT",
+            "/broadcast-servers/providers/p-x/credential",
+            Payload::Json(credential),
+        ),
+        send(
+            "DELETE",
+            "/broadcast-servers/providers/p-x/credential",
+            Payload::None,
+        ),
+        send(
+            "POST",
+            "/broadcast-servers/providers/p-x/bench",
+            Payload::Json(r#"{"result":"passed"}"#),
+        ),
+        send(
+            "POST",
+            "/broadcast-servers/providers/p-x/requests",
+            Payload::Json(r#"{"kind":"test_connection"}"#),
+        ),
+        get("/broadcast-servers/requests/r-x"),
+    ];
+    let mut wrong = vec![];
+    for route in routes {
+        let (status, body) = call(&base, route, Some(&demo)).await;
+        if !is_demo_refusal(status, &body) {
+            wrong.push(format!(
+                "demo {} {} -> {status} {}",
+                route.method,
+                route.path,
+                short(&body)
+            ));
+        }
+        let (status, body) = call(&base, route, None).await;
+        if status != REFUSED {
+            wrong.push(format!(
+                "no token {} {} -> {status} {}",
+                route.method,
+                route.path,
+                short(&body)
+            ));
+        }
+    }
+    let (status, body) = call(&base, get("/broadcast-servers/providers"), None).await;
+    if status != REFUSED {
+        wrong.push(format!(
+            "no token GET /broadcast-servers/providers -> {status} {}",
+            short(&body)
+        ));
+    }
+    assert!(
+        wrong.is_empty(),
+        "role contract broken:\n{}",
+        wrong.join("\n")
+    );
+}
+
 /// The shape the dashboard's Overview reads (`/system-health`): pinned for the demo role
 /// and for an admin alike. Values depend on what is reachable (nothing is, here), so only
 /// the keys are asserted; `switch` and `pg_pool` are null in this state but must be there.
@@ -555,6 +662,26 @@ async fn system_health_has_the_shape_the_dashboard_reads() {
     }
 }
 
+/// The sidebar footer reads mm-core's build commit from `/health`, for the demo role and
+/// an admin alike. The key is always present; `MM_BUILD_COMMIT` is unset here, so it is
+/// null (an image built with the build arg answers a string).
+#[tokio::test]
+async fn health_reports_the_build_commit() {
+    let Some(base) = start().await else { return };
+    for token in [jwt("demo"), jwt("admin"), ADMIN_TOKEN.to_string()] {
+        let (status, body) = call(&base, get("/health"), Some(&token)).await;
+        assert_eq!(status, StatusCode::OK, "{}", short(&body));
+        let commit = body
+            .get("commit")
+            .unwrap_or_else(|| panic!("/health has no `commit`: {}", short(&body)));
+        assert!(
+            commit.is_null() || commit.is_string(),
+            "`commit` is neither null nor a string: {}",
+            short(&body)
+        );
+    }
+}
+
 /// `POST /login` is public, and its failure used to read "homeserver unreachable: error
 /// sending request for url (http://synapse:8008/...)": the internal homeserver URL, to
 /// anyone. Here the homeserver is `DEAD`; the body must say so without naming it. (The
@@ -581,4 +708,62 @@ async fn a_failed_login_does_not_name_the_internal_homeserver() {
         !text.contains(DEAD) && !text.contains("127.0.0.1"),
         "{text}"
     );
+}
+
+/// The dashboard's stream page loads one stream with `GET /streams/:id`. That path used to
+/// answer only DELETE (force-stop), so the page got a 405 for every admin. It returns the
+/// list's item shape, for an active stream and for an ended one, and 404 for an unknown id.
+#[tokio::test]
+async fn an_admin_reads_one_stream_by_id() {
+    let Some(base) = start().await else { return };
+    let database_url = std::env::var("MM_DATABASE_URL").expect("start() saw it");
+    let db = PgDatabase::new(&database_url).await.expect("database");
+    let room = db
+        .get_or_create_room(&RoomId(format!("!admin-read-{}:localhost", uuid::Uuid::new_v4())))
+        .await
+        .expect("room");
+    let stream = db
+        .create_stream(
+            room.id,
+            &UserId("@host:localhost".into()),
+            Some("Admin read"),
+            "audio",
+            None,
+            None,
+            "core",
+        )
+        .await
+        .expect("stream");
+    // `Route` paths are &'static str; a test can afford to leak one.
+    let path: &'static str = Box::leak(format!("/streams/{}", stream.id).into_boxed_str());
+    let admin = jwt("admin");
+
+    let (status, body) = call(&base, get(path), Some(&admin)).await;
+    assert_eq!(status, StatusCode::OK, "{}", short(&body));
+    assert_eq!(body["stream_id"], stream.id.as_str(), "{}", short(&body));
+    assert_eq!(body["host"], "@host:localhost");
+    assert_eq!(body["title"], "Admin read");
+    assert_eq!(body["media_type"], "audio");
+    assert_eq!(body["status"], "active", "{}", short(&body));
+    assert!(body["ended_at"].is_null(), "{}", short(&body));
+    for key in ["room_id", "participant_count", "started_at"] {
+        assert!(body.get(key).is_some(), "missing {key}: {}", short(&body));
+    }
+    // The static admin token works too (the dashboard's token login).
+    let (status, _) = call(&base, get(path), Some(ADMIN_TOKEN)).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Ended streams stay readable: the page is also where an operator looks after the fact.
+    sqlx::query("UPDATE mm_streams SET status = 'ended', ended_at = now() WHERE id = $1")
+        .bind(&stream.id)
+        .execute(db.pool())
+        .await
+        .expect("end the stream");
+    let (status, body) = call(&base, get(path), Some(&admin)).await;
+    assert_eq!(status, StatusCode::OK, "{}", short(&body));
+    assert_eq!(body["status"], "ended");
+    assert!(body["ended_at"].is_string(), "{}", short(&body));
+
+    let (status, _) = call(&base, get("/streams/no-such-stream"), Some(&admin)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }

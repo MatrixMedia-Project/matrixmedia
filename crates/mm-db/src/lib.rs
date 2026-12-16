@@ -1,4 +1,6 @@
 pub mod announcements;
+pub mod captions_db;
+pub mod catalog_db;
 pub mod feed_db;
 pub mod migrations;
 pub mod models;
@@ -6,9 +8,17 @@ pub mod ladder_db;
 pub mod metering_db;
 pub mod moderation_db;
 pub mod monetization_db;
+pub mod paywall_db;
 pub mod postgres;
 pub mod settings_db;
+pub mod share_grants_db;
 pub mod signups;
+pub mod ingest_db;
+pub mod creator_keys;
+pub mod overlay_db;
+pub mod badge_db;
+pub mod transcode_db;
+pub mod turn_db;
 pub mod wallet_db;
 pub mod sqlite;
 #[cfg(feature = "test-support")]
@@ -18,11 +28,14 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 use mm_core::error::MMError;
-use mm_core::types::{ParticipantId, ParticipantRole, RoomId, StreamId, StreamStatus, UserId};
+use mm_core::types::{
+    ParticipantId, ParticipantRole, PauseReason, RoomId, StreamId, StreamStatus, UserId,
+};
 
 use models::{
-    ContentCategory, ContentGate, CreatorFollow, CreatorProfile, Donation, DonationStatus,
-    Participant, Recording, RecordingStatus, Room, ServerConfigEntry, Stream, Subscription,
+    CaptionTrack, ContentCategory, ContentGate, CreatorBlock, CreatorFollow, CreatorProfile,
+    Donation, DonationStatus, FollowRoom, InteractionSummary, MockUser, Participant, Recording,
+    RecordingStatus, Room, ServerConfigEntry, Stream, StreamSwitches, Subscription,
     SubscriptionStatus, SubscriptionTier, TrendingEntry, UserInteraction,
 };
 
@@ -240,6 +253,182 @@ async fn run_pg_migrations_locked(
             "V039_settings",
             include_str!("../migrations/V039__settings.sql"),
         ),
+        (
+            "V040_transcode_opt_in",
+            include_str!("../migrations/V040__transcode_opt_in.sql"),
+        ),
+        (
+            "V041_fleet_providers",
+            include_str!("../migrations/V041__fleet_providers.sql"),
+        ),
+        (
+            "V042_fleet_rental",
+            include_str!("../migrations/V042__fleet_rental.sql"),
+        ),
+        (
+            "V043_gpu_funding_p0",
+            include_str!("../migrations/V043__gpu_funding_p0.sql"),
+        ),
+        (
+            "V044_ad_conversion",
+            include_str!("../migrations/V044__ad_conversion.sql"),
+        ),
+        (
+            "V045_ad_proof",
+            include_str!("../migrations/V045__ad_proof.sql"),
+        ),
+        (
+            "V046_interaction_dedupe",
+            include_str!("../migrations/V046__interaction_dedupe.sql"),
+        ),
+        (
+            "V047_payments_mock",
+            include_str!("../migrations/V047__payments_mock.sql"),
+        ),
+        (
+            "V048_fleet_vast_kind",
+            include_str!("../migrations/V048__fleet_vast_kind.sql"),
+        ),
+        (
+            "V049_ad_viewability",
+            include_str!("../migrations/V049__ad_viewability.sql"),
+        ),
+        (
+            "V050_fleet_catalog_requests",
+            include_str!("../migrations/V050__fleet_catalog_requests.sql"),
+        ),
+        (
+            "V051_fleet_hetzner_kind",
+            include_str!("../migrations/V051__fleet_hetzner_kind.sql"),
+        ),
+        (
+            // "_r2": the file was amended in place while unreleased (composite lease index +
+            // lease_release column). The new key makes a dev database that applied the first
+            // cut re-run the amended file — every statement is idempotent, and the DROP INDEX
+            // inside removes the first cut's too-narrow unique index.
+            "V052_fleet_relay_leases_r2",
+            include_str!("../migrations/V052__fleet_relay_leases.sql"),
+        ),
+        (
+            "V053_relay_hour_meter",
+            include_str!("../migrations/V053__relay_hour_meter.sql"),
+        ),
+        (
+            "V054_fleet_lease_duration_hint",
+            include_str!("../migrations/V054__fleet_lease_duration_hint.sql"),
+        ),
+        (
+            "V055_fleet_provider_purpose",
+            include_str!("../migrations/V055__fleet_provider_purpose.sql"),
+        ),
+        (
+            "V056_turn_users",
+            include_str!("../migrations/V056__turn_users.sql"),
+        ),
+        (
+            "V057_recording_captions",
+            include_str!("../migrations/V057__recording_captions.sql"),
+        ),
+        (
+            "V058_share_links",
+            include_str!("../migrations/V058__share_links.sql"),
+        ),
+        (
+            "V059_paywall",
+            include_str!("../migrations/V059__paywall.sql"),
+        ),
+        (
+            "V060_share_link_types",
+            include_str!("../migrations/V060__share_link_types.sql"),
+        ),
+        (
+            "V061_ingest_keys",
+            include_str!("../migrations/V061__ingest_keys.sql"),
+        ),
+        (
+            "V062_captions_target_langs",
+            include_str!("../migrations/V062__captions_target_langs.sql"),
+        ),
+        (
+            "V063_event_namespaces",
+            include_str!("../migrations/V063__event_namespaces.sql"),
+        ),
+        (
+            "V064_room_marker",
+            include_str!("../migrations/V064__room_marker.sql"),
+        ),
+        (
+            "V065_follow_rooms",
+            include_str!("../migrations/V065__follow_rooms.sql"),
+        ),
+        (
+            "V066_media_path",
+            include_str!("../migrations/V066__media_path.sql"),
+        ),
+        (
+            "V067_streamer_credits",
+            include_str!("../migrations/V067__streamer_credits.sql"),
+        ),
+        (
+            "V068_stream_pause",
+            include_str!("../migrations/V068__stream_pause.sql"),
+        ),
+        (
+            "V069_stream_metadata",
+            include_str!("../migrations/V069__stream_metadata.sql"),
+        ),
+        (
+            "V070_public_catalogue",
+            include_str!("../migrations/V070__public_catalogue.sql"),
+        ),
+        (
+            "V071_search_indexes",
+            include_str!("../migrations/V071__search_indexes.sql"),
+        ),
+        (
+            "V072_feed_impressions",
+            include_str!("../migrations/V072__feed_impressions.sql"),
+        ),
+        (
+            "V073_catalogue_sync",
+            include_str!("../migrations/V073__catalogue_sync.sql"),
+        ),
+        (
+            "V074_overlay",
+            include_str!("../migrations/V074__overlay.sql"),
+        ),
+        (
+            "V075_badge_prefs",
+            include_str!("../migrations/V075__badge_prefs.sql"),
+        ),
+        (
+            "V076_subscription_ga",
+            include_str!("../migrations/V076__subscription_ga.sql"),
+        ),
+        (
+            "V077_reconcile_runs",
+            include_str!("../migrations/V077__reconcile_runs.sql"),
+        ),
+        (
+            "V078_creator_fee_default_zero",
+            include_str!("../migrations/V078__creator_fee_default_zero.sql"),
+        ),
+        (
+            "V079_stream_allow_lightning_tips",
+            include_str!("../migrations/V079__stream_allow_lightning_tips.sql"),
+        ),
+        (
+            "V080_creator_keys",
+            include_str!("../migrations/V080__creator_keys.sql"),
+        ),
+        (
+            "V081_stripe_direct_charges",
+            include_str!("../migrations/V081__stripe_direct_charges.sql"),
+        ),
+        (
+            "V082_past_due_since",
+            include_str!("../migrations/V082__past_due_since.sql"),
+        ),
     ];
 
     // ── Apply-once bookkeeping ───────────────────────────────────────────────
@@ -292,13 +481,16 @@ async fn run_pg_migrations_locked(
         // DDL), each is recorded as it goes, and the database heals itself — which is what
         // the old always-rerun runner did well and this must not lose.
         //
-        // UPDATE THIS PROBE when adding a migration past V039.
+        // UPDATE THIS PROBE when adding a migration past V082. (V082's LAST
+        // statement creates the mm_past_due_since_migrated marker table; the
+        // table did not exist before V082, so its presence alone proves the
+        // migration ran to completion.)
+        //
         let fully_migrated: Option<String> = sqlx::query_scalar(
-            "SELECT column_name::text
-               FROM information_schema.columns
-              WHERE table_schema = 'public'
-                AND table_name   = 'mm_settings_meta'
-                AND column_name  = 'restart_requested_rev'",
+            "SELECT tablename::text
+               FROM pg_tables
+              WHERE schemaname = 'public'
+                AND tablename  = 'mm_past_due_since_migrated'",
         )
         .fetch_optional(pool)
         .await
@@ -414,6 +606,11 @@ mod migration_registry_tests {
     /// So the probe is only sound while it names something the LAST migration creates.
     /// Adding V034 without moving the probe silently re-opens the hole; this test is what
     /// stops that.
+    ///
+    /// The probe is a `pg_tables` lookup: the newest migration's LAST statement creates a
+    /// table, and that table's presence alone proves the migration ran to completion. What
+    /// the test pins is the discipline, not the catalog: the probed table must be created
+    /// by the newest file.
     #[test]
     fn the_adoption_probe_keys_on_the_newest_migration() {
         let src = include_str!("lib.rs");
@@ -437,31 +634,37 @@ mod migration_registry_tests {
         ))
         .expect("read newest migration");
 
-        // Pull the probe's table/column out of the source itself, so this cannot drift.
-        let probe = src
-            .split("AND table_name   = '")
+        // Pull the probe's table out of the source itself, so this cannot drift. The probe
+        // is the `pg_tables` lookup in `run_pg_migrations`; this split keys on its WHERE
+        // clause, which appears exactly once outside this test.
+        let table = src
+            .split("AND tablename  = '")
             .nth(1)
-            .expect("adoption probe not found — did the probe query change shape?");
-        let table = probe.split('\'').next().expect("probe table");
-        let column = probe
-            .split("AND column_name  = '")
-            .nth(1)
-            .expect("probe column")
+            .expect("adoption probe not found — did the probe query change shape?")
             .split('\'')
             .next()
-            .expect("probe column name");
+            .expect("probe table");
 
         assert!(
-            newest_sql.contains(table),
+            newest_sql.contains(&format!("CREATE TABLE IF NOT EXISTS {table}")),
             "the adoption probe keys on table `{table}`, but the newest migration \
-             ({newest}) does not mention it. A database that stopped before {newest} would \
+             ({newest}) does not create it. A database that stopped before {newest} would \
              be misread as fully migrated and have {newest} marked applied without running \
-             it. Move the probe to an artifact of {newest}."
+             it. Move the probe to a table the LAST statement of {newest} creates."
         );
         assert!(
-            newest_sql.contains(column),
-            "the adoption probe keys on column `{column}`, which the newest migration \
-             ({newest}) does not create. Same hazard — move the probe."
+            newest_sql.trim_end().ends_with(");"),
+            "the newest migration ({newest}) must END with the probe table's CREATE TABLE \
+             (a probe on anything but the last statement adopts half-run migrations)"
+        );
+        let create_at = newest_sql
+            .find(&format!("CREATE TABLE IF NOT EXISTS {table}"))
+            .expect("checked above");
+        assert!(
+            !newest_sql[create_at..].contains("CREATE INDEX")
+                && !newest_sql[create_at..].contains("ALTER TABLE"),
+            "statements follow the probe table's CREATE in {newest}; a migration that died \
+             after creating `{table}` but before them would still be adopted as complete"
         );
     }
 
@@ -549,6 +752,13 @@ pub trait Database: Send + Sync + 'static {
     ///
     /// `min_tier_level` (V026): `None` = free / no gate; `Some(n)` =
     /// requires an active subscription at level >= n to view.
+    ///
+    /// `media_path` (V066): the media path state the stream is fixed in
+    /// (`"core"`, `"relay_after_threshold"` or `"relay_entry"`), stored once here.
+    ///
+    /// The stream gets the default switches (listed, Lightning tips on); see
+    /// [`Database::create_stream_with_switches`] to start it otherwise.
+    #[allow(clippy::too_many_arguments)]
     async fn create_stream(
         &self,
         room_id: i64,
@@ -557,6 +767,35 @@ pub trait Database: Send + Sync + 'static {
         media_type: &str,
         sfu_room_id: Option<&str>,
         min_tier_level: Option<i32>,
+        media_path: &str,
+    ) -> Result<Stream, MMError> {
+        self.create_stream_with_switches(
+            room_id,
+            host_user_id,
+            title,
+            media_type,
+            sfu_room_id,
+            min_tier_level,
+            media_path,
+            StreamSwitches::default(),
+        )
+        .await
+    }
+
+    /// [`Database::create_stream`] with the host's go-live switches (V070, V079),
+    /// stored in the same insert so the row never exists without them: an
+    /// unlisted stream is not listed even for a moment.
+    #[allow(clippy::too_many_arguments)]
+    async fn create_stream_with_switches(
+        &self,
+        room_id: i64,
+        host_user_id: &UserId,
+        title: Option<&str>,
+        media_type: &str,
+        sfu_room_id: Option<&str>,
+        min_tier_level: Option<i32>,
+        media_path: &str,
+        switches: StreamSwitches,
     ) -> Result<Stream, MMError>;
 
     /// Persist the STARTED `com.matrixmedia.stream` state-event id on a
@@ -606,16 +845,86 @@ pub trait Database: Send + Sync + 'static {
         status: StreamStatus,
     ) -> Result<(), MMError>;
 
+    /// Set discovery metadata (V069): category, tags (normalised by the
+    /// caller), language, and — unless a moderator forced the rating —
+    /// content rating. A forced rating makes a rating change an error;
+    /// other fields still update.
+    ///
+    /// `discoverable` (V070): `Some` sets the owner's unlist switch, `None`
+    /// keeps it. It is written in the same statement as the other fields, so
+    /// a refused rating change leaves it untouched too.
+    ///
+    /// Returns whether the stored switch changed: its value before this write,
+    /// read under the row lock, differs from the value written. `false` when
+    /// `discoverable` is `None` or equals the stored value.
+    async fn update_stream_metadata(
+        &self,
+        stream_id: &StreamId,
+        category_id: Option<uuid::Uuid>,
+        tags: Vec<String>,
+        language: Option<String>,
+        content_rating: Option<String>,
+        discoverable: Option<bool>,
+    ) -> Result<bool, MMError>;
+
+    /// Force a stream's content rating as a moderator (V069): sets
+    /// `rating_forced`, after which the creator cannot change it.
+    async fn force_stream_rating(
+        &self,
+        stream_id: &StreamId,
+        content_rating: &str,
+    ) -> Result<(), MMError>;
+
+    /// Update a stream's title (stream-info editing, A3).
+    async fn update_stream_title(
+        &self,
+        stream_id: &StreamId,
+        title: Option<&str>,
+    ) -> Result<(), MMError>;
+
     /// Mark a stream ended (status + `ended_at`) only if it is still active, in one
     /// statement. `false` when it was not active — another end (the host, the sweep) got
     /// there first — so the caller can skip the once-only side effects of an end.
     async fn end_stream_if_active(&self, stream_id: &StreamId) -> Result<bool, MMError>;
+
+    /// Mark an active stream paused (V068), only where `status = 'active'` and no mark is
+    /// set yet. `true` when the mark was set by this call, `false` when the stream is not
+    /// active or is already paused (the first reason and time win).
+    async fn mark_stream_paused(
+        &self,
+        stream_id: &StreamId,
+        reason: PauseReason,
+        since: DateTime<Utc>,
+    ) -> Result<bool, MMError>;
+
+    /// Clear a stream's pause mark. Returns the `paused_since` that was cleared, or `None`
+    /// when the stream was not paused.
+    async fn clear_stream_pause(
+        &self,
+        stream_id: &StreamId,
+    ) -> Result<Option<DateTime<Utc>>, MMError>;
+
+    /// Active streams that carry a pause mark, oldest pause first.
+    async fn list_paused_streams(&self, limit: u32) -> Result<Vec<Stream>, MMError>;
 
     /// List streams in a room.
     async fn list_streams(&self, room_id: i64, limit: u32) -> Result<Vec<Stream>, MMError>;
 
     /// List all active streams across all rooms (admin view).
     async fn list_all_active_streams(&self, limit: u32) -> Result<Vec<Stream>, MMError>;
+
+    /// Active streams `user_id` may see: the ones they host, plus the ones in a
+    /// room whose Matrix id is in `joined_matrix_room_ids`. Each stream comes
+    /// with its room's Matrix id.
+    ///
+    /// The filter runs before `limit`, and the caller's own streams sort first,
+    /// so the cap can never push out a stream the caller hosts.
+    async fn list_active_streams_visible_to(
+        &self,
+        user_id: &UserId,
+        joined_matrix_room_ids: &[String],
+        limit: u32,
+    ) -> Result<Vec<(Stream, String)>, MMError>;
 
     // ===================================================================
     // Core: E2EE keys
@@ -686,6 +995,15 @@ pub trait Database: Send + Sync + 'static {
     /// Get all recordings for a room.
     async fn get_recordings_for_room(&self, room_id: i64) -> Result<Vec<Recording>, MMError>;
 
+    /// Ready caption tracks (V057) for the given recordings: only
+    /// `status = 'ready'` rows with a non-null storage key — the set the
+    /// API may turn into URLs without risking a 404. Empty when there is
+    /// nothing ready (or when captions were never enqueued).
+    async fn get_ready_caption_tracks(
+        &self,
+        recording_ids: &[String],
+    ) -> Result<Vec<CaptionTrack>, MMError>;
+
     /// Update a recording's status.
     async fn update_recording_status(
         &self,
@@ -721,11 +1039,14 @@ pub trait Database: Send + Sync + 'static {
     ) -> Result<Option<Recording>, MMError>;
 
     /// List ready recordings in a room, newest-first, with keyset pagination.
+    /// `hosted_by` narrows the list to one host's recordings, before the limit,
+    /// so paging through them stays exact.
     async fn list_room_recordings(
         &self,
         room_id: i64,
         limit: u32,
         before_id: Option<&str>,
+        hosted_by: Option<&str>,
     ) -> Result<Vec<Recording>, MMError>;
 
     /// List all recordings (admin view), newest-first.
@@ -759,6 +1080,59 @@ pub trait Database: Send + Sync + 'static {
     // ===================================================================
     // Core: Lifecycle
     // ===================================================================
+
+    // ===================================================================
+    // Core: Matrix event names (ADR-0011)
+    // ===================================================================
+
+    /// Persist the id of the CURRENT-name stream state event written at start
+    /// or resume (V063). `state_event_id` keeps the legacy event's id while the
+    /// legacy contract is active.
+    async fn set_stream_current_state_event_id(
+        &self,
+        stream_id: &StreamId,
+        event_id: &str,
+    ) -> Result<(), MMError>;
+
+    /// Persist the id of the CURRENT-name terminal stream state event (V063).
+    async fn set_stream_current_ended_event_id(
+        &self,
+        stream_id: &StreamId,
+        event_id: &str,
+    ) -> Result<(), MMError>;
+
+    /// `(current_state_event_id, current_ended_event_id)` of a stream (V063).
+    async fn get_stream_current_event_ids(
+        &self,
+        stream_id: &StreamId,
+    ) -> Result<(Option<String>, Option<String>), MMError>;
+
+    /// Record that the server wrote under `namespace` (idempotent).
+    async fn record_event_namespace(&self, namespace: &str, profile: &str) -> Result<(), MMError>;
+
+    /// Every namespace the server has written, oldest first, with its profile.
+    async fn list_event_namespaces(&self) -> Result<Vec<(String, String)>, MMError>;
+
+    /// `(event_id, content_hash)` of the room marker mm-core last wrote in a
+    /// room (V064), if any.
+    async fn get_room_marker(&self, matrix_room_id: &str)
+    -> Result<Option<(String, String)>, MMError>;
+
+    /// Record the room marker just written (V064).
+    async fn set_room_marker(
+        &self,
+        matrix_room_id: &str,
+        event_id: &str,
+        content_hash: &str,
+    ) -> Result<(), MMError>;
+
+    /// Hash of the state types last pinned in the room (V064), if any.
+    async fn get_room_marker_pin(&self, matrix_room_id: &str) -> Result<Option<String>, MMError>;
+
+    /// Record a successful power-level pin on the room's marker row (V064).
+    /// No-op when no marker is recorded for the room.
+    async fn set_room_marker_pin(&self, matrix_room_id: &str, pin_hash: &str)
+    -> Result<(), MMError>;
 
     /// Run pending migrations.
     async fn migrate(&self) -> Result<(), MMError>;
@@ -829,17 +1203,6 @@ pub trait Database: Send + Sync + 'static {
         limit: i64,
         after: Option<DateTime<Utc>>,
     ) -> Result<Vec<Donation>, MMError>;
-
-    // ===================================================================
-    // Monetization: Webhook Dedup
-    // ===================================================================
-
-    /// Attempt to insert a webhook event ID. Returns true if new.
-    async fn record_webhook_event(
-        &self,
-        stripe_event_id: &str,
-        event_type: &str,
-    ) -> Result<bool, MMError>;
 
     // ===================================================================
     // Monetization: Subscription Tiers
@@ -1002,6 +1365,48 @@ pub trait Database: Send + Sync + 'static {
         view_duration: Option<i32>,
     ) -> Result<UserInteraction, MMError>;
 
+    /// Per-action interaction counts for a stream, plus whether `user_id`
+    /// recorded a "like" on it. Backs the client like-count display.
+    async fn interaction_summary(
+        &self,
+        user_id: &str,
+        stream_id: &str,
+    ) -> Result<InteractionSummary, MMError>;
+
+    /// Per-user payments sandbox (V047). Returns true only for an
+    /// explicitly enabled row — absent/false means the REAL provider
+    /// (fail closed toward real money, never toward mock).
+    async fn mock_payments_enabled(&self, user_id: &str) -> Result<bool, MMError>;
+
+    /// Auto-settle preference for an allowlisted user (V047). Absent row →
+    /// false (fail closed: manual settle only).
+    async fn mock_auto_settle(&self, user_id: &str) -> Result<bool, MMError>;
+
+    /// Upsert a sandbox row (admin-only at the API layer). Idempotent.
+    async fn set_mock_payments(
+        &self,
+        user_id: &str,
+        enabled: bool,
+        auto_settle: bool,
+        updated_by: &str,
+    ) -> Result<MockUser, MMError>;
+
+    /// Sandbox allowlist for the admin list endpoint.
+    async fn list_mock_users(&self) -> Result<Vec<MockUser>, MMError>;
+
+    /// Startup seed: insert an allowlist row only when absent — never
+    /// overwrites admin-managed state (a restart must not re-enable a
+    /// user the admin disabled, nor clear auto_settle).
+    async fn seed_mock_user(&self, user_id: &str) -> Result<(), MMError>;
+
+    /// Append a security-audit row (admin toggles, mock settlements, ...).
+    async fn record_audit_event(
+        &self,
+        event_type: &str,
+        user_id: Option<&str>,
+        details: serde_json::Value,
+    ) -> Result<(), MMError>;
+
     /// Follow a creator.
     async fn follow_creator(
         &self,
@@ -1014,6 +1419,65 @@ pub trait Database: Send + Sync + 'static {
 
     /// Get all creators a user follows.
     async fn get_followed_creators(&self, user_id: &str) -> Result<Vec<CreatorFollow>, MMError>;
+
+    /// Get all followers of a creator (reverse of [`Database::get_followed_creators`]).
+    async fn get_creator_followers(
+        &self,
+        creator_user_id: &str,
+    ) -> Result<Vec<CreatorFollow>, MMError>;
+
+    /// Record the hidden personal follow room for a (follower, creator)
+    /// pair, replacing any previous room id for the pair.
+    async fn upsert_follow_room(
+        &self,
+        follower_user_id: &str,
+        creator_user_id: &str,
+        room_id: &str,
+    ) -> Result<FollowRoom, MMError>;
+
+    /// Look up the hidden personal follow room for a pair, if one exists.
+    async fn get_follow_room(
+        &self,
+        follower_user_id: &str,
+        creator_user_id: &str,
+    ) -> Result<Option<FollowRoom>, MMError>;
+
+    /// Forget the room mapping for a pair (the Matrix-side membership is
+    /// torn down separately by the caller).
+    async fn delete_follow_room(
+        &self,
+        follower_user_id: &str,
+        creator_user_id: &str,
+    ) -> Result<(), MMError>;
+
+    /// Block a user from following a creator (also checked at follow time).
+    async fn block_user(
+        &self,
+        creator_user_id: &str,
+        blocked_user_id: &str,
+    ) -> Result<CreatorBlock, MMError>;
+
+    /// Remove a creator-side block.
+    async fn unblock_user(
+        &self,
+        creator_user_id: &str,
+        blocked_user_id: &str,
+    ) -> Result<(), MMError>;
+
+    /// Whether a user is blocked by a creator.
+    async fn is_blocked_by(&self, creator_user_id: &str, user_id: &str) -> Result<bool, MMError>;
+
+    /// Streamer preference: may new followers read past notices in their
+    /// follow room? Defaults to `true` when no row exists.
+    async fn get_notify_history_visible(&self, creator_user_id: &str) -> Result<bool, MMError>;
+
+    /// Set the streamer history preference (applies to rooms created
+    /// after the change; existing rooms keep their creation-time setting).
+    async fn set_notify_history_visible(
+        &self,
+        creator_user_id: &str,
+        history_visible: bool,
+    ) -> Result<(), MMError>;
 
     /// Replace the trending cache for a given period with new entries.
     async fn update_trending_cache(

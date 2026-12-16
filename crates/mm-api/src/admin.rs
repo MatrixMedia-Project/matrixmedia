@@ -1,11 +1,14 @@
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{Path, Query, State},
     routing::{delete, get, post, put},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use mm_ads::conversion::{Limits, validate::CAP_GRACE_MS};
+use mm_ads::conversion_db::{self, MediaDbError};
+use mm_ads::creative::{AdSlot, AdStatus};
 use mm_core::auth::issue_admin_session_token;
 use mm_core::error::{ErrorCode, MMError};
 use mm_core::types::StreamId;
@@ -22,7 +25,19 @@ pub fn routes(state: SharedState) -> Router {
         .route("/health", get(health))
         .route("/stats", get(stats))
         .route("/streams", get(list_streams))
-        .route("/streams/{id}", delete(force_stop_stream))
+        // ADR-0011: write the MM-room marker into every room the bot is in
+        // (dry run by default).
+        .route(
+            "/room-markers/backfill",
+            axum::routing::post(crate::room_marker::backfill_handler),
+        )
+        // Fill the search catalogue with every eligible existing item and
+        // drop rows that should not be there (dry run by default).
+        .route(
+            "/catalogue/backfill",
+            axum::routing::post(crate::catalogue::backfill_handler),
+        )
+        .route("/streams/{id}", get(get_stream).delete(force_stop_stream))
         .route("/recordings", get(admin_list_recordings))
         .route("/recordings/{id}", delete(admin_delete_recording))
         .route("/recordings/cleanup", post(admin_cleanup_recordings))
@@ -31,9 +46,20 @@ pub fn routes(state: SharedState) -> Router {
         .route("/donations/{id}/status", put(admin_update_donation_status))
         .route("/lightning-stats", get(admin_lightning_stats))
         .route("/subscriptions", get(admin_list_subscriptions))
+        .route(
+            "/subscription-reconcile",
+            get(admin_list_reconcile_runs).post(admin_run_reconcile),
+        )
         .route("/content-gates", get(admin_list_content_gates))
         .route("/content-gates/{id}", delete(admin_remove_content_gate))
         .route("/creators", get(admin_list_creators))
+        // V047 per-user payments sandbox allowlist (dashboard "fake payment
+        // allow"). Admin-only; the demo role is rejected by require_admin.
+        .route("/payments-mock/users", get(admin_list_mock_users))
+        .route(
+            "/payments-mock/users/{user_id}",
+            put(admin_set_mock_user).delete(admin_disable_mock_user),
+        )
         .route("/creators/{user_id}/onboarding", put(admin_set_onboarding))
         // Phase 9: Operator Console platform endpoints
         .route("/platform/metrics-summary", get(platform_metrics_summary))
@@ -50,8 +76,6 @@ pub fn routes(state: SharedState) -> Router {
         .route("/ads", post(admin_upload_ad))
         .route("/ads/{id}", put(admin_update_ad))
         .route("/ads/{id}", delete(admin_delete_ad))
-        .route("/ads/{id}/upload", post(admin_upload_ad_file)
-            .layer(DefaultBodyLimit::max(200 * 1024 * 1024))) // 200MB for video uploads
         .route("/ads/{id}/stats", get(admin_get_ad_stats))
         .route("/ads/analytics", get(admin_ad_analytics))
         // Dashboard auth endpoints (no AdminAuth required)
@@ -78,6 +102,9 @@ pub fn routes(state: SharedState) -> Router {
 struct HealthResponse {
     status: String,
     version: String,
+    /// The git commit this build came from (see [`build_commit`]); `null` when the
+    /// build did not record one.
+    commit: Option<String>,
     checks: HealthChecks,
 }
 
@@ -113,6 +140,17 @@ struct StatsResponse {
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
+
+/// The git commit this binary's image was built from. The Dockerfiles set
+/// `MM_BUILD_COMMIT` from a build arg in the runtime stage (not the compile stage,
+/// so a new commit does not invalidate the cached compile). It is read at runtime and
+/// is not a setting. `None` for a build that did not pass one (e.g. `cargo run`).
+fn build_commit() -> Option<String> {
+    std::env::var("MM_BUILD_COMMIT")
+        .ok()
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+}
 
 /// GET /health -- Component-level health check.
 ///
@@ -220,6 +258,7 @@ async fn health(_admin: AdminAuth, State(state): State<SharedState>) -> Json<Hea
     Json(HealthResponse {
         status: overall.to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
+        commit: build_commit(),
         checks: HealthChecks {
             database: db_health,
             homeserver: hs_health,
@@ -257,23 +296,41 @@ async fn list_streams(
 ) -> Result<Json<Value>, ApiError> {
     admin.require_admin()?;
     let streams = state.db.list_all_active_streams(100).await?;
-    let items: Vec<_> = streams
-        .into_iter()
-        .map(|s| {
-            json!({
-                "stream_id": s.id,
-                "room_id": s.room_id.to_string(),
-                "host": s.host_user_id,
-                "media_type": s.media_type,
-                "title": s.title,
-                "status": s.status,
-                "participant_count": s.participant_count,
-                "started_at": s.started_at.to_rfc3339(),
-                "ended_at": s.ended_at.map(|d| d.to_rfc3339()),
-            })
-        })
-        .collect();
+    let items: Vec<_> = streams.iter().map(admin_stream_json).collect();
     Ok(Json(json!({ "streams": items })))
+}
+
+/// One stream as the admin API shows it: the item shape of `GET /streams` and the body of
+/// `GET /streams/:id`.
+fn admin_stream_json(s: &mm_db::models::Stream) -> Value {
+    json!({
+        "stream_id": s.id,
+        "room_id": s.room_id.to_string(),
+        "host": s.host_user_id,
+        "media_type": s.media_type,
+        "title": s.title,
+        "status": s.status,
+        "participant_count": s.participant_count,
+        "started_at": s.started_at.to_rfc3339(),
+        "ended_at": s.ended_at.map(|d| d.to_rfc3339()),
+    })
+}
+
+/// GET /streams/:id -- One stream, active or ended (admin view): what the dashboard's stream
+/// page loads. Not for the demo role, like the list. Until this existed the path answered
+/// only DELETE, so that page got a 405.
+async fn get_stream(
+    admin: AdminAuth,
+    State(state): State<SharedState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    admin.require_admin()?;
+    let stream = state
+        .db
+        .get_stream(&StreamId(id))
+        .await?
+        .ok_or_else(|| MMError::api(ErrorCode::NotFound, "stream not found"))?;
+    Ok(Json(admin_stream_json(&stream)))
 }
 
 /// DELETE /streams/:id -- Force-stop a stream (admin privilege, no host check).
@@ -378,6 +435,8 @@ async fn admin_delete_recording(
         .db
         .update_recording_status(&recording.id, RecordingStatus::Deleted)
         .await?;
+    // Out of search too (best-effort).
+    crate::catalogue::on_recording_deleted(&state, &recording.id).await;
 
     Ok(Json(json!({ "ok": true })))
 }
@@ -413,7 +472,11 @@ async fn admin_cleanup_recordings(
             .update_recording_status(&recording.id, RecordingStatus::Deleted)
             .await
         {
-            Ok(()) => deleted += 1,
+            Ok(()) => {
+                deleted += 1;
+                // Out of search too (best-effort).
+                crate::catalogue::on_recording_deleted(&state, &recording.id).await;
+            }
             Err(e) => {
                 tracing::warn!(
                     recording_id = %recording.id,
@@ -484,6 +547,7 @@ async fn admin_list_donations(
                 "tier": d.tier,
                 "status": d.status,
                 "provider": classify_donation_provider(d.stripe_session_id.as_deref()),
+                "is_mock": d.is_mock,
                 "created_at": d.created_at.to_rfc3339(),
             })
         })
@@ -536,8 +600,9 @@ async fn admin_update_donation_status(
 ///
 /// Stripe sessions are always prefixed `cs_` (real or fakestripe). The
 /// Lightning paths populate that field opportunistically: LNURL-pay uses
-/// the donation UUID, LNBits uses the BOLT11 payment hash. Anything that
-/// isn't `cs_*` is therefore a Lightning donation. (Long-term we'll add a
+/// the donation UUID (rows from the removed operator-wallet rail hold the
+/// BOLT11 payment hash instead). Anything that isn't `cs_*` is therefore a
+/// Lightning donation. (Long-term we'll add a
 /// real `payment_provider` column via a future migration; this heuristic
 /// works for all current production data.)
 fn classify_donation_provider(session_id: Option<&str>) -> &'static str {
@@ -706,6 +771,24 @@ pub struct SubscriptionListQuery {
     pub limit: Option<i64>,
 }
 
+async fn admin_list_reconcile_runs(
+    auth: AdminAuth,
+    State(state): State<SharedState>,
+    Query(q): Query<SubscriptionListQuery>,
+) -> Result<Json<Value>, ApiError> {
+    auth.require_admin()?;
+    crate::subs_reconcile::latest_runs(&state, q.limit.unwrap_or(14)).await.map(Json)
+}
+
+async fn admin_run_reconcile(
+    auth: AdminAuth,
+    State(state): State<SharedState>,
+) -> Result<Json<Value>, ApiError> {
+    auth.require_admin()?;
+    let run = crate::subs_reconcile::run_once(&state).await?;
+    Ok(Json(json!({ "run_id": run })))
+}
+
 async fn admin_list_subscriptions(
     auth: AdminAuth,
     State(state): State<SharedState>,
@@ -721,7 +804,7 @@ async fn admin_list_subscriptions(
     let status_filter = q.status.as_deref().filter(|s| *s != "all");
 
     let sql = "SELECT s.id, s.subscriber_user_id, s.creator_user_id, s.status, \
-               s.current_period_end, s.created_at, \
+               s.current_period_end, s.created_at, s.is_mock, \
                t.name AS tier_name, t.tier_level, t.price_cents, t.currency \
                FROM mm_subscriptions s \
                JOIN mm_subscription_tiers t ON s.tier_id = t.id";
@@ -752,6 +835,7 @@ async fn admin_list_subscriptions(
                 "status": r.try_get::<String, _>("status").unwrap_or_default(),
                 "price_cents": r.try_get::<i64, _>("price_cents").unwrap_or(0),
                 "currency": r.try_get::<String, _>("currency").unwrap_or_else(|_| "usd".to_owned()),
+                "is_mock": r.try_get::<bool, _>("is_mock").unwrap_or(false),
                 "current_period_end": r.try_get::<chrono::DateTime<chrono::Utc>, _>("current_period_end")
                     .map(|d| d.to_rfc3339()).unwrap_or_default(),
                 "created_at": r.try_get::<chrono::DateTime<chrono::Utc>, _>("created_at")
@@ -886,14 +970,31 @@ async fn admin_list_creators(
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
 
+    let modes: std::collections::HashMap<String, Option<String>> =
+        sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT user_id, stripe_connect_mode FROM mm_creator_profiles",
+        )
+        .fetch_all(pool)
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?
+        .into_iter()
+        .collect();
+
     let creators: Vec<Value> = rows
         .iter()
         .map(|c| {
+            // A connected account with no stored mode predates direct charges.
+            let stripe_connect_mode = match (&c.stripe_account_id, modes.get(&c.user_id)) {
+                (None, _) => None,
+                (Some(_), Some(Some(m))) => Some(m.clone()),
+                (Some(_), _) => Some("destination".to_string()),
+            };
             json!({
                 "id": c.id,
                 "user_id": c.user_id,
                 "display_name": c.display_name,
                 "stripe_account_id": c.stripe_account_id,
+                "stripe_connect_mode": stripe_connect_mode,
                 "onboarding_complete": c.onboarding_complete,
                 "platform_fee_pct": c.platform_fee_pct,
                 "created_at": c.created_at.to_rfc3339(),
@@ -1268,6 +1369,21 @@ async fn synapse_deactivate_user(
         )).into());
     }
 
+    // As the moderation deactivate action does: flag the erased account like a
+    // suspension, so every suspension gate (catalogue eligibility, search) keeps it
+    // out for good, then take its rows out of the catalogue.
+    let op = crate::moderation::operator_id(&admin, &state);
+    mm_db::moderation_db::set_user_suspended(
+        &state.signup_pool,
+        &user_id,
+        true,
+        &op,
+        "deactivated",
+    )
+    .await
+    .map_err(|e| MMError::Internal(format!("set_user_suspended: {e}")))?;
+    crate::catalogue::on_moderation(&state, "deactivate_user", &user_id).await;
+
     Ok(Json(result))
 }
 
@@ -1286,6 +1402,15 @@ async fn admin_list_ads(
 
     let ads = engine.creative_service().list_all(500).await
         .map_err(|e| MMError::Database(e.to_string()))?;
+    let ids: Vec<String> = ads.iter().map(|a| a.id.clone()).collect();
+    let media = conversion_db::summaries(engine.creative_service().pool(), &ids).await
+        .map_err(|e| MMError::Database(e.to_string()))?;
+    // Same source as the `mm_ad_worker_heartbeat_age_seconds` gauge: -1 = no worker has ever
+    // reported. The dashboard says "no worker" from this, so a queued conversion is not left to
+    // wait in silence.
+    let heartbeat_age_secs = conversion_db::worker_heartbeat_age_secs(engine.creative_service().pool()).await
+        .map_err(|e| MMError::Database(e.to_string()))?;
+    let base = crate::ads_media::public_ads_base(&state.config());
 
     let list: Vec<serde_json::Value> = ads.iter().map(|a| serde_json::json!({
         "id": a.id,
@@ -1302,12 +1427,15 @@ async fn admin_list_ads(
         "categories": a.categories,
         "created_at": a.created_at.to_rfc3339(),
         "updated_at": a.updated_at.to_rfc3339(),
+        "preview_url": media.get(&a.id).and_then(|m| m.vp8.as_ref()).map(|r| format!("{base}/{}", r.rel_path)),
+        "media": media.get(&a.id),
     })).collect();
 
-    Ok(Json(serde_json::json!({ "ads": list })))
+    Ok(Json(serde_json::json!({ "ads": list, "worker": { "heartbeat_age_secs": heartbeat_age_secs } })))
 }
 
-/// POST /admin/v1/ads -- Upload platform ad.
+/// POST /admin/v1/ads -- Create a platform ad as a draft. Media arrives through
+/// POST /ads/{id}/upload and conversion (internal spec 2026-10-11 §5.13, D8).
 async fn admin_upload_ad(
     admin: AdminAuth,
     State(state): State<SharedState>,
@@ -1316,33 +1444,38 @@ async fn admin_upload_ad(
     admin.require_admin()?;
     let engine = state.ad_engine.as_ref()
         .ok_or_else(|| MMError::api(ErrorCode::FeatureDisabled, "advertising disabled"))?;
-
+    if req.get("cdn_url").is_some_and(|v| !v.is_null()) {
+        return Err(MMError::api(ErrorCode::InvalidRequest,
+            "cdn_url is no longer accepted: create the ad, then upload a file").into());
+    }
+    let placement = req["placement"].as_str().unwrap_or("pre_roll");
+    if AdSlot::from_str(placement).is_none() {
+        return Err(bad_placement().into());
+    }
     let id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now();
-
     let creative = mm_ads::AdCreative {
         id: id.clone(),
         owner_type: "platform".to_string(),
         owner_id: "admin".to_string(),
         title: req["title"].as_str().unwrap_or("Platform Ad").to_string(),
-        placement: req["placement"].as_str().unwrap_or("pre_roll").to_string(),
-        duration_secs: req["duration_secs"].as_i64().unwrap_or(15) as i32,
-        storage_key: format!("ads/{id}.mp4"),
+        placement: placement.to_string(),
+        // Placeholder until conversion measures the real one (the column CHECKs > 0).
+        duration_secs: 15,
+        storage_key: format!("ads/{id}"),
         storage_backend: "local".to_string(),
-        cdn_url: req["cdn_url"].as_str().map(String::from),
-        mime_type: "video/mp4".to_string(),
+        cdn_url: None,
+        mime_type: "video/webm".to_string(),
         file_size_bytes: 0,
         click_through_url: req["click_through_url"].as_str().map(String::from),
         categories: req.get("categories").cloned().unwrap_or(serde_json::json!([])),
-        status: "ready".to_string(),
+        status: AdStatus::Draft.as_str().to_string(),
         created_at: now,
         updated_at: now,
     };
-
     engine.creative_service().create(&creative).await
         .map_err(|e| MMError::Database(e.to_string()))?;
-
-    Ok(Json(serde_json::json!({ "id": id, "status": "ready" })))
+    Ok(Json(serde_json::json!({ "id": id, "status": "draft" })))
 }
 
 /// DELETE /admin/v1/ads/:id -- Delete platform ad.
@@ -1355,10 +1488,12 @@ async fn admin_delete_ad(
     let engine = state.ad_engine.as_ref()
         .ok_or_else(|| MMError::api(ErrorCode::FeatureDisabled, "advertising disabled"))?;
 
-    engine.creative_service().soft_delete(&id).await
-        .map_err(|e| MMError::Database(e.to_string()))?;
-
-    Ok(Json(serde_json::json!({ "ok": true })))
+    let retention = state.config().advertising.source_retention_days;
+    match conversion_db::delete_creative(engine.creative_service().pool(), &id, retention).await {
+        Ok(_) => Ok(Json(serde_json::json!({ "ok": true }))),
+        Err(MediaDbError::NotFound) => Err(MMError::api(ErrorCode::NotFound, "ad not found").into()),
+        Err(e) => Err(MMError::Database(e.to_string()).into()),
+    }
 }
 
 /// PUT /admin/v1/ads/:id -- Update an ad creative.
@@ -1372,108 +1507,97 @@ async fn admin_update_ad(
     let engine = state.ad_engine.as_ref()
         .ok_or_else(|| MMError::api(ErrorCode::FeatureDisabled, "advertising disabled"))?;
 
-    engine.creative_service().update(
+    let pool = engine.creative_service().pool();
+
+    // Everything that can be checked is checked before the first write: a PUT that fails
+    // changes nothing.
+    for field in ["cdn_url", "duration_secs"] {
+        if req.get(field).is_some_and(|v| !v.is_null()) {
+            return Err(MMError::api(ErrorCode::InvalidRequest,
+                format!("{field} is set by conversion and cannot be edited")).into());
+        }
+    }
+    let placement = match req["placement"].as_str() {
+        None => None,
+        Some(p) => Some(AdSlot::from_str(p).ok_or_else(bad_placement)?),
+    };
+    // Some(true) = pause, Some(false) = resume.
+    let pause = match req["status"].as_str() {
+        None => None,
+        Some("paused") => Some(true),
+        Some("ready") => Some(false),
+        Some(other) => {
+            return Err(MMError::api(ErrorCode::InvalidRequest,
+                format!("status '{other}' cannot be set; use 'paused' or 'ready'")).into());
+        }
+    };
+    let prior = engine.creative_service().get_any(&id).await
+        .map_err(|e| MMError::Database(e.to_string()))?
+        .ok_or_else(|| MMError::api(ErrorCode::NotFound, "ad not found"))?;
+    let prior_status = AdStatus::parse(&prior.status).unwrap_or(AdStatus::Draft);
+    if prior_status == AdStatus::Deleted {
+        return Err(MMError::api(ErrorCode::AdConflict, "This ad was deleted.").into());
+    }
+    // A placement change must not put a live ad over its new slot's cap (Review Focus 3).
+    // Only a change is judged: echoing the stored placement back must not refuse an ad that a
+    // later, lower cap already put over.
+    if let Some(slot) = placement.filter(|slot| slot.as_str() != prior.placement) {
+        let cfg = state.config();
+        let limits = Limits {
+            placement: slot.as_str().to_string(),
+            min_duration_secs: cfg.advertising.min_duration_secs,
+            max_duration_secs: cfg.advertising.max_duration_secs,
+            pre_roll_max_secs: cfg.advertising.pre_roll_max_secs,
+            mid_roll_max_secs: cfg.advertising.mid_roll_max_secs,
+        };
+        let live_ms = conversion_db::active_duration_ms(pool, &id).await
+            .map_err(|e| MMError::Database(e.to_string()))?;
+        if let Some(ms) = live_ms.filter(|ms| *ms > limits.cap_secs() as i64 * 1000 + CAP_GRACE_MS as i64) {
+            return Err(MMError::api(ErrorCode::InvalidRequest, format!(
+                "This ad is {} s; the {} limit is {} s.", (ms + 999) / 1000, limits.slot_label(), limits.cap_secs()
+            )).into());
+        }
+    }
+    // Resume is a no-op for an ad that is not paused, so "ready" can only be honoured for a
+    // paused or ready one. Refuse the rest here, before anything is written.
+    if pause == Some(false) && !matches!(prior_status, AdStatus::Paused | AdStatus::Ready) {
+        return Err(MMError::api(ErrorCode::InvalidRequest,
+            format!("This ad has no converted media yet (it is {}).", prior_status.as_str())).into());
+    }
+
+    // The one status write: it locks the creative row first. Lifting a pause from an ad with no
+    // converted media lands in the state its conversion is in (draft, processing or failed), which
+    // is a success: the response says where it landed, and the other fields below still apply.
+    let status = match pause {
+        None => None,
+        Some(paused) => match conversion_db::set_paused(pool, &id, paused).await {
+            Ok(now) => Some(now),
+            Err(MediaDbError::NotFound) => return Err(MMError::api(ErrorCode::NotFound, "ad not found").into()),
+            Err(MediaDbError::Deleted) => return Err(MMError::api(ErrorCode::AdConflict, "This ad was deleted.").into()),
+            Err(e) => return Err(MMError::Database(e.to_string()).into()),
+        },
+    };
+    let changed = engine.creative_service().update(
         &id,
         req["title"].as_str(),
-        req["placement"].as_str(),
-        req["status"].as_str(),
+        placement.map(|slot| slot.as_str()),
+        None, // status moves only through the lifecycle above
         req["click_through_url"].as_str(),
         req.get("categories"),
-        req["duration_secs"].as_i64().map(|v| v as i32),
-        req["cdn_url"].as_str(),
-        None, // file_size
-        None, // mime_type
+        None, None, None, None, // duration, cdn_url, size and mime come from conversion
     ).await.map_err(|e| MMError::Database(e.to_string()))?;
-
-    Ok(Json(serde_json::json!({ "ok": true })))
+    if changed == 0 {
+        return Err(MMError::api(ErrorCode::NotFound, "ad not found").into());
+    }
+    Ok(Json(match status {
+        Some(now) => serde_json::json!({ "ok": true, "status": now.as_str() }),
+        None => serde_json::json!({ "ok": true }),
+    }))
 }
 
-/// POST /admin/v1/ads/:id/upload -- Upload video file for an ad.
-/// Accepts multipart form with a `file` field. Saves as WebM. If MP4 input,
-/// transcodes to WebM (VP8+Opus) via ffmpeg. Updates DB with cdn_url + duration.
-async fn admin_upload_ad_file(
-    admin: AdminAuth,
-    State(state): State<SharedState>,
-    Path(id): Path<String>,
-    mut multipart: axum::extract::Multipart,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    admin.require_admin()?;
-    let engine = state.ad_engine.as_ref()
-        .ok_or_else(|| MMError::api(ErrorCode::FeatureDisabled, "advertising disabled"))?;
-
-    // Read the uploaded file
-    let mut file_data = Vec::new();
-    let mut file_name = String::new();
-    while let Ok(Some(field)) = multipart.next_field().await {
-        if field.name() == Some("file") {
-            file_name = field.file_name().unwrap_or("upload.mp4").to_string();
-            file_data = field.bytes().await
-                .map_err(|e| MMError::api(ErrorCode::InvalidAmount, &format!("read error: {e}")))?
-                .to_vec();
-            break;
-        }
-    }
-    if file_data.is_empty() {
-        return Err(MMError::api(ErrorCode::InvalidAmount, "no file in upload").into());
-    }
-
-    let ads_dir = "/opt/MatrixMedia/web/ads";
-    let is_webm = file_name.ends_with(".webm");
-    let input_path = format!("{ads_dir}/{id}_upload{}", if is_webm { ".webm" } else { ".mp4" });
-    let output_path = format!("{ads_dir}/{id}.webm");
-
-    // Write uploaded file to disk
-    tokio::fs::create_dir_all(ads_dir).await.ok();
-    tokio::fs::write(&input_path, &file_data).await
-        .map_err(|e| MMError::api(ErrorCode::InvalidAmount, &format!("write error: {e}")))?;
-
-    if is_webm {
-        // Already WebM — just rename
-        tokio::fs::rename(&input_path, &output_path).await
-            .map_err(|e| MMError::api(ErrorCode::InvalidAmount, &format!("rename error: {e}")))?;
-    } else {
-        // Transcode MP4 → WebM via ffmpeg
-        let status = tokio::process::Command::new("ffmpeg")
-            .args(["-y", "-i", &input_path,
-                   "-c:v", "libvpx", "-b:v", "1M", "-g", "24",
-                   "-c:a", "libopus", "-b:a", "64k", "-ac", "2",
-                   &output_path])
-            .status()
-            .await
-            .map_err(|e| MMError::api(ErrorCode::InvalidAmount, &format!("ffmpeg error: {e}")))?;
-        // Clean up input
-        tokio::fs::remove_file(&input_path).await.ok();
-        if !status.success() {
-            return Err(MMError::api(ErrorCode::InvalidAmount, "ffmpeg transcoding failed").into());
-        }
-    }
-
-    // Probe duration from the final WebM
-    let internal_url = format!("http://mm-web/_mm/ads/{id}.webm");
-    let duration = mm_ads::media_probe::probe_duration(&internal_url).await.unwrap_or(30);
-    let file_size = tokio::fs::metadata(&output_path).await.map(|m| m.len() as i64).unwrap_or(0);
-
-    // Store the internal HTTP URL that mm-switch can fetch from nginx.
-    // mm-switch runs inside Docker and resolves "mm-web" to the nginx container.
-    let internal_cdn_url = format!("http://mm-web/_mm/ads/{id}.webm");
-
-    // Update DB
-    engine.creative_service().update(
-        &id, None, None, Some("ready"), None, None,
-        Some(duration),
-        Some(&internal_cdn_url),
-        Some(file_size),
-        Some("video/webm"),
-    ).await.map_err(|e| MMError::Database(e.to_string()))?;
-
-    tracing::info!(ad_id = %id, duration, file_size, cdn_url = %internal_cdn_url, "Ad file uploaded and processed");
-
-    Ok(Json(serde_json::json!({
-        "ok": true,
-        "cdn_url": internal_cdn_url,
-        "duration_secs": duration,
-        "file_size_bytes": file_size,
-    })))
+/// The 400 for a placement that is not a slot (the column's CHECK would answer 500).
+fn bad_placement() -> MMError {
+    MMError::api(ErrorCode::InvalidRequest, "placement must be one of pre_roll, mid_roll, post_roll, any")
 }
 
 /// GET /admin/v1/ads/:id/stats -- Per-ad statistics.
@@ -1486,33 +1610,22 @@ async fn admin_get_ad_stats(
     let pool = state.pg_pool.as_ref()
         .ok_or_else(|| MMError::api(ErrorCode::FeatureDisabled, "no database"))?;
 
-    let impressions: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM mm_ad_impressions WHERE ad_id = $1"
-    ).bind(&id).fetch_one(pool).await.map_err(|e| MMError::Database(e.to_string()))?;
-
-    let completions: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM mm_ad_impressions WHERE ad_id = $1 AND completed_at IS NOT NULL"
-    ).bind(&id).fetch_one(pool).await.map_err(|e| MMError::Database(e.to_string()))?;
-
-    let skips: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM mm_ad_impressions WHERE ad_id = $1 AND skipped_at IS NOT NULL"
-    ).bind(&id).fetch_one(pool).await.map_err(|e| MMError::Database(e.to_string()))?;
-
-    let clicks: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM mm_ad_impressions WHERE ad_id = $1 AND clicked_at IS NOT NULL"
-    ).bind(&id).fetch_one(pool).await.map_err(|e| MMError::Database(e.to_string()))?;
-
-    let completion_rate = if impressions > 0 { completions as f64 / impressions as f64 } else { 0.0 };
-    let ctr = if impressions > 0 { clicks as f64 / impressions as f64 } else { 0.0 };
+    // An impression is a billable switch, not a decision (MD1); same counts as the creator's.
+    let s = mm_ads::ImpressionService::new(pool.clone()).delivery_stats(Some(&id)).await
+        .map_err(|e| MMError::Database(e.to_string()))?;
 
     Ok(Json(serde_json::json!({
         "ad_id": id,
-        "total_impressions": impressions,
-        "completions": completions,
-        "skips": skips,
-        "clicks": clicks,
-        "completion_rate": (completion_rate * 100.0).round() / 100.0,
-        "ctr": (ctr * 100.0).round() / 100.0,
+        "total_impressions": s.impressions,
+        "decisions": s.decisions,
+        "completions": s.completions,
+        "skips": s.skips,
+        "clicks": s.clicks,
+        "viewables": s.viewables,
+        "completion_rate": (s.completion_rate() * 100.0).round() / 100.0,
+        "ctr": (s.ctr() * 100.0).round() / 100.0,
+        "viewability_rate": (s.viewability_rate() * 100.0).round() / 100.0,
+        "avg_watch_secs": s.avg_watch_secs,
     })))
 }
 
@@ -1525,38 +1638,26 @@ async fn admin_ad_analytics(
     let pool = state.pg_pool.as_ref()
         .ok_or_else(|| MMError::api(ErrorCode::FeatureDisabled, "no database"))?;
 
-    let total_impressions: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM mm_ad_impressions"
-    ).fetch_one(pool).await.map_err(|e| MMError::Database(e.to_string()))?;
-
-    let total_completions: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM mm_ad_impressions WHERE completed_at IS NOT NULL"
-    ).fetch_one(pool).await.map_err(|e| MMError::Database(e.to_string()))?;
-
-    let total_skips: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM mm_ad_impressions WHERE skipped_at IS NOT NULL"
-    ).fetch_one(pool).await.map_err(|e| MMError::Database(e.to_string()))?;
-
-    let total_clicks: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM mm_ad_impressions WHERE clicked_at IS NOT NULL"
-    ).fetch_one(pool).await.map_err(|e| MMError::Database(e.to_string()))?;
+    // An impression is a billable switch, not a decision (MD1); same counts as per ad.
+    let s = mm_ads::ImpressionService::new(pool.clone()).delivery_stats(None).await
+        .map_err(|e| MMError::Database(e.to_string()))?;
 
     let total_ads: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM mm_ad_creatives WHERE status != 'deleted'"
     ).fetch_one(pool).await.map_err(|e| MMError::Database(e.to_string()))?;
 
-    let completion_rate = if total_impressions > 0 {
-        total_completions as f64 / total_impressions as f64
-    } else { 0.0 };
-
     Ok(Json(serde_json::json!({
         "total_ads": total_ads,
-        "total_impressions": total_impressions,
-        "total_completions": total_completions,
-        "total_skips": total_skips,
-        "total_clicks": total_clicks,
-        "completion_rate": completion_rate,
-        "ctr": if total_impressions > 0 { total_clicks as f64 / total_impressions as f64 } else { 0.0 },
+        "total_impressions": s.impressions,
+        "total_decisions": s.decisions,
+        "total_completions": s.completions,
+        "total_skips": s.skips,
+        "total_clicks": s.clicks,
+        "total_viewables": s.viewables,
+        "completion_rate": s.completion_rate(),
+        "ctr": s.ctr(),
+        "viewability_rate": s.viewability_rate(),
+        "avg_watch_secs": s.avg_watch_secs,
     })))
 }
 
@@ -1717,7 +1818,10 @@ async fn admin_login(
 /// Calls `GET {homeserver_url}/_synapse/admin/v2/users/{user_id}` using the
 /// server-side `synapse_admin_token`. Returns `true` if the user exists and
 /// has `admin: true`.
-async fn check_synapse_admin(state: &SharedState, user_id: &str) -> Result<bool, MMError> {
+pub(crate) async fn check_synapse_admin(
+    state: &SharedState,
+    user_id: &str,
+) -> Result<bool, MMError> {
     let cfg = state.config();
     let token = &cfg.matrix.synapse_admin_token;
     if token.is_empty() {
@@ -2473,6 +2577,93 @@ mod server_request_webhook_tests {
         assert!(!logs.contains("marker-7f3a"), "the webhook URL reached the log: {logs}");
         assert!(!logs.contains("/hooks/"), "the webhook URL reached the log: {logs}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Per-user payments sandbox allowlist (V047).
+//
+// Dashboard "fake payment allow": the operator adds a Matrix user ID here and
+// that user — and ONLY that user — runs subscribe/donate flows against the
+// mock provider on this same server. Absent row = REAL provider (fail closed
+// toward real money). Every toggle appends a security-audit row via
+// `record_audit_event` directly (no separate audit-writer module).
+// ---------------------------------------------------------------------------
+
+/// Body for `PUT /payments-mock/users/{user_id}`. A PUT is an explicit
+/// allowlist add, so `enabled` defaults to true; `auto_settle` (sandbox
+/// auto-completes the payment without operator action) defaults to false.
+#[derive(Debug, Deserialize)]
+struct MockUserBody {
+    #[serde(default = "mock_enabled_default")]
+    enabled: bool,
+    #[serde(default)]
+    auto_settle: bool,
+}
+
+fn mock_enabled_default() -> bool {
+    true
+}
+
+/// GET /payments-mock/users -- sandbox allowlist (admin view).
+async fn admin_list_mock_users(
+    admin: AdminAuth,
+    State(state): State<SharedState>,
+) -> Result<Json<Value>, ApiError> {
+    admin.require_admin()?;
+    let users = state.db.list_mock_users().await?;
+    Ok(Json(json!({ "users": users })))
+}
+
+/// PUT /payments-mock/users/{user_id} -- add/update one allowlist row.
+async fn admin_set_mock_user(
+    admin: AdminAuth,
+    State(state): State<SharedState>,
+    Path(user_id): Path<String>,
+    Json(body): Json<MockUserBody>,
+) -> Result<Json<Value>, ApiError> {
+    admin.require_admin()?;
+    let actor = admin.user_id.as_deref().unwrap_or("admin");
+    let row = state
+        .db
+        .set_mock_payments(&user_id, body.enabled, body.auto_settle, actor)
+        .await?;
+    state
+        .db
+        .record_audit_event(
+            "payments_mock.allowlist_upsert",
+            Some(&user_id),
+            json!({
+                "enabled": body.enabled,
+                "auto_settle": body.auto_settle,
+                "actor": actor,
+            }),
+        )
+        .await?;
+    Ok(Json(json!({ "user": row })))
+}
+
+/// DELETE /payments-mock/users/{user_id} -- revoke sandbox access. Implemented
+/// as `enabled = false` (row retained for audit history), never a row delete.
+async fn admin_disable_mock_user(
+    admin: AdminAuth,
+    State(state): State<SharedState>,
+    Path(user_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    admin.require_admin()?;
+    let actor = admin.user_id.as_deref().unwrap_or("admin");
+    let row = state
+        .db
+        .set_mock_payments(&user_id, false, false, actor)
+        .await?;
+    state
+        .db
+        .record_audit_event(
+            "payments_mock.allowlist_disable",
+            Some(&user_id),
+            json!({ "actor": actor }),
+        )
+        .await?;
+    Ok(Json(json!({ "user": row })))
 }
 
 // ---------------------------------------------------------------------------

@@ -15,11 +15,12 @@ use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
 use mm_core::fleet::billing::{aligned_teardown_at, BillingIncrement};
-use mm_core::fleet::NodeState;
+use mm_core::fleet::{NodeId, NodeState};
 use mm_core::metrics_global::{FLEET_ORPHANS_DESTROYED, FLEET_REAPER_DEADLINE_KILLS};
 
 use crate::desired::{DesiredStore, ObservedNode, StoreError};
 use crate::provider::{Provider, ProviderError};
+use crate::redact::provider_text;
 
 // ─── B3: deadline sweeper ────────────────────────────────────────────────────
 
@@ -75,10 +76,54 @@ pub async fn sweep_deadlines(
     increment: BillingIncrement,
     now: DateTime<Utc>,
 ) -> Result<SweepReport, StoreError> {
+    sweep_deadlines_skipping(store, provider, increment, now, &HashSet::new()).await
+}
+
+/// [`sweep_deadlines`], leaving alone the nodes named in `skip`.
+///
+/// The caller that can look a machine up by its node tag uses this for the rows that have no
+/// provider handle. Such a row may stand for a create whose outcome is unknown, and
+/// `DesiredStore::teardown` closes it as `gone` with no provider call at all: a machine that
+/// lands later would then be recorded nowhere. That caller orders the teardown itself and closes
+/// the row only after a lookup it believes.
+pub async fn sweep_deadlines_skipping(
+    store: &DesiredStore,
+    provider: &dyn Provider,
+    increment: BillingIncrement,
+    now: DateTime<Utc>,
+    skip: &HashSet<NodeId>,
+) -> Result<SweepReport, StoreError> {
+    sweep_deadlines_each(store, provider, now, skip, &|_| increment).await
+}
+
+/// [`sweep_deadlines`], with the billing increment decided per node.
+///
+/// Hourly-billed nodes defer their destroy to the paid hour's boundary — destroying five
+/// minutes into a paid hour saves nothing, so the boundary is the cost bound — while
+/// per-minute nodes are destroyed at once. One increment for the whole sweep would either
+/// destroy hours already paid for or leave per-minute nodes billing past their deadline:
+/// the caller routes each node to its provider kind's clock
+/// ([`billing_clock`][crate::providers_db::billing_clock]). A node the increment cannot
+/// be decided for (no provider on record) keeps the per-minute behavior, which is what a
+/// single-increment sweep always did.
+pub async fn sweep_deadlines_each<F>(
+    store: &DesiredStore,
+    provider: &dyn Provider,
+    now: DateTime<Utc>,
+    skip: &HashSet<NodeId>,
+    increment_for: &F,
+) -> Result<SweepReport, StoreError>
+where
+    F: Fn(&ObservedNode) -> BillingIncrement + Sync,
+{
     let nodes = store.load_nodes().await?;
     let mut report = SweepReport::default();
 
-    for node in due_for_reaping(now, &nodes) {
+    for node in due_for_reaping(now, &nodes)
+        .into_iter()
+        .filter(|n| !skip.contains(&n.mm_node_id))
+    {
+        let increment = increment_for(node);
         let overrun = node
             .destroy_deadline
             .map(|dl| (now - dl).num_seconds())
@@ -134,7 +179,8 @@ pub async fn sweep_deadlines(
                 tracing::error!(
                     node = %node.mm_node_id,
                     overrun_secs = overrun,
-                    error = %e,
+                    // A provider's words, which may echo a request: made safe to log.
+                    error = %provider_text(&e.to_string()),
                     "deadline teardown FAILED — the node is still billing"
                 );
                 report.failed.push(node.mm_node_id.as_str().to_string());
@@ -199,6 +245,10 @@ pub async fn sweep_orphans(
     now: DateTime<Utc>,
     min_age: chrono::Duration,
 ) -> Result<SweepReport, ProviderError> {
+    // `increase()` cannot see a series' first sample, so a series born at 1 would hide this
+    // provider's first orphan destroy from MMFleetOrphanDestroyed. It exists at 0 from the
+    // provider's first sweep on.
+    let _ = FLEET_ORPHANS_DESTROYED.with_label_values(&[provider.name()]);
 
     // Ours first. If this fails we must not list, because an empty `known` set
     // makes every running instance an orphan.
@@ -246,7 +296,11 @@ pub async fn sweep_orphans(
                 report.reaped.push(id);
             }
             Err(e) => {
-                tracing::error!(provider_id = %id, error = %e, "orphan destroy failed");
+                tracing::error!(
+                    provider_id = %id,
+                    error = %provider_text(&e.to_string()),
+                    "orphan destroy failed"
+                );
                 report.failed.push(id);
             }
         }
@@ -326,6 +380,7 @@ mod tests {
             billing_started_at: None,
             viewer_capacity: 250,
             viewers_current: 0,
+            funding: mm_core::fleet::funding::Funding::Wallet,
         }
     }
 

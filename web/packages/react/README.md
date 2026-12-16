@@ -79,6 +79,20 @@ Wraps a `StreamViewer`. Pass the result of `client.joinStream(streamId)`
 `options` (read once at first connect) flows straight into `StreamViewer` — for
 an **E2EE** stream supply `options.e2eeWorker` (see below).
 
+Pass `options.rejoin` so the viewer can follow a **move**: a media node may let
+its viewers go while the stream is still live (a relay is drained, or relay
+delivery stops). With `rejoin` the viewer then fetches a fresh join and carries
+on from the node that join names — `state` goes `"reconnecting"`, then
+`"connected"`, and `mediaStream` becomes a new stream. Tries are bounded; if
+they all fail `state` ends as `"error"`. Without `rejoin` a move ends in
+`"disconnected"`. A stream that really ended is never rejoined.
+
+```tsx
+const { mediaStream, state } = useViewer(joinable, {
+  rejoin: () => client.joinStream(streamId),
+});
+```
+
 ### `useHostPublisher(options?)`
 
 Wraps a `StreamPublisher`. Returns `{ start, resume, stop, toggleCamera,
@@ -105,7 +119,14 @@ Renders a `<video>` (or `<audio>` with `audioOnly`) bound to the live stream.
 const [joinable, setJoinable] = useState(null);
 const client = useMMClient();
 // ...later: setJoinable(await client.joinStream(streamId));
-return <MMViewer joinable={joinable} controls />;
+return (
+  <MMViewer
+    joinable={joinable}
+    // Follow a move to another media node (see useViewer above).
+    viewerOptions={{ rejoin: () => client.joinStream(streamId) }}
+    controls
+  />
+);
 ```
 
 ### `<MMHostControls onStart={...} onResume={...} onStop={...} />`

@@ -31,7 +31,7 @@ teardown() { teardown_tmp; }
 @test "rotate --list sends Stripe and LNbits key changes to the dashboard, with .env only as the fallback" {
   run bash "$DEPLOY_ROOT/mmctl" rotate --list
   [ "$status" -eq 0 ]
-  for k in MM_STRIPE_SECRET_KEY MM_STRIPE_WEBHOOK_SECRET MM_LNBITS_INVOICE_KEY MM_LNBITS_ADMIN_KEY; do
+  for k in MM_STRIPE_SECRET_KEY MM_STRIPE_WEBHOOK_SECRET MM_STRIPE_CONNECT_WEBHOOK_SECRET MM_LNBITS_INVOICE_KEY MM_LNBITS_ADMIN_KEY; do
     [[ "$output" == *"$k"* ]] || { echo "missing $k"; return 1; }
   done
   [[ "$output" == *"Operator Console -> Settings"*"Replace"*"Save"*"Apply & restart"* ]] || false
@@ -70,6 +70,17 @@ teardown() { teardown_tmp; }
   [[ "$output" == *"ALTER ROLE mm_admin"* ]]
   [[ "$output" == *"write_secret_files"* ]]      # one of the 4 file-backed secrets
   [[ "$output" == *"--force-recreate mm-core"* ]]
+  [ "$before" = "$(cat "$MM_ROOT/.env.secrets")" ]
+}
+
+@test "rotate POSTGRES_FLEET_RUNNER_PASS --dry-run alters its role and recreates only the runner" {
+  before="$(cat "$MM_ROOT/.env.secrets")"
+  run bash "$DEPLOY_ROOT/mmctl" rotate POSTGRES_FLEET_RUNNER_PASS --dry-run
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"ALTER ROLE mm_fleet_runner"* ]]
+  [[ "$output" == *"--force-recreate mm-fleet-runner"* ]]
+  [[ "$output" != *"mm-core"* ]]
+  [[ "$output" != *"write_secret_files"* ]]    # not one of the file-backed secrets
   [ "$before" = "$(cat "$MM_ROOT/.env.secrets")" ]
 }
 
@@ -336,6 +347,68 @@ _rotation_harness() {
   [ -z "$(read_secret MM_SETTINGS_ENCRYPTION_KEY_PREVIOUS)" ]
   [[ "$output" != *"$old"* ]] || false
   [[ "$output" != *"$new"* ]] || false
+}
+
+# ── the fleet runner is opt-in: rotation guard and backup exclusion ──────────
+# The runner sits behind the compose "fleet" profile, switched on by MM_FLEET_RUNNER=true in
+# .env. Without it nothing set up the role, the password or the key directory, so rotating
+# its password must stop before phase 0: no backup directory, .env.secrets untouched.
+@test "rotate POSTGRES_FLEET_RUNNER_PASS is refused before phase 0 unless .env has MM_FLEET_RUNNER=true" {
+  _rotation_harness
+  before="$(cat "$MM_ROOT/.env.secrets")"
+  # switch absent (the harness .env), then set to something other than true
+  for env in 'MM_DOMAIN=example.com' $'MM_DOMAIN=example.com\nMM_FLEET_RUNNER=false' $'MM_DOMAIN=example.com\n# MM_FLEET_RUNNER=true'; do
+    printf '%s\n' "$env" > "$MM_ROOT/.env"
+    run rotate_secret POSTGRES_FLEET_RUNNER_PASS 0 1
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"the fleet runner is not enabled (MM_FLEET_RUNNER is not true); see runbook C"* ]] || { echo "$output"; return 1; }
+    [ ! -e "$MM_ROOT/rotate-backups" ]
+    [ "$before" = "$(cat "$MM_ROOT/.env.secrets")" ]
+    [ ! -e "$MM_ROOT/dc-calls" ]          # no ALTER ROLE, no recreate
+  done
+}
+
+@test "rotate POSTGRES_FLEET_RUNNER_PASS proceeds past the guard when .env has MM_FLEET_RUNNER=true" {
+  _rotation_harness
+  printf 'MM_DOMAIN=example.com\nMM_FLEET_RUNNER=true\n' > "$MM_ROOT/.env"
+  old="$(read_secret POSTGRES_FLEET_RUNNER_PASS)"
+  run rotate_secret POSTGRES_FLEET_RUNNER_PASS 0 1
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  new="$(read_secret POSTGRES_FLEET_RUNNER_PASS)"
+  [ -n "$new" ]
+  [ "$new" != "$old" ]
+  [ -d "$MM_ROOT/rotate-backups" ]
+  # ALTER ROLE through the container's psql (the value is on its stdin, never in argv), then
+  # a recreate of the runner alone
+  grep -qx 'exec -T mm-postgres psql -q -v ON_ERROR_STOP=1 -U postgres -d postgres -f -' "$MM_ROOT/dc-calls"
+  grep -qx 'up -d --force-recreate mm-fleet-runner' "$MM_ROOT/dc-calls"
+  run grep -c "$new" "$MM_ROOT/dc-calls"
+  [ "$output" = 0 ]
+}
+
+# The runner's private key is not a rotation artifact: it must never sit beside the other
+# backups, and its directory is mode 0700 owned by the container's uid, so a backup that
+# tried to copy it as a non-root user would abort every rotation under set -e.
+@test "a rotation backup leaves secrets/fleet-runner/ out, even when that directory is unreadable" {
+  mkdir -p "$MM_ROOT/secrets/fleet-runner" "$MM_ROOT/config"
+  printf 'private-key' > "$MM_ROOT/secrets/fleet-runner/key.json"
+  printf 'pw' > "$MM_ROOT/secrets/mm_db_app_password"
+  printf 'dot' > "$MM_ROOT/secrets/.dotsecret"
+  printf 'cfg' > "$MM_ROOT/config/a.yaml"
+  chmod 000 "$MM_ROOT/secrets/fleet-runner"        # as the container's uid would leave it, for us
+  run _rotate_backup
+  chmod 700 "$MM_ROOT/secrets/fleet-runner"        # so teardown can remove it
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  dir="$(echo "$MM_ROOT"/rotate-backups/*)"
+  [ -d "$dir" ]
+  [ ! -e "$dir/secrets/fleet-runner" ]
+  [ -z "$(find "$dir" -name key.json)" ]
+  # everything else is still backed up
+  [ "$(cat "$dir/secrets/mm_db_app_password")" = pw ]
+  [ "$(cat "$dir/secrets/.dotsecret")" = dot ]
+  [ -f "$dir/.env.secrets" ]
+  [ "$(cat "$dir/config/a.yaml")" = cfg ]
+  [ "$(file_mode "$dir")" = "700" ]
 }
 
 @test "both unhealthy-stack exits of a settings-key rotation say NOT to restore the phase-0 .env.secrets" {
@@ -673,7 +746,7 @@ _rollback_step() {
   # Its table of secrets matches what `mmctl rotate` alters, one line per altered secret.
   rows="$(printf '%s\n' "$block" \
     | sed -n 's/^# \(POSTGRES_[A-Z_]*\): *role=\([a-z_]*\) *svc=\([a-z-]*\) *su=\([a-z]*\) *db=\([a-z]*\)$/\1 \2 \3 \4 \5/p')"
-  [ "$(printf '%s\n' "$rows" | wc -l | tr -d ' ')" -eq 3 ]
+  [ "$(printf '%s\n' "$rows" | wc -l | tr -d ' ')" -eq 4 ]
   while read -r key role svc su db; do
     alter="$(_rotate_plan "$key" | cut -d'|' -f4)"
     [[ "$alter" == alter_* ]] || { echo "$key is not altered by mmctl rotate"; return 1; }
@@ -745,4 +818,88 @@ SH
   [ "$status" -ne 0 ]
   [[ "$output" == *"docker compose could not recreate mm-core"*"see the rollback section of deploy/docs/rotation-runbooks.md"* ]] || false
   [ "$(cat "$MM_ROOT/up-count")" -eq 1 ]
+}
+
+# ── the ad media worker is opt-in too (compose profile "ads", MM_MEDIA_WORKER=true) ──────────
+@test "rotate POSTGRES_MEDIA_WORKER_PASS --dry-run alters its role and recreates only the worker" {
+  before="$(cat "$MM_ROOT/.env.secrets")"
+  run bash "$DEPLOY_ROOT/mmctl" rotate POSTGRES_MEDIA_WORKER_PASS --dry-run
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"ALTER ROLE mm_media_worker"* ]]
+  [[ "$output" == *"--force-recreate mm-media-worker"* ]]
+  [[ "$output" != *"mm-core"* ]]
+  [[ "$output" != *"write_secret_files"* ]]
+  [ "$before" = "$(cat "$MM_ROOT/.env.secrets")" ]
+}
+
+@test "rotate POSTGRES_MEDIA_WORKER_PASS is refused before phase 0 unless .env has MM_MEDIA_WORKER=true" {
+  _rotation_harness
+  before="$(cat "$MM_ROOT/.env.secrets")"
+  for env in 'MM_DOMAIN=example.com' $'MM_DOMAIN=example.com\nMM_MEDIA_WORKER=false' $'MM_DOMAIN=example.com\n# MM_MEDIA_WORKER=true'; do
+    printf '%s\n' "$env" > "$MM_ROOT/.env"
+    run rotate_secret POSTGRES_MEDIA_WORKER_PASS 0 1
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"the ad media worker is not enabled (MM_MEDIA_WORKER is not true)"* ]] || { echo "$output"; return 1; }
+    [ ! -e "$MM_ROOT/rotate-backups" ]
+    [ "$before" = "$(cat "$MM_ROOT/.env.secrets")" ]
+    [ ! -e "$MM_ROOT/dc-calls" ]
+  done
+}
+
+@test "rotate POSTGRES_MEDIA_WORKER_PASS proceeds past the guard when .env has MM_MEDIA_WORKER=true" {
+  _rotation_harness
+  printf 'MM_DOMAIN=example.com\nMM_MEDIA_WORKER=true\n' > "$MM_ROOT/.env"
+  old="$(read_secret POSTGRES_MEDIA_WORKER_PASS)"
+  run rotate_secret POSTGRES_MEDIA_WORKER_PASS 0 1
+  [ "$status" -eq 0 ] || { echo "$output"; return 1; }
+  new="$(read_secret POSTGRES_MEDIA_WORKER_PASS)"
+  [ -n "$new" ]
+  [ "$new" != "$old" ]
+  grep -qx 'exec -T mm-postgres psql -q -v ON_ERROR_STOP=1 -U postgres -d postgres -f -' "$MM_ROOT/dc-calls"
+  grep -qx 'up -d --force-recreate mm-media-worker' "$MM_ROOT/dc-calls"
+  run grep -c "$new" "$MM_ROOT/dc-calls"
+  [ "$output" = 0 ]
+}
+
+# MM_SYNAPSE_ADMIN_TOKEN belongs to mm-core's own Synapse account (lib/bootstrap.sh), so a
+# rotation signs that account in again: no owner credentials, no prompt.
+@test "rotating MM_SYNAPSE_ADMIN_TOKEN signs mm-core's account in again, and keeps the old token for later" {
+  source "$DEPLOY_ROOT/lib/bootstrap.sh"
+  printf 'MM_DOMAIN=example.com\n' > "$MM_ROOT/.env"
+  printf 'MM_SYNAPSE_ADMIN_TOKEN=syt_OLD\nMM_SYNAPSE_SERVICE_PASS=svcpw\n' > "$MM_ROOT/.env.secrets"
+  curl() {
+    local in; in="$(cat)"; echo "CURL $* || $in" >> "$MM_ROOT/curl.log"
+    case "$*" in *login*) echo '{"access_token":"syt_NEW"}' ;; *) echo '{}' ;; esac
+  }
+  run _rotate_capture_admin </dev/null
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"Owner username"* ]] || false
+  grep -q '^MM_SYNAPSE_ADMIN_TOKEN=syt_NEW$' "$MM_ROOT/.env.secrets"
+  grep -q '"user":"mm-core","password":"svcpw"' "$MM_ROOT/curl.log"
+  ! grep -q 'logout' "$MM_ROOT/curl.log"     # mm-core still runs on it until phase 3
+}
+# Signed out in phase 1, the old token was dead while mm-core still used it, and the
+# documented rollback (restore the phase-0 .env.secrets) restored a revoked token.
+@test "rotate signs the old admin token out only after the recreated mm-core is healthy" {
+  body="$(sed -n '/^rotate_secret() {$/,/^}$/p' "$DEPLOY_ROOT/lib/rotate.sh")"
+  p3="$(printf '%s\n' "$body" | grep -n 'wait_healthy matrixmedia 300' | head -1 | cut -d: -f1)"
+  retire="$(printf '%s\n' "$body" | grep -n '_rotate_retire_old_admin' | head -1 | cut -d: -f1)"
+  [ -n "$p3" ] && [ -n "$retire" ]
+  [ "$p3" -lt "$retire" ]
+}
+@test "_rotate_retire_old_admin signs out the token phase 1 replaced" {
+  source "$DEPLOY_ROOT/lib/bootstrap.sh"
+  printf 'MM_DOMAIN=example.com\n' > "$MM_ROOT/.env"
+  curl() { local in; in="$(cat)"; echo "CURL $* || $in" >> "$MM_ROOT/curl.log"; echo '{}'; }
+  _ROTATE_OLD_ADMIN_TOKEN=syt_OLD
+  _rotate_retire_old_admin 2>/dev/null
+  grep 'logout' "$MM_ROOT/curl.log" | grep -q 'Bearer syt_OLD'
+}
+@test "rotating MM_SYNAPSE_ADMIN_TOKEN on an install without mm-core's account says to re-run the installer" {
+  source "$DEPLOY_ROOT/lib/bootstrap.sh"
+  printf 'MM_DOMAIN=example.com\n' > "$MM_ROOT/.env"
+  printf 'MM_SYNAPSE_ADMIN_TOKEN=syt_OLD\n' > "$MM_ROOT/.env.secrets"
+  run _rotate_capture_admin </dev/null
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"install.sh"* ]] || false
 }

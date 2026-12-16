@@ -7,19 +7,23 @@
 //! (creator-managed).
 
 pub mod config;
+pub mod conversion;
+pub mod conversion_db;
 pub mod creative;
 pub mod decision;
-pub mod media_probe;
 pub mod enforcement;
 pub mod impression;
+pub mod lifecycle;
 pub mod platform_policy;
 pub mod rules;
 pub mod stats;
+pub mod viewability;
 
 pub use config::AdvertisingConfig;
 pub use creative::{AdCreative, AdSlot, AdStatus, CreativeService, OwnerType};
 pub use decision::{AdDecision, AdDecisionEngine, StreamAdContext};
 pub use enforcement::{AdCompletionProof, ChallengeData};
-pub use impression::{AdEvent, AdImpression, ImpressionService};
+pub use impression::{AdEvent, AdImpression, DeliveryStats, ImpressionService};
 pub use rules::{AdRule, RuleType};
 pub use stats::StatsService;
+pub use viewability::{meets_mrc_viewable, ViewabilitySignal, MRC_CONTINUOUS_SECS, MRC_COVERAGE_PCT};

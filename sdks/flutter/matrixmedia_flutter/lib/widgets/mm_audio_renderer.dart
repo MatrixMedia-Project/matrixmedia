@@ -35,7 +35,9 @@ class MMAudioRenderer extends StatelessWidget {
                 ? _AudioBars(color: barColor)
                 : Text(
                     'No audio',
-                    style: TextStyle(color: Colors.white.withValues(alpha: 0.4)),
+                    style: TextStyle(
+                      color: Colors.white.withValues(alpha: 0.4),
+                    ),
                   ),
           ),
         );

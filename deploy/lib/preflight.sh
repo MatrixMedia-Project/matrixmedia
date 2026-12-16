@@ -13,6 +13,24 @@ check_public_ip() {
   esac
 }
 
+# detect_public_ip -- this host's public IPv4: MM_PUBLIC_IP when the operator sets it (a
+# host whose outgoing traffic leaves through another address, or where ifconfig.me is
+# blocked), else the address ifconfig.me or ipify sees.
+detect_public_ip() {
+  if [ -n "${MM_PUBLIC_IP:-}" ]; then echo "$MM_PUBLIC_IP"; return 0; fi
+  curl -fsS4 --max-time 10 https://ifconfig.me || curl -fsS4 --max-time 10 https://api.ipify.org
+}
+
+# public_ip_usable IP -- check_public_ip, except that MM_ALLOW_PRIVATE_IP=1 with an explicit
+# MM_PUBLIC_IP also accepts a private address: a lab or LAN install (a test VM, a laptop),
+# whose calls and streams reach only devices on that network. Never the default.
+public_ip_usable() {
+  check_public_ip "$1" && return 0
+  [ "${MM_ALLOW_PRIVATE_IP:-0}" = 1 ] && [ -n "${MM_PUBLIC_IP:-}" ] || return 1
+  case "$1" in 10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[0-1].*) return 0 ;; esac
+  return 1
+}
+
 # check_min LABEL HAVE NEED -- 0 if HAVE>=NEED, else warn + 1.
 check_min() { local label="$1" have="$2" need="$3"; [ "$have" -ge "$need" ] || { warn "$label too low: have $have, need $need"; return 1; }; }
 
@@ -175,8 +193,9 @@ preflight() {
   disk_gb=$(( $(df -Pk /opt 2>/dev/null | awk 'NR==2{print $4}') / 1024 / 1024 ))
   check_ram "$mem_kb" 4 || die "need a server with at least 4 GB of RAM"
   check_min "Disk(GB)" "$disk_gb" 20 || die "need >=20GB free on /opt"
-  PUBLIC_IP="$(curl -fsS4 https://ifconfig.me || curl -fsS4 https://api.ipify.org)"
-  check_public_ip "$PUBLIC_IP" || die "host has no public IPv4 ($PUBLIC_IP); calls need a public IP"
+  PUBLIC_IP="$(detect_public_ip)" || true
+  public_ip_usable "$PUBLIC_IP" || die "host has no public IPv4 ($PUBLIC_IP); calls need a public IP"
+  check_public_ip "$PUBLIC_IP" || warn "LAN install on private address $PUBLIC_IP (MM_ALLOW_PRIVATE_IP=1): calls and streams work only for devices on this network"
   export PUBLIC_IP
   local p
   for p in 80 443; do

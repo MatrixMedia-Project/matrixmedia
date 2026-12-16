@@ -51,3 +51,79 @@ compose_env_files() {
   MM_ENV_FILES+=(--env-file "$MM_ROOT/.env" --env-file "$MM_ROOT/.env.secrets")
   COMPOSE_PROFILES="$(profiles_from_env "$MM_ROOT/.env")"; export COMPOSE_PROFILES
 }
+
+# ── Install steps (the machine-readable progress protocol) ───────────────────
+#
+# install.sh announces each step as it starts. The guided setup (lib/wizard.sh) draws them
+# as a checklist; anything else that drives the installer (a control plane, a provider's
+# first-boot script) can follow the same file: set MM_PROGRESS_FILE and read one line per
+# step, tab-separated:
+#
+#   step <n> <total> <id> <label>      a step has started (the previous one is done)
+#   done <domain>                      the install finished; details in install-result.json
+#
+# A run that stops early simply ends without a `done` line, after the step that failed;
+# install.sh's exit code says it failed. Steps print nothing outside install.sh
+# (MM_INSTALL_STEPS unset), so stack_up can mark one for mmctl too.
+MM_STEP_IDS="check config download start owner verify"
+
+# mm_step_label ID -- the words shown for a step.
+mm_step_label() {
+  case "$1" in
+    check)    echo "Checking this server" ;;
+    config)   echo "Preparing configuration" ;;
+    download) echo "Downloading MatrixMedia and Matrix" ;;
+    start)    echo "Starting services" ;;
+    owner)    echo "Creating your owner account" ;;
+    verify)   echo "Checking that everything works" ;;
+    *)        echo "$1" ;;
+  esac
+}
+
+# mm_step ID -- mark step ID as started: a log line, and a line in MM_PROGRESS_FILE if set.
+mm_step() {
+  [ "${MM_INSTALL_STEPS:-0}" = 1 ] || return 0
+  local id="$1" n=0 total=0 s label
+  for s in $MM_STEP_IDS; do
+    total=$((total + 1))
+    [ "$s" = "$id" ] && n=$total
+  done
+  label="$(mm_step_label "$id")"
+  log "step $n/$total: $label"
+  if [ -n "${MM_PROGRESS_FILE:-}" ]; then
+    printf 'step\t%s\t%s\t%s\t%s\n' "$n" "$total" "$id" "$label" >> "$MM_PROGRESS_FILE"
+  fi
+  return 0
+}
+
+# _json_quote S -- S as a JSON string literal, quotes included (bootstrap.sh's _json_str
+# escapes without them; the two once shared a name, and the later-sourced one won) (quotes, backslashes and control bytes escaped).
+_json_quote() {
+  local s="$1"
+  s="${s//\\/\\\\}"; s="${s//\"/\\\"}"
+  s="$(printf '%s' "$s" | tr -d '\000-\037')"
+  printf '"%s"' "$s"
+}
+
+# write_install_result FILE DOMAIN OWNER TEMP_MODE DEMO PAYMENTS -- the summary a finished
+# install leaves for whatever drove it (mode 0600). Addresses and the owner's Matrix ID;
+# never a secret, only the file that holds a generated password.
+write_install_result() {
+  local f="$1" d="$2" u="$3" temp="$4" demo="$5" pay="$6"
+  ( umask 077
+    printf '{\n'
+    printf '  "status": "ok",\n'
+    printf '  "domain": %s,\n' "$(_json_quote "$d")"
+    printf '  "console_url": %s,\n' "$(_json_quote "https://matrix.$d/_mm/dashboard/")"
+    printf '  "studio_url": %s,\n' "$(_json_quote "https://matrix.$d/_mm/studio/")"
+    printf '  "homeserver_url": %s,\n' "$(_json_quote "https://matrix.$d")"
+    printf '  "call_url": %s,\n' "$(_json_quote "https://call.$d")"
+    printf '  "owner": %s,\n' "$(_json_quote "@$u:$d")"
+    printf '  "credentials_file": %s,\n' "$(_json_quote "$MM_ROOT/admin.credentials")"
+    printf '  "temporary": %s,\n' "$([ "$temp" = true ] && echo true || echo false)"
+    printf '  "demo_payments": %s,\n' "$([ "$demo" = true ] && echo true || echo false)"
+    printf '  "payments_on": %s\n' "$([ "$pay" = true ] && echo true || echo false)"
+    printf '}\n'
+  ) > "$f"
+  chmod 600 "$f"
+}

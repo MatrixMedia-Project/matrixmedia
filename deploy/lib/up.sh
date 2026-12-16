@@ -34,6 +34,7 @@ stack_up() {
     docker compose "${MM_ENV_FILES[@]}" \
       -f "$MM_ROOT/docker-compose.yml" -p "$proj" pull
   fi
+  mm_step start     # install.sh marked `download` before calling us (lib/common.sh)
   docker compose "${MM_ENV_FILES[@]}" \
     -f "$MM_ROOT/docker-compose.yml" -p "$proj" up -d --remove-orphans
   wait_healthy "$proj" 300 || die "stack did not become healthy"

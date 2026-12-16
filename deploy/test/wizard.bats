@@ -409,3 +409,12 @@ answers() { printf '%s\n' "$@" > "$T/in"; export WZ_IN="$T/in"; }
   [[ "$output" == *"nothing was installed"* ]] || false
   [ ! -e "$MM_ROOT/args" ]
 }
+
+@test "wz_valid_email works with and without lib/landing.sh" {
+  wz_valid_email ops@example.com
+  ! wz_valid_email not-mail
+  unset -f landing_valid_email
+  wz_valid_email ops@example.com
+  ! wz_valid_email 'a b@example.com'
+  ! wz_valid_email ops@example
+}

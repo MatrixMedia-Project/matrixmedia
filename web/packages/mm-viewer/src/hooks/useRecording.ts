@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { RecordingInfo } from '../types';
 import { viewerApi, ApiError } from '../api/ViewerApiClient';
 
@@ -7,6 +7,15 @@ interface UseRecordingResult {
   loading: boolean;
   error: string | null;
   notFound: boolean;
+  /** The recording is only for subscribers of a tier. */
+  subscribersOnly: boolean;
+  /** Ask the server for the recording again. */
+  reload: () => void;
+  /**
+   * Fetch the links again behind the recording on screen, which stays when
+   * that fails (a single-use share link answers only once).
+   */
+  renewLinks: () => void;
 }
 
 /**
@@ -25,6 +34,11 @@ export function useRecording(
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notFound, setNotFound] = useState(false);
+  const [subscribersOnly, setSubscribersOnly] = useState(false);
+  const [round, setRound] = useState(0);
+  const reload = useCallback(() => setRound((n) => n + 1), []);
+  const renewRef = useRef<() => void>(() => {});
+  const renewLinks = useCallback(() => renewRef.current(), []);
 
   useEffect(() => {
     if (!recordingId) {
@@ -36,12 +50,21 @@ export function useRecording(
     setLoading(true);
     setError(null);
     setNotFound(false);
+    setSubscribersOnly(false);
     setRecording(null);
 
-    const request = grantId
-      ? viewerApi.getPublicRecording(recordingId, grantId, accessToken)
-      : viewerApi.getRecording(recordingId);
-    void request
+    const fetchRecording = () =>
+      grantId
+        ? viewerApi.getPublicRecording(recordingId, grantId, accessToken)
+        : viewerApi.getRecording(recordingId);
+    renewRef.current = () =>
+      void fetchRecording()
+        .then((info) => {
+          if (!cancelled) setRecording(info);
+        })
+        .catch(() => {});
+
+    void fetchRecording()
       .then((info) => {
         if (!cancelled) setRecording(info);
       })
@@ -49,6 +72,10 @@ export function useRecording(
         if (cancelled) return;
         if (err instanceof ApiError && err.status === 404) {
           setNotFound(true);
+        } else if (err instanceof ApiError && err.status === 402) {
+          // A missing Lightning payment is no error here: it is answered
+          // with the recording without its links.
+          setSubscribersOnly(true);
         } else {
           setError(err instanceof Error ? err.message : 'Failed to load recording');
         }
@@ -60,7 +87,15 @@ export function useRecording(
     return () => {
       cancelled = true;
     };
-  }, [recordingId, grantId, accessToken]);
+  }, [recordingId, grantId, accessToken, round]);
 
-  return { recording, loading, error, notFound };
+  return {
+    recording,
+    loading,
+    error,
+    notFound,
+    subscribersOnly,
+    reload,
+    renewLinks,
+  };
 }

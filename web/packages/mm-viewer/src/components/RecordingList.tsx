@@ -88,7 +88,8 @@ export function RecordingList({
                   <div className="mm-rec-list__item-title">{r.title || '(untitled)'}</div>
                   <div className="mm-rec-list__item-sub">
                     {r.host_display_name || shortHost(r.host_user_id)} ·{' '}
-                    {formatDuration(r.duration_ms)} · {formatDate(r.created_at)}
+                    {r.duration_ms ? `${formatDuration(r.duration_ms)} · ` : ''}
+                    {formatDate(r.created_at)}
                   </div>
                 </div>
                 <div className="mm-rec-list__play-icon" aria-hidden>

@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -133,22 +134,45 @@ func TestUnauthenticatedRequestKeepsLegacyBodyBehaviour(t *testing.T) {
 
 func TestFleetNodeRefusesToStartWithoutASecret(t *testing.T) {
 	for _, flavor := range []string{nodeFlavorFanout, nodeFlavorEdge, nodeFlavorTranscode} {
-		if err := requireAuthSecretOnFleetNode(flavor, ""); err == nil {
-			t.Errorf("flavor %q started with no auth secret — a publicly reachable node "+
-				"would pass every request through, including source management and recording", flavor)
+		for _, allowed := range []bool{false, true} {
+			if err := requireAuthSecret(flavor, "", allowed); err == nil {
+				t.Errorf("flavor %q started with no auth secret (allow unsigned: %v) — a publicly "+
+					"reachable node would pass every request through", flavor, allowed)
+			}
 		}
-		if err := requireAuthSecretOnFleetNode(flavor, "s3cret"); err != nil {
+		if err := requireAuthSecret(flavor, "s3cret", false); err != nil {
 			t.Errorf("flavor %q must start WITH a secret, got %v", flavor, err)
 		}
 	}
 }
 
-func TestOriginMayStillRunUnsecured(t *testing.T) {
-	// FR-102: a single-host OSS install has mm-core and mm-switch on one box
-	// with nothing else able to reach the port. Breaking that would break every
-	// self-hosted deployment.
-	if err := requireAuthSecretOnFleetNode(nodeFlavorOrigin, ""); err != nil {
-		t.Fatalf("the origin must keep working unsecured: %v", err)
+func TestOriginNeedsASecretUnlessToldOtherwise(t *testing.T) {
+	for _, secret := range []string{"", "  "} {
+		err := requireAuthSecret(nodeFlavorOrigin, secret, false)
+		if err == nil {
+			t.Fatalf("an origin started with secret %q", secret)
+		}
+		// The operator of an existing install meets this message after an upgrade.
+		for _, name := range []string{"MM_SWITCH_AUTH_SECRET", "MM_ALLOW_UNSIGNED_SWITCH=true"} {
+			if !strings.Contains(err.Error(), name) {
+				t.Errorf("the error must name %s, got: %v", name, err)
+			}
+		}
+	}
+	if err := requireAuthSecret(nodeFlavorOrigin, "", true); err != nil {
+		t.Fatalf("the setting must allow an origin without a secret: %v", err)
+	}
+	if err := requireAuthSecret(nodeFlavorOrigin, "s3cret", false); err != nil {
+		t.Fatalf("an origin with a secret must start: %v", err)
+	}
+}
+
+func TestOnlyTrueAllowsAnUnsignedSwitch(t *testing.T) {
+	for value, want := range map[string]bool{"": false, "false": false, "0": false, "1": false, "yes": false, "true": true, " TRUE ": true} {
+		t.Setenv(allowUnsignedEnv, value)
+		if got := unsignedAllowed(); got != want {
+			t.Errorf("%s=%q read as %v, want %v", allowUnsignedEnv, value, got, want)
+		}
 	}
 }
 
@@ -194,8 +218,7 @@ func TestViewerListIsAuthenticatedOnFleetNodesAndOpenOnTheOrigin(t *testing.T) {
 // asserts the two Rust-side defaults; these are the two that live here, and both
 // sides passing is what makes the claim true — one side alone is a guess.
 //
-// A server given no fleet configuration at all must behave exactly as it did
-// before any of this landed.
+// A server given no fleet configuration at all must behave as a single-host origin.
 func TestAnUnconfiguredSwitchChangesNoBehaviour(t *testing.T) {
 	t.Setenv("MM_SWITCH_NODE_FLAVOR", "")
 	t.Setenv("MM_SWITCH_PRIVATE_VIEWER_LIST", "")
@@ -205,11 +228,7 @@ func TestAnUnconfiguredSwitchChangesNoBehaviour(t *testing.T) {
 		t.Fatalf("an unset flavor must resolve, got %v", err)
 	}
 	if flavor != nodeFlavorOrigin {
-		t.Fatalf("an unset flavor must be origin, got %q — every other flavor refuses "+
-			"to boot without a secret, so this would break every single-host install", flavor)
-	}
-	if err := requireAuthSecretOnFleetNode(flavor, ""); err != nil {
-		t.Fatalf("an unconfigured origin must still start: %v", err)
+		t.Fatalf("an unset flavor must be origin, got %q", flavor)
 	}
 	if viewerListNeedsAuth(flavor) {
 		t.Error("an unconfigured origin keeps its open viewer list, because the apps " +

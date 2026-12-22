@@ -21,6 +21,32 @@ wait_healthy() {
   done
 }
 
+# MM_RECORDINGS_OWNER_SH -- run by `sh` as root in the mm-switch image. Changes the folder
+# itself, never what is in it: a server with years of recordings must not wait for that, and
+# nginx reads the files as they are.
+#
+# The numbers come from the image that is about to run, so an image that numbers its user
+# differently still gets a folder it can write to. 1777, as /tmp: LiveKit's recorder writes
+# here as a third user. Everyone can create files, but delete only their own; mm-switch owns
+# the folder and can delete all.
+# shellcheck disable=SC2016  # expanded by the container's sh, not here
+MM_RECORDINGS_OWNER_SH='d=/data/recordings
+chown "$(id -u mmswitch 2>/dev/null || echo 100):$(id -g mmswitch 2>/dev/null || echo 101)" "$d" && chmod 1777 "$d"'
+
+# fix_recordings_owner [PROJECT] -- let mm-switch write recordings. Call it with the images
+# pulled and before the services start.
+#
+# Docker creates the volume with the owner root. `compose run` and not `docker run`: it takes
+# the pinned image, and a volume it has to create belongs to the project. A failure is not a
+# reason to keep a whole server down, so it warns.
+fix_recordings_owner() {
+  local proj="${1:-matrixmedia}"
+  compose_env_files
+  docker compose "${MM_ENV_FILES[@]}" -f "$MM_ROOT/docker-compose.yml" -p "$proj" \
+      run --rm --no-deps -T --user 0 --entrypoint sh mm-switch -c "$MM_RECORDINGS_OWNER_SH" </dev/null \
+    || warn "could not set the owner of the recordings folder: recording may fail. Try again with: mmctl upgrade"
+}
+
 # stack_up [PROJECT] -- pull, up -d, wait healthy. Uses both env files.
 # MM_BUILD_NATIVE=true skips the pull: natively-built development tags
 # (install.sh --build) exist only on this host, and pulling would overwrite them
@@ -34,6 +60,7 @@ stack_up() {
     docker compose "${MM_ENV_FILES[@]}" \
       -f "$MM_ROOT/docker-compose.yml" -p "$proj" pull
   fi
+  fix_recordings_owner "$proj"
   mm_step start     # install.sh marked `download` before calling us (lib/common.sh)
   docker compose "${MM_ENV_FILES[@]}" \
     -f "$MM_ROOT/docker-compose.yml" -p "$proj" up -d --remove-orphans

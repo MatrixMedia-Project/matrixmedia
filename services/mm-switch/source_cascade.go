@@ -425,6 +425,12 @@ func (s *CascadeSource) readTrack(track *webrtc.TrackRemote, kind string, conn u
 	}
 }
 
+// One frame on each track's RTP clock (a 30 fps video frame, a 20 ms Opus frame).
+const (
+	vp8FrameTicks  = 90000 / 30
+	opusFrameTicks = 48000 / 50
+)
+
 // ingest fans out one packet read from connection conn, renumbered to follow what was sent
 // before. Returns false for a packet it dropped: a duplicate, or one from a replaced
 // connection.

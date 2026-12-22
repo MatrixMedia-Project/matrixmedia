@@ -163,6 +163,7 @@ async fn fleet_loop(parts: RunnerParts, cancel: CancellationToken) {
             parts.kp.clone(),
         )),
         strategy: parts.strategy.clone(),
+        broadcast_transcoding: Default::default(),
         leader: parts.leader.clone(),
         relays: Arc::new(crate::relay_probe::HttpRelayProbe::new()),
         silent: Default::default(),

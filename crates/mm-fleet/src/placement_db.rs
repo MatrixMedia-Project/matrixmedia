@@ -9,7 +9,7 @@ use sqlx::PgPool;
 
 use crate::checks::Stock;
 use crate::nodes_db::LIVE_GPU;
-use crate::placement::{ProviderFacts, ZoneFacts};
+use crate::placement::{BroadcastTranscoding, ProviderFacts, ZoneFacts};
 use crate::providers_db as pdb;
 use crate::rent::QUOTA_HOLD_SECS;
 use crate::roles::{Backend, Purpose, Role};
@@ -268,11 +268,22 @@ pub async fn relay_capacity(pool: &PgPool) -> sqlx::Result<Option<u32>> {
 pub struct PgTranscodeSupply {
     pool: PgPool,
     config: mm_core::config_handle::ConfigHandle,
+    transcoding: BroadcastTranscoding,
 }
 
 impl PgTranscodeSupply {
     pub fn new(pool: PgPool, config: mm_core::config_handle::ConfigHandle) -> Self {
-        Self { pool, config }
+        Self {
+            pool,
+            config,
+            transcoding: BroadcastTranscoding::default(),
+        }
+    }
+
+    /// For tests of the supply rules, which are kept for the day it is built.
+    pub fn with_broadcast_transcoding(mut self, transcoding: BroadcastTranscoding) -> Self {
+        self.transcoding = transcoding;
+        self
     }
 }
 
@@ -298,8 +309,10 @@ impl crate::runner::TranscodeSupply for PgTranscodeSupply {
             max_gpu_nodes: cfg.fleet.max_gpu_nodes,
             gpu_nodes_live: live,
         };
-        Ok(!crate::placement::eligible(&facts, &req, &limits)
-            .candidates
-            .is_empty())
+        Ok(
+            !crate::placement::eligible_when(&facts, &req, &limits, self.transcoding)
+                .candidates
+                .is_empty(),
+        )
     }
 }

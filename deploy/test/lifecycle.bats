@@ -8,14 +8,16 @@ setup() {
   source "$DEPLOY_ROOT/lib/lifecycle.sh"
   mkdir -p "$MM_ROOT/backups"
   DC=(true)   # stub: no docker in unit tests
+  # The real one (lib/up.sh) asks the host's docker, which must not decide a unit test.
+  wait_healthy() { return 0; }
 }
 teardown() { teardown_tmp; }
 
 _mk_backup() {   # _mk_backup TS [AGE_SECS]
   local ts="$1" age="${2:-0}"
-  : > "$MM_ROOT/backups/config-$ts.tar.gz"
-  : > "$MM_ROOT/backups/pg-app-$ts.sql.gz"
-  : > "$MM_ROOT/backups/pg-synapse-$ts.sql.gz"
+  tar czf "$MM_ROOT/backups/config-$ts.tar.gz" -T /dev/null
+  echo 'SELECT 1;' | gzip > "$MM_ROOT/backups/pg-app-$ts.sql.gz"
+  echo 'SELECT 1;' | gzip > "$MM_ROOT/backups/pg-synapse-$ts.sql.gz"
   if [ "$age" -gt 0 ]; then
     local when; when=$(( $(date -u +%s) - age ))
     touch -t "$(date -u -r "$when" +%Y%m%d%H%M.%S 2>/dev/null || date -u -d "@$when" +%Y%m%d%H%M.%S)" \
@@ -235,7 +237,7 @@ _mk_backup() {   # _mk_backup TS [AGE_SECS]
 
 @test "restore aborts unless the operator types yes" {
   _mk_backup 20260714-140000 0
-  run bash -c "echo no | { $(declare -f mm_restore fleet_runner_guard confirm latest_backup log warn die); DC=(true); MM_ROOT='$MM_ROOT'; mm_restore; }"
+  run bash -c "echo no | { $(declare -f mm_restore _backup_set_readable fleet_runner_guard confirm latest_backup log warn die); DC=(true); MM_ROOT='$MM_ROOT'; mm_restore; }"
   [ "$status" -ne 0 ]
   [[ "$output" == *"aborted"* ]]
 }
@@ -256,6 +258,137 @@ _mk_backup() {   # _mk_backup TS [AGE_SECS]
   docker() { return 0; }
   run mm_restore "$MM_ROOT/backups/config-20260714-150000.tar.gz"
   [[ "$output" == *"20260714-150000"* ]]
+}
+
+# ── restore: what is stopped, and when ───────────────────────────────────────
+
+# A project with both databases and four other services running; every docker and compose
+# call is written to calls.log in the order it happens. MM_FAIL_ON makes a matching call fail.
+_fake_project() {
+  : > "$MM_ROOT/calls.log"
+  printf 'MM_DOMAIN=example.com\n' > "$MM_ROOT/.env"
+  printf 'MM_ADMIN_TOKEN=t\n' > "$MM_ROOT/.env.secrets"
+  docker() {
+    printf 'docker %s\n' "$*" | tr '\n' ' ' >> "$MM_ROOT/calls.log"; echo >> "$MM_ROOT/calls.log"
+    if [ "$1" = exec ] && [ "$2" = -i ]; then cat > /dev/null; fi
+    if [ -n "${MM_FAIL_ON:-}" ]; then case "$*" in *$MM_FAIL_ON*) return 1 ;; esac; fi
+    if [ "$1" = ps ]; then
+      printf 'matrixmedia-%s-1 %s\n' postgres postgres mm-postgres mm-postgres mm-core mm-core \
+        synapse synapse mm-caption-worker mm-caption-worker mm-media-worker mm-media-worker
+    fi
+    return 0
+  }
+  record_dc() { echo "compose $*" >> "$MM_ROOT/calls.log"; }
+  DC=(record_dc)
+  wait_healthy() { echo "wait_healthy $*" >> "$MM_ROOT/calls.log"; }
+  self_smoke() { echo "self_smoke $1" >> "$MM_ROOT/calls.log"; }
+  MM_ASSUME_YES=1
+}
+_line() { grep -n -m 1 -e "$1" "$MM_ROOT/calls.log" | cut -d: -f1; }
+
+@test "restore stops everything except the two databases, before it touches either" {
+  _fake_project; _mk_backup 20260714-151000 0
+  run mm_restore "$MM_ROOT/backups/config-20260714-151000.tar.gz"
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  local stop; stop="$(grep '^docker stop' "$MM_ROOT/calls.log")"
+  for svc in mm-core synapse mm-caption-worker mm-media-worker; do
+    [[ "$stop" == *"matrixmedia-$svc-1"* ]] || { echo "not stopped: $svc"; false; }
+  done
+  [[ "$stop" != *"postgres"* ]] || false
+  [ "$(_line '^docker stop')" -lt "$(_line 'DROP DATABASE')" ]
+}
+
+@test "restore changes nothing when a dump is missing or damaged" {
+  local f
+  for f in pg-app pg-synapse; do
+    _fake_project; _mk_backup 20260714-152000 0
+    rm "$MM_ROOT/backups/$f-20260714-152000.sql.gz"
+    run mm_restore "$MM_ROOT/backups/config-20260714-152000.tar.gz"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"nothing was changed"* ]] || false
+    [ ! -s "$MM_ROOT/calls.log" ] || { cat "$MM_ROOT/calls.log"; false; }
+
+    _mk_backup 20260714-152000 0
+    head -c 12 "$MM_ROOT/backups/$f-20260714-152000.sql.gz" > "$MM_ROOT/cut"
+    mv "$MM_ROOT/cut" "$MM_ROOT/backups/$f-20260714-152000.sql.gz"
+    run mm_restore "$MM_ROOT/backups/config-20260714-152000.tar.gz"
+    [ "$status" -ne 0 ]
+    [ ! -s "$MM_ROOT/calls.log" ] || { cat "$MM_ROOT/calls.log"; false; }
+  done
+}
+
+@test "restore refuses, changing nothing, when a database container is not running" {
+  _fake_project; _mk_backup 20260714-153000 0
+  docker() { echo "docker $*" >> "$MM_ROOT/calls.log"; [ "$1" != ps ] || echo "matrixmedia-postgres-1 postgres"; }
+  run mm_restore "$MM_ROOT/backups/config-20260714-153000.tar.gz"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"mm-postgres"* ]] || false
+  ! grep -qE '^docker (stop|exec)|^compose' "$MM_ROOT/calls.log" || false
+}
+
+@test "restore waits for the stack and tests it after the start" {
+  _fake_project; _mk_backup 20260714-154000 0
+  run mm_restore "$MM_ROOT/backups/config-20260714-154000.tar.gz"
+  [ "$status" -eq 0 ]
+  [ "$(_line '^compose up')" -lt "$(_line '^wait_healthy matrixmedia')" ]
+  [ "$(_line '^wait_healthy')" -lt "$(_line '^self_smoke example.com')" ]
+}
+
+@test "a failed replay leaves the services stopped and does not touch the second database" {
+  _fake_project; _mk_backup 20260714-155000 0
+  MM_FAIL_ON='-d synapse -v'
+  run mm_restore "$MM_ROOT/backups/config-20260714-155000.tar.gz"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"RESTORE FAILED"* ]] || false
+  # Started on an empty or half-filled database, the services would write into it.
+  ! grep -q '^compose up' "$MM_ROOT/calls.log" || false
+  ! grep -q 'DROP DATABASE.*matrixmedia"' "$MM_ROOT/calls.log" || false
+}
+
+@test "restore closes open connections with the DROP itself" {
+  _fake_project; _mk_backup 20260714-156000 0
+  run mm_restore "$MM_ROOT/backups/config-20260714-156000.tar.gz"
+  [ "$(grep -c 'DROP DATABASE IF EXISTS .* WITH (FORCE)' "$MM_ROOT/calls.log")" -eq 2 ]
+}
+
+@test "restore creates the roles an app dump names before it replays the dump" {
+  # On a second server the optional roles do not exist yet, and one GRANT to a missing role
+  # stops the replay.
+  _fake_project; _mk_backup 20260714-157000 0
+  printf 'GRANT SELECT ON TABLE public.t TO mm_media_worker;\nALTER TABLE public.t OWNER TO mm_admin;\nGRANT SELECT ON TABLE public.u TO mm_media_worker;\n' \
+    | gzip > "$MM_ROOT/backups/pg-app-20260714-157000.sql.gz"
+  [ "$(dump_roles "$MM_ROOT/backups/pg-app-20260714-157000.sql.gz" | tr '\n' ' ')" = "mm_admin mm_media_worker " ]
+  run mm_restore "$MM_ROOT/backups/config-20260714-157000.tar.gz"
+  [ "$status" -eq 0 ]
+  [ "$(_line 'CREATE ROLE mm_media_worker LOGIN')" -lt "$(_line 'exec -i matrixmedia-mm-postgres-1 psql -U postgres -d matrixmedia')" ]
+}
+
+@test "restore sets the database passwords to the ones in the restored secrets" {
+  # The roles live outside the dump. After a rotation, or on a second server, they have
+  # another password than the restored .env.secrets, and nothing could log in.
+  _fake_project; _mk_backup 20260714-158000 0
+  printf 'POSTGRES_SYNAPSE_PASS=synpw\nPOSTGRES_APP_PASS=apppw\nPOSTGRES_APP_ADMIN_PASS=admpw\n' > "$MM_ROOT/.env.secrets"
+  local rec; rec="$(declare -f docker)"
+  eval "${rec/#docker/fake_docker}"
+  docker() {
+    if [ "$1 $2" = "exec -i" ]; then tee -a "$MM_ROOT/stdin.log" | fake_docker "$@"; else fake_docker "$@"; fi
+  }
+  run mm_restore "$MM_ROOT/backups/config-20260714-158000.tar.gz"
+  [ "$status" -eq 0 ]
+  grep -q "ALTER ROLE synapse PASSWORD 'synpw';"  "$MM_ROOT/stdin.log"
+  grep -q "ALTER ROLE mm_app PASSWORD 'apppw';"   "$MM_ROOT/stdin.log"
+  grep -q "ALTER ROLE mm_admin PASSWORD 'admpw';" "$MM_ROOT/stdin.log"
+  ! grep -qE 'synpw|apppw|admpw' "$MM_ROOT/calls.log" || false     # never on a command line
+  [[ "$output" != *synpw* && "$output" != *apppw* ]] || false
+}
+
+@test "upgrade waits until the stack is healthy before it tests it" {
+  _fake_project
+  backup() { _mk_backup 20260714-159000 0; }
+  run mm_upgrade
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [ "$(_line '^compose up')" -lt "$(_line '^wait_healthy matrixmedia')" ]
+  [ "$(_line '^wait_healthy')" -lt "$(_line '^self_smoke example.com')" ]
 }
 
 @test "secrets NEVER prints a secret value" {
@@ -671,11 +804,13 @@ _mk_keyed_backup() {   # _mk_keyed_backup TS -- config tarball with .env + signi
   _mk_keyed_backup 20260714-170000
   docker() {
     echo "$*" >> "$MM_ROOT/docker.log"
+    if [ "$1" = ps ]; then printf 'matrixmedia-%s-1 %s\n' postgres postgres mm-postgres mm-postgres synapse synapse; fi
     if [ "$1" = exec ] && [ "$2" = -i ]; then
       case "$*" in *signing.key*) cat > "$MM_ROOT/key-written" ;; *) cat > /dev/null ;; esac
     fi
     return 0
   }
+  self_smoke() { return 0; }
   MM_ASSUME_YES=1
   run mm_restore "$MM_ROOT/backups/config-20260714-170000.tar.gz"
   [ "$status" -eq 0 ]

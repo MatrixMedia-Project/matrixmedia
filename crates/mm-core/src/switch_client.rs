@@ -111,6 +111,30 @@ impl std::fmt::Display for SwitchViewerError {
     }
 }
 
+/// Why [`SwitchClient::record_start_or_resume`] failed. Every variant carries the message to log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordStartError {
+    /// The node does not have this source: not published yet, or published elsewhere.
+    SourceNotFound(String),
+    /// There are files under this recording id already, for example because mm-switch
+    /// restarted during the recording. Nothing was touched; a new id works.
+    IdTaken(String),
+    /// The recorder cannot write this stream's video codec. Trying again does not help.
+    UnsupportedCodec(String),
+    Other(String),
+}
+
+impl std::fmt::Display for RecordStartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SourceNotFound(msg)
+            | Self::IdTaken(msg)
+            | Self::UnsupportedCodec(msg)
+            | Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SwitchSource {
     pub id: String,
@@ -180,6 +204,27 @@ where
 pub struct LiveVtt {
     pub recording_id: String,
     pub storage_key: String,
+}
+
+/// What mm-switch says about a recording it has just closed.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct FinalisedRecording {
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    pub live_vtt: Option<LiveVtt>,
+}
+
+impl FinalisedRecording {
+    /// The id of the recording, when the recorder gave up on it.
+    pub fn failed_id(&self) -> Option<&str> {
+        if self.state != "failed" {
+            return None;
+        }
+        self.path.rsplit('/').next()?.strip_suffix(".webm")
+    }
 }
 
 /// The SHA-256 and size in bytes of a file a node is told to play (`POST /api/sources/file`), so
@@ -630,7 +675,7 @@ impl SwitchClient {
         source_id: &str,
         recording_id: &str,
         captions: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), RecordStartError> {
         let req = self.http.post(format!(
             "{}/api/sources/{}/record",
             self.base_url, source_id
@@ -638,11 +683,17 @@ impl SwitchClient {
         let resp = self.apply_auth(req)
             .send_timed(crate::http::DEP_SWITCH)
             .await
-            .map_err(|e| format!("switch record request failed: {e}"))?;
+            .map_err(|e| RecordStartError::Other(format!("switch record request failed: {e}")))?;
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
-            return Err(format!("switch record_start error {status}: {text}"));
+            let msg = format!("switch record_start error {status}: {text}");
+            return Err(match status.as_u16() {
+                404 => RecordStartError::SourceNotFound(msg),
+                409 => RecordStartError::IdTaken(msg),
+                422 => RecordStartError::UnsupportedCodec(msg),
+                _ => RecordStartError::Other(msg),
+            });
         }
         Ok(())
     }
@@ -669,11 +720,11 @@ impl SwitchClient {
 
     /// Finalise an active recording — closes the trailer, flushes the
     /// file, drops the recorder. Called by mm-core on stream end.
-    /// Returns the live VTT the switch rendered, if any (see [`LiveVtt`]).
+    /// Says whether the recording failed, and which live VTT the switch rendered, if any.
     pub async fn record_finalise(
         &self,
         source_id: &str,
-    ) -> Result<Option<LiveVtt>, String> {
+    ) -> Result<FinalisedRecording, String> {
         let req = self
             .http
             .post(format!(
@@ -691,18 +742,11 @@ impl SwitchClient {
             return Err(format!("switch record_finalise error {status}: {text}"));
         }
         if !status.is_success() {
-            return Ok(None);
+            return Ok(FinalisedRecording::default());
         }
-        let v: serde_json::Value = resp
-            .json()
+        resp.json()
             .await
-            .map_err(|e| format!("switch record_finalise decode failed: {e}"))?;
-        match v.get("live_vtt") {
-            None => Ok(None),
-            Some(lv) => serde_json::from_value(lv.clone())
-                .map(Some)
-                .map_err(|e| format!("switch live_vtt decode failed: {e}")),
-        }
+            .map_err(|e| format!("switch record_finalise decode failed: {e}"))
     }
 
     /// Push a mid-stream captions consent change to a live source.

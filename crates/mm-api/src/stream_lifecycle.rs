@@ -231,7 +231,12 @@ pub async fn end_and_finalise_stream_with_reason(
     let mut live_vtt: Option<mm_core::switch_client::LiveVtt> = None;
     if let Some(switch) = ctx.switch {
         match switch_call_value(ctx.switch_call_timeout, switch.record_finalise(&source_id)).await {
-            Ok(v) => live_vtt = v,
+            Ok(closed) => {
+                if let (Some(pool), Some(id)) = (ctx.pg_pool, closed.failed_id()) {
+                    mark_recording_failed(pool, &stream.id, id).await;
+                }
+                live_vtt = closed.live_vtt;
+            }
             Err(e) => tracing::warn!(stream_id = %stream.id, source = %source_id, error = %e,
                 "end: mm-switch record finalise failed"),
         }
@@ -405,6 +410,43 @@ async fn switch_call_value<T>(
     tokio::time::timeout(limit, call)
         .await
         .unwrap_or_else(|_| Err(format!("no answer within {} ms", limit.as_millis())))
+}
+
+/// The recorder gave up on this recording, so it must not become `ready`. Runs before
+/// [`mark_recordings_ready`], which takes every row that is still open.
+async fn mark_recording_failed(pool: &sqlx::PgPool, stream_id: &str, recording_id: &str) {
+    let updated = sqlx::query(
+        "UPDATE mm_recordings SET status = 'failed', completed_at = now() \
+         WHERE id = $1 AND stream_id = $2 AND status IN ('recording', 'paused')",
+    )
+    .bind(recording_id)
+    .bind(stream_id)
+    .execute(pool)
+    .await;
+    match updated {
+        Ok(_) => tracing::warn!(stream_id = %stream_id, recording_id = %recording_id,
+            "mm-switch could not finish this recording"),
+        Err(e) => tracing::warn!(stream_id = %stream_id, recording_id = %recording_id, error = %e,
+            "could not mark a recording as failed"),
+    }
+}
+
+/// Close one part of a recording that mm-switch no longer writes, while its stream goes on.
+pub(crate) async fn close_recording_part(
+    pool: &sqlx::PgPool,
+    switch: &Arc<SwitchClient>,
+    stream_id: &str,
+    recording_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE mm_recordings SET status = 'ready', completed_at = now() \
+         WHERE id = $1 AND status IN ('recording', 'paused')",
+    )
+    .bind(recording_id)
+    .execute(pool)
+    .await?;
+    track_switch_mp4s(pool, switch, stream_id).await;
+    Ok(())
 }
 
 /// Flip the stream's open (`recording` / `paused`) recording rows to `ready` — and, with
@@ -744,7 +786,12 @@ pub async fn finalise_open_recordings_with(
             // no-op rather than an error — which is what lets the ladder retry.
             if let Some(switch) = switch {
                 match switch_call_value(END_SWITCH_CALL_TIMEOUT, switch.record_finalise(source)).await {
-                    Ok(v) => live_vtts.extend(v),
+                    Ok(closed) => {
+                        if let Some(id) = closed.failed_id() {
+                            mark_recording_failed(pool, stream_id, id).await;
+                        }
+                        live_vtts.extend(closed.live_vtt);
+                    }
                     Err(e) => tracing::warn!(source = %source, error = %e,
                         "mm-switch record finalise failed"),
                 }

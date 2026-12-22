@@ -350,11 +350,17 @@ func drainVideoSeqs(v *Viewer) []uint16 {
 // (so the phone knows a packet is missing and can wait for the repair), a late repair keeps
 // its place, and nothing older than the first forwarded packet leaks into the previous
 // source's numbering. Checked across the 16-bit wrap.
+//
+// On a relay the source is a "cascade", which passes the publisher's numbers on.
 func TestViewerPreservesPublisherSequenceGaps(t *testing.T) {
-	for _, last := range []uint16{0, 500, 65534} {
-		t.Run(fmt.Sprint(last), func(t *testing.T) {
+	for _, tc := range []struct {
+		typ  string
+		last uint16
+	}{{"webrtc", 0}, {"webrtc", 500}, {"webrtc", 65534}, {"cascade", 0}, {"cascade", 65534}} {
+		last := tc.last
+		t.Run(fmt.Sprint(tc.typ, last), func(t *testing.T) {
 			v := capturingViewer(t, "gaps", last)
-			src := &fakeSource{typ: "webrtc"}
+			src := &fakeSource{typ: tc.typ}
 			attach(v, "stream-gaps", src)
 
 			src.emit("video", makeVP8Pkt(true, 100, 9000)) // keyframe opens the viewer

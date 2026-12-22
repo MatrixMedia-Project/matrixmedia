@@ -239,3 +239,112 @@ func TestAFailedRecordStartLeavesNothingHeld(t *testing.T) {
 		t.Fatalf("delete after a failed start answered %d, want 200", code)
 	}
 }
+
+// record-start on stream-1 for id, as mm-core sends it.
+func startRecording(t *testing.T, id string) (int, map[string]any) {
+	t.Helper()
+	return call(t, roleServer, "POST", "/api/sources/stream-1/record", `{"recording_id":"`+id+`"}`)
+}
+
+// After a restart the switch has forgotten its recorders, and mm-core asks for the same id
+// again. The earlier recording must survive, and so must one of which only the MP4 is left:
+// the new recording's conversion would replace it.
+func TestRecordStartNeverOverwritesARecording(t *testing.T) {
+	for _, existing := range []string{"X_404.webm", "X_404.mp4"} {
+		t.Run(existing, func(t *testing.T) {
+			dir := useRecordingsDir(t)
+			setSwitch(NewMediaSwitch())
+			mediaSwitch.AddSource("stream-1", newTestWebRTCSource("stream-1"))
+			if err := os.WriteFile(filepath.Join(dir, existing), []byte("earlier recording"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			code, body := startRecording(t, "X_404")
+			if code != http.StatusConflict || body["error"] != "recording_exists" || len(body) != 1 {
+				t.Fatalf("answered %d %v, want 409 recording_exists and nothing else", code, body)
+			}
+			if raw, _ := os.ReadFile(filepath.Join(dir, existing)); string(raw) != "earlier recording" {
+				t.Fatalf("the earlier recording now holds %q", raw)
+			}
+			if left := filesIn(t, dir); len(left) != 1 {
+				t.Fatalf("the refused start left files: %v", left)
+			}
+			if mediaSwitch.GetRecorder("stream-1") != nil {
+				t.Fatal("a refused start registered a recorder")
+			}
+			// The next part can be recorded at once.
+			if code, _ := startRecording(t, "X_rec2"); code != 200 {
+				t.Fatalf("the next part answered %d, want 200", code)
+			}
+		})
+	}
+}
+
+// mm-core falls back to another recorder when the error text contains "404", and ids and
+// paths may contain it.
+func TestRecordStartErrorsNameNoIDOrPath(t *testing.T) {
+	dir := useRecordingsDir(t)
+	recordingsDir = filepath.Join(dir, "X_404.webm") // a file, so the folder cannot be created
+	writeFiles(t, dir, "X_404.webm")
+	setSwitch(NewMediaSwitch())
+	mediaSwitch.AddSource("stream-1", newTestWebRTCSource("stream-1"))
+	req := httptest.NewRequest("POST", "/api/sources/stream-1/record", strings.NewReader(`{"recording_id":"X_404"}`))
+	req.Header.Set("Authorization", "Bearer "+generateToken(recSecret, roleServer, "s", 60))
+	rec := httptest.NewRecorder()
+	newHandler(recSecret, nodeFlavorOrigin).ServeHTTP(rec, req)
+	if rec.Code != 500 || strings.Contains(rec.Body.String(), "404") {
+		t.Fatalf("answered %d %q, want 500 without the id", rec.Code, rec.Body)
+	}
+}
+
+func TestSourceListTellsTheRecorderState(t *testing.T) {
+	useRecordingsDir(t)
+	setSwitch(NewMediaSwitch())
+	mediaSwitch.AddSource("stream-1", newTestWebRTCSource("stream-1"))
+	state := func() any {
+		_, body := call(t, roleServer, "GET", "/api/sources", "")
+		return body["sources"].([]any)[0].(map[string]any)["recorder"]
+	}
+	if got := state(); got != "none" {
+		t.Errorf("without a recorder: %v, want none", got)
+	}
+	if code, _ := startRecording(t, "X_rec1"); code != 200 {
+		t.Fatal("record start failed")
+	}
+	if got := state(); got != "recording" {
+		t.Errorf("while recording: %v, want recording", got)
+	}
+	call(t, roleServer, "DELETE", "/api/sources/stream-1/record", "")
+	if got := state(); got != "paused" {
+		t.Errorf("while paused: %v, want paused", got)
+	}
+}
+
+// The captions of a second recording on the same tap belong in the second file.
+func TestCaptionsFollowTheRecordingID(t *testing.T) {
+	useRecordingsDir(t)
+	tap := testTap(t, nil)
+	tap.attachRecording("X_rec1")
+	tap.appendFinal(captionFinal{T0: 0, T1: 1, Text: "first"})
+	tap.mu.Lock()
+	tap.clockSec = 5
+	tap.mu.Unlock()
+	tap.attachRecording("X_rec2")
+	tap.appendFinal(captionFinal{T0: 6, T1: 7, Text: "second"})
+	tap.mu.Lock()
+	tap.clockSec = 9
+	tap.mu.Unlock()
+	tap.pauseRecording()
+
+	for id, want := range map[string]struct {
+		text       string
+		start, end float64
+	}{"X_rec1": {"first", 0, 5}, "X_rec2": {"second", 5, 9}} {
+		finals, windows := readLiveCaptions(id)
+		if len(finals) != 1 || finals[0].Text != want.text {
+			t.Errorf("%s holds %+v, want only %q", id, finals, want.text)
+		}
+		if len(windows) != 1 || windows[0].Start != want.start || windows[0].End != want.end {
+			t.Errorf("%s has windows %+v, want one from %v to %v", id, windows, want.start, want.end)
+		}
+	}
+}

@@ -831,6 +831,10 @@ var recordingsDir = "/data/recordings"
 // Body: { "recording_id": "<uuid>" }    // ignored if resuming
 //
 // Response: { "id": "...", "state": "recording", "path": "..." }
+//
+// 409 {"error":"recording_exists"}: this id has a file already (the switch was restarted
+// during the recording, for example). Nothing is changed; use another id.
+// 409 {"error":"recording_in_use"}: the files of this id are being deleted.
 func handleStartOrResumeRecording(w http.ResponseWriter, r *http.Request) {
 	sourceID := r.PathValue("id")
 	if sourceID == "" {
@@ -895,7 +899,13 @@ func handleStartOrResumeRecording(w http.ResponseWriter, r *http.Request) {
 	rec, err := NewWebMRecorder(req.RecordingID, path, wsrc)
 	if err != nil {
 		release()
-		http.Error(w, err.Error(), 500)
+		if errors.Is(err, errRecordingExists) {
+			http.Error(w, `{"error":"recording_exists"}`, http.StatusConflict)
+			return
+		}
+		// The answer names no id or path: mm-core searches the text for "404".
+		log.Printf("[recorder:%s] could not start: %v", req.RecordingID, err)
+		http.Error(w, `{"error":"could not create the recording"}`, 500)
 		return
 	}
 	rec.releaseFiles = release

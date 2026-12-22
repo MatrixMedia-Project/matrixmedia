@@ -241,7 +241,7 @@ func (s *WebRTCSource) ingest(win *seqWindow, kind string, pkt *rtp.Packet) bool
 	}
 	// Counted BEFORE the fan-out: a burst that sees the count move then knows the
 	// keyframe was fanned out after its subscriber was registered (see Subscribe).
-	if kind == "video" && IsVP8Keyframe(pkt.Payload) {
+	if kind == "video" && isKeyframe(s, pkt.Payload) {
 		s.keyframes.Add(1)
 	}
 	s.fanout(kind, pkt)

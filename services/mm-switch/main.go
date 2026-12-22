@@ -233,6 +233,7 @@ func newRouter(authSecret, nodeFlavor string) *http.ServeMux {
 	// Server only: mm-core decides when a node drains or has failed.
 	mux.Handle("POST /api/sources/{id}/move", wrapAuth(authSecret, serverOnly, handleMoveSource))
 	mux.Handle("GET /api/recordings/{id}/mp4", wrapAuth(authSecret, serverOnly, handleMP4Status))
+	mux.Handle("DELETE /api/recordings/{id}", wrapAuth(authSecret, serverOnly, handleDeleteRecording))
 
 	// Relay management — auth: server only
 	mux.Handle("POST /api/relay/create", wrapAuth(authSecret, serverOnly, handleCreateRelay))
@@ -820,7 +821,9 @@ func handleSwitch(w http.ResponseWriter, r *http.Request) {
 // .webm files. Matches the LiveKit egress mount in docker-compose
 // so existing playback URL resolution (`/_mm/recordings/{file}`) keeps
 // working.
-const recordingsDir = "/data/recordings"
+//
+// A variable so tests can use a folder of their own.
+var recordingsDir = "/data/recordings"
 
 // POST /api/sources/{id}/record — start a new recording for a
 // source, OR resume an existing paused one.
@@ -878,12 +881,24 @@ func handleStartOrResumeRecording(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !validRecordingID(req.RecordingID) {
+		http.Error(w, "bad recording_id", 400)
+		return
+	}
+	// Held until the recording is finalised (handleFinaliseRecording).
+	release, ok := recordingsInUse.hold(req.RecordingID)
+	if !ok {
+		http.Error(w, `{"error":"recording_in_use"}`, http.StatusConflict)
+		return
+	}
 	path := filepath.Join(recordingsDir, req.RecordingID+".webm")
 	rec, err := NewWebMRecorder(req.RecordingID, path, wsrc)
 	if err != nil {
+		release()
 		http.Error(w, err.Error(), 500)
 		return
 	}
+	rec.releaseFiles = release
 	// Moves the recorder on if a re-publish replaced wsrc since GetSource above.
 	mediaSwitch.registerRecorderOn(sourceID, rec, wsrc)
 	// Consent rides the record-start call so the tap decision needs no
@@ -1016,6 +1031,16 @@ func handleFinaliseRecording(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no active recording", 404)
 		return
 	}
+	// The captions file is written after Finalise, so the files stay held until the end.
+	// A second finalise running alongside may release the recorder's own hold first.
+	release, ok := recordingsInUse.hold(rec.ID())
+	if !ok {
+		// That one is done, and the files are already being deleted.
+		http.Error(w, "no active recording", 404)
+		return
+	}
+	defer release()
+	defer rec.releaseFiles()
 	path := rec.Path()
 	rec.Finalise()
 	mediaSwitch.UnregisterRecorder(sourceID)
@@ -1049,7 +1074,7 @@ func handleFinaliseRecording(w http.ResponseWriter, r *http.Request) {
 // registry with a disk fallback (survives restarts).
 func handleMP4Status(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if id == "" || strings.ContainsAny(id, "/\\.") {
+	if !validRecordingID(id) {
 		http.Error(w, "bad recording id", 400)
 		return
 	}

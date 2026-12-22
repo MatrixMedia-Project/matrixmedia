@@ -494,8 +494,11 @@ describe('StreamerAccountsPage', () => {
     fillEntry(dialog, '13.50', 'bank transfer');
     await submitEntry(dialog, 2);
     expect(await within(dialog).findByText(/An earlier try for this account was recorded/)).toBeDefined();
-    fireEvent.keyDown(document, { key: 'Escape' });
-    expect(screen.queryByRole('dialog')).toBeNull();
+    // The dialog starts listening for Escape in an effect, which can run later than the text appears.
+    await vi.waitFor(() => {
+      fireEvent.keyDown(document, { key: 'Escape' });
+      expect(screen.queryByRole('dialog')).toBeNull();
+    });
 
     dialog = await openEntryDialog();
     expect(within(dialog).queryByText(NOT_CONFIRMED)).toBeNull();

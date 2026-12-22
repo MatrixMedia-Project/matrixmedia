@@ -53,7 +53,7 @@ _rotate_plan() {
     POSTGRES_MEDIA_WORKER_PASS)  echo "32|no|no|alter_mm_media_worker|mm-media-worker|ALTER ROLE mm_media_worker then recreate mm-media-worker (ad conversion pauses for the restart; queued jobs wait, no user-visible effect)" ;;
     POSTGRES_CAPTION_WORKER_PASS) echo "32|no|no|alter_mm_caption_worker|mm-caption-worker|ALTER ROLE mm_caption_worker then recreate mm-caption-worker (a running caption job starts again; no user-visible effect)" ;;
     REDIS_PASSWORD)              echo "32|no|yes|none|lk-redis,livekit,livekit-egress,livekit-ingress|LiveKit room-state blip; active calls drop" ;;
-    TURN_PASS)                   echo "32|no|no|none|coturn,mm-switch|established relays drop and ICE-restart" ;;
+    TURN_PASS)                   echo "32|no|no|none|coturn|established relays drop and ICE-restart" ;;
     MM_SYNAPSE_ADMIN_TOKEN)      echo "0|no|no|capture_admin|mm-core|signs mm-core's own Synapse account (@mm-core) in again and signs the old token out; not randomly generated" ;;
     *) return 1 ;;
   esac

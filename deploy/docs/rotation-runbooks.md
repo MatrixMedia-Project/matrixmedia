@@ -59,7 +59,7 @@ for you.
 | `POSTGRES_MEDIA_WORKER_PASS` | no | no (compose interpolation) | `ALTER ROLE mm_media_worker` | mm-media-worker (runbook C) |
 | `POSTGRES_CAPTION_WORKER_PASS` | no | no (compose interpolation) | `ALTER ROLE mm_caption_worker` | mm-caption-worker (runbook C) |
 | `REDIS_PASSWORD` | no | yes (`livekit.yaml`) | — | lk-redis, livekit, livekit-egress, livekit-ingress |
-| `TURN_PASS` | no | no | — | coturn, mm-switch |
+| `TURN_PASS` | no | no | — | coturn |
 | `MM_SYNAPSE_ADMIN_TOKEN` | no | no | `@mm-core` re-login (`capture_admin_token`), old token signed out | mm-core |
 | `LK_API_KEY`, `TURN_USER` | paired literals — rotate only together with their paired secret | | | |
 
@@ -480,7 +480,7 @@ runner is stopped nothing is rented, destroyed or swept.
     nothing is left on it.
 - `REDIS_PASSWORD`: upsert → re-render (`livekit.yaml`) → recreate lk-redis,
   then livekit + egress + ingress together. Active calls drop.
-- `TURN_PASS`: upsert → recreate coturn, then mm-switch. Established relays
+- `TURN_PASS`: upsert → recreate coturn. Established relays
   drop and ICE-restart.
 - `MM_SYNAPSE_ADMIN_TOKEN`: not generated — it is a session of mm-core's own
   Synapse account, `@mm-core:<domain>`. `mmctl rotate` signs that account in

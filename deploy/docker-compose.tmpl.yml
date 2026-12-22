@@ -128,10 +128,8 @@ services:
       # (see the coturn service). These two MUST flip together: once mm-core
       # returns creds the client uses them (not the fallback), so a coturn still
       # in lt-cred-mech-only mode would reject them.
-      # BEFORE ENABLING, verify (a) coturn accepts BOTH use-auth-secret and the
-      # static --user at once, and (b) mm-switch (which relays via the static
-      # MM_SWITCH_TURN_USER/PASS below) still authenticates — else the SFU relay
-      # breaks. See WorkingDirectory/docs/turn-ephemeral-creds-2026-07-15.md.
+      # BEFORE ENABLING, verify that coturn accepts BOTH use-auth-secret and the
+      # static --user at once: apps that still have the static login need it.
       MM_TURN_SHARED_SECRET: ${MM_TURN_SHARED_SECRET:-}
       MM_TURN_URLS: turn:${MM_DOMAIN}:3478,turn:${MM_DOMAIN}:3478?transport=tcp
       MM_TURN_TTL_SECS: ${MM_TURN_TTL_SECS:-86400}
@@ -647,9 +645,6 @@ services:
       MM_SWITCH_PUBLIC_IP: ${MM_PUBLIC_IP}
       MM_SWITCH_UDP_START: '50100'
       MM_SWITCH_UDP_END: '50300'
-      MM_SWITCH_TURN: "turn:${MM_DOMAIN}:3478"
-      MM_SWITCH_TURN_USER: ${TURN_USER}
-      MM_SWITCH_TURN_PASS: ${TURN_PASS}
       MM_SWITCH_AUTH_SECRET: ${MM_SWITCH_AUTH_SECRET}
       # Live captions (P2): tap programme audio when the streamer opts in
       # and POST windows to the mm-live-engine companion. Off keeps the
@@ -762,8 +757,7 @@ services:
     # and set MM_TURN_SHARED_SECRET on mm-core to the same value.
     # NOT enabled by default: it is UNVERIFIED that coturn 4.7.0 honors both
     # use-auth-secret AND the static --user in one realm — if it does not, the
-    # static --user (used by mm-switch's own relay, MM_SWITCH_TURN_* above) stops
-    # authenticating and the SFU relay path breaks. Verify with
+    # static --user stops authenticating, for the apps that still use it. Verify with
     # `turnutils_uclient -u ${TURN_USER} -w <pass>` against a coturn started with
     # both flags before enabling. Then, after all clients ship the ephemeral
     # path, drop --user/--lt-cred-mech and rotate TURN_PASS.
@@ -774,9 +768,16 @@ services:
     # a user database, so enable the userdb line below first and remove the
     # static --user only after all clients fetch per-call creds. To enable,
     # replace the --user line above with:
-    #     --psql-userdb="host=mm-postgres user=mm_admin password=${POSTGRES_APP_ADMIN_PASS} dbname=matrixmedia"
-    # (same database mm-core writes; keep the secret out of logs — this line
-    # only lands in the RENDERED compose, never in git).
+    #     --psql-userdb="host=mm-postgres user=<role> password=<password> dbname=matrixmedia"
+    # Use a role of its own that may only read what coturn looks up (GRANT SELECT ON
+    # turn_users), never mm_admin: people on the internet talk to this service. It also needs a
+    # network shared with mm-postgres only and a line in mm-postgres-pg_hba.tmpl.conf, as
+    # mm-caption-worker has. Keep the password out of logs.
+    #
+    # Denied addresses: coturn sends data to any address its user names, so it must not reach
+    # what is private: this server's other services, the hosting provider's network, a cloud's
+    # metadata address. The one exception is coturn's own address in turn-net: coturn turns
+    # MM_PUBLIC_IP into it, and two people who both use the relay meet there.
     command: >-
       -n --log-file=stdout
       --realm=${MM_DOMAIN}
@@ -784,8 +785,25 @@ services:
       --min-port=50021 --max-port=50040
       --user=${TURN_USER}:${TURN_PASS}
       --lt-cred-mech --fingerprint --no-cli
+      --no-multicast-peers
+      --allowed-peer-ip=10.213.48.2
+      --denied-peer-ip=0.0.0.0-0.255.255.255
+      --denied-peer-ip=10.0.0.0-10.255.255.255
+      --denied-peer-ip=100.64.0.0-100.127.255.255
+      --denied-peer-ip=127.0.0.0-127.255.255.255
+      --denied-peer-ip=169.254.0.0-169.254.255.255
+      --denied-peer-ip=172.16.0.0-172.31.255.255
+      --denied-peer-ip=192.0.0.0-192.0.0.255
+      --denied-peer-ip=192.168.0.0-192.168.255.255
+      --denied-peer-ip=198.18.0.0-198.19.255.255
+      --denied-peer-ip=240.0.0.0-255.255.255.255
+      --denied-peer-ip=::1
+      --denied-peer-ip=64:ff9b::-64:ff9b::ffff:ffff
+      --denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+      --denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
     networks:
-      - internal
+      turn-net:
+        ipv4_address: 10.213.48.2
 
   # (MinIO was removed 2026-09-26. Nothing in this stack used it — mm-core stores
   #  media on the local `mm-data` volume and LiveKit Egress writes recordings to local
@@ -988,6 +1006,13 @@ networks:
     driver: bridge
   internal:
     driver: bridge
+  # coturn only. A fixed address, because coturn's options name it; outside the ranges Docker
+  # gives to networks by itself, as for mm-captions-net.
+  turn-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 10.213.48.0/24
   mm-db-net:
     driver: bridge
     ipam:

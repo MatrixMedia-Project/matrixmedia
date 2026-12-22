@@ -215,6 +215,7 @@ backup_for_upgrade() {
 wait_and_smoke() {
   wait_healthy matrixmedia 300 \
     || warn "not every container is healthy after 5 minutes (see the list above); testing the server anyway"
+  ensure_caption_role
   # shellcheck disable=SC1091
   source "$MM_ROOT/.env"; source "$MM_ROOT/.env.secrets"
   # `|| true` covers the pipeline result: under pipefail, grep's no-match exit (1) fails the
@@ -257,6 +258,11 @@ mm_upgrade() {
     warn "docker-compose.yml predates the credit switches: MM_BILLING_ENABLED and MM_LADDER_MODE in .env" \
          "do not reach mm-core, so the credit rules stay off whatever .env says, until it is refreshed" \
          "from docker-compose.tmpl.yml (re-run install.sh). Nothing breaks meanwhile."
+  fi
+  if ! compose_gives_captions_own_role; then
+    warn "docker-compose.yml predates the caption worker's own database role: mm-caption-worker still" \
+         "logs in as the database owner and can reach the internet, until it is refreshed from" \
+         "docker-compose.tmpl.yml (re-run install.sh). Captions keep working meanwhile."
   fi
   if compose_probe_sends_admin_token; then
     warn "docker-compose.yml still sends MM_ADMIN_TOKEN in mm-core's healthcheck: the token is on curl's" \

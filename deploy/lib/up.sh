@@ -47,6 +47,25 @@ fix_recordings_owner() {
     || warn "could not set the owner of the recordings folder: recording may fail. Try again with: mmctl upgrade"
 }
 
+# ensure_caption_role [PROJECT] -- create mm_caption_worker, give it its rights and set its
+# password. Call it once mm-core is healthy: the grants need the tables mm-core creates.
+#
+# Safe at every install, upgrade and restore. mm-caption-worker waits and tries its login
+# again until this has run, so a failure costs captions, not the server.
+MM_SQL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../sql" && pwd)"
+ensure_caption_role() {
+  local proj="${1:-matrixmedia}" pass
+  pass="$(sed -n 's/^POSTGRES_CAPTION_WORKER_PASS=//p' "$MM_ROOT/.env.secrets" 2>/dev/null | head -1 || true)"
+  [ -n "$pass" ] || return 0     # a restored older config: its worker uses the old login
+  compose_env_files
+  # The password goes in on stdin: a command line shows in the process list.
+  { cat "$MM_SQL_DIR/mm_caption_worker_role.sql"
+    printf "ALTER ROLE mm_caption_worker PASSWORD '%s';\n" "$pass"
+  } | docker compose "${MM_ENV_FILES[@]}" -f "$MM_ROOT/docker-compose.yml" -p "$proj" \
+      exec -T mm-postgres psql -q -v ON_ERROR_STOP=1 -U postgres -d matrixmedia -f - >/dev/null \
+    || warn "could not set up the database role mm_caption_worker: recordings get no captions until it exists. Try again with: mmctl upgrade"
+}
+
 # stack_up [PROJECT] -- pull, up -d, wait healthy. Uses both env files.
 # MM_BUILD_NATIVE=true skips the pull: natively-built development tags
 # (install.sh --build) exist only on this host, and pulling would overwrite them
@@ -65,4 +84,5 @@ stack_up() {
   docker compose "${MM_ENV_FILES[@]}" \
     -f "$MM_ROOT/docker-compose.yml" -p "$proj" up -d --remove-orphans
   wait_healthy "$proj" 300 || die "stack did not become healthy"
+  ensure_caption_role "$proj"
 }

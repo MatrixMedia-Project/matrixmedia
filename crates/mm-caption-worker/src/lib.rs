@@ -16,10 +16,11 @@
 //! `MM_CAPTION_FFMPEG`, `MM_CAPTION_WHISPER_BIN`, `MM_CAPTION_MODEL`.
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
+use mm_media_worker::ffmpeg::{RunError, capture};
 use sqlx::PgPool;
+use tokio_util::sync::CancellationToken;
 
 /// One claimed caption job: the row to resolve plus the resolved paths.
 pub struct Job {
@@ -39,8 +40,10 @@ pub struct Config {
     pub whisper_bin: String,
     pub model_path: String,
     pub poll_interval: Duration,
-    /// Per-attempt timeout for the whole transcribe step.
+    /// The shortest time limit for one step (extract, transcribe); see [`stt_limit`].
     pub stt_timeout: Duration,
+    /// Where the extracted sound goes: 115 MB for each hour of recording.
+    pub work_dir: PathBuf,
 }
 
 impl Config {
@@ -61,9 +64,49 @@ impl Config {
                 .unwrap_or_else(|_| "/models/ggml-small.bin".into()),
             poll_interval: Duration::from_secs(secs),
             stt_timeout: Duration::from_secs(stt_secs),
+            work_dir: std::env::var_os("MM_CAPTION_WORK_DIR")
+                .map_or_else(std::env::temp_dir, PathBuf::from),
         }
     }
 }
+
+/// 16 kHz, one channel, 16 bits.
+const WAV_BYTES_PER_SEC: u64 = 32_000;
+
+/// How many times its own length a recording may take to transcribe. Generous: the limit is
+/// there to end a transcriber that hangs, not a slow server's honest work.
+const STT_LIMIT_FACTOR: u64 = 4;
+
+/// The time limit for transcribing `wav_bytes` of sound.
+fn stt_limit(cfg: &Config, wav_bytes: u64) -> Duration {
+    cfg.stt_timeout.max(Duration::from_secs(wav_bytes / WAV_BYTES_PER_SEC * STT_LIMIT_FACTOR))
+}
+
+/// Wait until the worker can read its queue. At a new install it starts before the installer
+/// has created its database role, and perhaps before mm-core has created the tables.
+pub async fn wait_until_ready(pool: &PgPool, pause: Duration) {
+    let mut tries: u64 = 0;
+    // `claim` changes nothing, and it needs every right that reading the queue needs.
+    while let Err(e) = claim(pool).await {
+        // The first time, then about once a minute at the usual pause.
+        if tries.is_multiple_of(12) {
+            tracing::warn!(error = %e, "waiting for the database role and tables of the caption worker");
+        }
+        tries += 1;
+        tokio::time::sleep(pause).await;
+    }
+}
+
+/// Remove what a killed worker left behind. Only at the start, and only in a folder no other
+/// worker uses.
+pub fn clear_work_dir(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(SCRATCH_PREFIX) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+const SCRATCH_PREFIX: &str = "mm-caption-";
 
 /// Claim one pending source row: `SELECT ... FOR UPDATE SKIP LOCKED` in a
 /// transaction, so any number of workers can poll without stepping on each
@@ -90,30 +133,34 @@ pub async fn claim(pool: &PgPool) -> Result<Option<Job>, sqlx::Error> {
     }))
 }
 
+/// Run a program to its end. It gets an empty environment, so ffmpeg, which opens files from
+/// users, cannot read the database address; at the time limit its whole process group is
+/// killed.
 async fn run_cmd(
     bin: &str,
     args: &[&str],
     timeout: Duration,
     what: &str,
 ) -> Result<String, String> {
-    let mut child = tokio::process::Command::new(bin)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("{what}: spawn {bin}: {e}"))?;
-    let out = tokio::time::timeout(timeout, child.wait_with_output())
-        .await
-        .map_err(|_| format!("{what}: timed out after {timeout:?}"))?
-        .map_err(|e| format!("{what}: wait: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "{what}: {bin} exited {}: {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).chars().take(500).collect::<String>()
-        ));
+    let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+    match capture(Path::new(bin), &args, timeout, &CancellationToken::new()).await {
+        Ok(out) => Ok(out.stdout),
+        Err(RunError::Spawn(e)) => Err(format!("{what}: spawn {bin}: {e}")),
+        Err(RunError::Timeout) => Err(format!("{what}: timed out after {timeout:?}")),
+        Err(RunError::Failed { status, stderr_tail, .. }) => {
+            Err(format!("{what}: {bin} exited {status}: {stderr_tail}"))
+        }
+        Err(e @ (RunError::Stopped | RunError::OutputTooLarge)) => Err(format!("{what}: {e:?}")),
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// ffmpeg's arguments to extract the sound. The recording is made by a user, and some formats
+/// can name other addresses to read from: only local files are allowed.
+fn extract_args<'a>(media: &'a str, wav: &'a str) -> [&'a str; 16] {
+    [
+        "-y", "-v", "error", "-protocol_whitelist", "file", "-i", media, "-map", "0:a", "-ac",
+        "1", "-ar", "16000", "-c:a", "pcm_s16le", wav,
+    ]
 }
 
 /// Minimum usable WAV payload: 16 kHz mono s16 = 32 000 bytes/sec; anything
@@ -134,8 +181,8 @@ fn wav_audio_bytes(path: &Path) -> Result<u64, String> {
 /// row `failed` with a truncated error (retryable by operator requeue, and
 /// visible instead of silent).
 pub async fn process(pool: &PgPool, cfg: &Config, job: &Job) -> Result<(), String> {
-    let scratch = std::env::temp_dir().join(format!(
-        "mm-caption-{}-{}",
+    let scratch = cfg.work_dir.join(format!(
+        "{SCRATCH_PREFIX}{}-{}",
         job.recording_id,
         std::process::id()
     ));
@@ -173,11 +220,7 @@ async fn process_inner(
     let wav = scratch.join("audio.wav");
     if let Err(e) = run_cmd(
         &cfg.ffmpeg_bin,
-        &[
-            "-y", "-v", "error", "-i", &job.media_path, "-map", "0:a", "-ac", "1", "-ar",
-            "16000", "-c:a", "pcm_s16le",
-            wav.to_str().ok_or("scratch path not UTF-8")?,
-        ],
+        &extract_args(&job.media_path, wav.to_str().ok_or("scratch path not UTF-8")?),
         cfg.stt_timeout,
         "ffmpeg",
     )
@@ -189,8 +232,8 @@ async fn process_inner(
     // Empty extractions make whisper-cli die cryptically (stage-proven: exit
     // 11 on a 78-byte wav from a video with no audio packets). Fail fast
     // with a message an operator can act on instead of burning STT time.
-    match wav_audio_bytes(&wav) {
-        Ok(n) if n >= MIN_WAV_DATA_BYTES => {}
+    let limit = match wav_audio_bytes(&wav) {
+        Ok(n) if n >= MIN_WAV_DATA_BYTES => stt_limit(cfg, n),
         Ok(n) => {
             let e = format!(
                 "no usable audio: extracted wav holds {n} payload bytes (<0.5s of 16kHz mono); silent video?"
@@ -202,7 +245,7 @@ async fn process_inner(
             let _ = fail(pool, job, &e).await;
             return Err(e);
         }
-    }
+    };
     let stem = scratch.join("out");
     if let Err(e) = run_cmd(
         &cfg.whisper_bin,
@@ -217,7 +260,7 @@ async fn process_inner(
             "--output-file",
             stem.to_str().ok_or("scratch path not UTF-8")?,
         ],
-        cfg.stt_timeout,
+        limit,
         "whisper",
     )
     .await
@@ -319,6 +362,7 @@ mod tests {
             model_path: stub_dir.join("model.bin").to_string_lossy().into_owned(),
             poll_interval: Duration::from_secs(0),
             stt_timeout: Duration::from_secs(30),
+            work_dir: std::env::temp_dir(),
         }
     }
 
@@ -356,6 +400,151 @@ mod tests {
         assert!(wav_audio_bytes(&ample).unwrap() >= MIN_WAV_DATA_BYTES);
         assert!(wav_audio_bytes(&dir.join("missing.wav")).is_err());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_time_limit_grows_with_the_recording() {
+        let cfg = Config { stt_timeout: Duration::from_secs(600), ..test_config(Path::new("/x")) };
+        let hours = |h: u64| h * 3600 * WAV_BYTES_PER_SEC;
+        assert_eq!(stt_limit(&cfg, 30 * WAV_BYTES_PER_SEC), Duration::from_secs(600));
+        assert!(stt_limit(&cfg, hours(1)) > Duration::from_secs(600));
+        assert_eq!(stt_limit(&cfg, hours(3)), 3 * stt_limit(&cfg, hours(1)));
+    }
+
+    /// ffmpeg opens a file a user made: nothing in its environment may be worth stealing.
+    #[tokio::test]
+    async fn a_child_process_does_not_see_the_database_address() {
+        // PATH is the one variable every test process has besides the ones cargo sets.
+        assert!(std::env::vars().any(|(k, _)| k.starts_with("CARGO")), "needs a variable to hide");
+        let out = run_cmd("env", &[], Duration::from_secs(10), "env").await.unwrap();
+        let names: Vec<&str> = out.lines().filter_map(|l| l.split('=').next()).collect();
+        assert!(names.contains(&"PATH"), "{names:?}");
+        assert!(
+            names.iter().all(|n| ["PATH", "LANG", "LC_ALL", "PWD", "SHLVL", "_"].contains(n)),
+            "{names:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_child_that_runs_too_long_is_killed_with_its_own_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("mark");
+        let script = format!("(sleep 2; touch {}) & sleep 30", mark.display());
+        let err = run_cmd("sh", &["-c", &script], Duration::from_millis(300), "whisper").await.unwrap_err();
+        assert!(err.contains("whisper: timed out"), "{err}");
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(!mark.exists(), "a grandchild outlived the time limit");
+    }
+
+    #[test]
+    fn ffmpeg_may_open_local_files_only() {
+        let args = extract_args("/data/recordings/a.webm", "/work/audio.wav");
+        let whitelist = args.iter().position(|a| *a == "-protocol_whitelist").unwrap();
+        assert_eq!(args[whitelist + 1], "file");
+        // An input option: it counts only before the input it is for.
+        assert!(whitelist < args.iter().position(|a| *a == "-i").unwrap());
+    }
+
+    #[test]
+    fn leftovers_of_a_killed_worker_are_removed_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("mm-caption-rec1-7")).unwrap();
+        std::fs::write(dir.path().join("mm-caption-rec1-7/audio.wav"), b"x").unwrap();
+        std::fs::create_dir(dir.path().join("lost+found")).unwrap();
+        clear_work_dir(dir.path());
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["lost+found"]);
+    }
+
+    const ROLE_SQL: &str = include_str!("../../../deploy/sql/mm_caption_worker_role.sql");
+
+    /// A pool whose connections have only the rights of `mm_caption_worker`.
+    async fn as_worker() -> PgPool {
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query("SET ROLE mm_caption_worker").execute(conn).await?;
+                    Ok(())
+                })
+            })
+            .connect(&std::env::var("MM_DATABASE_URL").expect("the test pool read it"))
+            .await
+            .expect("a pool running as mm_caption_worker")
+    }
+
+    /// Jobs that end `ready` and `failed`, with the grants of the role file and nothing more.
+    #[tokio::test]
+    async fn a_whole_job_runs_with_the_rights_of_its_own_role() {
+        let _serial = SERIAL.lock().await;
+        let Some(pool) = mm_db::test_support::require_or_try_pool().await else {
+            eprintln!("MM_DATABASE_URL not set — skipping");
+            return;
+        };
+        mm_db::run_pg_migrations(&pool).await.expect("migrations");
+        // Grants outlive a test run. Start from none, or a line removed from the file would
+        // not be missed.
+        sqlx::raw_sql(ROLE_SQL).execute(&pool).await.expect("creates the role");
+        sqlx::raw_sql("REVOKE ALL ON ALL TABLES IN SCHEMA public FROM mm_caption_worker")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql(ROLE_SQL).execute(&pool).await.expect("grants again");
+        let worker = as_worker().await;
+
+        for denied in [
+            "SELECT host_user_id FROM mm_recordings",
+            "UPDATE mm_recordings SET storage_key = 'x'",
+            "UPDATE mm_recording_captions SET storage_key = 'x'",
+            "DELETE FROM mm_recording_captions",
+            "SELECT 1 FROM mm_settings",
+            "SELECT 1 FROM mm_schema_migrations",
+        ] {
+            let e = sqlx::query(denied).execute(&worker).await.expect_err(denied);
+            assert!(e.to_string().contains("permission denied"), "{denied}: {e}");
+        }
+
+        let (media, vtt) = test_paths("role");
+        let dir = media.parent().unwrap().to_path_buf();
+        stub_bins(&dir);
+        std::fs::write(&media, vec![0u8; 20_000]).unwrap();
+        let ok = format!("cap-role-ok-{}", std::process::id());
+        let gone = format!("cap-role-gone-{}", std::process::id());
+        seed_job(&pool, &ok, &media, &vtt, "pending").await;
+        seed_job(&pool, &gone, &dir.join("no-such.webm"), &vtt, "pending").await;
+        let cfg = test_config(&dir);
+        // Without the grants it would wait for them forever, so the test sets an end.
+        let pause = Duration::from_millis(100);
+        let ready = tokio::time::timeout(Duration::from_secs(5), wait_until_ready(&worker, pause)).await;
+        if ready.is_err() {
+            delete_job(&pool, &ok).await;
+            delete_job(&pool, &gone).await;
+            panic!("the role file does not give the worker the rights to read its queue");
+        }
+        let polls = [run_once(&worker, &cfg).await, run_once(&worker, &cfg).await];
+        let (ok_row, gone_row) = (job_outcome(&pool, &ok).await, job_outcome(&pool, &gone).await);
+        delete_job(&pool, &ok).await;
+        delete_job(&pool, &gone).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(polls, [true, true]);
+        assert_eq!(ok_row, ("ready".to_string(), None));
+        assert_eq!(gone_row.0, "failed");
+    }
+
+    /// The installer creates the role after the worker has started, so the worker must not
+    /// give up: a container that keeps restarting fails the install.
+    #[tokio::test]
+    async fn the_worker_waits_while_it_cannot_log_in() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(200))
+            .connect_lazy("postgres://mm_caption_worker:@127.0.0.1:1/none")
+            .unwrap();
+        let waited = tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_until_ready(&pool, Duration::from_millis(50)),
+        );
+        assert!(waited.await.is_err(), "it neither returns nor panics");
     }
 
     #[test]

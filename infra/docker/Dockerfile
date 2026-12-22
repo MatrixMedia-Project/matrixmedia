@@ -143,6 +143,8 @@ RUN ! ldd /usr/local/bin/whisper-cli 2>/dev/null | grep -q 'not found'
 ADD https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin /models/ggml-small.bin
 RUN chmod 644 /models/ggml-small.bin
 COPY --from=builder /usr/local/bin/mm-caption-worker /usr/local/bin/mm-caption-worker
+# MM_CAPTION_WORK_DIR in the compose file. A new volume mounted here takes over the owner.
+RUN install -d -o matrixmedia -g matrixmedia -m 0700 /work
 USER matrixmedia
 ENTRYPOINT ["mm-caption-worker"]
 

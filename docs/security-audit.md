@@ -54,7 +54,7 @@ Pulled in as a transitive dependency of `prometheus`. Upgrade `prometheus` to a 
 
 #### RUSTSEC-2026-0002 — `lru 0.12.5` unsoundness
 
-`IterMut` violates Stacked Borrows by invalidating internal pointer. Transitive via `aws-sdk-s3 1.119.0` -> `mm-core`. Informational only.
+`IterMut` violates Stacked Borrows by invalidating internal pointer. Transitive via `aws-sdk-s3 1.119.0` -> `mm-core`. Informational only. **Fixed on 2026-12-22** with the update of `aws-sdk-s3` to 1.155.0 (`lru 0.18.5`).
 
 ---
 
@@ -170,7 +170,6 @@ Scanned all `crates/**/*.rs` for hardcoded secrets. All matches for `password|se
 | Risk | Rationale |
 |---|---|
 | `rsa 0.9.10` Marvin Attack (RUSTSEC-2023-0071) | Only `jsonwebtoken 10` brings it, for LiveKit tokens. Those use a shared secret (HS256), so no RSA private key is used. Fixed in `rsa 0.10`; goes away when `livekit-api` uses a `jsonwebtoken` with that version. |
-| `lru 0.12.5` unsoundness (RUSTSEC-2026-0002) | Only `aws-sdk-s3` brings it, and it does not call the affected function `iter_mut`. Fixed in `lru 0.16.3`; goes away with an update of `aws-sdk-s3`. |
 | Duplicate deps | Non-exploitable; will be reduced naturally as upstream deps upgrade. |
 | Internal crate wildcards | False positive; see fix above. |
 

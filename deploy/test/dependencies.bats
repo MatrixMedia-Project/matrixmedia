@@ -32,17 +32,17 @@ setup() { R="$DEPLOY_ROOT/.."; D="$R/infra/docker"; }
   done
 }
 
-@test "the accepted Rust findings are the two documented ones, each with a reason" {
+@test "the accepted Rust finding is the documented one, with a reason" {
   python3 -c "import tomllib" 2>/dev/null || skip "python 3.11 not installed"
   python3 - "$R/deny.toml" <<'PY'
 import sys, tomllib
 a = tomllib.load(open(sys.argv[1], 'rb'))['advisories']
-assert sorted(i['id'] for i in a['ignore']) == ['RUSTSEC-2023-0071', 'RUSTSEC-2026-0002'], a['ignore']
+assert sorted(i['id'] for i in a['ignore']) == ['RUSTSEC-2023-0071'], a['ignore']
 assert all(len(i['reason']) > 40 for i in a['ignore'])
 # Without this, cargo-deny does not look at memory errors in indirect dependencies.
 assert a['unsound'] == 'all'
 PY
-  for id in RUSTSEC-2023-0071 RUSTSEC-2026-0002; do grep -q "$id" "$R/docs/security-audit.md"; done
+  grep -q RUSTSEC-2023-0071 "$R/docs/security-audit.md"
 }
 
 @test "a weekly job checks the Rust, web and Go dependencies" {

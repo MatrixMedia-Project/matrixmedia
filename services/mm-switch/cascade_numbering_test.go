@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/pion/rtp"
+	"github.com/pion/webrtc/v4"
 )
 
 func newTestCascadeSource(id string) *CascadeSource {
@@ -162,6 +163,9 @@ func TestRelayStreamGoesOnAfterARealReconnect(t *testing.T) {
 		return relay.numbers["video"].conn == after
 	}
 	for i, more := 0, 0; more < 20; i++ {
+		if i == 2000 {
+			t.Fatal("the second connection never carried the stream")
+		}
 		s := next()
 		if step := int16(s - last); step < 1 || step > 50 {
 			t.Fatalf("packet %d: number went from %d to %d", i, last, s)
@@ -170,5 +174,40 @@ func TestRelayStreamGoesOnAfterARealReconnect(t *testing.T) {
 		if fromSecond() {
 			more++
 		}
+	}
+}
+
+// The origin closes a relay's old connection when it accepts the new one. Whenever that close
+// arrives, it must not start another reconnect: each one would cause the next.
+func TestTheCloseOfAReplacedConnectionStartsNoReconnect(t *testing.T) {
+	oldPC, newPC := &webrtc.PeerConnection{}, &webrtc.PeerConnection{}
+	offers := make(chan struct{}, 16)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		offers <- struct{}{}
+		http.Error(w, "no", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	s := &CascadeSource{id: "s", originBaseURL: srv.URL, stopCh: make(chan struct{}), reconnectCh: make(chan struct{}, 1), reconnectBase: 10 * time.Millisecond}
+	go s.reconnectLoop()
+	defer close(s.stopCh)
+
+	s.mu.Lock()
+	s.lost, s.pc = oldPC, newPC // the old one ended a moment before it was replaced
+	s.mu.Unlock()
+	s.triggerReconnect()
+	select {
+	case <-offers:
+		t.Fatal("reconnected although the current connection is fine")
+	case <-time.After(500 * time.Millisecond):
+	}
+
+	s.mu.Lock()
+	s.lost = newPC
+	s.mu.Unlock()
+	s.triggerReconnect()
+	select {
+	case <-offers:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no reconnect although the current connection is gone")
 	}
 }

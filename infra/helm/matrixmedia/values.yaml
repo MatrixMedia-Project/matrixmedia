@@ -3,7 +3,9 @@
 replicaCount: 1
 
 image:
-  repository: ghcr.io/matrixmedia/mm-core
+  # The project publishes under matrixmedia-project. An account named just "matrixmedia"
+  # also exists; its owner is not known to the project, so never use an image from there.
+  repository: ghcr.io/matrixmedia-project/matrixmedia-mm-core
   pullPolicy: IfNotPresent
   tag: ""  # Defaults to chart appVersion
 
@@ -30,7 +32,8 @@ config:
   database:
     # "sqlite" or "postgres"
     type: postgres
-    # PostgreSQL connection string (used when type=postgres)
+    # PostgreSQL connection string (used when type=postgres). It holds a password, so the
+    # chart writes it to the Secret, not to the ConfigMap. Replace this example value.
     url: "postgres://mm:password@postgresql:5432/matrixmedia"
     maxConnections: 20
     # SQLite path (used when type=sqlite, NOT recommended for k8s)
@@ -156,26 +159,29 @@ resources:
     memory: 512Mi
 
 # --- Probes ---
+# All on the client port: the admin API needs a login and would answer the kubelet 401.
+# Only readiness asks the database. A database outage takes the pod out of the Service;
+# restarting it would not help.
 livenessProbe:
   httpGet:
-    path: /_mm/admin/v1/health
-    port: admin
+    path: /.well-known/matrix/matrixmedia
+    port: client
   initialDelaySeconds: 10
   periodSeconds: 30
   timeoutSeconds: 5
 
 readinessProbe:
   httpGet:
-    path: /_mm/admin/v1/health
-    port: admin
+    path: /readyz
+    port: client
   initialDelaySeconds: 5
   periodSeconds: 10
   timeoutSeconds: 3
 
 startupProbe:
   httpGet:
-    path: /_mm/admin/v1/health
-    port: admin
+    path: /.well-known/matrix/matrixmedia
+    port: client
   failureThreshold: 30
   periodSeconds: 5
 

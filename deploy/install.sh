@@ -165,8 +165,8 @@ MM_RETENTION_MAX_LIFETIME=${MM_RETENTION_MAX_LIFETIME:-90d}
 EOF
 # Image pins live in versions.env, which compose reads BEFORE .env. Do not restate them
 # here: .env wins, so writing a stale MM_VERSION into it silently overrides the pinned set
-# (which is exactly what happened — .env carried MM_REGISTRY=ghcr.io/matrixmedia, an org
-# that does not exist, and MM_VERSION=0.8.1). Only an operator's EXPLICIT override is
+# (which is exactly what happened — .env carried MM_REGISTRY=ghcr.io/matrixmedia,
+# which is not the project's account, and MM_VERSION=0.8.1). Only an operator's EXPLICIT override is
 # persisted.
 for v in MM_REGISTRY MM_VERSION MM_SWITCH_VERSION MM_FLEET_RUNNER \
          MM_MEDIA_WORKER MM_MEDIA_WORKER_ORPHAN_DELETE MM_SUPPORT_EMAIL MM_BACKUP_KEEP_DAYS; do

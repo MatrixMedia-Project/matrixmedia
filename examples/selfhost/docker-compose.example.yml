@@ -47,7 +47,7 @@ services:
       - ./livekit.yaml:/etc/livekit.yaml:ro
 
   mm-core:
-    image: ${MM_REGISTRY:-ghcr.io/matrixmedia}/matrixmedia-mm-core:${MM_VERSION:-latest}
+    image: ${MM_REGISTRY:-ghcr.io/matrixmedia-project}/matrixmedia-mm-core:${MM_VERSION:-latest}
     restart: unless-stopped
     command: ["serve"]
     environment:
@@ -74,7 +74,7 @@ services:
       - livekit
 
   mm-switch:
-    image: ${MM_REGISTRY:-ghcr.io/matrixmedia}/matrixmedia-mm-switch:${MM_SWITCH_VERSION:-latest}
+    image: ${MM_REGISTRY:-ghcr.io/matrixmedia-project}/matrixmedia-mm-switch:${MM_SWITCH_VERSION:-latest}
     restart: unless-stopped
     environment:
       MM_SWITCH_LISTEN: 0.0.0.0:7890

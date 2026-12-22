@@ -28,8 +28,7 @@ OVERRIDE="$MM_ROOT/local-override.yml"
 # Set MM_LOCAL_WITH_CORE=1 to also boot mm-core + mm-fakestripe (needs the
 # locally-built mm-core image) — the full-stack smoke.
 CORE=(postgres synapse mm-postgres lk-redis livekit mm-switch)
-# mm-fakestripe (argiad/mm-fakestripe) isn't on a public registry; mm-core boots
-# fine without it (Stripe is only called on creator actions, not at startup).
+# mm-fakestripe is left out: mm-core boots fine without it (Stripe is only called on creator actions, not at startup).
 if [ "${MM_LOCAL_WITH_CORE:-0}" = 1 ]; then CORE+=(mm-core); fi
 
 compose() {
@@ -57,9 +56,7 @@ MM_ROOT=$MM_ROOT
 MM_DOMAIN=mm.local
 MM_PUBLIC_IP=127.0.0.1
 ACME_EMAIL=local@mm.local
-MM_REGISTRY=ghcr.io/matrixmedia
-MM_VERSION=0.8.1
-MM_SWITCH_VERSION=0.5.12
+$(grep -E '^MM_(REGISTRY|VERSION|SWITCH_VERSION)=' "$DEPLOY_DIR/versions.env")
 MM_DEMO_MODE=true
 MM_ALLOW_MOCK=true
 MM_STRIPE_API_BASE=http://mm-fakestripe:8787/

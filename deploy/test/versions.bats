@@ -3,7 +3,8 @@ load helper
 # versions.env pins all 16 images so two installs a week apart run the same stack. It was
 # COMPLETELY DEAD: nothing sourced it, nothing passed it to compose. Worse, install.sh
 # wrote MM_REGISTRY / MM_VERSION into .env — which compose reads and which therefore WINS
-# — naming an org that does not exist (ghcr.io/matrixmedia) and a stale version. These
+# — naming an account that is not the project's (ghcr.io/matrixmedia, owner not known) and a
+# stale version. These
 # tests keep the pins wired.
 
 setup() { setup_tmp; source "$DEPLOY_ROOT/lib/common.sh"; }
@@ -32,7 +33,7 @@ teardown() { teardown_tmp; }
 }
 
 @test "install.sh does NOT write image pins into .env (they would override versions.env)" {
-  # The original bug: .env carried MM_REGISTRY=ghcr.io/matrixmedia (a nonexistent org) and
+  # The original bug: .env carried MM_REGISTRY=ghcr.io/matrixmedia (not the project's) and
   # MM_VERSION=0.8.1, and .env wins over versions.env — so the pins were unreachable even
   # once wired.
   ! grep -qE '^MM_REGISTRY=\$\{MM_REGISTRY:-' "$DEPLOY_ROOT/install.sh"
@@ -41,16 +42,16 @@ teardown() { teardown_tmp; }
   grep -q 'cp "$HERE/versions.env" "$MM_ROOT/"' "$DEPLOY_ROOT/install.sh"
 }
 
-@test "versions.env names the registry org that actually exists" {
-  # `ghcr.io/matrixmedia` is not the project's org; images there 404 at pull time and the
-  # whole install dies after the operator has already pointed DNS at the box.
+@test "versions.env names the project's own registry account" {
+  # `ghcr.io/matrixmedia` is an account whose owner the project does not know. Pulls
+  # from it are refused today, so an install fails; an image published there would be run.
   grep -q '^MM_REGISTRY=ghcr.io/matrixmedia-project$' "$DEPLOY_ROOT/versions.env"
   ! grep -qE '^MM_REGISTRY=ghcr.io/matrixmedia$' "$DEPLOY_ROOT/versions.env"
 }
 
 @test "the documented one-liner points at the real repo path" {
-  # The published curl URL named org 'matrixmedia', which does not exist — so the very
-  # first command in the README 404s. The repo is MatrixMedia-Project/matrixmedia.
+  # The published curl URL named the account 'matrixmedia', which is not the
+  # project's — so the very first command in the README fails. The repo is MatrixMedia-Project/matrixmedia.
   grep -q 'raw.githubusercontent.com/MatrixMedia-Project/matrixmedia/main/deploy/install.sh' \
     "$DEPLOY_ROOT/README.md"
   ! grep -q 'raw.githubusercontent.com/matrixmedia/matrixmedia' "$DEPLOY_ROOT/README.md"

@@ -14,7 +14,7 @@ use mm_core::error::{ErrorCode, MMError};
 use mm_core::types::StreamId;
 use mm_db::models::RecordingStatus;
 
-use crate::client::{RecordingResponse, delete_recording_storage};
+use crate::client::RecordingResponse;
 use crate::error::ApiError;
 use crate::middleware::{AdminAuth, AdminRole};
 use crate::recording_links::RecordingLinks;
@@ -432,14 +432,7 @@ async fn admin_delete_recording(
         return Err(MMError::api(ErrorCode::NotFound, "recording not found").into());
     }
 
-    delete_recording_storage(&state, &recording).await;
-
-    state
-        .db
-        .update_recording_status(&recording.id, RecordingStatus::Deleted)
-        .await?;
-    // Out of search too (best-effort).
-    crate::catalogue::on_recording_deleted(&state, &recording.id).await;
+    crate::recording_files::delete_recording(&state, &recording).await?;
 
     Ok(Json(json!({ "ok": true })))
 }
@@ -469,17 +462,8 @@ async fn admin_cleanup_recordings(
     let mut deleted = 0usize;
 
     for recording in rows {
-        delete_recording_storage(&state, &recording).await;
-        match state
-            .db
-            .update_recording_status(&recording.id, RecordingStatus::Deleted)
-            .await
-        {
-            Ok(()) => {
-                deleted += 1;
-                // Out of search too (best-effort).
-                crate::catalogue::on_recording_deleted(&state, &recording.id).await;
-            }
+        match crate::recording_files::mark_deleted(&state, &recording).await {
+            Ok(()) => deleted += 1,
             Err(e) => {
                 tracing::warn!(
                     recording_id = %recording.id,
@@ -487,6 +471,11 @@ async fn admin_cleanup_recordings(
                 );
             }
         }
+    }
+
+    if let Some(switch) = state.origin_switch() {
+        let pool = state.signup_pool.clone();
+        tokio::spawn(async move { crate::recording_files::delete_pending(&pool, &switch).await });
     }
 
     Ok(Json(CleanupResponse {

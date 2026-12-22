@@ -227,6 +227,14 @@ impl FinalisedRecording {
     }
 }
 
+/// The answer to [`SwitchClient::delete_recording`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordingDeletion {
+    Deleted { files: u64 },
+    /// Nothing or not everything was deleted. 409: the files are still being written.
+    Refused { status: u16 },
+}
+
 /// The SHA-256 and size in bytes of a file a node is told to play (`POST /api/sources/file`), so
 /// the node can check what it downloads and cache it by hash. Only a well-formed value exists: 64
 /// lower-case hex characters and a positive size.
@@ -808,6 +816,25 @@ impl SwitchClient {
             size_bytes: v.get("size_bytes").and_then(|n| n.as_i64()),
             duration_ms: v.get("duration_ms").and_then(|n| n.as_i64()),
         })
+    }
+
+    /// Delete every file of a recording. Only [`RecordingDeletion::Deleted`] means they are
+    /// gone: a build without this route answers 404.
+    pub async fn delete_recording(&self, recording_id: &str) -> Result<RecordingDeletion, String> {
+        let req = self.http.delete(format!("{}/api/recordings/{recording_id}", self.base_url));
+        let resp = self
+            .apply_auth(req)
+            .send_timed(crate::http::DEP_SWITCH)
+            .await
+            .map_err(|e| format!("switch delete recording request failed: {e}"))?;
+        if resp.status() != reqwest::StatusCode::OK {
+            return Ok(RecordingDeletion::Refused { status: resp.status().as_u16() });
+        }
+        let v: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("switch delete recording decode failed: {e}"))?;
+        Ok(RecordingDeletion::Deleted { files: v["deleted"].as_u64().unwrap_or(0) })
     }
 
     /// List all sources. An error unless the switch answers 2xx with a `sources` list.

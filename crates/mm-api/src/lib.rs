@@ -29,6 +29,7 @@ pub mod fleet_boot_report;
 pub mod fleet_census;
 pub mod honeypot;
 pub mod internal;
+pub mod recording_files;
 pub mod recording_links;
 pub mod reserved_names;
 pub mod legal;

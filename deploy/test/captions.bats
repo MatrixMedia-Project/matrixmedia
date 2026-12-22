@@ -143,10 +143,10 @@ _rec_loc() {
   firstparty_build_list /src | grep -q 'matrixmedia-mm-caption-worker:.*|.*/infra/docker/Dockerfile|.*|caption-worker'
   wf="$API_ROOT/../.github/workflows/deploy-stage.yml"
   grep -q 'mm-caption-worker' "$wf"
-  # The worker talks to mm-postgres, which listens on mm-db-net only: the
-  # service must join that network or it crash-loops on DNS (stage-proven).
+  # The worker talks to mm-postgres, which listens on mm-db-net and mm-captions-net only: the
+  # service must join one of them or it crash-loops on DNS (stage-proven).
   worker="$(sed -n '/^  mm-caption-worker:/,/^  [a-z-]*:/p' "$API_ROOT/../deploy/docker-compose.tmpl.yml")"
-  grep -q '\- mm-db-net' <<<"$worker"
+  grep -Eq '\- mm-(db|captions)-net' <<<"$worker"
   # Recording bytes live in the recordings volume, not mm-data: without the
   # nested mount the worker sees no media (stage-proven) and the .vtt would
   # land where nginx does not serve it.

@@ -1623,17 +1623,34 @@ pub async fn run_pool_sync(
 ) {
     // The turn counts ticks of THIS interval.
     let ctx = PoolSyncContext { tick: interval, ..ctx };
+    let mut warned = false;
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
             _ = ticker.tick() => {
+                // Once, at the start or when the settings come to say it, not on every tick.
+                let missing = relays_have_no_maker(&ctx.live.load().fleet);
+                if missing && !warned {
+                    tracing::warn!(
+                        "fleet.media_path asks for relays, but fleet.create_backend_fanout is not api: \
+                         no relay will ever be made, and every viewer stays on this server"
+                    );
+                }
+                warned = missing;
                 sync_once(&pool, &db, &ctx).await;
                 mm_core::metrics_global::heartbeat("pool_sync");
             }
         }
     }
+}
+
+/// Do the running settings ask for relays while nothing makes one? The dashboard refuses the
+/// pair, but both values can also come from the environment, or have been saved before it did.
+/// Saved values are never changed for the operator: renting costs money.
+fn relays_have_no_maker(fleet: &mm_core::config::FleetConfig) -> bool {
+    fleet.media_path == MediaPath::RelayAfterThreshold && fleet.create_backend_fanout != "api"
 }
 
 /// The origin URL a fan-out relay dials for cascade subscription: the public
@@ -1675,6 +1692,16 @@ mod tests {
     /// broadcast field. Minting for the raw id (the bug this review found) makes that
     /// compare fail on every production-shaped id — this test fails the moment that
     /// regresses, without needing a live HTTP round trip.
+    #[test]
+    fn relays_without_a_maker_are_noticed() {
+        let mut fleet = mm_core::config::FleetConfig::default();
+        assert!(!relays_have_no_maker(&fleet), "no relays asked for");
+        fleet.media_path = MediaPath::RelayAfterThreshold;
+        assert!(relays_have_no_maker(&fleet), "the default backend makes none");
+        fleet.create_backend_fanout = "api".into();
+        assert!(!relays_have_no_maker(&fleet));
+    }
+
     #[test]
     fn seed_mints_the_token_for_switch_source_id_not_the_raw_broadcast_id() {
         let broadcast_id = "3f2a1c9e-0000-4000-8000-00000000000a";

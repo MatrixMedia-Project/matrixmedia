@@ -1110,7 +1110,15 @@ async fn rent_broadcast(
         return Ok(false);
     };
     if snap.backend_for(role) != Backend::Api {
-        return Ok(false); // Terraform's; rendered to tfvars below
+        // Terraform's; rendered to tfvars below. For a transcoder that is a choice that works.
+        // A relay ordered by the pool waits for a machine that Terraform does not make.
+        if role == Role::Fanout {
+            report.skipped.push((
+                d.mm_node_id.clone(),
+                "fleet.create_backend_fanout is not api, so the runner rents no relay".into(),
+            ));
+        }
+        return Ok(false);
     }
     let node = NodeId::new(&d.mm_node_id);
     // A fan-out node boots the provider's plain image with the mm-switch fan-out flavor; a
@@ -1903,11 +1911,18 @@ async fn render(ctx: &FleetCtx, snap: &FleetSnapshot) -> Result<(), FleetError> 
     Ok(())
 }
 
-/// One info line per tick that did anything; quiet ticks stay quiet.
+/// One info line per tick that did anything, with the first reasons why something was not
+/// done; quiet ticks stay quiet.
 pub fn log_report(r: &FleetReport) {
     if *r == FleetReport::default() {
         return;
     }
+    let why: Vec<String> = r
+        .skipped
+        .iter()
+        .take(3)
+        .map(|(node, why)| format!("{node}: {why}"))
+        .collect();
     tracing::info!(
         drained = r.drained.len(),
         cleaned = r.cleaned.len(),
@@ -1923,6 +1938,7 @@ pub fn log_report(r: &FleetReport) {
         deadline_reaped = r.deadline_reaped.len(),
         orphans = r.orphans.len(),
         skipped = r.skipped.len(),
+        why = %provider_text(&why.join("; ")),
         "fleet tick"
     );
 }

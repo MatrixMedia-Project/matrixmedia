@@ -209,6 +209,7 @@ func (ms *MediaSwitch) ReplaceProgramme(id string, src *WebRTCSource) (old Sourc
 		// The ad-return path: the subscription's keyframe burst starts the picture.
 		v.switchToIfOn(id, src)
 	}
+	ms.attachWaitingViewers(id)
 	if rec != nil {
 		rec.moveTo(src)
 		rec.resumeAfterHold()

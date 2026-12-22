@@ -114,6 +114,7 @@ func (ms *MediaSwitch) AddSource(id string, src Source) {
 	ms.sources[id] = src
 	log.Printf("[switch] source added: %s (%s)", id, src.Type())
 	ms.mu.Unlock()
+	ms.attachWaitingViewers(id)
 	// Consent may have arrived before publish (launch-time opt-in): the
 	// tap could not attach without a source, so try now.
 	ms.attachCaptionIfOptedIn(id)
@@ -133,8 +134,29 @@ func (ms *MediaSwitch) AddSourceIfAbsent(id string, src Source) bool {
 	ms.sources[id] = src
 	log.Printf("[switch] source added: %s (%s)", id, src.Type())
 	ms.mu.Unlock()
+	ms.attachWaitingViewers(id)
 	ms.attachCaptionIfOptedIn(id)
 	return true
+}
+
+// attachWaitingViewers puts the viewers that wait for id (see SwitchViewerOrWait) on the
+// source now registered under it. The lookup and the switch share one read lock, so a
+// source removed meanwhile cannot get a viewer that then never hears of the removal.
+func (ms *MediaSwitch) attachWaitingViewers(id string) {
+	if !isProgrammeSourceID(id) {
+		return // nobody waits for an ad
+	}
+	ms.mu.RLock()
+	defer ms.mu.RUnlock()
+	src, ok := ms.sources[id]
+	if !ok {
+		return
+	}
+	for _, v := range ms.viewers {
+		if v.switchToIfWaiting(id, src) {
+			log.Printf("[switch] waiting viewer %s -> source %s", v.id, id)
+		}
+	}
 }
 
 // RemoveSource removes an input source and disconnects viewers using it.
@@ -306,6 +328,18 @@ func (ms *MediaSwitch) removeViewer(id string, want *Viewer) {
 // SwitchViewer routes a viewer to a different source.
 // This is the core operation: seamless source switching per viewer.
 func (ms *MediaSwitch) SwitchViewer(viewerID, sourceID string) error {
+	return ms.switchViewer(viewerID, sourceID, false)
+}
+
+// SwitchViewerOrWait is SwitchViewer for a viewer that joins: when the programme has no
+// source yet, the viewer waits and is attached as soon as there is one. A stream from OBS
+// is announced when its key is checked, a moment before its source exists. Nothing but a
+// programme is waited for.
+func (ms *MediaSwitch) SwitchViewerOrWait(viewerID, sourceID string) error {
+	return ms.switchViewer(viewerID, sourceID, true)
+}
+
+func (ms *MediaSwitch) switchViewer(viewerID, sourceID string, wait bool) error {
 	ms.mu.RLock()
 	v, ok := ms.viewers[viewerID]
 	if !ok {
@@ -315,6 +349,14 @@ func (ms *MediaSwitch) SwitchViewer(viewerID, sourceID string) error {
 
 	src, ok := ms.sources[sourceID]
 	if !ok {
+		if wait && isProgrammeSourceID(sourceID) {
+			// Still under ms.mu: a source is added under the same lock, so it either was
+			// found above or finds this viewer waiting.
+			v.waitFor(sourceID)
+			ms.mu.RUnlock()
+			log.Printf("[switch] viewer %s waits for source %s", viewerID, sourceID)
+			return nil
+		}
 		ms.mu.RUnlock()
 		return fmt.Errorf("source %s not found", sourceID)
 	}

@@ -25,6 +25,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -192,17 +193,36 @@ const (
 	opusFrameTicks = 48000 / 50
 )
 
-// NewWebMRecorder opens the output file, writes the WebM header (EBML
+// errRecordingExists: this recording has a file already, and it is never overwritten.
+var errRecordingExists = errors.New("recording_exists")
+
+// createRecordingFile creates path, which must not exist yet. An .mp4 next to it counts
+// too: converting the new recording would replace it.
+func createRecordingFile(path string) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, fmt.Errorf("mkdir recordings: %w", err)
+	}
+	if _, err := os.Lstat(strings.TrimSuffix(path, ".webm") + ".mp4"); err == nil {
+		return nil, errRecordingExists
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if errors.Is(err, os.ErrExist) {
+		return nil, errRecordingExists
+	}
+	if err != nil {
+		return nil, fmt.Errorf("create %s: %w", path, err)
+	}
+	return f, nil
+}
+
+// NewWebMRecorder creates the output file (errRecordingExists if there is one), writes the WebM header (EBML
 // + Tracks), starts subscribed in active state, and returns the
 // recorder. The file is held open across pause/resume; only Finalise
 // closes it.
 func NewWebMRecorder(id, path string, src *WebRTCSource) (*WebMRecorder, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return nil, fmt.Errorf("mkdir recordings: %w", err)
-	}
-	f, err := os.Create(path)
+	f, err := createRecordingFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("create %s: %w", path, err)
+		return nil, err
 	}
 	// IMPORTANT: ebml-go emits TrackEntry fields in Go struct-literal
 	// order. ExoPlayer's MatroskaExtractor is order-sensitive — TrackType
@@ -269,6 +289,7 @@ func NewWebMRecorder(id, path string, src *WebRTCSource) (*WebMRecorder, error) 
 	ws, err := webm.NewSimpleBlockWriter(f, tracks)
 	if err != nil {
 		f.Close()
+		os.Remove(path) // ours, and it would block the next attempt
 		return nil, fmt.Errorf("webm writer: %w", err)
 	}
 	if len(ws) != 2 {
@@ -276,6 +297,7 @@ func NewWebMRecorder(id, path string, src *WebRTCSource) (*WebMRecorder, error) 
 			w.Close()
 		}
 		f.Close()
+		os.Remove(path)
 		return nil, fmt.Errorf("webm: expected 2 tracks, got %d", len(ws))
 	}
 	mode := recorderIsolationMode()

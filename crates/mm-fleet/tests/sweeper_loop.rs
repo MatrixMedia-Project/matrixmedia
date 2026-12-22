@@ -712,3 +712,75 @@ async fn a_young_instance_we_know_is_not_reported_as_spared() {
     let report = sweep_orphans(&store, &provider, now, GRACE).await.expect("sweep");
     assert_eq!(report, Default::default());
 }
+
+// ─── a destroy the provider has accepted and not finished ────────────────────
+
+/// It counts as removed once, when it is accepted, and the node is not `gone` before it is.
+#[tokio::test]
+async fn an_overdue_node_still_being_deleted_counts_once_and_stays_destroying() {
+    let Some(pool) = try_pool().await else {
+        return;
+    };
+    let _guard = sweep_lock().lock().await;
+    ensure_migrations(&pool).await;
+    wipe(&pool).await;
+    insert_node(
+        &pool,
+        "late",
+        Ownership::Rented,
+        Duration::minutes(-5),
+        NodeState::Healthy,
+    )
+    .await;
+    let store = DesiredStore::new(pool.clone());
+    let provider = DryRunProvider::default();
+    let kills = || {
+        mm_core::metrics_global::FLEET_REAPER_DEADLINE_KILLS
+            .with_label_values(&["fanout"])
+            .get()
+    };
+    let before = kills();
+    for want in [vec!["late".to_string()], vec![]] {
+        provider.fail_next_destroy(ProviderError::Deleting("prov-late".into()));
+        let report = sweep_deadlines(&store, &provider, BillingIncrement::PerMinute, Utc::now())
+            .await
+            .expect("sweep");
+        assert_eq!(report.reaped, want);
+        assert!(report.failed.is_empty(), "{report:?}");
+        assert_eq!(
+            node_state(&pool, "late").await,
+            NodeState::Destroying.as_str()
+        );
+    }
+    assert_eq!(kills(), before + 1);
+}
+
+#[tokio::test]
+async fn an_orphan_still_being_deleted_counts_as_removed() {
+    let Some(pool) = try_pool().await else {
+        return;
+    };
+    let _guard = sweep_lock().lock().await;
+    ensure_migrations(&pool).await;
+    wipe(&pool).await;
+    let provider = DryRunProvider::default();
+    provider.seed(&["prov-lost"]);
+    provider.fail_next_destroy(ProviderError::Deleting("prov-lost".into()));
+    let count = || {
+        mm_core::metrics_global::FLEET_ORPHANS_DESTROYED
+            .with_label_values(&["dry-run"])
+            .get()
+    };
+    let before = count();
+    let report = sweep_orphans(
+        &DesiredStore::new(pool.clone()),
+        &provider,
+        Utc::now(),
+        GRACE,
+    )
+    .await
+    .expect("sweep");
+    assert_eq!(report.reaped, vec!["prov-lost"]);
+    assert!(report.failed.is_empty(), "{report:?}");
+    assert_eq!(count(), before + 1);
+}

@@ -120,6 +120,7 @@ impl Provider for ObservingProvider {
             Some(ProviderError::Capacity(m)) => Err(ProviderError::Capacity(m.clone())),
             Some(ProviderError::Quota(m)) => Err(ProviderError::Quota(m.clone())),
             Some(ProviderError::Timeout(m)) => Err(ProviderError::Timeout(m.clone())),
+            Some(ProviderError::Deleting(m)) => Err(ProviderError::Deleting(m.clone())),
             None => Ok(()),
         }
     }

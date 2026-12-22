@@ -386,6 +386,7 @@ async fn the_runner_role_can_do_everything_the_runner_does() {
         silent: Default::default(),
         tfvars: Some(mm_fleet::tfvars::TfvarsWriter::new(tf_dir.path())),
         backoff: vec![std::time::Duration::ZERO; 3],
+        rent_window: mm_fleet_runner::fleet_loop::RENT_WINDOW,
     };
     mm_fleet_runner::fleet_loop::fleet_tick(&ctx, chrono::Utc::now(), true)
         .await

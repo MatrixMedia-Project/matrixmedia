@@ -265,6 +265,7 @@ fn ctx_with(
         silent: Default::default(),
         tfvars: None,
         backoff: vec![StdDuration::ZERO; 3],
+        rent_window: mm_fleet_runner::fleet_loop::RENT_WINDOW,
     }
 }
 
@@ -5104,4 +5105,113 @@ async fn a_restarted_runner_waits_the_whole_time_again() {
     assert!(lost.is_empty(), "{lost:?}");
     let (lost, _) = ticks_over(&p.ctx, now, 2).await;
     assert_eq!(lost, [p.node]);
+}
+
+// ---- one slow machine does not hold up the others -------------------------------------------
+
+/// A provider whose destroys only answer once `needed` of them are waiting at the same time.
+struct DestroysTogether {
+    inner: Arc<DryRunProvider>,
+    all_here: tokio::sync::Barrier,
+}
+
+#[async_trait]
+impl Provider for DestroysTogether {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+    async fn create(&self, spec: &InstanceSpec) -> Result<InstanceHandle, ProviderError> {
+        self.inner.create(spec).await
+    }
+    async fn destroy(&self, provider_id: &str) -> Result<(), ProviderError> {
+        tokio::time::timeout(StdDuration::from_secs(5), self.all_here.wait())
+            .await
+            .map_err(|_| ProviderError::Transient("the others never came".into()))?;
+        self.inner.destroy(provider_id).await
+    }
+    async fn list(&self) -> Result<Vec<InstanceHandle>, ProviderError> {
+        self.inner.list().await
+    }
+    async fn find(&self, id: &NodeId) -> Result<Option<InstanceHandle>, ProviderError> {
+        self.inner.find(id).await
+    }
+}
+
+/// Rents relays with these ids, then orders their teardown.
+async fn relays_owed(pool: &PgPool, ctx: &FleetCtx, ids: &[&str]) {
+    for id in ids {
+        broadcast_row(pool, id, "fanout").await;
+    }
+    let t = tick(ctx, db_now(pool).await).await;
+    assert_eq!(t.created.len(), ids.len(), "{t:?}");
+    for id in ids {
+        ctx.store
+            .order_teardown(&TeardownTarget {
+                mm_node_id: NodeId::new(*id),
+                ownership: mm_core::fleet::Ownership::Rented,
+                flavor: mm_core::fleet::NodeFlavor::Fanout,
+                provider_id: None,
+            })
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn owed_teardowns_run_at_the_same_time() {
+    let Some((pool, _g)) = setup().await else {
+        return;
+    };
+    let p = relay_provider(&pool, "relays").await;
+    let dry = Arc::new(DryRunProvider::new());
+    let together = Arc::new(DestroysTogether {
+        inner: dry.clone(),
+        all_here: tokio::sync::Barrier::new(3),
+    });
+    let ctx = ctx_with(&pool, one_zone(&p, together), Arc::new(AlwaysLeader));
+    relays_owed(&pool, &ctx, &["r-1", "r-2", "r-3"]).await;
+    let t = tick(&ctx, db_now(&pool).await).await;
+    assert_eq!(t.destroyed, ["r-1", "r-2", "r-3"], "{t:?}");
+    assert!(dry.live().is_empty());
+}
+
+#[tokio::test]
+async fn a_machine_that_is_still_being_deleted_is_neither_gone_nor_a_failure() {
+    let Some((pool, _g)) = setup().await else {
+        return;
+    };
+    let p = relay_provider(&pool, "relays").await;
+    let dry = Arc::new(DryRunProvider::new());
+    let ctx = ctx_with(&pool, one_zone(&p, dry.clone()), Arc::new(AlwaysLeader));
+    relays_owed(&pool, &ctx, &["r-1", "r-2"]).await;
+    dry.fail_next_destroy(ProviderError::Deleting("server 1".into()));
+    let t = tick(&ctx, db_now(&pool).await).await;
+    assert_eq!((t.deleting.len(), t.destroyed.len()), (1, 1), "{t:?}");
+    assert!(t.destroy_failed.is_empty(), "{t:?}");
+    assert_eq!(node_state(&pool, &t.deleting[0]).await, "destroying");
+
+    let next = tick(&ctx, db_now(&pool).await).await;
+    assert_eq!(next.destroyed, t.deleting, "{next:?}");
+    assert!(dry.live().is_empty());
+}
+
+#[tokio::test]
+async fn a_tick_that_ran_too_long_ends_bills_but_starts_none() {
+    let Some((pool, _g)) = setup().await else {
+        return;
+    };
+    let p = relay_provider(&pool, "relays").await;
+    let dry = Arc::new(DryRunProvider::new());
+    let mut ctx = ctx_with(&pool, one_zone(&p, dry.clone()), Arc::new(AlwaysLeader));
+    relays_owed(&pool, &ctx, &["r-1"]).await;
+    broadcast_row(&pool, "r-2", "fanout").await;
+    ctx.rent_window = StdDuration::ZERO;
+    let t = tick(&ctx, db_now(&pool).await).await;
+    assert_eq!(t.destroyed, ["r-1"], "{t:?}");
+    assert!(t.created.is_empty(), "{t:?}");
+    assert!(t.skipped.iter().any(|(id, why)| id == "r-2" && why.contains("too long")));
+
+    ctx.rent_window = mm_fleet_runner::fleet_loop::RENT_WINDOW;
+    let t = tick(&ctx, db_now(&pool).await).await;
+    assert_eq!(t.created, ["r-2"], "{t:?}");
 }

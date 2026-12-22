@@ -332,6 +332,7 @@ fn redacted(e: ProviderError) -> ProviderError {
         ProviderError::Capacity(m) => ProviderError::Capacity(provider_text(&m)),
         ProviderError::Quota(m) => ProviderError::Quota(provider_text(&m)),
         ProviderError::Timeout(m) => ProviderError::Timeout(provider_text(&m)),
+        ProviderError::Deleting(m) => ProviderError::Deleting(provider_text(&m)),
     }
 }
 
@@ -449,7 +450,12 @@ async fn attempt(
             }
             // `create_within` has already turned an adapter's `Timeout` into a `Transient` with
             // `timed_out` set, so both reach here as one case.
-            Err(ProviderError::Transient(m) | ProviderError::Timeout(m)) => {
+            // `Deleting` is no answer to a create; like any other surprise it is looked into.
+            Err(
+                ProviderError::Transient(m)
+                | ProviderError::Timeout(m)
+                | ProviderError::Deleting(m),
+            ) => {
                 crate::metrics::count_create(&c.provider_id, &c.zone, "transient");
                 // Wait first, so the lookup trails the failed create.
                 tokio::time::sleep(wait_before_lookup(ctx.backoff, retries)).await;

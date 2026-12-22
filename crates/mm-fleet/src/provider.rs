@@ -141,6 +141,12 @@ pub enum ProviderError {
     /// before doing anything else and must not send the create again beside it.
     #[error("provider call timed out: {0}")]
     Timeout(String),
+
+    /// A destroy the provider accepted and has not finished: the machine still exists, so it is
+    /// not gone, but nothing went wrong either. The caller asks again later; it must not wait
+    /// for it, since other machines bill meanwhile. Only a destroy answers this.
+    #[error("the provider is still deleting it: {0}")]
+    Deleting(String),
 }
 
 impl ProviderError {
@@ -149,8 +155,13 @@ impl ProviderError {
     pub fn is_transient(&self) -> bool {
         matches!(
             self,
-            ProviderError::Transient(_) | ProviderError::Timeout(_)
+            ProviderError::Transient(_) | ProviderError::Timeout(_) | ProviderError::Deleting(_)
         )
+    }
+
+    /// A destroy was accepted and is not finished.
+    pub fn is_deleting(&self) -> bool {
+        matches!(self, ProviderError::Deleting(_))
     }
 
     /// The call may have taken effect although no answer came.

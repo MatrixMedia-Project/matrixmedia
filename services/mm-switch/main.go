@@ -1230,10 +1230,21 @@ func newInterceptorRegistry(m *webrtc.MediaEngine) (*interceptor.Registry, error
 	}
 	i.Add(intervalPliFactory)
 
-	// Before the defaults, which include pion's NACK responder: see resend_limit.go.
+	// Before pion's NACK responder: see resend_limit.go.
 	i.Add(resendLimitFactory{share: resendShare})
 
-	if err := webrtc.RegisterDefaultInterceptors(m, i); err != nil {
+	// What webrtc.RegisterDefaultInterceptors does, in its order, without its statistics:
+	// those cost time for every packet to every viewer, and nothing here reads them.
+	if err := webrtc.ConfigureNack(m, i); err != nil {
+		return nil, err
+	}
+	if err := webrtc.ConfigureRTCPReports(i); err != nil {
+		return nil, err
+	}
+	if err := webrtc.ConfigureSimulcastExtensionHeaders(m); err != nil {
+		return nil, err
+	}
+	if err := webrtc.ConfigureTWCCSender(m, i); err != nil {
 		return nil, err
 	}
 	return i, nil

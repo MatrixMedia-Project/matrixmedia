@@ -67,7 +67,7 @@ use mm_fleet::desired::{DesiredStore, TeardownTarget};
 use mm_fleet::lease_db;
 use mm_fleet::metrics::{RELAY_START_FAILURES, RELAYS_LOST, RELAYS_SILENT};
 use mm_fleet::nodes_db::{self, ApiNode, BootingRelay, PendingDesired, ServingRelay};
-use mm_fleet::placement::{self, CREATES_PER_TICK, Limits, PlacementRequest, PlacementStrategy};
+use mm_fleet::placement::{self, BroadcastTranscoding, CREATES_PER_TICK, Limits, PlacementRequest, PlacementStrategy};
 use mm_fleet::placement_db;
 use mm_fleet::provider::BootProbe;
 use mm_fleet::providers_db as pdb;
@@ -116,6 +116,7 @@ pub struct FleetCtx {
     pub store: DesiredStore,
     pub adapters: Arc<dyn AdapterSource>,
     pub strategy: Arc<dyn PlacementStrategy>,
+    pub broadcast_transcoding: BroadcastTranscoding,
     pub leader: Arc<dyn LeaderCheck>,
     /// How rented relays are asked whether they answer.
     pub relays: Arc<dyn RelayProbe>,
@@ -1170,7 +1171,13 @@ async fn rent_broadcast(
         max_gpu_nodes: snap.max_gpu_nodes,
         gpu_nodes_live: live,
     };
-    let placed = placement::place(ctx.strategy.as_ref(), &facts, &preq, &limits);
+    let placed = placement::place_when(
+        ctx.strategy.as_ref(),
+        &facts,
+        &preq,
+        &limits,
+        ctx.broadcast_transcoding,
+    );
     if placed.candidates.is_empty() {
         let why = placed
             .excluded

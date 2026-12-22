@@ -18,7 +18,7 @@ use mm_db::test_support::require_or_try_pool as try_pool;
 use mm_fleet::adapters::{AdapterSource, ImageFor, SealedAdapters, StaticAdapters};
 use mm_fleet::desired::{DESIRED_WRITE_LOCK, DesiredStore, TeardownTarget};
 use mm_fleet::nodes_db;
-use mm_fleet::placement::PriorityOrder;
+use mm_fleet::placement::{BroadcastTranscoding, PriorityOrder};
 use mm_fleet::provider::{
     API_FLEET_TAG, BootProbe, DryRunProvider, InstanceHandle, InstanceSpec, Intent, Provider,
     ProviderError,
@@ -258,6 +258,8 @@ fn ctx_with(
         store: DesiredStore::new(pool.clone()),
         adapters: Arc::new(src),
         strategy: Arc::new(PriorityOrder),
+        // The rental path of a transcoder is tested as it will work once there is one.
+        broadcast_transcoding: BroadcastTranscoding::Built,
         leader,
         relays: Arc::new(FakeRelays::default()),
         silent: Default::default(),
@@ -4491,6 +4493,33 @@ async fn a_lead_lost_after_a_failed_read_stops_the_backstops_too() {
         }
     }
     restore_grants(&pool, runner).await;
+}
+
+/// The product as it is: a rented transcoder would do no work, so none is rented, whatever the
+/// provider and the desired row say. An operator's test boot still runs.
+#[tokio::test]
+async fn no_transcoder_is_rented_for_a_broadcast_while_there_is_no_work_for_it() {
+    let Some((pool, _g)) = setup().await else {
+        return;
+    };
+    let p = verified_provider(&pool, Some("transcoder:1")).await;
+    setting(&pool, "fleet.mode", "\"on\"").await;
+    broadcast_row(&pool, "bc-b1-transcode-0", "transcode").await;
+    let dry = Arc::new(DryRunProvider::new());
+    let mut ctx = ctx_with(&pool, one_zone(&p, dry.clone()), Arc::new(AlwaysLeader));
+    ctx.broadcast_transcoding = Default::default();
+    let t = tick(&ctx, db_now(&pool).await).await;
+    assert!(t.created.is_empty(), "{t:?}");
+    assert!(
+        t.skipped[0].1.contains("no_transcode_software"),
+        "and it is said why: {t:?}"
+    );
+    assert!(dry.live().is_empty());
+
+    let (rid, _) = queue_test_boot(&pool, &p).await;
+    tick(&ctx, db_now(&pool).await).await;
+    assert_eq!(request(&pool, &rid).await.state, "running");
+    assert_eq!(dry.live().len(), 1, "the test boot has its machine");
 }
 
 // ---- relays that never answer ------------------------------------------------------------

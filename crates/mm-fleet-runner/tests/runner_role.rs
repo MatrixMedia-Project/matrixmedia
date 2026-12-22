@@ -380,6 +380,7 @@ async fn the_runner_role_can_do_everything_the_runner_does() {
         store: mm_fleet::desired::DesiredStore::new(runner.clone()),
         adapters: std::sync::Arc::new(src),
         strategy: std::sync::Arc::new(mm_fleet::placement::PriorityOrder),
+        broadcast_transcoding: mm_fleet::placement::BroadcastTranscoding::Built,
         leader: std::sync::Arc::new(mm_fleet_runner::leader::AlwaysLeader),
         relays: std::sync::Arc::new(mm_fleet_runner::relay_probe::HttpRelayProbe::new()),
         silent: Default::default(),

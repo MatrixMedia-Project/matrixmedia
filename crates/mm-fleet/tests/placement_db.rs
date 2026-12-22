@@ -184,7 +184,12 @@ async fn facts_carry_order_zones_status_cooldowns_and_live_counts() {
         max_gpu_nodes: 10,
         gpu_nodes_live: live,
     };
-    let placed = placement::eligible(&facts, &req, &limits);
+    let placed = placement::eligible_when(
+        &facts,
+        &req,
+        &limits,
+        placement::BroadcastTranscoding::Built,
+    );
     assert!(
         !placed
             .excluded
@@ -559,7 +564,8 @@ async fn transcode_supply_needs_an_eligible_provider_with_software() {
         return;
     };
     let config = mm_core::config_handle::ConfigHandle::new(mm_core::config::Config::default());
-    let supply = mm_fleet::placement_db::PgTranscodeSupply::new(pool.clone(), config);
+    let supply = mm_fleet::placement_db::PgTranscodeSupply::new(pool.clone(), config)
+        .with_broadcast_transcoding(placement::BroadcastTranscoding::Built);
     use mm_fleet::runner::TranscodeSupply;
     assert!(!supply.ready("eu").await.unwrap(), "no provider at all");
     let mut no_software = input("first", "scaleway", &[("z-a", "GPU-S")]);
@@ -578,6 +584,23 @@ async fn transcode_supply_needs_an_eligible_provider_with_software() {
     assert!(!supply.ready("us").await.unwrap(), "no zone in that region");
 }
 
+/// The same provider, in the product as it is: the planner is told there is no supply, so it
+/// orders no transcoder.
+#[tokio::test]
+async fn there_is_no_transcode_supply_while_a_transcoder_would_do_no_work() {
+    let Some((pool, _g)) = setup().await else {
+        return;
+    };
+    let config = mm_core::config_handle::ConfigHandle::new(mm_core::config::Config::default());
+    let supply = mm_fleet::placement_db::PgTranscodeSupply::new(pool.clone(), config);
+    use mm_fleet::runner::TranscodeSupply;
+    let a = pdb::insert(&pool, &input("first", "scaleway", &[("z-a", "GPU-S")]))
+        .await
+        .unwrap();
+    verified(&pool, &a).await;
+    assert!(!supply.ready("eu").await.unwrap());
+}
+
 /// Spec §6.4: the supply is open only while a NEW transcoder could actually be rented, so the
 /// caps count. `Config::default()` allows one GPU node across the fleet and the provider allows
 /// two, so a single live node closes the fleet-wide cap while the provider still has room.
@@ -587,7 +610,8 @@ async fn transcode_supply_closes_while_the_gpu_caps_are_full() {
         return;
     };
     let config = mm_core::config_handle::ConfigHandle::new(mm_core::config::Config::default());
-    let supply = mm_fleet::placement_db::PgTranscodeSupply::new(pool.clone(), config);
+    let supply = mm_fleet::placement_db::PgTranscodeSupply::new(pool.clone(), config)
+        .with_broadcast_transcoding(placement::BroadcastTranscoding::Built);
     use mm_fleet::runner::TranscodeSupply;
     let a = pdb::insert(&pool, &input("first", "scaleway", &[("z-a", "GPU-S")]))
         .await

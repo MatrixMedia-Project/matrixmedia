@@ -35,21 +35,20 @@ pub struct Config {
     /// Public endpoint this service is reachable at. `MM_DNS_PUBLIC_ENDPOINT`,
     /// default `https://dns.matrixmedia.app`.
     pub public_endpoint: String,
-    /// Path to a file containing the expected `X-MM-Claim-Secret` header
-    /// value for `POST /v1/claim` (see `api::check_claim_secret`).
-    /// `MM_DNS_CLAIM_SECRET_FILE`, no default.
+    /// Path to a file holding the secret a caller of `POST /v1/claim` must present in the
+    /// `X-MM-Claim-Secret` header. `MM_DNS_CLAIM_SECRET_FILE`, no default.
     ///
-    /// **When unset, `POST /v1/claim` is open** (still rate-limited, but
-    /// requires no header at all) -- this is the dev/test default, e.g.
-    /// `tests/healthz.rs` spawning the bare binary with no env configured.
-    /// Production deploy artifacts for `matrixmedia.app` -- the commercial
-    /// surface -- **must always set this** so the claim API stays
-    /// non-public ahead of a deliberate launch; Task 8's runbook is
-    /// responsible for provisioning the secret file there. Modeled as
-    /// `Option<String>` (validated lazily, same as `cf_zone_id`/
-    /// `cf_token_file` above) rather than eagerly, so `Config::from_env()`
-    /// stays constructible in envs that never set it.
+    /// When unset, the call is closed (`403 claims_disabled`) unless `open_claims` is set. When
+    /// set, the file must be readable and hold at least 32 characters, or the process does not
+    /// start. See `claim_access` for the whole table.
     pub claim_secret_file: Option<String>,
+    /// Opens `POST /v1/claim` to everybody, for local tests. Ignored when a secret is
+    /// configured. `MM_DNS_OPEN_CLAIMS`, on only when it is `true`.
+    pub open_claims: bool,
+    /// The most names given out per day, as set (`claim_access` parses it): for the whole
+    /// service when a secret is used (default 50), for each address when the call is open
+    /// (default 3). `MM_DNS_CLAIMS_PER_DAY`.
+    pub claims_per_day: Option<String>,
     /// Address the internal-only Prometheus `/metrics` endpoint binds to,
     /// separate from `bind` (the public claim/release/ACME API). Serving
     /// metrics on a second, loopback-default listener rather than mounting
@@ -71,7 +70,9 @@ impl Config {
             cf_zone_id: std::env::var("MM_DNS_CF_ZONE_ID").ok(),
             cf_token_file: std::env::var("MM_DNS_CF_TOKEN_FILE").ok(),
             public_endpoint: env_or("MM_DNS_PUBLIC_ENDPOINT", "https://dns.matrixmedia.app"),
-            claim_secret_file: std::env::var("MM_DNS_CLAIM_SECRET_FILE").ok(),
+            claim_secret_file: env_if_set("MM_DNS_CLAIM_SECRET_FILE"),
+            open_claims: std::env::var("MM_DNS_OPEN_CLAIMS").is_ok_and(|v| v.trim() == "true"),
+            claims_per_day: env_if_set("MM_DNS_CLAIMS_PER_DAY"),
             metrics_bind: env_or("MM_DNS_METRICS_BIND", "127.0.0.1:9790"),
         }
     }
@@ -79,6 +80,12 @@ impl Config {
 
 fn env_or(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_string())
+}
+
+/// `Some` whenever the variable is set, also when its value is not valid text: a setting that
+/// guards something must not read as absent because it is broken.
+fn env_if_set(name: &str) -> Option<String> {
+    std::env::var_os(name).map(|v| v.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]

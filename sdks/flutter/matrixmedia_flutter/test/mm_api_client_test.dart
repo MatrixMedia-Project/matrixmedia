@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -16,6 +18,90 @@ void main() {
     return MMApiClient(baseUrl: 'https://mm.example', httpClient: client)
       ..setToken('mm-token', 'refresh-token');
   }
+
+  group('time limit', () {
+    final networkError = isA<MMException>()
+        .having((e) => e.code, 'code', 'MM_NETWORK')
+        .having((e) => e.httpStatus, 'status', null);
+
+    // One call per HTTP method that _request() knows.
+    final calls = <String, Future<void> Function(MMApiClient)>{
+      'GET': (api) => api.getStream('s1'),
+      'POST': (api) => api.subscribe('t1'),
+      'PUT': (api) => api.setStreamCaptions('s1', 'on'),
+      'PATCH': (api) =>
+          api.updateStreamInfo('s1', const MMStreamInfoChanges(title: 'New')),
+      'DELETE': (api) => api.deleteAd('a1'),
+    };
+    for (final MapEntry(key: method, value: call) in calls.entries) {
+      testWidgets('$method ends after 15 seconds without an answer', (
+        tester,
+      ) async {
+        final methods = <String>[];
+        final api = MMApiClient(
+          baseUrl: 'https://mm.example',
+          httpClient: MockClient((request) {
+            methods.add(request.method);
+            return Completer<http.Response>().future;
+          }),
+        );
+        Object? error;
+        call(api).then<void>((_) {}, onError: (Object e) => error = e).ignore();
+        await tester.pump(const Duration(milliseconds: 14900));
+        expect(error, isNull);
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(error, networkError);
+        // Not sent again: the server may have done it already.
+        await tester.pump(const Duration(minutes: 1));
+        expect(methods, [method]);
+      });
+    }
+
+    testWidgets('an answer after 14 seconds still counts', (tester) async {
+      final api = MMApiClient(
+        baseUrl: 'https://mm.example',
+        httpClient: MockClient((_) async {
+          await Future<void>.delayed(const Duration(seconds: 14));
+          return http.Response('{"done":true}', 200);
+        }),
+      );
+      Map<String, dynamic>? answer;
+      api.subscribe('t1').then((v) => answer = v).ignore();
+      await tester.pump(const Duration(seconds: 14));
+      await tester.pump();
+      expect(answer, {'done': true});
+    });
+
+    testWidgets('a refresh that hangs gives the original error', (
+      tester,
+    ) async {
+      final api = MMApiClient(
+        baseUrl: 'https://mm.example',
+        httpClient: MockClient((request) async {
+          if (request.url.path.endsWith('/auth/refresh')) {
+            return Completer<http.Response>().future;
+          }
+          return http.Response(
+            '{"error":"MM_TOKEN_EXPIRED","message":"expired"}',
+            401,
+          );
+        }),
+      )..setToken('mm-token', 'refresh-token');
+      Object? error;
+      api
+          .subscribe('t1')
+          .then<void>((_) {}, onError: (Object e) => error = e)
+          .ignore();
+      await tester.pump(const Duration(milliseconds: 14900));
+      expect(error, isNull);
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(
+        error,
+        isA<MMException>().having((e) => e.code, 'code', 'MM_TOKEN_EXPIRED'),
+      );
+      expect(api.isAuthenticated, isTrue);
+    });
+  });
 
   group('fleet viewer count', () {
     test(

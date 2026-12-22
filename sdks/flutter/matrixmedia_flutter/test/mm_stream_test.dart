@@ -90,6 +90,9 @@ void main() {
         // The caller is told, and does not wait for ever.
         await tester.pump(const Duration(seconds: 5));
         expect(error, isA<TimeoutException>());
+        // The request itself ends later, unnoticed.
+        await tester.pump(const Duration(seconds: 10));
+        expect(error, isA<TimeoutException>());
       });
 
       test('passes the server\'s error on, with the media off', () async {
@@ -151,17 +154,21 @@ void main() {
 
     testWidgets('is not asked for again while a request runs', (tester) async {
       final log = <String>[];
-      final slow = Completer<http.Response>();
-      final stream = _stream(log, () => slow.future, isHost: false);
+      final stream = _stream(
+        log,
+        () => Completer<http.Response>().future,
+        isHost: false,
+      );
       await stream.connectViaSwitch('https://switch.example', 'stream-s1');
-      await tester.pump(const Duration(seconds: 15));
       await tester.pump(const Duration(seconds: 15));
       expect(log, [path]);
 
-      slow.complete(_ok());
+      // The first request has reached its time limit: the count goes on.
       await tester.pump(const Duration(seconds: 15));
       expect(log, [path, path]);
       stream.dispose();
+      await tester.pump(const Duration(seconds: 15));
+      expect(log, [path, path]);
     });
   });
 }

@@ -459,7 +459,7 @@ mod tests {
     const ROLE_SQL: &str = include_str!("../../../deploy/sql/mm_caption_worker_role.sql");
 
     /// A pool whose connections have only the rights of `mm_caption_worker`.
-    async fn as_worker() -> PgPool {
+    async fn as_worker(owner: &PgPool) -> PgPool {
         sqlx::postgres::PgPoolOptions::new()
             .max_connections(2)
             .after_connect(|conn, _| {
@@ -468,7 +468,7 @@ mod tests {
                     Ok(())
                 })
             })
-            .connect(&std::env::var("MM_DATABASE_URL").expect("the test pool read it"))
+            .connect_with(owner.connect_options().as_ref().clone())
             .await
             .expect("a pool running as mm_caption_worker")
     }
@@ -490,7 +490,7 @@ mod tests {
             .await
             .unwrap();
         sqlx::raw_sql(ROLE_SQL).execute(&pool).await.expect("grants again");
-        let worker = as_worker().await;
+        let worker = as_worker(&pool).await;
 
         for denied in [
             "SELECT host_user_id FROM mm_recordings",

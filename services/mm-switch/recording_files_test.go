@@ -15,12 +15,14 @@ import (
 
 const recSecret = "recordings-secret"
 
-// useRecordingsDir points everything that writes recordings at a temp dir.
+// useRecordingsDir points everything that writes recordings at a temp dir, with nothing in
+// use there.
 func useRecordingsDir(t *testing.T) string {
 	t.Helper()
-	dir, oldRec, oldLive := t.TempDir(), recordingsDir, liveFinalsDir
+	dir, oldRec, oldLive, oldUse := t.TempDir(), recordingsDir, liveFinalsDir, recordingsInUse
 	recordingsDir, liveFinalsDir = dir, dir
-	t.Cleanup(func() { recordingsDir, liveFinalsDir = oldRec, oldLive })
+	recordingsInUse = &recordingUse{holds: map[string]int{}, deleting: map[string]bool{}}
+	t.Cleanup(func() { recordingsDir, liveFinalsDir, recordingsInUse = oldRec, oldLive, oldUse })
 	return dir
 }
 
@@ -346,5 +348,73 @@ func TestCaptionsFollowTheRecordingID(t *testing.T) {
 		if len(windows) != 1 || windows[0].Start != want.start || windows[0].End != want.end {
 			t.Errorf("%s has windows %+v, want one from %v to %v", id, windows, want.start, want.end)
 		}
+	}
+}
+
+func setCodec(src *WebRTCSource, mime string) { src.videoMime.Store(&mime) }
+
+func TestRecordStartRefusesAnythingButVP8(t *testing.T) {
+	for mime, want := range map[string]int{
+		"video/H264": 422, "video/VP9": 422, "video/AV1": 422,
+		"video/VP8": 200,
+		"":          200, // no video yet, or audio only
+	} {
+		dir := useRecordingsDir(t)
+		setSwitch(NewMediaSwitch())
+		src := newTestWebRTCSource("stream-1")
+		if mime != "" {
+			setCodec(src, mime)
+		}
+		mediaSwitch.AddSource("stream-1", src)
+		code, body := startRecording(t, "X_rec1")
+		if code != want {
+			t.Errorf("%q answered %d %v, want %d", mime, code, body, want)
+		}
+		if want == 422 {
+			if body["error"] != "unsupported_codec" {
+				t.Errorf("%q: body %v, want unsupported_codec", mime, body)
+			}
+			if left := filesIn(t, dir); len(left) != 0 {
+				t.Errorf("%q: a refused start left %v", mime, left)
+			}
+			if code, _ := call(t, roleServer, "DELETE", "/api/recordings/X_rec1", ""); code != 200 {
+				t.Errorf("%q: a refused start still holds the id (delete answered %d)", mime, code)
+			}
+		}
+	}
+}
+
+// The codec is unknown until the first video track arrives, and a re-publish may bring
+// another one. The recorder then fails instead of writing H.264 into a VP8 track. Packets
+// go through the real fan-out, which holds the source's lock: a recorder that asks for the
+// codec under it, or unsubscribes from it, would hang here.
+func TestRecorderFailsWhenTheVideoIsNotVP8(t *testing.T) {
+	for _, mode := range []string{recorderModeAsync, recorderModeInline} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv(recorderIsolationEnv, mode)
+			var win seqWindow
+
+			late := newTestWebRTCSource("late")
+			rec := newTestRecorder(t, late, "late-"+mode)
+			late.ingest(&win, "audio", makeOpusPkt(1, 0))
+			if st := rec.State(); st != RecordingActive {
+				t.Fatalf("state %q before any video, want recording", st)
+			}
+			setCodec(late, "video/H264")
+			late.ingest(&seqWindow{}, "video", makeVP8Pkt(true, 1, 0))
+			waitForState(t, rec, RecordingFailed)
+
+			first, second := newTestWebRTCSource("first"), newTestWebRTCSource("second")
+			setCodec(first, "video/VP8")
+			setCodec(second, "video/H264")
+			moved := newTestRecorder(t, first, "moved-"+mode)
+			first.ingest(&seqWindow{}, "video", makeVP8Pkt(true, 1, 0))
+			if st := moved.State(); st != RecordingActive {
+				t.Fatalf("state %q with VP8, want recording", st)
+			}
+			moved.moveTo(second)
+			second.ingest(&seqWindow{}, "video", makeVP8Pkt(true, 1, 0))
+			waitForState(t, moved, RecordingFailed)
+		})
 	}
 }

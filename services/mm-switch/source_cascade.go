@@ -217,7 +217,7 @@ func (s *CascadeSource) connect() error {
 		_ = pc.Close()
 		return fmt.Errorf("cascade source: set local description: %w", err)
 	}
-	<-gatherComplete
+	waitForCandidates(gatherComplete)
 
 	answer, err := s.postOffer(pc.LocalDescription())
 	if err != nil {
@@ -435,7 +435,7 @@ func (s *CascadeSource) ingest(win *seqWindow, conn uint64, kind string, pkt *rt
 	if !ok {
 		return false
 	}
-	if kind == "video" && IsVP8Keyframe(pkt.Payload) {
+	if kind == "video" && isKeyframe(s, pkt.Payload) {
 		s.keyframes.Add(1)
 	}
 	s.fanout(kind, pkt)

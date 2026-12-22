@@ -1,10 +1,14 @@
 package main
 
 import (
+	"encoding/json"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pion/webrtc/v4"
 )
@@ -73,5 +77,61 @@ func TestPeerConnectionsInTestsGatherLoopbackCandidatesOnly(t *testing.T) {
 	}
 	if candidates == 0 {
 		t.Fatal("no candidates gathered: loopback candidates must be included, or the two ends cannot connect")
+	}
+}
+
+func TestAnEmptySTUNSettingSwitchesItOff(t *testing.T) {
+	t.Setenv("MM_SWITCH_STUN", "")
+	if got := stunServerFromEnv(); got != "" {
+		t.Errorf("empty: %q, want none", got)
+	}
+	t.Setenv("MM_SWITCH_STUN", "stun:stun.example.org:3478")
+	if got := stunServerFromEnv(); got != "stun:stun.example.org:3478" {
+		t.Errorf("set: %q", got)
+	}
+	os.Unsetenv("MM_SWITCH_STUN") // t.Setenv puts the old value back
+	if got := stunServerFromEnv(); got == "" {
+		t.Error("not set: none, want the default")
+	}
+}
+
+// A STUN server that never answers must not hold up the answer to a publisher or a viewer.
+func TestOffersAreAnsweredWithoutWaitingForEveryAddress(t *testing.T) {
+	silent, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	oldConfig, oldLimit := apiConfig, gatherLimit
+	apiConfig = webrtc.Configuration{ICEServers: []webrtc.ICEServer{{URLs: []string{"stun:" + silent.LocalAddr().String()}}}}
+	gatherLimit = 200 * time.Millisecond
+	defer func() { apiConfig, gatherLimit = oldConfig, oldLimit }()
+
+	setupWHIP(t, okResolver())
+	offer, _ := json.Marshal(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: validOfferSDP(t)})
+	post := func(h http.HandlerFunc, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		h(rec, httptest.NewRequest("POST", "/", strings.NewReader(body)))
+		return rec
+	}
+	for name, ask := range map[string]func() *httptest.ResponseRecorder{
+		"publish": func() *httptest.ResponseRecorder {
+			return post(handlePublishOffer, `{"id":"stream-p","offer":`+string(offer)+`}`)
+		},
+		"viewer": func() *httptest.ResponseRecorder {
+			return post(handleViewerOffer, `{"id":"v","offer":`+string(offer)+`}`)
+		},
+		"WHIP": func() *httptest.ResponseRecorder {
+			return whipPost(t, whipMux(), "/whip", "secret-key", validOfferSDP(t))
+		},
+	} {
+		started := time.Now()
+		rec := ask()
+		if took := time.Since(started); took > 2*time.Second {
+			t.Errorf("%s: answered after %s", name, took)
+		}
+		if rec.Code/100 != 2 || !strings.Contains(rec.Body.String(), "typ host") {
+			t.Errorf("%s: %d without this server's address: %s", name, rec.Code, rec.Body)
+		}
 	}
 }

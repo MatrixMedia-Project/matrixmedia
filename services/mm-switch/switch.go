@@ -221,7 +221,6 @@ func (ms *MediaSwitch) removeSource(id string, want Source, leave func(v *Viewer
 		ms.mu.Unlock()
 		return
 	}
-	src.Stop()
 	delete(ms.sources, id)
 
 	programme := isProgrammeSourceID(id)
@@ -236,15 +235,18 @@ func (ms *MediaSwitch) removeSource(id string, want Source, leave func(v *Viewer
 		}
 	}
 	ms.mu.Unlock()
-	// A departing publisher takes its captions tap with it; finals already
-	// persisted stay on disk for finalise.
-	ms.StopCaptionTap(id)
-	log.Printf("[switch] source removed: %s", id)
 
-	// Outside ms.mu: telling the viewer waits for the message to go out and Close can block.
+	// All outside ms.mu, which every viewer and every request needs: telling the viewer
+	// waits for the message to go out, and closing a viewer or a source can block.
 	for _, v := range ended {
 		go leave(v, id)
 	}
+	// A departing publisher takes its captions tap with it; finals already
+	// persisted stay on disk for finalise. By id, so before the stop, which can take a
+	// while: the id may have a new source by then.
+	ms.StopCaptionTap(id)
+	src.Stop()
+	log.Printf("[switch] source removed: %s", id)
 }
 
 // endViewer finishes what removeSource started for a viewer of an ended programme: tell

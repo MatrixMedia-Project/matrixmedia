@@ -1817,7 +1817,8 @@ impl Database for PgDatabase {
                 (content_type, content_id, creator_user_id, min_tier_level, preview_seconds)
              VALUES ($1, $2, $3, $4, $5)
              ON CONFLICT (content_type, content_id) DO UPDATE
-                SET min_tier_level = EXCLUDED.min_tier_level,
+                SET creator_user_id = EXCLUDED.creator_user_id,
+                    min_tier_level = EXCLUDED.min_tier_level,
                     preview_seconds = EXCLUDED.preview_seconds
              RETURNING id, content_type, content_id, creator_user_id, min_tier_level,
                        preview_seconds, created_at",

@@ -245,14 +245,14 @@ class MMClient extends ChangeNotifier {
     return stream;
   }
 
-  /// Leave or end the active stream.
+  /// Leave or end the active stream. Afterwards there is none, even when the
+  /// server did not confirm it and this throws; see [MMStream.end].
   Future<void> disconnect() async {
-    if (_activeStream != null) {
-      if (_activeStream!.isHost) {
-        await _activeStream!.end();
-      } else {
-        await _activeStream!.leave();
-      }
+    final stream = _activeStream;
+    if (stream == null) return;
+    try {
+      await (stream.isHost ? stream.end() : stream.leave());
+    } finally {
       _activeStream = null;
       notifyListeners();
     }

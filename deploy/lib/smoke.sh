@@ -139,6 +139,12 @@ self_smoke() {
   # a token, so a 200 here means the route is open.
   probe_gated "https://matrix.$domain/_synapse/admin/v1/server_version" || fail=1
 
+  # Recordings are sent only with a link from mm-core. This file does not exist, on purpose:
+  # with the check in place the answer is 403, without it 404. So not probe_gated, which
+  # accepts both.
+  probe_http "https://matrix.$domain/_mm/recordings/mm-smoke-check.webm" 403 \
+    || { warn "smoke: recordings are not checked before they are sent; re-run install.sh to refresh ${MM_ROOT:-/opt/mm}/config/nginx.conf, then restart mm-web"; fail=1; }
+
   # Advisory: never fails the install, but it is the only probe that answers "can the rest
   # of Matrix actually reach me?"
   probe_federation "$domain"

@@ -9,7 +9,7 @@ TEMPLATE="$DEPLOY_ROOT/templates/nginx.tmpl.conf"
 API_ROOT="$DEPLOY_ROOT/../crates"
 
 _rec_loc() {
-  awk '$0 == "    location /_mm/recordings/ {" {on=1} on{print} on&&/^    \}/{exit}' "$TEMPLATE"
+  awk '$0 == "    location ^~ /_mm/recordings/ {" {on=1} on{print} on&&/^    \}/{exit}' "$TEMPLATE"
 }
 
 @test "recordings route serves .vtt siblings as text/vtt" {
@@ -36,7 +36,7 @@ _rec_loc() {
 @test "recordings route still allows cross-origin track fetches" {
   loc="$(_rec_loc)"
   [ -n "$loc" ]
-  grep -qxF '        add_header Access-Control-Allow-Origin *;' <<<"$loc"
+  grep -qxF '        add_header Access-Control-Allow-Origin * always;' <<<"$loc"
 }
 
 @test "caption_urls only ever names ready tracks (no URL that 404s)" {

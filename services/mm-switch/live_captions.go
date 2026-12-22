@@ -522,6 +522,19 @@ func (t *captionTap) attachRecording(recordingID string) {
 	}
 }
 
+// detachRecording is the end of attachRecording: it closes the window and the file of
+// recordingID. A no-op when the tap has another recording.
+func (t *captionTap) detachRecording(recordingID string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.recording != recordingID {
+		return
+	}
+	t.closeWindowLocked(t.clockSec)
+	t.closeFinalsFile()
+	t.recording = ""
+}
+
 // pauseRecording closes the open recording window, if any. The tap keeps
 // running so the live overlay continues while recording is paused.
 func (t *captionTap) pauseRecording() {
@@ -839,6 +852,17 @@ func (ms *MediaSwitch) nextCaptionEpochLocked(sourceID string) int {
 // explicit recording binding.
 func (ms *MediaSwitch) MaybeStartCaptionTap(sourceID, recordingID string) {
 	ms.AttachCaptionRecording(sourceID, recordingID)
+}
+
+// EndCaptionRecording takes the finished recording off the source's tap. The live overlay
+// goes on, but nothing said from now on is stored.
+func (ms *MediaSwitch) EndCaptionRecording(sourceID, recordingID string) {
+	ms.mu.RLock()
+	tap := ms.captionTaps[sourceID]
+	ms.mu.RUnlock()
+	if tap != nil {
+		tap.detachRecording(recordingID)
+	}
 }
 
 // PauseCaptionRecording closes the tap's open recording window, if any.

@@ -269,6 +269,7 @@ mm_upgrade() {
   fleet_runner_guard upgrade
 
   "${DC[@]}" pull || die "pull failed — nothing was changed"
+  fix_recordings_owner
   "${DC[@]}" up -d --remove-orphans || die "roll failed — restore with: mmctl restore $cfg"
 
   if ! wait_and_smoke; then

@@ -10,6 +10,7 @@ setup() {
   DC=(true)   # stub: no docker in unit tests
   # The real one (lib/up.sh) asks the host's docker, which must not decide a unit test.
   wait_healthy() { return 0; }
+  fix_recordings_owner() { return 0; }
 }
 teardown() { teardown_tmp; }
 

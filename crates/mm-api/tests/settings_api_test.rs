@@ -803,7 +803,8 @@ async fn a_relay_media_path_is_refused_without_its_prerequisites() {
         "fleet.media_path = relay_after_threshold needs: fleet.mode must be on; \
          a switch auth secret must be set (MM_SWITCH_AUTH_SECRET); \
          fleet.max_relay_nodes must be at least 1; \
-         an enabled VPS provider whose relays can serve viewers is required (Hetzner today)"
+         an enabled VPS provider whose relays can serve viewers is required (Hetzner today); \
+         fleet.create_backend_fanout must be api"
     );
 
     // fleet.mode and the secret come from the environment (neither is a dashboard setting).
@@ -830,7 +831,8 @@ async fn a_relay_media_path_is_refused_without_its_prerequisites() {
         .unwrap();
     let (s, body) = api
         .patch(
-            json!({"fleet.media_path": "relay_after_threshold", "fleet.max_relay_nodes": 1}),
+            json!({"fleet.media_path": "relay_after_threshold", "fleet.max_relay_nodes": 1,
+                   "fleet.create_backend_fanout": "api"}),
             json!({}),
         )
         .await;

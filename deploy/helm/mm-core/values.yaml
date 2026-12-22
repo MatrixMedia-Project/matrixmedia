@@ -8,10 +8,8 @@ enabled: true
 replicaCount: 1
 
 image:
-  # Third-party prebuilt for first dev bring-up; switch to our own GHCR
-  # build when the publish pipeline is in place.
-  repository: argiad/mm-core
-  tag: "0.6.11"
+  repository: ghcr.io/matrixmedia-project/matrixmedia-mm-core
+  tag: ""                    # empty = the chart's appVersion
   pullPolicy: IfNotPresent
 
 # Pin to the matrix node — see migration handoff for rationale.

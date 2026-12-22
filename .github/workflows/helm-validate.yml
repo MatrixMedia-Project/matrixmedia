@@ -1,23 +1,31 @@
 name: helm-validate
 
-# Lint + dry-render the matrixmedia-stack umbrella chart under both
-# env overlays. Catches chart-side syntax errors, missing values,
+# Lint + dry-render both charts the project ships: the matrixmedia-stack
+# umbrella chart under both env overlays, and the documented standalone chart
+# in infra/helm/matrixmedia. Catches chart-side syntax errors, missing values,
 # broken template logic, and dependency mismatches BEFORE ArgoCD has
 # a chance to fail-sync them on the cluster.
 #
-# Triggers only on changes under deploy/ + this workflow itself, so
-# chart iteration is fast and unrelated changes don't burn runners.
+# Triggers only on the charts, their tests, the version pins the charts must
+# agree with, and this workflow itself, so chart iteration is fast and unrelated
+# changes don't burn runners.
 
 on:
   pull_request:
     branches: [main, development]
     paths:
       - 'deploy/helm/**'
+      - 'deploy/argocd/**'
+      - 'infra/helm/**'
+      - 'deploy/versions.env'
+      - 'deploy/test/helm_charts.bats'
       - '.github/workflows/helm-validate.yml'
   push:
     branches: [main]
     paths:
       - 'deploy/helm/**'
+      - 'deploy/argocd/**'
+      - 'infra/helm/**'
   workflow_dispatch:
 
 # A new push to a pull request cancels that PR's older, now-superseded run of
@@ -43,7 +51,16 @@ jobs:
         run: helm dependency build deploy/helm/matrixmedia-stack
 
       - name: helm lint
-        run: helm lint deploy/helm/matrixmedia-stack
+        run: helm lint deploy/helm/matrixmedia-stack infra/helm/matrixmedia
+
+      # Image names, health checks and where the database address is written:
+      # helm lint accepts all of the mistakes these tests look for.
+      - name: chart tests
+        env:
+          MM_REQUIRE_HELM: "1"
+        run: |
+          command -v bats >/dev/null || bash scripts/ci-apt-get.sh install -y bats
+          bats deploy/test/helm_charts.bats
 
       - name: render dev overlay
         run: |

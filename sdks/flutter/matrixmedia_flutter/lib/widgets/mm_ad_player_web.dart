@@ -3,6 +3,8 @@ import 'dart:ui_web' as ui_web;
 
 import 'package:flutter/material.dart';
 
+import '../src/ad_link.dart';
+
 /// Platform ad video helper for web.
 /// Wraps an HTML VideoElement created via platformViewRegistry.
 class PlatformAdVideo {
@@ -47,7 +49,9 @@ PlatformAdVideo createAdVideoElement({
   return holder;
 }
 
-/// Open a click-through URL in a new tab (web-only).
+/// Open a click-through URL in a new tab (web-only). Does nothing for a link
+/// that is not an `https` link; the new page cannot reach this one.
 void openClickThrough(String url) {
-  html.window.open(url, '_blank');
+  final link = safeAdLink(url);
+  if (link != null) html.window.open(link, '_blank', 'noopener');
 }

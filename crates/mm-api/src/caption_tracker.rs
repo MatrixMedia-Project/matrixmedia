@@ -15,6 +15,8 @@ use std::collections::BTreeMap;
 use mm_db::models::CaptionTrack;
 use sqlx::PgPool;
 
+use crate::recording_links::RecordingLinks;
+
 /// Source language transcribed first. Translations (E2) add rows per target
 /// language; serving and the feed prefer this one.
 pub const SOURCE_LANG: &str = "en";
@@ -30,20 +32,11 @@ pub fn vtt_storage_key(recording_storage_key: &str, lang: &str) -> String {
     format!("{stem}.{lang}.vtt")
 }
 
-/// Public URL for a caption track's storage key on the existing nginx
-/// `/_mm/recordings/` static route (the file's basename — never the raw
-/// storage path). `None` when the key has no basename, so callers can skip
-/// the track instead of handing out a broken URL.
-pub fn vtt_url(public_url: &str, storage_key: &str) -> Option<String> {
-    let filename = storage_key.rsplit('/').next().filter(|s| !s.is_empty())?;
-    Some(format!("{public_url}/_mm/recordings/{filename}"))
-}
-
-/// Build the `caption_urls` map (language tag → WebVTT URL) for one
+/// Build the `caption_urls` map (language tag → signed WebVTT URL) for one
 /// recording from its ready tracks. Tracks without a storage key are
 /// skipped: the map must never contain a URL that 404s.
 pub fn caption_urls_for(
-    public_url: &str,
+    links: &RecordingLinks,
     recording_id: &str,
     tracks: &[CaptionTrack],
 ) -> BTreeMap<String, String> {
@@ -52,7 +45,7 @@ pub fn caption_urls_for(
         .filter(|t| t.recording_id == recording_id)
         .filter_map(|t| {
             let key = t.storage_key.as_deref()?;
-            Some((t.lang.clone(), vtt_url(public_url, key)?))
+            Some((t.lang.clone(), links.signed(key)?))
         })
         .collect()
 }
@@ -217,22 +210,15 @@ mod tests {
         assert_eq!(vtt_storage_key("abc", "en"), "abc.en.vtt");
     }
 
-    #[test]
-    fn vtt_url_uses_basename_on_static_route() {
-        assert_eq!(
-            vtt_url("https://m.example.org", "/data/recordings/abc.en.vtt"),
-            Some("https://m.example.org/_mm/recordings/abc.en.vtt".to_string())
-        );
-        assert_eq!(
-            vtt_url("", "/data/recordings/abc.en.vtt"),
-            Some("/_mm/recordings/abc.en.vtt".to_string())
-        );
+    fn links() -> RecordingLinks {
+        let mut config = mm_core::config::Config::default();
+        config.jwt_signing_key = "k".repeat(32);
+        RecordingLinks::from_config(&config)
     }
 
-    #[test]
-    fn vtt_url_rejects_empty_basename() {
-        assert_eq!(vtt_url("https://m.example.org", ""), None);
-        assert_eq!(vtt_url("https://m.example.org", "/data/recordings/"), None);
+    /// The link without its query part.
+    fn path(link: &str) -> &str {
+        link.split_once("?exp=").expect("a signed link").0
     }
 
     #[test]
@@ -242,16 +228,16 @@ mod tests {
             track("rec_a", "de", Some("/data/recordings/rec_a.de.vtt")),
             track("rec_b", "en", Some("/data/recordings/rec_b.en.vtt")),
         ];
-        let urls = caption_urls_for("", "rec_a", &tracks);
+        let urls = caption_urls_for(&links(), "rec_a", &tracks);
         assert_eq!(urls.len(), 2);
-        assert_eq!(urls["en"], "/_mm/recordings/rec_a.en.vtt");
-        assert_eq!(urls["de"], "/_mm/recordings/rec_a.de.vtt");
-        assert!(caption_urls_for("", "rec_missing", &tracks).is_empty());
+        assert_eq!(path(&urls["en"]), "/_mm/recordings/rec_a.en.vtt");
+        assert_eq!(path(&urls["de"]), "/_mm/recordings/rec_a.de.vtt");
+        assert!(caption_urls_for(&links(), "rec_missing", &tracks).is_empty());
     }
 
     #[test]
     fn caption_map_skips_tracks_without_a_key() {
         let tracks = vec![track("rec_a", "en", None)];
-        assert!(caption_urls_for("", "rec_a", &tracks).is_empty());
+        assert!(caption_urls_for(&links(), "rec_a", &tracks).is_empty());
     }
 }

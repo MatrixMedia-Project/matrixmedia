@@ -7,6 +7,7 @@
 //! (which also proves V030 applies cleanly and idempotently, since the
 //! registry is re-executed in full).
 
+use mm_api::recording_links::RecordingLinks;
 use mm_db::models::Recording;
 use mm_db::{Database, PgDatabase};
 
@@ -38,11 +39,24 @@ fn sample_recording(mp4_status: &str) -> Recording {
     }
 }
 
+/// Links without a public address, so they come back as bare paths
+/// ("/_mm/recordings/...") plus the signature.
+fn links() -> RecordingLinks {
+    let mut config = mm_core::config::Config::default();
+    config.jwt_signing_key = "k".repeat(32);
+    RecordingLinks::from_config(&config)
+}
+
 fn to_response_json(rec: Recording) -> serde_json::Value {
-    // The `From<Recording>` impl uses an empty public_url, so URLs come
-    // back as bare paths ("/_mm/recordings/...").
-    let resp = mm_api::client::RecordingResponse::from(rec);
+    let resp = mm_api::client::RecordingResponse::from_recording(rec, &links());
     serde_json::to_value(&resp).expect("serialize RecordingResponse")
+}
+
+/// A signed link without its query part.
+#[track_caller]
+fn path(link: &serde_json::Value) -> &str {
+    let link = link.as_str().expect("a link");
+    link.split_once("?exp=").expect("a signed link").0
 }
 
 /// mp4_url appears once the transcode is ready, alongside (not instead
@@ -51,11 +65,11 @@ fn to_response_json(rec: Recording) -> serde_json::Value {
 async fn mp4_url_present_when_transcode_ready() {
     let v = to_response_json(sample_recording("ready"));
     assert_eq!(
-        v["mp4_url"], "/_mm/recordings/rec_x.mp4",
+        path(&v["mp4_url"]), "/_mm/recordings/rec_x.mp4",
         "ready transcode must expose the MP4 rendition URL"
     );
     assert_eq!(
-        v["playback_url"], "/_mm/recordings/rec_x.webm",
+        path(&v["playback_url"]), "/_mm/recordings/rec_x.webm",
         "WebM playback_url stays the source of truth"
     );
 }
@@ -71,7 +85,7 @@ async fn mp4_url_absent_until_ready() {
             "mp4_url must be null for mp4_status={st}"
         );
         assert_eq!(
-            v["playback_url"], "/_mm/recordings/rec_x.webm",
+            path(&v["playback_url"]), "/_mm/recordings/rec_x.webm",
             "playback_url must stay the WebM for mp4_status={st}"
         );
     }
@@ -144,7 +158,7 @@ async fn mp4_columns_roundtrip_pg() {
 
     // And the serialized response now carries mp4_url.
     let v = to_response_json(rec);
-    assert_eq!(v["mp4_url"], "/_mm/recordings/rec_mp4t.mp4");
+    assert_eq!(path(&v["mp4_url"]), "/_mm/recordings/rec_mp4t.mp4");
 
     // Cleanup (matching the convention in creator_room_tiers_test.rs).
     sqlx::query("DELETE FROM mm_recordings WHERE id = 'rec_mp4t'")

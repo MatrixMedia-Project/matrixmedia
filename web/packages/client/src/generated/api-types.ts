@@ -2177,8 +2177,11 @@ export interface components {
             /**
              * @description Preferred playback URL. Returns the signed CDN URL when available,
              *     otherwise the raw MXC URL, otherwise a local `/_mm/recordings/...`
-             *     URL, otherwise `null`. Withheld (`null`) on the list endpoint when
-             *     the viewer does not meet `min_tier_level`.
+             *     URL, otherwise `null`. A local URL ends after 12 to 13 hours, as do
+             *     `mp4_url` and `caption_urls`: use it as it is, query part included,
+             *     and ask again for a new one instead of storing it. Withheld
+             *     (`null`) on the list endpoint when the viewer does not meet
+             *     `min_tier_level`.
              */
             playback_url?: string | null;
             /** @description MXC URL after upload to the Matrix content repository. */

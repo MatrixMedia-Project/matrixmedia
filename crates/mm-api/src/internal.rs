@@ -13,12 +13,17 @@
 //! them yet, and `room_finished` in particular must never end a stream (see
 //! [`WebhookEventType::RoomFinished`]).
 //!
-//! Both routes live on the client listener, which the reverse proxy publishes,
-//! so every request must prove where it came from. Alerts do it through
+//! **The reverse proxy** asks `GET /_mm/internal/v1/recordings/authorize` before
+//! it sends a recording file (see [`crate::recording_links`]).
+//!
+//! These routes live on the client listener, which the reverse proxy publishes,
+//! so every webhook must prove where it came from. Alerts do it through
 //! [`AlertSender`]: with `MM_ALERT_WEBHOOK_TOKEN` set, by that bearer token;
 //! without it, by reaching mm-core straight from a private address with no
 //! proxy headers. LiveKit signs every webhook with its API secret, so that
-//! route checks the signature instead and never sees the alert token.
+//! route checks the signature instead and never sees the alert token. The
+//! recording check asks nothing of its caller: it answers only whether a link is
+//! right, which its holder learns from a request for the file as well.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
@@ -28,7 +33,8 @@ use axum::body::Bytes;
 use axum::extract::{ConnectInfo, FromRequestParts, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::{Extension, Json, Router, routing::post};
+use axum::routing::{get, post};
+use axum::{Extension, Json, Router};
 use mm_core::config::Config;
 use mm_core::config_handle::ConfigHandle;
 use mm_core::error::{ErrorCode, MMError};
@@ -44,7 +50,26 @@ pub fn routes(config: ConfigHandle) -> Router {
     Router::new()
         .route("/alert-webhook", post(alert_webhook))
         .route("/v1/sfu/webhook", post(sfu_webhook))
+        .route("/v1/recordings/authorize", get(authorize_recording))
         .with_state(config)
+}
+
+/// GET /v1/recordings/authorize -- Whether the reverse proxy may send a recording
+/// file: 204 when `X-MM-Recording-Exp` and `X-MM-Recording-Sig` belong to the link
+/// mm-core made for `X-MM-Recording-File`, else 403. Never anything else, because
+/// nginx turns every other refusal into a 500.
+async fn authorize_recording(
+    State(config): State<ConfigHandle>,
+    headers: HeaderMap,
+) -> StatusCode {
+    let value = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let authorized = crate::recording_links::is_authorized(
+        &config.load(),
+        value("x-mm-recording-file"),
+        value("x-mm-recording-exp"),
+        value("x-mm-recording-sig"),
+    );
+    if authorized { StatusCode::NO_CONTENT } else { StatusCode::FORBIDDEN }
 }
 
 /// Ingest-key resolution for the media plane (mm-switch WHIP handler).

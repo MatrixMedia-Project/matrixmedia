@@ -3149,7 +3149,10 @@ components:
           - 'null'
           description: |-
             Preferred playback URL: signed CDN URL if available, otherwise
-            the raw MXC URL, otherwise `None`.
+            the raw MXC URL, otherwise the server's own file, otherwise `None`.
+            A link to the server's own file ends after 12 to 13 hours, as do
+            `mp4_url` and `caption_urls`: use it as it is, query part included,
+            and ask again for a new one instead of storing it.
         size_bytes:
           type:
           - integer
@@ -3186,7 +3189,8 @@ components:
             Poster frame URL extracted at finalise time (`-ss 3s` then a
             0.5s fallback). Only present for `local` storage with status
             `ready` and a `.webm` file (mm-switch path); LiveKit egress
-            MP4s don't get a thumbnail right now.
+            MP4s don't get a thumbnail right now. Unlike the playable URLs this
+            link does not end. Never derive it from `playback_url`.
         title:
           type:
           - string

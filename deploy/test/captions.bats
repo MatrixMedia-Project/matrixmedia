@@ -52,13 +52,16 @@ _rec_loc() {
   grep -q 'storage_key.as_deref()?' "$API_ROOT/mm-api/src/caption_tracker.rs"
 }
 
-@test "feed recording.available announces captions + summary" {
+@test "feed recording.available announces the summary, never a caption link" {
   events="$API_ROOT/mm-matrix/src/events.rs"
+  # the field stays so that old events can still be read
   grep -q 'pub caption_url_hint: Option<String>,' "$events"
   grep -q 'pub summary: Option<String>,' "$events"
-  # the end path feeds both from the ready caption rows (not constants)
-  grep -q 'caption_url_hint,' "$API_ROOT/mm-api/src/stream_lifecycle.rs"
+  # the end path feeds the summary from the ready caption rows (not a constant)
   grep -q 'mm_recording_captions' "$API_ROOT/mm-api/src/stream_lifecycle.rs"
+  # links to captions end and room events stay for good
+  run grep 'caption_url_hint' "$API_ROOT/mm-api/src/stream_lifecycle.rs"
+  [ "$status" -eq 1 ]
 }
 
 @test "end path enqueues the caption job next to MP4 tracking" {

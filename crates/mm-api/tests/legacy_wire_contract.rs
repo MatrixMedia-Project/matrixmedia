@@ -575,7 +575,6 @@ async fn recording_available_goes_out_under_the_legacy_name() {
         360_000,
         Some(format!("{PUBLIC_URL}/_mm/recordings/rec-1.jpg")),
         None,
-        None,
     );
     // `announce_ready_recordings` (the end path) sends each one through this
     // function; it picks the name from the settings.
@@ -743,12 +742,11 @@ fn the_bot_notice_texts_are_frozen() {
         "@alice:example.org's broadcast ended"
     );
     assert_eq!(
-        events::build_feed_recording_available("s", "r", HOST, None, 3_723_000, None, None, None)
-            .body,
+        events::build_feed_recording_available("s", "r", HOST, None, 3_723_000, None, None).body,
         "\u{1f3ac} New recording (1h 2m)"
     );
     assert_eq!(
-        events::build_feed_recording_available("s", "r", HOST, None, 45_000, None, None, None).body,
+        events::build_feed_recording_available("s", "r", HOST, None, 45_000, None, None).body,
         "\u{1f3ac} New recording (45s)"
     );
 }
@@ -882,6 +880,17 @@ async fn pg_the_end_path_announces_ready_recordings_under_the_legacy_name() {
     .execute(&pool)
     .await
     .expect("seed recording");
+    // Live captions can be ready before the end of the stream.
+    sqlx::query(
+        "INSERT INTO mm_recording_captions \
+           (recording_id, lang, kind, status, storage_key, summary_text) \
+         VALUES ($1, 'en', 'source', 'ready', $2, 'A morning show.')",
+    )
+    .bind(&rec_id)
+    .bind(format!("recordings/{rec_id}.en.vtt"))
+    .execute(&pool)
+    .await
+    .expect("seed captions");
 
     let sfu = NoSfu;
     let ctx = EndContext {
@@ -910,6 +919,11 @@ async fn pg_the_end_path_announces_ready_recordings_under_the_legacy_name() {
         ours[0]["thumbnail_url_hint"],
         format!("{PUBLIC_URL}/_mm/recordings/{rec_id}.jpg")
     );
+    assert_eq!(ours[0]["summary"], "A morning show.");
+    // Room events stay for good, and links to the video and its captions end.
+    for field in ["caption_url_hint", "playback_url_hint"] {
+        assert!(ours[0].get(field).is_none(), "{field} in {}", ours[0]);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1037,7 +1051,6 @@ async fn every_legacy_payload_matches_its_golden_file() {
         Some("Morning Show"),
         360_000,
         Some(format!("{PUBLIC_URL}/_mm/recordings/rec-1.jpg")),
-        Some(format!("{PUBLIC_URL}/_mm/recordings/rec-1.en.vtt")),
         Some("A morning show.".into()),
     );
     mm_api::matrix_writes::emit_feed_recording_available(&h.ctx(), &h.room_id, &recording)

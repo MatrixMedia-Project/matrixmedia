@@ -501,14 +501,20 @@ func (t *captionTap) appendFinal(f captionFinal) {
 // attachRecording binds the tap to a recording and opens a recording
 // window at the current tap clock. No-op for a live-only tap ("").
 // Idempotent: re-attaching the same recording (resume) only opens a
-// window when none is open, so pre-record speech is never saved.
+// window when none is open, so pre-record speech is never saved. A different
+// recording gets a file of its own: the window and the file of the one before
+// are closed first.
 func (t *captionTap) attachRecording(recordingID string) {
 	if recordingID == "" {
 		return
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.recording = recordingID
+	if t.recording != recordingID {
+		t.closeWindowLocked(t.clockSec)
+		t.closeFinalsFile()
+		t.recording = recordingID
+	}
 	t.openFinalsFile()
 	if !t.winOpen {
 		t.winOpen = true
@@ -578,6 +584,15 @@ func (t *captionTap) openFinalsFile() {
 		return
 	}
 	t.finalsFile = f
+}
+
+func (t *captionTap) closeFinalsFile() {
+	t.fileMu.Lock()
+	defer t.fileMu.Unlock()
+	if t.finalsFile != nil {
+		_ = t.finalsFile.Close()
+		t.finalsFile = nil
+	}
 }
 
 // liveFinalsDir defaults to the switch recording root so finals land next
@@ -729,12 +744,7 @@ func (t *captionTap) stop() {
 		unsub()
 	}
 	t.stopFFmpeg()
-	t.fileMu.Lock()
-	if t.finalsFile != nil {
-		_ = t.finalsFile.Close()
-		t.finalsFile = nil
-	}
-	t.fileMu.Unlock()
+	t.closeFinalsFile()
 }
 
 // ---------------------------------------------------------------------------

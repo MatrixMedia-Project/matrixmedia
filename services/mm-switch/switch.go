@@ -334,9 +334,8 @@ func (ms *MediaSwitch) SwitchViewer(viewerID, sourceID string) error {
 // ListSources returns all registered source IDs.
 func (ms *MediaSwitch) ListSources() []SourceInfo {
 	ms.mu.RLock()
-	defer ms.mu.RUnlock()
-
 	var result []SourceInfo
+	var recs []*WebMRecorder // of result[i], or nil
 	for id, src := range ms.sources {
 		var held holdReason
 		if w, ok := src.(*WebRTCSource); ok {
@@ -349,7 +348,16 @@ func (ms *MediaSwitch) ListSources() []SourceInfo {
 			Active:      src.IsActive() && held == "",
 			Paused:      held != "",
 			PauseReason: string(held),
+			Recorder:    "none",
 		})
+		recs = append(recs, ms.recorders[id])
+	}
+	ms.mu.RUnlock()
+	// Outside ms.mu: State takes the recorder's lock.
+	for i, rec := range recs {
+		if rec != nil {
+			result[i].Recorder = string(rec.State())
+		}
 	}
 	return result
 }
@@ -394,6 +402,9 @@ type SourceInfo struct {
 	// holdReason. Read by mm-core's switch reader.
 	Paused      bool   `json:"paused"`
 	PauseReason string `json:"pause_reason,omitempty"`
+	// Recorder is the state of the source's recorder (a RecordingState), "none" without
+	// one. Always present, so a reader can tell "none" from a build without the field.
+	Recorder string `json:"recorder"`
 }
 
 type ViewerInfo struct {

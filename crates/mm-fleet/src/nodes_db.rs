@@ -278,6 +278,30 @@ pub async fn booting_fanout_nodes(pool: &PgPool) -> sqlx::Result<Vec<BootingRela
     .await
 }
 
+/// A rented relay in use, with what it takes to ask it and its provider about it.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct ServingRelay {
+    pub mm_node_id: String,
+    pub public_ip: String,
+    pub provider_ref: String,
+    pub provider_zone: String,
+}
+
+/// Every relay the runner made that was adopted and not yet sent down a teardown, by id. One
+/// without an address was never adopted.
+pub async fn serving_relays(pool: &PgPool) -> sqlx::Result<Vec<ServingRelay>> {
+    sqlx::query_as(
+        "SELECT mm_node_id, host(public_ip)::text AS public_ip, provider_ref, provider_zone
+           FROM mm_fleet_nodes
+          WHERE flavor = 'fanout' AND ownership = 'rented' AND created_backend = 'api'
+            AND state IN ('healthy', 'draining')
+            AND public_ip IS NOT NULL AND provider_ref IS NOT NULL AND provider_zone IS NOT NULL
+          ORDER BY mm_node_id",
+    )
+    .fetch_all(pool)
+    .await
+}
+
 /// Dates a node row that holds no handle as of now, by the database's clock, just before a
 /// create is sent. The settle window runs from `requested_at`, so it must date the last create
 /// sent, not the insert: slow failures inside one rental can send the final create long after

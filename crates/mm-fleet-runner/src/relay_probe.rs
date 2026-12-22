@@ -6,8 +6,9 @@ use async_trait::async_trait;
 
 /// The port a rented relay's switch listens on.
 const RELAY_PORT: u16 = 7890;
-/// How long one relay may take to answer.
-const TIMEOUT: Duration = Duration::from_secs(15);
+/// How long one relay may take to answer. Short, because a machine that drops packets costs
+/// the whole of it every tick; one slow answer decides nothing.
+const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What a relay said.
 #[derive(Debug, Clone, PartialEq, Eq)]

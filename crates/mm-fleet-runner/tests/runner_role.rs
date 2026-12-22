@@ -220,6 +220,9 @@ async fn the_runner_role_can_do_everything_the_runner_does() {
             .await
             .expect("a failed start as the runner");
     }
+    mm_fleet::nodes_db::serving_relays(&runner)
+        .await
+        .expect("relays in use as the runner");
     mm_fleet::relay_starts::show_pause(&runner, &id)
         .await
         .expect("the status line as the runner");
@@ -379,6 +382,7 @@ async fn the_runner_role_can_do_everything_the_runner_does() {
         strategy: std::sync::Arc::new(mm_fleet::placement::PriorityOrder),
         leader: std::sync::Arc::new(mm_fleet_runner::leader::AlwaysLeader),
         relays: std::sync::Arc::new(mm_fleet_runner::relay_probe::HttpRelayProbe::new()),
+        silent: Default::default(),
         tfvars: Some(mm_fleet::tfvars::TfvarsWriter::new(tf_dir.path())),
         backoff: vec![std::time::Duration::ZERO; 3],
     };

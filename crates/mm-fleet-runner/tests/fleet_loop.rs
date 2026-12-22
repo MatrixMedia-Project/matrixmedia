@@ -260,6 +260,7 @@ fn ctx_with(
         strategy: Arc::new(PriorityOrder),
         leader,
         relays: Arc::new(FakeRelays::default()),
+        silent: Default::default(),
         tfvars: None,
         backoff: vec![StdDuration::ZERO; 3],
     }
@@ -4827,4 +4828,230 @@ async fn a_pause_is_written_into_the_providers_status_line_and_leaves_its_verdic
             .get(),
         before + 1
     );
+}
+
+// ---- relays that stop answering ------------------------------------------------------------
+
+const RELAY_IP: &str = "203.0.113.1";
+
+/// A pool that wants one relay and may hold one.
+fn one_relay_wanted() -> mm_fleet::pool_autoscale::PoolInputs {
+    mm_fleet::pool_autoscale::PoolInputs {
+        mode: mm_core::config::FleetMode::On,
+        threshold: 50,
+        ceiling: 1,
+        capacity_per_node: Some(250),
+        region: "eu".into(),
+        stream_viewers: vec![100],
+    }
+}
+
+async fn node_state(pool: &PgPool, id: &str) -> String {
+    sqlx::query_scalar("SELECT state FROM mm_fleet_nodes WHERE mm_node_id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+struct Pooled {
+    relays: Arc<FakeRelays>,
+    dry: Arc<DryRunProvider>,
+    ctx: FleetCtx,
+    provider: String,
+    node: String,
+}
+
+/// The pool ordered one relay, it was rented, and it answers.
+async fn one_healthy_relay(pool: &PgPool) -> Pooled {
+    let provider = relay_provider(pool, "relays").await;
+    let relays = Arc::new(FakeRelays::default());
+    relays.set(RELAY_IP, RelayAnswer::Ready);
+    let dry = Arc::new(DryRunProvider::new());
+    let mut ctx = ctx_with(pool, one_zone(&provider, dry.clone()), Arc::new(AlwaysLeader));
+    ctx.relays = relays.clone();
+    let now = db_now(pool).await;
+    let ordered = mm_fleet::pool_autoscale::tick(pool, &one_relay_wanted(), now)
+        .await
+        .unwrap()
+        .created;
+    let node = ordered[0].as_str().to_string();
+    let t = tick(&ctx, now).await;
+    assert_eq!(t.created, [node.clone()], "{t:?}");
+    sqlx::query("UPDATE mm_fleet_nodes SET public_ip = $2::inet WHERE mm_node_id = $1")
+        .bind(&node)
+        .bind(RELAY_IP)
+        .execute(pool)
+        .await
+        .unwrap();
+    waited(pool, &node, 5).await;
+    tick(&ctx, now).await;
+    assert_eq!(node_state(pool, &node).await, "healthy");
+    Pooled {
+        relays,
+        dry,
+        ctx,
+        provider,
+        node,
+    }
+}
+
+/// Ticks every 20 seconds over `minutes`, from `from`; the relays given up, and the next time.
+async fn ticks_over(
+    ctx: &FleetCtx,
+    from: DateTime<Utc>,
+    minutes: i64,
+) -> (Vec<String>, DateTime<Utc>) {
+    let (mut lost, mut now) = (Vec::new(), from);
+    while now < from + Duration::minutes(minutes) {
+        lost.extend(tick(ctx, now).await.lost);
+        now += Duration::seconds(20);
+    }
+    (lost, now)
+}
+
+#[tokio::test]
+async fn a_relay_that_stops_answering_is_destroyed_and_replaced_once() {
+    let Some((pool, _g)) = setup().await else {
+        return;
+    };
+    let p = one_healthy_relay(&pool).await;
+    // People were watching through it: the count is from before it died and protects nothing.
+    sqlx::query("UPDATE mm_fleet_nodes SET viewers_current = 40")
+        .execute(&pool)
+        .await
+        .unwrap();
+    p.relays.set(RELAY_IP, RelayAnswer::Silent("timed out".into()));
+    let t0 = db_now(&pool).await;
+    let (lost, now) = ticks_over(&p.ctx, t0, 5).await;
+    assert!(lost.is_empty(), "not yet: {lost:?}");
+    assert_eq!(p.dry.live().len(), 1);
+
+    // The provider refuses the destroy: it is still owed, and still holds the only place.
+    p.dry
+        .fail_next_destroy(ProviderError::Transient("503".into()));
+    let t = tick(&p.ctx, now).await;
+    assert_eq!(t.lost, [p.node.clone()], "{t:?}");
+    assert_eq!(node_state(&pool, &p.node).await, "destroying");
+    let pooled = mm_fleet::pool_autoscale::tick(&pool, &one_relay_wanted(), now)
+        .await
+        .unwrap();
+    assert!(pooled.created.is_empty(), "never two machines: {pooled:?}");
+
+    let t = tick(&p.ctx, now + Duration::seconds(20)).await;
+    assert_eq!(t.destroyed, [p.node.clone()], "{t:?}");
+    assert!(p.dry.live().is_empty(), "it stopped costing money");
+    assert_eq!(node_state(&pool, &p.node).await, "gone");
+    let pooled = mm_fleet::pool_autoscale::tick(&pool, &one_relay_wanted(), now)
+        .await
+        .unwrap();
+    assert_eq!(pooled.created.len(), 1);
+    assert_ne!(pooled.created[0].as_str(), p.node);
+    let t = tick(&p.ctx, db_now(&pool).await).await;
+    assert_eq!(t.created, [pooled.created[0].as_str()], "{t:?}");
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM mm_fleet_ops_audit WHERE target = $1 AND action = 'relay_lost'",
+            &p.provider
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_short_silence_or_an_unfriendly_answer_replaces_nothing() {
+    let Some((pool, _g)) = setup().await else {
+        return;
+    };
+    let p = one_healthy_relay(&pool).await;
+    let mut now = db_now(&pool).await;
+    // Silent for nearly five minutes, then back, twice.
+    for _ in 0..2 {
+        p.relays.set(RELAY_IP, RelayAnswer::Silent("timed out".into()));
+        let (lost, next) = ticks_over(&p.ctx, now, 4).await;
+        assert!(lost.is_empty(), "{lost:?}");
+        p.relays.set(RELAY_IP, RelayAnswer::Ready);
+        tick(&p.ctx, next).await;
+        now = next + Duration::seconds(20);
+    }
+    // A changed secret, or a switch with a fault: the machine is there.
+    for status in [401, 500] {
+        p.relays.set(RELAY_IP, RelayAnswer::Refused(status));
+        let (lost, next) = ticks_over(&p.ctx, now, 8).await;
+        assert!(lost.is_empty(), "{status}: {lost:?}");
+        now = next;
+    }
+    assert_eq!(node_state(&pool, &p.node).await, "healthy");
+    assert_eq!(p.dry.live().len(), 1);
+}
+
+/// A provider whose lookups fail for as long as the test says: our own network is down.
+struct Unreachable {
+    inner: Arc<DryRunProvider>,
+    down: AtomicBool,
+}
+
+#[async_trait]
+impl Provider for Unreachable {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+    async fn create(&self, spec: &InstanceSpec) -> Result<InstanceHandle, ProviderError> {
+        self.inner.create(spec).await
+    }
+    async fn destroy(&self, provider_id: &str) -> Result<(), ProviderError> {
+        self.inner.destroy(provider_id).await
+    }
+    async fn list(&self) -> Result<Vec<InstanceHandle>, ProviderError> {
+        self.inner.list().await
+    }
+    async fn find(&self, id: &NodeId) -> Result<Option<InstanceHandle>, ProviderError> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(ProviderError::Transient("connect timeout".into()));
+        }
+        self.inner.find(id).await
+    }
+}
+
+#[tokio::test]
+async fn while_our_own_network_is_down_no_relay_is_judged() {
+    let Some((pool, _g)) = setup().await else {
+        return;
+    };
+    let mut p = one_healthy_relay(&pool).await;
+    let provider = Arc::new(Unreachable {
+        inner: p.dry.clone(),
+        down: AtomicBool::new(true),
+    });
+    p.ctx.adapters = Arc::new(one_zone(&p.provider, provider.clone()));
+    p.relays.set(RELAY_IP, RelayAnswer::Silent("no route".into()));
+    let (lost, now) = ticks_over(&p.ctx, db_now(&pool).await, 20).await;
+    assert!(lost.is_empty(), "{lost:?}");
+
+    // The provider can be reached again a moment before the relay: twenty minutes of an outage
+    // on this side are not held against it.
+    provider.down.store(false, Ordering::SeqCst);
+    let (lost, now) = ticks_over(&p.ctx, now, 1).await;
+    assert!(lost.is_empty(), "{lost:?}");
+    p.relays.set(RELAY_IP, RelayAnswer::Ready);
+    let (lost, _) = ticks_over(&p.ctx, now, 8).await;
+    assert!(lost.is_empty(), "{lost:?}");
+    assert_eq!(node_state(&pool, &p.node).await, "healthy");
+}
+
+#[tokio::test]
+async fn a_restarted_runner_waits_the_whole_time_again() {
+    let Some((pool, _g)) = setup().await else {
+        return;
+    };
+    let mut p = one_healthy_relay(&pool).await;
+    p.relays.set(RELAY_IP, RelayAnswer::Silent("timed out".into()));
+    let (_, now) = ticks_over(&p.ctx, db_now(&pool).await, 4).await;
+    p.ctx.silent = Default::default();
+    let (lost, now) = ticks_over(&p.ctx, now, 4).await;
+    assert!(lost.is_empty(), "{lost:?}");
+    let (lost, _) = ticks_over(&p.ctx, now, 2).await;
+    assert_eq!(lost, [p.node]);
 }

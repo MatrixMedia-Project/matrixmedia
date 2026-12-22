@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"log"
+	"sync"
 	"time"
 
 	"github.com/pion/webrtc/v4"
@@ -33,7 +34,13 @@ func (ms *MediaSwitch) MoveProgramme(id string, reason string) (int, error) {
 		ms.mu.RUnlock()
 		return 0, errNoSource
 	}
-	if _, isWebRTC := src.(*WebRTCSource); !isWebRTC || !isProgrammeSourceID(id) {
+	switch src.(type) {
+	case *WebRTCSource, *CascadeSource: // a publisher here, or a relay's copy of the origin
+	default:
+		ms.mu.RUnlock()
+		return 0, errNotProgramme
+	}
+	if !isProgrammeSourceID(id) {
 		ms.mu.RUnlock()
 		return 0, errNotProgramme
 	}
@@ -47,11 +54,28 @@ func (ms *MediaSwitch) MoveProgramme(id string, reason string) (int, error) {
 
 	log.Printf("[switch] programme %s moving %d viewer(s) off this node (%s)", id, len(viewers), reason)
 	msg := moveMessage(id, reason)
+	// All at once: each waits for its message to go out, and mm-core waits for all of them.
+	var wg sync.WaitGroup
 	for _, v := range viewers {
-		v.moveProgramme(msg)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			v.moveProgramme(msg)
+		}()
+	}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(moveWaitLimit):
+		log.Printf("[switch] programme %s: some viewers are still hanging up after %s", id, moveWaitLimit)
 	}
 	return len(viewers), nil
 }
+
+// moveWaitLimit bounds MoveProgramme's wait for its viewers. One takes viewerEndedGrace,
+// and up to viewerDrainTimeout more when its connection is stuck.
+const moveWaitLimit = 4 * time.Second
 
 func moveMessage(id, reason string) string {
 	msg, _ := json.Marshal(map[string]string{"type": "move", "source": id, "reason": reason})

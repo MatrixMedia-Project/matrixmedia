@@ -447,13 +447,14 @@ async fn tombstone_host_removes_all_rows_of_user() {
 
 #[test]
 fn vod_entry_respects_gates() {
-    assert!(catalog_db::vod_entry("o", &test_stream(false, false), "r", None, "!r:o", None, None).is_none());
-    assert!(catalog_db::vod_entry("o", &test_stream(true, true), "r", None, "!r:o", None, None).is_none());
+    assert!(catalog_db::vod_entry("o", &test_stream(false, false), "r", None, None, "!r:o", None, None).is_none());
+    assert!(catalog_db::vod_entry("o", &test_stream(true, true), "r", None, None, "!r:o", None, None).is_none());
     let e = catalog_db::vod_entry(
         "o",
         &test_stream(true, false),
         "r",
         Some("T"),
+        Some(3),
         "!r:o",
         Some("music".into()),
         Some("th".into()),
@@ -463,7 +464,8 @@ fn vod_entry_respects_gates() {
     assert_eq!(e.status, "available");
     assert_eq!(e.provenance, "local");
     assert_eq!(e.title.as_deref(), Some("T"));
-    assert_eq!(e.min_tier_level, Some(2));
+    // The recording's own tier, not the stream's (2).
+    assert_eq!(e.min_tier_level, Some(3));
     assert_eq!(e.room_id.as_deref(), Some("!r:o"));
 }
 

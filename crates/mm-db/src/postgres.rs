@@ -1813,15 +1813,7 @@ impl Database for PgDatabase {
         preview_seconds: i32,
     ) -> Result<ContentGate, MMError> {
         sqlx::query_as::<_, ContentGate>(
-            "INSERT INTO mm_content_gates
-                (content_type, content_id, creator_user_id, min_tier_level, preview_seconds)
-             VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT (content_type, content_id) DO UPDATE
-                SET creator_user_id = EXCLUDED.creator_user_id,
-                    min_tier_level = EXCLUDED.min_tier_level,
-                    preview_seconds = EXCLUDED.preview_seconds
-             RETURNING id, content_type, content_id, creator_user_id, min_tier_level,
-                       preview_seconds, created_at",
+            crate::monetization_db::UPSERT_CONTENT_GATE,
         )
         .bind(content_type)
         .bind(content_id)
@@ -1857,8 +1849,7 @@ impl Database for PgDatabase {
         content_id: &str,
     ) -> Result<(), MMError> {
         sqlx::query(
-            "DELETE FROM mm_content_gates
-             WHERE content_type = $1 AND content_id = $2",
+            crate::monetization_db::DELETE_CONTENT_GATE,
         )
         .bind(content_type)
         .bind(content_id)

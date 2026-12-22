@@ -2199,9 +2199,10 @@ export interface components {
             created_at: string;
             /**
              * Format: int32
-             * @description Per-content tier gate (V026), inherited from the parent stream's
-             *     gate at recording-create time. `null` = free. Clients use this to
-             *     show a paywall before playback.
+             * @description Per-content tier gate (V026). `null` = free. Set when the recording
+             *     starts, to the strictest of the stream's tier, the stream's gate and
+             *     the creator's default for recordings; a gate on the recording itself
+             *     replaces it. Clients use this to show a paywall before playback.
              */
             min_tier_level?: number | null;
             /**

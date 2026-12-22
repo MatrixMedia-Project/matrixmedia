@@ -910,13 +910,26 @@ async fn admin_remove_content_gate(
         .as_ref()
         .ok_or_else(|| MMError::api(ErrorCode::MonetizationDisabled, "Monetization not enabled"))?;
 
-    let result = sqlx::query("DELETE FROM mm_content_gates WHERE id = $1::uuid")
-        .bind(&id)
-        .execute(pool)
-        .await
-        .map_err(|e| MMError::Database(e.to_string()))?;
+    // A recording opens with its host's gate, as in `delete_gate`. A row written by anyone else
+    // never set the recording's tier, so removing it leaves that tier alone.
+    let removed: i64 = sqlx::query_scalar(
+        "WITH gate AS (
+             DELETE FROM mm_content_gates WHERE id = $1::uuid
+             RETURNING content_type, content_id, creator_user_id
+         ), recordings AS (
+             UPDATE mm_recordings r SET min_tier_level = NULL
+               FROM gate
+              WHERE gate.content_type = 'recording' AND r.id = gate.content_id
+                AND r.host_user_id = gate.creator_user_id
+         )
+         SELECT COUNT(*) FROM gate",
+    )
+    .bind(&id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
 
-    if result.rows_affected() == 0 {
+    if removed == 0 {
         return Err(MMError::api(ErrorCode::NotFound, "content gate not found").into());
     }
     Ok(Json(json!({ "ok": true, "id": id })))

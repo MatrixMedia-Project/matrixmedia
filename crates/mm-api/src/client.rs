@@ -328,9 +328,10 @@ pub struct RecordingResponse {
     pub summary: Option<String>,
     pub created_at: String,
     /// Per-content tier gate (V026). `None` = free; `Some(n)` = requires
-    /// an active subscription at level >= n. Inherited from the parent
-    /// stream's gate at recording-create time. Clients use this to show a
-    /// paywall before playback.
+    /// an active subscription at level >= n. Set when the recording starts,
+    /// to the strictest of the stream's tier, the stream's gate and the
+    /// creator's default for recordings; a gate on the recording itself
+    /// replaces it. Clients use this to show a paywall before playback.
     pub min_tier_level: Option<i32>,
     /// Anonymous share-link Lightning price in sats (V059). `None` = no
     /// anonymous paywall; `Some(n)` = a share-link viewer must settle an
@@ -5343,6 +5344,30 @@ struct StartRecordingResponse {
     segment: i64,
 }
 
+/// The tier a new recording of `stream` is stored with: the strictest of the stream's own
+/// tier, the gate its host put on it, and the host's default for recordings. `None` is free.
+/// A gate row that is not the host's does not count.
+async fn recording_min_tier(
+    pool: &sqlx::PgPool,
+    stream: &mm_db::models::Stream,
+) -> Result<Option<i32>, MMError> {
+    sqlx::query_scalar(
+        "SELECT NULLIF(GREATEST(
+             0,
+             (SELECT min_tier_level FROM mm_streams WHERE id = $1),
+             (SELECT min_tier_level FROM mm_content_gates
+               WHERE content_type = 'stream' AND content_id = $1 AND creator_user_id = $2),
+             (SELECT default_recording_min_tier FROM mm_creator_defaults
+               WHERE creator_user_id = $2)
+         ), 0)",
+    )
+    .bind(&stream.id)
+    .bind(&stream.host_user_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))
+}
+
 #[utoipa::path(
     post,
     path = "/streams/{id}/record",
@@ -5401,6 +5426,12 @@ async fn start_recording(
             + 1
     } else {
         1
+    };
+
+    // Read before anything starts: a recording whose tier is unknown must not be made.
+    let min_tier_level = match state.pg_pool.as_ref() {
+        Some(pool) => recording_min_tier(pool, &stream).await?,
+        None => None,
     };
 
     // mm-switch direct-publish path: tap the existing source RTP
@@ -5498,9 +5529,7 @@ async fn start_recording(
                         // egress cleanup skips them and MP4 tracking picks
                         // them up.
                         .bind(format!("mm-switch:{}", switch_source_id))
-                        // V026: inherit the parent stream's tier gate so the
-                        // VOD is at least as restricted as the live stream.
-                        .bind(stream.min_tier_level)
+                        .bind(min_tier_level)
                         .execute(pool)
                         .await
                         .map_err(|e| MMError::Database(e.to_string()))?;
@@ -5569,38 +5598,10 @@ async fn start_recording(
         .bind(if is_audio { "audio/ogg" } else { "video/mp4" })
         .bind(&title)
         .bind(&egress_info.egress_id)
-        // V026: inherit the parent stream's tier gate so the VOD is at
-        // least as restricted as the live stream.
-        .bind(stream.min_tier_level)
+        .bind(min_tier_level)
         .execute(pool)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?;
-
-        // Apply creator's default recording min-tier as a content gate.
-        let recording_min_tier: i32 = sqlx::query_scalar::<_, i32>(
-            "SELECT default_recording_min_tier FROM mm_creator_defaults WHERE creator_user_id = $1",
-        )
-        .bind(stream.host_user_id.as_str())
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(0);
-        if recording_min_tier > 0 {
-            if let Err(e) = state
-                .db
-                .create_content_gate(
-                    "recording",
-                    &recording_id,
-                    &stream.host_user_id,
-                    recording_min_tier,
-                    120,
-                )
-                .await
-            {
-                tracing::warn!(recording_id = %recording_id, error = %e, "Failed to create recording content gate");
-            }
-        }
     }
 
     tracing::info!(

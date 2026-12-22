@@ -1,6 +1,6 @@
 module github.com/matrixmedia/mm-switch
 
-go 1.25.0
+go 1.26.12
 
 // MatrixMedia FORK NOTE: ebml-go's webm.TrackEntry struct emits
 // CodecPrivate before TrackType in EBML, which trips ExoPlayer's

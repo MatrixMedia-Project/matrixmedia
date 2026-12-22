@@ -70,6 +70,9 @@ const LIVE: StreamInfo = {
   paywall_price_sats: null,
 };
 
+/** The live poll's longest wait (10 s and its random part). */
+const LIVE_WAIT = 12_000;
+
 /** Let pending promises and timers run under fake timers. */
 async function tick(ms: number) {
   await act(async () => {
@@ -126,7 +129,7 @@ describe.each([
     expect(screen.getByTestId('player')).toBeTruthy();
 
     // The live poll: the spent grant now answers 404.
-    await tick(4000);
+    await tick(LIVE_WAIT);
     expect(getPublicStream).toHaveBeenCalledTimes(2);
     expect(screen.getByTestId('player')).toBeTruthy();
     expect(screen.queryByText(/Stream not found|Stream not available/)).toBeNull();

@@ -11,10 +11,15 @@ interface UseStreamResult {
   refresh: () => void;
 }
 
-/** Refetch cadence while the stream is live, so an edited title shows quickly. */
-const LIVE_POLL_MS = 4000;
-/** Refetch cadence while the stream is not active (waiting to start, or ended). */
-const IDLE_POLL_MS = 5000;
+/** The wait after an answer while the stream is live. */
+const LIVE_POLL_MS = 10_000;
+/** The wait while the stream has not started yet. */
+const WAITING_POLL_MS = 5_000;
+/**
+ * The wait in a hidden tab. Not "never": a stream may start while its page
+ * waits in the background, and a viewer on LiveKit learns of the end here.
+ */
+const HIDDEN_POLL_MS = 60_000;
 
 /**
  * Answers to a refetch that say this viewer may no longer read the stream
@@ -23,11 +28,16 @@ const IDLE_POLL_MS = 5000;
 const REFUSED = new Set([401, 403, 404, 410]);
 
 /**
- * Fetches stream info and keeps it fresh: every 4 seconds while the stream is
- * live (picks up metadata edits such as a new title), every 5 seconds while it
- * is not active. Only the first load can end in `notFound` or `error`: once a
- * stream is on screen, a failed refetch keeps it there, a refusal (404, 401,
- * 403, 410) included.
+ * Fetches stream info and keeps it fresh: every 10 seconds while the stream
+ * is live (picks up metadata edits such as a new title), every 5 seconds
+ * while it waits to start, once a minute in a hidden tab, and no more once it
+ * has ended. Each wait starts after the answer and has a random part of up to
+ * 20 %, so viewers do not all ask at once. A tab that becomes visible again
+ * asks at once.
+ *
+ * Only the first load can end in `notFound` or `error`: once a stream is on
+ * screen, a failed refetch keeps it there, a refusal (404, 401, 403, 410)
+ * included.
  *
  * With a share `grantId` (from a `?grant=` share link), info comes from the
  * anonymous public-view endpoint instead of the member GET. Joining spends a
@@ -43,82 +53,95 @@ export function useStream(
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notFound, setNotFound] = useState(false);
-  const [pollStopped, setPollStopped] = useState(false);
-  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const hasStreamRef = useRef(false);
-
-  const fetchStream = useCallback(async () => {
-    if (!streamId) return;
-
-    try {
-      const info = grantId
-        ? await viewerApi.getPublicStream(streamId, grantId)
-        : await viewerApi.getStream(streamId);
-      hasStreamRef.current = true;
-      setStream(info);
-      setError(null);
-      setNotFound(false);
-    } catch (err) {
-      if (hasStreamRef.current) {
-        // A refetch that fails keeps the last stream. A share link that is
-        // refused now (spent, expired, revoked) will not answer again.
-        if (grantId && err instanceof ApiError && REFUSED.has(err.status)) {
-          setPollStopped(true);
-        }
-      } else if (err instanceof ApiError && err.status === 404) {
-        setNotFound(true);
-        setStream(null);
-      } else {
-        setError(err instanceof Error ? err.message : 'Failed to load stream');
-      }
-    } finally {
-      setLoading(false);
-    }
-  }, [streamId, grantId]);
+  const askRef = useRef<() => void>(() => {});
 
   useEffect(() => {
     setLoading(true);
     setError(null);
     setNotFound(false);
-    setPollStopped(false);
     setStream(null);
-    hasStreamRef.current = false;
+    if (!streamId) return;
 
-    void fetchStream();
+    let last: StreamInfo | null = null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let asking = false;
+    let askAgain = false;
+    /** No further answer can come: refused, not found, or unmounted. */
+    let finished = false;
 
-    return () => {
-      if (intervalRef.current) {
-        clearInterval(intervalRef.current);
-        intervalRef.current = null;
+    async function fetchStream(id: string) {
+      try {
+        const info = grantId
+          ? await viewerApi.getPublicStream(id, grantId)
+          : await viewerApi.getStream(id);
+        if (finished) return;
+        last = info;
+        setStream(info);
+        setError(null);
+      } catch (err) {
+        if (finished) return;
+        const status = err instanceof ApiError ? err.status : 0;
+        if (last) {
+          // A refetch that fails keeps the last stream. A share link that is
+          // refused now (spent, expired, revoked) will not answer again.
+          if (grantId && REFUSED.has(status)) finished = true;
+        } else if (status === 404) {
+          finished = true;
+          setNotFound(true);
+        } else {
+          setError(err instanceof Error ? err.message : 'Failed to load stream');
+        }
       }
-    };
-  }, [fetchStream]);
-
-  // Poll while the stream exists: faster when live, slower when not active
-  useEffect(() => {
-    if (intervalRef.current) {
-      clearInterval(intervalRef.current);
-      intervalRef.current = null;
+      setLoading(false);
     }
 
-    if (!notFound && !pollStopped && streamId) {
-      intervalRef.current = setInterval(
-        () => {
-          void fetchStream();
-        },
-        stream?.active ? LIVE_POLL_MS : IDLE_POLL_MS,
-      );
+    async function ask() {
+      if (finished) return;
+      if (asking) {
+        askAgain = true;
+        return;
+      }
+      clearTimeout(timer);
+      asking = true;
+      await fetchStream(streamId!);
+      asking = false;
+      if (askAgain) {
+        askAgain = false;
+        void ask();
+      } else {
+        schedule();
+      }
     }
 
-    return () => {
-      if (intervalRef.current) {
-        clearInterval(intervalRef.current);
-        intervalRef.current = null;
-      }
-    };
-  }, [stream?.active, notFound, pollStopped, streamId, fetchStream]);
+    function schedule() {
+      clearTimeout(timer);
+      if (finished || asking || last?.endedAt) return;
+      const wait = document.hidden
+        ? HIDDEN_POLL_MS
+        : last?.active
+          ? LIVE_POLL_MS
+          : WAITING_POLL_MS;
+      timer = setTimeout(() => void ask(), wait * (1 + Math.random() * 0.2));
+    }
 
-  const refresh = useCallback(() => void fetchStream(), [fetchStream]);
+    const onVisibilityChange = () => {
+      if (document.hidden) schedule();
+      else void ask();
+    };
+
+    askRef.current = () => void ask();
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    void ask();
+
+    return () => {
+      finished = true;
+      clearTimeout(timer);
+      askRef.current = () => {};
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [streamId, grantId]);
+
+  const refresh = useCallback(() => askRef.current(), []);
 
   return { stream, loading, error, notFound, refresh };
 }

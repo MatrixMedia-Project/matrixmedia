@@ -4522,6 +4522,27 @@ async fn no_transcoder_is_rented_for_a_broadcast_while_there_is_no_work_for_it()
     assert_eq!(dry.live().len(), 1, "the test boot has its machine");
 }
 
+/// An ordered relay that nothing will ever make is reported, not passed over in silence.
+#[tokio::test]
+async fn an_ordered_relay_is_reported_while_the_runner_may_not_rent_it() {
+    let Some((pool, _g)) = setup().await else {
+        return;
+    };
+    let p = relay_provider(&pool, "relays").await;
+    setting(&pool, "fleet.create_backend_fanout", "\"terraform\"").await;
+    broadcast_row(&pool, "r-1", "fanout").await;
+    let dry = Arc::new(DryRunProvider::new());
+    let ctx = ctx_with(&pool, one_zone(&p, dry), Arc::new(AlwaysLeader));
+    let t = tick(&ctx, db_now(&pool).await).await;
+    assert!(t.created.is_empty());
+    assert_eq!(t.skipped.len(), 1, "{t:?}");
+    assert!(t.skipped[0].1.contains("fleet.create_backend_fanout"));
+
+    setting(&pool, "fleet.create_backend_fanout", "\"api\"").await;
+    let t = tick(&ctx, db_now(&pool).await).await;
+    assert_eq!(t.created, ["r-1"], "{t:?}");
+}
+
 // ---- relays that never answer ------------------------------------------------------------
 
 /// Relays by address. One that has no answer set is silent.

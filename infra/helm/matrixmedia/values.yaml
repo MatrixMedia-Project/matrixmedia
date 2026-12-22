@@ -126,11 +126,24 @@ ingress:
   annotations: {}
     # cert-manager.io/cluster-issuer: letsencrypt-prod
     # nginx.ingress.kubernetes.io/proxy-body-size: "100m"
+  # The public paths, for every host below that has no `paths` of its own. Do not use `/`:
+  # mm-core serves internal routes (/_mm/internal, /_mm/appservice, /_matrix/app) and the
+  # health routes on the same port.
+  paths:
+    - /_mm/client                      # apps and web pages
+    - /_mm/fleet                       # viewer counts
+    - /mm/v1                           # sign-up, announcements
+    - /_mm/federation/v1               # other MatrixMedia servers
+    - /_mm/webhooks                    # Stripe, and rented servers that report their start
+    - /_mm/widget
+    - /_mm/admin                       # Operator Console; needs an administrator's login
+    - /.well-known/matrixmedia
+    - /.well-known/matrix/matrixmedia
   hosts:
     - host: mm.example.com
-      paths:
-        - path: /
-          pathType: Prefix
+      # paths:                    # instead of the list above
+      #   - path: /_mm/client
+      #     pathType: Prefix
   tls: []
     # - secretName: mm-tls
     #   hosts:

@@ -41,6 +41,10 @@ realm: ""                   # e.g. turn.<domain>
 externalIp: ""              # e.g. 23.158.233.18 (or a dedicated VIP)
 internalIp: ""              # node's internal IP that coturn binds; empty = bind all
 
+# Private addresses are refused as targets (templates/configmap.yaml). List here the ones
+# coturn must still reach: the media servers, if theirs are private.
+allowedPeerIps: []
+
 # Operator-managed Secret. Expected key:
 #   TURN_STATIC_SECRET — REST API shared secret (random 32B)
 secretRef:

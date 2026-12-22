@@ -169,8 +169,8 @@ Scanned all `crates/**/*.rs` for hardcoded secrets. All matches for `password|se
 
 | Risk | Rationale |
 |---|---|
-| `rsa 0.9.10` Marvin Attack | No upstream fix. Exposure limited to JWT verification in `livekit-api` and (unused) `sqlx-mysql`. Monitor RustCrypto/RSA#19. |
-| `lru 0.12.5` unsoundness | Transitive via `aws-sdk-s3`; stacked-borrows issue only, not a concrete exploit. Track `aws-sdk-s3` updates. |
+| `rsa 0.9.10` Marvin Attack (RUSTSEC-2023-0071) | Only `jsonwebtoken 10` brings it, for LiveKit tokens. Those use a shared secret (HS256), so no RSA private key is used. Fixed in `rsa 0.10`; goes away when `livekit-api` uses a `jsonwebtoken` with that version. |
+| `lru 0.12.5` unsoundness (RUSTSEC-2026-0002) | Only `aws-sdk-s3` brings it, and it does not call the affected function `iter_mut`. Fixed in `lru 0.16.3`; goes away with an update of `aws-sdk-s3`. |
 | Duplicate deps | Non-exploitable; will be reduced naturally as upstream deps upgrade. |
 | Internal crate wildcards | False positive; see fix above. |
 
@@ -178,9 +178,11 @@ Scanned all `crates/**/*.rs` for hardcoded secrets. All matches for `password|se
 
 ## CI Integration
 
-A weekly `security-audit` job has been added to `.github/workflows/ci.yml`. It runs `cargo audit` and `npm audit --audit-level=high` on all web packages. See CI file for details.
+`.github/workflows/dependency-audit.yml` runs every week and when a lock file changes: `cargo deny --all-features check advisories`, `npm audit --audit-level=high` in `web/`, and `govulncheck` in `services/mm-switch`. The findings are in the summary of each run. So far it only reports; it does not block a pull request.
+
+Image builds use the versions in `Cargo.lock` and `web/package-lock.json`, and the speech models are checked against a checksum.
 
 Recommended future additions:
-- Add `cargo deny check advisories` to the same job (blocking on new CVEs).
+- Fix or accept the known findings (for Rust in `deny.toml`, with the reason), then make the jobs required.
 - Automate `cargo update -p protobuf` via Dependabot or Renovate.
 - Add Trivy / Grype scanning for Docker images if publishing images.

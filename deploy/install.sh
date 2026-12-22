@@ -130,7 +130,7 @@ fi
 if [ -f "$MM_ROOT/.env" ]; then
   log "re-run: MM_STRIPE_SECRET_KEY, MM_STRIPE_WEBHOOK_SECRET, MM_STRIPE_CONNECT_WEBHOOK_SECRET and MM_DEMO_MODE are rewritten into .env as first-start seeds only; once mm-core has stored them, change them in Operator Console → System → Settings (see deploy/docs/settings.md)"
   for k in MM_STRIPE_SECRET_KEY MM_STRIPE_WEBHOOK_SECRET MM_STRIPE_CONNECT_WEBHOOK_SECRET MM_STRIPE_CONNECT_MODE MM_RETENTION_ENABLED MM_BACKUP_KEEP_DAYS \
-           MM_BACKUP_KEEP_MEDIA MM_BACKUP_COPY_CMD MM_BACKUP_NIGHTLY \
+           MM_BACKUP_KEEP_MEDIA MM_BACKUP_COPY_CMD MM_BACKUP_NIGHTLY MM_LIVE_ENGINE_CPUS \
            MM_RETENTION_MIN_LIFETIME MM_RETENTION_MAX_LIFETIME \
            MM_REGISTRY MM_VERSION MM_SWITCH_VERSION MM_FLEET_RUNNER \
            MM_MEDIA_WORKER MM_MEDIA_WORKER_ORPHAN_DELETE MM_SUPPORT_EMAIL; do
@@ -176,7 +176,7 @@ EOF
 # which is not the project's account, and MM_VERSION=0.8.1). Only an operator's EXPLICIT override is
 # persisted.
 for v in MM_REGISTRY MM_VERSION MM_SWITCH_VERSION MM_FLEET_RUNNER \
-         MM_BACKUP_KEEP_MEDIA MM_BACKUP_COPY_CMD MM_BACKUP_NIGHTLY \
+         MM_BACKUP_KEEP_MEDIA MM_BACKUP_COPY_CMD MM_BACKUP_NIGHTLY MM_LIVE_ENGINE_CPUS \
          MM_MEDIA_WORKER MM_MEDIA_WORKER_ORPHAN_DELETE MM_SUPPORT_EMAIL MM_BACKUP_KEEP_DAYS; do
   [ -n "${!v:-}" ] && echo "$v=${!v}" >> "$MM_ROOT/.env"
 done
@@ -226,8 +226,8 @@ render_templates
 compose_env_files
 docker compose "${MM_ENV_FILES[@]}" \
    -f "$MM_ROOT/docker-compose.yml" -p matrixmedia up -d mm-core
-# Traefik routes a container only once it reports healthy, so probing straight after the
-# recreate answered 404 on every mm-core path of a stack that was fine seconds later.
+# Traefik answers 502 for mm-core until it listens again, so probing straight after the
+# recreate failed on every mm-core path of a stack that was fine seconds later.
 wait_healthy matrixmedia 120 || die "mm-core did not become healthy after its restart; run: mmctl logs mm-core"
 # mm-core runs on its own token now: an owner session it replaced can be signed out.
 retire_old_admin_token "$DOMAIN"

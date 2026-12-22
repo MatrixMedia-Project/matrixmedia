@@ -279,7 +279,7 @@ check trusts the peer address, so **set the token wherever something NATs traffi
 mm-core's port**: a published `-p 6167` over IPv6 (Docker's userland proxy makes the
 client appear as the bridge gateway), rootless Docker, or a Kubernetes NodePort /
 LoadBalancer Service with `externalTrafficPolicy: Cluster`. On Kubernetes, set it in any
-case: the Helm ingress publishes all of mm-core.
+case: an Ingress with a path of its own, such as `/`, publishes this route too.
 
 mm-core also reads `MM_ALERT_WEBHOOK_TOKEN_FROM_FILE` (a file under `/run/secrets/`) if you
 mount the token as a Docker secret yourself; the compose template does not.

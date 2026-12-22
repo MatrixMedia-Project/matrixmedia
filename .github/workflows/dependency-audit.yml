@@ -1,0 +1,88 @@
+name: dependency-audit
+
+# Compares the dependencies in the lock files with the public lists of known weaknesses:
+# every week, because the lists grow while the lock files stay the same, and when a lock file
+# changes.
+#
+# It only reports so far: a job with findings is red, but the workflow passes. Once the known
+# findings are fixed or accepted (for Rust in deny.toml, with the reason), remove
+# `continue-on-error` and make the jobs required.
+
+on:
+  schedule:
+    - cron: '17 5 * * 1'
+  pull_request:
+    branches: [main, development]
+    paths:
+      - 'Cargo.lock'
+      - 'deny.toml'
+      - 'web/package-lock.json'
+      - 'services/mm-switch/go.mod'
+      - 'services/mm-switch/go.sum'
+      - '.github/workflows/dependency-audit.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dependency-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash      # with pipefail: a finding must not be hidden by the `tee` after it
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
+        with:
+          tool: cargo-deny@0.19.0
+      - name: Check the Rust crates
+        run: cargo deny --all-features check advisories 2>&1 | tee audit.txt
+      - name: Summary
+        if: always()
+        run: |
+          { echo '### Rust'; grep -oE 'RUSTSEC-[0-9]{4}-[0-9]+' audit.txt | sort -u \
+              | sed 's|.*|- [&](https://rustsec.org/advisories/&)|'; } >> "$GITHUB_STEP_SUMMARY"
+
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - name: Check the npm packages
+        working-directory: web
+        run: npm audit --audit-level=high 2>&1 | tee ../audit.txt
+      - name: Summary
+        if: always()
+        run: |
+          { echo '### Web'; echo '```'; tail -n 12 audit.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: services/mm-switch/go.mod
+          cache-dependency-path: services/mm-switch/go.sum
+      - name: Check the Go modules
+        working-directory: services/mm-switch
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./... 2>&1 | tee ../../audit.txt
+      - name: Summary
+        if: always()
+        run: |
+          { echo '### mm-switch'; grep -oE 'GO-[0-9]{4}-[0-9]+' audit.txt | sort -u \
+              | sed 's|.*|- [&](https://pkg.go.dev/vuln/&)|'; } >> "$GITHUB_STEP_SUMMARY"

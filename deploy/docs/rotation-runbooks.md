@@ -57,8 +57,9 @@ for you.
 | `POSTGRES_APP_PASS` | yes | yes (init SQL, future rebuilds) | `ALTER ROLE mm_app` | none (runbook C) |
 | `POSTGRES_FLEET_RUNNER_PASS` | no | no (compose interpolation) | `ALTER ROLE mm_fleet_runner` | mm-fleet-runner (runbook C) |
 | `POSTGRES_MEDIA_WORKER_PASS` | no | no (compose interpolation) | `ALTER ROLE mm_media_worker` | mm-media-worker (runbook C) |
+| `POSTGRES_CAPTION_WORKER_PASS` | no | no (compose interpolation) | `ALTER ROLE mm_caption_worker` | mm-caption-worker (runbook C) |
 | `REDIS_PASSWORD` | no | yes (`livekit.yaml`) | — | lk-redis, livekit, livekit-egress, livekit-ingress |
-| `TURN_PASS` | no | no | — | coturn, mm-switch |
+| `TURN_PASS` | no | no | — | coturn |
 | `MM_SYNAPSE_ADMIN_TOKEN` | no | no | `@mm-core` re-login (`capture_admin_token`), old token signed out | mm-core |
 | `LK_API_KEY`, `TURN_USER` | paired literals — rotate only together with their paired secret | | | |
 
@@ -126,7 +127,7 @@ cost is bounded by one re-login per user.
 ## Runbook C: Postgres passwords
 
 Covers `POSTGRES_SYNAPSE_PASS`, `POSTGRES_APP_ADMIN_PASS`, `POSTGRES_APP_PASS`,
-`POSTGRES_FLEET_RUNNER_PASS`, `POSTGRES_MEDIA_WORKER_PASS`.
+`POSTGRES_FLEET_RUNNER_PASS`, `POSTGRES_MEDIA_WORKER_PASS`, `POSTGRES_CAPTION_WORKER_PASS`.
 
 **Why tricky.** The compose env vars (`POSTGRES_PASSWORD`,
 `POSTGRES_PASSWORD_FILE`) are **initdb-only** — they set the password the
@@ -290,6 +291,15 @@ option, so the firewall rule is the version-independent answer. Engines older th
 (25.0.5 on the 25 line, 23.0.11 on the 23 line) also forward an internal network's DNS queries
 for external names through the host's resolver, a way out for a compromised container
 (CVE-2024-29018): keep the engine patched.
+
+**`POSTGRES_CAPTION_WORKER_PASS`** (`mm_caption_worker` — used live by mm-caption-worker, which
+always runs). Nothing to enable: the installer, `mmctl upgrade` and `mmctl restore` create the
+role from `deploy/sql/mm_caption_worker_role.sql` and set its password. `mmctl rotate` alters
+the role and recreates the worker; a caption job that was running starts again. It refuses when
+`docker-compose.yml` is older than the role and still gives the worker the owner's login: re-run
+`install.sh` first. The worker's network, `mm-captions-net`, has no internet, but like
+`mm-ads-net` it reaches the host at the bridge's gateway address. To close that too, use the
+rule of step 2 above with the bridge name `mm-captions0`.
 
 **Interrupted mid-rotation?** env/DB mismatch → the consumer crash-loops on
 reconnect. Rollback: `ALTER ROLE ... PASSWORD` back to the old value via the
@@ -470,7 +480,7 @@ runner is stopped nothing is rented, destroyed or swept.
     nothing is left on it.
 - `REDIS_PASSWORD`: upsert → re-render (`livekit.yaml`) → recreate lk-redis,
   then livekit + egress + ingress together. Active calls drop.
-- `TURN_PASS`: upsert → recreate coturn, then mm-switch. Established relays
+- `TURN_PASS`: upsert → recreate coturn. Established relays
   drop and ICE-restart.
 - `MM_SYNAPSE_ADMIN_TOKEN`: not generated — it is a session of mm-core's own
   Synapse account, `@mm-core:<domain>`. `mmctl rotate` signs that account in
@@ -537,6 +547,7 @@ Rollback:
    # POSTGRES_APP_ADMIN_PASS: role=mm_admin svc=mm-postgres su=postgres db=postgres
    # POSTGRES_APP_PASS:       role=mm_app   svc=mm-postgres su=postgres db=postgres
    # POSTGRES_FLEET_RUNNER_PASS: role=mm_fleet_runner svc=mm-postgres su=postgres db=postgres
+   # POSTGRES_CAPTION_WORKER_PASS: role=mm_caption_worker svc=mm-postgres su=postgres db=postgres
    # POSTGRES_SYNAPSE_PASS:   role=synapse  svc=postgres    su=synapse  db=synapse
    key=POSTGRES_APP_ADMIN_PASS role=mm_admin svc=mm-postgres su=postgres db=postgres
    : "${MM_ROOT:=/opt/mm}"

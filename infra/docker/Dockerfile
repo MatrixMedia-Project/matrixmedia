@@ -51,7 +51,7 @@ RUN --mount=type=cache,id=matrixmedia-cargo-registry,target=/usr/local/cargo/reg
     --mount=type=cache,id=matrixmedia-cargo-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=matrixmedia-target-mm-core,target=/build/target,sharing=locked \
     find crates mm-core -type f -exec touch {} + && \
-    cargo build --release -p mm-server -p mm-fleet-runner -p mm-media-worker -p mm-caption-worker --features mm-server/s3 && \
+    cargo build --release -p mm-server -p mm-fleet-runner -p mm-media-worker -p mm-caption-worker --features mm-server/s3 --locked && \
     cp target/release/mm-server /usr/local/bin/mm-server && \
     cp target/release/mm-fleet-runner /usr/local/bin/mm-fleet-runner && \
     cp target/release/mm-media-worker /usr/local/bin/mm-media-worker && \
@@ -140,9 +140,12 @@ COPY --from=whisper-builder /whisper/build/bin/whisper-cli /usr/local/bin/whispe
 # the slim runtime only has what we copy. Static build makes this vacuous;
 # the ldd guard fails the image build if that ever regresses.
 RUN ! ldd /usr/local/bin/whisper-cli 2>/dev/null | grep -q 'not found'
-ADD https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin /models/ggml-small.bin
+# The address names one version of the file, and the build stops if the content is another.
+ADD --checksum=sha256:ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small-q5_1.bin /models/ggml-small.bin
 RUN chmod 644 /models/ggml-small.bin
 COPY --from=builder /usr/local/bin/mm-caption-worker /usr/local/bin/mm-caption-worker
+# MM_CAPTION_WORK_DIR in the compose file. A new volume mounted here takes over the owner.
+RUN install -d -o matrixmedia -g matrixmedia -m 0700 /work
 USER matrixmedia
 ENTRYPOINT ["mm-caption-worker"]
 
@@ -161,7 +164,7 @@ COPY --from=whisper-builder /whisper/build/bin/whisper-server /usr/local/bin/whi
 # Same static-link reasoning as caption-worker: fail the build if the slim
 # runtime cannot satisfy the binary.
 RUN ! ldd /usr/local/bin/whisper-server 2>/dev/null | grep -q 'not found'
-ADD https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en-q5_1.bin /models/ggml-base.en.bin
+ADD --checksum=sha256:4baf70dd0d7c4247ba2b81fafd9c01005ac77c2f9ef064e00dcf195d0e2fdd2f https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.en-q5_1.bin /models/ggml-base.en.bin
 # Remote ADDs land root-owned 600; the matrixmedia runtime must read the model.
 USER root
 RUN chmod 644 /models/ggml-base.en.bin

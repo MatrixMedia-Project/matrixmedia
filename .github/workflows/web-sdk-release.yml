@@ -87,10 +87,12 @@ jobs:
         working-directory: web
         run: npm run test
 
+      # This action and the next get a release key, so they are named by commit: a tag can be
+      # moved to other code. To update, take the commit of the new tag and change both.
       # Minted after npm ci/build/test so dependency scripts never see it.
       - name: Mint release app token
         id: app-token
-        uses: actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         with:
           client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
@@ -98,7 +100,7 @@ jobs:
           permission-pull-requests: write
 
       - name: Create Release PR or Publish
-        uses: changesets/action@v1
+        uses: changesets/action@a45c4d594aa4e2c509dc14a9f2b3b67ba3780d0d # v1
         with:
           # The changesets monorepo lives under web/, so the action must run
           # there to find web/.changeset (otherwise: "no .changeset directory").

@@ -3085,12 +3085,12 @@ name = "mm-caption-worker"
 version = "0.12.1"
 dependencies = [
  "anyhow",
- "mm-core",
  "mm-db",
- "serde",
+ "mm-media-worker",
  "sqlx",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
 ]

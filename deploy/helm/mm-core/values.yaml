@@ -87,6 +87,18 @@ ingress:
   className: traefik
   host: ""                   # e.g. mm.<domain>
   annotations: {}
+  # The public paths. Do not use `/`: mm-core serves internal routes (/_mm/internal,
+  # /_mm/appservice, /_matrix/app) and the health routes on the same port.
+  paths:
+    - /_mm/client                      # apps and web pages
+    - /_mm/fleet                       # viewer counts
+    - /mm/v1                           # sign-up, announcements
+    - /_mm/federation/v1               # other MatrixMedia servers
+    - /_mm/webhooks                    # Stripe, and rented servers that report their start
+    - /_mm/widget
+    - /_mm/admin                       # Operator Console; needs an administrator's login
+    - /.well-known/matrixmedia
+    - /.well-known/matrix/matrixmedia
   tls:
     enabled: false           # cloudflared/Cloudflare edge handles TLS
 

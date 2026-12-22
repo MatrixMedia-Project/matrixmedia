@@ -746,7 +746,7 @@ _rollback_step() {
   # Its table of secrets matches what `mmctl rotate` alters, one line per altered secret.
   rows="$(printf '%s\n' "$block" \
     | sed -n 's/^# \(POSTGRES_[A-Z_]*\): *role=\([a-z_]*\) *svc=\([a-z-]*\) *su=\([a-z]*\) *db=\([a-z]*\)$/\1 \2 \3 \4 \5/p')"
-  [ "$(printf '%s\n' "$rows" | wc -l | tr -d ' ')" -eq 4 ]
+  [ "$(printf '%s\n' "$rows" | wc -l | tr -d ' ')" -eq 5 ]
   while read -r key role svc su db; do
     alter="$(_rotate_plan "$key" | cut -d'|' -f4)"
     [[ "$alter" == alter_* ]] || { echo "$key is not altered by mmctl rotate"; return 1; }

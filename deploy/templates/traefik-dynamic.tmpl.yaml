@@ -5,8 +5,7 @@ http:
     # Synapse's reverse-proxy guide says not to expose the admin API. mm-core calls it on
     # the internal network (MM_MATRIX_HOMESERVER_URL=http://synapse:8008) and the installer
     # through docker exec, never through here. /_synapse/client (SSO, password reset,
-    # consent pages) stays routed. Keep this rule identical to the matrix-synapse label on
-    # the synapse service in deploy/docker-compose.tmpl.yml: Traefik runs both providers.
+    # consent pages) stays routed.
     matrix-synapse:
       rule: "Host(`matrix.${MM_DOMAIN}`) && !PathPrefix(`/_mm`) && !PathPrefix(`/mm/v1`) && !PathPrefix(`/livekit`) && !PathPrefix(`/lk-jwt`) && !PathPrefix(`/_synapse/admin`)"
       entryPoints:
@@ -164,11 +163,6 @@ http:
         certResolver: production
 
     # ── Element Call (call subdomain) ─────────────────────────────────────────
-    # FILE-routed, not docker-labelled: the compose service sets
-    # traefik.enable=false, so this file is the one place call routing lives and
-    # it behaves identically whatever Docker version the host runs (cutover: NEW
-    # stays on Docker 29, no downgrade). Keep in lockstep with the comment on the
-    # element-call service in deploy/docker-compose.tmpl.yml.
     element-call:
       rule: "Host(`call.${MM_DOMAIN}`)"
       entryPoints:
@@ -180,9 +174,8 @@ http:
         certResolver: production
 
     # ── lk-jwt-service ────────────────────────────────────────────────────────
-    # Same file-routing as element-call. Priority 200 keeps it ahead of the
-    # Synapse catch-all (which excludes /lk-jwt explicitly — keep both in
-    # lockstep), and lk-jwt-strip reproduces the old label middleware.
+    # Priority 200 keeps it ahead of the Synapse catch-all (which excludes /lk-jwt
+    # explicitly — keep both in lockstep), and lk-jwt-strip removes the prefix.
     lk-jwt-health:
       rule: "Host(`matrix.${MM_DOMAIN}`) && Path(`/lk-jwt/healthz`)"
       priority: 300
@@ -223,8 +216,6 @@ http:
     # ── mm-switch ─────────────────────────────────────────────────────────────
     # /metrics and /health are unauthenticated operational endpoints: excluded from
     # the internet-facing route (internal scrapers reach mm-switch:7890 directly).
-    # Keep this rule in lockstep with the mm-switch Traefik label in
-    # deploy/docker-compose.tmpl.yml.
     # /api/viewers was public for the viewer-count UI. DECIDED 2026-09-24 (FR-349b):
     # it is now authenticated at the APPLICATION layer via
     # MM_SWITCH_PRIVATE_VIEWER_LIST, because viewer ids embed Matrix user ids and
@@ -253,6 +244,10 @@ http:
         stsPreload: true
         forceSTSHeader: true
         stsSeconds: 31536000
+        # A browser must not guess a type for a file from a user and run it as a page.
+        contentTypeNosniff: true
+        # Other sites learn the name of this server, never the full address of a page.
+        referrerPolicy: strict-origin-when-cross-origin
 
     lnbits-strip:
       stripPrefix:

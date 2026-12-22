@@ -62,7 +62,9 @@ pub fn error_kind(e: &ProviderError) -> &'static str {
     match e {
         // A read that timed out is "provider unreachable — retrying" to the dashboard, the
         // same as any transient failure; only a create tells the two apart.
-        ProviderError::Transient(_) | ProviderError::Timeout(_) => "transient",
+        ProviderError::Transient(_) | ProviderError::Timeout(_) | ProviderError::Deleting(_) => {
+            "transient"
+        }
         ProviderError::Permanent(_) => "permanent",
         ProviderError::Capacity(_) => "capacity",
         ProviderError::Quota(_) => "quota",

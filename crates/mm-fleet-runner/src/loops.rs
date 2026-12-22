@@ -173,6 +173,7 @@ async fn fleet_loop(parts: RunnerParts, cancel: CancellationToken) {
             .and_then(Path::parent)
             .map(mm_fleet::tfvars::TfvarsWriter::new),
         backoff: mm_fleet::rent::BACKOFF.to_vec(),
+        rent_window: crate::fleet_loop::RENT_WINDOW,
     };
     let mut t = tokio::time::interval(Duration::from_secs(FLEET_TICK_SECS));
     t.set_missed_tick_behavior(MissedTickBehavior::Delay);

@@ -50,6 +50,7 @@ pub fn due_for_reaping(now: DateTime<Utc>, nodes: &[ObservedNode]) -> Vec<&Obser
 /// scraping metrics.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SweepReport {
+    /// Destroyed, or being deleted by a provider that accepted the destroy.
     pub reaped: Vec<String>,
     pub failed: Vec<String>,
     /// Nodes past their deadline whose destroy was deferred to a billing boundary
@@ -161,7 +162,31 @@ where
             continue;
         }
 
-        match store.teardown(provider, &node.teardown_target()).await {
+        let torn_down = store.teardown(provider, &node.teardown_target()).await;
+        let accepted = matches!(
+            &torn_down,
+            Err(StoreError::Provider { source, .. }) if source.is_deleting()
+        );
+        if accepted && node.state == NodeState::Destroying {
+            // Counted, and logged, when its destroy was first accepted.
+            tracing::info!(node = %node.mm_node_id, "the provider is still deleting this node");
+            continue;
+        }
+        match torn_down {
+            _ if accepted => {
+                FLEET_REAPER_DEADLINE_KILLS
+                    .with_label_values(&[node.flavor.as_str()])
+                    .inc();
+                tracing::warn!(
+                    node = %node.mm_node_id,
+                    flavor = %node.flavor,
+                    overrun_secs = overrun,
+                    "fleet node destroyed by DEADLINE, not by teardown — the normal path did \
+                     not run; the provider is deleting it and it stays destroying until it is \
+                     gone"
+                );
+                report.reaped.push(node.mm_node_id.as_str().to_string());
+            }
             Ok(()) => {
                 FLEET_REAPER_DEADLINE_KILLS
                     .with_label_values(&[node.flavor.as_str()])
@@ -282,7 +307,13 @@ pub async fn sweep_orphans(
     }
 
     for id in orphans(&at_provider, &known) {
-        match provider.destroy(&id).await {
+        let destroyed = match provider.destroy(&id).await {
+            // Accepted: this machine was found and is being removed, which is what the count
+            // and its alert are about. Should it not go away, the next sweep finds it again.
+            Err(e) if e.is_deleting() => Ok(()),
+            r => r,
+        };
+        match destroyed {
             Ok(()) => {
                 FLEET_ORPHANS_DESTROYED
                     .with_label_values(&[provider.name()])

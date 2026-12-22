@@ -104,10 +104,11 @@ impl std::fmt::Debug for HetznerProvider {
 
 impl HetznerProvider {
     pub const DEFAULT_BASE_URL: &'static str = "https://api.hetzner.cloud/v1";
-    /// 5 s × 60 = up to five minutes for a delete to settle. No published figure
-    /// exists; the bound matters more than the number.
+    /// One look 5 s after the delete, which is enough for most. One that takes longer is
+    /// [`ProviderError::Deleting`] and is looked at again on the caller's next round: waiting
+    /// for it here would hold up every other machine.
     pub const DEFAULT_SETTLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-    pub const DEFAULT_SETTLE_POLLS: u32 = 60;
+    pub const DEFAULT_SETTLE_POLLS: u32 = 1;
     /// The list endpoints page at 50 at most.
     const LIST_PER_PAGE: u32 = 50;
     /// The most list pages a read follows. The catalogue fits on one page today;
@@ -401,6 +402,9 @@ struct Server {
     /// When Hetzner created it. Absent → `None` → the sweeper spares it.
     #[serde(default)]
     created: Option<chrono::DateTime<chrono::Utc>>,
+    /// `running`, `deleting`, …
+    #[serde(default)]
+    status: String,
     #[serde(default)]
     public_net: ServerPublicNet,
     #[serde(default)]
@@ -615,7 +619,8 @@ impl Provider for HetznerProvider {
     }
 
     /// Remove the instance. Hetzner's delete is queued: this returns Ok only once a
-    /// GET says 404, so a queued-but-failed delete is retried rather than forgotten.
+    /// GET says 404, and [`ProviderError::Deleting`] while it does not, so a queued-but-failed
+    /// delete is retried rather than forgotten.
     ///
     /// Idempotent as the trait requires: a server that is already gone is Ok.
     async fn destroy(&self, provider_id: &str) -> Result<(), ProviderError> {
@@ -633,7 +638,16 @@ impl Provider for HetznerProvider {
         }
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            return Err(Self::classify(status, &body));
+            let refused = Self::classify(status, &body);
+            // A server that an earlier delete is still working on refuses another one. The
+            // server itself says whether that is the reason.
+            return match self.get_server(id).await {
+                Ok(None) => Ok(()),
+                Ok(Some(s)) if s.status == "deleting" => {
+                    Err(ProviderError::Deleting(format!("server {id}")))
+                }
+                _ => Err(refused),
+            };
         }
         for poll in 0..=self.settle_polls {
             if poll > 0 {
@@ -644,9 +658,7 @@ impl Provider for HetznerProvider {
                 Some(_) => continue,
             }
         }
-        Err(ProviderError::Transient(format!(
-            "server {id} still exists after the delete settled"
-        )))
+        Err(ProviderError::Deleting(format!("server {id}")))
     }
 
     /// Every server carrying the fleet tag in this location. A server whose location

@@ -42,6 +42,16 @@ describe('captionBadgeOf', () => {
     });
   });
 
+  it('is none for a deleted recording, whose captions are deleted too', () => {
+    for (const caption_status of ['ready', 'failed', 'processing'] as const) {
+      expect(captionBadgeOf({ status: 'deleted', caption_status })).toEqual({
+        state: 'none',
+        langCount: 0,
+        label: 'none',
+      });
+    }
+  });
+
   it('treats a recording still being produced as processing', () => {
     for (const status of ['recording', 'processing', 'paused'] as const) {
       expect(captionBadgeOf({ status }).state).toBe('processing');

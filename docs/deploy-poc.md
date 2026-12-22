@@ -84,12 +84,12 @@ Create `docker-compose.yml`:
 services:
   # ---------- mm-core (API server) ----------
   mm-core:
-    image: argiad/mm-core:0.6.0
+    image: ghcr.io/matrixmedia-project/matrixmedia-mm-core:0.12.1
     ports:
       - "6167:6167"
     environment:
       # --- Database ---
-      MM_DATABASE_URL: "sqlite://data/matrixmedia.db?mode=rwc"
+      MM_DATABASE_URL: "postgresql://matrixmedia:${POSTGRES_PASSWORD}@postgres:5432/matrixmedia"
       MM_POSTGRES_URL: "postgresql://matrixmedia:${POSTGRES_PASSWORD}@postgres:5432/matrixmedia"
 
       # --- Matrix homeserver ---
@@ -126,7 +126,7 @@ services:
 
   # ---------- mm-switch (WebRTC media router) ----------
   mm-switch:
-    image: argiad/mm-switch:0.5.4
+    image: ghcr.io/matrixmedia-project/matrixmedia-mm-switch:0.12.1
     ports:
       - "7890:7890"
       - "50100-50300:50100-50300/udp"
@@ -201,7 +201,7 @@ curl -H "Authorization: Bearer $MM_ADMIN_TOKEN" \
   http://localhost:6167/_mm/admin/v1/health
 
 # Check mm-switch
-curl http://localhost:7890/api/sources
+curl http://localhost:7890/health
 
 # Check system health (mm-core + mm-switch + DB)
 curl -H "Authorization: Bearer $MM_ADMIN_TOKEN" \
@@ -427,7 +427,7 @@ spec:
     spec:
       containers:
         - name: mm-core
-          image: argiad/mm-core:0.6.0
+          image: ghcr.io/matrixmedia-project/matrixmedia-mm-core:0.12.1
           ports:
             - containerPort: 6167
           envFrom:
@@ -435,7 +435,7 @@ spec:
                 name: mm-core-secrets
           readinessProbe:
             httpGet:
-              path: /_mm/admin/v1/health
+              path: /readyz        # answers without a login, once the database does
               port: 6167
 ---
 # mm-core Service: ClusterIP behind Ingress
@@ -461,7 +461,7 @@ spec:
       hostNetwork: true  # required for UDP media
       containers:
         - name: mm-switch
-          image: argiad/mm-switch:0.5.4
+          image: ghcr.io/matrixmedia-project/matrixmedia-mm-switch:0.12.1
           env:
             - name: MM_SWITCH_PUBLIC_IP
               valueFrom:

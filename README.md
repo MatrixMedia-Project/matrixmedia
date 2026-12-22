@@ -1,4 +1,4 @@
-[![Rust](https://img.shields.io/badge/rust-1.82%2B-orange?logo=rust)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/rust-1.94.1%2B-orange?logo=rust)](https://www.rust-lang.org/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Tests](https://img.shields.io/badge/tests-137%20passing-brightgreen)]()
 [![Docker Image](https://img.shields.io/badge/docker-130%20MB-2496ED?logo=docker)](infra/docker/Dockerfile)

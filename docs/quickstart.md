@@ -6,7 +6,7 @@ This guide walks through setting up a local MatrixMedia development environment 
 
 ## Prerequisites
 
-- **Rust** 1.82+ (`rustup update stable`)
+- **Rust** 1.94.1+ (`rustup` installs the version in `rust-toolchain.toml` by itself)
 - **Docker** and **Docker Compose** v2
 - **Node.js** 20+ and **pnpm** (for the widget/web packages)
 - **curl** (for verification commands)

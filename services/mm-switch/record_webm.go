@@ -16,10 +16,13 @@
 // + AVFoundation all play VP8/Opus WebM natively.
 //
 // Pause/resume: the file handle stays open the entire session. While
-// paused, packets are dropped and a per-track "pause shift" is
-// accumulated. When resuming, the pause shift is added to the
-// timestamp baseline so the file's timeline collapses out the gap —
-// no "30 second freeze frame" in the output.
+// paused, packets are dropped; the file goes on right after the last
+// block written — no "30 second freeze frame" in the output.
+//
+// Time in the file: both tracks are placed on ONE timeline, by when
+// their packets arrived (see trackClock). Each track counting from its
+// own first block put the picture behind the sound by however long the
+// first keyframe took, and the block sorter then threw it away.
 
 package main
 
@@ -35,6 +38,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/at-wat/ebml-go/mkvcore"
 	"github.com/at-wat/ebml-go/webm"
 	"github.com/pion/rtp"
 	"github.com/pion/rtp/codecs"
@@ -90,14 +94,56 @@ const (
 	// writer goroutine to flush the queue — a wedged volume must not
 	// hang the finalise HTTP handler (and mm-core's stream-end path).
 	recorderDrainTimeout = 5 * time.Second
+	// recorderMaxTrackLag is how far one track may fall behind the other
+	// before the file goes on without it. It must exceed
+	// recorderVP8MaxDelay, for which the sample builder holds pictures back.
+	recorderMaxTrackLag = time.Second
+	// recorderPictureWait: how long a new recording waits for its first
+	// keyframe, so that the file begins with a picture. After that it
+	// begins with the sound, and the picture joins in at its own time.
+	recorderPictureWait = 3 * time.Second
+	// recorderJoinGapMs separates what was written before a pause or a
+	// re-publish from what follows: one Opus frame.
+	recorderJoinGapMs = 20
 )
 
 // recorderItem is one queued unit of work for the async writer.
 type recorderItem struct {
 	kind string
 	pkt  *rtp.Packet
-	// rebase: the first packet of this track from a new source (see moveTo).
-	rebase bool
+	at   time.Time // when it arrived
+	// section: which uninterrupted stretch of the recording it belongs to. Resume and
+	// moveTo begin a new one.
+	section uint32
+}
+
+// trackClock turns one track's RTP timestamps into places in the file (ms). RTP clocks
+// start at a random value, so a track is anchored on its first packet of each section:
+// that one goes where its arrival puts it, the rest follow by timestamp.
+type trackClock struct {
+	rate    int64  // RTP ticks per ms
+	section uint32 // the section it is anchored in; 0 = not yet
+	rtp     uint32 // the timestamp placed last
+	ticks   int64  // and its place in the file
+	lastMs  int64  // place of the last block written; -1 = none
+}
+
+func (c *trackClock) anchor(section, ts uint32, ms int64) {
+	c.section, c.rtp, c.ticks = section, ts, ms*c.rate
+}
+
+// place counts from the timestamp before, so it survives the 32-bit wrap (after 13 hours
+// of video).
+func (c *trackClock) place(ts uint32) int64 {
+	c.ticks += int64(int32(ts - c.rtp))
+	c.rtp = ts
+	return c.ticks / c.rate
+}
+
+// soundFrame is an Opus frame and its place in the file.
+type soundFrame struct {
+	ms   int64
+	data []byte
 }
 
 // WebMRecorder writes a single .webm to disk by subscribing to a
@@ -111,6 +157,9 @@ type WebMRecorder struct {
 	// releaseFiles ends the hold on the recording's files that record-start took (see
 	// recordingUse). Set once, before the recorder is registered.
 	releaseFiles func()
+
+	// now is time.Now; tests set their own clock.
+	now func() time.Time
 
 	mu      sync.Mutex
 	state   RecordingState
@@ -139,59 +188,32 @@ type WebMRecorder struct {
 	// hand-rolled assembler this replaces appended payloads in ARRIVAL order,
 	// so every duplicate or late packet was glued into whatever frame was
 	// being built (the 2026-10-08 corrupt recordings). nil once finalised.
-	vp8Builder   *samplebuilder.SampleBuilder
-	vp8FirstSeen bool
-	vp8FirstRTP  uint32
-	vp8LastRTP   uint32 // last RTP ts written (for pause shift maths)
-	vp8WroteKey  bool   // a keyframe has begun the file; until then we drop
-	//                     leading inter-frames so the VOD is decodable (a file
-	//                     that starts on a P-frame is a black-screen recording)
+	vp8Builder  *samplebuilder.SampleBuilder
+	vp8WroteKey bool // a keyframe has begun the track; until then we drop
+	//                    leading inter-frames so the VOD is decodable (a file
+	//                    that starts on a P-frame is a black-screen recording)
 	// vp8AwaitKey: a frame went missing for good, so every inter-frame after
 	// it references a picture the decoder never had. Skip to the next
 	// keyframe rather than write garbage.
-	vp8AwaitKey   bool
-	vp8LastPID    uint16 // PictureID of the last frame built, for spotting a missing one
-	vp8HavePID    bool
-	lastKeyReq    time.Time // last keyframe request sent on the recording's behalf
-	lastVideoTsMs int64     // ms position of the last written video block ≈ duration
+	vp8AwaitKey bool
+	vp8LastPID  uint16 // PictureID of the last frame built, for spotting a missing one
+	vp8HavePID  bool
+	lastKeyReq  time.Time // last keyframe request sent on the recording's behalf
 
-	// Opus depacketizer — every RTP packet carries one complete frame.
-	opusFirstSeen bool
-	opusFirstRTP  uint32
-	opusLastRTP   uint32
-
-	// Pause-shift accumulator (in RTP units, per-track). When recording
-	// is resumed we increment this by (resume_rtp - last_rtp_kept) so
-	// the file timeline stays continuous.
-	vp8Shift  uint32
-	opusShift uint32
-
-	// Track latest RTP seen across the whole pipeline (even while paused)
-	// so we can compute the resume shift the moment the next packet
-	// arrives.
-	lastSeenVideoRTP uint32
-	lastSeenAudioRTP uint32
-	pausedAtVideo    uint32 // last RTP we kept for video
-	pausedAtAudio    uint32 // last RTP we kept for audio
+	// The file's timeline. Guarded by mu.
+	section   uint32    // stamped on arriving packets; never 0
+	atSection uint32    // the section the writer has reached
+	zero      time.Time // the arrival time that is 0 ms in the file; a new section moves it
+	started   bool      // something has been written, so what is 0 ms no longer changes
+	video     trackClock
+	audio     trackClock
+	// held is the sound waiting for the first keyframe (see recorderPictureWait).
+	held []soundFrame
 
 	// pausedByHold: this pause was made by a programme hold (pauseForHold), not by the
 	// host, so lifting the hold may resume it. Guarded by mu.
 	pausedByHold bool
-
-	// Set by moveTo, per track: the next packet of that track comes from a new source,
-	// whose RTP timeline has nothing to do with the old one. onPacket hands the flag to
-	// that packet (it is cleared once the packet is queued), and its handler rebases the
-	// track so the packet lands one frame after the last block written. Guarded by mu.
-	vp8RebasePending  bool
-	opusRebasePending bool
 }
-
-// One frame on each track's RTP clock: where moveTo puts a new source's first packet
-// after the last one written (a 30 fps video frame, a 20 ms Opus frame).
-const (
-	vp8FrameTicks  = 90000 / 30
-	opusFrameTicks = 48000 / 50
-)
 
 // errRecordingExists: this recording has a file already, and it is never overwritten.
 var errRecordingExists = errors.New("recording_exists")
@@ -286,7 +308,13 @@ func NewWebMRecorder(id, path string, src *WebRTCSource) (*WebMRecorder, error) 
 			},
 		},
 	}
-	ws, err := webm.NewSimpleBlockWriter(f, tracks)
+	ws, err := webm.NewSimpleBlockWriter(f, tracks, mkvcore.WithBlockInterceptor(
+		// A block that is late all the same is written where it belongs. Dropping one
+		// inter-frame would spoil the picture up to the next keyframe.
+		mkvcore.MustBlockInterceptor(mkvcore.NewMultiTrackBlockSorter(
+			mkvcore.WithMaxTimescaleDelay(recorderMaxTrackLag.Milliseconds()),
+			mkvcore.WithSortRule(mkvcore.BlockSorterWriteOutdated),
+		))))
 	if err != nil {
 		f.Close()
 		os.Remove(path) // ours, and it would block the next attempt
@@ -311,6 +339,10 @@ func NewWebMRecorder(id, path string, src *WebRTCSource) (*WebMRecorder, error) 
 		audioTrack: ws[1],
 		async:      mode == recorderModeAsync,
 		vp8Builder: newVP8SampleBuilder(),
+		now:        time.Now,
+		section:    1,
+		video:      trackClock{rate: 90, lastMs: -1},
+		audio:      trackClock{rate: 48, lastMs: -1},
 
 		releaseFiles: func() {},
 	}
@@ -335,8 +367,7 @@ func NewWebMRecorder(id, path string, src *WebRTCSource) (*WebMRecorder, error) 
 
 // writeLoop is the single consumer of the async write queue. It owns
 // all VP8 assembly + disk I/O for the recorder, preserving packet
-// order (single channel, single consumer) so the pause-shift timeline
-// bookkeeping keeps its existing semantics. A panic anywhere in the
+// order (single channel, single consumer). A panic anywhere in the
 // muxer path is contained here instead of killing the process.
 func (r *WebMRecorder) writeLoop(queue <-chan recorderItem) {
 	// Registered first so it runs last: the queue-depth series is
@@ -364,9 +395,9 @@ func (r *WebMRecorder) process(item recorderItem) {
 		if r.refuseCodec() {
 			return
 		}
-		r.handleVP8(item.pkt, item.rebase)
+		r.handleVP8(item)
 	case "audio":
-		r.handleOpus(item.pkt, item.rebase)
+		r.handleOpus(item)
 	}
 }
 
@@ -391,9 +422,8 @@ func (r *WebMRecorder) refuseCodec() bool {
 }
 
 // moveTo carries the recording over to src, the source that replaced its own under the
-// same id (see MediaSwitch.ReplaceProgramme): same file, same state. Each track is rebased
-// on its first packet from src (see vp8RebasePending), which also takes the place of
-// Resume's pause shift for that track. A no-op once the recording is closed.
+// same id (see MediaSwitch.ReplaceProgramme): same file, same state, a new section. A
+// no-op once the recording is closed.
 func (r *WebMRecorder) moveTo(src *WebRTCSource) {
 	r.mu.Lock()
 	if r.closed {
@@ -409,16 +439,16 @@ func (r *WebMRecorder) moveTo(src *WebRTCSource) {
 	if unsub != nil {
 		unsub()
 	}
-	// Only now: a packet the old source was fanning out until unsub returned must not
-	// take the flag. From here on, the next packet of each track comes from src.
+	// Only now: a packet the old source was fanning out until unsub returned is not part
+	// of the new section.
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
 		return
 	}
 	r.source = src
-	r.vp8RebasePending = true
-	r.opusRebasePending = true
+	r.section++
+	r.lastKeyReq = time.Time{}
 	r.mu.Unlock()
 	newUnsub := src.Subscribe("recorder-"+r.id, r.onPacket)
 	r.mu.Lock()
@@ -516,14 +546,11 @@ func (r *WebMRecorder) pauseLocked() {
 		return
 	}
 	r.state = RecordingPaused
-	r.pausedAtVideo = r.vp8LastRTP
-	r.pausedAtAudio = r.opusLastRTP
 	log.Printf("[recorder:%s] paused", r.id)
 }
 
-// Resume continues writing to the same file. The timestamp pause-shift
-// is applied so the file timeline collapses out the wall-clock gap.
-// Idempotent.
+// Resume continues writing to the same file, in a new section: the time
+// paused is not in the file. Idempotent.
 func (r *WebMRecorder) Resume() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -547,36 +574,17 @@ func (r *WebMRecorder) resumeLocked() {
 		return
 	}
 	r.pausedByHold = false
-	// Bump shift by the gap between the last accepted frame and the
-	// most recent packet seen during pause. If no packets arrived
-	// during pause (nothing changed), shift is unchanged. A track moved
-	// to a new source is rebased on its first packet instead: the last
-	// packet seen and the pause point are then on different timelines.
-	if r.vp8FirstSeen && !r.vp8RebasePending {
-		r.vp8Shift += r.lastSeenVideoRTP - r.pausedAtVideo
-	}
-	if r.opusFirstSeen && !r.opusRebasePending {
-		r.opusShift += r.lastSeenAudioRTP - r.pausedAtAudio
-	}
-	// Packets were dropped for the whole pause, so the frames buffered
-	// before it can never complete, and the first frames after it
-	// reference pictures the file does not have. Start a fresh builder
-	// and resume at a keyframe, asked for now rather than at the
-	// publisher's next periodic one.
-	if r.vp8Builder != nil {
-		r.vp8Builder = newVP8SampleBuilder()
-		r.vp8HavePID = false
-		if r.vp8WroteKey {
-			r.vp8AwaitKey = true
-			if src := r.source; src != nil {
-				r.lastKeyReq = time.Now()
-				go src.RequestKeyframe()
-			}
+	r.section++
+	// The first pictures after the pause reference ones the file does not have.
+	// Ask for a keyframe now rather than wait for the publisher's next periodic one.
+	if r.vp8WroteKey {
+		if src := r.source; src != nil {
+			r.lastKeyReq = time.Now()
+			go src.RequestKeyframe()
 		}
 	}
 	r.state = RecordingActive
-	log.Printf("[recorder:%s] resumed (vp8Shift=%d opusShift=%d)",
-		r.id, r.vp8Shift, r.opusShift)
+	log.Printf("[recorder:%s] resumed", r.id)
 }
 
 // Finalise closes the WebM trailer + file and unsubscribes from the
@@ -632,6 +640,15 @@ func (r *WebMRecorder) Finalise() {
 	r.mu.Unlock()
 	r.writeVP8Samples(tail)
 
+	// The end came before the first keyframe: the sound that waited for it is all there is.
+	r.mu.Lock()
+	if !r.started && len(r.held) > 0 {
+		r.startLocked(r.held[0].ms)
+	}
+	sound := r.takeSoundLocked()
+	r.mu.Unlock()
+	r.writeSound(sound)
+
 	r.mu.Lock()
 	vt, at := r.videoTrack, r.audioTrack
 	r.videoTrack, r.audioTrack = nil, nil
@@ -653,7 +670,7 @@ func (r *WebMRecorder) Finalise() {
 		sizeBytes = info.Size()
 	}
 	r.mu.Lock()
-	durationMs := r.lastVideoTsMs
+	durationMs := max(r.video.lastMs, r.audio.lastMs, 0)
 	r.mu.Unlock()
 	setRecordingMeta(r.id, sizeBytes, durationMs)
 	// Best-effort post-processing. Asynchronous so a slow ffmpeg
@@ -721,8 +738,7 @@ func (r *WebMRecorder) Path() string { return r.path }
 func (r *WebMRecorder) ID() string { return r.id }
 
 // onPacket is the PacketHandler the source's fan-out calls.
-// We always update last-seen so resume can compute a proper shift,
-// but we only assemble + write while state == RecordingActive.
+// Packets are taken only while state == RecordingActive.
 //
 // Async mode: the fan-out goroutine's cost is one packet clone + one
 // non-blocking channel send; a full queue drops the packet (counted)
@@ -736,22 +752,13 @@ func (r *WebMRecorder) onPacket(kind string, pkt *rtp.Packet) {
 		r.mu.Unlock()
 		return
 	}
-	if kind == "video" {
-		r.lastSeenVideoRTP = pkt.Timestamp
-	} else {
-		r.lastSeenAudioRTP = pkt.Timestamp
-	}
 	if r.state != RecordingActive {
 		r.mu.Unlock()
 		return
 	}
-	// The rebase flag travels with the packet, so packets of the old source still
-	// queued ahead of it are written on the old timeline.
-	pending := &r.opusRebasePending
-	if kind == "video" {
-		pending = &r.vp8RebasePending
-	}
-	item := recorderItem{kind: kind, pkt: pkt.Clone(), rebase: *pending}
+	// The section travels with the packet, so packets still queued ahead of a pause or a
+	// move are written as what they are.
+	item := recorderItem{kind: kind, pkt: pkt.Clone(), at: r.now(), section: r.section}
 	if r.async {
 		// Send under r.mu: markFailed/Finalise set closed=true under
 		// the same mutex before closing the queue, so a send on a
@@ -759,14 +766,12 @@ func (r *WebMRecorder) onPacket(kind string, pkt *rtp.Packet) {
 		select {
 		case r.queue <- item:
 			recorderQueueDepth.WithLabelValues(r.id).Inc()
-			*pending = false
 		default:
 			recorderDroppedPacketsTotal.Inc()
 		}
 		r.mu.Unlock()
 		return
 	}
-	*pending = false
 	r.mu.Unlock()
 
 	// Inline (legacy) path: assemble + write on the fan-out goroutine.
@@ -826,49 +831,89 @@ func pictureIDFollows(prev, next uint16) bool {
 	return next == (prev+1)&0x7FFF || next == (prev+1)&0x7F
 }
 
+// anchorLocked puts track c on the file's timeline if item is its first packet of a
+// section, and reports whether it was. Caller holds r.mu.
+func (r *WebMRecorder) anchorLocked(c *trackClock, item recorderItem) bool {
+	if c.section == item.section {
+		return false
+	}
+	if r.atSection != item.section {
+		// The first packet of the section, on either track, says where the section begins.
+		// The other track then goes by its own arrival, however much later that is.
+		r.atSection = item.section
+		r.zero = item.at
+		if r.started {
+			end := max(r.video.lastMs, r.audio.lastMs)
+			r.zero = item.at.Add(-time.Duration(end+recorderJoinGapMs) * time.Millisecond)
+		} else {
+			r.held = nil // from before a pause; the file begins after it
+		}
+	}
+	c.anchor(item.section, item.pkt.Timestamp, item.at.Sub(r.zero).Milliseconds())
+	return true
+}
+
+// startLocked makes ms the beginning of the file. Caller holds r.mu.
+func (r *WebMRecorder) startLocked(ms int64) {
+	r.started = true
+	r.zero = r.zero.Add(time.Duration(ms) * time.Millisecond)
+	r.video.ticks -= ms * r.video.rate
+	r.audio.ticks -= ms * r.audio.rate
+	for i := range r.held {
+		r.held[i].ms -= ms
+	}
+}
+
+// takeSoundLocked returns the sound that can be written now: none until the file has
+// started, and never what came before its beginning. Caller holds r.mu.
+func (r *WebMRecorder) takeSoundLocked() []soundFrame {
+	if !r.started {
+		return nil
+	}
+	sound := r.held
+	r.held = nil
+	for len(sound) > 0 && sound[0].ms < 0 {
+		sound = sound[1:]
+	}
+	if n := len(sound); n > 0 {
+		r.audio.lastMs = sound[n-1].ms
+	}
+	return sound
+}
+
+func (r *WebMRecorder) writeSound(sound []soundFrame) {
+	r.mu.Lock()
+	w := r.audioTrack
+	r.mu.Unlock()
+	if w == nil {
+		return
+	}
+	for _, s := range sound {
+		_, err := w.Write(true, s.ms, s.data)
+		r.noteWriteResult("opus", err)
+	}
+}
+
 // handleVP8 feeds one RTP packet to the sample builder and writes every frame
-// it completes. The packet must not be shared: the builder keeps it. rebase
-// marks the first packet from a new source (see moveTo).
-func (r *WebMRecorder) handleVP8(pkt *rtp.Packet, rebase bool) {
+// it completes. The packet must not be shared: the builder keeps it.
+func (r *WebMRecorder) handleVP8(item recorderItem) {
 	r.mu.Lock()
 	if r.vp8Builder == nil {
 		r.mu.Unlock()
 		return
 	}
-	if rebase {
-		r.rebaseVP8Locked(pkt.Timestamp)
+	if r.anchorLocked(&r.video, item) {
+		// The frames buffered before a pause or from another source can never complete,
+		// and what follows needs a keyframe.
+		r.vp8Builder = newVP8SampleBuilder()
+		r.vp8HavePID = false
+		r.vp8AwaitKey = r.vp8WroteKey
 	}
 	b := r.vp8Builder
-	if !r.vp8FirstSeen {
-		r.vp8FirstSeen = true
-		r.vp8FirstRTP = pkt.Timestamp
-	}
-	b.Push(pkt)
+	b.Push(item.pkt)
 	samples := popSamples(b)
 	r.mu.Unlock()
 	r.writeVP8Samples(samples)
-}
-
-// rebaseVP8Locked moves the video track onto a new source's timeline, whose first
-// packet has RTP timestamp ts: the shift is chosen so ts lands one frame after the last
-// block written, and the file goes on at the new source's next keyframe. The old
-// source's unfinished frames are dropped with the old builder (they can never complete,
-// and the new sequence numbers mean nothing to it). Caller holds r.mu.
-func (r *WebMRecorder) rebaseVP8Locked(ts uint32) {
-	r.vp8Builder = newVP8SampleBuilder()
-	r.vp8HavePID = false
-	if !r.vp8WroteKey {
-		// Nothing written yet: the first keyframe sets the baseline, as for a new file.
-		r.vp8Shift = 0
-		return
-	}
-	// tsMs = ts - vp8FirstRTP - vp8Shift must equal the last block's + one frame. Modulo
-	// 2^32, so a new timeline anywhere (wrapping included) works.
-	r.vp8Shift += ts - (r.vp8LastRTP + vp8FrameTicks)
-	r.vp8LastRTP = ts - vp8FrameTicks
-	r.vp8AwaitKey = true
-	r.lastKeyReq = time.Time{}
-	log.Printf("[recorder:%s] video rebased onto the new source (vp8Shift=%d)", r.id, r.vp8Shift)
 }
 
 // writeVP8Samples writes completed frames in order, each through the gates in
@@ -877,6 +922,7 @@ func (r *WebMRecorder) writeVP8Samples(samples []*media.Sample) {
 	for _, smp := range samples {
 		r.mu.Lock()
 		keyframe, tsMs, write, askKey := r.admitVP8Locked(smp)
+		sound := r.takeSoundLocked() // what waited for this frame, if it begins the file
 		w := r.videoTrack
 		src := r.source
 		r.mu.Unlock()
@@ -890,6 +936,7 @@ func (r *WebMRecorder) writeVP8Samples(samples []*media.Sample) {
 			_, err := w.Write(keyframe, tsMs, smp.Data)
 			r.noteWriteResult("vp8", err)
 		}
+		r.writeSound(sound)
 	}
 }
 
@@ -901,11 +948,11 @@ func (r *WebMRecorder) admitVP8Locked(smp *media.Sample) (keyframe bool, tsMs in
 	}
 	// VP8 keyframe iff the frame tag's P-bit (byte 0, bit 0) is clear.
 	keyframe = smp.Data[0]&0x01 == 0
-	ts := smp.PacketTimestamp
+	tsMs = r.video.place(smp.PacketTimestamp)
 
 	// A frame at or before the last one written is a re-send that got this
 	// far (the source drops most); writing it would put a block back in time.
-	if r.vp8WroteKey && int32(ts-r.vp8LastRTP) <= 0 {
+	if r.vp8WroteKey && tsMs <= r.video.lastMs {
 		return keyframe, 0, false, false
 	}
 
@@ -936,22 +983,22 @@ func (r *WebMRecorder) admitVP8Locked(smp *media.Sample) (keyframe bool, tsMs in
 	// paused/resumed — mid-GOP, before any keyframe), the decoder has no
 	// reference and the whole VOD is undecodable from frame 1 (the reported
 	// black screen). Drop every leading P-frame until the first keyframe,
-	// then rebaseline the file timeline to it so playback starts at t=0.
+	// which begins the file unless the sound already has.
 	if !r.vp8WroteKey {
 		if !keyframe {
 			return keyframe, 0, false, askKey
 		}
 		r.vp8WroteKey = true
-		r.vp8FirstRTP = ts
+		if !r.started {
+			r.startLocked(tsMs)
+			tsMs = 0
+		}
 	}
 	if r.vp8AwaitKey {
 		return keyframe, 0, false, askKey
 	}
 
-	r.vp8LastRTP = ts
-	// Convert RTP ts (90 kHz) → ms, less the file-baseline + pause shift.
-	tsMs = int64(ts-r.vp8FirstRTP-r.vp8Shift) * 1000 / 90000
-	r.lastVideoTsMs = tsMs // tracks playback duration for the finalised file
+	r.video.lastMs = tsMs
 	return keyframe, tsMs, true, askKey
 }
 
@@ -984,31 +1031,26 @@ func (r *WebMRecorder) noteWriteResult(track string, err error) {
 
 // handleOpus is much simpler — each RTP packet carries one complete
 // Opus frame, no assembly needed.
-//
-// rebase marks the first packet from a new source (see moveTo): the shift is
-// chosen so it lands one frame after the last frame written.
-func (r *WebMRecorder) handleOpus(pkt *rtp.Packet, rebase bool) {
+func (r *WebMRecorder) handleOpus(item recorderItem) {
 	r.mu.Lock()
-	if rebase && r.opusFirstSeen {
-		r.opusShift += pkt.Timestamp - (r.opusLastRTP + opusFrameTicks)
-		r.opusLastRTP = pkt.Timestamp - opusFrameTicks
-		log.Printf("[recorder:%s] audio rebased onto the new source (opusShift=%d)", r.id, r.opusShift)
-	}
-	if !r.opusFirstSeen {
-		r.opusFirstSeen = true
-		r.opusFirstRTP = pkt.Timestamp
-	} else if int32(pkt.Timestamp-r.opusLastRTP) <= 0 {
+	ts := item.pkt.Timestamp
+	if !r.anchorLocked(&r.audio, item) && int32(ts-r.audio.rtp) <= 0 {
 		// A duplicate or a late packet: its slot in the file has passed.
 		r.mu.Unlock()
 		return
 	}
-	r.opusLastRTP = pkt.Timestamp
-	tsMs := int64(pkt.Timestamp-r.opusFirstRTP-r.opusShift) * 1000 / 48000
-	w := r.audioTrack
-	frame := append([]byte(nil), pkt.Payload...)
-	r.mu.Unlock()
-	if w != nil {
-		_, err := w.Write(true, tsMs, frame)
-		r.noteWriteResult("opus", err)
+	r.held = append(r.held, soundFrame{r.audio.place(ts), item.pkt.Payload})
+	if !r.started && !r.awaitsPictureLocked(item.at) {
+		r.startLocked(r.held[0].ms)
 	}
+	sound := r.takeSoundLocked()
+	r.mu.Unlock()
+	r.writeSound(sound)
+}
+
+// awaitsPictureLocked reports whether a file that has not begun should still wait for a
+// keyframe: only if there is video, and not for long. Caller holds r.mu.
+func (r *WebMRecorder) awaitsPictureLocked(now time.Time) bool {
+	hasVideo := r.video.section != 0 || (r.source != nil && r.source.VideoCodec() != "")
+	return hasVideo && now.Sub(r.zero) < recorderPictureWait
 }

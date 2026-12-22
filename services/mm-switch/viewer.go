@@ -525,11 +525,14 @@ func (v *Viewer) activateSource(sourceID string, src Source) {
 // file used to, told the phone a stale re-send was the next fresh packet, and frame
 // assembly fell apart.
 //
+// A relay's source ("cascade") passes the origin's numbering on, which is the publisher's
+// again, and keeps it continuous over its own reconnects (see trackNumbers).
+//
 // File sources (ads) are packetized here, never lose or re-send anything, and replay
 // their cached keyframe as seqs 1..n before restarting at 1, so they keep the plain
 // counter that has always worked for them.
 func preservesPublisherSequence(src Source) bool {
-	return src.Type() == "webrtc"
+	return src.Type() == "webrtc" || src.Type() == "cascade"
 }
 
 // seqMap maps one source's RTP sequence numbers into a viewer's outgoing sequence space,

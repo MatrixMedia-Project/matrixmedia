@@ -55,7 +55,7 @@ var (
 
 func main() {
 	listenAddr := envOr("MM_SWITCH_LISTEN", ":7890")
-	stunServer := envOr("MM_SWITCH_STUN", "stun:stun.l.google.com:19302")
+	stunServer := stunServerFromEnv()
 	authSecret := envOr("MM_SWITCH_AUTH_SECRET", "")
 
 	// Fail closed. Resolve the flavor BEFORE anything is served, and refuse to
@@ -86,9 +86,14 @@ func main() {
 	}
 
 	setSwitch(NewMediaSwitch())
+	removeUnfinishedMP4s(recordingsDir)
 
 	log.Printf("[mm-switch] listening on %s", listenAddr)
-	log.Printf("[mm-switch] STUN: %s", stunServer)
+	if stunServer == "" {
+		log.Printf("[mm-switch] STUN: off")
+	} else {
+		log.Printf("[mm-switch] STUN: %s", stunServer)
+	}
 	log.Printf("[mm-switch] recorder isolation: %s (%s)",
 		recorderIsolationMode(), recorderIsolationEnv)
 	log.Printf("[mm-switch] node flavor: %s", nodeFlavor)
@@ -233,6 +238,7 @@ func newRouter(authSecret, nodeFlavor string) *http.ServeMux {
 	// Server only: mm-core decides when a node drains or has failed.
 	mux.Handle("POST /api/sources/{id}/move", wrapAuth(authSecret, serverOnly, handleMoveSource))
 	mux.Handle("GET /api/recordings/{id}/mp4", wrapAuth(authSecret, serverOnly, handleMP4Status))
+	mux.Handle("POST /api/recordings/{id}/mp4", wrapAuth(authSecret, serverOnly, handleConvertToMP4))
 	mux.Handle("DELETE /api/recordings/{id}", wrapAuth(authSecret, serverOnly, handleDeleteRecording))
 
 	// Relay management — auth: server only
@@ -599,7 +605,7 @@ func handlePublishOffer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	<-gatherComplete
+	waitForCandidates(gatherComplete)
 
 	// Negotiation succeeded — only now does this source become visible to viewers. A
 	// programme re-published under the same id replaces the old one, taking over its
@@ -738,7 +744,7 @@ func handleViewerOffer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	<-gatherComplete
+	waitForCandidates(gatherComplete)
 
 	mediaSwitch.AddViewer(req.ID, viewer)
 	registered = true
@@ -1292,6 +1298,29 @@ func corsMiddleware(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// stunServerFromEnv is the STUN server that tells this server its public address. An empty
+// MM_SWITCH_STUN means none; without the variable it is the default.
+func stunServerFromEnv() string {
+	if v, set := os.LookupEnv("MM_SWITCH_STUN"); set {
+		return strings.TrimSpace(v)
+	}
+	return "stun:stun.l.google.com:19302"
+}
+
+// gatherLimit bounds the wait for this server's own addresses. A variable for the tests.
+var gatherLimit = 5 * time.Second
+
+// waitForCandidates waits until the peer connection has found its addresses, for at most
+// gatherLimit. After that the caller goes on with those found so far, which its
+// LocalDescription holds.
+func waitForCandidates(gatherComplete <-chan struct{}) {
+	select {
+	case <-gatherComplete:
+	case <-time.After(gatherLimit):
+		log.Printf("[ice] not every address was found within %s, using those found so far", gatherLimit)
+	}
 }
 
 func envOr(key, fallback string) string {

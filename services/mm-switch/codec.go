@@ -54,6 +54,15 @@ func CodecMimeSubtype(mime string) string {
 	}
 }
 
+// isKeyframe reports whether an RTP payload of src starts a key picture, by the codec its
+// video has. Safe to call from a packet handler (see VideoCoded).
+func isKeyframe(src Source, payload []byte) bool {
+	if SourceVideoCodec(src) == VideoCodecH264 {
+		return IsH264Keyframe(payload)
+	}
+	return IsVP8Keyframe(payload)
+}
+
 // ── H264 NAL inspection ───────────────────────────────────────────────
 // WebRTC carries H264 in AVCC/RFC 6184 RTP packetization (not Annex B):
 // single NAL units, STAP-A aggregation, and FU-A fragmentation. Only the

@@ -408,3 +408,37 @@ func TestWHIPNotifyFailureDoesNotBreakTeardown(t *testing.T) {
 	}
 	n.expectOne(t, "abc123") // attempted (and failed) without breaking teardown
 }
+
+// stuckSource is a source that takes long to stop.
+type stuckSource struct {
+	fakeSource
+	stopping, release chan struct{}
+}
+
+func (s *stuckSource) Stop() { close(s.stopping); <-s.release }
+
+// Everything on the switch goes on while a removed source is still stopping.
+func TestStoppingASourceBlocksNobodyElse(t *testing.T) {
+	ms := NewMediaSwitch()
+	src := &stuckSource{stopping: make(chan struct{}), release: make(chan struct{})}
+	ms.AddSource("stream-stuck", src)
+	removed := make(chan struct{})
+	go func() { ms.RemoveSource("stream-stuck"); close(removed) }()
+	<-src.stopping
+
+	done := make(chan struct{})
+	go func() {
+		ms.AddSource("stream-b", &fakeSource{typ: "webrtc"})
+		if ms.GetSource("stream-stuck") != nil {
+			t.Error("the removed source is still listed")
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Error("the switch waits for the source to stop")
+	}
+	close(src.release)
+	<-removed
+}

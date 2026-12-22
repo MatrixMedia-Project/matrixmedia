@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"testing"
+
+	"github.com/pion/webrtc/v4"
 )
 
 // A single-NAL IDR: forbidden_zero_bit=0, nal_ref_idc=3, type=5.
@@ -125,5 +127,31 @@ func TestExtractH264ParamSetSingleNALUnits(t *testing.T) {
 	}
 	if s, p := ExtractH264ParamSet([]byte{0xe7, 0x42}); s != nil || p != nil {
 		t.Fatalf("forbidden-bit-set payload must be ignored, got %v %v", s, p)
+	}
+}
+
+// The keyframe count ends the requests a new subscriber sends to the host. It has to see
+// H.264 key pictures too, and not take other H.264 packets for VP8 ones.
+func TestKeyframesAreCountedByCodec(t *testing.T) {
+	origin, relay := newTestWebRTCSource("stream-k"), newTestCascadeSource("stream-k")
+	setCodec(origin, webrtc.MimeTypeH264)
+	relay.videoCodec.Store(VideoCodecH264)
+	var w1, w2 seqWindow
+	for i, step := range []struct {
+		what    string
+		payload []byte
+		want    uint64 // key pictures so far
+	}{
+		{"another picture", []byte{0x61, 0x01}, 0},
+		{"parameters only", stap(h264SPS, h264PPS), 0}, // read as VP8, a keyframe
+		{"the key picture", h264IDR, 1},
+		{"another picture", []byte{0x41, 0x9A, 0x02, 0x03}, 1},
+	} {
+		pkt := makeH264Pkt(uint16(i+1), uint32(i)*3000, step.payload...)
+		origin.ingest(&w1, "video", pkt.Clone())
+		relay.ingest(&w2, 1, "video", pkt.Clone())
+		if a, b := origin.keyframes.Load(), relay.keyframes.Load(); a != step.want || b != step.want {
+			t.Errorf("after %s: counted %d on the main server and %d on a relay, want %d", step.what, a, b, step.want)
+		}
 	}
 }

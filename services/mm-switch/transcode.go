@@ -11,8 +11,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -142,4 +144,79 @@ func transcodeToMP4(id, webmPath string) error {
 	setTranscodeState(id, "ready")
 	log.Printf("[transcode:%s] mp4 ready → %s (%d bytes)", id, mp4Path, fi.Size())
 	return nil
+}
+
+// removeUnfinishedMP4s deletes the partial files of conversions that a restart cut off.
+// While such a file exists, its recording reads "pending" though nothing works on it;
+// without it, "unknown", and mm-core can ask for the conversion again (handleConvertToMP4).
+// Only for the start, before anything converts.
+func removeUnfinishedMP4s(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return // no recordings here, a relay for example
+	}
+	for _, e := range entries {
+		id, isPart := strings.CutSuffix(e.Name(), ".mp4.part")
+		if !isPart || !validRecordingID(id) || !e.Type().IsRegular() {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, e.Name())); err != nil {
+			log.Printf("[transcode:%s] could not remove the unfinished mp4: %v", id, err)
+			continue
+		}
+		log.Printf("[transcode:%s] removed an mp4 left unfinished by a restart", id)
+	}
+}
+
+// POST /api/recordings/{id}/mp4 — convert a recording to MP4 again. For one whose status is
+// "unknown": a restart cut its conversion off. No body.
+//
+//	202 {"id", "status": "pending"}: the conversion is queued or running already or from now
+//	    on; follow it with GET on the same path
+//	200 {"id", "status": "ready"}: there is an MP4 already, nothing was started
+//	400 not a recording id
+//	404 {"error": "no_recording"}: there is no .webm to convert
+//	409 {"error": "recording_in_use"}: still being recorded, or being deleted
+//
+// A build without this route answers 405.
+func handleConvertToMP4(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !validRecordingID(id) {
+		http.Error(w, `{"error":"bad recording id"}`, http.StatusBadRequest)
+		return
+	}
+	reply := func(code int, status string) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		_ = json.NewEncoder(w).Encode(map[string]string{"id": id, "status": status})
+	}
+	release, ok := recordingsInUse.holdAlone(id)
+	if !ok {
+		if transcodeState(id) == "pending" {
+			reply(http.StatusAccepted, "pending")
+			return
+		}
+		http.Error(w, `{"error":"recording_in_use"}`, http.StatusConflict)
+		return
+	}
+	webmPath := filepath.Join(recordingsDir, id+".webm")
+	if fi, err := os.Stat(filepath.Join(recordingsDir, id+".mp4")); err == nil && fi.Size() > 0 {
+		release()
+		reply(http.StatusOK, "ready")
+		return
+	}
+	if fi, err := os.Lstat(webmPath); err != nil || !fi.Mode().IsRegular() {
+		release()
+		http.Error(w, `{"error":"no_recording"}`, http.StatusNotFound)
+		return
+	}
+	// Before the answer, so that the caller's next status request reads "pending".
+	setTranscodeState(id, "pending")
+	go func() {
+		defer release()
+		if err := transcodeToMP4(id, webmPath); err != nil {
+			log.Printf("[transcode:%s] mp4 transcode failed: %v", id, err)
+		}
+	}()
+	reply(http.StatusAccepted, "pending")
 }

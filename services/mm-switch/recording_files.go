@@ -37,10 +37,16 @@ var recordingsInUse = &recordingUse{holds: map[string]int{}, deleting: map[strin
 
 // hold marks the files of id as being written until release is called (more than once does
 // no harm). ok is false while they are being deleted.
-func (u *recordingUse) hold(id string) (release func(), ok bool) {
+func (u *recordingUse) hold(id string) (release func(), ok bool) { return u.take(id, false) }
+
+// holdAlone is hold for a caller that needs the files to be complete: it succeeds only
+// while nobody else holds id.
+func (u *recordingUse) holdAlone(id string) (release func(), ok bool) { return u.take(id, true) }
+
+func (u *recordingUse) take(id string, alone bool) (release func(), ok bool) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if u.deleting[id] {
+	if u.deleting[id] || (alone && u.holds[id] > 0) {
 		return func() {}, false
 	}
 	u.holds[id]++

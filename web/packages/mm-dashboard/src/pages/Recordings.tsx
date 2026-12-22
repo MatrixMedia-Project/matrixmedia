@@ -10,6 +10,7 @@ import { isAdmin } from '../auth/AdminAuth';
 import { PageHeader } from '../components/PageHeader';
 import { DataTable } from '../components/studio/DataTable';
 import { StatusPill } from '../components/studio/StatusPill';
+import { ConfirmDialog } from '../ui';
 import { captionBadgeOf, rerunCaptionsErrorMessage, summaryPreview } from './captionStatus';
 
 // `active` is a UI-only meta-filter meaning "all except deleted" — it's
@@ -57,13 +58,45 @@ function truncateId(id: string, max = 12): string {
   return `${id.slice(0, max - 4)}...`;
 }
 
+/** For a dialog's title: what is deleted, and whose it is. */
+function describe(r: Recording): string {
+  const title = r.title?.trim();
+  return `${title ? `“${title}”` : `recording ${r.id}`} by ${r.host_user_id}`;
+}
+
+/**
+ * Plays the MP4, which every browser can, or else the original. The browser goes to the next
+ * source by itself; an error on the last one means that there is nothing it can play.
+ */
+function PreviewVideo({ recording }: { recording: Recording }) {
+  const [failed, setFailed] = useState(false);
+  const sources = [recording.mp4_url, recording.playback_url].filter((url) => !!url) as string[];
+  if (failed) {
+    return (
+      <div className="banner banner-danger" role="alert">
+        This recording is empty or can’t be played in this browser.
+      </div>
+    );
+  }
+  return (
+    <video className="rec-preview" controls autoPlay playsInline>
+      {sources.map((url, i) => (
+        <source key={url} src={url} onError={i === sources.length - 1 ? () => setFailed(true) : undefined} />
+      ))}
+    </video>
+  );
+}
+
 export function Recordings() {
   const [recordings, setRecordings] = useState<Recording[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  // Apart from `error`, which the next refresh clears.
+  const [actionError, setActionError] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('active');
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<Recording | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
   const [confirmCleanup, setConfirmCleanup] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -102,7 +135,7 @@ export function Recordings() {
   useEffect(() => {
     setSelected((prev) => {
       const next = new Set<string>();
-      const ids = new Set(recordings.map((r) => r.id));
+      const ids = new Set(recordings.filter((r) => r.status !== 'deleted').map((r) => r.id));
       for (const id of prev) {
         if (ids.has(id)) next.add(id);
       }
@@ -110,16 +143,14 @@ export function Recordings() {
     });
   }, [recordings]);
 
-  const allSelected = useMemo(
-    () => recordings.length > 0 && selected.size === recordings.length,
-    [recordings, selected],
-  );
+  const selectable = useMemo(() => recordings.filter((r) => r.status !== 'deleted'), [recordings]);
+  const allSelected = selectable.length > 0 && selected.size === selectable.length;
 
   const toggleAll = () => {
     if (allSelected) {
       setSelected(new Set());
     } else {
-      setSelected(new Set(recordings.map((r) => r.id)));
+      setSelected(new Set(selectable.map((r) => r.id)));
     }
   };
 
@@ -132,15 +163,16 @@ export function Recordings() {
     });
   };
 
-  const handleDeleteOne = async (id: string) => {
+  const handleDeleteOne = async ({ id }: Recording) => {
     setBusy(true);
+    setDeleteError(null);
     try {
       await deleteRecording(id);
-      setConfirmDeleteId(null);
+      setConfirmDelete(null);
       setMessage(`Deleted recording ${truncateId(id)}`);
       await fetchRecordings();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Delete failed');
+      setDeleteError(err instanceof Error ? err.message : 'Delete failed');
     } finally {
       setBusy(false);
     }
@@ -172,13 +204,14 @@ export function Recordings() {
 
   const handleRerunCaptions = async (id: string) => {
     setRerunId(id);
-    setError('');
+    setMessage('');
+    setActionError('');
     try {
       await rerunRecordingCaptions(id);
       setMessage(`Caption job re-run for recording ${truncateId(id)}`);
       await fetchRecordings();
     } catch (err) {
-      setError(rerunCaptionsErrorMessage(err));
+      setActionError(rerunCaptionsErrorMessage(err));
     } finally {
       setRerunId(null);
     }
@@ -186,6 +219,7 @@ export function Recordings() {
 
   const handleCleanup = async () => {
     setBusy(true);
+    setActionError('');
     try {
       const resp = await cleanupRecordings();
       setConfirmCleanup(false);
@@ -198,7 +232,8 @@ export function Recordings() {
       }
       await fetchRecordings();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Cleanup failed');
+      setConfirmCleanup(false);
+      setActionError(err instanceof Error ? err.message : 'Cleanup failed');
     } finally {
       setBusy(false);
     }
@@ -263,6 +298,12 @@ export function Recordings() {
         </div>
       )}
 
+      {actionError && (
+        <div className="banner banner-danger rec-action-error" role="alert">
+          {actionError}
+        </div>
+      )}
+
       {message && (
         <div className="card" style={{ marginBottom: 'var(--mm-space-lg)' }}>
           {message}
@@ -291,12 +332,14 @@ export function Recordings() {
           {recordings.map((r) => (
                 <tr key={r.id}>
                   <td>
-                    <input
-                      type="checkbox"
-                      checked={selected.has(r.id)}
-                      onChange={() => toggleOne(r.id)}
-                      aria-label={`Select recording ${r.id}`}
-                    />
+                    {r.status !== 'deleted' && (
+                      <input
+                        type="checkbox"
+                        checked={selected.has(r.id)}
+                        onChange={() => toggleOne(r.id)}
+                        aria-label={`Select recording ${r.id}`}
+                      />
+                    )}
                   </td>
                   <td>
                     <span className="mono truncate" title={r.id}>
@@ -330,12 +373,27 @@ export function Recordings() {
                   <td>
                     {(() => {
                       const badge = captionBadgeOf(r);
-                      return <StatusPill status={badge.state} label={badge.label} />;
+                      return (
+                        <span title={r.caption_error ?? undefined}>
+                          <StatusPill status={badge.state} label={badge.label} />
+                        </span>
+                      );
                     })()}
                   </td>
                   <td>{formatTimestamp(r.created_at)}</td>
                   <td>
-                    {r.playback_url && r.status === 'ready' && (
+                    {r.status === 'deleted' && (
+                      <span className="rec-note">Files deleted</span>
+                    )}
+                    {r.encrypted && r.status !== 'deleted' && (
+                      <span
+                        className="rec-note"
+                        title="The stream was end-to-end encrypted, so only its viewers can play it"
+                      >
+                        Encrypted
+                      </span>
+                    )}
+                    {!r.encrypted && (r.mp4_url || r.playback_url) && r.status === 'ready' && (
                       <button
                         className="btn btn-sm"
                         onClick={() => setPreviewRecording(r)}
@@ -344,7 +402,7 @@ export function Recordings() {
                         Preview
                       </button>
                     )}
-                    {(r.status === 'ready' || r.status === 'failed') && (
+                    {!r.encrypted && (r.status === 'ready' || r.status === 'failed') && (
                       <button
                         className="btn btn-ghost btn-sm cc-action-gap"
                         onClick={() => void handleRerunCaptions(r.id)}
@@ -357,7 +415,10 @@ export function Recordings() {
                     {r.status !== 'deleted' && (
                       <button
                         className="btn btn-danger btn-sm"
-                        onClick={() => setConfirmDeleteId(r.id)}
+                        onClick={() => {
+                          setDeleteError(null);
+                          setConfirmDelete(r);
+                        }}
                         disabled={busy || !isAdmin()}
                       >
                         Delete
@@ -373,13 +434,7 @@ export function Recordings() {
         <div className="dialog-overlay" onClick={() => setPreviewRecording(null)}>
           <div className="dialog" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 800 }}>
             <h3>{previewRecording.title ?? truncateId(previewRecording.id)}</h3>
-            <video
-              src={previewRecording.playback_url ?? undefined}
-              controls
-              autoPlay
-              playsInline
-              style={{ width: '100%', maxHeight: '70vh', background: '#000' }}
-            />
+            <PreviewVideo recording={previewRecording} />
             {previewRecording.summary && summaryPreview(previewRecording.summary, 500) && (
               <p className="cc-summary-full">
                 {summaryPreview(previewRecording.summary, 500)}
@@ -396,7 +451,7 @@ export function Recordings() {
             <div className="dialog-actions">
               <a
                 className="btn btn-sm"
-                href={previewRecording.playback_url ?? '#'}
+                href={previewRecording.mp4_url ?? previewRecording.playback_url ?? '#'}
                 target="_blank"
                 rel="noopener noreferrer"
               >
@@ -410,33 +465,19 @@ export function Recordings() {
         </div>
       )}
 
-      {confirmDeleteId && (
-        <div className="dialog-overlay" onClick={() => setConfirmDeleteId(null)}>
-          <div className="dialog" onClick={(e) => e.stopPropagation()}>
-            <h2>Delete recording?</h2>
-            <p>
-              This will remove the recording from storage and mark it as deleted.
-              This action cannot be undone.
-            </p>
-            <div className="dialog-actions">
-              <button
-                className="btn btn-ghost"
-                onClick={() => setConfirmDeleteId(null)}
-                disabled={busy}
-              >
-                Cancel
-              </button>
-              <button
-                className="btn btn-danger"
-                onClick={() => handleDeleteOne(confirmDeleteId)}
-                disabled={busy}
-              >
-                {busy ? 'Deleting...' : 'Delete'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <ConfirmDialog
+        open={confirmDelete !== null}
+        title={confirmDelete ? `Delete ${describe(confirmDelete)}?` : ''}
+        body="Its video, preview picture and captions are deleted for good. This cannot be undone."
+        confirmLabel="Delete"
+        tone="danger"
+        busy={busy}
+        error={deleteError}
+        onConfirm={() => {
+          if (confirmDelete) void handleDeleteOne(confirmDelete);
+        }}
+        onCancel={() => setConfirmDelete(null)}
+      />
 
       {confirmBulkDelete && (
         <div className="dialog-overlay" onClick={() => setConfirmBulkDelete(false)}>

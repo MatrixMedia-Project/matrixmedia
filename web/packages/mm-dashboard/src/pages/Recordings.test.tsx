@@ -1,0 +1,119 @@
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('../api/AdminApiClient', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../api/AdminApiClient')>();
+  return { ...actual, listRecordings: vi.fn(), deleteRecording: vi.fn(), rerunRecordingCaptions: vi.fn() };
+});
+
+import * as api from '../api/AdminApiClient';
+import type { Recording } from '../types';
+import { Recordings } from './Recordings';
+
+const m = vi.mocked(api);
+
+const recording = (o: Partial<Recording> = {}): Recording => ({
+  id: 'rec-0001-abcdef',
+  stream_id: 'stream-1',
+  host_user_id: '@alice:example.org',
+  media_type: 'video',
+  title: 'Friday jam',
+  status: 'ready',
+  duration_ms: 33_000,
+  size_bytes: 1024,
+  playback_url: '/_mm/recordings/rec.webm?exp=1&sig=a',
+  mp4_url: '/_mm/recordings/rec.mp4?exp=1&sig=b',
+  mxc_url: null,
+  created_at: '2026-12-22T21:30:00Z',
+  ...o,
+});
+
+const button = (name: string) => screen.queryByRole('button', { name });
+/** Opens the page and waits for the recording's row. */
+async function open(...recordings: Recording[]) {
+  m.listRecordings.mockResolvedValue(recordings);
+  render(<Recordings />);
+  await screen.findByTitle(recordings[0]!.id);
+}
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  sessionStorage.setItem('mm_admin_role', 'admin');
+});
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+  sessionStorage.clear();
+});
+
+describe('Recordings: preview', () => {
+  it('plays the MP4, and the original where there is none', async () => {
+    await open(recording());
+    fireEvent.click(button('Preview')!);
+    const sources = [...document.querySelectorAll('video source')].map((s) => s.getAttribute('src'));
+    expect(sources).toEqual([recording().mp4_url, recording().playback_url]);
+  });
+
+  it('says so when neither file can be played', async () => {
+    await open(recording());
+    fireEvent.click(button('Preview')!);
+    expect(screen.queryByRole('alert')).toBeNull();
+    fireEvent.error(document.querySelector('video source:last-child')!);
+    expect(screen.getByRole('alert').textContent).toMatch(/empty or can’t be played/);
+  });
+
+  it('is not offered for an encrypted recording, which can still be deleted', async () => {
+    await open(recording({ encrypted: true }));
+    expect(screen.getByText('Encrypted')).toBeDefined();
+    expect(button('Preview')).toBeNull();
+    expect(button('Re-run captions')).toBeNull();
+    expect(button('Delete')).not.toBeNull();
+  });
+});
+
+describe('Recordings: a deleted one', () => {
+  it('says that its files are gone, and cannot be selected', async () => {
+    await open(recording(), recording({ id: 'rec-0002', status: 'deleted', playback_url: null, mp4_url: null }));
+    fireEvent.click(screen.getByRole('button', { name: 'all' }));
+    const row = (await screen.findByText('Files deleted')).closest('tr') as HTMLElement;
+    expect(within(row).queryAllByRole('button')).toHaveLength(0);
+    expect(within(row).queryByRole('checkbox')).toBeNull();
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select all' }));
+    expect(button('Delete 1 selected')).not.toBeNull();
+  });
+});
+
+describe('Recordings: delete', () => {
+  it('names the recording, and shows a failure in the dialog', async () => {
+    m.deleteRecording.mockRejectedValueOnce(new Error('the media server is down')).mockResolvedValueOnce({ ok: true });
+    await open(recording());
+    fireEvent.click(button('Delete')!);
+    const dialog = screen.getByRole('dialog', { name: 'Delete “Friday jam” by @alice:example.org?' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
+    expect((await within(dialog).findByRole('alert')).textContent).toBe('the media server is down');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(m.deleteRecording.mock.calls).toEqual([['rec-0001-abcdef'], ['rec-0001-abcdef']]);
+  });
+});
+
+describe('Recordings: captions', () => {
+  it('shows a failed caption job and why', async () => {
+    await open(recording({ caption_status: 'failed', caption_error: 'no usable audio' }));
+    expect(screen.getByText('failed', { selector: '.mm-pill' }).closest('[title]')?.getAttribute('title')).toBe(
+      'no usable audio',
+    );
+  });
+
+  it('keeps the reason of a failed re-run on screen when the list refreshes', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    m.rerunRecordingCaptions.mockRejectedValue(new Error('captions are off'));
+    await open(recording());
+    fireEvent.click(button('Re-run captions')!);
+    await screen.findByText('captions are off');
+    const before = m.listRecordings.mock.calls.length;
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    expect(m.listRecordings.mock.calls.length).toBeGreaterThan(before);
+    expect(screen.getByText('captions are off')).toBeDefined();
+  });
+});

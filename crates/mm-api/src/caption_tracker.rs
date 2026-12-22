@@ -10,7 +10,7 @@
 //! feed announcement read only `ready` rows, so they need no changes as
 //! engines land.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use mm_db::models::CaptionTrack;
 use sqlx::PgPool;
@@ -134,10 +134,35 @@ pub async fn mark_live_vtt_ready(pool: &PgPool, recording_id: &str, storage_key:
 /// recovery is inherent — a dead worker leaves rows `pending` for the next
 /// poll — so there is no in-process resolver and no boot sweep here.
 
+/// How the caption job of a recording is doing.
+#[derive(Debug, Clone)]
+pub struct SourceJob {
+    /// `pending`, `ready` or `failed`.
+    pub status: String,
+    pub error: Option<String>,
+}
+
+/// The source language's caption jobs of these recordings, by recording id. One without a job
+/// is left out.
+pub async fn source_jobs(
+    pool: &PgPool,
+    recording_ids: &[String],
+) -> Result<HashMap<String, SourceJob>, sqlx::Error> {
+    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT recording_id, status, error FROM mm_recording_captions \
+         WHERE recording_id = ANY($1) AND lang = $2 AND kind = 'source'",
+    )
+    .bind(recording_ids)
+    .bind(SOURCE_LANG)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|(id, status, error)| (id, SourceJob { status, error })).collect())
+}
+
 /// Outcome of [`rerun_source_captions`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RerunOutcome {
-    /// No `mm_recordings` row with that id — the caller answers 404.
+    /// No recording with that id, or a deleted one — the caller answers 404.
     NoRecording,
     /// The `(recording, en, source)` row is `pending` again (or was just
     /// inserted that way): mm-caption-worker picks it up on its next poll.
@@ -156,10 +181,12 @@ pub async fn rerun_source_captions(
     recording_id: &str,
 ) -> Result<RerunOutcome, sqlx::Error> {
     let storage_key: Option<String> =
-        sqlx::query_scalar("SELECT storage_key FROM mm_recordings WHERE id = $1")
-            .bind(recording_id)
-            .fetch_optional(pool)
-            .await?;
+        sqlx::query_scalar(
+            "SELECT storage_key FROM mm_recordings WHERE id = $1 AND status <> 'deleted'",
+        )
+        .bind(recording_id)
+        .fetch_optional(pool)
+        .await?;
     let Some(storage_key) = storage_key else {
         return Ok(RerunOutcome::NoRecording);
     };

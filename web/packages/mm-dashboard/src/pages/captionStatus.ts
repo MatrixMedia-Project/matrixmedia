@@ -3,7 +3,7 @@
 import { AdminApiError } from '../api/AdminApiClient';
 import type { Recording } from '../types';
 
-export type RecordingCaptionState = 'none' | 'processing' | 'ready';
+export type RecordingCaptionState = 'none' | 'processing' | 'ready' | 'failed';
 
 export interface RecordingCaptionBadge {
   state: RecordingCaptionState;
@@ -23,6 +23,9 @@ export function captionBadgeOf(r: Pick<Recording, 'status' | 'caption_urls' | 'c
   const langs = r.caption_urls ? Object.keys(r.caption_urls).length : 0;
   if (r.caption_status === 'ready' || (r.caption_status == null && langs > 0)) {
     return { state: 'ready', langCount: langs, label: langs === 1 ? 'ready · 1 lang' : `ready · ${langs} langs` };
+  }
+  if (r.caption_status === 'failed') {
+    return { state: 'failed', langCount: 0, label: 'failed' };
   }
   if (r.caption_status === 'processing') {
     return { state: 'processing', langCount: 0, label: 'processing' };

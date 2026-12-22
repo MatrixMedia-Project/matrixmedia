@@ -81,7 +81,11 @@ export interface Recording {
   duration_ms: number | null;
   size_bytes: number | null;
   playback_url: string | null;
+  /** The MP4 copy, which more browsers can play than the original. Absent until it is made. */
+  mp4_url?: string | null;
   mxc_url: string | null;
+  /** The stream was end-to-end encrypted, so the files show nothing here. */
+  encrypted?: boolean;
   created_at: string;
   /**
    * Caption tracks by language (e.g. `{ en: “…/id.en.vtt” }`), following the
@@ -93,7 +97,9 @@ export interface Recording {
    * Caption job state from the server (`none` = consent off or never run).
    * When absent the dashboard derives it from `caption_urls` + `status`.
    */
-  caption_status?: 'none' | 'processing' | 'ready' | null;
+  caption_status?: 'none' | 'processing' | 'ready' | 'failed' | null;
+  /** Why the caption job failed. */
+  caption_error?: string | null;
   /** Translatable per-recording summary; null when none was generated yet. */
   summary?: string | null;
 }

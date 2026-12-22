@@ -56,3 +56,14 @@ EOF2
   run wait_http "https://x/FAILME" 200 2
   [ "$status" -ne 0 ]
 }
+
+# With every other probe passing: 403 means the check is in place, 404 (the file does not
+# exist) means recordings are sent to anyone who knows a name.
+@test "self_smoke fails an install that serves recordings without a check" {
+  probe_cert() { return 0; }; probe_spa() { return 0; }
+  probe_gated() { return 0; }; probe_federation() { return 0; }
+  curl() { case "${!#}" in */_mm/recordings/*) echo "$RECORDINGS";; *) echo 200;; esac; }
+  RECORDINGS=403; run self_smoke example.test token; [ "$status" -eq 0 ]
+  RECORDINGS=404; run self_smoke example.test token; [ "$status" -ne 0 ]
+  [[ "$output" == *"recordings are not checked"* ]] || false
+}

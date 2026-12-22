@@ -137,6 +137,7 @@ services:
       MM_SWITCH_UDP_END: "50300"
       MM_SWITCH_STUN: "stun:stun.l.google.com:19302"
       MM_SWITCH_AUTH_SECRET: "${MM_SWITCH_SECRET:?set MM_SWITCH_SECRET in .env}"  # must match mm-core
+      MM_SWITCH_PRIVATE_VIEWER_LIST: "true"        # the list of viewers needs a login
     restart: unless-stopped
 
   # ---------- PostgreSQL ----------
@@ -472,6 +473,8 @@ spec:
                 secretKeyRef:
                   name: mm-core-secrets
                   key: MM_SWITCH_AUTH_SECRET
+            - name: MM_SWITCH_PRIVATE_VIEWER_LIST   # the list of viewers needs a login
+              value: "true"
             - name: MM_SWITCH_UDP_START
               value: "50100"
             - name: MM_SWITCH_UDP_END

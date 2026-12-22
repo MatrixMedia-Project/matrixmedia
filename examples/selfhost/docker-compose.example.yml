@@ -80,6 +80,8 @@ services:
       MM_SWITCH_LISTEN: 0.0.0.0:7890
       MM_SWITCH_AUTH_SECRET: ${MM_SWITCH_AUTH_SECRET:?set it in .env}
       MM_SWITCH_PUBLIC_IP: ${MM_PUBLIC_IP}
+      # Viewer ids contain user names, so the list of viewers needs a login.
+      MM_SWITCH_PRIVATE_VIEWER_LIST: "true"
 
 volumes:
   pgdata:

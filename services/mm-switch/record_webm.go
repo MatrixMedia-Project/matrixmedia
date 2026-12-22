@@ -107,6 +107,10 @@ type WebMRecorder struct {
 	source   *WebRTCSource
 	unsubFn  func()
 
+	// releaseFiles ends the hold on the recording's files that record-start took (see
+	// recordingUse). Set once, before the recorder is registered.
+	releaseFiles func()
+
 	mu      sync.Mutex
 	state   RecordingState
 	closed  bool
@@ -285,6 +289,8 @@ func NewWebMRecorder(id, path string, src *WebRTCSource) (*WebMRecorder, error) 
 		audioTrack: ws[1],
 		async:      mode == recorderModeAsync,
 		vp8Builder: newVP8SampleBuilder(),
+
+		releaseFiles: func() {},
 	}
 	if r.async {
 		r.queue = make(chan recorderItem, recorderQueueSize)
@@ -538,9 +544,12 @@ func (r *WebMRecorder) resumeLocked() {
 // locks the source mutex — running it under r.mu was a latent ABBA
 // deadlock in the pre-Phase-1 code.
 func (r *WebMRecorder) Finalise() {
+	// From before the state changes until the picture and the MP4 are written.
+	release, _ := recordingsInUse.hold(r.id)
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
+		release()
 		return
 	}
 	r.closed = true
@@ -609,6 +618,7 @@ func (r *WebMRecorder) Finalise() {
 	// goroutine so an immediate status poll reads "pending".
 	setTranscodeState(r.id, "pending")
 	go func() {
+		defer release()
 		r.generateThumbnail()
 		if err := transcodeToMP4(r.id, r.path); err != nil {
 			log.Printf("[recorder:%s] mp4 transcode failed: %v", r.id, err)

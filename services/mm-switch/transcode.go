@@ -62,6 +62,14 @@ func recordingMetaFor(id string) (recMetaEntry, bool) {
 	return m, ok
 }
 
+// forgetRecording drops what is remembered about a recording whose files are gone.
+func forgetRecording(id string) {
+	transcodeMu.Lock()
+	delete(transcodeStates, id)
+	delete(recordingMeta, id)
+	transcodeMu.Unlock()
+}
+
 // transcodeState resolves via the in-memory map first, then falls
 // back to disk so status survives an mm-switch restart.
 func transcodeState(id string) string { return transcodeStateIn(recordingsDir, id) }

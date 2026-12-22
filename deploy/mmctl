@@ -20,7 +20,8 @@ usage: mmctl <command>
 
   check       health report; changes nothing
   backup      config, secrets, signing key + both databases. --media adds uploads + recordings.
-              Keeps MM_BACKUP_KEEP_DAYS days (default 14) of backups.
+              Keeps MM_BACKUP_KEEP_DAYS days (default 14) of backups and the newest
+              MM_BACKUP_KEEP_MEDIA (2) of media. --nightly on|off runs one every night.
   upgrade     BACKS UP FIRST, then re-pulls the installed release + rolls + smokes.
               --to <tag> moves to another release: downloads it, backs up, runs its installer.
               Aborts if the backup fails.

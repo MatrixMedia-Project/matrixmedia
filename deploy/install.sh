@@ -65,6 +65,10 @@ if [ -n "${MM_SUPPORT_EMAIL:-}" ]; then
   landing_valid_email "$MM_SUPPORT_EMAIL" || die "--support-email '$MM_SUPPORT_EMAIL' is not an email address"
 fi
 
+if [ -n "${MM_BACKUP_COPY_CMD:-}" ]; then
+  copy_cmd_valid "$MM_BACKUP_COPY_CMD" || die "MM_BACKUP_COPY_CMD='$MM_BACKUP_COPY_CMD' must be the full path of a program, without arguments (put a longer command into a script)"
+fi
+
 if [ "$DRY" -eq 1 ]; then log "dry-run OK (libs sourced, args parsed: domain=$DOMAIN demo=$DEMO)"; exit 0; fi
 
 # Guided setup (lib/wizard.sh): a run with no --domain/--no-domain/--vendor-subdomain, by a
@@ -74,6 +78,8 @@ if [ "$DRY" -eq 1 ]; then log "dry-run OK (libs sourced, args parsed: domain=$DO
 if [ "$WIZARD" -eq 1 ] || wizard_wanted "$NONINT_FLAG" "$DOMAIN$SUBDOMAIN" "$NODOMAIN"; then
   run_wizard; exit $?
 fi
+# Read before this run writes admin.credentials, its last file.
+FIRST_INSTALL=1; if install_completed; then FIRST_INSTALL=0; fi
 MM_INSTALL_STEPS=1   # announce steps (lib/common.sh: mm_step); MM_PROGRESS_FILE gets them too
 
 [ "$(id -u)" -eq 0 ] || die "run as root"
@@ -124,6 +130,7 @@ fi
 if [ -f "$MM_ROOT/.env" ]; then
   log "re-run: MM_STRIPE_SECRET_KEY, MM_STRIPE_WEBHOOK_SECRET, MM_STRIPE_CONNECT_WEBHOOK_SECRET and MM_DEMO_MODE are rewritten into .env as first-start seeds only; once mm-core has stored them, change them in Operator Console → System → Settings (see deploy/docs/settings.md)"
   for k in MM_STRIPE_SECRET_KEY MM_STRIPE_WEBHOOK_SECRET MM_STRIPE_CONNECT_WEBHOOK_SECRET MM_STRIPE_CONNECT_MODE MM_RETENTION_ENABLED MM_BACKUP_KEEP_DAYS \
+           MM_BACKUP_KEEP_MEDIA MM_BACKUP_COPY_CMD MM_BACKUP_NIGHTLY \
            MM_RETENTION_MIN_LIFETIME MM_RETENTION_MAX_LIFETIME \
            MM_REGISTRY MM_VERSION MM_SWITCH_VERSION MM_FLEET_RUNNER \
            MM_MEDIA_WORKER MM_MEDIA_WORKER_ORPHAN_DELETE MM_SUPPORT_EMAIL; do
@@ -169,6 +176,7 @@ EOF
 # which is not the project's account, and MM_VERSION=0.8.1). Only an operator's EXPLICIT override is
 # persisted.
 for v in MM_REGISTRY MM_VERSION MM_SWITCH_VERSION MM_FLEET_RUNNER \
+         MM_BACKUP_KEEP_MEDIA MM_BACKUP_COPY_CMD MM_BACKUP_NIGHTLY \
          MM_MEDIA_WORKER MM_MEDIA_WORKER_ORPHAN_DELETE MM_SUPPORT_EMAIL MM_BACKUP_KEEP_DAYS; do
   [ -n "${!v:-}" ] && echo "$v=${!v}" >> "$MM_ROOT/.env"
 done
@@ -249,6 +257,7 @@ if [ "$PAYMENTS" = false ] && [ -n "${MM_STRIPE_SECRET_KEY:-}" ] && [ -n "${MM_S
   warn "payments stay off: the Stripe keys are set but MM_STRIPE_CONNECT_WEBHOOK_SECRET is not. mm-core will not start with Stripe on and that secret missing. Create the Connect webhook endpoint (/_mm/webhooks/stripe/connect, api_version 2023-10-16), set MM_STRIPE_CONNECT_WEBHOOK_SECRET (at least 32 characters) in the environment and re-run the installer, or enter it in Operator Console → System → Settings → Monetization."
 elif [ "$PAYMENTS" = false ]; then log "payments are off (no Stripe keys given). To take payments: Operator Console → System → Settings → Monetization, enter the Stripe secret key and the two webhook secrets (own account and Connect), turn payments on, then Apply & restart."; fi
 [ "$MM_TEMP_MODE" = "true" ] && warn "TEMP install: expect a browser certificate warning; this server cannot federate and its identity is disposable."
+install_nightly_job
 # The machine-readable summary (lib/common.sh: the progress protocol). No secret in it:
 # where the owner's password is kept, never the password.
 write_install_result "$MM_ROOT/install-result.json" "$DOMAIN" "$ADMIN_USER" "$MM_TEMP_MODE" "$DEMO" "$PAYMENTS"

@@ -159,8 +159,11 @@ mm_check() {
   if [ -z "$cfg" ]; then
     warn "no backup has ever been taken — you have NO way back from a bad upgrade. Run: mmctl backup"
     fail=1
-  elif ! backup_is_fresh "$cfg" 604800; then
-    warn "newest backup is over a week old ($cfg) — that is your only rollback path"
+  elif ! backup_is_fresh "$cfg" 172800; then
+    warn "the newest backup is older than two days ($cfg) — that is your only rollback path. A nightly one: mmctl backup --nightly on"
+  fi
+  if [ -z "$(_backup_setting MM_BACKUP_COPY_CMD '')" ]; then
+    warn "backups are only on this server's own disk. Set MM_BACKUP_COPY_CMD in $MM_ROOT/.env to copy them to a second location (docs/disaster-recovery.md)"
   fi
 
   # shellcheck disable=SC1091
@@ -183,7 +186,7 @@ mm_check() {
 # command substitution, and the caller can clean up before it stops.
 backup_for_upgrade() {
   log "upgrade: taking a backup first — it is your only rollback (the DB rolls forward only)"
-  backup >&2 || die "BACKUP FAILED — refusing to upgrade. An upgrade with no backup has no way back."
+  backup_or_copy_failed >&2 || die "BACKUP FAILED — refusing to upgrade. An upgrade with no backup has no way back."
 
   # Verify the ROLLBACK, not just that a command exited 0.
   #
@@ -275,6 +278,7 @@ mm_upgrade() {
     die "upgrade smoke failed"
   fi
   log "upgrade OK (rollback point kept at $cfg)"
+  nightly_job_hint
 }
 
 # ── upgrade --to <tag>: move to another release ──────────────────────────────
@@ -593,6 +597,8 @@ mm_restore() {
 
   local again="The other services stay stopped, so that they do not write into it. Fix the cause and run again: mmctl restore $cfg"
 
+  : > "$MM_ROOT/backups/$MM_RESTORE_MARK"      # until both databases are in place: no backup
+
   # The signing key went back into Synapse's volume above; no loose copy in $MM_ROOT.
   tar xzf "$cfg" --exclude synapse.signing.key -C "$MM_ROOT" \
     || die "config restore FAILED (tar) — the databases were not touched. $again"
@@ -612,6 +618,8 @@ mm_restore() {
          && sync_db_passwords; }; then
     die "RESTORE FAILED — a database is NOT the one you asked for. Do not treat this as a rollback. $again"
   fi
+
+  rm -f "$MM_ROOT/backups/$MM_RESTORE_MARK"
 
   # --remove-orphans, as in the upgrade: a service the restored compose file does not know
   # would stay behind as a stopped container.

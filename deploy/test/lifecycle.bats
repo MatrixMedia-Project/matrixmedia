@@ -345,6 +345,38 @@ _line() { grep -n -m 1 -e "$1" "$MM_ROOT/calls.log" | cut -d: -f1; }
   ! grep -q 'DROP DATABASE.*matrixmedia"' "$MM_ROOT/calls.log" || false
 }
 
+@test "a restore that did not finish blocks the next backup; one that finished does not" {
+  _fake_project; _mk_backup 20260714-155500 0
+  MM_FAIL_ON='-d synapse -v'
+  run mm_restore "$MM_ROOT/backups/config-20260714-155500.tar.gz"
+  [ -e "$MM_ROOT/backups/$MM_RESTORE_MARK" ]
+  MM_FAIL_ON=''
+  run mm_restore "$MM_ROOT/backups/config-20260714-155500.tar.gz"
+  [ "$status" -eq 0 ]
+  [ ! -e "$MM_ROOT/backups/$MM_RESTORE_MARK" ]
+}
+
+@test "upgrade goes on when only the copy to the second location failed" {
+  _fake_project
+  backup() { _mk_backup 20260714-159500 0; return "$MM_BACKUP_COPY_FAILED"; }
+  run mm_upgrade
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [[ "$output" == *"second location"* ]] || false
+}
+
+@test "check warns about a backup older than two days and about a missing second location" {
+  _fake_project; check_min() { return 0; }
+  _mk_backup 20260714-159600 $(( 3 * 86400 ))
+  run mm_check
+  [[ "$output" == *"older than two days"* ]] || false
+  [[ "$output" == *"MM_BACKUP_COPY_CMD"* ]] || false
+  _mk_backup 20260714-159700 3600
+  printf 'MM_BACKUP_COPY_CMD=/bin/true\n' >> "$MM_ROOT/.env"
+  run mm_check
+  [[ "$output" != *"older than two days"* ]] || false
+  [[ "$output" != *"MM_BACKUP_COPY_CMD"* ]] || false
+}
+
 @test "restore closes open connections with the DROP itself" {
   _fake_project; _mk_backup 20260714-156000 0
   run mm_restore "$MM_ROOT/backups/config-20260714-156000.tar.gz"

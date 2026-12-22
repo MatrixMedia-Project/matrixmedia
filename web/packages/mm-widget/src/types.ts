@@ -110,16 +110,22 @@ export interface RecordingInfo {
   stream_id: string;
   host_user_id: string;
   media_type: 'audio' | 'video' | 'screen';
-  title?: string;
-  duration_ms: number;
-  size_bytes?: number;
+  title?: string | null;
+  duration_ms?: number | null;
+  size_bytes?: number | null;
   status: 'recording' | 'processing' | 'ready' | 'failed';
-  cdn_url?: string;
+  /** A file, an HLS manifest or an `mxc://` address. Use a link exactly as sent. */
+  playback_url?: string | null;
+  /** The MP4 copy, once there is one. Preferred: every browser plays it. */
+  mp4_url?: string | null;
+  thumbnail_url?: string | null;
+  /** Subscription tier needed to watch; the links are missing without it. */
+  min_tier_level?: number | null;
   /** Caption tracks by BCP-47 language (e.g. `{ en: "…/rec.en.vtt" }`). */
   caption_urls?: Record<string, string>;
   /** AI-generated summary of the recording, in the source language. */
-  summary?: string;
-  mxc_url?: string;
+  summary?: string | null;
+  mxc_url?: string | null;
   created_at: string;
 }
 

@@ -132,7 +132,10 @@ export interface CreateDonationResponse {
   pin_duration_secs: number;
 }
 
-/** Information about a recorded stream available for VoD playback. */
+/**
+ * A recording as mm-core sends it (`RecordingResponse` in
+ * `contracts/api/generated/mm_api_gen.yaml`): optional values are `null`.
+ */
 export interface RecordingInfo {
   /** Unique recording identifier. */
   id: string;
@@ -143,21 +146,29 @@ export interface RecordingInfo {
   /** Type of media in the recording. */
   media_type: 'audio' | 'video' | 'screen';
   /** Optional title. */
-  title?: string;
-  /** Duration in milliseconds. */
-  duration_ms: number;
+  title?: string | null;
+  /** Duration in milliseconds; null when not known. */
+  duration_ms?: number | null;
   /** File size in bytes. */
-  size_bytes?: number;
+  size_bytes?: number | null;
   /** Processing status. */
   status: 'recording' | 'processing' | 'ready' | 'failed';
-  /** CDN URL for playback (HLS manifest or direct file). */
-  cdn_url?: string;
+  /**
+   * Link to the recording: a file, an HLS manifest or an `mxc://` address.
+   * It can carry a signature (`?exp=…&sig=…`): use it exactly as sent.
+   */
+  playback_url?: string | null;
+  /** Link to the MP4 copy, once there is one. Preferred: every browser plays it. */
+  mp4_url?: string | null;
+  thumbnail_url?: string | null;
+  /** Subscription tier needed to watch; the links are missing without it. */
+  min_tier_level?: number | null;
   /** Caption tracks by BCP-47 language (e.g. `{ en: "…/rec.en.vtt" }`). */
   caption_urls?: Record<string, string>;
   /** AI-generated summary of the recording, in the source language. */
-  summary?: string;
+  summary?: string | null;
   /** Matrix content URI. */
-  mxc_url?: string;
+  mxc_url?: string | null;
   /** ISO-8601 creation timestamp. */
   created_at: string;
   /** Display name of the host (if resolved). */
@@ -165,7 +176,7 @@ export interface RecordingInfo {
   /**
    * Anonymous share-link Lightning price in sats (V059). Null/absent = no
    * anonymous paywall. While priced and unpaid, public-view withholds the
-   * playable URLs (cdn_url/mxc_url absent).
+   * playable URLs (playback_url, mp4_url, mxc_url and caption_urls).
    */
   paywall_price_sats?: number | null;
 }

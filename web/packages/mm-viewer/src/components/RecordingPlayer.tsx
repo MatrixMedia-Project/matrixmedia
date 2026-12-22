@@ -7,6 +7,12 @@ interface RecordingPlayerProps {
   recording: RecordingInfo;
   recordingUrl: string;
   autoPlay?: boolean;
+  /**
+   * The file could not be loaded; called once. The links are signed for a
+   * limited time, so a fresh `recordingUrl` may help: playback then goes on
+   * at the same place.
+   */
+  onLoadFailed?: () => void;
 }
 
 function formatTime(seconds: number): string {
@@ -36,7 +42,11 @@ export function RecordingPlayer({
   recording,
   recordingUrl,
   autoPlay = false,
+  onLoadFailed,
 }: RecordingPlayerProps) {
+  const reportedFailureRef = useRef(false);
+  /** Where to go on after the link was replaced, in seconds. */
+  const resumeAtRef = useRef(0);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const hlsRef = useRef<HlsType | null>(null);
@@ -145,6 +155,7 @@ export function RecordingPlayer({
         hlsRef.current = null;
       }
       if (media) {
+        resumeAtRef.current = media.currentTime;
         media.pause();
         media.removeAttribute('src');
         media.load();
@@ -159,6 +170,10 @@ export function RecordingPlayer({
       : audioRef.current;
     if (media && isFinite(media.duration) && media.duration > 0) {
       setDuration(media.duration);
+    }
+    if (media && resumeAtRef.current > 0) {
+      media.currentTime = resumeAtRef.current;
+      resumeAtRef.current = 0;
     }
   }, [isVideo]);
 
@@ -175,8 +190,13 @@ export function RecordingPlayer({
 
   const handleError = useCallback(() => {
     setLoading(false);
+    setPlaying(false);
     setError('Failed to load recording');
-  }, []);
+    if (!reportedFailureRef.current) {
+      reportedFailureRef.current = true;
+      onLoadFailed?.();
+    }
+  }, [onLoadFailed]);
 
   const togglePlay = useCallback(async () => {
     const media: HTMLMediaElement | null = isVideo

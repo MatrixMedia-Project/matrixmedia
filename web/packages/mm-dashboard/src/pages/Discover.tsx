@@ -9,17 +9,13 @@ const SECTIONS: { kind: string; label: string }[] = [
   { kind: 'category', label: 'Categories' },
 ];
 
-function resultHref(r: SearchResult): string | null {
-  if (r.locked) return null;
-  if (r.kind === 'live') return `/_mm/viewer/watch/${encodeURIComponent(r.id)}`;
-  if (r.kind === 'vod') return `/_mm/viewer/recording/${encodeURIComponent(r.id)}`;
-  return null;
-}
-
+/**
+ * Results are not links: the viewer pages have no sign-in and open only
+ * through a share link, so a plain link would always end in an error.
+ */
 function ResultCard({ r }: { r: SearchResult }) {
-  const href = resultHref(r);
-  const inner = (
-    <>
+  return (
+    <div className="discover-card">
       <strong>{r.title ?? r.host_user_id ?? r.id}</strong>
       <span className="discover-meta">
         {r.host_user_id && <span>{r.host_user_id}</span>}
@@ -29,14 +25,7 @@ function ResultCard({ r }: { r: SearchResult }) {
         {r.content_rating === 'mature' && <span> · 18+</span>}
         {r.locked && <span> · 🔒 subscribers</span>}
       </span>
-    </>
-  );
-  return href ? (
-    <a className="discover-card" href={href} target="_blank" rel="noreferrer">
-      {inner}
-    </a>
-  ) : (
-    <div className="discover-card">{inner}</div>
+    </div>
   );
 }
 

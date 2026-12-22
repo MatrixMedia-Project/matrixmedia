@@ -18,8 +18,10 @@ export interface RecordingCaptionBadge {
  * when present; otherwise it is derived from `caption_urls` presence (ready +
  * language count when tracks are served, processing while the recording is
  * still being produced, none for finished recordings without tracks).
+ * Deleting a recording deletes its captions, whatever became of their job.
  */
 export function captionBadgeOf(r: Pick<Recording, 'status' | 'caption_urls' | 'caption_status'>): RecordingCaptionBadge {
+  if (r.status === 'deleted') return { state: 'none', langCount: 0, label: 'none' };
   const langs = r.caption_urls ? Object.keys(r.caption_urls).length : 0;
   if (r.caption_status === 'ready' || (r.caption_status == null && langs > 0)) {
     return { state: 'ready', langCount: langs, label: langs === 1 ? 'ready · 1 lang' : `ready · ${langs} langs` };

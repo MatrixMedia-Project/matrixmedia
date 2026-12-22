@@ -151,11 +151,16 @@ re-runs without `--build`: a natively built install re-runs `install.sh --build`
 `mmctl backup` writes one timestamped set to `$MM_ROOT/backups/`, every file 0600:
 `config-<ts>.tar.gz` (config, `.env`, `.env.secrets`, `versions.env`,
 `docker-compose.yml` and Synapse's signing key) and a `pg_dump` of each database.
-`--media` adds `media-<ts>.tar` with the `synapse-data` and `recordings-data` volumes
-(uploads, recordings); `mmctl restore` does not restore it (see
-[docs/install.md](../docs/install.md#backups) for the command). After a fully successful
-backup, sets older than `MM_BACKUP_KEEP_DAYS` days (default 14, `0` keeps all; set it in
-`.env`) are deleted.
+`--media` adds `media-<ts>.tar` with the `synapse-data`, `recordings-data` and `mm-data`
+volumes and the ad folders; `mmctl restore` does not restore it (see
+[docs/disaster-recovery.md](../docs/disaster-recovery.md#restore-media-files) for the
+command). After a fully successful backup, sets older than `MM_BACKUP_KEEP_DAYS` days
+(default 14, `0` keeps all; set it in `.env`) are deleted; of the media archives the newest
+`MM_BACKUP_KEEP_MEDIA` (2) stay. Then `MM_BACKUP_COPY_CMD`, if set, gets the new files.
+
+A first install writes `/etc/cron.d/matrixmedia-backup`, which runs `mmctl backup` every
+night (`MM_BACKUP_NIGHTLY=false` in the environment: no job). An existing server only gets a
+hint; `mmctl backup --nightly on` switches it on.
 
 ## Topology
 
@@ -209,7 +214,8 @@ Installed to `/usr/local/bin/mmctl` (a link into the installer's copy of `deploy
 | `mmctl logs [svc]` | tail logs |
 | `mmctl doctor` | re-run the self-smoke probes |
 | `mmctl check` | health report: containers, disk, backup age; changes nothing |
-| `mmctl backup [--media]` | tar config, env files, pins and the signing key, and `pg_dump` each database; `--media` adds the media volumes. Prunes sets older than `MM_BACKUP_KEEP_DAYS` (14) |
+| `mmctl backup [--media]` | tar config, env files, pins and the signing key, and `pg_dump` each database; `--media` adds the media files. Prunes sets older than `MM_BACKUP_KEEP_DAYS` (14) |
+| `mmctl backup --nightly on` / `off` | write / remove the nightly backup job |
 | `mmctl upgrade` | backup FIRST, then re-pull the **installed** release's pins + roll + smoke |
 | `mmctl upgrade --to <tag>` | move to another release: download it, refuse a downgrade, backup FIRST, run its installer ([docs/install.md](../docs/install.md#upgrading-to-a-new-release)) |
 | `mmctl update` | pull + re-up **without** a backup; prefer `mmctl upgrade` |

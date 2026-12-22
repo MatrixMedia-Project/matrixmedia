@@ -243,20 +243,12 @@ Don't use `mmctl update`: it pulls and restarts without taking a backup first.
 ### Backups
 
 - **What's in one:** `mmctl backup` saves the configuration, every secret, the server's signing key (its identity to other Matrix servers), and both databases (accounts, rooms, messages, MatrixMedia data).
-- **What's not, unless you ask:** uploaded media files and stream recordings. They can be large, so only `mmctl backup --media` adds them, as `media-<time>.tar`. `mmctl restore` doesn't put them back. To restore one by hand, with the stack stopped (`mmctl stop`):
+- **What's not, unless you ask:** uploaded files, recordings, pictures of support tiers and advertising files. They can be large, so only `mmctl backup --media` adds them, as `media-<time>.tar`. `mmctl restore` doesn't put them back: see [Restore media files](disaster-recovery.md#restore-media-files).
+- **A new installation takes a backup every night** at 03:17. To install without it, set `MM_BACKUP_NIGHTLY=false` in the installer's environment. A server from before this feature gets no job by itself. Look at your free disk space, then switch it on with `mmctl backup --nightly on` (`off` removes it).
+- **Copy backups off the server.** They are on the same disk as the server itself. `MM_BACKUP_COPY_CMD` in `/opt/mm/.env` runs a program of yours after every backup: see [Keep a copy somewhere else](disaster-recovery.md#keep-a-copy-somewhere-else). The files contain every secret, so the second location must be encrypted.
+- **Backups older than 14 days are deleted** each time a backup succeeds. To keep them longer, add `MM_BACKUP_KEEP_DAYS=<days>` to `/opt/mm/.env` (`0` keeps every backup). Of the media archives, the newest two are kept (`MM_BACKUP_KEEP_MEDIA`). A failed backup deletes nothing.
 
-  ```bash
-  docker run --rm -v /opt/mm/backups:/in:ro -v matrixmedia_synapse-data:/backup/synapse-data -v matrixmedia_recordings-data:/backup/recordings-data --entrypoint tar postgres:18-alpine xf /in/media-<time>.tar -C /backup
-  ```
-
-- **Copy backups off the server.** Only root can read them on the server, but treat the copies like passwords, because they contain every secret.
-- **Backups older than 14 days are deleted** each time a backup succeeds. To keep them longer, add `MM_BACKUP_KEEP_DAYS=<days>` to `/opt/mm/.env` (`0` keeps every backup). A failed backup deletes nothing.
-
-A nightly backup:
-
-```bash
-echo '0 3 * * * root /usr/local/bin/mmctl backup' > /etc/cron.d/matrixmedia-backup
-```
+[Disaster recovery](disaster-recovery.md) shows how to restore, also on a new server.
 
 ### Upgrading to a new release
 

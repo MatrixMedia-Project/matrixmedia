@@ -22,15 +22,42 @@ pub struct CooldownRow {
     pub reason: String,
 }
 
+/// Every zone on hold, one row per zone, by provider and zone: the stored capacity and quota
+/// holds, and every zone of a provider whose last relays never answered
+/// ([`crate::relay_starts`]). Where both apply, the one that ends later.
 pub async fn cooldowns(pool: &PgPool) -> sqlx::Result<Vec<CooldownRow>> {
-    let rows: Vec<(String, String, DateTime<Utc>, String)> = sqlx::query_as(
-        "SELECT provider_id, zone, until, reason FROM mm_fleet_zone_cooldown ORDER BY provider_id, zone",
-    )
-    .fetch_all(pool)
-    .await?;
-    Ok(rows
+    let rows: Vec<(String, String, DateTime<Utc>, String)> =
+        sqlx::query_as("SELECT provider_id, zone, until, reason FROM mm_fleet_zone_cooldown")
+            .fetch_all(pool)
+            .await?;
+    let mut holds: BTreeMap<(String, String), (DateTime<Utc>, String)> = rows
         .into_iter()
-        .map(|(provider_id, zone, until, reason)| CooldownRow {
+        .map(|(provider_id, zone, until, reason)| ((provider_id, zone), (until, reason)))
+        .collect();
+    for paused in crate::relay_starts::failed_starts(pool).await? {
+        let Some(until) = paused.paused_until() else {
+            continue;
+        };
+        let zones: Vec<String> =
+            sqlx::query_scalar("SELECT zone FROM mm_fleet_provider_zones WHERE provider_id = $1")
+                .bind(&paused.provider_id)
+                .fetch_all(pool)
+                .await?;
+        for zone in zones {
+            let pause = (until, crate::relay_starts::HOLD_REASON.to_string());
+            holds
+                .entry((paused.provider_id.clone(), zone))
+                .and_modify(|hold| {
+                    if hold.0 < until {
+                        *hold = pause.clone();
+                    }
+                })
+                .or_insert(pause);
+        }
+    }
+    Ok(holds
+        .into_iter()
+        .map(|((provider_id, zone), (until, reason))| CooldownRow {
             provider_id,
             zone,
             until,

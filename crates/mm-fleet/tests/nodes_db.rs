@@ -1122,9 +1122,10 @@ async fn booting_fanout_probe_sees_a_bare_ip_without_its_cidr_mask() {
 
     let found = nodes_db::booting_fanout_nodes(&pool).await.unwrap();
     assert_eq!(found.len(), 1);
-    assert_eq!(found[0].0, id);
+    assert_eq!(found[0].mm_node_id, id);
     assert_eq!(
-        found[0].1, "203.0.113.7",
+        found[0].public_ip.as_deref(),
+        Some("203.0.113.7"),
         "probe URL must not carry a mask: {found:?}"
     );
 }

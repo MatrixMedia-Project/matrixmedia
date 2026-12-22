@@ -1334,6 +1334,72 @@ async fn a_test_connection_spares_a_quota_hold_recorded_while_it_ran() {
     );
 }
 
+async fn two_failed_relay_starts(pool: &PgPool, provider_id: &str) {
+    for machine in ["m-1", "m-2"] {
+        let waited = chrono::Duration::minutes(21);
+        mm_fleet::relay_starts::record_failed(pool, provider_id, "r-1", machine, waited)
+            .await
+            .unwrap();
+    }
+}
+
+/// The regular check proves that the account works, not that a relay starts: it keeps the pause
+/// and shows it. An operator's passing Test connection ends both.
+#[tokio::test]
+async fn a_test_connection_ends_the_pause_on_renting_relays_and_a_timed_check_shows_it() {
+    let Some((pool, _g)) = setup().await else {
+        return;
+    };
+    let kp = Keypair::generate();
+    let base = fake_scaleway().await;
+    let id = provider_with_token(&pool, &kp, &base).await;
+    two_failed_relay_starts(&pool, &id).await;
+
+    loops::checks_once(&pool, &kp, Some(StandIn::new(&base)))
+        .await
+        .unwrap();
+    let status = statuses(&pool).await.remove(&id).unwrap();
+    assert_eq!(status.state, "ok");
+    let line = status.last_error.expect("the status line shows the pause");
+    assert!(line.contains("paused until"), "{line}");
+    let paused = placement_db::cooldowns(&pool).await.unwrap();
+    assert_eq!(paused.len(), 1);
+    assert_eq!(
+        (paused[0].zone.as_str(), paused[0].reason.as_str()),
+        ("fr-par-2", "failed_starts")
+    );
+
+    let r = test_connection(&pool, &id).await;
+    loops::requests_once(&pool, &kp, Some(StandIn::new(&base)))
+        .await
+        .unwrap();
+    let row = rq::get(&pool, &r).await.unwrap().unwrap();
+    assert_eq!(row.result.unwrap()["state"], "ok");
+    assert!(placement_db::cooldowns(&pool).await.unwrap().is_empty());
+    let status = statuses(&pool).await.remove(&id).unwrap();
+    assert_eq!(status.last_error, None);
+}
+
+/// A Test connection that does not pass says nothing was fixed.
+#[tokio::test]
+async fn a_test_connection_that_fails_keeps_the_pause() {
+    let Some((pool, _g)) = setup().await else {
+        return;
+    };
+    let kp = Keypair::generate();
+    let id = provider_with_token(&pool, &kp, "https://127.0.0.1:9").await;
+    two_failed_relay_starts(&pool, &id).await;
+    test_connection(&pool, &id).await;
+    loops::requests_once(&pool, &kp, None).await.unwrap();
+    assert_eq!(
+        mm_fleet::relay_starts::failed_starts(&pool)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
 /// Waits until a backend is blocked on a lock while running a statement that mentions
 /// `needle` (the same probe as mm-fleet's tests; a sleep would pass vacuously).
 async fn wait_until_blocked(pool: &PgPool, needle: &str) {

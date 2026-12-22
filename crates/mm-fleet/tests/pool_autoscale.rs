@@ -548,3 +548,41 @@ async fn the_relay_stop_marker_is_set_once_and_listed_while_active() {
     assert!(!stop_relays(&pool, &id, first).await.expect("stop ended"));
     assert!(!stopped_streams(&pool).await.expect("stopped").contains(&other));
 }
+
+/// A relay on its way out still bills until the provider confirms it is gone.
+#[tokio::test]
+async fn relays_being_destroyed_count_against_the_ceiling() {
+    let Some((pool, _g)) = setup().await else {
+        return;
+    };
+    // Two relays' worth of viewers, at most two relays, and both are being destroyed.
+    let two = inputs(FleetMode::On, 2, vec![400]);
+    for id in ["lease-a-0", "lease-b-0"] {
+        sqlx::query(
+            "INSERT INTO mm_fleet_nodes (mm_node_id, flavor, ownership, provider, state, destroy_deadline)
+             VALUES ($1, 'fanout', 'rented', 'dry-run', 'destroying', now())",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let report = pool_autoscale::tick(&pool, &two, db_now()).await.unwrap();
+    assert_eq!(report.wanted, 2, "the premise: there is demand");
+    assert!(report.created.is_empty(), "{report:?}");
+
+    // One is gone: exactly one place is free.
+    sqlx::query("UPDATE mm_fleet_nodes SET state = 'gone' WHERE mm_node_id = 'lease-a-0'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let report = pool_autoscale::tick(&pool, &two, db_now()).await.unwrap();
+    assert_eq!(report.created.len(), 1);
+    let report = pool_autoscale::tick(&pool, &two, db_now()).await.unwrap();
+    assert!(report.created.is_empty(), "one ordered, one leaving: full");
+
+    // With room under the ceiling, a relay that is leaving does not hold up its replacement.
+    let roomy = inputs(FleetMode::On, 5, vec![400]);
+    let report = pool_autoscale::tick(&pool, &roomy, db_now()).await.unwrap();
+    assert_eq!(report.created.len(), 1, "two wanted, one ordered before");
+}

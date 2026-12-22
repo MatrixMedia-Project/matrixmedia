@@ -537,6 +537,11 @@ const AUTOSCALE_LIVE_WHERE: &str = "d.lease_source = 'autoscale' AND d.lease_rel
 /// Brings the pool up to `target` live leases and returns the ids it created (empty when
 /// the pool already has that many). Never removes anything.
 ///
+/// `ceiling` is the most relays that may exist at once, and a relay being deleted still exists:
+/// it bills until the provider confirms it is gone, which is why the pool's live leases and the
+/// relays in `destroying` are held to it together. The replacement of a relay therefore waits
+/// for the old one when the pool is at its ceiling.
+///
 /// One transaction under the desired-set lock ([`crate::desired::DESIRED_WRITE_LOCK`]), so two
 /// callers (two server replicas, or a retry) serialize and the second sees what the first
 /// wrote: the count and the insert cannot race. At most [`AUTOSCALE_MAX_COUNT`] rows per call;
@@ -545,6 +550,7 @@ pub async fn top_up_autoscale(
     pool: &PgPool,
     region: &str,
     target: u32,
+    ceiling: u32,
     hint: Duration,
     now: DateTime<Utc>,
 ) -> Result<Vec<NodeId>, LeaseError> {
@@ -558,7 +564,16 @@ pub async fn top_up_autoscale(
     ))
     .fetch_one(&mut *tx)
     .await?;
-    let short = i64::from(target).saturating_sub(live).max(0);
+    // Ordering a teardown deletes the desired row, so these are never among the live leases.
+    let leaving: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mm_fleet_nodes
+          WHERE flavor = 'fanout' AND ownership = 'rented' AND state = 'destroying'",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let short = (i64::from(target) - live)
+        .min(i64::from(ceiling) - live - leaving)
+        .max(0);
     let count =
         u8::try_from(short.min(i64::from(AUTOSCALE_MAX_COUNT))).unwrap_or(AUTOSCALE_MAX_COUNT);
     if count == 0 {

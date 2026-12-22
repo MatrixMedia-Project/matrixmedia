@@ -214,6 +214,27 @@ async fn the_runner_role_can_do_everything_the_runner_does() {
     mm_fleet::placement_db::clear_quota_holds(&runner, &id, chrono::Utc::now())
         .await
         .expect("clear holds as the runner");
+    for machine in ["m-1", "m-2"] {
+        let waited = chrono::Duration::minutes(21);
+        mm_fleet::relay_starts::record_failed(&runner, &id, "r-1", machine, waited)
+            .await
+            .expect("a failed start as the runner");
+    }
+    mm_fleet::relay_starts::show_pause(&runner, &id)
+        .await
+        .expect("the status line as the runner");
+    assert_eq!(
+        mm_fleet::placement_db::cooldowns(&runner)
+            .await
+            .expect("holds as the runner")[0]
+            .reason,
+        "failed_starts"
+    );
+    assert!(
+        mm_fleet::relay_starts::lift(&runner, &id)
+            .await
+            .expect("lifting the pause as the runner")
+    );
     mm_fleet::placement_db::purge_expired_cooldowns(&runner)
         .await
         .expect("purge as the runner");
@@ -357,6 +378,7 @@ async fn the_runner_role_can_do_everything_the_runner_does() {
         adapters: std::sync::Arc::new(src),
         strategy: std::sync::Arc::new(mm_fleet::placement::PriorityOrder),
         leader: std::sync::Arc::new(mm_fleet_runner::leader::AlwaysLeader),
+        relays: std::sync::Arc::new(mm_fleet_runner::relay_probe::HttpRelayProbe::new()),
         tfvars: Some(mm_fleet::tfvars::TfvarsWriter::new(tf_dir.path())),
         backoff: vec![std::time::Duration::ZERO; 3],
     };

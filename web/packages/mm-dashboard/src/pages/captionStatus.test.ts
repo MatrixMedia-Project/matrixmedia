@@ -34,6 +34,14 @@ describe('captionBadgeOf', () => {
     ).toBe('none');
   });
 
+  it('shows a failed job', () => {
+    expect(captionBadgeOf({ status: 'ready', caption_status: 'failed' })).toEqual({
+      state: 'failed',
+      langCount: 0,
+      label: 'failed',
+    });
+  });
+
   it('treats a recording still being produced as processing', () => {
     for (const status of ['recording', 'processing', 'paused'] as const) {
       expect(captionBadgeOf({ status }).state).toBe('processing');

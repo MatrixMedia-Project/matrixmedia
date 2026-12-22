@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -41,6 +43,10 @@ pub fn routes(state: SharedState) -> Router {
         .route("/streams/{id}", get(get_stream).delete(force_stop_stream))
         .route("/recordings", get(admin_list_recordings))
         .route("/recordings/{id}", delete(admin_delete_recording))
+        .route(
+            "/recordings/{id}/captions/rerun",
+            post(crate::client::rerun_recording_captions),
+        )
         .route("/recordings/cleanup", post(admin_cleanup_recordings))
         // Payment admin
         .route("/donations", get(admin_list_donations))
@@ -381,7 +387,21 @@ struct AdminRecordingListParams {
 
 #[derive(Debug, Serialize)]
 struct AdminRecordingListResponse {
-    recordings: Vec<RecordingResponse>,
+    recordings: Vec<AdminRecording>,
+}
+
+/// A recording as the Operator Console shows it.
+#[derive(Debug, Serialize)]
+struct AdminRecording {
+    #[serde(flatten)]
+    recording: RecordingResponse,
+    /// The stream was end-to-end encrypted, so its files show nothing without the viewers' key.
+    encrypted: bool,
+    /// `none`, `processing`, `ready` or `failed`.
+    caption_status: &'static str,
+    /// Why the captions failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    caption_error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -409,10 +429,53 @@ async fn admin_list_recordings(
 
     let rows = state.db.list_all_recordings(limit, status_filter).await?;
     let links = RecordingLinks::from_config(&state.config());
-    let recordings =
-        rows.into_iter().map(|r| RecordingResponse::from_recording(r, &links)).collect();
+    let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+    let tracks = state.db.get_ready_caption_tracks(&ids).await?;
+    let (mut jobs, encrypted) = match &state.pg_pool {
+        Some(pool) => tokio::try_join!(
+            crate::caption_tracker::source_jobs(pool, &ids),
+            encrypted_recordings(pool, &ids),
+        )
+        .map_err(|e| MMError::Database(e.to_string()))?,
+        None => Default::default(),
+    };
+    let recordings = rows
+        .into_iter()
+        .map(|r| {
+            let (caption_status, caption_error) = match jobs.remove(&r.id) {
+                None => ("none", None),
+                Some(job) => match job.status.as_str() {
+                    "ready" => ("ready", None),
+                    "failed" => ("failed", job.error),
+                    _ => ("processing", None),
+                },
+            };
+            AdminRecording {
+                encrypted: encrypted.contains(&r.id),
+                caption_status,
+                caption_error,
+                recording: RecordingResponse::from_recording(r.clone(), &links)
+                    .with_captions(&r, &links, &tracks),
+            }
+        })
+        .collect();
 
     Ok(Json(AdminRecordingListResponse { recordings }))
+}
+
+/// Which of these recordings are of end-to-end encrypted streams.
+async fn encrypted_recordings(
+    pool: &sqlx::PgPool,
+    recording_ids: &[String],
+) -> Result<HashSet<String>, sqlx::Error> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT r.id FROM mm_recordings r JOIN mm_streams s ON s.id = r.stream_id
+          WHERE r.id = ANY($1) AND s.e2ee_enabled",
+    )
+    .bind(recording_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.into_iter().collect())
 }
 
 /// DELETE /_mm/admin/v1/recordings/:id -- Force-delete a recording (admin).

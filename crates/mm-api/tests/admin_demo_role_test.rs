@@ -255,6 +255,7 @@ fn denied_writes() -> Vec<Route> {
         send("DELETE", "/streams/some-stream", Payload::None),
         send("DELETE", "/recordings/some-recording", Payload::None),
         send("POST", "/recordings/cleanup", Payload::None),
+        send("POST", "/recordings/some-recording/captions/rerun", Payload::None),
         send(
             "PUT",
             "/donations/some-donation/status",

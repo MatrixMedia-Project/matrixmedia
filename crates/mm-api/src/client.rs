@@ -5308,7 +5308,7 @@ pub struct RerunCaptionsResponse {
     ),
     security(("admin_token" = [])),
 )]
-async fn rerun_recording_captions(
+pub(crate) async fn rerun_recording_captions(
     admin: AdminAuth,
     State(state): State<SharedState>,
     Path(id): Path<String>,

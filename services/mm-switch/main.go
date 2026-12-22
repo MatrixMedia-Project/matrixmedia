@@ -764,7 +764,10 @@ func handleViewerOffer(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else if req.SourceID != "" {
-		mediaSwitch.SwitchViewer(req.ID, req.SourceID)
+		// 200 also without the source: a viewer of a programme waits for it.
+		if err := mediaSwitch.SwitchViewerOrWait(req.ID, req.SourceID); err != nil {
+			log.Printf("[switch] viewer joined without a source: %v", err)
+		}
 	}
 
 	negotiated = true

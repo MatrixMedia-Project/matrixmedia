@@ -45,7 +45,7 @@ type CascadeSource struct {
 
 	videoTrack *webrtc.TrackRemote
 	// The origin video codec ("VP8"/"H264"), from the arrived remote track.
-	videoCodec string
+	videoCodec atomic.Value // string; read without mu (see VideoCoded)
 
 	// numbers["video"] and ["audio"] keep each track's RTP numbering going over reconnects.
 	// Its own lock: the reader of a replaced connection can overlap with the new one's.
@@ -178,7 +178,7 @@ func (s *CascadeSource) connect() error {
 		s.active = true
 		if kind == "video" {
 			s.videoTrack = track
-			s.videoCodec = CodecMimeSubtype(track.Codec().MimeType)
+			s.videoCodec.Store(CodecMimeSubtype(track.Codec().MimeType))
 		}
 		conn := s.conns
 		s.mu.Unlock()
@@ -506,9 +506,8 @@ func (s *CascadeSource) Type() string { return "cascade" }
 
 // VideoCodec reports the origin's video codec for per-codec viewer routing.
 func (s *CascadeSource) VideoCodec() string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.videoCodec
+	codec, _ := s.videoCodec.Load().(string)
+	return codec
 }
 
 func (s *CascadeSource) IsActive() bool {

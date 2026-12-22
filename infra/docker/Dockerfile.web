@@ -36,9 +36,9 @@ WORKDIR /src
 # Copy the workspace manifests first so the dependency layer caches
 # independently of source churn. tsconfig.base.json must land at /src, because
 # every packages/*/tsconfig.json does `"extends": "../../tsconfig.base.json"`.
-COPY web/package.json web/package-lock.json* web/tsconfig.base.json ./
+COPY web/package.json web/package-lock.json web/tsconfig.base.json ./
 COPY web/packages ./packages
-RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
+RUN npm ci
 
 # @matrixmedia/client MUST be built first: mm-viewer imports it as a workspace
 # dependency, and its `tsc -b` needs the emitted .d.ts. (A native build appears

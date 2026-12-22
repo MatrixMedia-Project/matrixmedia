@@ -40,7 +40,7 @@ RUN --mount=type=cache,id=matrixmedia-cargo-registry,target=/usr/local/cargo/reg
     --mount=type=cache,id=matrixmedia-cargo-git,target=/usr/local/cargo/git \
     --mount=type=cache,id=matrixmedia-target-allinone,target=/build/target,sharing=locked \
     find crates mm-core -type f -exec touch {} + && \
-    cargo build --release -p mm-server -p mm-fakestripe && \
+    cargo build --release -p mm-server -p mm-fakestripe --locked && \
     cp target/release/mm-server /usr/local/bin/matrixmedia && \
     cp target/release/mm-fakestripe /usr/local/bin/mm-fakestripe
 

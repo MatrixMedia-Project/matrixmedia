@@ -127,4 +127,41 @@ void main() {
     );
     expect(log.where((l) => l.startsWith('direct')), isEmpty);
   });
+
+  group('viewer count', () {
+    const path = 'GET /_mm/fleet/v1/streams/s1/api/viewers';
+
+    testWidgets('is asked for at once, then every 15 seconds', (tester) async {
+      final log = <String>[];
+      final stream = _stream(log, _ok, isHost: false);
+      await stream.connectViaSwitch('https://switch.example', 'stream-s1');
+      await tester.pump();
+      expect(log, [path]);
+      expect(stream.viewerCount, 1);
+      await tester.pump(const Duration(seconds: 14));
+      expect(log, [path]);
+      await tester.pump(const Duration(seconds: 1));
+      expect(log, [path, path]);
+
+      await stream.leave();
+      log.clear();
+      await tester.pump(const Duration(minutes: 1));
+      expect(log, isEmpty);
+    });
+
+    testWidgets('is not asked for again while a request runs', (tester) async {
+      final log = <String>[];
+      final slow = Completer<http.Response>();
+      final stream = _stream(log, () => slow.future, isHost: false);
+      await stream.connectViaSwitch('https://switch.example', 'stream-s1');
+      await tester.pump(const Duration(seconds: 15));
+      await tester.pump(const Duration(seconds: 15));
+      expect(log, [path]);
+
+      slow.complete(_ok());
+      await tester.pump(const Duration(seconds: 15));
+      expect(log, [path, path]);
+      stream.dispose();
+    });
+  });
 }

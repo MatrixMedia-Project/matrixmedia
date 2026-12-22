@@ -182,8 +182,10 @@ class MMStream extends ChangeNotifier {
   /// which requires the switch server role and would otherwise return 401.
   void _startViewerCountPolling() {
     _viewerCountTimer?.cancel();
+    var asking = false;
     Future<void> tick() async {
-      if (_disposed) return;
+      if (_disposed || asking) return;
+      asking = true;
       try {
         final count = await _api.getStreamViewerCount(streamId);
         if (count != _viewerCount) {
@@ -192,12 +194,14 @@ class MMStream extends ChangeNotifier {
         }
       } catch (_) {
         /* ignore transient errors */
+      } finally {
+        asking = false;
       }
     }
 
     tick();
     _viewerCountTimer = Timer.periodic(
-      const Duration(seconds: 3),
+      const Duration(seconds: 15),
       (_) => tick(),
     );
   }

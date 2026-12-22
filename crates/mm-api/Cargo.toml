@@ -49,6 +49,8 @@ rand = { workspace = true }
 async-trait = { workspace = true }
 # Ad uploads are hashed as they stream to disk; free space on the media volume is statvfs.
 sha2 = { workspace = true }
+# Recording links are signed with HMAC-SHA256.
+hmac = { workspace = true }
 rustix = { version = "1.1", features = ["fs"] }
 
 [dev-dependencies]
@@ -62,8 +64,6 @@ tracing-subscriber = { workspace = true }
 livekit-api = { workspace = true }
 base64 = { workspace = true }
 jsonwebtoken = { workspace = true }
-# Signing Stripe-style webhooks in the permissions-cache tests.
-hmac = { workspace = true }
 # A throwaway media_dir for the ad intake tests.
 tempfile = { workspace = true }
 # The event-contract tests check `pattern` rules of contracts/events/*.json, and the

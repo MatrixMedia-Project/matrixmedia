@@ -498,12 +498,13 @@ async fn announce_ready_recordings(
         }
     };
     // Ready caption tracks for this stream's recordings (V057): the feed
-    // carries the source-language VTT hint + summary alongside the
-    // thumbnail hint. Best-effort like everything here — a captions table
-    // that predates V057 (or any query failure) just means no hints.
-    let captions: Vec<(String, String, String, Option<String>, Option<String>)> =
+    // carries the summary alongside the thumbnail hint, but no caption link:
+    // the event stays for good and links to captions end. Best-effort like
+    // everything here — a captions table that predates V057 (or any query
+    // failure) just means no summary.
+    let captions: Vec<(String, String, Option<String>)> =
         match sqlx::query_as(
-            "SELECT c.recording_id, c.lang, c.kind, c.storage_key, c.summary_text \
+            "SELECT c.recording_id, c.lang, c.summary_text \
              FROM mm_recording_captions c JOIN mm_recordings r ON r.id = c.recording_id \
              WHERE r.stream_id = $1 AND c.status = 'ready' AND c.storage_key IS NOT NULL \
              ORDER BY c.recording_id, c.lang, c.kind",
@@ -532,20 +533,11 @@ async fn announce_ready_recordings(
         } else {
             None
         };
-        // Prefer the English source track; fall back to the first ready
-        // track by (lang, kind). Same for the summary text.
-        let mut caption_url_hint: Option<String> = None;
+        // Prefer the English summary; fall back to the first by (lang, kind).
         let mut summary: Option<String> = None;
-        for (track_rec, lang, kind, key, track_summary) in &captions {
+        for (track_rec, lang, track_summary) in &captions {
             if *track_rec != rec_id {
                 continue;
-            }
-            if !public_url.is_empty()
-                && let Some(k) = key.as_deref()
-                && let Some(url) = crate::caption_tracker::vtt_url(public_url, k)
-                && (caption_url_hint.is_none() || (lang == "en" && kind == "source"))
-            {
-                caption_url_hint = Some(url);
             }
             if let Some(s) = track_summary.as_deref().filter(|s| !s.is_empty())
                 && (summary.is_none() || lang == "en")
@@ -560,7 +552,6 @@ async fn announce_ready_recordings(
             title.as_deref(),
             rec_duration_ms.unwrap_or(stream_duration_ms),
             thumbnail_url_hint,
-            caption_url_hint,
             summary,
         );
         if let Err(e) =

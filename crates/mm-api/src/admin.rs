@@ -17,6 +17,7 @@ use mm_db::models::RecordingStatus;
 use crate::client::{RecordingResponse, delete_recording_storage};
 use crate::error::ApiError;
 use crate::middleware::{AdminAuth, AdminRole};
+use crate::recording_links::RecordingLinks;
 use crate::state::SharedState;
 
 /// Build admin API routes.
@@ -407,7 +408,9 @@ async fn admin_list_recordings(
     let status_filter = params.status.as_deref().filter(|s| !s.is_empty());
 
     let rows = state.db.list_all_recordings(limit, status_filter).await?;
-    let recordings = rows.into_iter().map(RecordingResponse::from).collect();
+    let links = RecordingLinks::from_config(&state.config());
+    let recordings =
+        rows.into_iter().map(|r| RecordingResponse::from_recording(r, &links)).collect();
 
     Ok(Json(AdminRecordingListResponse { recordings }))
 }

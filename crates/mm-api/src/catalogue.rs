@@ -945,6 +945,7 @@ async fn reconcile_recordings(
             &rec.stream,
             &rec.recording_id,
             rec.recording_title.as_deref(),
+            rec.recording_min_tier_level,
             &rec.matrix_room_id,
             slug,
             None,

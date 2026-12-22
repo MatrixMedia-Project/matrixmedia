@@ -481,8 +481,8 @@ async fn announce_ready_recordings(
     matrix_room_id: &str,
     stream_duration_ms: i64,
 ) {
-    let rows = match sqlx::query_as::<_, (String, Option<String>, Option<i64>, String, String)>(
-        "SELECT id, title, duration_ms, storage_key, storage_backend \
+    let rows = match sqlx::query_as::<_, (String, Option<String>, Option<i64>, String, String, Option<i32>)>(
+        "SELECT id, title, duration_ms, storage_key, storage_backend, min_tier_level \
          FROM mm_recordings \
          WHERE stream_id = $1 AND status = 'ready' AND hidden = false",
     )
@@ -520,7 +520,7 @@ async fn announce_ready_recordings(
             }
         };
     let public_url = ctx.public_url.trim_end_matches('/');
-    for (rec_id, title, rec_duration_ms, storage_key, storage_backend) in rows {
+    for (rec_id, title, rec_duration_ms, storage_key, storage_backend, min_tier_level) in rows {
         let thumbnail_url_hint = if storage_backend == "local" && !public_url.is_empty() {
             storage_key.rsplit('/').next().map(|filename| {
                 let stem = filename
@@ -609,6 +609,7 @@ async fn announce_ready_recordings(
                 stream,
                 &rec_id,
                 title.as_deref(),
+                min_tier_level,
                 matrix_room_id,
                 category_slug,
                 content.thumbnail_url_hint.clone(),

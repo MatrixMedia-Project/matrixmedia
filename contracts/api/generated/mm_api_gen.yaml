@@ -3116,9 +3116,10 @@ components:
           format: int32
           description: |-
             Per-content tier gate (V026). `None` = free; `Some(n)` = requires
-            an active subscription at level >= n. Inherited from the parent
-            stream's gate at recording-create time. Clients use this to show a
-            paywall before playback.
+            an active subscription at level >= n. Set when the recording starts,
+            to the strictest of the stream's tier, the stream's gate and the
+            creator's default for recordings; a gate on the recording itself
+            replaces it. Clients use this to show a paywall before playback.
         mp4_url:
           type:
           - string

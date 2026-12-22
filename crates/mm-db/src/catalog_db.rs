@@ -188,6 +188,7 @@ pub fn vod_entry(
     stream: &Stream,
     recording_id: &str,
     title: Option<&str>,
+    min_tier_level: Option<i32>,
     room_id: &str,
     category_slug: Option<String>,
     thumbnail_hint: Option<String>,
@@ -206,7 +207,7 @@ pub fn vod_entry(
         tags: stream.tags.clone(),
         language: stream.language.clone(),
         content_rating: stream.content_rating.clone(),
-        min_tier_level: stream.min_tier_level,
+        min_tier_level,
         status: "available".to_string(),
         thumbnail_hint,
         viewer_count: 0,
@@ -277,6 +278,7 @@ pub enum RowFilter<'a> {
 pub struct EligibleRecording {
     pub recording_id: String,
     pub recording_title: Option<String>,
+    pub recording_min_tier_level: Option<i32>,
     pub matrix_room_id: String,
     pub stream: Stream,
 }
@@ -297,7 +299,8 @@ pub async fn eligible_recordings(
         RowFilter::Recording(r) => (None, Some(r)),
     };
     let rows = sqlx::query(
-        "SELECT s.*, r.id AS rec_id, r.title AS rec_title, m.matrix_room_id AS rec_matrix_room_id
+        "SELECT s.*, r.id AS rec_id, r.title AS rec_title, r.min_tier_level AS rec_min_tier_level,
+                m.matrix_room_id AS rec_matrix_room_id
          FROM mm_recordings r
          JOIN mm_streams s ON s.id = r.stream_id
          JOIN mm_rooms m ON m.id = s.room_id
@@ -323,6 +326,7 @@ pub async fn eligible_recordings(
             Ok(EligibleRecording {
                 recording_id: row.try_get("rec_id")?,
                 recording_title: row.try_get("rec_title")?,
+                recording_min_tier_level: row.try_get("rec_min_tier_level")?,
                 matrix_room_id: row.try_get("rec_matrix_room_id")?,
                 stream: Stream::from_pg_row(row)?,
             })

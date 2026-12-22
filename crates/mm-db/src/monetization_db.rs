@@ -234,6 +234,40 @@ pub trait MonetizationDb: Send + Sync + 'static {
     async fn list_creators(&self, limit: i64, offset: i64) -> Result<Vec<CreatorProfile>, MMError>;
 }
 
+/// Saves a gate. Signed-in viewers of a recording are checked against the recording's own
+/// `min_tier_level`, so the same statement updates it: a gate on a recording sets it, and a
+/// gate on a stream raises it on the host's recordings that are still being made.
+/// Binds: content type, content id, creator, level, preview seconds.
+pub(crate) const UPSERT_CONTENT_GATE: &str = "
+    WITH gate AS (
+        INSERT INTO mm_content_gates
+            (content_type, content_id, creator_user_id, min_tier_level, preview_seconds)
+        VALUES ($1, $2, $3, $4, $5)
+        ON CONFLICT (content_type, content_id) DO UPDATE
+           SET creator_user_id = EXCLUDED.creator_user_id,
+               min_tier_level = EXCLUDED.min_tier_level,
+               preview_seconds = EXCLUDED.preview_seconds
+        RETURNING id, content_type, content_id, creator_user_id, min_tier_level,
+                  preview_seconds, created_at
+    ), recordings AS (
+        UPDATE mm_recordings r SET min_tier_level = gate.min_tier_level
+          FROM gate
+         WHERE r.host_user_id = gate.creator_user_id
+           AND (   (gate.content_type = 'recording' AND r.id = $2)
+                OR (gate.content_type = 'stream' AND r.stream_id = $2
+                    AND r.status IN ('recording', 'paused')
+                    AND COALESCE(r.min_tier_level, 0) < gate.min_tier_level))
+    )
+    SELECT * FROM gate";
+
+/// Deletes a gate by content type and id. A gate on a recording takes the recording's own
+/// `min_tier_level` with it, so only call this for the host.
+pub(crate) const DELETE_CONTENT_GATE: &str = "
+    WITH gate AS (
+        DELETE FROM mm_content_gates WHERE content_type = $1 AND content_id = $2
+    )
+    UPDATE mm_recordings SET min_tier_level = NULL WHERE $1 = 'recording' AND id = $2";
+
 /// PostgreSQL implementation of MonetizationDb.
 pub struct PgMonetizationDb {
     pool: PgPool,
@@ -693,15 +727,7 @@ impl MonetizationDb for PgMonetizationDb {
         preview_seconds: i32,
     ) -> Result<ContentGate, MMError> {
         sqlx::query_as::<_, ContentGate>(
-            "INSERT INTO mm_content_gates
-                (content_type, content_id, creator_user_id, min_tier_level, preview_seconds)
-             VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT (content_type, content_id) DO UPDATE
-                SET creator_user_id = EXCLUDED.creator_user_id,
-                    min_tier_level = EXCLUDED.min_tier_level,
-                    preview_seconds = EXCLUDED.preview_seconds
-             RETURNING id, content_type, content_id, creator_user_id, min_tier_level,
-                       preview_seconds, created_at",
+            UPSERT_CONTENT_GATE,
         )
         .bind(content_type)
         .bind(content_id)
@@ -737,8 +763,7 @@ impl MonetizationDb for PgMonetizationDb {
         content_id: &str,
     ) -> Result<(), MMError> {
         sqlx::query(
-            "DELETE FROM mm_content_gates
-             WHERE content_type = $1 AND content_id = $2",
+            DELETE_CONTENT_GATE,
         )
         .bind(content_type)
         .bind(content_id)

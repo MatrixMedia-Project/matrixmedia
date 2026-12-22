@@ -12,6 +12,8 @@
 //!    boot on the provider and zone it pinned, a broadcast transcoder or fan-out node through
 //!    placement, and only under `fleet.mode = on` (a role whose backend is Terraform is
 //!    Terraform's, and an edge role through the API is not built).
+//!    Relays that answer are adopted; one that never does, and one that stopped answering while
+//!    its provider still does ([`crate::relay_health`]), is sent down the ordered teardown.
 //! 6. Test boots advance: a report, ten minutes without one, or the deadline orders the teardown.
 //! 7. The teardowns ordered above are completed; finished test boots are confirmed gone, by the
 //!    node tag.
@@ -63,8 +65,8 @@ use mm_core::fleet::{NodeFlavor, NodeId, Ownership};
 use mm_fleet::adapters::{AdapterSource, ImageFor, RoutedProvider};
 use mm_fleet::desired::{DesiredStore, TeardownTarget};
 use mm_fleet::lease_db;
-use mm_fleet::metrics::RELAY_START_FAILURES;
-use mm_fleet::nodes_db::{self, ApiNode, BootingRelay, PendingDesired};
+use mm_fleet::metrics::{RELAY_START_FAILURES, RELAYS_LOST, RELAYS_SILENT};
+use mm_fleet::nodes_db::{self, ApiNode, BootingRelay, PendingDesired, ServingRelay};
 use mm_fleet::placement::{self, CREATES_PER_TICK, Limits, PlacementRequest, PlacementStrategy};
 use mm_fleet::placement_db;
 use mm_fleet::provider::BootProbe;
@@ -83,6 +85,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 
 use crate::leader::LeaderCheck;
+use crate::relay_health::{Look, SilentRelays};
 use crate::relay_probe::{RelayAnswer, RelayProbe, switch_auth_secret};
 
 pub const FLEET_TICK_SECS: u64 = 10;
@@ -116,6 +119,8 @@ pub struct FleetCtx {
     pub leader: Arc<dyn LeaderCheck>,
     /// How rented relays are asked whether they answer.
     pub relays: Arc<dyn RelayProbe>,
+    /// How long each relay in use has been silent.
+    pub silent: SilentRelays,
     pub tfvars: Option<TfvarsWriter>,
     pub backoff: Vec<Duration>,
 }
@@ -132,6 +137,8 @@ pub struct FleetReport {
     /// Manual lease nodes whose rolling deadline was pushed out this tick (`lease_db::should_extend`).
     pub leases_extended: Vec<String>,
     pub ordered: Vec<String>,
+    /// Relays whose teardown was ordered because they stopped answering.
+    pub lost: Vec<String>,
     pub destroyed: Vec<String>,
     pub destroy_failed: Vec<(String, String)>,
     pub finished: Vec<(String, bool)>,
@@ -304,6 +311,7 @@ async fn work(
         claim_test_boot(ctx, report).await?;
         rent_pending(ctx, snap, now, report).await?;
         adopt_fanout(ctx, now, report).await?;
+        tear_down_lost_relays(ctx, now, report).await?;
         extend_leases(ctx, now, report).await?;
     }
     advance_test_boots(ctx, now, report).await?;
@@ -835,6 +843,11 @@ const FANOUT_BOOT_GRACE_SECS: i64 = 180;
 /// down (mirrors the test-boot BOOT_WAIT_SECS).
 const FANOUT_BOOT_WAIT_SECS: i64 = 1200;
 
+/// How many relays, or machines, are talked to at the same time.
+const CALLS_AT_ONCE: usize = 4;
+/// How long a provider may take to show that the network on this side works.
+const WITNESS_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Adopts API-rented fan-out nodes once their switch answers. Without this
 /// nothing ever flips `booting` to `healthy` and the pool never serves them.
 /// (There is no fan-out boot-report endpoint; the runner adopts by probing
@@ -854,6 +867,7 @@ async fn adopt_fanout(
     if !ctx.relays.can_ask() {
         return Ok(());
     }
+    let mut to_ask = Vec::new();
     for n in nodes_db::booting_fanout_nodes(&ctx.pool).await? {
         let age = now - n.waiting_since;
         if age < chrono::Duration::seconds(FANOUT_BOOT_GRACE_SECS) {
@@ -863,10 +877,21 @@ async fn adopt_fanout(
             give_up_start(ctx, report, &n, age).await;
             continue;
         }
-        let Some(ip) = n.public_ip.as_deref() else {
-            continue; // nothing to ask; its wait runs out above
-        };
-        match ctx.relays.ask(ip).await {
+        // Without an address there is nothing to ask; its wait runs out above.
+        if n.public_ip.is_some() {
+            to_ask.push(n);
+        }
+    }
+    let relays = ctx.relays.clone();
+    let answers = each_at_once(to_ask, move |n| {
+        let relays = relays.clone();
+        async move {
+            let answer = relays.ask(n.public_ip.as_deref().unwrap_or_default()).await;
+            (n, answer)
+        }
+    });
+    for (n, answer) in answers.await {
+        match answer {
             RelayAnswer::Ready => adopt(ctx, report, &n).await,
             RelayAnswer::Refused(401) => tracing::warn!(
                 node = %n.mm_node_id,
@@ -881,6 +906,125 @@ async fn adopt_fanout(
         }
     }
     Ok(())
+}
+
+/// Runs `f` over `items`, at most [`CALLS_AT_ONCE`] at a time, and returns what each came to,
+/// in no particular order. One that panics is missing from the result.
+async fn each_at_once<T, R, F, Fut>(items: Vec<T>, f: F) -> Vec<R>
+where
+    F: Fn(T) -> Fut,
+    Fut: Future<Output = R> + Send + 'static,
+    R: Send + 'static,
+{
+    let mut results = Vec::with_capacity(items.len());
+    let mut running = tokio::task::JoinSet::new();
+    let mut waiting = items.into_iter();
+    loop {
+        while running.len() < CALLS_AT_ONCE
+            && let Some(item) = waiting.next()
+        {
+            running.spawn(f(item));
+        }
+        match running.join_next().await {
+            Some(Ok(r)) => results.push(r),
+            Some(Err(e)) => tracing::error!(error = %e, "a call of the fleet loop panicked"),
+            None => return results,
+        }
+    }
+}
+
+/// Looks at every relay in use and orders the teardown of the ones that are lost
+/// ([`crate::relay_health`]). Their desired rows go with the order, so the pool stops counting
+/// them and orders a replacement; the machine is destroyed by [`complete_teardowns`], which
+/// tries until the provider confirms it.
+async fn tear_down_lost_relays(
+    ctx: &FleetCtx,
+    now: DateTime<Utc>,
+    report: &mut FleetReport,
+) -> Result<(), FleetError> {
+    if !ctx.relays.can_ask() {
+        return Ok(());
+    }
+    let relays = nodes_db::serving_relays(&ctx.pool).await?;
+    ctx.silent
+        .keep_only(&relays.iter().map(|r| r.mm_node_id.as_str()).collect());
+    if relays.is_empty() {
+        RELAYS_SILENT.set(0);
+        return Ok(());
+    }
+    ensure_leader(ctx).await?;
+    let (probe, adapters) = (ctx.relays.clone(), ctx.adapters.clone());
+    let looks = each_at_once(relays, move |r| {
+        let (probe, adapters) = (probe.clone(), adapters.clone());
+        async move {
+            let look = look_at(probe.as_ref(), adapters.as_ref(), &r).await;
+            (r, look)
+        }
+    })
+    .await;
+    RELAYS_SILENT.set(looks.iter().filter(|(_, l)| *l == Look::Silent).count() as i64);
+    for (r, look) in looks {
+        if look == Look::CannotTell {
+            tracing::warn!(node = %r.mm_node_id, provider = %r.provider_ref,
+                "neither the relay nor its provider answers; it is not judged");
+        }
+        let Some(silent) = ctx.silent.note(&r.mm_node_id, look, now) else {
+            continue;
+        };
+        ensure_leader(ctx).await?;
+        let t = TeardownTarget {
+            mm_node_id: NodeId::new(&r.mm_node_id),
+            ownership: Ownership::Rented,
+            flavor: NodeFlavor::Fanout,
+            provider_id: None,
+        };
+        if !order(ctx, report, &t).await {
+            continue; // still lost next tick
+        }
+        RELAYS_LOST.with_label_values(&[&r.provider_ref]).inc();
+        tracing::error!(
+            node = %r.mm_node_id,
+            provider = %r.provider_ref,
+            silent_secs = silent.num_seconds(),
+            "a relay stopped answering; its machine is destroyed"
+        );
+        let entry = pdb::AuditEntry {
+            actor: RUNNER_ACTOR,
+            action: "relay_lost",
+            target: &r.provider_ref,
+            reason: Some("the relay stopped answering"),
+            detail: json!({"node_id": r.mm_node_id, "silent_secs": silent.num_seconds()}),
+        };
+        let written = pdb::append_audit(&ctx.pool, &entry).await;
+        or_skip(report, &r.mm_node_id, "writing its audit row failed", written);
+        report.lost.push(r.mm_node_id);
+    }
+    Ok(())
+}
+
+/// One look at a relay. Any HTTP answer is an answer: a relay that refuses us (a rotated
+/// secret, an error of its own) is there, and destroying it would not repair that. Whether the
+/// provider still lists the machine does not matter, only that it answered.
+async fn look_at(
+    probe: &dyn RelayProbe,
+    adapters: &dyn AdapterSource,
+    r: &ServingRelay,
+) -> Look {
+    if !matches!(probe.ask(&r.public_ip).await, RelayAnswer::Silent(_)) {
+        return Look::Answered;
+    }
+    let provider = async {
+        let a = adapters
+            .adapter(&r.provider_ref, &r.provider_zone, ImageFor::Teardown)
+            .await?;
+        a.find(&NodeId::new(&r.mm_node_id))
+            .await
+            .map_err(|e| e.to_string())
+    };
+    match tokio::time::timeout(WITNESS_TIMEOUT, provider).await {
+        Ok(Ok(_)) => Look::Silent,
+        Ok(Err(_)) | Err(_) => Look::CannotTell,
+    }
 }
 
 /// The count is ended before the node is marked healthy: a node that is healthy is not asked
@@ -1765,6 +1909,7 @@ pub fn log_report(r: &FleetReport) {
         created = r.created.len(),
         not_created = r.not_created.len(),
         ordered = r.ordered.len(),
+        lost = r.lost.len(),
         destroyed = r.destroyed.len(),
         destroy_failed = r.destroy_failed.len(),
         finished = r.finished.len(),

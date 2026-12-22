@@ -165,6 +165,7 @@ async fn fleet_loop(parts: RunnerParts, cancel: CancellationToken) {
         strategy: parts.strategy.clone(),
         leader: parts.leader.clone(),
         relays: Arc::new(crate::relay_probe::HttpRelayProbe::new()),
+        silent: Default::default(),
         tfvars: parts
             .tfvars_path
             .as_deref()
@@ -540,6 +541,7 @@ async fn check_provider(
         }
         // At 0 before the first failure, for the same reason.
         let _ = mm_fleet::metrics::RELAY_START_FAILURES.with_label_values(&[&p.row.id]);
+        let _ = mm_fleet::metrics::RELAYS_LOST.with_label_values(&[&p.row.id]);
     }
     let timer = mm_fleet::metrics::PROVIDER_CHECK_SECONDS.start_timer();
     let verdict = evaluate(pool, kp, p, stand_in).await;

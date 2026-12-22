@@ -33,15 +33,17 @@ type CascadeSource struct {
 	// names this relay, not merely this broadcast — see validateCascadeToken.
 	relayNodeID string
 
-	mu          sync.RWMutex
-	token       string
-	pc          *webrtc.PeerConnection
-	conns       uint64 // connections so far; the number of the one in pc
-	active      bool
-	stopped     bool
-	subscribers map[string]PacketHandler
-	stopCh      chan struct{}
-	reconnectCh chan struct{}
+	mu            sync.RWMutex
+	token         string
+	pc            *webrtc.PeerConnection
+	conns         uint64                 // connections so far; the number of the one in pc
+	lost          *webrtc.PeerConnection // the last one that ended while it was in pc
+	active        bool
+	stopped       bool
+	subscribers   map[string]PacketHandler
+	stopCh        chan struct{}
+	reconnectCh   chan struct{}
+	reconnectBase time.Duration // cascadeReconnectBaseDelay when the source was made
 
 	videoTrack *webrtc.TrackRemote
 	// The origin video codec ("VP8"/"H264"), from the arrived remote track.
@@ -99,6 +101,7 @@ func NewCascadeSource(id, originBaseURL, bearerToken, relayNodeID string) (*Casc
 		subscribers:   make(map[string]PacketHandler),
 		stopCh:        make(chan struct{}),
 		reconnectCh:   make(chan struct{}, 1),
+		reconnectBase: cascadeReconnectBaseDelay,
 	}
 
 	if err := src.connect(); err != nil {
@@ -198,6 +201,7 @@ func (s *CascadeSource) connect() error {
 			return
 		}
 		s.active = false
+		s.lost = pc
 		stopped := s.stopped
 		s.mu.Unlock()
 		if stopped {
@@ -340,12 +344,22 @@ func (s *CascadeSource) reconnectLoop() {
 			return
 		}
 
-		delay := cascadeReconnectBaseDelay
+		delay := s.reconnectBase
 		for attempt := 1; attempt <= cascadeMaxReconnectAttempts; attempt++ {
 			select {
 			case <-s.stopCh:
 				return
 			case <-time.After(delay):
+			}
+
+			// The origin closes our old connection when it accepts the new one. That close can
+			// arrive just before connect() has put the new one in place, and then asks for a
+			// reconnect nobody needs, which would cause the next one in the same way, for ever.
+			s.mu.RLock()
+			lost := s.lost == s.pc
+			s.mu.RUnlock()
+			if !lost {
+				break
 			}
 
 			if err := s.connect(); err != nil {

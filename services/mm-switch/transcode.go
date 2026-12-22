@@ -102,6 +102,69 @@ func transcodeTimeout() time.Duration {
 	return 60 * time.Minute
 }
 
+// pictureSize is a width and height in pixels; the zero value means "not known".
+type pictureSize struct{ w, h int }
+
+// probeLargestPicture reads the sizes of a recording's pictures. VP8 changes its size only
+// at a keyframe, so only those are decoded. Not known when that fails.
+func probeLargestPicture(ctx context.Context, webmPath string) pictureSize {
+	out, err := exec.CommandContext(ctx, "ffprobe",
+		"-v", "error",
+		"-threads", "1",
+		"-skip_frame", "nokey",
+		"-select_streams", "v:0",
+		"-show_entries", "frame=width,height",
+		"-of", "csv=p=0:s=x",
+		webmPath,
+	).Output()
+	if err != nil {
+		log.Printf("[transcode] picture sizes of %s not known, the mp4 takes the first one: %v",
+			filepath.Base(webmPath), err)
+		return pictureSize{}
+	}
+	return largestPicture(string(out))
+}
+
+// largestPicture picks from "WxH" lines the size with the most pixels, made even as yuv420p
+// needs. Of equally large ones, such as a phone held upright and then turned, it takes the
+// one shown longest.
+func largestPicture(probed string) pictureSize {
+	var best pictureSize
+	seen := map[pictureSize]int{}
+	var order []pictureSize
+	for line := range strings.Lines(probed) {
+		w, h, _ := strings.Cut(strings.Trim(line, "x\r\n "), "x")
+		width, errW := strconv.Atoi(w)
+		height, errH := strconv.Atoi(h)
+		if errW != nil || errH != nil || width < 2 || height < 2 {
+			continue
+		}
+		size := pictureSize{width &^ 1, height &^ 1}
+		if seen[size] == 0 {
+			order = append(order, size)
+		}
+		seen[size]++
+	}
+	for _, size := range order {
+		pixels, most := size.w*size.h, best.w*best.h
+		if pixels > most || (pixels == most && seen[size] > seen[best]) {
+			best = size
+		}
+	}
+	return best
+}
+
+// mp4PictureFilter fits every picture into one size without stretching it, with black bars
+// where its shape differs. An MP4 has one size: left alone, ffmpeg takes that of the first
+// picture, and a WebRTC stream starts small and grows.
+func mp4PictureFilter(size pictureSize) string {
+	if size == (pictureSize{}) {
+		return "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+	}
+	return fmt.Sprintf("scale=%[1]d:%[2]d:force_original_aspect_ratio=decrease:force_divisible_by=2,"+
+		"pad=%[1]d:%[2]d:(ow-iw)/2:(oh-ih)/2,setsar=1", size.w, size.h)
+}
+
 // transcodeToMP4 derives {id}.mp4 from webmPath. Writes to a .part
 // temp file and renames on success so nginx never serves a torso.
 func transcodeToMP4(id, webmPath string) error {
@@ -118,7 +181,12 @@ func transcodeToMP4(id, webmPath string) error {
 		"-i", webmPath,
 		"-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
 		"-pix_fmt", "yuv420p",
-		"-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+		"-vf", mp4PictureFilter(probeLargestPicture(ctx, webmPath)),
+		// Every picture once and at its own time. A recording has no frame rate; ffmpeg would
+		// guess one, up to 1000, and fill it up with copies.
+		"-fps_mode", "vfr", "-enc_time_base", "1:1000",
+		// The H.264 level is worked out from this rate, not from the guessed one.
+		"-x264-params", "fps=60",
 		"-c:a", "aac", "-b:a", "128k", "-ar", "48000",
 		"-movflags", "+faststart",
 		"-f", "mp4",

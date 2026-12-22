@@ -145,6 +145,13 @@ jobs:
         with:
           go-version-file: services/mm-switch/go.mod
           cache-dependency-path: services/mm-switch/go.sum
+      # The MP4 and preview picture tests skip themselves without ffmpeg.
+      - name: install ffmpeg
+        run: |
+          bash scripts/ci-apt-get.sh update -qq
+          bash scripts/ci-apt-get.sh install -y -qq --no-install-recommends ffmpeg
+          ffmpeg -version | head -1
+          ffprobe -version | head -1
       - name: go vet + test (mm-switch)
         working-directory: services/mm-switch
         run: |

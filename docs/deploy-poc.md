@@ -278,10 +278,13 @@ final stream = await client.joinStream(roomId: '!abc:your-domain.com');
 
 For production, put mm-core and mm-switch behind a reverse proxy with TLS.
 
+Publish the paths below and not the whole port. mm-core also serves internal routes on it
+(`/_mm/internal`, `/_mm/appservice`, `/_matrix/app`), which only your own services may reach.
+
 **Nginx** example:
 ```nginx
-# mm-core API
-location /_mm/ {
+# mm-core API: the public paths, one by one
+location ~ ^/(_mm/client|_mm/fleet|mm/v1|_mm/federation/v1|_mm/webhooks|_mm/widget|_mm/admin|\.well-known/matrixmedia|\.well-known/matrix/matrixmedia)(/|$) {
     proxy_pass http://127.0.0.1:6167;
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -301,7 +304,7 @@ location /switch/ {
 http:
   routers:
     mm-core:
-      rule: "PathPrefix(`/_mm`)"
+      rule: "PathPrefix(`/_mm/client`) || PathPrefix(`/_mm/fleet`) || PathPrefix(`/mm/v1`) || PathPrefix(`/_mm/federation/v1`) || PathPrefix(`/_mm/webhooks`) || PathPrefix(`/_mm/widget`) || PathPrefix(`/_mm/admin`) || PathPrefix(`/.well-known/matrixmedia`) || PathPrefix(`/.well-known/matrix/matrixmedia`)"
       service: mm-core
       tls:
         certResolver: letsencrypt
@@ -324,8 +327,9 @@ http:
 ## Firewall Rules
 
 ```bash
-# mm-core API (behind reverse proxy in production)
-ufw allow 6167/tcp
+# mm-core's port 6167 gets no rule: the reverse proxy reaches it on this machine. A port that
+# Docker publishes is open whatever ufw says, so in production publish it to this machine
+# only, in the compose file: "127.0.0.1:6167:6167"
 
 # mm-switch signaling (behind reverse proxy in production)
 ufw allow 7890/tcp

@@ -680,6 +680,7 @@ See `infra/helm/matrixmedia/values.yaml` for the full reference. Notable setting
 | `config.database.type` | `postgres` | `postgres` recommended for Kubernetes |
 | `config.monetization.enabled` | `false` | Seed for `monetization.enabled` (first start only; then Settings → Monetization) |
 | `ingress.enabled` | `false` | Create Ingress resource |
+| `ingress.paths` | the public routes | Paths for each host without `paths` of its own |
 | `autoscaling.enabled` | `false` | HPA autoscaling |
 | `resources.requests.cpu` | `100m` | CPU request |
 | `resources.requests.memory` | `128Mi` | Memory request |
@@ -699,14 +700,15 @@ ingress:
     nginx.ingress.kubernetes.io/proxy-body-size: "100m"
   hosts:
     - host: mm.example.com
-      paths:
-        - path: /
-          pathType: Prefix
   tls:
     - secretName: mm-tls
       hosts:
         - mm.example.com
 ```
+
+The Ingress publishes the paths in `ingress.paths` and no others, because mm-core also serves
+internal routes on the same port. If your own values file still sets `path: /` for a host,
+remove its `paths`, and the host gets the list.
 
 ### Upgrade
 

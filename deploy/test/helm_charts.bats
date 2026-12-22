@@ -99,3 +99,59 @@ probe_path() {
   hits="$(grep -nE 'github\.com/matrixmedia/' docs/deployment.md docs/upgrade-guide.md docs/known-limitations.md dist/README.md || true)"
   [ -z "$hits" ] || { echo "$hits"; return 1; }
 }
+
+# ── public paths ─────────────────────────────────────────────────────────────
+# mm-core serves internal routes on the port the Ingress points to, so each public path is
+# named. The installer's own proxy and the all-in-one image do the same.
+PUBLIC_PATHS="/.well-known/matrix/matrixmedia
+/.well-known/matrixmedia
+/_mm/admin
+/_mm/client
+/_mm/federation/v1
+/_mm/fleet
+/_mm/webhooks
+/_mm/widget
+/mm/v1"
+
+# The paths of the Ingress in a rendered chart, sorted.
+ingress_paths() { sed -n '/^kind: Ingress/,/^---/p' <<<"$1" | sed -n 's/^ *- path: *//p' | tr -d '"' | sort; }
+
+@test "charts: the Ingress names every public path and no other" {
+  [ "$(ingress_paths "$(render)")" = "$PUBLIC_PATHS" ]
+  [ "$(ingress_paths "$(render_stack)")" = "$PUBLIC_PATHS" ]
+}
+
+@test "charts: the documented install command, which sets only the host, gets the same paths" {
+  out="$(render --set 'ingress.hosts[0].host=mm.example.org')"
+  [ "$(ingress_paths "$out")" = "$PUBLIC_PATHS" ]
+  grep -q 'host: "mm.example.org"' <<<"$out"
+}
+
+@test "charts: a values file with paths of its own keeps them" {
+  out="$(render --set 'ingress.hosts[0].host=a.example' --set 'ingress.hosts[0].paths[0].path=/own' \
+                --set 'ingress.hosts[0].paths[0].pathType=Exact')"
+  [ "$(ingress_paths "$out")" = "/own" ]
+  grep -q 'pathType: Exact' <<<"$out"
+}
+
+@test "every public path is one mm-core or a page really serves" {
+  api="$DEPLOY_ROOT/../crates/mm-api/src"
+  for p in /_mm/client /_mm/fleet /_mm/federation /_mm/webhooks /_mm/widget /_mm/admin /mm/v1; do
+    grep -q "nest(\"$p" "$api/lib.rs" || { echo "no route $p"; return 1; }
+  done
+  grep -q '"/.well-known/matrix/matrixmedia"' "$api/wellknown.rs"
+}
+
+@test "the proxy examples in the manual guide publish the same paths, and nothing internal" {
+  doc="$DEPLOY_ROOT/../docs/deploy-poc.md"
+  nginx="$(sed -n '/^\*\*Nginx\*\*/,/^\*\*Traefik\*\*/p' "$doc")"
+  traefik="$(sed -n '/^\*\*Traefik\*\*/,/^## Firewall/p' "$doc")"
+  while read -r p; do
+    grep -qF "${p#/}" <<<"$(tr -d '\\' <<<"$nginx")" || { echo "nginx: $p"; return 1; }
+    grep -qF "PathPrefix(\`$p\`)" <<<"$traefik" || { echo "traefik: $p"; return 1; }
+  done <<<"$PUBLIC_PATHS"
+  ! grep -q 'location /_mm/ \|location / ' <<<"$nginx" || false
+  ! grep -qF 'PathPrefix(`/_mm`)' <<<"$traefik" || false
+  # The port behind the proxy stays closed.
+  ! grep -q 'ufw allow 6167' "$doc" || false
+}

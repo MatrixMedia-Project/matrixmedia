@@ -376,6 +376,11 @@ class MMRecording {
   /// everywhere, while the WebM `playbackUrl` does not play in every browser.
   final String? mp4Url;
 
+  /// Preview picture (`thumbnail_url`), an absolute link to use as it is. Also
+  /// present on a recording this viewer may not play. Null when the server has
+  /// none.
+  final String? thumbnailUrl;
+
   final DateTime createdAt;
 
   /// The URL to play: [mp4Url] when the server has one, else [playbackUrl]
@@ -408,6 +413,7 @@ class MMRecording {
     this.playbackUrl,
     this.mxcUrl,
     this.mp4Url,
+    this.thumbnailUrl,
     required this.createdAt,
     this.captionUrls = const {},
     this.summary,
@@ -426,6 +432,7 @@ class MMRecording {
     playbackUrl: json['playback_url'] as String?,
     mxcUrl: json['mxc_url'] as String?,
     mp4Url: json['mp4_url'] as String?,
+    thumbnailUrl: json['thumbnail_url'] as String?,
     createdAt:
         DateTime.tryParse(json['created_at'] as String? ?? '') ??
         DateTime.now(),

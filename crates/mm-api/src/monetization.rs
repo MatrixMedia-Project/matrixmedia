@@ -23,7 +23,8 @@ use crate::state::SharedState;
 use crate::stripe_accounts;
 use mm_core::error::{ErrorCode, MMError};
 use mm_core::permissions::TierPermissions;
-use mm_core::types::StreamId;
+use mm_core::types::{StreamId, UserId};
+use mm_db::Database;
 use mm_db::models::{Donation, DonationStatus};
 use mm_payment::donations::{calculate_fees, tier_for_amount};
 use mm_payment::provider::{
@@ -4705,6 +4706,38 @@ pub struct GateResponse {
     pub preview_seconds: i32,
 }
 
+/// Refuse a caller who does not host the stream or recording a gate belongs to: 404
+/// when there is no such content (or no such content type), 403 when somebody else
+/// hosts it.
+///
+/// Compared with the content's own host, never with the gate's `creator_user_id`: a
+/// row can name the wrong creator, and the host must still be able to correct it.
+async fn require_content_host(
+    db: &dyn Database,
+    caller: &UserId,
+    content_type: &str,
+    content_id: &str,
+) -> Result<(), ApiError> {
+    let host = match content_type {
+        "stream" => db
+            .get_stream(&StreamId(content_id.to_string()))
+            .await?
+            .map(|s| s.host_user_id),
+        "recording" => db.get_recording(content_id).await?.map(|r| r.host_user_id),
+        _ => None,
+    };
+    match host {
+        None => Err(MMError::api(ErrorCode::NotFound, "content not found").into()),
+        Some(host) if host == caller.0 => Ok(()),
+        Some(_) => Err(MMError::api(
+            ErrorCode::PermissionDenied,
+            "only the host can change this gate",
+        )
+        .into()),
+    }
+}
+
+/// `POST /gates` -- create or replace the gate of a stream or recording. Host only.
 pub async fn create_gate(
     auth: AuthUser,
     State(state): State<SharedState>,
@@ -4716,6 +4749,8 @@ pub async fn create_gate(
     // M5: Validate gate parameters
     mm_core::validation::validate_tier_level(req.min_tier_level)?;
     mm_core::validation::validate_preview_seconds(req.preview_seconds.unwrap_or(120))?;
+
+    require_content_host(db, &auth.user_id, &req.content_type, &req.content_id).await?;
 
     let gate = db
         .create_content_gate(
@@ -4757,13 +4792,15 @@ pub async fn get_gate(
     }
 }
 
+/// `DELETE /gates/{content_type}/{content_id}` -- remove a gate. Host only.
 pub async fn delete_gate(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<SharedState>,
     Path((content_type, content_id)): Path<(String, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_subscriptions(&state)?;
     let db = db(&state);
+    require_content_host(db, &auth.user_id, &content_type, &content_id).await?;
     db.delete_content_gate(&content_type, &content_id).await?;
     Ok(Json(serde_json::json!({"ok": true})))
 }

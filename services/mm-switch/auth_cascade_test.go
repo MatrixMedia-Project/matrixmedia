@@ -50,6 +50,19 @@ func mintCascadeTokenForTest(secret, broadcastID, relayNodeID string, exp int64)
 	return claim + "." + sig
 }
 
+// validateCascadeToken is the whole check an offer goes through: the token first, then what
+// it was minted for.
+func validateCascadeToken(secret, token, broadcastID, relayNodeID string) (rejReason string, err error) {
+	claim, rejReason, err := parseCascadeToken(secret, token)
+	if err != nil {
+		return rejReason, err
+	}
+	if err := claim.matches(broadcastID, relayNodeID); err != nil {
+		return rejReasonSubjectMismatch, err
+	}
+	return "", nil
+}
+
 func TestCascadeTokenValid(t *testing.T) {
 	// The exact string mint_cascade_token produces for the fixture inputs — byte-for-byte
 	// identical to Rust's mint_cascade_token_roundtrip. The fixture's exp (2023) is long
@@ -60,7 +73,7 @@ func TestCascadeTokenValid(t *testing.T) {
 	}
 
 	// Signature + broadcast match a FRESH (not-yet-expired) token built the same way —
-	// proves the fixture's signing scheme is what validateCascadeToken actually accepts.
+	// proves the fixture's signing scheme is what the origin actually accepts.
 	future := time.Now().Add(time.Hour).Unix()
 	fresh := mintCascadeTokenForTest(fixtureSecret, fixtureBroadcastID, fixtureRelayNodeID, future)
 	if rej, err := validateCascadeToken(fixtureSecret, fresh, fixtureBroadcastID, fixtureRelayNodeID); err != nil {

@@ -252,10 +252,8 @@ async fn actuate_force_stop_stream(
     Ok(outcome.withheld_recordings)
 }
 
-/// Force-delete a recording (storage + status). Core logic mirrors
-/// `admin::admin_delete_recording`, reusing `client::delete_recording_storage`.
+/// Force-delete a recording. Core logic mirrors `admin::admin_delete_recording`.
 async fn actuate_delete_recording(state: &SharedState, recording_id: &str) -> Result<(), ApiError> {
-    use crate::client::delete_recording_storage;
     use mm_db::models::RecordingStatus;
 
     let recording = state
@@ -268,12 +266,7 @@ async fn actuate_delete_recording(state: &SharedState, recording_id: &str) -> Re
         return Err(MMError::api(ErrorCode::NotFound, "recording not found").into());
     }
 
-    delete_recording_storage(state, &recording).await;
-
-    state
-        .db
-        .update_recording_status(&recording.id, RecordingStatus::Deleted)
-        .await?;
+    crate::recording_files::delete_recording(state, &recording).await?;
     Ok(())
 }
 

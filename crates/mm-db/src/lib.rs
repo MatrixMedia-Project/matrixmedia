@@ -433,6 +433,10 @@ async fn run_pg_migrations_locked(
             "V083_recording_tier_backfill",
             include_str!("../migrations/V083__recording_tier_backfill.sql"),
         ),
+        (
+            "V084_recording_file_deletions",
+            include_str!("../migrations/V084__recording_file_deletions.sql"),
+        ),
     ];
 
     // ── Apply-once bookkeeping ───────────────────────────────────────────────
@@ -485,16 +489,15 @@ async fn run_pg_migrations_locked(
         // DDL), each is recorded as it goes, and the database heals itself — which is what
         // the old always-rerun runner did well and this must not lose.
         //
-        // UPDATE THIS PROBE when adding a migration past V083. (V083's LAST
-        // statement creates the mm_recording_tier_backfill_migrated marker table; the
-        // table did not exist before V083, so its presence alone proves the
-        // migration ran to completion.)
+        // UPDATE THIS PROBE when adding a migration past V084. (V084's only statement
+        // creates mm_recording_file_deletions; the table did not exist before V084, so
+        // its presence alone proves the migration ran to completion.)
         //
         let fully_migrated: Option<String> = sqlx::query_scalar(
             "SELECT tablename::text
                FROM pg_tables
               WHERE schemaname = 'public'
-                AND tablename  = 'mm_recording_tier_backfill_migrated'",
+                AND tablename  = 'mm_recording_file_deletions'",
         )
         .fetch_optional(pool)
         .await

@@ -274,6 +274,20 @@ async fn process_inner(
     if !vtt_bytes.starts_with(b"WEBVTT") {
         return fail(pool, job, "transcriber output is not WebVTT").await;
     }
+    // Transcribing takes minutes. A row that is no longer pending means the captions are not
+    // wanted any more: another worker has published them, or the recording was deleted.
+    let wanted: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM mm_recording_captions \
+          WHERE recording_id = $1 AND lang = $2 AND kind = 'source' AND status = 'pending')",
+    )
+    .bind(&job.recording_id)
+    .bind(&job.lang)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| format!("check before publishing: {e}"))?;
+    if !wanted {
+        return Err("the captions are no longer wanted".into());
+    }
     if let Some(parent) = Path::new(&job.vtt_path).parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("vtt dir: {e}"))?;
     }
@@ -807,10 +821,12 @@ mod tests {
 
         let res = process(&pool, &test_config(&dir), &job).await;
         let (status, err) = job_outcome(&pool, &rec).await;
+        let wrote = vtt.exists();
 
         delete_job(&pool, &rec).await;
         let _ = std::fs::remove_dir_all(&dir);
 
+        assert!(!wrote, "the late worker leaves no file behind");
         assert!(
             res.is_err(),
             "the late worker reports that it lost: {res:?}"

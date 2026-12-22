@@ -6690,65 +6690,9 @@ async fn delete_recording(
         .into());
     }
 
-    // Best-effort delete from storage.
-    delete_recording_storage(&state, &recording).await;
-
-    // Soft-delete in DB.
-    state
-        .db
-        .update_recording_status(&recording.id, RecordingStatus::Deleted)
-        .await?;
-    // Out of search too (best-effort).
-    crate::catalogue::on_recording_deleted(&state, &recording.id).await;
+    crate::recording_files::delete_recording(&state, &recording).await?;
 
     Ok(Json(OkResponse { ok: true }))
-}
-
-/// Best-effort removal of the recording's underlying storage object.
-///
-/// CDN cache purge is left as a future extension (see `CdnManager` trait
-/// placeholder noted in the Phase 3 plan). Failures are logged, not
-/// propagated, so DB state always advances even when remote deletion fails.
-pub(crate) async fn delete_recording_storage(_state: &SharedState, recording: &Recording) {
-    match recording.storage_backend.as_str() {
-        "local" => {
-            let path = std::path::Path::new(&recording.storage_key);
-            match tokio::fs::remove_file(path).await {
-                Ok(()) => {
-                    tracing::info!(
-                        recording_id = %recording.id,
-                        path = %recording.storage_key,
-                        "Deleted local recording file"
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        recording_id = %recording.id,
-                        path = %recording.storage_key,
-                        error = %e,
-                        "Failed to delete local recording file"
-                    );
-                }
-            }
-        }
-        "s3" => {
-            // S3 delete is performed via the storage adapter once the
-            // media API lands. For now, log and continue so the DB state
-            // stays consistent.
-            tracing::info!(
-                recording_id = %recording.id,
-                storage_key = %recording.storage_key,
-                "S3 recording delete requested (not yet wired to storage adapter)"
-            );
-        }
-        other => {
-            tracing::warn!(
-                recording_id = %recording.id,
-                backend = %other,
-                "Unknown storage backend; skipping object delete"
-            );
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------

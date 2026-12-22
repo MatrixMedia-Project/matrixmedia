@@ -205,6 +205,11 @@ impl ApiServer {
         send("DELETE", &format!("{}{path}", self.admin_base), Some(ADMIN_TOKEN.into()), None).await
     }
 
+    /// An admin API `POST` with the admin token.
+    pub async fn admin_post(&self, path: &str, body: Value) -> (StatusCode, Value) {
+        send("POST", &format!("{}{path}", self.admin_base), Some(ADMIN_TOKEN.into()), Some(body)).await
+    }
+
     /// A fresh room MM knows; returns its Matrix id and row id.
     pub async fn room(&self) -> (String, i64) {
         let id = format!("!room-{}:hs", Uuid::new_v4().simple());

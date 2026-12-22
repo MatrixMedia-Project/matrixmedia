@@ -545,6 +545,9 @@ pub async fn run(
     ) {
         tokio::spawn(mm_api::mp4_tracker::resume_pending(pool, switch));
     }
+    if let Some(switch) = shared_state.origin_switch() {
+        mm_api::recording_files::spawn(shared_state.signup_pool.clone(), switch);
+    }
 
     // No caption boot sweep: mm-caption-worker polls `pending` rows itself,
     // so a restart needs no re-drive — the worker reclaims them on its next

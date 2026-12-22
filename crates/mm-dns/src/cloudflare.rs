@@ -42,6 +42,7 @@ use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -51,6 +52,22 @@ use serde_json::json;
 /// `Cloudflare::with_base_url`), never at runtime -- `Cloudflare::new` always
 /// points at the real API.
 const CLOUDFLARE_API_BASE: &str = "https://api.cloudflare.com/client/v4";
+
+/// How long one call may take, from the connection to the end of the answer. Without a limit a
+/// call that is never answered holds its caller's request for ever.
+const REQUEST_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_secs(3)
+} else {
+    Duration::from_secs(15)
+};
+
+/// The only way this module makes a client.
+fn http_client() -> Result<reqwest::Client, DnsError> {
+    reqwest::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .map_err(|e| DnsError::Transport(e.to_string()))
+}
 
 /// Opaque identifier for a DNS record, as returned by the backend that
 /// created it. Backend-agnostic: a Cloudflare record ID for `Cloudflare`, a
@@ -84,6 +101,14 @@ pub enum DnsError {
     /// The API token file could not be read at construction time.
     #[error("could not read cloudflare token file: {0}")]
     TokenFile(String),
+}
+
+impl DnsError {
+    /// The record to delete does not exist (Cloudflare's code 81044): there is nothing left to
+    /// delete.
+    pub fn is_no_such_record(&self) -> bool {
+        matches!(self, DnsError::Api { code: 81044, .. })
+    }
 }
 
 /// Backend-agnostic interface for creating and deleting DNS records.
@@ -179,7 +204,7 @@ impl Cloudflare {
             .trim()
             .to_string();
         Ok(Self {
-            client: reqwest::Client::new(),
+            client: http_client()?,
             zone_id: zone_id.into(),
             token,
             base_url: CLOUDFLARE_API_BASE.to_string(),
@@ -196,7 +221,7 @@ impl Cloudflare {
         base_url: impl Into<String>,
     ) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: http_client().expect("an HTTP client"),
             zone_id: zone_id.into(),
             token: token.into(),
             base_url: base_url.into(),
@@ -566,6 +591,20 @@ mod tests {
             }
             other => panic!("expected DnsError::Api, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_call_that_is_not_answered_ends() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
+            .mount(&server)
+            .await;
+        let cf = Cloudflare::with_base_url("zone123", "test-token", server.uri());
+        let id = RecordId("cf-rec-123".to_string());
+        let answer = tokio::time::timeout(Duration::from_secs(30), cf.delete(&id)).await;
+        let err = answer.expect("the client gives up by itself").unwrap_err();
+        assert!(matches!(err, DnsError::Transport(_)), "{err:?}");
     }
 
     #[tokio::test]

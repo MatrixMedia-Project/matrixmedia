@@ -46,16 +46,15 @@
 //!
 //! `present` creates a TXT record (ttl 120, baked into
 //! [`crate::cloudflare::Cloudflare::create_txt`]) and remembers its
-//! `RecordId` in `AppState::txt_records`, keyed by `(httpreq_user, fqdn,
-//! value)`. `cleanup` looks the same key up and deletes the record if
-//! found. **This map is in-memory only, not sqlite-backed** -- a process
-//! restart between `present` and `cleanup` loses the mapping. Per the task
-//! brief, `cleanup` treats an unknown key as a harmless no-op: `200 OK` plus
-//! a `warn!` log (never the FQDN's TXT *value*, only the FQDN itself -- see
-//! the crate-wide "never log secrets" rule), rather than falling back to
-//! e.g. listing/searching the zone for a plausible match. A leaked TXT
-//! record with a 120s TTL on a random, already-consumed ACME challenge value
-//! is harmless; Cloudflare-side records can be swept later if ever needed.
+//! `RecordId` in the store (`txt_records`), keyed by `(httpreq_user, fqdn,
+//! value)`, so that `cleanup` can delete exactly that record, also after a
+//! restart. A record is forgotten only once it is gone at the provider: a
+//! record that nobody deletes stays in the zone for ever (its ttl of 120 s is
+//! how long resolvers may cache it, not how long it lives). What is left of a
+//! claim's records is removed when the claim is released. `cleanup` treats an
+//! unknown key as a harmless no-op: `200 OK` plus a `warn!` log (never the TXT
+//! *value*, only the FQDN), rather than searching the zone for a plausible
+//! match.
 //!
 //! ## Rate-limiting IP: source address, not the request body (documented choice)
 //!
@@ -104,9 +103,8 @@
 //! reuses it to decode the `Authorization: Basic <base64>` header lego's
 //! `httpreq` provider sends.
 
-use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{ConnectInfo, Path, State};
@@ -130,12 +128,6 @@ use crate::store::{verify_claim_token, verify_httpreq_pass, NewClaim, Store, Sto
 /// Rate-limiting window, in seconds (24h).
 const RATE_WINDOW_SECS: i64 = 24 * 60 * 60;
 
-/// `AppState::txt_records`'s map: `(httpreq_user, normalized fqdn, txt
-/// value)` -> the `RecordId` `POST /acme/present` created for it, so `POST
-/// /acme/cleanup` can delete the exact record. See the module docs' "ACME
-/// httpreq endpoints" section for the in-memory-only tradeoff this implies.
-type TxtRecordMap = HashMap<(String, String, String), RecordId>;
-
 /// Shared application state for the claim/release API. Held behind `Arc`
 /// internally (`store`, `dns`) so cloning `AppState` for each request (as
 /// axum's `State` extractor requires) is cheap; `dns` being `Arc<dyn
@@ -150,14 +142,6 @@ pub struct AppState {
     pub claim_access: ClaimAccess,
     /// Degraded-startup flags surfaced by `GET /healthz`. See [`HealthState`].
     pub health: HealthState,
-    /// Record IDs of TXT records created by `POST /acme/present`, so `POST
-    /// /acme/cleanup` can delete the exact record it created rather than
-    /// guessing. Keyed by `(httpreq_user, normalized fqdn, txt value)` --
-    /// see the module docs' "ACME httpreq endpoints" section for the
-    /// documented in-memory-only tradeoff (a process restart between
-    /// `present` and `cleanup` loses the entry; `cleanup` treats that as a
-    /// harmless no-op, not an error).
-    pub txt_records: Arc<Mutex<TxtRecordMap>>,
 }
 
 /// Health flags surfaced by `GET /healthz` so an external health check or
@@ -407,6 +391,10 @@ pub(crate) async fn release(
         let _ = state.dns.delete(&RecordId(id.clone())).await;
     }
 
+    // Its credentials stop working below, so nobody could clean these up afterwards.
+    let left = state.store.txt_records(&active.httpreq_user, None).await;
+    delete_txt_records(&state, &name, &left.unwrap_or_default()).await;
+
     state
         .store
         .release(&name, now_unix())
@@ -432,11 +420,16 @@ pub(crate) async fn acme_present(
         .await
         .map_err(|_| ApiError::DnsBackend)?;
 
-    state
-        .txt_records
-        .lock()
-        .expect("txt_records mutex poisoned")
-        .insert((httpreq_user, fqdn, req.value), id);
+    let remembered = state
+        .store
+        .remember_txt(&id.0, &httpreq_user, &fqdn, &req.value, now_unix())
+        .await;
+    if let Err(e) = remembered {
+        // Nobody could find this record again, so it must not stay.
+        warn!(fqdn = %fqdn, error = %e, "acme present: could not remember the record; removing it");
+        let _ = state.dns.delete(&id).await;
+        return Err(ApiError::Internal);
+    }
 
     Ok(StatusCode::OK)
 }
@@ -451,39 +444,43 @@ pub(crate) async fn acme_cleanup(
 ) -> Result<StatusCode, ApiError> {
     let (httpreq_user, fqdn) = authorize_acme_request(&state, &headers, &req.fqdn).await?;
 
-    let remembered = state
-        .txt_records
-        .lock()
-        .expect("txt_records mutex poisoned")
-        .remove(&(httpreq_user, fqdn.clone(), req.value));
-
-    match remembered {
-        Some(id) => {
-            // Best-effort: a record already gone (deleted by hand, e.g.)
-            // must not turn a routine cleanup into a failure -- lego only
-            // needs the 2xx.
-            let _ = state.dns.delete(&id).await;
-        }
-        None => {
-            // No entry for this (user, fqdn, value) -- almost certainly
-            // this process restarted between `present` and `cleanup`
-            // (`AppState::txt_records` is in-memory only). Per the task
-            // brief this is a harmless no-op, not an error: never log the
-            // TXT *value* (only the fqdn), and never fall back to e.g.
-            // listing the zone to guess at a record to delete.
-            warn!(
-                fqdn = %fqdn,
-                "acme cleanup: no remembered record id for this (httpreq_user, fqdn, value) -- \
-                 likely a restart since present; leaving any DNS-side TXT record for its 120s ttl \
-                 to expire"
-            );
-        }
+    let ids = state
+        .store
+        .txt_records(&httpreq_user, Some((&fqdn, &req.value)))
+        .await
+        .map_err(|_| ApiError::Internal)?;
+    if ids.is_empty() {
+        // Never made here, or cleaned up before. A harmless no-op, not an error: never log the
+        // TXT *value* (only the fqdn), and never fall back to e.g. listing the zone to guess at
+        // a record to delete.
+        warn!(fqdn = %fqdn, "acme cleanup: no record is known for this (httpreq_user, fqdn, value)");
     }
+    // Best-effort: a record that cannot be deleted must not turn a routine cleanup into a
+    // failure -- lego only needs the 2xx.
+    delete_txt_records(&state, &fqdn, &ids).await;
 
     Ok(StatusCode::OK)
 }
 
 // --- Helpers -------------------------------------------------------------
+
+/// Delete remembered TXT records and forget the ones that are gone. One that cannot be deleted
+/// stays remembered, so a later cleanup or the release of the claim tries again.
+async fn delete_txt_records(state: &AppState, of: &str, ids: &[String]) {
+    for id in ids {
+        match state.dns.delete(&RecordId(id.clone())).await {
+            Ok(()) => {}
+            Err(e) if e.is_no_such_record() => {}
+            Err(e) => {
+                warn!(of, record = %id, error = %e, "a TXT record could not be deleted; it is kept on record");
+                continue;
+            }
+        }
+        if let Err(e) = state.store.forget_txt(id).await {
+            warn!(of, record = %id, error = %e, "a deleted TXT record could not be forgotten");
+        }
+    }
+}
 
 /// Best-effort delete of every record in `created`, ignoring individual
 /// failures -- used to roll back a partially-created batch. Never surfaces
@@ -555,7 +552,7 @@ fn extract_basic_auth(headers: &HeaderMap) -> Option<(String, String)> {
 ///   `_acme-challenge.*` names -> also `403 Forbidden`.
 ///
 /// On success, returns `(httpreq_user, normalized_fqdn)` -- exactly the
-/// pieces both handlers need for the `AppState::txt_records` map key
+/// pieces both handlers need to find a remembered TXT record
 /// (together with the request's `value`, added by the caller).
 async fn authorize_acme_request(
     state: &AppState,
@@ -608,7 +605,7 @@ fn random_alnum(n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cloudflare::MockDns;
+    use crate::cloudflare::{DnsError, MockDns};
     use axum::body::Body;
     use axum::http::Request;
     use axum::routing::{delete, post};
@@ -640,11 +637,8 @@ mod tests {
         (store, dir)
     }
 
-    /// Build an `AppState` with a fresh (empty) `txt_records` map. Exposed
-    /// separately from [`test_app`] so ACME httpreq tests that need to
-    /// simulate a process restart (same `store`, but the in-memory
-    /// `txt_records` map wiped) can build a *second* `AppState` sharing the
-    /// same `Arc<Store>` with a brand-new map.
+    /// Build an `AppState`. Separate from [`test_app`] so that a test can simulate a process
+    /// restart: a second `AppState` over the same `Arc<Store>`.
     fn build_state(store: Arc<Store>, dns: Arc<dyn DnsBackend>) -> AppState {
         AppState {
             store,
@@ -655,7 +649,6 @@ mod tests {
                 store_ephemeral: false,
                 dns_unconfigured: false,
             },
-            txt_records: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1457,10 +1450,10 @@ mod tests {
         assert_eq!(records[0].3, "value-b");
     }
 
-    // --- cleanup after a restart (in-memory record-id map lost) ----------
+    // --- cleanup after a restart ----------------------------------------
 
     #[tokio::test]
-    async fn acme_cleanup_after_restart_is_200_and_leaves_the_dns_record() {
+    async fn acme_cleanup_after_restart_removes_the_dns_record() {
         let (store, _dir) = test_store().await;
         let store = Arc::new(store);
         store
@@ -1484,10 +1477,7 @@ mod tests {
         assert_eq!(present.status(), StatusCode::OK);
         assert_eq!(mock.records.lock().unwrap().len(), 1);
 
-        // "After restart": a brand-new AppState over the *same* durable
-        // store, but a fresh (empty) in-memory `txt_records` map -- exactly
-        // what a process restart between `present` and `cleanup` looks
-        // like.
+        // "After restart": a brand-new AppState over the same durable store.
         let app2 = app_from_state(build_state(store.clone(), dns.clone()));
         let cleanup = app2
             .oneshot(acme_request(
@@ -1499,15 +1489,98 @@ mod tests {
             .await
             .unwrap();
 
-        // Still 200 -- lego must see cleanup as successful even though this
-        // process has no memory of the record it made -- per the
-        // documented tradeoff (module docs' "ACME httpreq endpoints"
-        // section).
         assert_eq!(cleanup.status(), StatusCode::OK);
-        // And, since the record id was never known to this process, the
-        // orphaned TXT record was correctly left alone rather than guessed
-        // at.
-        assert_eq!(mock.records.lock().unwrap().len(), 1);
+        assert!(mock.records.lock().unwrap().is_empty());
+        assert!(
+            store
+                .txt_records("judy-user", None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// The same record asked for twice makes two at the provider; both go. One that belongs to
+    /// another value, or to another user, stays.
+    #[tokio::test]
+    async fn acme_cleanup_removes_every_record_of_that_value_and_no_other() {
+        let (store, _dir) = test_store().await;
+        let store = Arc::new(store);
+        store
+            .insert_claim(acme_test_claim("lena", "lena-user", "lena-pass"))
+            .await
+            .unwrap();
+        store
+            .remember_txt("someone-elses", "mike-user", &acme_fqdn("lena"), "twice", 1)
+            .await
+            .unwrap();
+        let mock = Arc::new(MockDns::new());
+        let app = app_from_state(build_state(store.clone(), mock.clone()));
+        let send = |path: &'static str, value: &'static str| {
+            let app = app.clone();
+            async move {
+                let auth = Some(("lena-user", "lena-pass"));
+                let req = acme_request(path, auth, &acme_fqdn("lena"), value);
+                app.oneshot(req).await.unwrap().status()
+            }
+        };
+        for value in ["twice", "twice", "once"] {
+            assert_eq!(send("/acme/present", value).await, StatusCode::OK);
+        }
+        assert_eq!(send("/acme/cleanup", "twice").await, StatusCode::OK);
+        let left: Vec<String> = mock
+            .records
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.3.clone())
+            .collect();
+        assert_eq!(left, ["once"]);
+        assert_eq!(store.txt_records("lena-user", None).await.unwrap().len(), 1);
+        assert_eq!(store.txt_records("mike-user", None).await.unwrap().len(), 1);
+    }
+
+    /// A provider that makes TXT records and then fails to delete them.
+    struct DeletesNothing;
+
+    #[async_trait::async_trait]
+    impl DnsBackend for DeletesNothing {
+        async fn create_a(&self, _: &str, _: Ipv4Addr) -> Result<RecordId, DnsError> {
+            unreachable!("no claim is made through this one")
+        }
+        async fn create_txt(&self, _: &str, _: &str) -> Result<RecordId, DnsError> {
+            Ok(RecordId("txt-1".into()))
+        }
+        async fn delete(&self, _: &RecordId) -> Result<(), DnsError> {
+            Err(DnsError::Transport("timed out".into()))
+        }
+    }
+
+    /// A record the provider did not delete is not forgotten, and goes with the claim.
+    #[tokio::test]
+    async fn a_txt_record_that_could_not_be_deleted_goes_when_the_claim_is_released() {
+        let (store, _dir) = test_store().await;
+        let store = Arc::new(store);
+        let claim = acme_test_claim("nora", "nora-user", "nora-pass");
+        let token = claim.claim_token.clone();
+        store.insert_claim(claim).await.unwrap();
+        let app = app_from_state(build_state(store.clone(), Arc::new(DeletesNothing)));
+        for path in ["/acme/present", "/acme/cleanup"] {
+            let auth = Some(("nora-user", "nora-pass"));
+            let req = acme_request(path, auth, &acme_fqdn("nora"), "v");
+            assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+        }
+        assert_eq!(store.txt_records("nora-user", None).await.unwrap().len(), 1);
+
+        let app = app_from_state(build_state(store.clone(), Arc::new(MockDns::new())));
+        let req = Request::builder()
+            .method("DELETE")
+            .uri("/v1/claim/nora")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::NO_CONTENT);
+        assert!(store.txt_records("nora-user", None).await.unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -71,11 +71,10 @@ EOF
 # (http://synapse:8008, or docker exec into the container), never through Traefik.
 
 # _route HOST PATH -- print "SERVICE ROUTER" for the router Traefik would pick for an HTTPS
-# request to HOST/PATH, or NONE (Traefik then answers 404). It weighs EVERY public router:
-# the file routers in traefik-dynamic.tmpl.yaml and the docker-label routers in
-# docker-compose.tmpl.yml, because Traefik runs both providers and a path one rule excludes
-# still leaks through the other. Highest priority wins; the default priority is the rule's
-# length. Rule syntax it does not know fails the test instead of guessing.
+# request to HOST/PATH, or NONE (Traefik then answers 404). It weighs every router in
+# traefik-dynamic.tmpl.yaml, and any that came back as a label in docker-compose.tmpl.yml.
+# Highest priority wins; the default priority is the rule's length. Rule syntax it does not
+# know fails the test instead of guessing.
 _route() {
   python3 - "$DEPLOY_ROOT/templates/traefik-dynamic.tmpl.yaml" "$DEPLOY_ROOT/docker-compose.tmpl.yml" "$1" "$2" <<'EOF'
 import re, sys, yaml
@@ -161,12 +160,57 @@ EOF
   [[ "$output" == "mm-client "* ]] || false
 }
 
-@test "the Synapse catch-all excludes /_synapse/admin in the file AND label rule, kept identical" {
-  dyn="$DEPLOY_ROOT/templates/traefik-dynamic.tmpl.yaml"
-  file_rule="$(awk '/^    matrix-synapse:/{f=1} f && /rule:/{print; exit}' "$dyn" | sed -E 's/^ *rule: "(.*)"$/\1/')"
-  label_rule="$(grep -o 'traefik\.http\.routers\.matrix-synapse\.rule=[^"]*' "$DEPLOY_ROOT/docker-compose.tmpl.yml" | cut -d= -f2-)"
-  [[ "$file_rule" == *'!PathPrefix(`/_synapse/admin`)'* ]] || false
-  [ "$file_rule" = "$label_rule" ]
+# ── one copy of the public routes ────────────────────────────────────────────
+# Seven routes were also defined as container labels, without the security headers, and with
+# the same priority: which copy answered was not clear. To read labels, Traefik needs the
+# Docker socket, which is control over the whole server.
+
+@test "the public proxy has no Docker socket, and no route is defined as a label" {
+  tmpl="$DEPLOY_ROOT/docker-compose.tmpl.yml"
+  ! grep -q 'docker\.sock' "$tmpl" || false
+  ! grep -q 'providers\.docker' "$tmpl" || false
+  ! grep -qE 'traefik\.(http|tcp|udp)\.|traefik\.enable=true' "$tmpl" || false
+  grep -q -- '--providers.file.filename=/etc/traefik/dynamic.yaml' "$tmpl"
+}
+
+@test "each of the seven routes that were labels too still reaches its service" {
+  python3 -c "import yaml" 2>/dev/null || skip "pyyaml not installed"
+  while read -r path want; do
+    run _route matrix.example.com "$path"
+    [ "$output" = "$want@file" ] || { echo "$path -> $output, expected $want"; return 1; }
+  done <<'EOF'
+/_mm/client/v1/config mm-client mm-client
+/_mm/admin/v1/health mm-admin mm-admin
+/mm/v1/announcements/active mm-client mm-public
+/_matrix/client/versions matrix-synapse matrix-synapse
+/livekit/rtc mm-livekit mm-livekit
+/_mm/switch/api/streams mm-switch mm-switch
+/_mm/lnbits/api lnbits lnbits
+EOF
+}
+
+@test "every service the proxy sends to is on the proxy's network" {
+  python3 -c "import yaml" 2>/dev/null || skip "pyyaml not installed"
+  python3 - "$DEPLOY_ROOT/templates/traefik-dynamic.tmpl.yaml" "$DEPLOY_ROOT/docker-compose.tmpl.yml" <<'EOF'
+import sys, yaml
+from urllib.parse import urlparse
+http, compose = yaml.safe_load(open(sys.argv[1]))['http'], yaml.safe_load(open(sys.argv[2]))['services']
+for name, s in http['services'].items():
+    host = urlparse(s['loadBalancer']['servers'][0]['url']).hostname
+    assert 'mm_network' in list(compose[host]['networks']), f"{name}: {host}"
+EOF
+}
+
+@test "every route but the health check sends the security headers" {
+  python3 -c "import yaml" 2>/dev/null || skip "pyyaml not installed"
+  python3 - "$DEPLOY_ROOT/templates/traefik-dynamic.tmpl.yaml" <<'EOF'
+import sys, yaml
+http = yaml.safe_load(open(sys.argv[1]))['http']
+bare = [n for n, r in http['routers'].items() if 'security-headers' not in r.get('middlewares', [])]
+assert bare == ['lk-jwt-health'], bare
+h = http['middlewares']['security-headers']['headers']
+assert h['contentTypeNosniff'] is True and h['referrerPolicy'] == 'strict-origin-when-cross-origin', h
+EOF
 }
 
 @test "helm: the Synapse ingress allow-lists client paths, no catch-all on /" {

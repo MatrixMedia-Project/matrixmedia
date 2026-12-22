@@ -18,7 +18,7 @@ fakestripe_svc() { sed -n '/^  mm-fakestripe:/,/^  [a-z-]*:$/p' "$DEPLOY_ROOT/do
   [ "$status" -ne 0 ]
   run grep -q 'traefik.enable=true' <<<"$svc"
   [ "$status" -ne 0 ]
-  grep -qF -- '--providers.docker.exposedbydefault=false' "$DEPLOY_ROOT/docker-compose.tmpl.yml"
+  ! grep -q 'mm-fakestripe' "$DEPLOY_ROOT/templates/traefik-dynamic.tmpl.yaml" || false
 }
 
 @test "the fakestripe image creates its state dir before dropping root" {

@@ -32,13 +32,9 @@ services:
       - "80:80"
       - "443:443"
     command:
-      - --providers.docker=true
-      # The network's real name: compose prefixes it with the project, and install.sh
-      # always brings the stack up as `-p matrixmedia`. A name that matches nothing makes
-      # Traefik pick a network per container at random, and services that are also on
-      # `internal` then answer 504.
-      - --providers.docker.network=matrixmedia_mm_network
-      - --providers.docker.exposedbydefault=false
+      # Every public route is in templates/traefik-dynamic.tmpl.yaml, and only there. Traefik
+      # does not read container labels: for that it needs the Docker socket, and with the
+      # socket whoever breaks into this public service controls the whole server.
       - --providers.file.filename=/etc/traefik/dynamic.yaml
       - --providers.file.watch=true
       - --entrypoints.web.address=:80
@@ -59,7 +55,6 @@ services:
       - --log.level=INFO
       - --accesslog=true
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
       - ${MM_ROOT:-/opt/mm}/config/traefik-dynamic.yaml:/etc/traefik/dynamic.yaml:ro
       - acme-data:/acme
     networks:
@@ -190,20 +185,6 @@ services:
       - mm_network
       - internal
       - mm-db-net
-    labels:
-      - traefik.enable=true
-      - "traefik.http.routers.mm-client.rule=Host(`matrix.${MM_DOMAIN}`) && PathPrefix(`/_mm/client`)"
-      - traefik.http.routers.mm-client.entrypoints=websecure
-      - traefik.http.routers.mm-client.tls.certresolver=production
-      - traefik.http.services.mm-client.loadbalancer.server.port=6167
-      - "traefik.http.routers.mm-admin.rule=Host(`matrix.${MM_DOMAIN}`) && PathPrefix(`/_mm/admin`)"
-      - traefik.http.routers.mm-admin.entrypoints=websecure
-      - traefik.http.routers.mm-admin.tls.certresolver=production
-      - traefik.http.services.mm-admin.loadbalancer.server.port=6168
-      - "traefik.http.routers.mm-public.rule=Host(`matrix.${MM_DOMAIN}`) && PathPrefix(`/mm/v1`)"
-      - traefik.http.routers.mm-public.entrypoints=websecure
-      - traefik.http.routers.mm-public.tls.certresolver=production
-      - traefik.http.services.mm-public.loadbalancer.server.port=6167
     secrets:
       - source: synapse_registration_shared_secret
         target: synapse_registration_shared_secret
@@ -502,15 +483,6 @@ services:
     networks:
       - mm_network
       - internal
-    # Same rule as the matrix-synapse router in templates/traefik-dynamic.tmpl.yaml (Traefik
-    # runs both providers, so a path only one of them excludes is still public). It leaves
-    # /_synapse/admin unrouted: the admin API is for the internal network only.
-    labels:
-      - traefik.enable=true
-      - "traefik.http.routers.matrix-synapse.rule=Host(`matrix.${MM_DOMAIN}`) && !PathPrefix(`/_mm`) && !PathPrefix(`/mm/v1`) && !PathPrefix(`/livekit`) && !PathPrefix(`/lk-jwt`) && !PathPrefix(`/_synapse/admin`)"
-      - traefik.http.routers.matrix-synapse.entrypoints=websecure
-      - traefik.http.routers.matrix-synapse.tls.certresolver=production
-      - traefik.http.services.matrix-synapse.loadbalancer.server.port=8008
 
   # ── PostgreSQL (Synapse) ──────────────────────────────────────────────────
   postgres:
@@ -568,14 +540,6 @@ services:
     networks:
       - mm_network
       - internal
-    labels:
-      - traefik.enable=true
-      - "traefik.http.routers.livekit.rule=Host(`matrix.${MM_DOMAIN}`) && PathPrefix(`/livekit`)"
-      - traefik.http.routers.livekit.entrypoints=websecure
-      - traefik.http.routers.livekit.tls.certresolver=production
-      - traefik.http.routers.livekit.middlewares=livekit-strip
-      - traefik.http.middlewares.livekit-strip.stripprefix.prefixes=/livekit
-      - traefik.http.services.livekit.loadbalancer.server.port=7880
 
   # ── LiveKit Redis ─────────────────────────────────────────────────────────
   lk-redis:
@@ -659,8 +623,8 @@ services:
       # FR-349b, owner decision 2026-09-24: GET /api/viewers returns every viewer
       # id on the node, and viewer ids are derived from Matrix user ids
       # (viewer-{stream}-{@user-hs}) — so an open endpoint tells anyone who can
-      # reach it which Matrix users are watching which stream. The Traefik router
-      # below publishes /_mm/switch/**, so this WAS reachable from the internet.
+      # reach it which Matrix users are watching which stream. The mm-switch route
+      # in templates/traefik-dynamic.tmpl.yaml publishes /_mm/switch/**, so this WAS reachable from the internet.
       # Cost of closing it: the Flutter demo client's live viewer count stops
       # updating (it polls unauthenticated and ignores non-200), nothing else.
       MM_SWITCH_PRIVATE_VIEWER_LIST: ${MM_SWITCH_PRIVATE_VIEWER_LIST:-true}
@@ -679,22 +643,6 @@ services:
     networks:
       - mm_network
       - internal
-    labels:
-      - traefik.enable=true
-      # /metrics + /health excluded (unauthenticated) — keep in lockstep with the
-      # mm-switch router rule in deploy/templates/traefik-dynamic.tmpl.yaml.
-      # /api/viewers was public for the viewer-count UI. DECIDED 2026-09-24
-      # (FR-349b): it is now authenticated at the application layer via
-      # MM_SWITCH_PRIVATE_VIEWER_LIST above, because viewer ids embed Matrix user
-      # ids. Left on this router deliberately — mm-core calls it WITH a server
-      # token, so removing the route would break the operator console, whereas the
-      # app-layer gate rejects everyone else with a 401.
-      - "traefik.http.routers.mm-switch.rule=Host(`matrix.${MM_DOMAIN}`) && PathPrefix(`/_mm/switch`) && !Path(`/_mm/switch/metrics`) && !Path(`/_mm/switch/health`)"
-      - traefik.http.routers.mm-switch.entrypoints=websecure
-      - traefik.http.routers.mm-switch.tls.certresolver=production
-      - traefik.http.routers.mm-switch.middlewares=mm-switch-strip
-      - traefik.http.middlewares.mm-switch-strip.stripprefix.prefixes=/_mm/switch
-      - traefik.http.services.mm-switch.loadbalancer.server.port=7890
 
   # ── LNbits ────────────────────────────────────────────────────────────────
   lnbits:
@@ -732,14 +680,6 @@ services:
     networks:
       - mm_network
       - internal
-    labels:
-      - traefik.enable=true
-      - "traefik.http.routers.lnbits.rule=Host(`matrix.${MM_DOMAIN}`) && PathPrefix(`/_mm/lnbits`)"
-      - traefik.http.routers.lnbits.entrypoints=websecure
-      - traefik.http.routers.lnbits.tls.certresolver=production
-      - traefik.http.routers.lnbits.middlewares=lnbits-strip
-      - traefik.http.middlewares.lnbits-strip.stripprefix.prefixes=/_mm/lnbits
-      - traefik.http.services.lnbits.loadbalancer.server.port=5000
 
   # ── coturn (TURN/STUN) ────────────────────────────────────────────────────
   coturn:
@@ -953,10 +893,7 @@ services:
     networks:
       - mm_network
       - internal
-    # Routed by the FILE provider (config/traefik-dynamic.yaml, `element-call`
-    # router), not by docker labels: the call path then routes identically
-    # whatever Docker version the host runs. enable=false guards against the
-    # docker provider ever picking this service up alongside the file router.
+    # enable=false is for a Traefik of the operator's own on this server that reads labels.
     labels:
       - traefik.enable=false
     depends_on:
@@ -981,9 +918,7 @@ services:
     networks:
       - mm_network
       - internal
-    # Routed by the FILE provider (config/traefik-dynamic.yaml, `lk-jwt` router
-    # with the same priority-200 strip rule), not by docker labels — same
-    # Docker-version independence as element-call above.
+    # As for element-call above.
     labels:
       - traefik.enable=false
 

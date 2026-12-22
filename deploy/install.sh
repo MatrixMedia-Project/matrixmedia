@@ -226,8 +226,8 @@ render_templates
 compose_env_files
 docker compose "${MM_ENV_FILES[@]}" \
    -f "$MM_ROOT/docker-compose.yml" -p matrixmedia up -d mm-core
-# Traefik routes a container only once it reports healthy, so probing straight after the
-# recreate answered 404 on every mm-core path of a stack that was fine seconds later.
+# Traefik answers 502 for mm-core until it listens again, so probing straight after the
+# recreate failed on every mm-core path of a stack that was fine seconds later.
 wait_healthy matrixmedia 120 || die "mm-core did not become healthy after its restart; run: mmctl logs mm-core"
 # mm-core runs on its own token now: an owner session it replaced can be signed out.
 retire_old_admin_token "$DOMAIN"

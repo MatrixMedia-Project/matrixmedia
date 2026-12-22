@@ -361,10 +361,33 @@ func (r *WebMRecorder) writeLoop(queue <-chan recorderItem) {
 func (r *WebMRecorder) process(item recorderItem) {
 	switch item.kind {
 	case "video":
+		if r.refuseCodec() {
+			return
+		}
 		r.handleVP8(item.pkt, item.rebase)
 	case "audio":
 		r.handleOpus(item.pkt, item.rebase)
 	}
+}
+
+// refuseCodec fails the recording when the source's video is not VP8, the only thing the
+// file can hold. Record start checks this too, but the codec may not be known there, and a
+// re-publish can bring another one (see moveTo).
+func (r *WebMRecorder) refuseCodec() bool {
+	r.mu.Lock()
+	src := r.source
+	r.mu.Unlock()
+	if src == nil || src.recordable() {
+		return false
+	}
+	const reason = "unsupported_codec: the video is not VP8"
+	if r.async {
+		r.markFailed(reason, true)
+	} else {
+		// Inline mode runs under the source's lock, which markFailed needs to unsubscribe.
+		go r.markFailed(reason, false)
+	}
+	return true
 }
 
 // moveTo carries the recording over to src, the source that replaced its own under the

@@ -835,6 +835,7 @@ var recordingsDir = "/data/recordings"
 // 409 {"error":"recording_exists"}: this id has a file already (the switch was restarted
 // during the recording, for example). Nothing is changed; use another id.
 // 409 {"error":"recording_in_use"}: the files of this id are being deleted.
+// 422 {"error":"unsupported_codec"}: the stream's video is not VP8 (OBS sends H.264).
 func handleStartOrResumeRecording(w http.ResponseWriter, r *http.Request) {
 	sourceID := r.PathValue("id")
 	if sourceID == "" {
@@ -887,6 +888,10 @@ func handleStartOrResumeRecording(w http.ResponseWriter, r *http.Request) {
 
 	if !validRecordingID(req.RecordingID) {
 		http.Error(w, "bad recording_id", 400)
+		return
+	}
+	if !wsrc.recordable() {
+		http.Error(w, `{"error":"unsupported_codec"}`, http.StatusUnprocessableEntity)
 		return
 	}
 	// Held until the recording is finalised (handleFinaliseRecording).

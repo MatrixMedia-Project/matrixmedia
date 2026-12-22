@@ -104,7 +104,7 @@ services:
 
       # --- mm-switch ---
       MM_SWITCH_URL: "http://mm-switch:7890"
-      MM_SWITCH_AUTH_SECRET: "${MM_SWITCH_SECRET}"
+      MM_SWITCH_AUTH_SECRET: "${MM_SWITCH_SECRET:?set MM_SWITCH_SECRET in .env}"
 
       # --- Features (POC: enable what you need) ---
       # First-start seeds only: after mm-core's first start, turn features on in
@@ -136,7 +136,7 @@ services:
       MM_SWITCH_UDP_START: "50100"
       MM_SWITCH_UDP_END: "50300"
       MM_SWITCH_STUN: "stun:stun.l.google.com:19302"
-      MM_SWITCH_AUTH_SECRET: "${MM_SWITCH_SECRET}"  # must match mm-core
+      MM_SWITCH_AUTH_SECRET: "${MM_SWITCH_SECRET:?set MM_SWITCH_SECRET in .env}"  # must match mm-core
     restart: unless-stopped
 
   # ---------- PostgreSQL ----------
@@ -467,6 +467,11 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.hostIP
+            - name: MM_SWITCH_AUTH_SECRET     # the same key that mm-core reads from this Secret
+              valueFrom:
+                secretKeyRef:
+                  name: mm-core-secrets
+                  key: MM_SWITCH_AUTH_SECRET
             - name: MM_SWITCH_UDP_START
               value: "50100"
             - name: MM_SWITCH_UDP_END
@@ -478,6 +483,7 @@ spec:
 ```
 
 Key points for Kubernetes:
+- Put `MM_SWITCH_AUTH_SECRET` (`openssl rand -hex 32`) into the Secret `mm-core-secrets`. Both services need the same value: mm-switch is reachable on the node's network and must know which requests come from mm-core
 - mm-switch uses `hostNetwork: true` — the pod binds directly to the node's network
 - Schedule mm-switch on a node with a known public IP (use `nodeSelector` or `nodeAffinity`)
 - mm-core goes behind a standard Ingress / Gateway

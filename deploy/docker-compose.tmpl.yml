@@ -112,7 +112,7 @@ services:
       MM_LNBITS_ADMIN_KEY: ${MM_LNBITS_ADMIN_KEY:-}
       MM_SWITCH_URL: http://mm-switch:7890
       MM_SWITCH_LEGACY_LK_SOURCE: 'false'
-      MM_SWITCH_AUTH_SECRET: ${MM_SWITCH_AUTH_SECRET}
+      MM_SWITCH_AUTH_SECRET: ${MM_SWITCH_AUTH_SECRET:?missing in .env.secrets}
       # Ephemeral TURN credentials — OFF by default (empty → GET /turn-credentials
       # 404s → clients connect with STUN only: no relay for viewers or hosts
       # behind networks that block direct media). Clients ship no TURN server of
@@ -609,16 +609,15 @@ services:
       MM_SWITCH_PUBLIC_IP: ${MM_PUBLIC_IP}
       MM_SWITCH_UDP_START: '50100'
       MM_SWITCH_UDP_END: '50300'
-      MM_SWITCH_AUTH_SECRET: ${MM_SWITCH_AUTH_SECRET}
+      MM_SWITCH_AUTH_SECRET: ${MM_SWITCH_AUTH_SECRET:?missing in .env.secrets}
       # Live captions (P2): tap programme audio when the streamer opts in
       # and POST windows to the mm-live-engine companion. Off keeps the
       # switch exactly as before (no taps, no engine traffic).
       MM_LIVE_CAPTIONS: "1"
       MM_CAPTION_ENGINE_URL: http://mm-live-engine:8179
       # This is the fleet's ORIGIN. Fleet nodes (fanout/edge/transcode) are
-      # provisioned with MM_SWITCH_NODE_FLAVOR set to their own flavor and REFUSE
-      # to start without MM_SWITCH_AUTH_SECRET (FR-348); the origin may still run
-      # unsecured for single-host OSS installs, which is why it is named here.
+      # provisioned with MM_SWITCH_NODE_FLAVOR set to their own flavor. No flavor may
+      # run without MM_SWITCH_AUTH_SECRET: mm-switch would let every request through.
       MM_SWITCH_NODE_FLAVOR: origin
       # FR-349b, owner decision 2026-09-24: GET /api/viewers returns every viewer
       # id on the node, and viewer ids are derived from Matrix user ids

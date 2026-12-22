@@ -34,7 +34,9 @@ tower-http = { version = "0.6", features = ["cors", "trace", "request-id", "fs"]
 prometheus = { version = "0.13", default-features = false }
 tokio-util = "0.7"
 governor = "0.8"
-aws-sdk-s3 = "1.65"
+# The defaults without `rustls`, which adds the old HTTP client (hyper 0.14, rustls 0.21) next to
+# the one the SDK uses.
+aws-sdk-s3 = { version = "1.65", default-features = false, features = ["sigv4a", "http-1x", "default-https-client", "rt-tokio"] }
 aws-config = "1.5"
 aws-credential-types = "1.2"
 hmac = "0.12"

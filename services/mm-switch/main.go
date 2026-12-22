@@ -58,14 +58,17 @@ func main() {
 	stunServer := envOr("MM_SWITCH_STUN", "stun:stun.l.google.com:19302")
 	authSecret := envOr("MM_SWITCH_AUTH_SECRET", "")
 
-	// FR-348: fleet nodes fail closed. Resolve the flavor BEFORE anything is
-	// served, and refuse to start rather than come up permissive.
+	// Fail closed. Resolve the flavor BEFORE anything is served, and refuse to
+	// start rather than come up permissive.
 	nodeFlavor, err := resolveNodeFlavor(os.Getenv(nodeFlavorEnv))
 	if err != nil {
 		log.Fatalf("[mm-switch] %v", err)
 	}
-	if err := requireAuthSecretOnFleetNode(nodeFlavor, authSecret); err != nil {
+	if err := requireAuthSecret(nodeFlavor, authSecret, unsignedAllowed()); err != nil {
 		log.Fatalf("[mm-switch] refusing to start: %v", err)
+	}
+	if strings.TrimSpace(authSecret) == "" {
+		authSecret = ""
 	}
 
 	apiConfig = webrtc.Configuration{}
@@ -94,7 +97,8 @@ func main() {
 	if authSecret != "" {
 		log.Printf("[mm-switch] HMAC auth: enabled")
 	} else {
-		log.Printf("[mm-switch] HMAC auth: disabled (no MM_SWITCH_AUTH_SECRET)")
+		log.Printf("[mm-switch] WARNING: HMAC auth is OFF (%s=true and no MM_SWITCH_AUTH_SECRET): "+
+			"anyone who can reach %s controls this switch", allowUnsignedEnv, listenAddr)
 	}
 	log.Printf("[mm-switch] GET /api/viewers: %s",
 		map[bool]string{true: "authenticated (server role)", false: "open"}[viewerListNeedsAuth(nodeFlavor)])

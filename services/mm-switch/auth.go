@@ -115,17 +115,14 @@ func validateToken(secret, tokenStr string, allowedRoles []string) (role, subjec
 // and attaches the authenticated identity to the request context, so handlers
 // can bind what the body claims to who the token says the caller is (FR-347).
 //
-// If secret is empty the middleware is a no-op and NO identity is attached.
-// That path exists for single-host OSS installs where mm-core and mm-switch
-// share a host and nothing else can reach the port. A fleet node must never
-// run this way — see requireAuthSecretOnFleetNode (FR-348).
+// If secret is empty the middleware is a no-op and NO identity is attached. A
+// process only gets that far when its operator asked for it: see
+// requireAuthSecret.
 func authMiddleware(secret string, allowedRoles ...string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			// No secret configured: pass through, leaving the request
-			// WITHOUT an identity in its context. Only legitimate on a
-			// single-host origin (FR-102); requireAuthSecretOnFleetNode
-			// refuses to start a fleet node in this state (FR-348).
+			// WITHOUT an identity in its context.
 			if secret == "" {
 				next.ServeHTTP(w, r)
 				return
@@ -240,7 +237,8 @@ func bindSubject(id switchIdentity, requested string) (resolved string, err erro
 
 const nodeFlavorEnv = "MM_SWITCH_NODE_FLAVOR"
 
-// The flavors a switch process can run as. Only `origin` may run unsecured.
+// The flavors a switch process can run as. Only `origin` may run unsecured, and only
+// when told to (requireAuthSecret).
 const (
 	nodeFlavorOrigin    = "origin"
 	nodeFlavorFanout    = "fanout"
@@ -272,17 +270,33 @@ func resolveNodeFlavor(raw string) (string, error) {
 		nodeFlavorEnv, raw, strings.Join(knownNodeFlavors, ", "))
 }
 
-// requireAuthSecretOnFleetNode returns an error when a non-origin node has no
-// auth secret (FR-348). A fleet node is reachable from the public internet and
-// is reached only by mm-core, so there is no install in which running it
-// unauthenticated is correct.
-func requireAuthSecretOnFleetNode(flavor, secret string) error {
-	if flavor != nodeFlavorOrigin && secret == "" {
-		return fmt.Errorf(
-			"node flavor %q requires MM_SWITCH_AUTH_SECRET: a fleet node is publicly reachable "+
-				"and is only ever called by mm-core, so passing every request through unauthenticated "+
-				"would expose source management, switching and recording to anyone who finds the port",
-			flavor)
+// allowUnsignedEnv lets an origin start without MM_SWITCH_AUTH_SECRET.
+const allowUnsignedEnv = "MM_ALLOW_UNSIGNED_SWITCH"
+
+// unsignedAllowed reads allowUnsignedEnv. Only "true" switches it on.
+func unsignedAllowed() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv(allowUnsignedEnv)), "true")
+}
+
+// requireAuthSecret returns an error when this node may not start with the given secret.
+// Without one, every request passes unauthenticated: source management, switching and
+// recording belong to anyone who can reach the port.
+//
+// A fleet node is publicly reachable and only ever called by mm-core, so it always needs a
+// secret (FR-348). An origin needs one too, unless its operator sets
+// MM_ALLOW_UNSIGNED_SWITCH=true: for development, or where nothing but mm-core reaches the
+// port. A secret of only spaces counts as none.
+func requireAuthSecret(flavor, secret string, allowUnsigned bool) error {
+	if strings.TrimSpace(secret) != "" {
+		return nil
+	}
+	if flavor != nodeFlavorOrigin {
+		return fmt.Errorf("node flavor %q requires MM_SWITCH_AUTH_SECRET (%s does not apply to it)",
+			flavor, allowUnsignedEnv)
+	}
+	if !allowUnsigned {
+		return fmt.Errorf("MM_SWITCH_AUTH_SECRET is not set. Set it to the same value as in "+
+			"mm-core, or set %s=true to run without authentication", allowUnsignedEnv)
 	}
 	return nil
 }

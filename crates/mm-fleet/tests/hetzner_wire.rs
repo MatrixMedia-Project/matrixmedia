@@ -316,6 +316,68 @@ async fn a_201_with_an_unreadable_body_is_transient_so_the_lookup_runs() {
     assert!(err.is_transient(), "{err:?}");
 }
 
+/// Reads each request and hangs up without an answer. Counts them.
+async fn hangs_up() -> (String, Arc<Mutex<usize>>) {
+    use tokio::io::AsyncReadExt;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(0));
+    let count = requests.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            if socket.read(&mut [0; 8192]).await.unwrap_or(0) > 0 {
+                *count.lock().unwrap() += 1;
+            }
+        }
+    });
+    (base, requests)
+}
+
+/// The machine may exist: only `Timeout` makes the caller look it up and never send it again.
+#[tokio::test]
+async fn a_connection_cut_after_the_create_was_sent_is_an_unknown_outcome() {
+    let seen: Shared = Arc::default();
+    let (base, requests) = hangs_up().await;
+    let err = provider(&seen, &base)
+        .create(&spec("bc-b1-fanout-0"))
+        .await
+        .expect_err("no answer");
+    assert!(err.is_timeout(), "{err:?}");
+    assert_eq!(*requests.lock().unwrap(), 1, "sent once");
+}
+
+/// Nothing was sent, so sending it again is safe.
+#[tokio::test]
+async fn a_connection_that_never_opened_is_safe_to_retry() {
+    let seen: Shared = Arc::default();
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let err = provider(&seen, &base)
+        .create(&spec("bc-b1-fanout-0"))
+        .await
+        .expect_err("refused");
+    assert!(err.is_transient() && !err.is_timeout(), "{err:?}");
+}
+
+/// The name is the node's id, so the server that has it came from an earlier create. The
+/// provider is not at fault and must not be flagged for a human.
+#[tokio::test]
+async fn a_name_that_is_taken_is_an_earlier_create_not_a_refusal() {
+    let seen: Shared = Arc::default();
+    let base = fake_with(seen.clone()).await;
+    seen.lock().unwrap().create_failure = Some((
+        409,
+        json!({"error": {"code": "uniqueness_error", "message": "server name is already used"}}),
+    ));
+    let err = provider(&seen, &base)
+        .create(&spec("bc-b1-fanout-0"))
+        .await
+        .expect_err("taken");
+    assert!(err.is_timeout() && !err.needs_human(), "{err:?}");
+}
+
 #[tokio::test]
 async fn destroy_deletes_and_returns_ok_once_a_get_says_gone() {
     let seen: Shared = Arc::default();

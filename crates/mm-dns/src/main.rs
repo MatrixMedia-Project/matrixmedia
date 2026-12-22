@@ -34,9 +34,8 @@ mod config;
 pub mod names;
 pub mod store;
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use api::{AppState, HealthState};
 use axum::extract::State;
@@ -85,7 +84,6 @@ async fn main() {
             store_ephemeral,
             dns_unconfigured,
         },
-        txt_records: Arc::new(Mutex::new(HashMap::new())),
     };
 
     let app = build_router(state);

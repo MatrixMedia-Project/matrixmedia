@@ -39,7 +39,10 @@ use argon2::password_hash::rand_core::OsRng;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Executor, Row, SqlitePool};
 
-const MIGRATION_SQL: &str = include_str!("../migrations-sqlite/0001_claims.sql");
+const MIGRATIONS: [&str; 2] = [
+    include_str!("../migrations-sqlite/0001_claims.sql"),
+    include_str!("../migrations-sqlite/0002_txt_records.sql"),
+];
 
 /// Errors returned by [`Store`] operations.
 #[derive(Debug, thiserror::Error)]
@@ -131,14 +134,16 @@ pub struct Store {
 
 impl Store {
     /// Open (creating if missing) the sqlite database at `path` and apply
-    /// the embedded migration. Safe to call repeatedly against the same
+    /// the embedded migrations. Safe to call repeatedly against the same
     /// path -- the migration's DDL is `IF NOT EXISTS`.
     pub async fn open(path: &str) -> Result<Self, StoreError> {
         let opts = SqliteConnectOptions::from_str(path)
             .map_err(StoreError::Db)?
             .create_if_missing(true);
         let pool = SqlitePoolOptions::new().connect_with(opts).await?;
-        pool.execute(sqlx::raw_sql(MIGRATION_SQL)).await?;
+        for sql in MIGRATIONS {
+            pool.execute(sqlx::raw_sql(sql)).await?;
+        }
         Ok(Self { pool })
     }
 
@@ -246,6 +251,60 @@ impl Store {
         .bind(name)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    /// Remember a TXT record made for `httpreq_user`, until [`forget_txt`](Self::forget_txt).
+    pub async fn remember_txt(
+        &self,
+        record_id: &str,
+        httpreq_user: &str,
+        fqdn: &str,
+        value: &str,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT OR REPLACE INTO txt_records (record_id, httpreq_user, fqdn, value, created_at)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(record_id)
+        .bind(httpreq_user)
+        .bind(fqdn)
+        .bind(value)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The remembered TXT records of `httpreq_user`: those with this name and value, or all of
+    /// them for `None`. More than one with the same name and value is possible, because a
+    /// client may ask for the same record twice.
+    pub async fn txt_records(
+        &self,
+        httpreq_user: &str,
+        name_and_value: Option<(&str, &str)>,
+    ) -> Result<Vec<String>, StoreError> {
+        let (fqdn, value) = name_and_value.unzip();
+        Ok(sqlx::query_scalar(
+            "SELECT record_id FROM txt_records
+              WHERE httpreq_user = ?1
+                AND (?2 IS NULL OR (fqdn = ?2 AND value = ?3))
+              ORDER BY created_at, record_id",
+        )
+        .bind(httpreq_user)
+        .bind(fqdn)
+        .bind(value)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Forget a TXT record that no longer exists.
+    pub async fn forget_txt(&self, record_id: &str) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM txt_records WHERE record_id = ?")
+            .bind(record_id)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 

@@ -418,3 +418,38 @@ func TestRecorderFailsWhenTheVideoIsNotVP8(t *testing.T) {
 		})
 	}
 }
+
+// Live captions can go on after a recording has ended. What is said then belongs to no
+// recording: it must not get into the files of the finished one, nor into deleted files.
+func TestNoSpeechIsStoredAfterTheRecordingEnded(t *testing.T) {
+	useRecordingsDir(t)
+	setSwitch(NewMediaSwitch())
+	src := newTestWebRTCSource("stream-1")
+	mediaSwitch.AddSource("stream-1", src)
+	if code, body := startRecording(t, "C_rec1"); code != http.StatusOK {
+		t.Fatalf("record start: %d %v", code, body)
+	}
+	tap := testTap(t, nil)
+	tap.attachRecording("C_rec1")
+	mediaSwitch.mu.Lock()
+	mediaSwitch.captionTaps["stream-1"] = tap
+	mediaSwitch.mu.Unlock()
+	tap.appendFinal(captionFinal{T0: 0, T1: 1, Text: "during"})
+
+	if code, body := call(t, roleServer, "POST", "/api/sources/stream-1/record/finalise", ""); code != http.StatusOK {
+		t.Fatalf("finalise: %d %v", code, body)
+	}
+	tap.appendFinal(captionFinal{T0: 9, T1: 10, Text: "afterwards"})
+	raw, err := os.ReadFile(liveFinalsPath("C_rec1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "during") || strings.Contains(string(raw), "afterwards") {
+		t.Fatalf("stored speech: %s", raw)
+	}
+	tap.mu.Lock()
+	defer tap.mu.Unlock()
+	if tap.finalsFile != nil {
+		t.Error("the tap still has the file of the finished recording open")
+	}
+}

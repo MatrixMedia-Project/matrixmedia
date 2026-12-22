@@ -1071,7 +1071,7 @@ func handleFinaliseRecording(w http.ResponseWriter, r *http.Request) {
 	// speech stays live-only) and times shift to record-start origin.
 	// Absent when the stream never opted into live captions or nothing
 	// was recorded while opted in (VOD worker path unchanged).
-	mediaSwitch.PauseCaptionRecording(sourceID) // close any open window
+	mediaSwitch.EndCaptionRecording(sourceID, rec.ID()) // closes any open window
 	if key, err := renderLiveVTT(rec.ID()); err != nil {
 		log.Printf("[live-captions:%s] VTT sidecar failed: %v", sourceID, err)
 	} else if key != "" {

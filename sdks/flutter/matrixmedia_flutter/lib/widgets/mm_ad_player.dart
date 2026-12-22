@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:crypto/crypto.dart';
 import 'dart:convert';
 
+import '../src/ad_link.dart';
 import '../src/mm_api_client.dart';
 import '../src/mm_types.dart';
 
@@ -56,6 +57,7 @@ class _MMAdPlayerState extends State<MMAdPlayer> {
   String get _challenge => widget.decision.challenge ?? '';
   String get _viewerSecret => widget.decision.viewerSecret ?? '';
   String get _adId => widget.decision.ad?.adId ?? '';
+  late final String? _link = safeAdLink(widget.decision.ad?.clickThroughUrl);
 
   @override
   void initState() {
@@ -268,11 +270,11 @@ class _MMAdPlayerState extends State<MMAdPlayer> {
                   style: const TextStyle(color: Colors.white70, fontSize: 12),
                 ),
                 const Spacer(),
-                if (widget.decision.ad?.clickThroughUrl != null)
+                if (_link case final link?)
                   TextButton(
                     onPressed: () {
                       _reportEvent('clicked');
-                      openClickThrough(widget.decision.ad!.clickThroughUrl!);
+                      openClickThrough(link);
                     },
                     child: const Text(
                       'Learn More',

@@ -576,6 +576,32 @@ describe("MMClient", () => {
     expect(body.amount_cents).toBe(500);
   });
 
+  it.each([
+    ["https://advertiser/offer?a=1", "https://advertiser/offer?a=1"],
+    ["http://advertiser", null],
+    ["javascript:void(0)", null],
+    [" JavaScript:void(0)", null],
+    ["java\nscript:void(0)", null],
+    ["data:text/html,hi", null],
+    ["/offer", null],
+    ["", null],
+    [null, null],
+  ])("adDecision passes on only an https link: %j", async (link, expected) => {
+    const c = new MMClient({
+      baseUrl: "https://x",
+      getToken: () => "tok",
+      fetch: vi.fn().mockResolvedValue(
+        jsonResponse({
+          type: "serve_ad",
+          ad: { ad_id: "ad1", title: "Ad", media_url: "https://c/ad.mp4", click_through_url: link },
+        }),
+      ),
+    });
+    const out = await c.adDecision("s1", "pre_roll");
+    if (out.type !== "serve_ad") throw new Error("expected serve_ad");
+    expect(out.ad.clickThroughUrl).toBe(expected);
+  });
+
   it("adDecision maps a serve_ad tagged-union response", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       jsonResponse({

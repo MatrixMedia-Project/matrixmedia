@@ -63,12 +63,14 @@ use mm_core::fleet::{NodeFlavor, NodeId, Ownership};
 use mm_fleet::adapters::{AdapterSource, ImageFor, RoutedProvider};
 use mm_fleet::desired::{DesiredStore, TeardownTarget};
 use mm_fleet::lease_db;
-use mm_fleet::nodes_db::{self, ApiNode, PendingDesired};
+use mm_fleet::metrics::RELAY_START_FAILURES;
+use mm_fleet::nodes_db::{self, ApiNode, BootingRelay, PendingDesired};
 use mm_fleet::placement::{self, CREATES_PER_TICK, Limits, PlacementRequest, PlacementStrategy};
 use mm_fleet::placement_db;
 use mm_fleet::provider::BootProbe;
 use mm_fleet::providers_db as pdb;
 use mm_fleet::redact::provider_text;
+use mm_fleet::relay_starts;
 use mm_fleet::rent::{self, RentCtx, RentOutcome, RentRequest};
 use mm_fleet::requests_db::{self as rq, RequestRow};
 use mm_fleet::roles::{Backend, Purpose, Role};
@@ -81,6 +83,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 
 use crate::leader::LeaderCheck;
+use crate::relay_probe::{RelayAnswer, RelayProbe, switch_auth_secret};
 
 pub const FLEET_TICK_SECS: u64 = 10;
 /// Every 30 ticks (5 minutes) the orphan sweeper runs.
@@ -111,6 +114,8 @@ pub struct FleetCtx {
     pub adapters: Arc<dyn AdapterSource>,
     pub strategy: Arc<dyn PlacementStrategy>,
     pub leader: Arc<dyn LeaderCheck>,
+    /// How rented relays are asked whether they answer.
+    pub relays: Arc<dyn RelayProbe>,
     pub tfvars: Option<TfvarsWriter>,
     pub backoff: Vec<Duration>,
 }
@@ -823,17 +828,6 @@ async fn rent_test_boot(
     Ok(true)
 }
 
-/// The switch auth secret the runner boots API-rented fan-out nodes with.
-/// Read from the environment on every rent (not the settings store: secrets
-/// are unreadable there by design). `None` when absent or blank, and the
-/// fan-out rent path refuses to rent without it.
-fn switch_auth_secret() -> Option<String> {
-    std::env::var("MM_SWITCH_AUTH_SECRET")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
 /// How long after its billing start a booting fan-out node is left alone:
 /// cloud-init installs Docker and pulls the switch image first.
 const FANOUT_BOOT_GRACE_SECS: i64 = 180;
@@ -841,98 +835,107 @@ const FANOUT_BOOT_GRACE_SECS: i64 = 180;
 /// down (mirrors the test-boot BOOT_WAIT_SECS).
 const FANOUT_BOOT_WAIT_SECS: i64 = 1200;
 
-/// Plain-HTTP client for the fan-out adoption probe. The provider client is
-/// wrong here: it vets https provider endpoints, while a feeder is a bare
-/// literal IP over http. The URL carries no credentials and the host is our
-/// own recorded address, never operator input, so no proxy or DNS guard is
-/// needed — but proxies are still disabled so one cannot resolve it elsewhere.
-fn probe_http() -> &'static reqwest::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .no_proxy()
-            .build()
-            .expect("the fan-out probe client must build")
-    })
-}
-
 /// Adopts API-rented fan-out nodes once their switch answers. Without this
 /// nothing ever flips `booting` to `healthy` and the pool never serves them.
-/// Probes `GET /api/sources` with a server token minted from the runner's
-/// `MM_SWITCH_AUTH_SECRET`: a 200 proves the box runs our switch with our
-/// secret, not merely something on port 7890. (There is no fan-out
-/// boot-report endpoint; the runner adopts by probing instead of waiting
-/// to be called.) A node that never answers within the wait is torn down.
+/// (There is no fan-out boot-report endpoint; the runner adopts by probing
+/// instead of waiting to be called.)
+///
+/// A node that never answers within the wait is torn down, and that failed
+/// start is counted against its provider first: from the second in a row on,
+/// placement leaves the provider alone for a while
+/// ([`mm_fleet::relay_starts`]). A relay that answers ends the count.
 async fn adopt_fanout(
     ctx: &FleetCtx,
     now: DateTime<Utc>,
     report: &mut FleetReport,
 ) -> Result<(), FleetError> {
-    let nodes = nodes_db::booting_fanout_nodes(&ctx.pool).await?;
-    if nodes.is_empty() {
+    // Without the secret no relay can be judged. Renting already refuses without it; a
+    // leftover row ages out via its deadline.
+    if !ctx.relays.can_ask() {
         return Ok(());
     }
-    let Some(secret) = switch_auth_secret() else {
-        // Renting already refuses without it; a leftover row ages out via its deadline.
-        return Ok(());
-    };
-    let token = mm_core::switch_auth::generate_switch_token(&secret, "server", "mm-core", 300);
-    let http = probe_http();
-    for (id, ip, started) in nodes {
-        let age = started.map(|s| now - s).unwrap_or(chrono::Duration::zero());
+    for n in nodes_db::booting_fanout_nodes(&ctx.pool).await? {
+        let age = now - n.waiting_since;
         if age < chrono::Duration::seconds(FANOUT_BOOT_GRACE_SECS) {
             continue;
         }
         if age > chrono::Duration::seconds(FANOUT_BOOT_WAIT_SECS) {
-            tracing::warn!(
-                node = %id,
-                age_secs = age.num_seconds(),
-                "fan-out node never answered; ordering its teardown"
-            );
-            order(
-                ctx,
-                report,
-                &TeardownTarget {
-                    mm_node_id: NodeId::new(&id),
-                    ownership: Ownership::Rented,
-                    flavor: NodeFlavor::Fanout,
-                    provider_id: None,
-                },
-            )
-            .await;
+            give_up_start(ctx, report, &n, age).await;
             continue;
         }
-        match http
-            .get(format!("http://{ip}:7890/api/sources"))
-            .bearer_auth(&token)
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => {
-                match nodes_db::mark_healthy(&ctx.pool, &id).await {
-                    Ok(true) => {
-                        tracing::info!(node = %id, "fan-out node adopted: its switch answered")
-                    }
-                    Ok(false) => {}
-                    Err(e) => skip(report, &id, "recording its adoption failed", e),
-                }
+        let Some(ip) = n.public_ip.as_deref() else {
+            continue; // nothing to ask; its wait runs out above
+        };
+        match ctx.relays.ask(ip).await {
+            RelayAnswer::Ready => adopt(ctx, report, &n).await,
+            RelayAnswer::Refused(401) => tracing::warn!(
+                node = %n.mm_node_id,
+                "fan-out probe rejected: the box runs a switch with a different secret"
+            ),
+            RelayAnswer::Refused(status) => {
+                tracing::debug!(node = %n.mm_node_id, status, "fan-out probe not yet healthy");
             }
-            Ok(resp) if resp.status() == reqwest::StatusCode::UNAUTHORIZED => {
-                tracing::warn!(
-                    node = %id,
-                    "fan-out probe rejected: the box runs a switch with a different secret"
-                );
-            }
-            Ok(resp) => {
-                tracing::debug!(node = %id, status = %resp.status(), "fan-out probe not yet healthy");
-            }
-            Err(e) => {
-                tracing::debug!(node = %id, error = %e, "fan-out probe not yet reachable");
+            RelayAnswer::Silent(error) => {
+                tracing::debug!(node = %n.mm_node_id, %error, "fan-out probe not yet reachable");
             }
         }
     }
     Ok(())
+}
+
+/// The count is ended before the node is marked healthy: a node that is healthy is not asked
+/// again here, so the other order could lose the answer.
+async fn adopt(ctx: &FleetCtx, report: &mut FleetReport, n: &BootingRelay) {
+    let id = &n.mm_node_id;
+    if let Some(provider) = n.provider_ref.as_deref() {
+        let ended = relay_starts::record_answered(&ctx.pool, provider, id).await;
+        if or_skip(report, id, "ending its provider's failed starts failed", ended).is_none() {
+            return;
+        }
+    }
+    let adopted = nodes_db::mark_healthy(&ctx.pool, id).await;
+    if or_skip(report, id, "recording its adoption failed", adopted) == Some(true) {
+        tracing::info!(node = %id, "fan-out node adopted: its switch answered");
+    }
+}
+
+/// Counts the failed start, then orders the teardown. A count that cannot be written leaves the
+/// node for the next tick, so a failure is never lost; a teardown that cannot be ordered comes
+/// back here, and the same machine is not counted twice.
+async fn give_up_start(
+    ctx: &FleetCtx,
+    report: &mut FleetReport,
+    n: &BootingRelay,
+    age: chrono::Duration,
+) {
+    let id = &n.mm_node_id;
+    if let Some(provider) = n.provider_ref.as_deref() {
+        let machine = n.machine.as_deref().unwrap_or(id);
+        let counted = relay_starts::record_failed(&ctx.pool, provider, id, machine, age).await;
+        match or_skip(report, id, "counting its failed start failed", counted) {
+            None => return,
+            Some(true) => {
+                RELAY_START_FAILURES.with_label_values(&[provider]).inc();
+                let shown = relay_starts::show_pause(&ctx.pool, provider).await;
+                or_skip(report, id, "showing its provider's pause failed", shown);
+            }
+            Some(false) => {}
+        }
+    }
+    tracing::warn!(
+        node = %id,
+        provider = n.provider_ref.as_deref().unwrap_or("unknown"),
+        age_secs = age.num_seconds(),
+        has_address = n.public_ip.is_some(),
+        "fan-out node never answered; ordering its teardown"
+    );
+    let t = TeardownTarget {
+        mm_node_id: NodeId::new(id),
+        ownership: Ownership::Rented,
+        flavor: NodeFlavor::Fanout,
+        provider_id: None,
+    };
+    order(ctx, report, &t).await;
 }
 
 /// Rents the machine of a broadcast row whose role's backend is `api` (spec §6.2), and only

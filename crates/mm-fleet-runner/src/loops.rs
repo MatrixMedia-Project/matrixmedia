@@ -26,6 +26,7 @@ use mm_fleet::adapters::{self, StandIn};
 use mm_fleet::control_db::{self, Heartbeat};
 use mm_fleet::endpoint::EndpointError;
 use mm_fleet::providers_db::{self as pdb, ProviderFull, StatusRow};
+use mm_fleet::relay_starts;
 use mm_fleet::requests_db as rq;
 use mm_fleet::runner_settings;
 use mm_fleet::sealed::Keypair;
@@ -163,6 +164,7 @@ async fn fleet_loop(parts: RunnerParts, cancel: CancellationToken) {
         )),
         strategy: parts.strategy.clone(),
         leader: parts.leader.clone(),
+        relays: Arc::new(crate::relay_probe::HttpRelayProbe::new()),
         tfvars: parts
             .tfvars_path
             .as_deref()
@@ -509,6 +511,15 @@ struct Checked {
     stored: bool,
 }
 
+/// Why a provider is checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AskedBy {
+    /// The regular pass.
+    Timer,
+    /// An operator's Test connection.
+    Operator,
+}
+
 /// Checks one provider and records the verdict. `None`: the token was replaced during the
 /// check, so the verdict was dropped unwritten.
 ///
@@ -518,6 +529,7 @@ async fn check_provider(
     pool: &PgPool,
     kp: &Keypair,
     p: &ProviderFull,
+    asked_by: AskedBy,
     stand_in: Option<StandIn<'_>>,
 ) -> sqlx::Result<Option<Checked>> {
     // A provider is checked before anything is created on it (placement needs a fresh verdict),
@@ -526,14 +538,31 @@ async fn check_provider(
         for z in &p.zones {
             mm_fleet::metrics::register_create_series(&p.row.id, &z.zone);
         }
+        // At 0 before the first failure, for the same reason.
+        let _ = mm_fleet::metrics::RELAY_START_FAILURES.with_label_values(&[&p.row.id]);
     }
     let timer = mm_fleet::metrics::PROVIDER_CHECK_SECONDS.start_timer();
     let verdict = evaluate(pool, kp, p, stand_in).await;
     timer.observe_duration();
-    let Some(row) = verdict? else {
+    let Some(mut row) = verdict? else {
         tracing::debug!(provider = %p.row.id, "token replaced during its check; verdict dropped");
         return Ok(None);
     };
+    // A passing Test connection is the operator saying it was fixed. The timed checks prove the
+    // account works, not that a relay starts, so they end nothing.
+    if asked_by == AskedBy::Operator
+        && row.state == "ok"
+        && relay_starts::lift(pool, &p.row.id).await?
+    {
+        tracing::info!(provider = %p.row.id, "the pause on renting relays was lifted");
+    }
+    if row.last_error.is_none()
+        && let Some((failed, until)) = relay_starts::pause_of(pool, &p.row.id).await?
+    {
+        row.last_error = Some(failed.describe(until));
+        row.last_error_kind = Some(relay_starts::STATUS_KIND.into());
+        row.last_error_at = Some(failed.last_failed_at);
+    }
     let stored = pdb::upsert_status(pool, &row).await?;
     if stored {
         publish_state(&p.row.id, &row.state);
@@ -600,7 +629,7 @@ pub async fn checks_once(
 ) -> sqlx::Result<usize> {
     let providers = pdb::list(pool).await?;
     for p in &providers {
-        check_provider(pool, kp, p, stand_in).await?;
+        check_provider(pool, kp, p, AskedBy::Timer, stand_in).await?;
     }
     forget_providers_not_in(&providers);
     Ok(providers.len())
@@ -681,7 +710,7 @@ pub async fn requests_once(
         return Ok(None);
     };
     match pdb::get(pool, &req.provider_id).await? {
-        Some(p) => match check_provider(pool, kp, &p, stand_in).await? {
+        Some(p) => match check_provider(pool, kp, &p, AskedBy::Operator, stand_in).await? {
             Some(Checked { row, stored }) => {
                 // "unknown" means the check could not say: the operator's button press did
                 // not verify anything, so it is not a success.

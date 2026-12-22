@@ -95,8 +95,15 @@ pub async fn tick(
     };
     let extended = extend_autoscale(pool, wanted, DEFAULT_DURATION_HINT, now).await?;
     let retired = retire_idle_autoscale(pool, RETIRE_MARGIN, now).await?;
-    let created =
-        top_up_autoscale(pool, &inputs.region, wanted, DEFAULT_DURATION_HINT, now).await?;
+    let created = top_up_autoscale(
+        pool,
+        &inputs.region,
+        wanted,
+        inputs.ceiling,
+        DEFAULT_DURATION_HINT,
+        now,
+    )
+    .await?;
     Ok(PoolReport {
         wanted,
         created,

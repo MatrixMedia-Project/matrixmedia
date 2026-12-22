@@ -5,9 +5,9 @@
 //!
 //! Behavior (see the task brief for the exact wire contract, consumed
 //! verbatim by a later "P2b" task):
-//! - `POST /v1/claim` validates `name` ([`crate::names::validate_name`]) and
+//! - `POST /v1/claim` first checks who is calling ([`crate::claim_access`]), then validates `name` ([`crate::names::validate_name`]) and
 //!   `ip` (must parse as an `Ipv4Addr` and be publicly routable -- see
-//!   [`is_public_ipv4`]), rate-limits by IP (max 3 claims / 24h), creates
+//!   [`is_public_ipv4`]), limits the claims per 24h ([`crate::claim_access`]), creates
 //!   three `A` records (`<name>`, `matrix.<name>`, `call.<name>`) via the
 //!   configured [`DnsBackend`], and persists the claim (hashed secrets) via
 //!   [`crate::store::Store`]. Any failure partway through record creation
@@ -86,6 +86,9 @@
 //! `rate_limit_uses_connect_info_not_body_ip` for the test that confirms
 //! the body's `ip` field plays no part in rate-limiting.
 //!
+//! This holds while the call is open. With a claim secret, all claims share one daily budget
+//! instead: behind a proxy every caller has the proxy's address.
+//!
 //! ## Dependency choice: `rand` for credential generation
 //!
 //! `rand = "0.9"` is already a workspace dependency (used by `mm-ads` and
@@ -118,13 +121,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::warn;
 
+use crate::claim_access::{ClaimAccess, ClaimAllowed};
 use crate::cloudflare::{DnsBackend, RecordId};
 use crate::config::Config;
 use crate::names::{allowed_acme_fqdns, normalize_fqdn, validate_name};
 use crate::store::{verify_claim_token, verify_httpreq_pass, NewClaim, Store, StoreError};
 
-/// Max claims a single (rate-limiting) IP may make in [`RATE_WINDOW_SECS`].
-const RATE_LIMIT_MAX: u32 = 3;
 /// Rate-limiting window, in seconds (24h).
 const RATE_WINDOW_SECS: i64 = 24 * 60 * 60;
 
@@ -144,6 +146,8 @@ pub struct AppState {
     pub store: Arc<Store>,
     pub dns: Arc<dyn DnsBackend>,
     pub cfg: Config,
+    /// Who may claim a name, and how many per day.
+    pub claim_access: ClaimAccess,
     /// Degraded-startup flags surfaced by `GET /healthz`. See [`HealthState`].
     pub health: HealthState,
     /// Record IDs of TXT records created by `POST /acme/present`, so `POST
@@ -234,15 +238,17 @@ pub(crate) struct AcmeChallengeRequest {
 /// Errors this API can respond with, each mapped to the exact status code
 /// and `{"error": "..."}` body the brief specifies.
 #[derive(Debug)]
-pub(crate) enum ApiError {
+pub enum ApiError {
     InvalidName,
     InvalidIp,
     NameTaken,
     RateLimited,
     Forbidden,
+    /// `POST /v1/claim` is closed: no secret is configured.
+    ClaimsDisabled,
     NotFound,
     DnsBackend,
-    /// No recognized principal at all -- a missing/malformed
+    /// No recognized principal at all -- a missing or wrong claim secret, a missing/malformed
     /// `Authorization` header, or (for the ACME httpreq endpoints) an
     /// `httpreq_user` with no matching claim in the store. See
     /// [`authorize_acme_request`]'s doc comment for the full 401-vs-403
@@ -262,6 +268,7 @@ impl IntoResponse for ApiError {
             ApiError::NameTaken => (StatusCode::CONFLICT, "name_taken"),
             ApiError::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
             ApiError::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
+            ApiError::ClaimsDisabled => (StatusCode::FORBIDDEN, "claims_disabled"),
             ApiError::NotFound => (StatusCode::NOT_FOUND, "not_found"),
             ApiError::DnsBackend => (StatusCode::BAD_GATEWAY, "dns_backend"),
             ApiError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
@@ -273,8 +280,10 @@ impl IntoResponse for ApiError {
 
 // --- Handlers ----------------------------------------------------------
 
-/// `POST /v1/claim`.
+/// `POST /v1/claim`. [`ClaimAllowed`] comes first: a caller without the secret is refused
+/// before anything about the name or the address is looked at.
 pub(crate) async fn claim(
+    _allowed: ClaimAllowed,
     State(state): State<AppState>,
     ConnectInfo(source): ConnectInfo<SocketAddr>,
     Json(req): Json<ClaimRequest>,
@@ -299,15 +308,15 @@ pub(crate) async fn claim(
         return Err(ApiError::NameTaken);
     }
 
-    let rate_ip = source.ip().to_string();
+    let counted_under = state.claim_access.counted_under(source.ip());
 
     let now = now_unix();
     let recent = state
         .store
-        .count_recent_claims(&rate_ip, RATE_WINDOW_SECS, now)
+        .count_recent_claims(&counted_under, RATE_WINDOW_SECS, now)
         .await
         .map_err(|_| ApiError::Internal)?;
-    if recent >= RATE_LIMIT_MAX {
+    if recent >= state.claim_access.per_day {
         return Err(ApiError::RateLimited);
     }
 
@@ -356,7 +365,7 @@ pub(crate) async fn claim(
 
     // Best-effort: a failure to record the rate-limit event must not fail
     // an otherwise-successful claim.
-    let _ = state.store.record_claim_event(&rate_ip, now).await;
+    let _ = state.store.record_claim_event(&counted_under, now).await;
 
     Ok((
         StatusCode::CREATED,
@@ -616,6 +625,8 @@ mod tests {
             cf_token_file: None,
             public_endpoint: "https://dns.matrixmedia.app".to_string(),
             claim_secret_file: None,
+            open_claims: true,
+            claims_per_day: None,
             metrics_bind: "127.0.0.1:0".to_string(),
         }
     }
@@ -639,6 +650,7 @@ mod tests {
             store,
             dns,
             cfg: test_config(),
+            claim_access: ClaimAccess::open_for_tests(),
             health: HealthState {
                 store_ephemeral: false,
                 dns_unconfigured: false,
@@ -930,6 +942,58 @@ mod tests {
             .unwrap();
         assert_eq!(fourth.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(body_json(fourth).await, json!({"error": "rate_limited"}));
+    }
+
+    /// With a secret the budget belongs to the service: another address does not get a new one.
+    #[tokio::test]
+    async fn with_a_secret_the_daily_limit_is_for_the_whole_service() {
+        const SECRET: &str = "0123456789abcdef0123456789abcdef";
+        let (store, _dir) = test_store().await;
+        let mut state = build_state(Arc::new(store), Arc::new(MockDns::new()));
+        state.claim_access = ClaimAccess::with_secret_for_tests(SECRET, 4);
+        let app = app_from_state(state);
+
+        for i in 1..=5 {
+            let source: SocketAddr = format!("198.51.100.{i}:4242").parse().unwrap();
+            let mut req = claim_request_from(&format!("gwen{i}"), "203.0.113.40", source);
+            req.headers_mut()
+                .insert("x-mm-claim-secret", SECRET.parse().unwrap());
+            let status = app.clone().oneshot(req).await.unwrap().status();
+            let expected = if i <= 4 {
+                StatusCode::CREATED
+            } else {
+                StatusCode::TOO_MANY_REQUESTS
+            };
+            assert_eq!(status, expected, "claim #{i}");
+        }
+    }
+
+    /// A stranger must not find out which names are taken.
+    #[tokio::test]
+    async fn a_wrong_secret_never_learns_that_a_name_is_taken() {
+        const SECRET: &str = "0123456789abcdef0123456789abcdef";
+        let (store, _dir) = test_store().await;
+        store
+            .insert_claim(acme_test_claim("hugo", "u_hugo", "pass"))
+            .await
+            .unwrap();
+        let mut state = build_state(Arc::new(store), Arc::new(MockDns::new()));
+        state.claim_access = ClaimAccess::with_secret_for_tests(SECRET, 4);
+        let app = app_from_state(state);
+
+        for name in ["hugo", "free-name"] {
+            let mut req = claim_request(name, "203.0.113.40");
+            req.headers_mut()
+                .insert("x-mm-claim-secret", "wrong".parse().unwrap());
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{name}");
+            assert_eq!(body_json(resp).await, json!({"error": "unauthorized"}));
+        }
+        let mut req = claim_request("hugo", "203.0.113.40");
+        req.headers_mut()
+            .insert("x-mm-claim-secret", SECRET.parse().unwrap());
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
     }
 
     #[tokio::test]

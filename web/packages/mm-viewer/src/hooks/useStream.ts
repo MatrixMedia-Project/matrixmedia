@@ -7,6 +7,8 @@ interface UseStreamResult {
   loading: boolean;
   error: string | null;
   notFound: boolean;
+  /** Ask for the stream again now. */
+  refresh: () => void;
 }
 
 /** Refetch cadence while the stream is live, so an edited title shows quickly. */
@@ -116,5 +118,7 @@ export function useStream(
     };
   }, [stream?.active, notFound, pollStopped, streamId, fetchStream]);
 
-  return { stream, loading, error, notFound };
+  const refresh = useCallback(() => void fetchStream(), [fetchStream]);
+
+  return { stream, loading, error, notFound, refresh };
 }

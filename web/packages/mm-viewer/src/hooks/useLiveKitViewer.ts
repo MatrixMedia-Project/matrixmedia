@@ -1,7 +1,8 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
 import { Track, type Room } from 'livekit-client';
-import { StreamViewer } from '@matrixmedia/client/webrtc';
+import { StreamViewer, StreamReconnectError } from '@matrixmedia/client/webrtc';
 import type {
+  ReconnectStop,
   ViewerTrackEvent,
   SwitchTrackEvent,
   SwitchCaptionSegment,
@@ -22,11 +23,22 @@ export interface LiveKitViewerHandle {
   /** Live-caption segments off the mm-switch control channel (empty on LiveKit). */
   captionSegments: TranscriptionSegment[];
   error: string | null;
+  /** Why the stream is paused (`host`, `publisher_gone`), or null when it is not. */
+  paused: string | null;
+  /** Reconnecting, but every seat is taken; the viewer keeps asking. */
+  full: boolean;
+  /**
+   * Why a connection that had been up is gone for good: the viewer stopped
+   * reconnecting, the server said that the stream `ended`, or it was `closed`
+   * without a reason (another tab may have taken this member's place). Null
+   * while connected, reconnecting, or never connected.
+   */
+  stopped: ReconnectStop | 'ended' | 'closed' | null;
   /**
    * Connect with a join result. `rejoin` fetches a fresh join for the same
-   * stream: when mm-switch moves this viewer off its node while the stream
-   * is still live, the viewer uses it to join again by itself
-   * (`reconnecting` is true meanwhile).
+   * stream: when the connection is lost, or mm-switch moves this viewer off
+   * its node, while the stream is still live, the viewer comes back by
+   * itself (`reconnecting` is true meanwhile).
    */
   connect: (
     join: JoinStreamResponse,
@@ -58,6 +70,9 @@ export function useLiveKitViewer(): LiveKitViewerHandle {
   const [isScreenShare, setIsScreenShare] = useState(false);
   const [captionSegments, setCaptionSegments] = useState<TranscriptionSegment[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [paused, setPaused] = useState<string | null>(null);
+  const [full, setFull] = useState(false);
+  const [stopped, setStopped] = useState<LiveKitViewerHandle['stopped']>(null);
 
   const viewerRef = useRef<StreamViewer | null>(null);
   const audioElementRef = useRef<HTMLAudioElement | null>(null);
@@ -231,8 +246,9 @@ export function useLiveKitViewer(): LiveKitViewerHandle {
   const disconnect = useCallback(async () => {
     const v = viewerRef.current;
     if (v) {
-      await v.disconnect();
+      // First, so its `disconnected` is not taken for a lost connection.
       viewerRef.current = null;
+      await v.disconnect();
     }
     cleanupAudio();
     setConnected(false);
@@ -240,6 +256,9 @@ export function useLiveKitViewer(): LiveKitViewerHandle {
     setE2eeEnabled(false);
     setRoom(null);
     setError(null);
+    setPaused(null);
+    setFull(false);
+    setStopped(null);
   }, [cleanupAudio]);
 
   const connect = useCallback(
@@ -264,14 +283,30 @@ export function useLiveKitViewer(): LiveKitViewerHandle {
         viewer.on('track', onTrack);
         viewer.on('switchTrack', onSwitchTrack);
         viewer.on('switchCaptions', onSwitchCaptions);
+        let ended = false;
+        viewer.on('ended', () => {
+          ended = true;
+        });
         viewer.on('disconnected', () => {
+          if (viewerRef.current !== viewer) return;
           setConnected(false);
           setReconnecting(false);
+          setPaused(null);
+          setFull(false);
+          setStopped(ended ? 'ended' : 'closed');
         });
         viewer.on('reconnecting', () => setReconnecting(true));
-        viewer.on('reconnected', () => setReconnecting(false));
+        viewer.on('full', () => setFull(true));
+        viewer.on('reconnected', () => {
+          setReconnecting(false);
+          setFull(false);
+        });
+        viewer.on('paused', ({ reason }) => setPaused(reason || 'host'));
+        viewer.on('resumed', () => setPaused(null));
         viewer.on('error', (err) => {
-          setError(err.message);
+          // Follows `disconnected`, and says more than "closed".
+          if (err instanceof StreamReconnectError) setStopped(err.reason);
+          else setError(err.message);
           setE2eeEnabled(false);
         });
 
@@ -362,6 +397,9 @@ export function useLiveKitViewer(): LiveKitViewerHandle {
     isScreenShare,
     captionSegments,
     error,
+    paused,
+    full,
+    stopped,
     connect,
     disconnect,
     setVolume,

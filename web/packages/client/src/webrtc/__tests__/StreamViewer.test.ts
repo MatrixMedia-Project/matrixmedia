@@ -380,9 +380,12 @@ describe("StreamViewer follows an mm-switch move", () => {
   beforeEach(() => {
     connectMock.mockClear();
     disconnectMock.mockClear();
+    // No random part in the delays: these tests count them exactly.
+    vi.spyOn(Math, "random").mockReturnValue(0);
   });
 
   afterEach(() => {
+    vi.mocked(Math.random).mockRestore();
     vi.useRealTimers();
   });
 

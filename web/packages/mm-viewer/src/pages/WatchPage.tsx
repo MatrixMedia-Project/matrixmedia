@@ -1,12 +1,8 @@
 import { useParams, useSearchParams } from 'react-router-dom';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback } from 'react';
 import { useStream } from '../hooks/useStream';
-import { useLiveKitViewer } from '../hooks/useLiveKitViewer';
-import { mmClient } from '../api/mmClient';
-import {
-  clearPaywallToken,
-  getPaywallToken,
-} from '../api/paywallToken';
+import { useStreamConnection } from '../hooks/useStreamConnection';
+import { ConnectionNotice } from '../components/ConnectionNotice';
 import { PaywallSheet } from '../components/PaywallSheet';
 import { StreamHeader } from '../components/StreamHeader';
 import { AudioVisualizer } from '../components/AudioVisualizer';
@@ -28,100 +24,14 @@ export function WatchPage() {
   const { streamId } = useParams<{ streamId: string }>();
   const [searchParams] = useSearchParams();
   const grant = searchParams.get('grant');
-  const { stream, loading, error, notFound } = useStream(streamId, grant);
-  const lk = useLiveKitViewer();
+  const { stream, loading, error, notFound, refresh } = useStream(streamId, grant);
+  const connection = useStreamConnection(streamId, grant, stream, refresh);
+  const { lk, paywallSats, onPaid } = connection;
   const lkCaptionSegments = useTranscriptionSegments(lk.room);
   // Live captions: LiveKit room segments when on that transport, else the
   // mm-switch control-channel segments the hook collected.
   const captionSegments =
     lkCaptionSegments.length > 0 ? lkCaptionSegments : lk.captionSegments;
-  // Join/connect failures must be visible: swallowing them rendered the
-  // same silent idle screen as an empty room, hiding real breakage.
-  const [joinError, setJoinError] = useState<string | null>(null);
-
-  // Share-link Lightning paywall: a priced stream joins only with the
-  // access token a settled claim minted (kept in localStorage per link).
-  const priceSats = stream?.paywall_price_sats ?? null;
-  const [paywallToken, setPaywallToken] = useState<string | null>(() =>
-    grant && streamId ? getPaywallToken('stream', streamId, grant) : null,
-  );
-  const [paywallRejected, setPaywallRejected] = useState(false);
-  const needsPaywall =
-    !!grant &&
-    !!streamId &&
-    priceSats !== null &&
-    priceSats > 0 &&
-    (!paywallToken || paywallRejected);
-
-  // Connect to LiveKit when stream becomes active
-  useEffect(() => {
-    if (!stream?.active || !streamId || lk.connected || needsPaywall) return;
-
-    let cancelled = false;
-
-    // One join call for the first join and for every rejoin: when mm-switch
-    // moves this viewer off its node while the stream is still live, the
-    // viewer asks again and is placed on a node that has the stream.
-    const fetchJoin = () =>
-      grant
-        ? mmClient.publicJoinStream(streamId!, grant, paywallToken ?? undefined)
-        : mmClient.joinStream(streamId!);
-
-    async function joinStream() {
-      setJoinError(null);
-      try {
-        const joinResp = await fetchJoin();
-        if (!cancelled) {
-          // Anonymous joins ride the fleet viewer proxy, which admits the
-          // offer from the body's grant credential — no member JWT exists.
-          await lk.connect(
-            joinResp,
-            grant
-              ? {
-                  grantId: grant,
-                  ...(paywallToken ? { accessToken: paywallToken } : {}),
-                }
-              : undefined,
-            fetchJoin,
-          );
-        }
-      } catch (err) {
-        // A stored token the server no longer honors (link revoked and
-        // re-minted, price raised beyond a fresh claim) comes back as
-        // MM_PAYMENT_REQUIRED: drop it and show the paywall again.
-        const serverCode = (err as { serverCode?: string | null })?.serverCode;
-        if (grant && serverCode === 'MM_PAYMENT_REQUIRED' && !cancelled) {
-          clearPaywallToken('stream', streamId!, grant);
-          setPaywallToken(null);
-          setPaywallRejected(true);
-          return;
-        }
-        // joinStream may fail if auth is required (member path) or the
-        // media path is broken. The stream info still displays, but the
-        // failure is now visible instead of a silent idle screen.
-        if (!cancelled) {
-          setJoinError(
-            err instanceof Error ? err.message : 'Failed to join stream',
-          );
-        }
-      }
-    }
-
-    void joinStream();
-
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stream?.active, streamId, grant, paywallToken, needsPaywall]);
-
-  // Disconnect when stream ends
-  useEffect(() => {
-    if (stream && !stream.active && lk.connected) {
-      void lk.disconnect();
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stream?.active]);
 
   const handleVolumeChange = useCallback(
     (volume: number) => lk.setVolume(volume),
@@ -183,16 +93,13 @@ export function WatchPage() {
   return (
     <div className="mm-watch">
       <StreamHeader stream={stream} e2eeEnabled={lk.e2eeEnabled} />
-      {needsPaywall && grant && streamId && priceSats !== null ? (
+      {paywallSats !== null && grant && streamId ? (
         <PaywallSheet
           kind="stream"
           targetId={streamId}
           grantId={grant}
-          priceSats={priceSats}
-          onPaid={(token) => {
-            setPaywallRejected(false);
-            setPaywallToken(token);
-          }}
+          priceSats={paywallSats}
+          onPaid={onPaid}
         />
       ) : (
         <div className="mm-watch__media">
@@ -204,15 +111,7 @@ export function WatchPage() {
           <LiveCaptions segments={captionSegments} />
         </div>
       )}
-      {lk.reconnecting && (
-        <p className="mm-watch__reconnecting">Reconnecting...</p>
-      )}
-      {joinError && (
-        <p className="mm-watch__lk-error">Could not join stream: {joinError}</p>
-      )}
-      {lk.error && (
-        <p className="mm-watch__lk-error">Connection error: {lk.error}</p>
-      )}
+      <ConnectionNotice connection={connection} viaLink={!!grant} />
       <ViewerControls onVolumeChange={handleVolumeChange} onMuteToggle={handleMuteToggle} />
       {streamId && <ShareButton streamId={streamId} grantId={grant ?? undefined} />}
       {streamId && stream.active && (

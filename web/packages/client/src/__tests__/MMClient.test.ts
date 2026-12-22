@@ -389,6 +389,17 @@ describe("MMClient", () => {
     expect(init.headers.Authorization).toBeUndefined();
   });
 
+  it("publicJoinStream sends the token of the seat it replaces", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockImplementation(async () => jsonResponse({ sfu_url: "u", sfu_token: "t", participant_id: "p" }));
+    const c = new MMClient({ baseUrl: "https://x", getToken: () => "", fetch: fetchMock });
+    await c.publicJoinStream("s1", "g1", undefined, "old-token");
+    await c.publicJoinStream("s1", "g1");
+    const bodies = fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body as string));
+    expect(bodies).toEqual([{ grant_id: "g1", viewer_token: "old-token" }, { grant_id: "g1" }]);
+  });
+
   it("publicJoinStream sends access_token when a paywall token is given", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       jsonResponse({

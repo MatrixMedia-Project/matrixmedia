@@ -65,15 +65,38 @@ body {
   color: var(--mm-color-text-secondary);
 }
 
-.mm-watch__reconnecting {
+/* What the viewer should know about the connection, with "Try again". */
+.mm-connection {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: var(--mm-space-sm);
   color: var(--mm-color-text-secondary);
   font-size: 0.875rem;
+}
+
+.mm-connection--waiting {
   animation: mm-pulse-opacity 1.5s ease-in-out infinite;
 }
 
-.mm-watch__lk-error {
+.mm-connection--error {
   color: var(--mm-color-error);
-  font-size: 0.875rem;
+}
+
+.mm-connection__retry {
+  padding: var(--mm-space-xs) var(--mm-space-md);
+  border: 1px solid currentColor;
+  border-radius: var(--mm-radius);
+  background: transparent;
+  color: var(--mm-color-text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.mm-connection__retry:focus-visible {
+  outline: 2px solid var(--mm-color-primary);
+  outline-offset: 2px;
 }
 
 /* --- Live captions + VOD subtitles ------------------------------ */

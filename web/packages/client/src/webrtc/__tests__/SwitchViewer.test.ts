@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { JoinStreamResponse, TurnCredentials } from "../../types";
 import {
   SwitchViewer,
@@ -333,6 +333,73 @@ describe("SwitchViewer", () => {
     await first;
   });
 
+  // A browser reports "complete" only when every network interface has had
+  // its answer; one that cannot reach a STUN server (a VPN, say) holds that
+  // up for 40 seconds, long after the usable candidates are there.
+  describe("when ICE gathering does not complete", () => {
+    beforeEach(() => void vi.useFakeTimers());
+    afterEach(() => void vi.useRealTimers());
+
+    async function gathering(turn: TurnCredentials | null) {
+      const fake = makePc();
+      const pc = fake.pc as unknown as {
+        iceGatheringState: string;
+        localDescription: { type: string; sdp: string } | null;
+      };
+      pc.iceGatheringState = "gathering";
+      const fetchFn = answerFetch();
+      const sw = new SwitchViewer({
+        peerConnectionFactory: () => fake.pc,
+        fetchFn,
+        turnCredentials: async () => turn,
+      });
+      const connected = sw.connect(JOIN_SWITCH);
+      await vi.advanceTimersByTimeAsync(0);
+      return { sw, pc, fetchFn, connected };
+    }
+
+    it("sends the offer with the candidates it has after 3 seconds", async () => {
+      const { fetchFn, connected } = await gathering(null);
+      await vi.advanceTimersByTimeAsync(2_900);
+      expect(fetchFn).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+      await connected;
+    });
+
+    it("waits longer for the relay candidate when there is a TURN server", async () => {
+      const { pc, fetchFn, connected } = await gathering(TURN);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(fetchFn).not.toHaveBeenCalled();
+      pc.localDescription = {
+        type: "offer",
+        sdp: "a=candidate:1 1 udp 1 192.0.2.1 5000 typ relay",
+      };
+      await vi.advanceTimersByTimeAsync(300);
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+      await connected;
+    });
+
+    it("sends nothing when the viewer is let go meanwhile", async () => {
+      const { sw, fetchFn, connected } = await gathering(null);
+      const onError = vi.fn();
+      sw.on("error", onError);
+      const outcome = expect(connected).rejects.toThrow(/disconnected while/);
+      await sw.disconnect();
+      await vi.advanceTimersByTimeAsync(10_000);
+      await outcome;
+      expect(fetchFn).not.toHaveBeenCalled();
+      expect(onError).not.toHaveBeenCalled();
+    });
+
+    it("but not for ever", async () => {
+      const { fetchFn, connected } = await gathering(TURN);
+      await vi.advanceTimersByTimeAsync(8_300);
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+      await connected;
+    });
+  });
+
   it("emits captions and ended off the control channel", async () => {
     const fake = makePc();
     const sw = new SwitchViewer({
@@ -359,20 +426,41 @@ describe("SwitchViewer", () => {
     expect(onEnded).toHaveBeenCalledTimes(1);
   });
 
-  it("a control channel that opened then closed means ended; never-opened does not", async () => {
+  it("a control channel that closes without a message is a loss, not the end", async () => {
     const fake = makePc();
     const sw = new SwitchViewer({
       peerConnectionFactory: () => fake.pc,
       fetchFn: answerFetch(),
     });
-    const onEnded = vi.fn();
-    sw.on("ended", onEnded);
+    const events: unknown[] = [];
+    sw.on("ended", () => events.push("ended"));
+    sw.on("lost", (e) => events.push(e.reason));
+    sw.on("disconnected", () => events.push("disconnected"));
     await sw.connect(JOIN_SWITCH);
+    // Never opened: a server without the channel. It means nothing.
     fake.channel.onclose?.(new Event("close"));
-    expect(onEnded).not.toHaveBeenCalled();
+    expect(events).toEqual([]);
     fake.channel.onopen?.(new Event("open"));
     fake.channel.onclose?.(new Event("close"));
-    expect(onEnded).toHaveBeenCalledTimes(1);
+    expect(events).toEqual(["hung-up", "disconnected"]);
+  });
+
+  it("the close that follows an ended message is not a loss", async () => {
+    const fake = makePc();
+    const sw = new SwitchViewer({
+      peerConnectionFactory: () => fake.pc,
+      fetchFn: answerFetch(),
+    });
+    const events: string[] = [];
+    sw.on("ended", () => events.push("ended"));
+    sw.on("lost", () => events.push("lost"));
+    await sw.connect(JOIN_SWITCH);
+    fake.channel.onopen?.(new Event("open"));
+    fake.channel.onmessage?.({
+      data: JSON.stringify({ type: "ended", source: "stream-1" }),
+    } as MessageEvent);
+    fake.channel.onclose?.(new Event("close"));
+    expect(events).toEqual(["ended"]);
   });
 
   it("emits moved, not ended, for a move message and for the hangup that follows it", async () => {

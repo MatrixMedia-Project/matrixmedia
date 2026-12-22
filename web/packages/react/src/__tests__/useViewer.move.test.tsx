@@ -53,6 +53,8 @@ interface NodeConnection {
   move(): void;
   /** The node says "ended", then hangs up. */
   end(): void;
+  /** The browser gives the connection up. */
+  fail(): void;
 }
 
 /**
@@ -83,6 +85,10 @@ function fakeNodes() {
       end() {
         say({ type: "ended", source: "stream-s1" });
         hangUp();
+      },
+      fail() {
+        pc.connectionState = "failed";
+        pc.onconnectionstatechange?.({});
       },
     };
     const serve = (kind: "audio" | "video") => {
@@ -173,11 +179,14 @@ function watch(rejoin?: () => Promise<JoinStreamResponse>) {
 describe("useViewer and an mm-switch move", () => {
   beforeEach(() => {
     vi.stubGlobal("MediaStream", FakeStream);
+    // No random part in the delays between tries.
+    vi.spyOn(Math, "random").mockReturnValue(0);
   });
 
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
+    vi.mocked(Math.random).mockRestore();
   });
 
   it("rejoins once with a fresh join and hands over a stream of the new node's tracks only", async () => {
@@ -204,6 +213,22 @@ describe("useViewer and an mm-switch move", () => {
     expect(states().slice(-3)).toEqual(["connected", "reconnecting", "connected"]);
     expect(latest().error).toBeNull();
     expect(net.connections[0].closed).toBe(true);
+  });
+
+  it("comes back after a lost connection with a stream of the new tracks only", async () => {
+    const rejoin = vi.fn().mockResolvedValue(JOIN_B);
+    const { net, latest, trackIds, states } = watch(rejoin);
+    await waitFor(() => expect(trackIds()).toEqual(["a0", "v0"]));
+
+    await act(async () => {
+      net.connections[0].fail();
+    });
+    await waitFor(() => expect(trackIds()).toEqual(["a1", "v1"]));
+
+    // The join in hand is offered again: the viewer keeps its seat.
+    expect(rejoin).not.toHaveBeenCalled();
+    expect(states().slice(-3)).toEqual(["connected", "reconnecting", "connected"]);
+    expect(latest().error).toBeNull();
   });
 
   it("does not rejoin when the broadcast really ends", async () => {

@@ -15,11 +15,24 @@ import {
   SwitchViewer,
   canConnectViaSwitch,
   type SwitchCaptionSegment,
+  type SwitchLostEvent,
   type SwitchMoveEvent,
+  type SwitchPausedEvent,
   type SwitchTrackEvent,
   type SwitchViewerGrant,
   type SwitchViewerOptions,
 } from "./SwitchViewer";
+import {
+  FIRST_TRY_SPREAD_MS,
+  FULL_LIMIT_MS,
+  FULL_RETRY_MS,
+  MAX_SERVER_WAIT_MS,
+  RECONNECT_DELAYS_MS,
+  StreamReconnectError,
+  httpStatusOf,
+  refusalOf,
+  withJitter,
+} from "./reconnect";
 
 /**
  * Following an mm-switch "move": how long to wait before each rejoin try.
@@ -31,17 +44,28 @@ export const MOVE_REJOIN_DELAYS_MS: ReadonlyArray<number> = Object.freeze([
 ]);
 
 /**
+ * One reconnect try: how long the offer may take (TURN credentials and ICE
+ * candidates included, 13 s at worst), and then the first media.
+ */
+const OFFER_TIMEOUT_MS = 20_000;
+const MEDIA_TIMEOUT_MS = 10_000;
+const MEDIA_POLL_MS = 250;
+
+type RecoveryCause = "moved" | "lost";
+
+/**
  * A rejoined connection that has lasted this long is stable: the next move
- * starts with the full set of tries again.
+ * or loss starts with the full set of tries again.
  */
 export const MOVE_REJOIN_STABLE_MS = 30_000;
 
 /** Options for a {@link StreamViewer}. */
 export interface StreamViewerOptions {
   /**
-   * Let LiveKit transparently reconnect on transient network failures.
-   * Defaults to true. When true the viewer surfaces `reconnecting` /
-   * `reconnected` events; LiveKit performs the actual reconnect.
+   * Reconnect after a network failure. Defaults to true. When true the
+   * viewer surfaces `reconnecting` / `reconnected` events. On LiveKit,
+   * LiveKit performs the reconnect; on mm-switch the viewer does, which
+   * needs `rejoin` too. A move is followed either way.
    */
   autoReconnect?: boolean;
   /**
@@ -77,13 +101,25 @@ export interface StreamViewerOptions {
   switchIceServers?: ReadonlyArray<RTCIceServer>;
   /**
    * Fetch a fresh join for the same stream (e.g.
-   * `() => client.joinStream(streamId)`). mm-switch moves viewers off a node
-   * while the stream is still live (a relay is drained, or relay delivery
-   * stops); with this callback the viewer then joins again by itself and
-   * lands on the node the fresh join names — `moved`, `reconnecting`, then
-   * `reconnected`. Tries are bounded ({@link MOVE_REJOIN_DELAYS_MS}); when
-   * they run out the viewer emits `disconnected` and `error`. Without the
-   * callback a move ends in `moved` then `disconnected`, and rejoining is
+   * `() => client.joinStream(streamId)`). With this callback the viewer
+   * comes back by itself in two cases, with `reconnecting`, then
+   * `reconnected`:
+   *
+   * - `moved`: mm-switch moves viewers off a node while the stream is still
+   *   live (a relay is drained, or relay delivery stops). The viewer joins
+   *   again and lands on the node the fresh join names.
+   * - `lost`: the network dropped, or mm-switch was restarted. The viewer
+   *   first offers the join it has again, which keeps its seat, and calls
+   *   this only when that join's token has ended.
+   *
+   * Tries are bounded ({@link MOVE_REJOIN_DELAYS_MS},
+   * {@link RECONNECT_DELAYS_MS}) and stop at once when the server refuses (a
+   * full stream is asked again for two minutes, see `full`);
+   * then the viewer emits `disconnected` and `error` with a
+   * {@link StreamReconnectError}. Reject with the SDK's `MMError` (or any
+   * error with `status` and `serverCode`), so that a refusal is recognised.
+   *
+   * Without the callback both cases end in `disconnected`, and rejoining is
    * up to the caller. Never called when the stream has ended.
    */
   rejoin?: () => Promise<JoinStreamResponse>;
@@ -112,6 +148,24 @@ export interface StreamViewerEvents {
    * `disconnected`.
    */
   moved: SwitchMoveEvent;
+  /**
+   * The mm-switch connection is gone for good; the stream may be live.
+   * Followed by `reconnecting` (unless that was announced already) when a
+   * `rejoin` callback was given, else by `disconnected`.
+   */
+  lost: void;
+  /** The host paused the stream. The viewer stays connected without media. */
+  paused: SwitchPausedEvent;
+  /** The stream goes on after `paused`. */
+  resumed: void;
+  /**
+   * Reconnecting, but every seat is taken. The viewer asks again every 30
+   * seconds for two minutes. Then come `reconnected`, or `disconnected` and
+   * `error`.
+   */
+  full: void;
+  /** The server says that the stream is over. Followed by `disconnected`. */
+  ended: void;
   disconnected: void;
   reconnecting: void;
   reconnected: void;
@@ -154,16 +208,21 @@ export class StreamViewer {
   private _mediaStream: MediaStream | null = null;
   private _switchViewer: SwitchViewer | null = null;
   /**
-   * Bumped by every connect()/disconnect() call from outside, so a move
-   * rejoin that is still in flight sees it has been superseded and stops.
+   * Bumped by every connect()/disconnect() call from outside, so a
+   * recovery that is still in flight sees it has been superseded and stops.
    */
   private generation = 0;
-  /** True from a move until its rejoin succeeded, gave up or was cancelled. */
-  private followingMove = false;
-  /** Rejoin tries spent since the last stable connection or connect(). */
-  private moveTries = 0;
-  /** When the last move rejoin connected (ms since epoch; 0 = never). */
+  /** True from a move or loss until the recovery succeeded, gave up or was cancelled. */
+  private recovering = false;
+  /** Tries spent since the last stable connection or connect(). */
+  private tries: Record<RecoveryCause, number> = { moved: 0, lost: 0 };
+  /** When the last recovery connected (ms since epoch; 0 = never). */
   private lastRejoinAt = 0;
+  /** The join of the current mm-switch connection. */
+  private join: JoinStreamResponse | null = null;
+  /** `reconnecting` was emitted and has no `reconnected` or end yet. */
+  private reconnectAnnounced = false;
+  private _paused = false;
 
   constructor(opts: StreamViewerOptions = {}) {
     this.autoReconnect = opts.autoReconnect ?? true;
@@ -202,6 +261,11 @@ export class StreamViewer {
     return this._switchViewer?.mediaStream ?? this._mediaStream;
   }
 
+  /** True while the host has paused the stream (mm-switch only). */
+  get paused(): boolean {
+    return this._paused;
+  }
+
   on<K extends ViewerEventName>(
     event: K,
     cb: Listener<StreamViewerEvents[K]>,
@@ -231,11 +295,13 @@ export class StreamViewer {
    * was anonymous so the fleet viewer proxy can admit the offer.
    */
   async connect(join: JoinStreamResponse, grant?: SwitchViewerGrant): Promise<void> {
-    // A connect from outside supersedes a move rejoin still in flight, and
-    // is a new start: it gets the full set of rejoin tries.
+    // A connect from outside supersedes a recovery still in flight, and is
+    // a new start: it gets the full set of tries.
     const generation = ++this.generation;
-    this.followingMove = false;
-    this.moveTries = 0;
+    this.recovering = false;
+    this.reconnectAnnounced = false;
+    this._paused = false;
+    this.tries = { moved: 0, lost: 0 };
     if (!join.e2ee?.enabled && canConnectViaSwitch(join)) {
       try {
         await this.connectViaSwitch(join, grant);
@@ -269,16 +335,19 @@ export class StreamViewer {
   /**
    * Open the mm-switch connection. Nothing may be connected when this is
    * called. The new SwitchViewer is registered before the first await, so
-   * a disconnect() at any later point finds it and tears it down. A move
-   * is followed only once media has arrived: before that it just fails
-   * this attach, so a follow never starts inside another one.
-   * `quietUntilAttached` (a move rejoin try) keeps a failed try's `error`
-   * to the caller: only the final outcome of a rejoin is announced.
+   * a disconnect() at any later point finds it and tears it down. A move or
+   * a loss is recovered from only once media has arrived: before that it
+   * just fails this attach, so a recovery never starts inside another one.
+   *
+   * `isTry` (one try of a recovery) keeps everything about a failed try to
+   * the caller, because only the outcome of a recovery is announced. It also
+   * waits for real media: a restarted mm-switch answers an offer for a
+   * stream it does not have yet, and names tracks that never carry anything.
    */
   private async attachSwitch(
     join: JoinStreamResponse,
     grant?: SwitchViewerGrant,
-    quietUntilAttached = false,
+    isTry = false,
   ): Promise<void> {
     const sw = new SwitchViewer({
       peerConnectionFactory: this.switchPcFactory,
@@ -288,42 +357,78 @@ export class StreamViewer {
     });
     this._switchViewer = sw;
     let attached = false;
-    sw.on("connected", () => this.emitter.emit("connected", undefined));
-    sw.on("track", (t) => this.emitter.emit("switchTrack", t));
+    let pauseReason = "";
+    const heldTracks: SwitchTrackEvent[] = [];
+    sw.on("connected", () => {
+      if (!isTry) this.emitter.emit("connected", undefined);
+    });
+    sw.on("track", (t) => {
+      if (isTry && !attached) heldTracks.push(t);
+      else this.emitter.emit("switchTrack", t);
+    });
     sw.on("captions", (segs) => this.emitter.emit("switchCaptions", segs));
-    sw.on("ended", () => void this.disconnect());
+    sw.on("paused", ({ reason }) => {
+      pauseReason = reason;
+      if (attached || !isTry) this.setPaused(true, reason);
+    });
+    sw.on("resumed", () => {
+      if (attached || !isTry) this.setPaused(false);
+    });
+    sw.on("ended", () => {
+      if (this._switchViewer === sw) this.emitter.emit("ended", undefined);
+      void this.disconnect();
+    });
     sw.on("moved", (move) => {
-      if (attached) void this.followMove(sw, move, grant);
+      if (attached) void this.onMoved(sw, move, grant);
+    });
+    sw.on("interrupted", () => {
+      if (!attached || this._switchViewer !== sw) return;
+      this.announceReconnecting();
+    });
+    sw.on("restored", () => {
+      if (!attached || this._switchViewer !== sw) return;
+      this.announceReconnected();
+    });
+    sw.on("lost", ({ reason }) => {
+      if (attached) void this.onLost(sw, reason, grant);
     });
     sw.on("disconnected", () => {
-      if (this._switchViewer !== sw) return;
+      // Before it is attached, a loss just fails this attach (see `catch`).
+      if (!attached || this._switchViewer !== sw) return;
       this._switchViewer = null;
       this.emitter.emit("disconnected", undefined);
     });
     sw.on("error", (e) => {
-      if (attached || !quietUntilAttached) this.emitter.emit("error", e);
+      // Once attached, onLost() has the last word on a failed connection.
+      if (!attached && !isTry) this.emitter.emit("error", e);
     });
     try {
-      await sw.connect(join, grant);
+      if (isTry) {
+        await withTimeout(sw.connect(join, grant), OFFER_TIMEOUT_MS, "mm-switch did not answer");
+      } else {
+        await sw.connect(join, grant);
+      }
       await waitForSwitchTrack(sw, 15_000);
-      attached = true;
+      if (isTry) await waitForSwitchMedia(sw, MEDIA_TIMEOUT_MS);
     } catch (err) {
       if (this._switchViewer === sw) this._switchViewer = null;
       await sw.disconnect().catch(() => {});
       throw err instanceof Error ? err : new Error("Failed to connect via mm-switch");
+    }
+    attached = true;
+    this.join = join;
+    if (isTry) {
+      for (const t of heldTracks) this.emitter.emit("switchTrack", t);
+      this.setPaused(sw.paused, pauseReason);
     }
   }
 
   /**
    * mm-switch said "move": this node is hanging up, the stream is live.
    * With a `rejoin` callback, fetch a fresh join and attach to the node it
-   * names — at once, then with a short backoff, a bounded number of times.
-   * A rejoin stays on mm-switch, where the move came from: connect()'s
-   * LiveKit fallback would "succeed" against the empty room of a
-   * switch-native server and hide a failed try from the retry. So a fresh
-   * join without switch credentials is a failed try too.
+   * names; without one, rejoining is up to the caller.
    */
-  private async followMove(
+  private async onMoved(
     sw: SwitchViewer,
     move: SwitchMoveEvent,
     grant?: SwitchViewerGrant,
@@ -333,63 +438,209 @@ export class StreamViewer {
     this.emitter.emit("moved", move);
     // A `moved` listener may have disconnected or connected anew.
     if (this.generation !== generation) return;
-    const rejoin = this.rejoin;
-    if (!rejoin) {
+    if (!this.rejoin) {
       await this.disconnect();
       return;
     }
+    await this.recover(sw, "moved", this.rejoin, grant);
+  }
 
-    // Let go of the old node without announcing a disconnect: to the
+  /** The connection is gone and has closed itself; the stream may be live. */
+  private async onLost(
+    sw: SwitchViewer,
+    reason: SwitchLostEvent["reason"],
+    grant?: SwitchViewerGrant,
+  ): Promise<void> {
+    if (this._switchViewer !== sw) return;
+    if (!sw.wasConnected) {
+      // The network never let this viewer through: trying the same again
+      // would not help.
+      this._switchViewer = null;
+      this.emitter.emit("disconnected", undefined);
+      this.emitter.emit("error", new Error("mm-switch connection failed"));
+      return;
+    }
+    // Two tabs of one member share a viewer id, and the newer one takes the
+    // place. Reconnecting here would make the tabs push each other out for
+    // ever. A share link gives every tab its own id.
+    if (reason === "hung-up" && !grant) {
+      await this.disconnect();
+      return;
+    }
+    const generation = this.generation;
+    this.emitter.emit("lost", undefined);
+    if (this.generation !== generation) return;
+    if (!this.rejoin || !this.autoReconnect) {
+      await this.disconnect();
+      return;
+    }
+    await this.recover(sw, "lost", this.rejoin, grant);
+  }
+
+  /**
+   * Connect again after a move or a loss: with growing, slightly random
+   * delays, a bounded number of times, and never after a refusal.
+   *
+   * After a loss the join in hand is offered again first. That keeps the
+   * viewer's seat (each new join through a share link takes another one, and
+   * a single-use link allows only one). Its token lives five minutes; when
+   * the offer is answered 401, one fresh join follows at once. After a move
+   * every try takes a fresh join, because that names the new node.
+   *
+   * A recovery stays on mm-switch: connect()'s LiveKit fallback would
+   * "succeed" against the empty room of a switch-native server and hide a
+   * failed try. So a fresh join without switch credentials is a failed try.
+   */
+  private async recover(
+    sw: SwitchViewer,
+    cause: RecoveryCause,
+    rejoin: () => Promise<JoinStreamResponse>,
+    grant?: SwitchViewerGrant,
+  ): Promise<void> {
+    const generation = this.generation;
+    // Let go of the old connection without announcing a disconnect: to the
     // consumer this is a reconnect. (Nulling the field first silences the
     // identity-guarded `disconnected` relay.)
     this._switchViewer = null;
-    this.followingMove = true;
+    this.recovering = true;
     await sw.disconnect();
     if (this.generation !== generation) return;
-    this.emitter.emit("reconnecting", undefined);
+    this.announceReconnecting();
 
     if (Date.now() - this.lastRejoinAt > MOVE_REJOIN_STABLE_MS) {
-      this.moveTries = 0;
+      this.tries = { moved: 0, lost: 0 };
     }
-    let lastError: Error | null = null;
-    while (this.moveTries < MOVE_REJOIN_DELAYS_MS.length) {
-      const delay = MOVE_REJOIN_DELAYS_MS[this.moveTries++];
-      if (delay > 0) {
-        await new Promise<void>((resolve) => setTimeout(resolve, delay));
+    const delays = cause === "moved" ? MOVE_REJOIN_DELAYS_MS : RECONNECT_DELAYS_MS;
+    const freshJoin = async (): Promise<JoinStreamResponse> => {
+      const join = await rejoin();
+      if (join.e2ee?.enabled || !canConnectViaSwitch(join)) {
+        throw new Error("the fresh join has no mm-switch viewer credentials");
       }
-      // Checked before every join, the immediate first one too: a
-      // `reconnecting` listener may have disconnected, and a join takes a
-      // viewer seat on the server.
+      return join;
+    };
+
+    // The join to offer; null = fetch a fresh one.
+    let join = cause === "lost" ? this.join : null;
+    let isFresh = false;
+    let lastError: unknown = null;
+    const startedAt = Date.now();
+    let toldFull = false;
+    while (this.tries[cause] < delays.length) {
+      const spread = cause === "lost" && this.tries.lost === 0 ? FIRST_TRY_SPREAD_MS : undefined;
+      const delay = Math.max(
+        delays[this.tries[cause]++],
+        Math.min(retryAfterOf(lastError), MAX_SERVER_WAIT_MS),
+        refusalOf(lastError) === "full" ? FULL_RETRY_MS : 0,
+      );
+      await this.waitForTry(withJitter(delay, spread));
+      // Checked before every join, the first one too: a `reconnecting`
+      // listener may have disconnected, and a join may take a viewer seat.
       if (this.generation !== generation) return;
       try {
-        const join = await rejoin();
-        if (this.generation !== generation) return;
-        if (join.e2ee?.enabled || !canConnectViaSwitch(join)) {
-          throw new Error("the fresh join has no mm-switch viewer credentials");
+        if (!join) {
+          join = await freshJoin();
+          isFresh = true;
+          if (this.generation !== generation) return;
         }
-        await this.attachSwitch(join, grant, true);
+        try {
+          await this.attachSwitch(join, grant, true);
+        } catch (err) {
+          if (this.generation !== generation) return;
+          if (isFresh || httpStatusOf(err) !== 401) throw err;
+          // The token of the join in hand has ended.
+          join = null;
+          join = await freshJoin();
+          isFresh = true;
+          if (this.generation !== generation) return;
+          await this.attachSwitch(join, grant, true);
+        }
       } catch (err) {
         if (this.generation !== generation) return;
-        lastError = err instanceof Error ? err : new Error(String(err));
+        lastError = err;
+        const refusal = refusalOf(err);
+        const askAgain =
+          refusal === "full" && Date.now() - startedAt + FULL_RETRY_MS <= FULL_LIMIT_MS;
+        if (refusal === "ended") {
+          this.emitter.emit("ended", undefined);
+          if (this.generation === generation) this.giveUp(null);
+          return;
+        }
+        if (refusal && !askAgain) {
+          this.giveUp(
+            new StreamReconnectError(refusal, `Not allowed to reconnect: ${messageOf(err)}`, err),
+          );
+          return;
+        }
+        if (askAgain && !toldFull) {
+          toldFull = true;
+          this.emitter.emit("full", undefined);
+          if (this.generation !== generation) return;
+        }
+        if (cause === "moved" || err instanceof MovedDuringAttachError) join = null;
         continue;
       }
       if (this.generation !== generation) return;
-      this.followingMove = false;
+      this.recovering = false;
       this.lastRejoinAt = Date.now();
-      this.emitter.emit("reconnected", undefined);
+      this.announceReconnected();
       return;
     }
 
-    this.followingMove = false;
+    let message: string;
+    if (cause === "moved") {
+      message = lastError
+        ? `Could not rejoin after mm-switch moved this viewer: ${messageOf(lastError)}`
+        : "mm-switch moved this viewer too many times in a row";
+    } else {
+      message = lastError
+        ? `Could not reconnect: ${messageOf(lastError)}`
+        : "The connection was lost too many times in a row";
+    }
+    const reason = refusalOf(lastError) === "full" ? "full" : "gave-up";
+    this.giveUp(new StreamReconnectError(reason, message, lastError));
+  }
+
+  /** End a recovery without a connection. No error when the stream has ended. */
+  private giveUp(error: StreamReconnectError | null): void {
+    this.recovering = false;
+    this.reconnectAnnounced = false;
+    this._paused = false;
     this.emitter.emit("disconnected", undefined);
-    this.emitter.emit(
-      "error",
-      new Error(
-        lastError
-          ? `Could not rejoin after mm-switch moved this viewer: ${lastError.message}`
-          : "mm-switch moved this viewer too many times in a row",
-      ),
-    );
+    if (error) this.emitter.emit("error", error);
+  }
+
+  /** Wait before a try; over at once when the browser is online again. */
+  private waitForTry(ms: number): Promise<void> {
+    if (ms <= 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        globalThis.removeEventListener?.("online", done);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      globalThis.addEventListener?.("online", done);
+    });
+  }
+
+  /** `reconnecting`, once per outage. */
+  private announceReconnecting(): void {
+    if (this.reconnectAnnounced) return;
+    this.reconnectAnnounced = true;
+    this.emitter.emit("reconnecting", undefined);
+  }
+
+  private announceReconnected(): void {
+    if (!this.reconnectAnnounced) return;
+    this.reconnectAnnounced = false;
+    this.emitter.emit("reconnected", undefined);
+  }
+
+  private setPaused(paused: boolean, reason = ""): void {
+    if (this._paused === paused) return;
+    this._paused = paused;
+    if (paused) this.emitter.emit("paused", { reason });
+    else this.emitter.emit("resumed", undefined);
   }
 
   private async connectLiveKit(join: JoinStreamResponse): Promise<void> {
@@ -437,22 +688,24 @@ export class StreamViewer {
 
   /** Disconnect and release the Room/Switch connection. Safe when not connected. */
   async disconnect(): Promise<void> {
-    // Stop a move rejoin that is still in flight. If it had nothing
-    // connected yet, release() has nothing to announce — but the consumer
-    // was told `reconnecting`, so close that with one `disconnected`.
+    // Stop a recovery that is still in flight. If it had nothing connected
+    // yet, release() has nothing to announce — but the consumer was told
+    // `reconnecting`, so close that with one `disconnected`.
     this.generation++;
-    const wasFollowingMove = this.followingMove;
-    this.followingMove = false;
+    const wasRecovering = this.recovering;
+    this.recovering = false;
+    this.reconnectAnnounced = false;
+    this._paused = false;
     const announced = await this.release();
-    if (wasFollowingMove && !announced) {
+    if (wasRecovering && !announced) {
       this.emitter.emit("disconnected", undefined);
     }
   }
 
   /**
    * Tear down whatever is connected; resolves true when it emitted
-   * `disconnected`. Unlike disconnect() it leaves a move rejoin alone, so
-   * the rejoin's own connect steps can use it.
+   * `disconnected`. Unlike disconnect() it leaves a recovery alone, so
+   * the recovery's own connect steps can use it.
    */
   private async release(): Promise<boolean> {
     let announced = false;
@@ -585,22 +838,72 @@ function waitForSwitchTrack(sw: SwitchViewer, ms: number): Promise<void> {
       cleanup();
       resolve();
     };
-    const onEnded = () => {
+    const stopWatching = onAttachFailure(sw, (err) => {
       cleanup();
-      reject(new Error("stream ended before media arrived"));
-    };
-    const onMoved = () => {
-      cleanup();
-      reject(new Error("mm-switch moved the viewer before media arrived"));
-    };
+      reject(err);
+    });
     function cleanup() {
       clearTimeout(timer);
       sw.off("track", onTrack);
-      sw.off("ended", onEnded);
-      sw.off("moved", onMoved);
+      stopWatching();
     }
     sw.on("track", onTrack);
-    sw.on("ended", onEnded);
-    sw.on("moved", onMoved);
   });
+}
+
+/**
+ * Resolve when media really arrives, or when the programme is paused and
+ * none is due; reject after [ms]. A browser that cannot tell passes.
+ */
+async function waitForSwitchMedia(sw: SwitchViewer, ms: number): Promise<void> {
+  let failure: Error | null = null;
+  const stopWatching = onAttachFailure(sw, (err) => (failure = err));
+  try {
+    for (let waited = 0; ; waited += MEDIA_POLL_MS) {
+      const arrived = await sw.hasMedia();
+      if (failure) throw failure;
+      if (sw.paused || arrived !== false) return;
+      if (waited >= ms) throw new Error("mm-switch sent no media");
+      await new Promise((resolve) => setTimeout(resolve, MEDIA_POLL_MS));
+    }
+  } finally {
+    stopWatching();
+  }
+}
+
+/** mm-switch sent this viewer to another node before media arrived. */
+class MovedDuringAttachError extends Error {}
+
+/** Report whatever ends an attach before it is complete; returns the undo. */
+function onAttachFailure(sw: SwitchViewer, fail: (err: Error) => void): () => void {
+  const onEnded = () => fail(new Error("stream ended before media arrived"));
+  const onMoved = () =>
+    fail(new MovedDuringAttachError("mm-switch moved the viewer before media arrived"));
+  const onLost = () => fail(new Error("connection lost before media arrived"));
+  sw.on("ended", onEnded);
+  sw.on("moved", onMoved);
+  sw.on("lost", onLost);
+  return () => {
+    sw.off("ended", onEnded);
+    sw.off("moved", onMoved);
+    sw.off("lost", onLost);
+  };
+}
+
+function withTimeout<T>(work: Promise<T>, ms: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), ms);
+  });
+  return Promise.race([work, timeout]).finally(() => clearTimeout(timer));
+}
+
+function messageOf(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** The wait a "try again later" answer asked for, in ms; 0 when none. */
+function retryAfterOf(err: unknown): number {
+  const ms = (err as { retryAfterMs?: unknown } | null)?.retryAfterMs;
+  return typeof ms === "number" && ms > 0 ? ms : 0;
 }

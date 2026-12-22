@@ -114,7 +114,7 @@ describe.each([
       </MemoryRouter>,
     );
     await tick(0);
-    expect(publicJoinStream).toHaveBeenCalledWith('s1', 'grant-1', undefined);
+    expect(publicJoinStream).toHaveBeenCalledWith('s1', 'grant-1', undefined, undefined);
     // The fake hook's state lives outside React: render again to show it.
     rerender(
       <MemoryRouter initialEntries={[`${base}/s1?grant=grant-1`]}>

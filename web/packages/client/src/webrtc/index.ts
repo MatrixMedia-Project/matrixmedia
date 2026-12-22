@@ -13,12 +13,15 @@ export {
   SWITCH_ICE_SERVERS,
   SWITCH_STUN_SERVERS,
   SWITCH_TURN_TIMEOUT_MS,
+  SWITCH_DISCONNECT_GRACE_MS,
 } from "./SwitchViewer";
 export type {
   SwitchViewerEvents,
   SwitchTrackEvent,
   SwitchCaptionSegment,
   SwitchMoveEvent,
+  SwitchLostEvent,
+  SwitchPausedEvent,
   SwitchViewerOptions,
   SwitchViewerGrant,
 } from "./SwitchViewer";
@@ -27,6 +30,13 @@ export type {
   StreamViewerEvents,
   ViewerTrackEvent,
 } from "./StreamViewer";
+
+export {
+  RECONNECT_DELAYS_MS,
+  StreamReconnectError,
+  SwitchOfferError,
+} from "./reconnect";
+export type { ReconnectStop } from "./reconnect";
 
 export { StreamPublisher } from "./StreamPublisher";
 export type {

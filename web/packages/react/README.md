@@ -79,13 +79,22 @@ Wraps a `StreamViewer`. Pass the result of `client.joinStream(streamId)`
 `options` (read once at first connect) flows straight into `StreamViewer` — for
 an **E2EE** stream supply `options.e2eeWorker` (see below).
 
-Pass `options.rejoin` so the viewer can follow a **move**: a media node may let
-its viewers go while the stream is still live (a relay is drained, or relay
-delivery stops). With `rejoin` the viewer then fetches a fresh join and carries
-on from the node that join names — `state` goes `"reconnecting"`, then
-`"connected"`, and `mediaStream` becomes a new stream. Tries are bounded; if
-they all fail `state` ends as `"error"`. Without `rejoin` a move ends in
-`"disconnected"`. A stream that really ended is never rejoined.
+Pass `options.rejoin` so the viewer can come back by itself while the stream is
+still live. Without it, both cases below end in `"disconnected"`.
+
+- **A lost connection:** a network drop, or a restart of the media server. The
+  viewer first offers the join it has again, which keeps its seat, and calls
+  `rejoin` only when that join has expired. It tries for about two minutes.
+- **A move:** a media node may let its viewers go (a relay is drained, or relay
+  delivery stops). The viewer fetches a fresh join and carries on from the node
+  that join names.
+
+`state` goes `"reconnecting"`, then `"connected"`, and `mediaStream` becomes a
+new stream. A full stream is asked again for two minutes; after any other
+refusal the viewer stops at once. Then, or when
+every try failed, `state` ends as `"error"` and `error` is a
+`StreamReconnectError` whose `reason` is `"refused"`, `"payment"`, `"full"` or
+`"gave-up"`. A stream that really ended is never rejoined.
 
 Pass `options.turnCredentials` for viewers behind networks that block direct
 media: before each connection the viewer fetches a short-lived credential for
@@ -129,7 +138,7 @@ const client = useMMClient();
 return (
   <MMViewer
     joinable={joinable}
-    // Follow a move to another media node (see useViewer above).
+    // Come back after a lost connection or a move (see useViewer above).
     viewerOptions={{ rejoin: () => client.joinStream(streamId) }}
     controls
   />

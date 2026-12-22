@@ -214,11 +214,16 @@ export class MMClient {
    * (subscribe-only). No session token is required server-side: the grant
    * id from the share link is the credential. For a Lightning-priced
    * stream, pass the `accessToken` a settled paywall claim minted.
+   *
+   * When this viewer joins again, pass the `switchViewerToken` of its last
+   * join as `replacesViewerToken`, also when it has ended. A server that
+   * knows the field frees the old seat; an older one ignores it.
    */
   async publicJoinStream(
     streamId: string,
     grantId: string,
     accessToken?: string,
+    replacesViewerToken?: string,
   ): Promise<JoinStreamResponse> {
     const body = await this.req<unknown>(
       "POST",
@@ -226,6 +231,7 @@ export class MMClient {
       {
         grant_id: grantId,
         ...(accessToken ? { access_token: accessToken } : {}),
+        ...(replacesViewerToken ? { viewer_token: replacesViewerToken } : {}),
       },
     );
     return mapJoinStreamResponse(

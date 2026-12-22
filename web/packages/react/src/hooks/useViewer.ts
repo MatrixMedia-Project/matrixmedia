@@ -33,11 +33,12 @@ export interface UseViewerResult {
  * cleanup or when `joinable` becomes null.
  *
  * Pass `options.rejoin` (e.g. `() => client.joinStream(streamId)`) so the
- * viewer can follow an mm-switch "move": when its node lets it go while the
- * stream is still live, it fetches a fresh join and carries on from the
- * node that join names (`state` goes "reconnecting", then "connected", and
- * `mediaStream` becomes a new stream). Without it a move ends in
- * "disconnected".
+ * viewer can come back by itself while the stream is still live: after a
+ * network drop or a restart of mm-switch, and when mm-switch moves it to
+ * another node. `state` goes "reconnecting", then "connected", and
+ * `mediaStream` becomes a new stream. When the server refuses, or every try
+ * fails, `state` becomes "error" and `error` is a `StreamReconnectError`.
+ * Without `rejoin` a drop and a move end in "disconnected".
  */
 export function useViewer(
   joinable: JoinStreamResponse | null,
@@ -95,12 +96,14 @@ export function useViewer(
       if (cancelled) return;
       absorbStream(e.mediaStream);
     });
-    v.on("moved", () => {
-      // The node let this viewer go: its tracks are dead. Start a new
-      // combined stream, so the tracks of the node the viewer lands on are
-      // not queued behind them (an element plays a stream's first video).
+    // The connection is gone and its tracks are dead. Start a new combined
+    // stream, so the tracks of the next connection are not queued behind
+    // them (an element plays a stream's first video).
+    const startNewStream = () => {
       combinedRef.current = null;
-    });
+    };
+    v.on("moved", startNewStream);
+    v.on("lost", startNewStream);
     v.on("reconnecting", () => {
       if (!cancelled) setState("reconnecting");
     });

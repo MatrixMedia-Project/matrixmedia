@@ -14,7 +14,8 @@
  *
  * The `mm-control` channel carries: `{"type":"caption","segments":[…]}` live
  * caption batches, `{"type":"ended","source":"stream-<id>"}` when the
- * source goes away, and `{"type":"move","source":"stream-<id>","reason":…}`
+ * source goes away, `{"type":"paused",…}` / `{"type":"resumed",…}` while the
+ * host pauses (the connection stays up, no media flows), and `{"type":"move","source":"stream-<id>","reason":…}`
  * when this node lets the viewer go while the stream is still live (a relay
  * is drained, or relay delivery stops) — the viewer should join again and
  * is placed on a node that still has the stream. A control channel that
@@ -23,6 +24,7 @@
  * the channel never accept it).
  */
 import { Emitter, type Listener } from "./emitter";
+import { SwitchOfferError } from "./reconnect";
 import type { JoinStreamResponse, TurnCredentials } from "../types";
 
 /** Control data-channel label. Must match mm-switch exactly. */
@@ -52,6 +54,24 @@ export interface SwitchMoveEvent {
   reason: string;
 }
 
+/** Payload for the `lost` event. */
+export interface SwitchLostEvent {
+  /**
+   * - `failed`: the browser gave the connection up.
+   * - `dropped`: the network was gone for {@link SWITCH_DISCONNECT_GRACE_MS},
+   *   or mm-switch let go of this viewer while it was.
+   * - `hung-up`: mm-switch closed the connection without saying why. Another
+   *   tab of the same member may have taken the place, or the source is gone.
+   */
+  reason: "failed" | "dropped" | "hung-up";
+}
+
+/** Payload for the `paused` event. */
+export interface SwitchPausedEvent {
+  /** `host`, or `publisher_gone` when the host's connection dropped. */
+  reason: string;
+}
+
 /** Event map for {@link SwitchViewer}. */
 export interface SwitchViewerEvents {
   connected: void;
@@ -60,6 +80,19 @@ export interface SwitchViewerEvents {
   error: Error;
   /** mm-switch says the source is gone (host ended / publisher dropped). */
   ended: void;
+  /** The network dropped. Followed by `restored`, or by `lost`. */
+  interrupted: void;
+  /** The connection came back by itself after `interrupted`. */
+  restored: void;
+  /**
+   * The connection is gone for good and has been closed. `error` (when the
+   * browser gave up) or `disconnected` follows.
+   */
+  lost: SwitchLostEvent;
+  /** The programme is paused; the connection stays up without media. */
+  paused: SwitchPausedEvent;
+  /** The programme goes on after `paused`. */
+  resumed: void;
   /**
    * mm-switch is hanging up on this node while the stream is still live:
    * join again to be placed on a node that has it. Never followed by
@@ -94,6 +127,17 @@ export const SWITCH_ICE_SERVERS: ReadonlyArray<RTCIceServer> =
 
 /** How long connect() waits for TURN credentials before going on without. */
 export const SWITCH_TURN_TIMEOUT_MS = 5_000;
+
+/**
+ * How long a dropped connection may heal by itself before it is given up.
+ * Short on purpose: mm-switch lets a viewer go after three seconds without
+ * network, and then only a new offer helps.
+ */
+export const SWITCH_DISCONNECT_GRACE_MS = 2_000;
+
+/** How long the offer waits for ICE candidates; see waitForIceGathering(). */
+const GATHER_LIMIT_MS = 3_000;
+const GATHER_RELAY_LIMIT_MS = 8_000;
 
 /** ICE URL schemes a browser accepts (RFC 7064 / RFC 7065). */
 const ICE_URL = /^(stun|stuns|turn|turns):/i;
@@ -184,6 +228,22 @@ export function parseSwitchMoveMessage(text: string): SwitchMoveEvent | null {
   }
 }
 
+/** Decode mm-switch's "paused" / "resumed" messages; null for any other payload. */
+function parseSwitchPauseMessage(
+  text: string,
+): { paused: boolean; reason: string } | null {
+  try {
+    const root = JSON.parse(text) as { type?: unknown; reason?: unknown };
+    if (root.type !== "paused" && root.type !== "resumed") return null;
+    return {
+      paused: root.type === "paused",
+      reason: typeof root.reason === "string" ? root.reason : "",
+    };
+  } catch {
+    return null;
+  }
+}
+
 export interface SwitchViewerOptions {
   /**
    * ICE servers every connection starts from. Defaults to
@@ -226,7 +286,8 @@ export interface SwitchViewerGrant {
  * connect() may be called once; disconnect() releases the PeerConnection.
  * There is no automatic reconnect on this transport (mm-switch has no
  * renegotiation) — consumers surface `disconnected`/`ended`/`moved` and
- * re-join (at once on `moved`: the stream is still live).
+ * re-join (at once on `moved`: the stream is still live). `StreamViewer`
+ * does that by itself.
  */
 export class SwitchViewer {
   private readonly emitter = new Emitter<SwitchViewerEvents>();
@@ -246,7 +307,13 @@ export class SwitchViewer {
   private controlOpened = false;
   /** A "move" arrived: the hangup that follows is not the stream ending. */
   private moved = false;
+  /** mm-switch said "ended"; the close that follows means nothing new. */
+  private ended = false;
   private _mediaStream: MediaStream | null = null;
+  private _wasConnected = false;
+  private _paused = false;
+  /** Runs while a dropped connection may still heal by itself. */
+  private graceTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(opts: SwitchViewerOptions = {}) {
     this.iceServers = opts.iceServers ?? SWITCH_STUN_SERVERS;
@@ -261,6 +328,40 @@ export class SwitchViewer {
   /** MediaStream of the most recently received video track, else audio. */
   get mediaStream(): MediaStream | null {
     return this._mediaStream;
+  }
+
+  /** True once the connection has been up. */
+  get wasConnected(): boolean {
+    return this._wasConnected;
+  }
+
+  /** True while the network has dropped and may still come back by itself. */
+  get interrupted(): boolean {
+    return this.graceTimer !== null;
+  }
+
+  /** True while the programme is paused. */
+  get paused(): boolean {
+    return this._paused;
+  }
+
+  /**
+   * Whether media has arrived on this connection; null when the browser
+   * cannot tell. A `track` event does not prove it: mm-switch names its
+   * tracks in the answer even when it has nothing to send on them.
+   */
+  async hasMedia(): Promise<boolean | null> {
+    try {
+      const stats = await this.stats();
+      if (!stats) return null;
+      let arrived = false;
+      stats.forEach((r: { type?: string; packetsReceived?: number }) => {
+        if (r.type === "inbound-rtp" && (r.packetsReceived ?? 0) > 0) arrived = true;
+      });
+      return arrived;
+    } catch {
+      return null;
+    }
   }
 
   on<K extends SwitchEventName>(
@@ -329,7 +430,11 @@ export class SwitchViewer {
     try {
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
-      await waitForIceGathering(pc);
+      await waitForIceGathering(pc, iceServers);
+      // disconnect() meanwhile: do not ask the server for a viewer any more.
+      if (this.pc !== pc) {
+        throw new Error("SwitchViewer was disconnected while connecting");
+      }
 
       const local = pc.localDescription;
       if (!local) throw new Error("local description vanished after gather");
@@ -362,7 +467,7 @@ export class SwitchViewer {
         }),
       });
       if (!res.ok) {
-        throw new Error(`mm-switch offer failed: HTTP ${res.status}`);
+        throw new SwitchOfferError(res.status, await apiErrorCode(res));
       }
       const body = (await res.json()) as {
         answer?: { type: RTCSdpType; sdp: string };
@@ -376,8 +481,11 @@ export class SwitchViewer {
       });
     } catch (err) {
       const e = err instanceof Error ? err : new Error("Failed to connect via mm-switch");
-      this.teardownPc();
-      this.emitter.emit("error", e);
+      // Not an error when disconnect() was the reason.
+      if (this.pc === pc) {
+        this.teardownPc();
+        this.emitter.emit("error", e);
+      }
       throw e;
     }
   }
@@ -421,7 +529,28 @@ export class SwitchViewer {
     }
   }
 
+  /** The connection will not come back: close it and say so. */
+  private lose(reason: SwitchLostEvent["reason"]): void {
+    this.teardownPc();
+    this.emitter.emit("lost", { reason });
+    if (reason === "failed") {
+      this.emitter.emit("error", new Error("mm-switch connection failed"));
+    } else if (!this.disconnectedEmitted) {
+      this.disconnectedEmitted = true;
+      this.emitter.emit("disconnected", undefined);
+    }
+  }
+
+  /** Stop waiting for a dropped connection to heal; true when it was waiting. */
+  private endGrace(): boolean {
+    if (this.graceTimer === null) return false;
+    clearTimeout(this.graceTimer);
+    this.graceTimer = null;
+    return true;
+  }
+
   private teardownPc(): boolean {
+    this.endGrace();
     const pc = this.pc;
     this.pc = null;
     this._mediaStream = null;
@@ -453,16 +582,21 @@ export class SwitchViewer {
       if (!this.pc) return;
       switch (pc.connectionState) {
         case "connected":
-          this.emitter.emit("connected", undefined);
+          this._wasConnected = true;
+          this.emitter.emit(this.endGrace() ? "restored" : "connected", undefined);
           break;
         case "failed":
-          this.teardownPc();
-          this.emitter.emit(
-            "error",
-            new Error("mm-switch connection failed"),
-          );
+          this.lose("failed");
           break;
         case "disconnected":
+          // Often passes by itself (a short gap in the network).
+          if (this.graceTimer !== null) break;
+          this.graceTimer = setTimeout(
+            () => this.lose("dropped"),
+            SWITCH_DISCONNECT_GRACE_MS,
+          );
+          this.emitter.emit("interrupted", undefined);
+          break;
         case "closed":
           this.teardownPc();
           if (!this.disconnectedEmitted) {
@@ -488,7 +622,15 @@ export class SwitchViewer {
         return;
       }
       if (isSwitchEndedMessage(ev.data)) {
+        this.ended = true;
         this.emitter.emit("ended", undefined);
+        return;
+      }
+      const pause = parseSwitchPauseMessage(ev.data);
+      if (pause) {
+        this._paused = pause.paused;
+        if (pause.paused) this.emitter.emit("paused", { reason: pause.reason });
+        else this.emitter.emit("resumed", undefined);
         return;
       }
       const move = parseSwitchMoveMessage(ev.data);
@@ -498,27 +640,64 @@ export class SwitchViewer {
       }
     };
     channel.onclose = () => {
-      // A channel that opened and then closed means the source is gone;
-      // one that never opened means nothing (servers without the channel).
-      // After a "move" the close is this node hanging up, not the stream
-      // ending, so it must not read as `ended`.
-      if (this.controlOpened && !this.moved) {
-        this.emitter.emit("ended", undefined);
+      // A channel that never opened means nothing (servers without it).
+      // After "ended" or "move" the close was announced. Any other close
+      // is mm-switch letting go of this viewer; the stream may be live.
+      if (this.controlOpened && !this.moved && !this.ended) {
+        this.lose(this.interrupted ? "dropped" : "hung-up");
       }
     };
   }
 }
 
-/** Resolve when ICE gathering completes (mm-switch does no trickle). */
-function waitForIceGathering(pc: RTCPeerConnection): Promise<void> {
+/** The API error code (`MM_…` / `M_…`) in an error answer, if it has one. */
+async function apiErrorCode(res: Response): Promise<string | null> {
+  try {
+    const { error } = (await res.json()) as { error?: unknown };
+    return typeof error === "string" && /^MM?_/.test(error) ? error : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve when the offer has the candidates it needs. "Complete" can be very
+ * late: a browser reports it only when every network interface has had its
+ * answer, and one that cannot reach a STUN server (a VPN, say) holds that up
+ * for 40 seconds. So go on after {@link GATHER_LIMIT_MS} with what is there,
+ * or, when a TURN server is configured, as soon after that as its relay
+ * candidate is there, and after {@link GATHER_RELAY_LIMIT_MS} in any case.
+ */
+function waitForIceGathering(
+  pc: RTCPeerConnection,
+  iceServers: ReadonlyArray<RTCIceServer>,
+): Promise<void> {
   if (pc.iceGatheringState === "complete") return Promise.resolve();
+  const wantsRelay = iceServers.some((s) =>
+    [s.urls].flat().some((url) => /^turns?:/i.test(url)),
+  );
   return new Promise<void>((resolve) => {
-    const check = () => {
-      if (pc.iceGatheringState === "complete") {
-        pc.removeEventListener("icegatheringstatechange", check);
-        resolve();
-      }
+    const startedAt = Date.now();
+    const done = () => {
+      clearInterval(timer);
+      pc.removeEventListener("icegatheringstatechange", onChange);
+      resolve();
     };
-    pc.addEventListener("icegatheringstatechange", check);
+    const onChange = () => {
+      if (pc.iceGatheringState === "complete") done();
+    };
+    const timer = setInterval(() => {
+      const waited = Date.now() - startedAt;
+      const enough =
+        !wantsRelay || / typ relay\b/.test(pc.localDescription?.sdp ?? "");
+      // `closed`: the viewer was disconnected meanwhile.
+      if (
+        waited >= (enough ? GATHER_LIMIT_MS : GATHER_RELAY_LIMIT_MS) ||
+        pc.signalingState === "closed"
+      ) {
+        done();
+      }
+    }, 100);
+    pc.addEventListener("icegatheringstatechange", onChange);
   });
 }

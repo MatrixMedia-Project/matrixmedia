@@ -843,6 +843,8 @@ pub async fn run(
     // `run_stream_sweep` reads both settings from the live config every tick,
     // so a change (including toggling either to/from 0, which turns that rule
     // off) applies without a restart.
+    // The same tick lets recordings go on that lost their recorder, for example
+    // in a restart of mm-switch (`mm_api::recording_restart`).
     info!(
         "Stream liveness sweep: tick 60s, grace from streaming.auto_end_grace_secs (currently {}s; 0 = off), cap from streaming.max_broadcast_secs (currently {}s; 0 = no limit)",
         config.streaming.auto_end_grace_secs,

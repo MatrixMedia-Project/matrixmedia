@@ -53,6 +53,10 @@ pub struct Switch {
     pub disk_full: bool,
     /// Every new recorder gives up right after the answer.
     pub gives_up: bool,
+    /// How long a finalise takes, after the recorder is gone.
+    pub slow_finalise: Duration,
+    /// A finalise finds no recorder, whatever the source list says.
+    pub finalise_finds_nothing: bool,
     /// No request gets a usable answer.
     pub down: bool,
     /// How long a start takes, after the recorder is there.
@@ -218,6 +222,13 @@ async fn run(sql: Option<(PgPool, String)>) {
 }
 
 async fn finalise(State(shared): State<Shared>, Path(source): Path<String>, body: String) -> Response {
+    let wait = shared.lock().unwrap().slow_finalise;
+    let answer = finalise_now(&shared, source, body);
+    tokio::time::sleep(wait).await;
+    answer
+}
+
+fn finalise_now(shared: &Shared, source: String, body: String) -> Response {
     let mut s = shared.lock().unwrap();
     if s.down {
         return down();
@@ -226,7 +237,7 @@ async fn finalise(State(shared): State<Shared>, Path(source): Path<String>, body
     let asked = body["recording_id"].as_str().unwrap_or_default().to_owned();
     s.calls.push(format!("finalise {}", if asked.is_empty() { "whatever runs" } else { &asked }));
     let nothing = (StatusCode::NOT_FOUND, "no active recording\n").into_response();
-    let Some(mut rec) = s.recorder(&source) else {
+    let Some(mut rec) = s.recorder(&source).filter(|_| !s.finalise_finds_nothing) else {
         return nothing;
     };
     if !s.today && !asked.is_empty() && asked != rec.id {

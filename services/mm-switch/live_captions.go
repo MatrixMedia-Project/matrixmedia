@@ -145,9 +145,10 @@ type captionTimedSegment struct {
 
 // captionTranscriber turns one WAV window into text. The production
 // implementation POSTs to the supervised whisper-server sidecar; tests use
-// a fake.
+// a fake. It gives up when ctx ends, or a stopped tap would live on until the
+// server answers.
 type captionTranscriber interface {
-	Transcribe(wav []byte, t0 float64) (captionChunk, error)
+	Transcribe(ctx context.Context, wav []byte, t0 float64) (captionChunk, error)
 }
 
 // engineTranscriber POSTs multipart WAV to whisper-server /inference and
@@ -178,7 +179,7 @@ type whisperVerboseJSON struct {
 }
 
 // transcribeWindow sends one window and stamps it with its stream offset.
-func (t *engineTranscriber) transcribeWindow(wav []byte, t0 float64) (captionChunk, error) {
+func (t *engineTranscriber) transcribeWindow(ctx context.Context, wav []byte, t0 float64) (captionChunk, error) {
 	var body bytes.Buffer
 	w := multipart.NewWriter(&body)
 	fw, err := w.CreateFormFile("file", "chunk.wav")
@@ -193,7 +194,7 @@ func (t *engineTranscriber) transcribeWindow(wav []byte, t0 float64) (captionChu
 	if err := w.Close(); err != nil {
 		return captionChunk{}, err
 	}
-	req, err := http.NewRequest("POST", t.url+"/inference", &body)
+	req, err := http.NewRequestWithContext(ctx, "POST", t.url+"/inference", &body)
 	if err != nil {
 		return captionChunk{}, err
 	}
@@ -271,8 +272,9 @@ func newCaptionEngine(cfg captionConfig) *captionEngine {
 }
 
 // ensure dials the engine; error means "skip this window, try the next".
-func (e *captionEngine) ensure() error {
-	c, err := net.DialTimeout("tcp", e.addr(), 2*time.Second)
+func (e *captionEngine) ensure(ctx context.Context) error {
+	dialer := net.Dialer{Timeout: 2 * time.Second}
+	c, err := dialer.DialContext(ctx, "tcp", e.addr())
 	if err != nil {
 		return fmt.Errorf("live-captions: engine %s unreachable: %w", e.addr(), err)
 	}
@@ -376,7 +378,10 @@ func (t *captionTap) pcmLoop(stdout io.Reader, base float64) float64 {
 
 // processWindow transcribes one window and folds it into interim/finals.
 func (t *captionTap) processWindow(pcm []byte, t0 float64) {
-	chunk, err := t.transcribe.Transcribe(encodeWAV(pcm), t0)
+	chunk, err := t.transcribe.Transcribe(t.ctx, encodeWAV(pcm), t0)
+	if t.ctx.Err() != nil {
+		return // stopped meanwhile: the captions are off, and what was pending is stored
+	}
 	if err != nil {
 		log.Printf("[live-captions:%s] window @%.0fs skipped: %v", t.sourceID, t0, err)
 		return
@@ -735,7 +740,7 @@ func renderLiveVTT(recordingID string) (string, error) {
 
 // stop cancels the tap: subscription removed, finals file closed (content stays for
 // finalise). The cancelled context ends the decoder, also one that is just starting, and
-// decodeLoop cleans up after it.
+// the request to the speech server, and decodeLoop cleans up after them.
 func (t *captionTap) stop() {
 	t.cancel()
 	t.mu.Lock()
@@ -965,11 +970,11 @@ func (v *Viewer) sendControlText(what, msg string) {
 //
 
 // captionTranscriber turns one WAV window into text.
-func (t *engineTranscriber) Transcribe(wav []byte, t0 float64) (captionChunk, error) {
-	if err := t.engine.ensure(); err != nil {
+func (t *engineTranscriber) Transcribe(ctx context.Context, wav []byte, t0 float64) (captionChunk, error) {
+	if err := t.engine.ensure(ctx); err != nil {
 		return captionChunk{}, err
 	}
-	return t.transcribeWindow(wav, t0)
+	return t.transcribeWindow(ctx, wav, t0)
 }
 
 // newCaptionTap wires a tap; it subscribes and spawns ffmpeg lazily.

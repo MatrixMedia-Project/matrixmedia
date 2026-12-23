@@ -10,6 +10,8 @@ import (
 	"errors"
 	"io"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,7 +34,7 @@ type windowLog struct {
 	onAudio func(t0 float64)
 }
 
-func (w *windowLog) Transcribe(wav []byte, t0 float64) (captionChunk, error) {
+func (w *windowLog) Transcribe(_ context.Context, wav []byte, t0 float64) (captionChunk, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.t0s = append(w.t0s, t0)
@@ -246,6 +248,67 @@ func TestCaptionsStoppedWhileTheDecoderStarts(t *testing.T) {
 		t.Fatal("the start did not notice the stop")
 	}
 	waitFor(t, "the temp file to be removed", func() bool { return len(filesIn(t, tmp)) == 0 })
+}
+
+// The speech server may take minutes for a window, or never answer. Captions that were turned
+// off do not wait for it: the decoder, its temp file and the goroutines go at once. What was
+// understood until then is stored first, for the captions of the recording.
+func TestStoppingTheCaptionsEndsTheRequestToTheSpeechServer(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	useRecordingsDir(t)
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	asked, left, answer := make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		asked <- struct{}{}
+		select {
+		case <-r.Context().Done():
+			left <- struct{}{}
+		case <-answer:
+		}
+	}))
+	defer srv.Close()
+	defer close(answer)
+
+	cfg := captionConfig{EngineURL: srv.URL, WindowSecs: 0.5, ShiftSecs: 0.25}
+	ms := NewMediaSwitch()
+	tap := newCaptionTap(ms, "stream-abcdef01", "", newEngineTranscriber(newCaptionEngine(cfg), srv.URL), cfg)
+	ms.captionTaps[tap.sourceID] = tap
+	ended := make(chan struct{})
+	tap.startDecoder = func(ctx context.Context, pt uint8) (*captionDecoder, error) {
+		dec, err := startFFmpegDecoder(ctx, pt)
+		if err == nil {
+			stop := dec.stop
+			dec.stop = func() { stop(); close(ended) }
+		}
+		return dec, err
+	}
+	tap.attachRecording("C_rec2")
+	stop := feed(tap)
+	defer stop()
+	<-asked
+	tap.mu.Lock()
+	tap.pending, tap.pendingT0, tap.pendingT1, tap.clockSec = "the last words", 1, 2, 2
+	tap.mu.Unlock()
+
+	ms.StopCaptionTap(tap.sourceID)
+	for _, gone := range []chan struct{}{ended, left} {
+		select {
+		case <-gone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("still waiting for the speech server 5 s after the stop")
+		}
+	}
+	if files := filesIn(t, tmp); len(files) != 0 {
+		t.Errorf("temp files left: %v", files)
+	}
+	finals, windows := readLiveCaptions("C_rec2")
+	if len(finals) != 1 || finals[0].Text != "the last words" || len(windows) != 1 || windows[0].End != 2 {
+		t.Errorf("stored: %+v in %+v, want the last words in one window to 2 s", finals, windows)
+	}
 }
 
 // The real thing: Opus packets in, windows with sound out, nothing left behind.

@@ -48,3 +48,11 @@ TEMPLATE="$DEPLOY_ROOT/templates/nginx.tmpl.conf"
   grep -qx 'proxy_pass http://mm-core-links/_mm/internal/v1/recordings/authorize;' <<<"$web"
   [ "$web" = "$(_check "$DEPLOY_ROOT/../infra/docker/allinone/nginx.conf")" ]
 }
+
+@test "a change of any file outside deploy/ that the nginx tests read runs them" {
+  for f in infra/docker/allinone/nginx.conf infra/docker/Dockerfile.web; do
+    [ -f "$DEPLOY_ROOT/../$f" ]
+    [ "$(grep -cE "^  (pull_request|push): .*'$f'" "$DEPLOY_ROOT/../.github/workflows/deploy-lint.yml")" -eq 2 ] \
+      || { echo "$f is not in the paths of deploy-lint.yml"; return 1; }
+  done
+}

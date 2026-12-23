@@ -204,14 +204,17 @@ func TestAConversionCutOffByARestartCanBeAskedForAgain(t *testing.T) {
 	if fi, err := os.Stat(filepath.Join(dir, "rec_test.mp4")); err != nil || fi.Size() == 0 {
 		t.Fatalf("no mp4: %v", err)
 	}
-	waitFor(t, "the recording to be free again", func() bool {
+	free := func() bool {
 		release, ok := recordingsInUse.holdAlone("rec_test")
 		release()
 		return ok
-	})
+	}
+	waitFor(t, "the recording to be free again", free)
 	if code, body := call(t, roleServer, "POST", "/api/recordings/rec_test/mp4", ""); code != http.StatusOK || body["status"] != "ready" {
 		t.Errorf("convert again = %d %v, want 200 ready", code, body)
 	}
+	// It looks for what is missing in the background: not in the next test.
+	waitFor(t, "the end of the repair", free)
 }
 
 func TestConvertRouteAnswers(t *testing.T) {

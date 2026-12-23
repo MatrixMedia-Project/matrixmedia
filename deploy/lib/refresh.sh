@@ -261,26 +261,30 @@ refresh_summary() {
 }
 
 # mm_upgrade_dry_run -- say what `mmctl upgrade` would do with the configuration files. Works in
-# _stage_dir and removes it; nothing else is written, pulled or restarted.
+# a folder of its own and removes it; nothing else is written, pulled or restarted. It does not
+# keep an upgrade from starting, and does not wait for one: beside it the answer would be wrong.
 mm_upgrade_dry_run() {
   [ -f "$MM_ROOT/.env" ] || die "no install in $MM_ROOT (no .env)"
+  assert_unlocked
   local copy f rc=0 added
-  refresh_clean
+  find "$MM_ROOT" -maxdepth 1 -type d -name '.dry-run.*' -mmin +60 -exec rm -rf {} + || true   # of one that was killed
+  MM_STAGE_DIR="$(mktemp -d "$MM_ROOT/.dry-run.XXXXXX")" || die "could not create a folder in $MM_ROOT"
+  trap refresh_clean EXIT
   copy="$(_stage_dir)/env"
   # The secrets this release adds do not exist yet, and a dry run must not add them: it does so
   # in a copy. .env names MM_ROOT itself, which would lead back from the copy.
   if ! ( umask 077
          { mkdir -p "$copy" && sed '/^MM_ROOT=/d' "$MM_ROOT/.env" > "$copy/.env"; } || exit 1
          for f in .env.secrets versions.env docker-compose.tmpl.yml templates; do
-           if [ -e "$MM_ROOT/$f" ]; then cp -R "$MM_ROOT/$f" "$copy/$f" || exit 1; fi
+           # -L: the copy of a link would lead back to the real file, or nowhere.
+           if [ -e "$MM_ROOT/$f" ]; then cp -RL "$MM_ROOT/$f" "$copy/$f" || exit 1; fi
          done
          MM_ROOT="$copy" generate_secrets ); then
-    refresh_clean; die "could not prepare the dry run in $(_stage_dir)"
+    die "could not prepare the dry run in $(_stage_dir)"
   fi
   added="$(sed -n 's/^\([A-Z0-9_]*\)=.*/\1/p' "$copy/.env.secrets" | while read -r f; do
              grep -qs "^$f=" "$MM_ROOT/.env.secrets" || printf ' %s' "$f"; done)"
   refresh_plan "$copy" || rc=1
-  refresh_clean
   [ -z "$added" ] || log "would be added to $MM_ROOT/.env.secrets:$added"
   if [ -n "$REFRESH_PUT" ]; then log "would be made anew:"; _list "$REFRESH_PUT"; fi
   if [ -n "$REFRESH_KEEP" ]; then

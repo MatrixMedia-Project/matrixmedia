@@ -84,7 +84,9 @@ docker() {
 _starts() { date -u +%Y-%m-%dT%H:%M:%S.999Z > "$RUN/$1.started"; }
 _later() { command sleep 1.1; }      # start times and file times are compared by the second
 _line() { grep -n -m 1 -e "$1" "$LOG" | cut -d: -f1; }
-_installed() { render_templates; note_config_in_use; : > "$LOG"; }
+# In a subshell: a render loads .env and the secrets into the environment, where an upgrade that
+# fails to read them itself would still find them.
+_installed() { ( render_templates; note_config_in_use ); : > "$LOG"; }
 _upgrade() { run mm_upgrade; [ "$status" -eq 0 ] || { echo "$output"; return 1; }; }
 _newer_templates() {   # what a release with other configuration files leaves in $MM_ROOT
   _template nginx.tmpl.conf 'server ${MM_DOMAIN}; # v2'
@@ -433,7 +435,20 @@ _new_hba() { echo "$1" >> "$MM_ROOT/templates/mm-postgres-pg_hba.tmpl.conf"; _ow
   run mm_upgrade_dry_run
   [ "$status" -ne 0 ]
   [[ "$output" == *"would stop here"* ]] || false
-  [ ! -e "$(_stage_dir)" ]
+  [ -z "$(find "$MM_ROOT" -maxdepth 1 \( -name '.dry-run*' -o -name .new-config \))" ]
+}
+
+@test "upgrade --dry-run leaves a linked .env.secrets alone, and finds it by a relative link too" {
+  _installed; _remove_secret MM_SETTINGS_ENCRYPTION_KEY
+  mkdir "$MM_ROOT/vault"; mv "$MM_ROOT/.env.secrets" "$MM_ROOT/vault/s"
+  local to before; before="$(cksum "$MM_ROOT/vault/s")"
+  for to in "$MM_ROOT/vault/s" vault/s; do
+    ln -sf "$to" "$MM_ROOT/.env.secrets"
+    run mm_upgrade_dry_run
+    [ "$status" -eq 0 ] || { echo "$to: $output"; false; }
+    [[ "$output" == *".env.secrets: MM_SETTINGS_ENCRYPTION_KEY"* ]] || { echo "$to: $output"; false; }
+    [ "$(cksum "$MM_ROOT/vault/s")" = "$before" ] || { echo "$to: the real file changed"; false; }
+  done
 }
 
 @test "mmctl upgrade --dry-run reaches the dry run, not an upgrade" {

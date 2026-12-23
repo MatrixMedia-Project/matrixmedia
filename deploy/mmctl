@@ -49,8 +49,11 @@ case "$cmd" in
   logs)     "${DC[@]}" logs --tail=200 "$@" ;;
   update)   fleet_runner_guard update && "${DC[@]}" pull && "${DC[@]}" up -d ;;
   backup)   backup "$@" ;;
-  rotate)   rotate_cmd "$@" ;;
-  init)      mm_init ;;
+  # The verbs with lock_server make or replace files in $MM_ROOT: one of them at a time.
+  rotate)
+    case " $* " in *" --dry-run "*|*" --list "*) ;; *) lock_server "mmctl rotate" ;; esac
+    rotate_cmd "$@" ;;
+  init)      lock_server "mmctl init"; mm_init ;;
   check)     mm_check ;;
   upgrade)
     # Nothing may be left over: `--to <tag> --dry-run` would otherwise be a real upgrade.
@@ -59,12 +62,12 @@ case "$cmd" in
       *) die "cannot do: upgrade $* (usage: mmctl upgrade [--to <tag>] | mmctl upgrade --dry-run, which shows what a plain upgrade does to the configuration files)" ;;
     esac
     case "${1:-}" in
-      "")        mm_upgrade ;;
-      --to)      mm_upgrade_to "${2:-}" ;;
-      --to=*)    mm_upgrade_to "${1#--to=}" ;;
+      "")        lock_server "mmctl upgrade"; mm_upgrade ;;
+      --to)      lock_server "mmctl upgrade --to"; mm_upgrade_to "${2:-}" ;;
+      --to=*)    lock_server "mmctl upgrade --to"; mm_upgrade_to "${1#--to=}" ;;
       --dry-run) mm_upgrade_dry_run ;;
     esac ;;
-  restore)   mm_restore "$@" ;;
+  restore)   lock_server "mmctl restore"; mm_restore "$@" ;;
   uninstall) mm_uninstall "$@" ;;
   secrets)   mm_secrets ;;
   doctor)

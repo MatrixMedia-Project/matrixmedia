@@ -68,8 +68,8 @@ assert_rendered_clean() {
 }
 
 # _stage_dir -- where new files are made before they go live. Inside $MM_ROOT (0700), because
-# they hold secrets.
-_stage_dir() { echo "$MM_ROOT/.new-config"; }
+# they hold secrets. A dry run has one of its own (MM_STAGE_DIR): it takes no lock.
+_stage_dir() { echo "${MM_STAGE_DIR:-$MM_ROOT/.new-config}"; }
 
 # stage_templates DIR -- make every file mmctl manages in DIR, each under its path below
 # $MM_ROOT: config/<name> for every templates/*.tmpl.*, asserting each is fully substituted,
@@ -117,6 +117,8 @@ rendered_state() {
 # running one would keep the old file, and the owner and mode stay as they are.
 put_rendered() {
   local live="$MM_ROOT/$1" sum
+  # Before the live file is opened: that empties it.
+  if [ ! -r "$2" ]; then warn "$2 is gone, so $live stays as it is"; return 1; fi
   # Until its containers are restarted, they run with what it holds now.
   case "$1" in config/*)
     if [ -z "$(_sum_of .in-use "$1")" ]; then sum="$(_sha256 "$live" || true)"; _note_sum .in-use "$1" "${sum:-none}" || true; fi ;;

@@ -71,19 +71,15 @@ async fn put_permissions(
     let me = auth.user_id.0.as_str();
     require_room_control(&state.config(), &state.hs_client, me, &room_id).await?;
 
-    let cur = load_permissions(&state, &room_id).await?;
-    let owner = cur
-        .owner_user_id
-        .as_deref()
-        .ok_or_else(|| {
-            MMError::api(
-                ErrorCode::Forbidden,
-                "room has no owner yet — call POST /rooms/{id}/stream-permissions/claim first",
-            )
-        })?;
-    if owner != me {
-        return Err(MMError::api(ErrorCode::Forbidden, "only the room owner can change permissions").into());
-    }
+    let owned = |cur: StreamPermissions| match cur.owner_user_id.as_deref() {
+        Some(owner) if owner == me => Ok(()),
+        Some(_) => Err(MMError::api(ErrorCode::Forbidden, "only the room owner can change permissions")),
+        None => Err(MMError::api(
+            ErrorCode::Forbidden,
+            "room has no owner yet — call POST /rooms/{id}/stream-permissions/claim first",
+        )),
+    };
+    owned(load_permissions(&state, &room_id).await?)?;
     if !["open", "restricted"].contains(&req.mode.as_str()) {
         return Err(MMError::api(ErrorCode::InvalidAmount, "mode must be 'open' or 'restricted'").into());
     }
@@ -96,22 +92,25 @@ async fn put_permissions(
     allowed.sort();
     allowed.dedup();
 
-    sqlx::query(
-        "INSERT INTO mm_room_stream_hosts
-            (matrix_room_id, mode, owner_user_id, allowed_user_ids, updated_at)
-         VALUES ($1, $2, $3, $4, now())
-         ON CONFLICT (matrix_room_id) DO UPDATE
-            SET mode = EXCLUDED.mode,
-                allowed_user_ids = EXCLUDED.allowed_user_ids,
-                updated_at = now()",
+    // An owner has a row: the claim made it. It is gone, or somebody else's, when an
+    // administrator removed the claim after it was read above.
+    let saved = sqlx::query(
+        "UPDATE mm_room_stream_hosts
+            SET mode = $3, allowed_user_ids = $4, updated_at = now()
+         WHERE matrix_room_id = $1 AND owner_user_id = $2",
     )
     .bind(&room_id)
-    .bind(&req.mode)
     .bind(me)
+    .bind(&req.mode)
     .bind(&allowed)
     .execute(pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
+    if saved.rows_affected() == 0 {
+        owned(load_permissions(&state, &room_id).await?)?;
+        // Claimed again by the same person in this very moment.
+        return Err(MMError::api(ErrorCode::Forbidden, "the claim was removed; try again").into());
+    }
 
     Ok(Json(StreamPermissions {
         mode: req.mode,

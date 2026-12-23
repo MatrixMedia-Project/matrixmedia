@@ -12,7 +12,7 @@ assert_env_readable() {
   # shellcheck disable=SC2016  # the pattern of a reference, not one
   local f lines b=$' \t' ref='\$([A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})' no plain single double
   no="$b"$'\r'"\"'\`\$\\;&|<>()"         # special to bash outside of quotes
-  plain="([^#~$no]|$ref)([^$no]|$ref)*"
+  plain="([^#~:$no]|$ref|:+([^~:$no]|$ref))([^:$no]|$ref|:+([^~:$no]|$ref))*:*"      # bash replaces ~ and :~
   single="'[^']*'"
   double="\"([^\"\`\$\\]|$ref)*\""
   for f in "$MM_ROOT/versions.env" "$MM_ROOT/.env" "$MM_ROOT/.env.secrets"; do

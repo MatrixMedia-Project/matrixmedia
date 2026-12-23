@@ -1116,14 +1116,14 @@ fn yes() -> bool {
     true
 }
 
-/// A recording was deleted (the host's own delete, an admin delete, retention
-/// cleanup): its `vod` row leaves search. Best-effort: a failure is logged and
+/// Recordings were deleted (the host's own delete, an admin delete, retention
+/// cleanup): their `vod` rows leave search. Best-effort: a failure is logged and
 /// swallowed, so the delete never fails because of search.
-pub async fn on_recording_deleted(state: &SharedState, recording_id: &str) {
+pub async fn on_recordings_deleted(state: &SharedState, recording_ids: &[String]) {
     let pool = crate::guards::catalogue_pool(state);
     let origin = state.config().matrix.server_name.clone();
-    if let Err(e) = mm_db::catalog_db::tombstone(pool, &origin, "vod", recording_id).await {
-        tracing::warn!(recording_id, error = %e, "catalogue: deleted recording tombstone failed");
+    if let Err(e) = mm_db::catalog_db::tombstone_all(pool, &origin, "vod", recording_ids).await {
+        tracing::warn!(?recording_ids, error = %e, "catalogue: deleted recording tombstone failed");
     }
 }
 

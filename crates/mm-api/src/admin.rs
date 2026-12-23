@@ -506,7 +506,8 @@ async fn admin_delete_recording(
 
 /// POST /_mm/admin/v1/recordings/cleanup -- Trigger retention cleanup.
 ///
-/// Deletes all recordings older than `recording.retention_days`. When
+/// Deletes all recordings older than `recording.retention_days`, except those that are still
+/// being made, and answers how many. Their files are deleted afterwards. When
 /// `retention_days = 0`, retention is disabled and the endpoint returns
 /// `deleted: 0` without touching any rows.
 async fn admin_cleanup_recordings(
@@ -523,22 +524,7 @@ async fn admin_cleanup_recordings(
     }
 
     let cutoff = chrono::Utc::now() - chrono::Duration::days(retention_days as i64);
-    let cutoff_str = cutoff.to_rfc3339();
-
-    let rows = state.db.recordings_older_than(&cutoff_str).await?;
-    let mut deleted = 0usize;
-
-    for recording in rows {
-        match crate::recording_files::mark_deleted(&state, &recording, Deletion::Finished).await {
-            Ok(()) => deleted += 1,
-            Err(e) => {
-                tracing::warn!(
-                    recording_id = %recording.id,
-                    "Failed to mark recording as deleted: {e}"
-                );
-            }
-        }
-    }
+    let deleted = crate::recording_files::delete_older_than(&state, cutoff).await?;
 
     if let Some(switch) = state.origin_switch() {
         let pool = state.signup_pool.clone();

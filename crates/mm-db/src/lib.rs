@@ -1060,12 +1060,6 @@ pub trait Database: Send + Sync + 'static {
         status_filter: Option<&str>,
     ) -> Result<Vec<Recording>, MMError>;
 
-    /// Return all non-deleted recordings older than `older_than_rfc3339`.
-    async fn recordings_older_than(
-        &self,
-        older_than_rfc3339: &str,
-    ) -> Result<Vec<Recording>, MMError>;
-
     /// Set or clear the moderation `hidden` flag on a recording.
     /// Hidden recordings are withheld from viewer-facing listings but
     /// remain visible to operators. Returns true if a row was updated.

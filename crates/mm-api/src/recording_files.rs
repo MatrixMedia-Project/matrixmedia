@@ -4,20 +4,37 @@
 //! they are gone.
 //!
 //! A recording that is still being made cannot be deleted ([`Deletion`]): its files would come
-//! back. Every way to delete one goes through [`mark_deleted`], which checks that.
+//! back. Every way to delete one is here, [`delete_recording`] and [`delete_older_than`], and
+//! checks that ([`RUNNING`]).
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use mm_core::error::{ErrorCode, MMError};
 use mm_core::switch_client::{RecordingDeletion, SwitchClient};
 use mm_db::models::Recording;
 use sqlx::PgPool;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use crate::state::SharedState;
 use crate::stream_lifecycle::{END_SWITCH_CALL_TIMEOUT, switch_call_value};
 
-const EVERY: Duration = Duration::from_secs(300);
+/// How often the stored requests are looked at. A request that failed waits longer ([`IS_DUE`]).
+const EVERY: Duration = Duration::from_secs(60);
+/// So many requests in one pass, and no new one after this long.
+const BATCH: i64 = 200;
+const PASS_WITHIN: Duration = Duration::from_secs(120);
+/// SQL: may the request `d` be tried now? After a failure it waits 5 minutes, then twice as
+/// long every time, up to 6 hours. It is never given up.
+const IS_DUE: &str = "(d.last_attempt_at IS NULL OR d.last_attempt_at <= now()
+     - LEAST(interval '5 minutes' * power(2, LEAST(GREATEST(d.attempts, 1), 20) - 1), interval '6 hours'))";
+/// A request this old is a problem for the operator.
+const OVERDUE_DAYS: i64 = 2;
+/// The retention cleanup deletes so many recordings at once, and so many times this in one go.
+const CLEANUP_BATCH: i64 = 1000;
+const CLEANUP_BATCHES: usize = 100;
 /// How long to wait for one answer. Deleting a few files takes no time; a longer silence means
 /// the media server is in trouble.
 const ANSWER_WITHIN: Duration = Duration::from_secs(10);
@@ -42,23 +59,9 @@ pub(crate) async fn delete_recording(
     recording: &Recording,
     how: Deletion,
 ) -> Result<(), MMError> {
-    mark_deleted(state, recording, how).await?;
-    if let Some(switch) = switch_with_files(state, recording) {
-        let (pool, id) = (state.signup_pool.clone(), recording.id.clone());
-        tokio::spawn(async move { delete_files(&pool, &switch, &id).await });
-    }
-    Ok(())
-}
-
-/// [`delete_recording`] for many: the files wait for the next [`delete_pending`].
-pub(crate) async fn mark_deleted(
-    state: &SharedState,
-    recording: &Recording,
-    how: Deletion,
-) -> Result<(), MMError> {
     let id = &recording.id;
     let db = |e: sqlx::Error| MMError::Database(e.to_string());
-    let on_switch = switch_with_files(state, recording).is_some();
+    let switch = switch_with_files(state, &recording.storage_backend);
     // The row is locked from the look at its status to the change, also while a takedown waits
     // for mm-switch: a press, a pause or the end of the stream comes before or after.
     let mut tx = state.signup_pool.begin().await.map_err(db)?;
@@ -93,31 +96,99 @@ pub(crate) async fn mark_deleted(
         .execute(&mut *tx)
         .await
         .map_err(db)?;
+    end_captions_and_files(&mut tx, std::slice::from_ref(id), switch.is_some()).await.map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    // Out of search too (best-effort).
+    crate::catalogue::on_recordings_deleted(state, std::slice::from_ref(id)).await;
+    match switch {
+        Some(switch) => {
+            let (pool, id) = (state.signup_pool.clone(), id.clone());
+            tokio::spawn(async move { delete_files(&pool, &switch, &id).await });
+        }
+        None => delete_without_switch(id, &recording.storage_backend, &recording.storage_key).await,
+    }
+    Ok(())
+}
+
+/// Delete every recording that was made before `cutoff`, but not one that is still being made.
+/// Returns how many are deleted now. Their files follow with [`delete_pending`].
+pub(crate) async fn delete_older_than(
+    state: &SharedState,
+    cutoff: DateTime<Utc>,
+) -> Result<usize, MMError> {
+    let mut deleted = 0;
+    for _ in 0..CLEANUP_BATCHES {
+        match delete_some_older_than(state, cutoff).await {
+            Ok(0) => return Ok(deleted),
+            Ok(n) => deleted += n,
+            // What is deleted stays deleted, and the caller must learn about it.
+            Err(e) if deleted > 0 => {
+                tracing::warn!(deleted, error = %e, "the retention cleanup ended early");
+                return Ok(deleted);
+            }
+            Err(e) => return Err(MMError::Database(e.to_string())),
+        }
+    }
+    tracing::warn!(deleted, "the retention cleanup left recordings for the next one");
+    Ok(deleted)
+}
+
+async fn delete_some_older_than(state: &SharedState, cutoff: DateTime<Utc>) -> sqlx::Result<usize> {
+    let mut tx = state.signup_pool.begin().await?;
+    let rows: Vec<(String, String, String)> = sqlx::query_as(&format!(
+        "WITH old AS (
+             SELECT r.id FROM mm_recordings r
+              WHERE r.created_at < $1 AND r.status <> 'deleted' AND NOT {RUNNING}
+              ORDER BY r.created_at LIMIT $2
+                FOR UPDATE SKIP LOCKED
+         )
+         UPDATE mm_recordings r SET status = 'deleted' FROM old WHERE r.id = old.id
+         RETURNING r.id, r.storage_backend, r.storage_key"
+    ))
+    .bind(cutoff)
+    .bind(CLEANUP_BATCH)
+    .fetch_all(&mut *tx)
+    .await?;
+    let (on_switch, elsewhere): (Vec<_>, Vec<_>) =
+        rows.iter().partition(|(_, backend, _)| switch_with_files(state, backend).is_some());
+    for (rows, on_switch) in [(&on_switch, true), (&elsewhere, false)] {
+        let ids: Vec<String> = rows.iter().map(|(id, ..)| id.clone()).collect();
+        end_captions_and_files(&mut tx, &ids, on_switch).await?;
+    }
+    tx.commit().await?;
+    let ids: Vec<String> = rows.iter().map(|(id, ..)| id.clone()).collect();
+    crate::catalogue::on_recordings_deleted(state, &ids).await;
+    for (id, backend, storage_key) in elsewhere {
+        delete_without_switch(id, backend, storage_key).await;
+    }
+    Ok(rows.len())
+}
+
+/// What goes with the status of recordings that are deleted: their captions in the making, and
+/// the request to delete their files when mm-switch has them.
+async fn end_captions_and_files(
+    tx: &mut sqlx::PgConnection,
+    ids: &[String],
+    on_switch: bool,
+) -> sqlx::Result<()> {
     // A caption worker publishes its file only while its row is pending.
     sqlx::query(
         "UPDATE mm_recording_captions
             SET status = 'failed', error = 'recording deleted', updated_at = now()
-          WHERE recording_id = $1 AND status = 'pending'",
+          WHERE recording_id = ANY($1) AND status = 'pending'",
     )
-    .bind(id)
+    .bind(ids)
     .execute(&mut *tx)
-    .await
-    .map_err(db)?;
+    .await?;
     if on_switch {
         sqlx::query(
-            "INSERT INTO mm_recording_file_deletions (recording_id) VALUES ($1) ON CONFLICT DO NOTHING",
+            "INSERT INTO mm_recording_file_deletions (recording_id)
+             SELECT unnest($1::text[]) ON CONFLICT DO NOTHING",
         )
-        .bind(id)
+        .bind(ids)
         .execute(&mut *tx)
-        .await
-        .map_err(db)?;
+        .await?;
     }
-    tx.commit().await.map_err(db)?;
-    if !on_switch {
-        delete_without_switch(recording).await;
-    }
-    // Out of search too (best-effort).
-    crate::catalogue::on_recording_deleted(state, id).await;
     Ok(())
 }
 
@@ -151,9 +222,9 @@ async fn stop(state: &SharedState, recording: &Recording) -> Result<(), MMError>
     })
 }
 
-/// The media server that has the recording's files. Recordings are made on the origin.
-fn switch_with_files(state: &SharedState, recording: &Recording) -> Option<Arc<SwitchClient>> {
-    (recording.storage_backend == "local").then(|| state.origin_switch()).flatten()
+/// The media server that has the files of a recording. Recordings are made on the origin.
+fn switch_with_files(state: &SharedState, storage_backend: &str) -> Option<Arc<SwitchClient>> {
+    (storage_backend == "local").then(|| state.origin_switch()).flatten()
 }
 
 /// Have the files of a recording deleted that mm-switch made and that has no row here.
@@ -190,19 +261,26 @@ async fn delete_files(pool: &PgPool, switch: &SwitchClient, id: &str) -> bool {
                 .bind(id)
                 .execute(pool)
                 .await
+                .map(|_| ())
         }
-        Some(problem) => {
-            tracing::warn!(recording_id = %id, problem, "recording files not deleted yet; trying again later");
-            sqlx::query(
-                "UPDATE mm_recording_file_deletions
-                    SET attempts = attempts + 1, last_attempt_at = now(), last_error = $2
-                  WHERE recording_id = $1",
-            )
-            .bind(id)
-            .bind(problem)
-            .execute(pool)
-            .await
-        }
+        Some(problem) => sqlx::query_as::<_, (i32, i64)>(
+            "UPDATE mm_recording_file_deletions
+                SET attempts = attempts + 1, last_attempt_at = now(), last_error = $2
+              WHERE recording_id = $1
+              RETURNING attempts, extract(day FROM now() - requested_at)::bigint",
+        )
+        .bind(id)
+        .bind(problem)
+        .fetch_optional(pool)
+        .await
+        .map(|request| {
+            let (attempts, days) = request.unwrap_or_default();
+            if days >= OVERDUE_DAYS {
+                tracing::error!(recording_id = %id, problem, attempts, days, "the files of a deleted recording are still there");
+            } else {
+                tracing::warn!(recording_id = %id, problem, attempts, "recording files not deleted yet; trying again later");
+            }
+        }),
     };
     if let Err(e) = stored {
         tracing::warn!(recording_id = %id, error = %e, "could not store how deleting the files went");
@@ -210,15 +288,18 @@ async fn delete_files(pool: &PgPool, switch: &SwitchClient, id: &str) -> bool {
     answered
 }
 
-/// Try every stored request once, those that waited longest first. Ends early when the media
-/// server does not answer.
+/// Try the stored requests that are due: new ones first, then those that failed least. Ends
+/// early when the media server is gone, but not for one recording that gets no answer.
 pub async fn delete_pending(pool: &PgPool, switch: &SwitchClient) {
-    let ids: Vec<String> = match sqlx::query_scalar(
-        "SELECT recording_id FROM mm_recording_file_deletions d
-          WHERE NOT EXISTS (SELECT 1 FROM mm_recordings r
+    let started = Instant::now();
+    let ids: Vec<String> = match sqlx::query_scalar(&format!(
+        "SELECT d.recording_id FROM mm_recording_file_deletions d
+          WHERE {IS_DUE}
+            AND NOT EXISTS (SELECT 1 FROM mm_recordings r
                              WHERE r.id = d.recording_id AND r.status <> 'deleted')
-          ORDER BY COALESCE(last_attempt_at, requested_at)",
-    )
+          ORDER BY d.attempts, COALESCE(d.last_attempt_at, d.requested_at) LIMIT $1"
+    ))
+    .bind(BATCH)
     .fetch_all(pool)
     .await
     {
@@ -229,42 +310,57 @@ pub async fn delete_pending(pool: &PgPool, switch: &SwitchClient) {
         }
     };
     for id in ids {
-        if !delete_files(pool, switch, &id).await {
+        if started.elapsed() > PASS_WITHIN {
+            return;
+        }
+        if !delete_files(pool, switch, &id).await && !is_there(switch).await {
             return;
         }
     }
 }
 
-/// [`delete_pending`] at the start and then every few minutes.
-pub fn spawn(pool: PgPool, switch: Arc<SwitchClient>) {
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(EVERY);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+async fn is_there(switch: &SwitchClient) -> bool {
+    matches!(tokio::time::timeout(ANSWER_WITHIN, switch.health()).await, Ok(Ok(true)))
+}
+
+/// [`delete_pending`] at the start and then every minute, until `cancel`. A request that is
+/// under way then is repeated after the next start.
+pub async fn run(pool: PgPool, switch: Arc<SwitchClient>, cancel: CancellationToken) {
+    // At once, so that a first pass that never ends is noticed.
+    mm_core::metrics_global::heartbeat("recording_file_deletions");
+    let mut tick = tokio::time::interval(EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let work = async {
         loop {
             tick.tick().await;
             delete_pending(&pool, &switch).await;
+            mm_core::metrics_global::heartbeat("recording_file_deletions");
         }
-    });
+    };
+    tokio::select! {
+        _ = cancel.cancelled() => {}
+        _ = work => {}
+    }
 }
 
 /// For recordings that are not on a media server. Best effort: a failure is logged, and the
 /// recording is deleted for everyone all the same.
-async fn delete_without_switch(recording: &Recording) {
-    match recording.storage_backend.as_str() {
-        "local" => match tokio::fs::remove_file(&recording.storage_key).await {
-            Ok(()) => tracing::info!(recording_id = %recording.id, "Deleted local recording file"),
+async fn delete_without_switch(id: &str, storage_backend: &str, storage_key: &str) {
+    match storage_backend {
+        "local" => match tokio::fs::remove_file(storage_key).await {
+            Ok(()) => tracing::info!(recording_id = %id, "Deleted local recording file"),
             Err(e) => tracing::warn!(
-                recording_id = %recording.id, path = %recording.storage_key, error = %e,
+                recording_id = %id, path = %storage_key, error = %e,
                 "Failed to delete local recording file"
             ),
         },
         // Not wired to the storage adapter yet.
         "s3" => tracing::warn!(
-            recording_id = %recording.id, storage_key = %recording.storage_key,
+            recording_id = %id, storage_key = %storage_key,
             "recording deleted, its S3 object is not"
         ),
         other => tracing::warn!(
-            recording_id = %recording.id, backend = %other,
+            recording_id = %id, backend = %other,
             "Unknown storage backend; skipping object delete"
         ),
     }

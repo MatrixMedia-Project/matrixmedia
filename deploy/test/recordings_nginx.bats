@@ -16,6 +16,11 @@ DEBIAN_NGINX=nginx:1.26.3-alpine
 AIO_IMAGE="${MM_TEST_AIO_IMAGE:-$DEBIAN_NGINX}"
 GOOD='exp=99&sig=good'
 
+# All that nginx writes to on the disk is in these folders. With --read-only, and one megabyte
+# for each, a test can fill the disk up.
+DISK=(/run /var/cache/nginx /var/lib/nginx)
+SMALL_DISK=(--read-only --tmpfs /run:size=1m --tmpfs /var/cache/nginx:size=1m --tmpfs /var/lib/nginx:size=1m)
+
 setup_file() {
   if ! docker info >/dev/null 2>&1; then
     [ -z "${CI:-}" ] || { echo "docker is needed in CI" >&2; return 1; }
@@ -64,7 +69,7 @@ CONF
   printf 'WEBVTT\n' > "$T/rec/abc_rec1.en-US.vtt"
 
   docker network create "$NET" >/dev/null
-  docker run -d --name "$ID-web" --network "$NET" -p 127.0.0.1::80 \
+  docker run -d --name "$ID-web" --network "$NET" -p 127.0.0.1::80 "${SMALL_DISK[@]}" \
     -v "$T/web.conf:/etc/nginx/conf.d/default.conf:ro" -v "$T/rec:/recordings:ro" "$IMAGE" >/dev/null
   # mm-web comes up without mm-core: remember what it answers, then start mm-core.
   export WEB AIO DOWN_PICTURE DOWN_VIDEO KEPT KEPT_FROM KEPT_TO
@@ -92,7 +97,7 @@ CONF
 teardown_file() {
   [ -n "${ID:-}" ] || return 0
   # -v: the real all-in-one image has a volume
-  docker rm -fv "$ID-web" "$ID-aio" "$ID-core" "$ID-web2" "$ID-core2" "$ID-other" >/dev/null 2>&1 || true
+  docker rm -fv "$ID-web" "$ID-aio" "$ID-alone" "$ID-core" "$ID-web2" "$ID-core2" "$ID-other" >/dev/null 2>&1 || true
   docker network rm "$NET" "$NET-2" >/dev/null 2>&1 || true
   rm -rf "$T"
 }
@@ -104,13 +109,23 @@ code() { curl -s -o /dev/null -w '%{http_code}' --path-as-is "$@"; }
 # aio NAME [docker args] -- the all-in-one file in its nginx
 aio() {
   local name="$1"; shift
-  docker run -d --name "$ID-$name" "$@" --entrypoint nginx \
+  docker run -d --name "$ID-$name" "${SMALL_DISK[@]}" "$@" --entrypoint nginx \
     -v "$T/aio.conf:/etc/nginx/nginx.conf:ro" -v "$T/rec:/data/recordings:ro" \
     "$AIO_IMAGE" -g 'daemon off;' >/dev/null
 }
 
-# ask BASE NAME -- the status for a link of its own, sig=good-NAME
-ask() { code -m 10 "$1/abc_rec1.webm?exp=99&sig=good-$2"; }
+# ask BASE NAME -- the status for a link of its own, sig=good-NAME; the log shows it as NAME
+ask() { code -m 10 -A "$2" "$1/abc_rec1.webm?exp=99&sig=good-$2"; }
+
+# in_log CONTAINER STATUS NAME -- the log has the request with that name, and its status
+in_log() {
+  local i
+  for i in $(seq 1 40); do
+    docker logs "$ID-$1" 2>&1 | grep "\"GET /_mm/recordings/abc_rec1\.webm HTTP/1\.1\" $2 .*\"$3\"" >/dev/null && return 0
+    sleep .5
+  done
+  echo "$1: the request $3 with status $2 is not in the log:"; docker logs "$ID-$1" 2>&1 | tail -20; return 1
+}
 
 # asked SIG -- how many times mm-core was asked about links with this signature
 asked() { docker logs "$ID-core" 2>&1 | grep -c "^SEEN .* $1\$" || true; }
@@ -272,6 +287,30 @@ expect() {
   [ "$kept" = 200 ]
   # An error is not kept either.
   expect 200 "abc_rec1.webm?exp=99&sig=good-hangs"
+  # Whoever runs the server can see that recordings failed.
+  in_log web 500 hangs
+  in_log aio 500 hangs
+}
+
+@test "a full disk does not stop playback" {
+  for c in web aio; do
+    for d in "${DISK[@]}"; do
+      docker exec "$ID-$c" sh -c "cat /dev/zero > $d/full" 2>/dev/null || true
+      run docker exec "$ID-$c" sh -c "echo more > $d/more"
+      [ "$status" -ne 0 ]
+    done
+  done
+  got="$(ask "$WEB" full-disk) $(ask "$AIO" full-disk)" || true
+  for c in web aio; do docker exec "$ID-$c" rm -f "${DISK[@]/%//full}" "${DISK[@]/%//more}"; done
+  [ "$got" = "200 200" ] || { echo "mm-web and all-in-one: $got"; return 1; }
+}
+
+@test "only nginx can read the links it keeps" {
+  for c in web aio; do
+    dir="$(sed -n 's/^ *proxy_cache_path \([^ ]*\) .*/\1/p' "$T/$c.conf")"
+    run docker exec "$ID-$c" stat -c '%a %U' "$dir"
+    [[ "$output" == "700 nginx" || "$output" == "700 www-data" ]] || { echo "$c: $output"; return 1; }
+  done
 }
 
 @test "mm-web finds an mm-core that was created again with another address" {
@@ -299,6 +338,15 @@ expect() {
 @test "mm-web starts and shows pictures while mm-core is down, but no video" {
   [ "$DOWN_PICTURE" = 200 ]
   [ "$DOWN_VIDEO" = 500 ]
+  in_log web 500 absent
+}
+
+@test "the all-in-one image logs a recording that fails while mm-core is down" {
+  aio alone -p 127.0.0.1::8008
+  base="http://$(docker port "$ID-alone" 8008/tcp | head -1)/_mm/recordings"
+  curl -s -o /dev/null --retry 20 --retry-delay 1 --retry-all-errors "$base/abc_rec1.jpg"
+  [ "$(ask "$base" absent)" = 500 ]
+  in_log alone 500 absent
 }
 
 @test "mm-core gets nothing of the viewer's request but the link" {
@@ -324,15 +372,21 @@ expect() {
   [ "$got" = "403 403" ] || { echo "after a minute: $got"; return 1; }
 }
 
+# The last test, because it reads all that the others left in the logs: requests while mm-core
+# was absent and hanging, and while the disk was full.
 @test "links do not reach the logs" {
-  # one that is served, one refused, one for a file that is gone
-  code "$WEB/abc_rec1.webm?exp=99&sig=good" -H "Referer: $WEB/abc_rec1.webm?exp=99&sig=good"
-  code "$WEB/abc_rec1.webm?exp=99&sig=bad1"; code "$WEB/missing.webm?exp=99&sig=good"
-  code "$WEB/abc_rec1.html?exp=99&sig=bad1"
+  # one that is served, one refused, one for a file that is gone, one for no recording at all
+  for base in "$WEB" "$AIO"; do
+    [ "$(code -A served "$base/abc_rec1.webm?$GOOD" -H "Referer: $base/abc_rec1.webm?$GOOD")" = 200 ]
+    [ "$(code "$base/abc_rec1.webm?exp=99&sig=bad1")" = 403 ]
+    [ "$(code "$base/missing.webm?$GOOD")" = 404 ]
+    [ "$(code "$base/abc_rec1.html?$GOOD")" = 404 ]
+  done
+  in_log web 200 served
   sleep 1
-  # the start, while mm-core was down, is left out: nginx writes the whole request with an error
-  run docker logs --since 3s "$ID-web"
-  grep -qF '"GET /_mm/recordings/abc_rec1.webm HTTP/1.1" 200' <<<"$output"
-  run grep 'sig=' <<<"$output"
-  [ "$status" -eq 1 ]
+  for c in web aio alone web2; do
+    docker inspect "$ID-$c" >/dev/null 2>&1 || continue   # when this test runs alone
+    run bash -c "docker logs '$ID-$c' 2>&1 | grep 'sig='"
+    [ -z "$output" ] || { echo "$c:"; head -20 <<<"$output"; return 1; }
+  done
 }

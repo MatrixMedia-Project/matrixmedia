@@ -100,12 +100,19 @@ _signing_key_to() {
 # versions.env and docker-compose.yml are in it because a release upgrade replaces them:
 # restoring the old config and databases under the NEW pins would start the new images on
 # the old database, and they would migrate it forward again. The templates are in it for the
-# same reason: the next `mmctl upgrade` makes the configuration from them.
+# same reason: the next `mmctl upgrade` makes the configuration from them. The
+# docker-compose.yml.mm-* files hold what an operator wrote; those of the other files are in
+# config.
+#
+# -h: of a link the file it leads to, or a restore would bring nothing back. A link that leads
+# nowhere is left out, GNU tar would fail over it.
 backup_configs() {
   local ts="$1"
   _backup_dir || return 1
-  local items=() key=() f out="$MM_ROOT/backups/config-$ts.tar.gz" stage
+  local items=() key=() dead=() f out="$MM_ROOT/backups/config-$ts.tar.gz" stage
   for f in config .env .env.secrets versions.env docker-compose.yml templates docker-compose.tmpl.yml; do [ -e "$MM_ROOT/$f" ] && items+=("$f"); done
+  for f in "$MM_ROOT"/docker-compose.yml.mm-*; do [ -f "$f" ] && items+=("${f##*/}"); done
+  while IFS= read -r f; do dead+=(--exclude "$f"); done < <(cd "$MM_ROOT" && find -L "${items[@]}" -type l 2>/dev/null)
   stage="$(mktemp -d "$MM_ROOT/backups/.stage.XXXXXX")" || { warn "config backup FAILED (no temp dir)"; return 1; }
   if _signing_key_to "$stage/synapse.signing.key"; then key=(-C "$stage" synapse.signing.key); fi
 
@@ -115,7 +122,7 @@ backup_configs() {
   # that leaves a TRUNCATED tarball with a current mtime — which every freshness check then
   # trusts as a rollback point.
   # ${key[@]+...}: an empty array is "unbound" under set -u on bash < 4.4 (macOS bash 3.2).
-  if ! ( umask 077; tar czf "$out" -C "$MM_ROOT" "${items[@]}" ${key[@]+"${key[@]}"} ); then
+  if ! ( umask 077; tar czhf "$out" ${dead[@]+"${dead[@]}"} -C "$MM_ROOT" "${items[@]}" ${key[@]+"${key[@]}"} ); then
     rm -rf "$stage"
     rm -f "$out"        # leave no partial file for a freshness check to believe in
     warn "config backup FAILED (tar)"

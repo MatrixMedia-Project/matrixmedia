@@ -159,7 +159,59 @@ _newer_templates() {   # what a release with other configuration files leaves in
   grep -q '^docker restart matrixmedia-mm-web-1 ' "$LOG"
 }
 
+# The files are kept under version control, say, and config/ has links to them. The link itself is
+# older than every start of the container.
+@test "a linked config file comes into use, and the backup has what it held" {
+  _installed; mkdir "$MM_ROOT/vault"
+  local f
+  for f in nginx.conf mm-postgres-pg_hba.conf; do mv "$MM_ROOT/config/$f" "$MM_ROOT/vault/$f"; ln -s "../vault/$f" "$MM_ROOT/config/$f"; done
+  _starts matrixmedia-mm-web-1; _starts matrixmedia-mm-postgres-1; _later
+  _newer_templates; _new_hba '# v2'
+  _upgrade
+  [ -L "$MM_ROOT/config/nginx.conf" ]
+  [ "$(cat "$MM_ROOT/vault/nginx.conf")" = 'server example.com; # v2' ]
+  grep -q '^docker restart matrixmedia-mm-web-1 ' "$LOG" || { cat "$LOG"; false; }
+  grep -q '# v2' "$RUN/hba-in-use"
+  [ "$(tar xzOf "$MM_ROOT"/backups/config-*.tar.gz config/nginx.conf)" = 'server example.com; # v1' ]
+  tar xzOf "$MM_ROOT"/backups/config-*.tar.gz "$HBA" | grep -q mm_admin
+  : > "$LOG"; _later; _upgrade
+  ! grep -q '^docker restart' "$LOG" || false
+}
+
+# The record says what the containers ran with at the end of the last upgrade. One that was
+# started since may have read something else.
+@test "a file that was changed for a while and is right again comes back into use" {
+  _installed; cp "$MM_ROOT/config/nginx.conf" "$MM_ROOT/good"; _later
+  echo '# all open, for debugging' >> "$MM_ROOT/config/nginx.conf"
+  _starts matrixmedia-mm-web-1; _later                 # mmctl restart mm-web
+  cp "$MM_ROOT/good" "$MM_ROOT/config/nginx.conf"
+  _upgrade
+  [ "$(grep '^docker restart' "$LOG")" = "docker restart matrixmedia-mm-web-1 " ] || { cat "$LOG"; false; }
+  : > "$LOG"; _later; _upgrade
+  ! grep -q '^docker restart' "$LOG" || false
+}
+
 # ── the files somebody edited ────────────────────────────────────────────────
+
+@test "a .mm-new file somebody is working in stays, is named, and is in the backup" {
+  _installed
+  local f
+  for f in config/nginx.conf docker-compose.yml; do echo '# mine' >> "$MM_ROOT/$f"; done
+  _newer_templates; _upgrade
+  for f in config/nginx.conf docker-compose.yml; do echo '# merged by hand' >> "$MM_ROOT/$f.mm-new"; done
+  _template nginx.tmpl.conf 'server ${MM_DOMAIN}; # v3'; echo 'services: {} # v3' > "$MM_ROOT/docker-compose.tmpl.yml"; _own_folder_as_installed
+  rm -rf "$MM_ROOT/backups"
+  _upgrade
+  for f in config/nginx.conf docker-compose.yml; do
+    grep -q '# merged by hand' "$MM_ROOT/$f.mm-new" || { echo "lost: $f.mm-new"; false; }
+    [[ "$output" == *"changed these"*"$MM_ROOT/$f.mm-new"* ]] || { echo "$output"; false; }
+    tar xzOf "$MM_ROOT"/backups/config-*.tar.gz "$f.mm-new" | grep -q '# merged by hand'
+  done
+  # Put to use, they are out of the way for the version that came in between.
+  for f in config/nginx.conf docker-compose.yml; do cp "$MM_ROOT/$f.mm-new" "$MM_ROOT/$f"; rm "$MM_ROOT/$f.mm-new"; done
+  _upgrade
+  [ "$(cat "$MM_ROOT/config/nginx.conf.mm-new" "$MM_ROOT/docker-compose.yml.mm-new")" = "$(printf 'server example.com; # v3\nservices: {} # v3')" ]
+}
 
 @test "a hand-edited file stays, the new version goes beside it, and the end of the run says so" {
   _installed

@@ -82,6 +82,16 @@ DAY=86400
 
 # A release upgrade replaces versions.env and docker-compose.yml. Restoring the config
 # and databases without the old pins would start the NEW images on the OLD database.
+# A restore that brings back only the link brings back nothing.
+@test "the config backup has what a linked file holds, and a link that leads nowhere does not stop it" {
+  mkdir "$MM_ROOT/vault"; echo 'S=1' > "$MM_ROOT/vault/s"; echo linked > "$MM_ROOT/vault/n"
+  ln -s vault/s "$MM_ROOT/.env.secrets"; ln -s ../vault/n "$MM_ROOT/config/nginx.conf"; ln -s gone "$MM_ROOT/config/dead.conf"
+  run backup_configs 20260714-000000
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  mkdir "$MM_ROOT/out"; tar xzf "$MM_ROOT/backups/config-20260714-000000.tar.gz" -C "$MM_ROOT/out"
+  rm -r "$MM_ROOT/vault"
+  [ "$(cat "$MM_ROOT/out/.env.secrets" "$MM_ROOT/out/config/nginx.conf" "$MM_ROOT/out/config/a.yaml")" = "$(printf 'S=1\nlinked\nx')" ]
+}
 @test "the config backup carries versions.env and docker-compose.yml" {
   echo 'MM_VERSION=0.10.0' > "$MM_ROOT/versions.env"; echo 'services: {}' > "$MM_ROOT/docker-compose.yml"
   backup_configs 20260714-000000 2>/dev/null

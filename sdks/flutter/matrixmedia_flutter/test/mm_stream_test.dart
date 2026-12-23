@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:livekit_client/livekit_client.dart' hide TimeoutException;
 import 'package:matrixmedia_flutter/src/mm_api_client.dart';
 import 'package:matrixmedia_flutter/src/mm_stream.dart';
 import 'package:matrixmedia_flutter/src/mm_types.dart';
@@ -13,6 +14,9 @@ class _FakeMedia extends PlatformWebRTC {
   _FakeMedia(this.log, {this.fails = false});
   final List<String> log;
   final bool fails;
+
+  /// When set, closing takes until it completes.
+  Completer<void>? closing;
 
   @override
   Future<void> connectViaSwitch(
@@ -26,14 +30,22 @@ class _FakeMedia extends PlatformWebRTC {
   Future<void> disconnect({bool isHost = false}) async {
     log.add('media off');
     if (fails) throw StateError('close failed');
+    await closing?.future;
   }
 }
+
+class _Participant extends Fake implements RemoteParticipant {}
+
+class _Publication extends Fake implements RemoteTrackPublication {}
+
+class _Track extends Fake implements Track {}
 
 MMStream _stream(
   List<String> log,
   Future<http.Response> Function() answer, {
   required bool isHost,
   bool mediaFails = false,
+  _FakeMedia? media,
 }) => MMStream(
   api: MMApiClient(
     baseUrl: 'https://mm.example',
@@ -52,7 +64,7 @@ MMStream _stream(
     startedAt: DateTime.utc(2026, 6, 7),
   ),
   isHost: isHost,
-  webrtc: _FakeMedia(log, fails: mediaFails),
+  webrtc: media ?? _FakeMedia(log, fails: mediaFails),
 );
 
 Future<http.Response> _ok() async => http.Response('{"viewers":1}', 200);
@@ -129,6 +141,74 @@ void main() {
       }),
     );
     expect(log.where((l) => l.startsWith('direct')), isEmpty);
+  });
+
+  test('a LiveKit room that was left changes nothing any more', () async {
+    final media = _FakeMedia([])..closing = Completer();
+    final stream = _stream(
+      [],
+      () async => http.Response('{"viewers":5}', 200),
+      isHost: false,
+      media: media,
+    );
+    // Nobody answers there, but the room is there and says what happens in it.
+    await expectLater(
+      stream.connect('http://127.0.0.1:9', 'token'),
+      throwsA(anything),
+    );
+    final room = stream.room!;
+    Future<void> say(RoomEvent event) async {
+      // ignore: invalid_use_of_internal_member
+      room.events.emit(event);
+      await Future<void>.delayed(Duration.zero);
+    }
+
+    final participant = _Participant();
+    final publication = _Publication();
+    final subscribed = TrackSubscribedEvent(
+      participant: participant,
+      publication: publication,
+      track: _Track(),
+    );
+    await say(subscribed);
+    expect(stream.remoteTracks, [publication]);
+
+    // Left, and joined again over mm-switch while the room still closes.
+    final leaving = stream.leave();
+    await stream.connectViaSwitch('https://switch.example', 'stream-s1');
+    await Future<void>.delayed(Duration.zero);
+    expect(stream.viewerCount, 5);
+    var told = 0;
+    stream.addListener(() => told++);
+    for (final event in <RoomEvent>[
+      const RoomReconnectedEvent(),
+      subscribed,
+      TrackUnsubscribedEvent(
+        participant: participant,
+        publication: publication,
+        track: _Track(),
+      ),
+      ParticipantConnectedEvent(participant: participant),
+      ParticipantDisconnectedEvent(participant: participant),
+      RoomDisconnectedEvent(),
+    ]) {
+      await say(event);
+      expect(
+        (
+          stream.connected,
+          stream.viewerCount,
+          stream.remoteTracks.length,
+          told,
+        ),
+        (true, 5, 0, 0),
+        reason: '${event.runtimeType}',
+      );
+    }
+
+    media.closing!.complete();
+    await leaving;
+    expect(stream.connected, isTrue);
+    stream.dispose();
   });
 
   group('viewer count', () {

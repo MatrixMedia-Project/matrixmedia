@@ -61,17 +61,21 @@ class PlatformWebRTC {
   /// Rebuilds the rendered stream around the newest video track after
   /// a codec change announced on mm-control (ad VP8 -> programme H264
   /// would otherwise leave the renderer on the ended ad track).
-  Future<void> _handleCodecSwitch(String codec) async {
+  Future<void> _handleCodecSwitch(String codec, int run) async {
     if (_viewerVideoTracks.isEmpty) return;
     final active = _viewerVideoTracks.last;
     final rebuilt = await createLocalMediaStream('switch-active');
+    // Left meanwhile: the picture may be the one of the next connection.
+    if (run != _viewerRun) return;
     final old = _switchMediaStream;
     if (old != null) {
       for (final track in old.getAudioTracks()) {
         await rebuilt.addTrack(track);
+        if (run != _viewerRun) return;
       }
     }
     await rebuilt.addTrack(active);
+    if (run != _viewerRun) return;
     _switchMediaStream = rebuilt;
     debugPrint(
       '[PlatformWebRTC-mobile] codec switch to $codec: rendering newest video track',
@@ -192,13 +196,14 @@ class PlatformWebRTC {
     _checkWatching(run);
     _controlChannel = control;
     control.onMessage = (RTCDataChannelMessage message) {
+      if (run != _viewerRun) return;
       if (message.isBinary) return;
       // Codec handoff (ad <-> programme across VP8/H264): follow the
       // switch's announcement or the renderer keeps the ended ad track.
       try {
         final msg = jsonDecode(message.text) as Map<String, dynamic>;
         if (msg['type'] == 'codec') {
-          _handleCodecSwitch('${msg['video']}');
+          _handleCodecSwitch('${msg['video']}', run);
           return;
         }
       } catch (_) {

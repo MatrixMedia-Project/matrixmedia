@@ -20,9 +20,10 @@ import 'package:matrixmedia_flutter/src/webrtc_platform.dart';
 external JSAny? _eval(JSString code);
 
 /// A camera and a microphone without a device or a question, a list of the
-/// peer connections made, and the other end of one, which answers an offer.
+/// peer connections and data channels made, and the other end of one, which
+/// answers an offer.
 const _page = '''
-window.mmTest = { tracks: [], connections: [], permission: null };
+window.mmTest = { tracks: [], connections: [], channels: [], permission: null };
 (() => {
   // This runs before each test, and wraps the browser's own only.
   const Real = (window.mmReal ??= window.RTCPeerConnection);
@@ -32,6 +33,11 @@ window.mmTest = { tracks: [], connections: [], permission: null };
     // debug build, and tests are one.
     pc.createOffer = async (options) =>
       new RTCSessionDescription(await Real.prototype.createOffer.call(pc, options ?? {}));
+    pc.createDataChannel = (label) => {
+      const channel = Real.prototype.createDataChannel.call(pc, label);
+      mmTest.channels.push(channel);
+      return channel;
+    };
     mmTest.connections.push(pc);
     return pc;
   };
@@ -315,6 +321,83 @@ void main() {
       final accepted = await _accept(request);
       await leaveAndJoin(first, () => answer.complete(accepted));
       expect(_made, 2);
+    });
+
+    // A browser says little about a connection that was closed, so the events
+    // are made here.
+    test('what the earlier connection still says is not heard', () async {
+      final heard = <String>[];
+      stream.captionBatches.listen((b) => heard.addAll(b.map((s) => s.text)));
+      await join(_accept);
+      await stream.leave();
+      await join(_accept);
+      // The new one has said by then all it has to say.
+      await until(
+        () =>
+            _count(
+              "['connected', 'completed'].includes(mmTest.connections[1].iceConnectionState) ? 1 : 0",
+            ) ==
+            1,
+      );
+      await Future<void>.delayed(const Duration(seconds: 1));
+      final picture = webrtc.switchMediaStream!;
+      var told = 0;
+      stream.addListener(() => told++);
+
+      String track(int connection) =>
+          (_eval(
+                    '''(() => {
+          const pc = new mmReal();
+          const transceiver = pc.addTransceiver('video');
+          const { receiver } = transceiver;
+          mmTest.connections[$connection].dispatchEvent(new RTCTrackEvent(
+            'track', { receiver, transceiver, track: receiver.track }));
+          return receiver.track.id;
+        })()'''
+                        .toJS,
+                  )!
+                  as JSString)
+              .toDart;
+      void ice(int connection) => _eval(
+        'mmTest.connections[$connection].dispatchEvent('
+                "new Event('iceconnectionstatechange'))"
+            .toJS,
+      );
+      Future<void> say(int connection, Map<String, Object> message) async {
+        final data = jsonEncode(jsonEncode(message));
+        _eval(
+          'mmTest.channels[$connection].dispatchEvent('
+                  "new MessageEvent('message', { data: $data }))"
+              .toJS,
+        );
+        await Future<void>.delayed(Duration.zero);
+      }
+
+      Map<String, Object> caption(String text) => {
+        'type': 'caption',
+        'segments': [
+          {'id': '1', 'text': text, 'final': true},
+        ],
+      };
+      const codec = {'type': 'codec', 'video': 'h264'};
+
+      final newest = track(1);
+      expect(told, 1);
+      told = 0;
+      ice(0);
+      expect(stream.connected, isTrue);
+      track(0);
+      await say(0, codec);
+      expect(webrtc.switchMediaStream, same(picture));
+      await say(0, caption('old'));
+      expect(heard, isEmpty);
+      expect(told, 0);
+
+      await say(1, caption('new'));
+      expect(heard, ['new']);
+      await say(1, codec);
+      expect(told, 1);
+      expect(webrtc.switchMediaStream!.getVideoTracks().single.id, newest);
     });
   });
 }

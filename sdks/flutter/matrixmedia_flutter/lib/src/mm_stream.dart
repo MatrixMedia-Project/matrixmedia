@@ -258,27 +258,36 @@ class MMStream extends ChangeNotifier {
     final room = _room;
     if (room == null) return;
 
-    room.addListener(_onRoomEvent);
+    // A room that was left still closes, and says so. By then the stream may
+    // have been joined again.
+    room.addListener(() {
+      if (identical(room, _room)) _onRoomEvent();
+    });
 
     // Listen for track events
     room.createListener()
       ..on<TrackSubscribedEvent>((event) {
+        if (!identical(room, _room)) return;
         _remoteTracks.add(event.publication);
         _notify();
       })
       ..on<TrackUnsubscribedEvent>((event) {
+        if (!identical(room, _room)) return;
         _remoteTracks.remove(event.publication);
         _notify();
       })
       ..on<ParticipantConnectedEvent>((event) {
+        if (!identical(room, _room)) return;
         _viewerCount = room.remoteParticipants.length + 1;
         _notify();
       })
       ..on<ParticipantDisconnectedEvent>((event) {
+        if (!identical(room, _room)) return;
         _viewerCount = room.remoteParticipants.length + 1;
         _notify();
       })
       ..on<RoomDisconnectedEvent>((event) {
+        if (!identical(room, _room)) return;
         _connected = false;
         _notify();
       });

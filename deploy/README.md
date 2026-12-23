@@ -169,11 +169,16 @@ writes in `config/.rendered`.
 |---|---|---|
 | is what mmctl wrote | makes it anew; the backup has the one before | make it anew |
 | was edited since | leaves it, writes the new version beside it as `<file>.mm-new` | make it anew, keep yours as `<file>.mm-yours-<time>` |
-| has no record (a server from before the record) and differs from its template | as edited | as edited |
+| has no record (a server, or a restored backup, from before the record) and differs from its template | as edited | as edited |
 
 After an upgrade that names a `.mm-new` file: compare the two (`diff` shows passwords), copy
 over what is missing or take the new one whole with `cp <file>.mm-new <file>` (`cp`, not `mv`:
 the file keeps its owner and mode), delete the `.mm-new` file and run `mmctl upgrade` again.
+You can merge inside the `.mm-new` file: an upgrade leaves one that you changed alone.
+
+A value in `.env` with a space or a special character needs quotes: `NAME='My Server'`. mmctl
+stops before it changes anything when it finds a line that bash and docker compose would read
+differently, and names the file and the line.
 
 Safeguards:
 
@@ -185,6 +190,13 @@ Safeguards:
 - `mm-postgres-pg_hba.conf` and `mm-postgres-postgresql.conf` go first, on their own: Postgres
   reads the new rules before they are in force, then mm-core's login is tried. If either
   fails, the old files are put back and the upgrade stops.
+- Ctrl-C or a lost connection while the files are being replaced puts the old ones back. After
+  a power failure or a `kill -9` the next `mmctl upgrade`, or run of the installer, does that
+  before it takes its backup.
+- `mmctl upgrade`, `init`, `rotate`, `restore` and the installer never run beside each other: the
+  second one stops at once and names the first.
+- A file may be a link. It stays one through an upgrade. The backup has its content, so after a
+  restore it is a file of its own.
 - Templates of another release than the images are not used. That is the case after a restore
   of a backup from before backups held the templates.
 

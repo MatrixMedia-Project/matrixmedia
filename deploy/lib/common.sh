@@ -52,6 +52,31 @@ compose_env_files() {
   COMPOSE_PROFILES="$(profiles_from_env "$MM_ROOT/.env")"; export COMPOSE_PROFILES
 }
 
+# ── Checksums of the files mmctl writes ──────────────────────────────────────
+#
+# Kept in $MM_ROOT/config, one "<sha256> <path below $MM_ROOT>" per line. They lie beside the
+# files they are about, so a backup and a restore carry both together. No secret in them.
+#
+#   .rendered   what the last render made of each file. A file that still has this checksum is
+#               mmctl's own and may be replaced; any other was edited by somebody.
+
+# _sha256 FILE -- print FILE's checksum; nothing when it cannot be read.
+_sha256() { { sha256sum "$1" 2>/dev/null || shasum -a 256 "$1" 2>/dev/null; } | cut -d' ' -f1; }
+
+# _sum_of LIST PATH -- print the checksum LIST has for PATH, or nothing.
+_sum_of() { awk -v p="$2" '$2 == p { print $1; exit }' "$MM_ROOT/config/$1" 2>/dev/null || true; }
+
+# _note_sum LIST PATH SUM -- set PATH's checksum in LIST (mode 0600; atomic rename).
+_note_sum() {
+  local list="$MM_ROOT/config/$1" tmp
+  if [ "$(_sum_of "$1" "$2")" = "$3" ]; then return 0; fi
+  tmp="$(mktemp "$list.XXXXXX")" || return 1
+  if { awk -v p="$2" '$2 != p' "$list" 2>/dev/null || true; printf '%s %s\n' "$3" "$2"; } > "$tmp" \
+     && mv "$tmp" "$list"; then return 0; fi
+  rm -f "$tmp"
+  return 1
+}
+
 # ── Install steps (the machine-readable progress protocol) ───────────────────
 #
 # install.sh announces each step as it starts. The guided setup (lib/wizard.sh) draws them

@@ -100,8 +100,11 @@ preflight "$DOMAIN"
 # upgrade (main is the newest release), and the backup is its only way back.
 preinstall_backup
 mm_step config
+remember_rendered     # before the templates it needs are replaced
 cp -r "$HERE/templates" "$MM_ROOT/"; cp "$HERE/docker-compose.tmpl.yml" "$MM_ROOT/"
 cp "$HERE/versions.env" "$MM_ROOT/"   # the pinned image set; passed to compose ahead of .env
+# The release these templates are of: `mmctl upgrade` renders them only for its own images.
+sed -n 's/^MM_VERSION=//p' "$HERE/versions.env" | head -1 > "$MM_ROOT/templates/.release"
 MM_TEMP_MODE=false
 if [ "$NODOMAIN" -eq 1 ]; then
   DOMAIN="$(sslip_domain "$PUBLIC_IP")"; MM_TEMP_MODE=true
@@ -258,6 +261,7 @@ if [ "$PAYMENTS" = false ] && [ -n "${MM_STRIPE_SECRET_KEY:-}" ] && [ -n "${MM_S
 elif [ "$PAYMENTS" = false ]; then log "payments are off (no Stripe keys given). To take payments: Operator Console → System → Settings → Monetization, enter the Stripe secret key and the two webhook secrets (own account and Connect), turn payments on, then Apply & restart."; fi
 [ "$MM_TEMP_MODE" = "true" ] && warn "TEMP install: expect a browser certificate warning; this server cannot federate and its identity is disposable."
 install_nightly_job
+[ -z "${MM_REPLACED_EDITS:-}" ] || warn "configuration files that mmctl had not written were replaced. Copy what you still need out of these, then delete them:$MM_REPLACED_EDITS"
 # The machine-readable summary (lib/common.sh: the progress protocol). No secret in it:
 # where the owner's password is kept, never the password.
 write_install_result "$MM_ROOT/install-result.json" "$DOMAIN" "$ADMIN_USER" "$MM_TEMP_MODE" "$DEMO" "$PAYMENTS"

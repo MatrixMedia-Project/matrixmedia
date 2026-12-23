@@ -5325,8 +5325,8 @@ async fn start_recording(
         return Err(MMError::api(ErrorCode::InvalidRequest, "stream is not active").into());
     }
 
-    // The demotion ladder's gate (§17.4). This handler is the only way a recording
-    // starts or resumes, so one check here covers both. Without it, a recording the
+    // The demotion ladder's gate (§17.4), for a start and a resume. The other way a
+    // recording goes on, `recording_restart`, has the same check. Without it, a recording the
     // ladder stopped on a low balance came back the moment the host pressed record.
     if let Some(refusal) =
         crate::ladder_actuator::recording_refusal(state.pg_pool.as_ref(), &stream.id).await
@@ -5358,7 +5358,7 @@ async fn start_recording(
     // egress below (the `_seg{N}.mp4` path).
     if let Some(switch) = state.origin_switch() {
         let start = RecordingStart { pool: state.pg_pool.clone(), switch, stream: stream.clone() };
-        match start.run().await {
+        match start.press().await {
             Ok(recording_id) => {
                 return Ok(Json(StartRecordingResponse {
                     segment: recording_part(&stream.id, &recording_id).unwrap_or(1),
@@ -5368,6 +5368,9 @@ async fn start_recording(
                 }));
             }
             Err(StartFailure::Error(e)) => return Err(e.into()),
+            Err(StartFailure::Overtaken) => {
+                return Err(MMError::api(ErrorCode::InvalidRequest, "stream is not active").into());
+            }
             Err(StartFailure::NoSource) => {
                 tracing::info!(stream_id = %stream.id, "Source not in mm-switch, falling back to LiveKit egress");
             }

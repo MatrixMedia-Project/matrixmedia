@@ -48,7 +48,9 @@ use mm_matrix::client::HomeserverClient;
 use mm_matrix::events;
 use mm_sfu::SfuAdapter;
 
+use crate::recording_restart::Restarts;
 use crate::state::SharedState;
+use crate::stream_pause::SourceState;
 
 /// The slice of application state the marker lifecycle actually needs.
 #[derive(Clone, Copy)]
@@ -1146,7 +1148,9 @@ pub fn sweep_considers_occupied(room: RoomLookup, switch_live: Option<bool>) -> 
 /// Time limit of the sweep's one mm-switch source listing per tick.
 pub const SWITCH_LIST_TIMEOUT_SECS: u64 = 5;
 
-/// The ids of the WebRTC publisher sources mm-switch lists as active, for one sweep tick.
+/// The ids of the WebRTC publisher sources that `states`, one tick's source list of mm-switch
+/// ([`switch_source_states_within`](crate::stream_pause::switch_source_states_within)), has as
+/// active.
 ///
 /// Only a source that is `active` AND of type `webrtc` counts. The switch clears a WebRTC
 /// publisher source's `active` when its PeerConnection fails or closes, so "active" there
@@ -1155,32 +1159,8 @@ pub const SWITCH_LIST_TIMEOUT_SECS: u64 = 5;
 /// clears it — counting it could keep a broadcast alive forever after a fatal LiveKit
 /// disconnect — so a broadcast on that path keeps the LiveKit rule (the switch's own bot is a
 /// participant in the LiveKit room). File sources are not publishers either.
-///
-/// `None` — and one `warn!` — when the list is unavailable (an error, a 401, or no answer within
-/// [`SWITCH_LIST_TIMEOUT_SECS`]), and `None` without any I/O when there is no switch client.
-/// "Unknown" is never an empty set: an empty set would say "the switch carries nothing".
-pub async fn switch_live_sources(switch: Option<&SwitchClient>) -> Option<HashSet<String>> {
-    switch_live_sources_within(switch, Duration::from_secs(SWITCH_LIST_TIMEOUT_SECS)).await
-}
-
-/// [`switch_live_sources`] with an explicit time limit (tests use a short one).
-pub async fn switch_live_sources_within(
-    switch: Option<&SwitchClient>,
-    limit: Duration,
-) -> Option<HashSet<String>> {
-    let states = crate::stream_pause::switch_source_states_within(
-        switch,
-        limit,
-        "the sweep judges unmarked streams by LiveKit alone and leaves paused streams as they are",
-    )
-    .await?;
-    Some(
-        states
-            .into_iter()
-            .filter(|(_, state)| state.active)
-            .map(|(id, _)| id)
-            .collect(),
-    )
+pub fn switch_live_sources(states: &HashMap<String, SourceState>) -> HashSet<String> {
+    states.iter().filter(|(_, state)| state.active).map(|(id, _)| id.clone()).collect()
 }
 
 /// Outcome of one liveness sweep tick.
@@ -1245,6 +1225,7 @@ pub const SWEEP_STREAM_LIMIT: u32 = 1000;
 #[derive(Default)]
 pub struct StreamSweeper {
     empty_since: HashMap<String, Instant>,
+    restarts: Restarts,
 }
 
 impl StreamSweeper {
@@ -1485,23 +1466,43 @@ pub async fn sweep_tick(
 
 /// One sweep tick over the shared handler state (called from the mm-server ticker).
 /// Reads both rules from the live config each tick, so a change applies without a restart.
-/// Lists mm-switch's active sources once per tick — and only while the liveness rule is
-/// on (the duration cap needs no liveness) — so a paused liveness sweep never calls the
-/// switch.
+/// Then recordings that lost their recorder go on ([`crate::recording_restart`]), whatever the
+/// rules.
+///
+/// Lists mm-switch's sources at most once per tick: while the liveness rule is on (the
+/// duration cap needs no liveness), or a recording should be running. Otherwise a paused
+/// liveness sweep never calls the switch.
 pub async fn run_stream_sweep(state: &SharedState, sweeper: &mut StreamSweeper) -> SweepReport {
     let cfg = state.config();
-    let live_sources = if sweep_grace(&cfg).is_some() {
-        match state.origin_switch_ref() {
-            Some(switch) => switch_live_sources(Some(switch.as_ref())).await,
-            // No switch configured: nothing is live there, so a paused stream still ends at
-            // the limit. For an unmarked stream `None` and `Some(false)` judge the same.
-            None => Some(HashSet::new()),
-        }
+    let liveness = sweep_grace(&cfg).is_some();
+    // Before the list: a recording has its row after its recorder, so one that is read here
+    // and has no recorder in the list has lost it.
+    let recordings = crate::recording_restart::running(state).await;
+    let switch = state.origin_switch_ref();
+    let states = if liveness || !recordings.is_empty() {
+        crate::stream_pause::switch_source_states_within(
+            switch.map(|c| c.as_ref()),
+            Duration::from_secs(SWITCH_LIST_TIMEOUT_SECS),
+            "the sweep judges unmarked streams by LiveKit alone and leaves paused streams and recordings as they are",
+        )
+        .await
     } else {
         None
     };
+    // "Unknown" (`None`) is never an empty set: an empty set says "the switch carries nothing".
+    let live_sources = match (liveness, switch) {
+        (false, _) => None,
+        (true, Some(_)) => states.as_ref().map(switch_live_sources),
+        // No switch configured: nothing is live there, so a paused stream still ends at
+        // the limit. For an unmarked stream `None` and `Some(false)` judge the same.
+        (true, None) => Some(HashSet::new()),
+    };
     let ctx = EndContext::from_state(state, &cfg);
-    sweep_tick(&cfg, &ctx, live_sources.as_ref(), sweeper).await
+    let report = sweep_tick(&cfg, &ctx, live_sources.as_ref(), sweeper).await;
+    if let Some(states) = &states {
+        sweeper.restarts.run(state, recordings, states).await;
+    }
+    report
 }
 
 #[cfg(test)]

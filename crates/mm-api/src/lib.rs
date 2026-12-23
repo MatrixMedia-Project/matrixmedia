@@ -32,6 +32,7 @@ pub mod honeypot;
 pub mod internal;
 pub mod recording_files;
 pub mod recording_links;
+mod recording_restart;
 mod recording_start;
 pub mod reserved_names;
 pub mod legal;

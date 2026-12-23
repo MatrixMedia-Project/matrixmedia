@@ -238,6 +238,13 @@ pub struct SwitchSource {
     /// Why it is paused (`host`, `publisher_gone`); mm-switch omits it when not paused.
     #[serde(default)]
     pub pause_reason: Option<String>,
+    /// The state of its recorder: `none`, `recording`, `paused`, `failed` or `finished`.
+    /// `None` from a build that does not say.
+    #[serde(default)]
+    pub recorder: Option<String>,
+    /// The recording of that recorder. An older mm-switch does not say.
+    #[serde(default)]
+    pub recording_id: Option<String>,
 }
 
 /// One source's cumulative egress within one epoch.
@@ -311,9 +318,19 @@ pub struct FinalisedRecording {
 }
 
 impl FinalisedRecording {
+    /// Was there anything to close?
+    pub fn closed(&self) -> bool {
+        !self.state.is_empty()
+    }
+
+    /// The recorder gave up on it.
+    pub fn failed(&self) -> bool {
+        self.state == "failed"
+    }
+
     /// The id of the recording, when the recorder gave up on it.
     pub fn failed_id(&self) -> Option<&str> {
-        if self.state != "failed" {
+        if !self.failed() {
             return None;
         }
         self.recording_id.as_deref().or_else(|| recording_of_path(&self.path))

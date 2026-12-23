@@ -269,6 +269,12 @@ async fn fan_out(
     }
 }
 
+/// Is anybody asked for a tier? Without subscriptions everybody may watch, whatever tier is
+/// stored, so everybody is told.
+fn tiers_count(state: &SharedState) -> bool {
+    state.entitlement_service.is_some()
+}
+
 /// Fan a go-live update out to those of the creator's followers who may watch the stream.
 async fn notify_go_live(
     ctx: &MarkerContext<'_>,
@@ -300,7 +306,12 @@ pub fn spawn_notify_go_live(
     let state = state.clone();
     let stream = stream.clone();
     tokio::spawn(async move {
-        let min_tier = match crate::client::tier_to_watch(&state, &stream.id).await {
+        let tier = if tiers_count(&state) {
+            crate::client::tier_to_watch(&state, &stream.id).await
+        } else {
+            Ok(None)
+        };
+        let min_tier = match tier {
             Ok(tier) => tier.unwrap_or(0),
             // Not "free": the title of a paid stream is for those who pay for it.
             Err(e) => {
@@ -369,6 +380,7 @@ pub(crate) fn spawn_notify_new_videos(
             // Read now: it may have been hidden, deleted or put behind a tier while it waited.
             // Its own tier is the whole answer, it includes the stream's from the start.
             let min_tier = match state.db.get_recording(&content.recording_id).await {
+                Ok(Some(r)) if r.status == "ready" && !tiers_count(&state) => 0,
                 Ok(Some(r)) if r.status == "ready" => r.min_tier_level.unwrap_or(0),
                 Ok(_) => continue,
                 Err(e) => {

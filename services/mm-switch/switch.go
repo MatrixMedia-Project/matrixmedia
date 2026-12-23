@@ -486,9 +486,14 @@ type ViewerInfo struct {
 // usually still playable — WebM tolerates streaming writes — but the control-plane
 // state was wrong and the recording never became a VOD).
 //
+// Only the files are closed. The process ends right after this, so the picture and the MP4
+// would only be cut off; mm-core asks for them after the restart (handleConvertToMP4).
+// All at once: closing one takes about a second, and longer on a slow disk, and the
+// process is killed soon after the signal.
+//
 // Returns the number of recorders finalised.
 func (ms *MediaSwitch) FinaliseAllRecorders() int {
-	// Snapshot under the lock; Finalise() takes recorder/source locks of its own,
+	// Snapshot under the lock; closeFile() takes recorder/source locks of its own,
 	// so calling it while holding ms.mu would risk a lock-order inversion.
 	ms.mu.RLock()
 	pending := make([]*WebMRecorder, 0, len(ms.recorders))
@@ -497,8 +502,10 @@ func (ms *MediaSwitch) FinaliseAllRecorders() int {
 	}
 	ms.mu.RUnlock()
 
+	var closing sync.WaitGroup
 	for _, r := range pending {
-		r.Finalise()
+		closing.Go(func() { r.closeFile() })
 	}
+	closing.Wait()
 	return len(pending)
 }

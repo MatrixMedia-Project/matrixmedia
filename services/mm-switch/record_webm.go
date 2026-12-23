@@ -27,12 +27,10 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -635,24 +633,38 @@ func (r *WebMRecorder) resumeLocked() {
 	log.Printf("[recorder:%s] resumed", r.id)
 }
 
-// Finalise closes the WebM trailer + file and unsubscribes from the
-// source. Idempotent; if the recorder is closed or failed already, it only
-// waits for that to be complete. In async mode the bounded queue is flushed first,
+// Finalise closes the recording (see closeFile) and then makes its picture and its MP4 in
+// the background. Idempotent.
+func (r *WebMRecorder) Finalise() {
+	// From before the state changes until the picture and the MP4 are written.
+	release, _ := recordingsInUse.hold(r.id)
+	if !r.closeFile() {
+		release()
+		return
+	}
+	// Seeded before the goroutine, so an immediate status poll reads "pending".
+	setTranscodeState(r.id, "pending")
+	go func() {
+		defer release()
+		completeRecording(r.id, r.path)
+	}()
+}
+
+// closeFile closes the WebM trailer + file and unsubscribes from the
+// source. If the recorder is closed or failed already, it only waits for that to be
+// complete, and returns false. In async mode the bounded queue is flushed first,
 // with a drain timeout so a wedged disk can't hang the HTTP handler.
 //
 // NOTE: unsubscription deliberately happens *outside* r.mu. The
 // fan-out path locks source.RLock → r.mu (onPacket), while unsubFn
 // locks the source mutex — running it under r.mu was a latent ABBA
 // deadlock in the pre-Phase-1 code.
-func (r *WebMRecorder) Finalise() {
-	// From before the state changes until the picture and the MP4 are written.
-	release, _ := recordingsInUse.hold(r.id)
+func (r *WebMRecorder) closeFile() bool {
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
-		release()
 		r.waitClosed()
-		return
+		return false
 	}
 	r.closed = true
 	r.state = RecordingFinished
@@ -711,9 +723,6 @@ func (r *WebMRecorder) Finalise() {
 	if at != nil {
 		at.Close()
 	}
-	r.fileClosed()
-	r.waitClosed()
-	log.Printf("[recorder:%s] finalised → %s", r.id, r.path)
 	// Record the finalised file size + playback duration so the status
 	// endpoint can hand them to mm-core (size_bytes / duration_ms).
 	var sizeBytes int64
@@ -724,55 +733,10 @@ func (r *WebMRecorder) Finalise() {
 	durationMs := max(r.video.lastMs, r.audio.lastMs, 0)
 	r.mu.Unlock()
 	setRecordingMeta(r.id, sizeBytes, durationMs)
-	// Best-effort post-processing. Asynchronous so a slow ffmpeg
-	// doesn't block the API caller; failure is logged but doesn't
-	// surface. Thumbnail first (fast, feeds the VOD tile), then the
-	// MP4 rendition (see transcode.go). State is seeded *before* the
-	// goroutine so an immediate status poll reads "pending".
-	setTranscodeState(r.id, "pending")
-	go func() {
-		defer release()
-		r.generateThumbnail()
-		if err := transcodeToMP4(r.id, r.path); err != nil {
-			log.Printf("[recorder:%s] mp4 transcode failed: %v", r.id, err)
-		}
-	}()
-}
-
-// generateThumbnail extracts a single JPG frame from the finalised
-// .webm via ffmpeg. Tries 3s first (a stable post-keyframe moment),
-// falls back to 0s for very short recordings. Output goes alongside
-// the .webm so nginx serves it under the same /_mm/recordings prefix
-// without any new mount.
-func (r *WebMRecorder) generateThumbnail() {
-	thumbPath := strings.TrimSuffix(r.path, ".webm") + ".jpg"
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	for _, offset := range []string{"00:00:03", "00:00:00.5"} {
-		cmd := exec.CommandContext(ctx,
-			"ffmpeg",
-			"-loglevel", "error",
-			"-y",
-			"-ss", offset,
-			"-i", r.path,
-			"-frames:v", "1",
-			"-vf", "scale='min(640,iw)':-1",
-			"-q:v", "5",
-			thumbPath,
-		)
-		out, err := cmd.CombinedOutput()
-		if err == nil {
-			info, statErr := os.Stat(thumbPath)
-			if statErr == nil && info.Size() > 0 {
-				log.Printf("[recorder:%s] thumbnail at %s (offset=%s, %d bytes)",
-					r.id, thumbPath, offset, info.Size())
-				return
-			}
-		}
-		log.Printf("[recorder:%s] ffmpeg thumbnail offset=%s failed: %v %s",
-			r.id, offset, err, strings.TrimSpace(string(out)))
-	}
-	log.Printf("[recorder:%s] thumbnail generation gave up", r.id)
+	r.fileClosed()
+	r.waitClosed()
+	log.Printf("[recorder:%s] finalised → %s", r.id, r.path)
+	return true
 }
 
 // Open reports whether the recording is running or paused, and has neither ended nor failed.

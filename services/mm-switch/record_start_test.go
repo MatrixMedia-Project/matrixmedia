@@ -364,6 +364,82 @@ func TestAFinaliseNeverDropsTheNextRecording(t *testing.T) {
 	}
 }
 
+// A pause that comes while one recording is closed and the next one starts is for whichever is
+// there afterwards. It must not stop the captions of a recording that goes on.
+func TestAPauseDuringAFinaliseActsOnOneRecording(t *testing.T) {
+	t.Setenv("PATH", "") // nothing is converted
+	pause := func() (int, map[string]any) {
+		return call(t, roleServer, "DELETE", "/api/sources/stream-1/record", "")
+	}
+	// expectTogether fails unless the captions are stored exactly while it is recorded.
+	expectTogether := func(t *testing.T, tap *captionTap) {
+		t.Helper()
+		rec := mediaSwitch.GetRecorder("stream-1")
+		tap.mu.Lock()
+		recording, stored := tap.recording, tap.winOpen
+		tap.mu.Unlock()
+		if recording != rec.ID() || stored != (rec.State() == RecordingActive) {
+			t.Fatalf("%s is %s, and the captions of %s are stored: %v", rec.ID(), rec.State(), recording, stored)
+		}
+	}
+	t.Run("in between", func(t *testing.T) {
+		dir := useRecordingsDir(t)
+		src := recordOnStream1(t, "S_rec1")
+		tap := captionsOn(t)
+		first := mediaSwitch.GetRecorder("stream-1")
+		unlock, _ := mediaSwitch.recordLocks.lock(t.Context(), "stream-1") // the finalise
+		var body map[string]any
+		paused := make(chan struct{})
+		go func() { defer close(paused); _, body = pause() }()
+		select {
+		case <-paused:
+			t.Errorf("the pause did not wait for the finalise: %v", body)
+		case <-time.After(100 * time.Millisecond):
+		}
+		first.Finalise()
+		next, err := NewWebMRecorder("S_rec2", dir+"/S_rec2.webm", src, func() {})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mediaSwitch.RegisterRecorder("stream-1", next)
+		mediaSwitch.attachCaptionsTo("stream-1", next)
+		unlock()
+		<-paused
+		if body["state"] != "paused" || next.State() != RecordingPaused {
+			t.Errorf("answered %v while S_rec2 is %s, want both paused", body, next.State())
+		}
+		expectTogether(t, tap)
+		mediaSwitch.RemoveSource("stream-1")
+		waitDeleted(t, dir, "S_rec1")
+		waitDeleted(t, dir, "S_rec2")
+	})
+	t.Run("at any moment", func(t *testing.T) {
+		dir := useRecordingsDir(t)
+		for i := range 100 {
+			recordOnStream1(t, "S_rec1")
+			tap := captionsOn(t)
+			var both sync.WaitGroup
+			both.Go(func() {
+				time.Sleep(time.Duration(i) * 10 * time.Microsecond)
+				if code, body := pause(); code != http.StatusOK && code != http.StatusNotFound {
+					t.Errorf("pause: %d %v", code, body)
+				}
+			})
+			both.Go(func() {
+				finaliseStream1(t, "")
+				if code, body := postRecord(t, `{"recording_id":"S_rec2","captions":true}`); code != http.StatusOK {
+					t.Errorf("record start: %d %v", code, body)
+				}
+			})
+			both.Wait()
+			expectTogether(t, tap)
+			mediaSwitch.RemoveSource("stream-1")
+			waitDeleted(t, dir, "S_rec1")
+			waitDeleted(t, dir, "S_rec2")
+		}
+	})
+}
+
 // Closing a recording can take seconds on a slow disk. Only a press on the same source waits.
 func TestASlowFinaliseHoldsUpOnlyItsOwnSource(t *testing.T) {
 	dir := useRecordingsDir(t)

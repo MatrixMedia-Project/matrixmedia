@@ -12,6 +12,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -196,9 +197,16 @@ func transcodeTimeout() time.Duration {
 // pictureSize is a width and height in pixels; the zero value means "not known".
 type pictureSize struct{ w, h int }
 
+// pictureSizesLimit is how long probeLargestPicture may take: half a minute is usual for a
+// recording of two hours. A variable so tests can shorten it.
+var pictureSizesLimit = 5 * time.Minute
+
 // probeLargestPicture reads the sizes of a recording's pictures. VP8 changes its size only
-// at a keyframe, so only those are decoded. Not known when that fails.
+// at a keyframe, so only those are decoded. When that fails or takes too long, those read
+// until then count; without any the size is not known.
 func probeLargestPicture(ctx context.Context, webmPath string) pictureSize {
+	ctx, cancel := context.WithTimeout(ctx, pictureSizesLimit)
+	defer cancel()
 	out, err := exec.CommandContext(ctx, "ffprobe",
 		"-v", "error",
 		"-threads", "1",
@@ -209,9 +217,8 @@ func probeLargestPicture(ctx context.Context, webmPath string) pictureSize {
 		webmPath,
 	).Output()
 	if err != nil {
-		log.Printf("[transcode] picture sizes of %s not known, the mp4 takes the first one: %v",
-			filepath.Base(webmPath), err)
-		return pictureSize{}
+		log.Printf("[transcode] not every picture size of %s could be read: %v", filepath.Base(webmPath), err)
+		out = out[:bytes.LastIndexByte(out, '\n')+1] // the last line may be cut off
 	}
 	return largestPicture(string(out))
 }

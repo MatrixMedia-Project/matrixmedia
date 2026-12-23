@@ -992,14 +992,9 @@ func newCaptionTap(ms *MediaSwitch, sourceID, recording string, tr captionTransc
 	}
 }
 
+// shortID is the beginning of a source id, for the segment ids that go to the apps.
 func shortID(id string) string {
-	if i := strings.Index(id, "-"); i > 0 {
-		return id[:8]
-	}
-	if len(id) > 8 {
-		return id[:8]
-	}
-	return id
+	return id[:min(len(id), 8)]
 }
 
 // captionPacket is one audio RTP packet, copied out of the source's buffer.

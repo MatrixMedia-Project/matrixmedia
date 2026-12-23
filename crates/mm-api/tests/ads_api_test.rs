@@ -12,6 +12,10 @@
 //! yours answers exactly like one that does not exist (404). That includes platform
 //! creatives: they are the operator's, and their stats are an advertiser's.
 //!
+//! `GET /streams/{id}/ad-decision`: only someone who is watching the stream is given an ad,
+//! one at a time and a few times a minute. The homeserver is a stand-in that says who is in
+//! which room.
+//!
 //! `POST /ads`, `PUT` / `DELETE /admin/v1/ads/{id}` and the admin list: ads are drafts until
 //! their upload is converted, `PUT` only pauses and resumes, a placement change cannot put a
 //! converted ad over its slot's cap, a creator is held to `max_ads_per_creator`, and a delete
@@ -19,6 +23,9 @@
 //!
 //! The router needs a full `AppState` against a real Postgres: the tests skip without
 //! `MM_DATABASE_URL` and fail loudly with `MM_REQUIRE_DB` set, like the other DB tests.
+
+#[path = "support/stub_homeserver.rs"]
+mod stub_homeserver;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -52,6 +59,8 @@ use mm_matrix::client::HomeserverClient;
 use mm_sfu::CircuitBreakerAdapter;
 use mm_sfu::livekit::LiveKitAdapter;
 
+use stub_homeserver::StubHomeserver;
+
 const JWT_KEY: &str = "jwt-key-0123456789abcdefghijklmnopqrstuvwxyzABCDEF";
 const ADMIN_TOKEN: &str = "admin-token-0123456789abcdef0123456789abcdef";
 /// Nothing listens on the discard port, so no outbound call reaches a real service.
@@ -74,6 +83,7 @@ struct Server {
     admin_base: String,
     state: SharedState,
     pool: PgPool,
+    homeserver: Arc<StubHomeserver>,
     switch_calls: Calls,
 }
 
@@ -176,6 +186,10 @@ async fn start_with(edit: impl FnOnce(&mut Config)) -> Option<Server> {
     )
     .await
     .expect("settings boot");
+    // Who is in which room, for the routes that ask (see [`in_the_room`]).
+    let (homeserver, homeserver_url) = stub_homeserver::spawn().await;
+    config.matrix.homeserver_url = homeserver_url;
+    config.matrix.synapse_admin_token = "synapse-admin".into();
     config.advertising.enabled = true;
     // The minimum view time is not what these tests are about; with it on, every skip
     // would wait out the default 5 s.
@@ -257,6 +271,7 @@ async fn start_with(edit: impl FnOnce(&mut Config)) -> Option<Server> {
         admin_base: format!("http://{admin_addr}/_mm/admin/v1"),
         state,
         pool,
+        homeserver,
         switch_calls,
     })
 }
@@ -2510,6 +2525,7 @@ async fn a_paused_stream_gets_no_ad() {
         .await
         .expect("create stream");
     let stream_id = mm_core::types::StreamId(stream.id.clone());
+    watch(&server, &stream.id, &viewer).await;
     assert!(
         server
             .state
@@ -2651,6 +2667,38 @@ async fn on_relay(server: &Server, stream_id: &str, viewer: &str) -> Calls {
     calls
 }
 
+/// Synapse says `who` has joined the room of `stream_id`.
+async fn in_the_room(server: &Server, stream_id: &str, who: &str) {
+    let room: String = sqlx::query_scalar(
+        "SELECT r.matrix_room_id FROM mm_streams s JOIN mm_rooms r ON r.id = s.room_id WHERE s.id = $1",
+    )
+    .bind(stream_id)
+    .fetch_one(&server.pool)
+    .await
+    .expect("the stream's room");
+    server.homeserver.answer_get(
+        &format!("/users/{who}/joined_rooms"),
+        StatusCode::OK,
+        json!({ "joined_rooms": [room], "total": 1 }),
+    );
+}
+
+/// `who` is in the stream's room and has a seat in the stream, as after `POST /streams/{id}/join`.
+async fn watch(server: &Server, stream_id: &str, who: &str) -> mm_db::models::Participant {
+    in_the_room(server, stream_id, who).await;
+    server
+        .state
+        .db
+        .add_participant(
+            &mm_core::types::StreamId(stream_id.into()),
+            &mm_core::types::UserId(who.into()),
+            mm_core::types::ParticipantRole::Viewer,
+            None,
+        )
+        .await
+        .expect("take a seat")
+}
+
 async fn ad_decision(server: &Server, viewer: &str, stream_id: &str) -> Value {
     let (status, body) = call(
         server,
@@ -2757,6 +2805,7 @@ async fn a_main_server_viewer_gets_the_internal_address_with_the_files_hash_and_
         };
         let (stream_id, ad_id, url) = live_stream_with_ad(&server, AdFile::Converted).await;
         let viewer = user("viewer");
+        watch(&server, &stream_id, &viewer).await;
         let body = ad_decision(&server, &viewer, &stream_id).await;
         let added = added_files(&server.switch_calls);
         assert_eq!(added.len(), 1, "{added:?}");
@@ -2779,6 +2828,7 @@ async fn a_main_server_viewer_of_a_legacy_ad_gets_the_internal_address_only() {
         };
         let (stream_id, ad_id, url) = live_stream_with_ad(&server, AdFile::Legacy).await;
         let viewer = user("viewer");
+        watch(&server, &stream_id, &viewer).await;
         let body = ad_decision(&server, &viewer, &stream_id).await;
         let added = added_files(&server.switch_calls);
         assert_eq!(added.len(), 1, "{added:?}");
@@ -2802,6 +2852,7 @@ async fn a_relay_viewer_gets_the_public_address_of_the_same_file() {
         };
         let (stream_id, ad_id, url) = live_stream_with_ad(&server, file).await;
         let viewer = user("viewer");
+        watch(&server, &stream_id, &viewer).await;
         let relay = on_relay(&server, &stream_id, &viewer).await;
         let body = ad_decision(&server, &viewer, &stream_id).await;
 
@@ -2839,6 +2890,7 @@ async fn a_relay_viewer_gets_no_ad_without_a_public_url() {
         };
         let (stream_id, ad_id, _) = live_stream_with_ad(&server, file).await;
         let viewer = user("viewer");
+        watch(&server, &stream_id, &viewer).await;
         let relay = on_relay(&server, &stream_id, &viewer).await;
         let body = ad_decision(&server, &viewer, &stream_id).await;
         assert!(
@@ -2864,6 +2916,7 @@ async fn an_ad_the_node_cannot_register_is_no_ad() {
         };
         let (stream_id, ad_id, _) = live_stream_with_ad(&server, AdFile::Converted).await;
         let viewer = user("refuse");
+        watch(&server, &stream_id, &viewer).await;
         let relay = if relay_viewer {
             Some(on_relay(&server, &stream_id, &viewer).await)
         } else {
@@ -2905,6 +2958,7 @@ async fn an_ad_decision_abandoned_while_the_node_downloads_leaves_no_half_made_a
         let Some(server) = start_for_relay_ads(Some(PUBLIC_URL)).await else { return };
         let (stream_id, ad_id, _) = live_stream_with_ad(&server, AdFile::Converted).await;
         let viewer = user("hold");
+        watch(&server, &stream_id, &viewer).await;
         let relay = if relay_viewer { Some(on_relay(&server, &stream_id, &viewer).await) } else { None };
         let node = relay.clone().unwrap_or_else(|| server.switch_calls.clone());
 
@@ -2945,4 +2999,155 @@ async fn an_ad_decision_abandoned_while_the_node_downloads_leaves_no_half_made_a
         assert_eq!(body["in_ad_break"], false, "relay={relay_viewer}: {body}");
         cleanup(&server.pool, &ad_id).await;
     }
+}
+
+// ── who is given an ad, and how often ────────────────────────────────────────────────────────
+
+/// How many ads were decided for the stream, whoever asked.
+async fn decisions(server: &Server, stream_id: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM mm_ad_impressions WHERE stream_id = $1")
+        .bind(stream_id)
+        .fetch_one(&server.pool)
+        .await
+        .expect("count the decisions")
+}
+
+fn assert_no_ad(body: &Value, reason: &str) {
+    assert_eq!((body["type"].as_str(), body["reason"].as_str()), (Some("no_ad"), Some(reason)), "{body}");
+}
+
+/// An ad belongs to someone whose player it can interrupt. Everybody else is told there is
+/// none, or that there is no such stream, and nothing is recorded or switched.
+#[tokio::test]
+async fn only_someone_watching_a_live_stream_gets_an_ad() {
+    let Some(server) = start_for_relay_ads(None).await else { return };
+    let (stream_id, ad_id, _) = live_stream_with_ad(&server, AdFile::Converted).await;
+    let path = format!("/streams/{stream_id}/ad-decision?slot=pre_roll");
+    let id = mm_core::types::StreamId(stream_id.clone());
+    let stream = server.state.db.get_stream(&id).await.unwrap().unwrap();
+
+    // Not in the stream's room, even with a seat from before they left it.
+    let outsider = user("outsider");
+    let seat = watch(&server, &stream_id, &outsider).await;
+    server.homeserver.answer_get(
+        &format!("/users/{outsider}/joined_rooms"),
+        StatusCode::OK,
+        json!({ "joined_rooms": ["!elsewhere:example.org"], "total": 1 }),
+    );
+    let (status, body) = call(&server, reqwest::Method::GET, &outsider, &path).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::NOT_FOUND, Some("MM_NOT_FOUND")), "{body}");
+    server.state.db.remove_participant(&id, &mm_core::types::ParticipantId(seat.id)).await.unwrap();
+
+    // No login: a share-link guest has none, only the credentials of the media servers.
+    let anonymous = reqwest::get(format!("{}{path}", server.base)).await.unwrap();
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+
+    // In the room, but never joined the stream.
+    let member = user("member");
+    in_the_room(&server, &stream_id, &member).await;
+    assert_no_ad(&ad_decision(&server, &member, &stream_id).await, "not_watching");
+
+    // Joined and left again.
+    let left = user("left");
+    let seat = watch(&server, &stream_id, &left).await;
+    server.state.db.remove_participant(&id, &mm_core::types::ParticipantId(seat.id)).await.unwrap();
+    assert_no_ad(&ad_decision(&server, &left, &stream_id).await, "not_watching");
+
+    // The host has a seat too, and is on camera.
+    let host = stream.host_user_id.clone();
+    server
+        .state
+        .db
+        .add_participant(&id, &mm_core::types::UserId(host.clone()), mm_core::types::ParticipantRole::Host, None)
+        .await
+        .unwrap();
+    assert_no_ad(&ad_decision(&server, &host, &stream_id).await, "not_watching");
+
+    assert_eq!(decisions(&server, &stream_id).await, 0, "nobody was watching");
+    assert!(server.switch_calls.lock().unwrap().is_empty(), "nobody was switched");
+
+    // The same member once they watch.
+    watch(&server, &stream_id, &member).await;
+    let body = ad_decision(&server, &member, &stream_id).await;
+    assert_served(&server, &body, &member, &server.switch_calls).await;
+    assert_eq!(decisions(&server, &stream_id).await, 1);
+
+    // After the stream there are no seats to ask for: the ad runs in the app's own player.
+    server.state.db.end_stream_if_active(&id).await.unwrap();
+    let later = user("later");
+    in_the_room(&server, &stream_id, &later).await;
+    let body = ad_decision(&server, &later, &stream_id).await;
+    assert_eq!((body["type"].as_str(), body["enforcement"].as_str()), (Some("serve_ad"), Some("client_reported")), "{body}");
+    cleanup(&server.pool, &ad_id).await;
+}
+
+/// One ad at a time. It is over when the app reports its end, and at the latest five minutes
+/// after it was decided: an app that was closed during an ad reports nothing.
+#[tokio::test]
+async fn a_viewer_gets_no_second_ad_while_one_is_running() {
+    let Some(server) = start_for_relay_ads(None).await else { return };
+    let (stream_id, ad_id, _) = live_stream_with_ad(&server, AdFile::Converted).await;
+    let (viewer, other) = (user("viewer"), user("other"));
+    watch(&server, &stream_id, &viewer).await;
+    watch(&server, &stream_id, &other).await;
+
+    let first = ad_decision(&server, &viewer, &stream_id).await;
+    assert_eq!(first["type"], "serve_ad", "{first}");
+    let switched = server.switch_calls.lock().unwrap().len();
+    assert_no_ad(&ad_decision(&server, &viewer, &stream_id).await, "ad_break_active");
+    assert_eq!(decisions(&server, &stream_id).await, 1, "no second record");
+    assert_eq!(server.switch_calls.lock().unwrap().len(), switched, "the running ad is left alone");
+
+    // Someone else's ad is not theirs.
+    let body = ad_decision(&server, &other, &stream_id).await;
+    assert_eq!(body["type"], "serve_ad", "{body}");
+
+    // Skipped: over.
+    let (status, body) = report_as(&server, &viewer, first["impression_token"].as_str().unwrap(), "skipped").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let second = ad_decision(&server, &viewer, &stream_id).await;
+    assert_eq!(second["type"], "serve_ad", "{second}");
+
+    // Never reported: over after five minutes.
+    for (age, over) in [("4 minutes", false), ("6 minutes", true)] {
+        sqlx::query(&format!(
+            "UPDATE mm_ad_impressions SET decided_at = now() - interval '{age}' WHERE impression_token = $1"
+        ))
+        .bind(second["impression_token"].as_str().unwrap())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+        let body = ad_decision(&server, &viewer, &stream_id).await;
+        if over {
+            assert_eq!(body["type"], "serve_ad", "{age}: {body}");
+        } else {
+            assert_no_ad(&body, "ad_break_active");
+        }
+    }
+    cleanup(&server.pool, &ad_id).await;
+}
+
+/// Six requests a minute for one person, over all streams. One more is answered "no ad"
+/// without asking Synapse or the ad engine anything.
+#[tokio::test]
+async fn ad_requests_are_limited_per_person() {
+    let Some(server) = start_for_relay_ads(None).await else { return };
+    let (stream_id, ad_id, _) = live_stream_with_ad(&server, AdFile::Converted).await;
+    let (viewer, other) = (user("viewer"), user("other"));
+    in_the_room(&server, &stream_id, &viewer).await;
+
+    for _ in 0..6 {
+        assert_no_ad(&ad_decision(&server, &viewer, &stream_id).await, "not_watching");
+    }
+    watch(&server, &stream_id, &viewer).await;
+    let asked = server.homeserver.recorded().len();
+    assert_no_ad(&ad_decision(&server, &viewer, &stream_id).await, "rate_limited");
+    assert_no_ad(&ad_decision(&server, &viewer, "another-stream").await, "rate_limited");
+    assert_eq!(server.homeserver.recorded().len(), asked, "Synapse is not asked");
+    assert_eq!(decisions(&server, &stream_id).await, 0);
+
+    watch(&server, &stream_id, &other).await;
+    let body = ad_decision(&server, &other, &stream_id).await;
+    assert_eq!(body["type"], "serve_ad", "another person has their own limit: {body}");
+    cleanup(&server.pool, &ad_id).await;
 }

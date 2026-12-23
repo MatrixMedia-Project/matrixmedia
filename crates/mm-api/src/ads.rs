@@ -3,11 +3,12 @@
 //! Creator ad management, viewer ad decisions, impression events, and media serving.
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{Path, Query, State},
     routing::{get, post, delete},
 };
 use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
 
 use mm_ads::{AdDecision, AdSlot, StreamAdContext};
 use mm_ads::enforcement::{AdCompletionProof, ChallengeData, validate_proof};
@@ -17,6 +18,7 @@ use mm_core::types::StreamId;
 
 use crate::error::ApiError;
 use crate::middleware::AuthUser;
+use crate::rate_limit::{AD_REQUESTS_PER_MINUTE, SignupRateLimiter};
 use crate::state::{AdSwitchEntry, SharedState};
 
 /// Advertising routes nested under `/_mm/client/v1/`.
@@ -30,7 +32,10 @@ pub fn routes(state: SharedState) -> Router {
         .route("/ads/{id}/media", get(serve_ad_media))
         .route("/ads/{id}/stats", get(get_ad_stats))
         // Viewer ad decisions
-        .route("/streams/{id}/ad-decision", get(ad_decision))
+        .route(
+            "/streams/{id}/ad-decision",
+            get(ad_decision).layer(Extension(SignupRateLimiter::per_minute(AD_REQUESTS_PER_MINUTE))),
+        )
         .route("/streams/{id}/ad-complete", post(ad_complete))
         .route("/streams/{id}/ad-status", get(ad_status))
         .route("/ads/events", post(report_ad_event))
@@ -403,6 +408,23 @@ fn default_pre_roll() -> String {
 /// holds the viewer. Machine-read, like `stream_paused` and `creator_opt_out`.
 pub(crate) const AD_UNAVAILABLE: &str = "ad_unavailable";
 
+fn no_ad(reason: &str) -> Json<AdDecision> {
+    Json(AdDecision::NoAd { reason: reason.into() })
+}
+
+/// Whether `user_id` has a seat in the stream: they joined it and have not left.
+async fn is_seated(pool: &PgPool, stream_id: &str, user_id: &str) -> Result<bool, MMError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM mm_participants
+                         WHERE stream_id = $1 AND user_id = $2 AND left_at IS NULL)",
+    )
+    .bind(stream_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))
+}
+
 /// The address the node holding the viewer is told to fetch the ad from. The main server's own
 /// switch (`on_relay == false`) keeps the internal address it can reach; a rented relay is another
 /// machine and gets the public address of the same file, `{public_base}/{rest}`. Only an address
@@ -530,22 +552,37 @@ impl Drop for AbandonedAdGuard {
     }
 }
 
+/// GET /streams/{id}/ad-decision -- the ad to play for the caller now, if any.
+///
+/// Deciding records the ad and moves the caller's player onto it, so everything that rules
+/// an ad out is asked before `decide`. A stream the caller may not see is a 404. Every other
+/// reason is a 200 `no_ad`, which the apps take as "go on with the stream":
+///
+/// - `rate_limited`: more than [`AD_REQUESTS_PER_MINUTE`].
+/// - `stream_paused`, `creator_opt_out`.
+/// - `not_watching`: a live stream the caller has not joined, or hosts. A share-link guest
+///   never gets this far: they have no login, so no ad.
+/// - `ad_break_active`: they are being shown one already.
 async fn ad_decision(
     auth: AuthUser,
     State(state): State<SharedState>,
+    Extension(limiter): Extension<SignupRateLimiter>,
     Path(stream_id): Path<String>,
     Query(query): Query<AdDecisionQuery>,
 ) -> Result<Json<AdDecision>, ApiError> {
     require_advertising(&state)?;
     let engine = state.ad_engine.as_ref().unwrap();
 
-    let stream = state.db.get_stream(&StreamId(stream_id.clone())).await?
-        .ok_or_else(|| MMError::api(ErrorCode::NotFound, "stream not found"))?;
+    // First, so that a refused request costs neither a query nor a call to Synapse.
+    if limiter.allow(&auth.user_id.0).is_err() {
+        return Ok(no_ad("rate_limited"));
+    }
+    let stream = crate::client::visible_stream_or_404(&state, &stream_id, &auth.user_id).await?;
 
     // A paused stream has no programme to cut away from: an ad break must never start
     // during a pause.
     if stream.paused_since.is_some() {
-        return Ok(Json(AdDecision::NoAd { reason: "stream_paused".into() }));
+        return Ok(no_ad("stream_paused"));
     }
 
     // Creator opt-out: skip ads entirely if the host has disabled advertising.
@@ -560,7 +597,7 @@ async fn ad_decision(
         .flatten()
         .unwrap_or(true);
         if !ads_enabled {
-            return Ok(Json(AdDecision::NoAd { reason: "creator_opt_out".into() }));
+            return Ok(no_ad("creator_opt_out"));
         }
     }
 
@@ -568,6 +605,21 @@ async fn ad_decision(
         .ok_or_else(|| MMError::api(ErrorCode::InvalidAmount, "invalid slot"))?;
 
     let is_live = stream.status == "active";
+
+    // An ad interrupts a player, so only someone who is watching gets one.
+    if is_live
+        && (stream.host_user_id == auth.user_id.0
+            || !is_seated(engine.creative_service().pool(), &stream.id, &auth.user_id.0).await?)
+    {
+        return Ok(no_ad("not_watching"));
+    }
+    let in_ad_break = engine.impression_service()
+        .has_active_ad_break(&stream.id, &auth.user_id.0)
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?;
+    if in_ad_break {
+        return Ok(no_ad("ad_break_active"));
+    }
 
     let context = StreamAdContext {
         viewer_count: stream.participant_count as u32,

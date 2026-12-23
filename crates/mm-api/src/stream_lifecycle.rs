@@ -80,9 +80,9 @@ pub struct EndContext<'a> {
     pub sfu: &'a dyn SfuAdapter,
     /// `None` when no mm-switch is configured.
     pub switch: Option<&'a Arc<SwitchClient>>,
-    /// `None` when mm-core runs without the raw pool (monetization off): no recording rows.
-    pub pg_pool: Option<&'a sqlx::PgPool>,
-    /// The public catalogue's pool (`signup_pool`): present with payments off too.
+    /// `None` with monetization off: no recording rows.
+    pub payments_pool: Option<&'a sqlx::PgPool>,
+    /// The public catalogue's pool: present with payments off too.
     /// `None` only where a test builds the context by hand.
     pub catalogue_pool: Option<&'a sqlx::PgPool>,
     /// Trending's engine, whose cache the end drops with the live row. `None` with
@@ -112,7 +112,7 @@ impl<'a> EndContext<'a> {
             // The end path finalises recordings and removes the source: both on the
             // origin, where the publisher publishes.
             switch: state.origin_switch_ref(),
-            pg_pool: state.pg_pool.as_ref(),
+            payments_pool: state.payments_pool(),
             catalogue_pool: Some(crate::guards::catalogue_pool(state)),
             trending: state.trending_engine.as_deref(),
             public_url: cfg.server.public_url.as_deref().unwrap_or(""),
@@ -235,7 +235,7 @@ pub async fn end_and_finalise_stream_with_reason(
 
     // 2-4. The recordings.
     let mut withheld_recordings = close_recordings(ctx, stream, &source_id, release).await;
-    if let Some(pool) = ctx.pg_pool {
+    if let Some(pool) = ctx.payments_pool {
         // Dynamic TURN rows for this stream die here (fast path; the 60s
         // reaper is the backstop for crashed hosts and non-stream calls).
         // Best-effort like every media step: a missed revoke only costs one
@@ -254,7 +254,7 @@ pub async fn end_and_finalise_stream_with_reason(
 
     // A record press that was on its way may have started another part since step 2. From
     // here on none can: a row is written only for an active stream.
-    if let Some(pool) = ctx.pg_pool
+    if let Some(pool) = ctx.payments_pool
         && !open_recordings(pool, &stream.id).await.is_empty()
     {
         withheld_recordings.extend(close_recordings(ctx, stream, &source_id, release).await);
@@ -333,7 +333,7 @@ pub async fn end_and_finalise_stream_with_reason(
 
     let mut announced = Vec::new();
     if release == RecordingRelease::Publish
-        && let Some(pool) = ctx.pg_pool
+        && let Some(pool) = ctx.payments_pool
     {
         announced = announce_ready_recordings(ctx, pool, stream, &room.matrix_room_id, duration_ms).await;
     }
@@ -370,7 +370,7 @@ async fn close_recordings(
 ) -> Vec<String> {
     // Before the recorder is closed. A part that starts after that has a recorder of its own,
     // so it stays open for the second look.
-    let open = match ctx.pg_pool {
+    let open = match ctx.payments_pool {
         Some(pool) => open_recordings(pool, &stream.id).await,
         None => Vec::new(),
     };
@@ -381,7 +381,7 @@ async fn close_recordings(
     if let Some(switch) = ctx.switch {
         match switch_call_value(ctx.switch_call_timeout, switch.record_finalise(source_id, None)).await {
             Ok(closed) => {
-                if let (Some(pool), Some(id)) = (ctx.pg_pool, closed.failed_id()) {
+                if let (Some(pool), Some(id)) = (ctx.payments_pool, closed.failed_id()) {
                     mark_recording_failed(pool, &stream.id, id).await;
                 }
                 live_vtt = closed.live_vtt;
@@ -393,7 +393,7 @@ async fn close_recordings(
 
     // 3-4. Recording rows.
     let mut withheld_recordings = Vec::new();
-    if let Some(pool) = ctx.pg_pool {
+    if let Some(pool) = ctx.payments_pool {
         let finalised = mark_recordings_ready(pool, &stream.id, &open, release).await;
         if release == RecordingRelease::Withhold {
             withheld_recordings = finalised;
@@ -841,7 +841,7 @@ pub async fn finalise_open_recordings(
     stream_id: &str,
     stop_sfu_egress: bool,
 ) -> u64 {
-    let Some(pool) = state.pg_pool.as_ref() else {
+    let Some(pool) = state.payments_pool() else {
         return 0;
     };
     let sfu: Option<&dyn mm_sfu::SfuAdapter> = if stop_sfu_egress && state.sfu.supports_egress() {

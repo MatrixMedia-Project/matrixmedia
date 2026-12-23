@@ -38,7 +38,7 @@ pub async fn get_active_announcement(
     // Cache lookup: returns a clone of the Option<AnnouncementRow>. We swallow
     // DB errors into `None` (an outage of the announcements feature should
     // never break clients) — the row is purely advisory.
-    let pool = state.signup_pool.clone();
+    let pool = state.db_pool.clone();
     let cached = state
         .announcement_cache
         .get_with((), async move {

@@ -102,8 +102,7 @@ async fn get_my_status(
     }
 
     let pool = state
-        .pg_pool
-        .as_ref()
+        .payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::MonetizationDisabled, "Monetization not enabled"))?;
 
     let row = sqlx::query(
@@ -165,8 +164,7 @@ async fn ensure_demo_stripe_account(
     user_id: &str,
 ) -> Result<String, MMError> {
     let pool = state
-        .pg_pool
-        .as_ref()
+        .payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::MonetizationDisabled, "Monetization not enabled"))?;
     let client = state
         .stripe_client
@@ -249,8 +247,7 @@ async fn get_my_defaults(
     State(state): State<SharedState>,
 ) -> Result<Json<CreatorDefaults>, ApiError> {
     let pool = state
-        .pg_pool
-        .as_ref()
+        .payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::MonetizationDisabled, "Monetization not enabled"))?;
 
     let row = sqlx::query(
@@ -278,8 +275,7 @@ async fn put_my_defaults(
     Json(req): Json<CreatorDefaults>,
 ) -> Result<Json<CreatorDefaults>, ApiError> {
     let pool = state
-        .pg_pool
-        .as_ref()
+        .payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::MonetizationDisabled, "Monetization not enabled"))?;
 
     if !(0..=5).contains(&req.default_stream_min_tier)
@@ -335,8 +331,7 @@ async fn get_my_transcode_default(
     State(state): State<SharedState>,
 ) -> Result<Json<TranscodeDefault>, ApiError> {
     let pool = state
-        .pg_pool
-        .as_ref()
+        .payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::FeatureDisabled, "transcode opt-in requires the PostgreSQL backend"))?;
 
     let default_opt_in = mm_db::transcode_db::broadcaster_default(pool, auth.user_id.0.as_str())
@@ -351,8 +346,7 @@ async fn put_my_transcode_default(
     Json(req): Json<TranscodeDefault>,
 ) -> Result<Json<TranscodeDefault>, ApiError> {
     let pool = state
-        .pg_pool
-        .as_ref()
+        .payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::FeatureDisabled, "transcode opt-in requires the PostgreSQL backend"))?;
 
     mm_db::transcode_db::set_broadcaster_default(pool, auth.user_id.0.as_str(), req.default_opt_in)
@@ -401,8 +395,7 @@ async fn get_my_captions_default(
     State(state): State<SharedState>,
 ) -> Result<Json<CaptionsDefault>, ApiError> {
     let pool = state
-        .pg_pool
-        .as_ref()
+        .payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::FeatureDisabled, "captions opt-in requires the PostgreSQL backend"))?;
 
     let (default_opt_in, default_target_langs) =
@@ -421,8 +414,7 @@ async fn put_my_captions_default(
     Json(req): Json<CaptionsDefaultUpdate>,
 ) -> Result<Json<CaptionsDefault>, ApiError> {
     let pool = state
-        .pg_pool
-        .as_ref()
+        .payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::FeatureDisabled, "captions opt-in requires the PostgreSQL backend"))?;
 
     let (default_opt_in, default_target_langs) = mm_db::captions_db::set_captions_default(
@@ -466,8 +458,7 @@ async fn list_my_tiers(
     Query(q): Query<TierListQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let pool = state
-        .pg_pool
-        .as_ref()
+        .payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::MonetizationDisabled, "Monetization not enabled"))?;
 
     let me = auth.user_id.0.as_str();
@@ -561,8 +552,7 @@ async fn adopt_platform_tier(
     body: Option<Json<AdoptRequest>>,
 ) -> Result<Json<Value>, ApiError> {
     let pool = state
-        .pg_pool
-        .as_ref()
+        .payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::MonetizationDisabled, "Monetization not enabled"))?;
 
     let req = body.map(|Json(b)| b).unwrap_or_default();
@@ -616,8 +606,7 @@ async fn get_my_earnings(
     State(state): State<SharedState>,
 ) -> Result<Json<Value>, ApiError> {
     let pool = state
-        .pg_pool
-        .as_ref()
+        .payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::MonetizationDisabled, "Monetization not enabled"))?;
 
     let me = auth.user_id.0.as_str();
@@ -700,8 +689,7 @@ async fn list_my_subscribers(
     State(state): State<SharedState>,
 ) -> Result<Json<Value>, ApiError> {
     let pool = state
-        .pg_pool
-        .as_ref()
+        .payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::MonetizationDisabled, "Monetization not enabled"))?;
 
     let rows = sqlx::query(
@@ -751,12 +739,11 @@ async fn list_my_subscribers(
 // is stored (mm_ingest_keys); the plaintext leaves the server exactly once,
 // in the create/rotate response. Every query is scoped by `auth.user_id` —
 // there is no path parameter naming another creator, so another user's key
-// is unreachable by construction. Uses `signup_pool` (always present), not
-// the monetization-gated `pg_pool`: a broadcast credential must work with
-// monetization off.
+// is unreachable by construction. Uses `db_pool`, not
+// `payments_pool`: a broadcast credential must work with monetization off.
 
 async fn refuse_if_suspended(state: &SharedState, user_id: &str) -> Result<(), ApiError> {
-    let suspended = mm_db::moderation_db::is_user_suspended(&state.signup_pool, user_id)
+    let suspended = mm_db::moderation_db::is_user_suspended(&state.db_pool, user_id)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?;
     if suspended {
@@ -780,7 +767,7 @@ async fn get_my_ingest_key(
     auth: AuthUser,
     State(state): State<SharedState>,
 ) -> Result<Json<Value>, ApiError> {
-    let row = mm_db::ingest_db::get_for_creator(&state.signup_pool, auth.user_id.0.as_str())
+    let row = mm_db::ingest_db::get_for_creator(&state.db_pool, auth.user_id.0.as_str())
         .await
         .map_err(|e| MMError::Database(e.to_string()))?;
     Ok(Json(match row {
@@ -807,7 +794,7 @@ async fn create_my_ingest_key(
     if let Some(room) = req.default_room_id.as_deref() {
         crate::access::require_joined_room(&state.config(), auth.user_id.0.as_str(), room).await?;
     }
-    let existing = mm_db::ingest_db::get_for_creator(&state.signup_pool, auth.user_id.0.as_str())
+    let existing = mm_db::ingest_db::get_for_creator(&state.db_pool, auth.user_id.0.as_str())
         .await
         .map_err(|e| MMError::Database(e.to_string()))?;
     if let Some(r) = &existing
@@ -821,7 +808,7 @@ async fn create_my_ingest_key(
     }
     let generated = mm_db::ingest_db::generate_key();
     let row = mm_db::ingest_db::upsert_key(
-        &state.signup_pool,
+        &state.db_pool,
         auth.user_id.0.as_str(),
         &generated,
         req.default_room_id.as_deref(),
@@ -846,7 +833,7 @@ async fn rotate_my_ingest_key(
     if let Some(room) = req.default_room_id.as_deref() {
         crate::access::require_joined_room(&state.config(), auth.user_id.0.as_str(), room).await?;
     }
-    let existing = mm_db::ingest_db::get_for_creator(&state.signup_pool, auth.user_id.0.as_str())
+    let existing = mm_db::ingest_db::get_for_creator(&state.db_pool, auth.user_id.0.as_str())
         .await
         .map_err(|e| MMError::Database(e.to_string()))?;
     if existing.is_none() {
@@ -854,7 +841,7 @@ async fn rotate_my_ingest_key(
     }
     let generated = mm_db::ingest_db::generate_key();
     let row = mm_db::ingest_db::upsert_key(
-        &state.signup_pool,
+        &state.db_pool,
         auth.user_id.0.as_str(),
         &generated,
         req.default_room_id.as_deref(),
@@ -871,7 +858,7 @@ async fn revoke_my_ingest_key(
     auth: AuthUser,
     State(state): State<SharedState>,
 ) -> Result<Json<Value>, ApiError> {
-    let existed = mm_db::ingest_db::revoke(&state.signup_pool, auth.user_id.0.as_str())
+    let existed = mm_db::ingest_db::revoke(&state.db_pool, auth.user_id.0.as_str())
         .await
         .map_err(|e| MMError::Database(e.to_string()))?;
     if !existed {
@@ -898,7 +885,7 @@ async fn put_my_ingest_default_room(
         crate::access::require_joined_room(&state.config(), auth.user_id.0.as_str(), room).await?;
     }
     let updated = mm_db::ingest_db::set_default_room(
-        &state.signup_pool,
+        &state.db_pool,
         auth.user_id.0.as_str(),
         req.default_room_id.as_deref(),
     )
@@ -907,7 +894,7 @@ async fn put_my_ingest_default_room(
     if !updated {
         return Err(MMError::api(ErrorCode::NotFound, "no ingest key").into());
     }
-    let row = mm_db::ingest_db::get_for_creator(&state.signup_pool, auth.user_id.0.as_str())
+    let row = mm_db::ingest_db::get_for_creator(&state.db_pool, auth.user_id.0.as_str())
         .await
         .map_err(|e| MMError::Database(e.to_string()))?;
     Ok(Json(match row {
@@ -926,7 +913,7 @@ async fn put_my_ingest_default_room(
 // SHA-256 hash is stored, the plaintext appears once (create/rotate), every
 // query is scoped by `auth.user_id` (no path parameter names another creator;
 // someone else's key id is the same 404 as one that never existed), and the
-// handlers use `signup_pool` so keys work with monetization off. Revoked rows
+// handlers use `db_pool` so keys work with monetization off. Revoked rows
 // are kept and listed; there is no delete.
 
 /// Version of the plugin contract pack (`contracts/plugin/v1/README.md`,
@@ -1037,7 +1024,7 @@ fn parse_key_expiry(
 /// abuse bound, not a security boundary).
 async fn refuse_if_at_key_cap(state: &SharedState, user_id: &str) -> Result<(), ApiError> {
     let max = mm_db::creator_keys::MAX_ACTIVE_KEYS_PER_CREATOR;
-    let active = mm_db::creator_keys::count_active(&state.signup_pool, user_id)
+    let active = mm_db::creator_keys::count_active(&state.db_pool, user_id)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?;
     if active >= max as i64 {
@@ -1073,7 +1060,7 @@ async fn list_my_keys(
     auth: AuthUser,
     State(state): State<SharedState>,
 ) -> Result<Json<Value>, ApiError> {
-    let rows = mm_db::creator_keys::list_for_creator(&state.signup_pool, auth.user_id.0.as_str())
+    let rows = mm_db::creator_keys::list_for_creator(&state.db_pool, auth.user_id.0.as_str())
         .await
         .map_err(|e| MMError::Database(e.to_string()))?;
     let now = chrono::Utc::now();
@@ -1136,7 +1123,7 @@ async fn create_my_key(
         default_room_id: req.default_room_id,
         expires_at,
     };
-    let row = keys::create_key(&state.signup_pool, user, &generated, &new)
+    let row = keys::create_key(&state.db_pool, user, &generated, &new)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?;
     tracing::info!(user_id = %user, key_id = %row.id, "labelled key created");
@@ -1162,7 +1149,7 @@ async fn rotate_my_key(
     let RotateCreatorKeyRequest {} = parse_optional_key_body(&body)?;
     let id = parse_key_id(&id)?;
 
-    let existing = keys::get_owned(&state.signup_pool, user, id)
+    let existing = keys::get_owned(&state.db_pool, user, id)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?
         .ok_or_else(creator_key_not_found)?;
@@ -1175,14 +1162,14 @@ async fn rotate_my_key(
 
     // Same scopes, so the same key shape (mm_live_ for ingest keys).
     let generated = keys::generate_scoped_key(&existing.scopes);
-    let Some(row) = keys::rotate_key(&state.signup_pool, user, id, &generated)
+    let Some(row) = keys::rotate_key(&state.db_pool, user, id, &generated)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?
     else {
         // The UPDATE refuses expired rows itself. The row was owned and
         // unexpired at the read above, so an owned row now means it expired
         // in between: same answer as the up-front expiry check.
-        let still_owned = keys::get_owned(&state.signup_pool, user, id)
+        let still_owned = keys::get_owned(&state.db_pool, user, id)
             .await
             .map_err(|e| MMError::Database(e.to_string()))?
             .is_some();
@@ -1209,7 +1196,7 @@ async fn revoke_my_key(
     let user = auth.user_id.0.as_str();
     let RotateCreatorKeyRequest {} = parse_optional_key_body(&body)?;
     let id = parse_key_id(&id)?;
-    let existed = mm_db::creator_keys::revoke_key(&state.signup_pool, user, id)
+    let existed = mm_db::creator_keys::revoke_key(&state.db_pool, user, id)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?;
     if !existed {

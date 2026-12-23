@@ -140,7 +140,7 @@ impl Fixture {
             monetization_enabled: true,
             entitlements: Some(&self.entitlements),
             permissions_cache: &self.permissions_cache,
-            pg_pool: Some(&self.pool),
+            payments_pool: Some(&self.pool),
             share_pool: &self.pool,
         }
     }
@@ -1414,7 +1414,7 @@ async fn serve_client_router(pool: &PgPool) -> String {
         settings,
         metrics: Metrics::new(),
         started_at: std::time::Instant::now(),
-        pg_pool: Some(pool.clone()),
+        payments_on: true,
         stripe_client: None,
         payment_registry: Some(Arc::new(payments)),
         lnurl_client: mm_payment::lnurl::LnurlPayClient::new(),
@@ -1430,7 +1430,7 @@ async fn serve_client_router(pool: &PgPool) -> String {
             DEAD,
             String::new(),
         )),
-        signup_pool: pool.clone(),
+        db_pool: pool.clone(),
         announcement_cache: Arc::new(moka::future::Cache::builder().max_capacity(1).build()),
         feed_cache: Arc::new(moka::future::Cache::builder().max_capacity(10).build()),
         feed_limiter: mm_api::rate_limit::SignupRateLimiter::new(1800),

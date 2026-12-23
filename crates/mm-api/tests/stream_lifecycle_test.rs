@@ -476,7 +476,7 @@ fn end_ctx<'a>(
         marker,
         sfu,
         switch,
-        pg_pool: pool,
+        payments_pool: pool,
         catalogue_pool: None,
         trending: None,
         public_url: "https://mm.example",
@@ -1362,7 +1362,7 @@ async fn an_end_with_a_reason_runs_the_shared_path_and_carries_the_reason() {
     assert_eq!(db.get_stream(&StreamId(stream.id.clone())).await.unwrap().unwrap().status, "ended");
 }
 
-/// With monetization off mm-core has no `pg_pool`, so `start_recording` writes no row —
+/// With monetization off `start_recording` writes no row —
 /// but mm-switch still records. The end path must close the switch recorder anyway
 /// (`record/finalise` is idempotent: 404 when nothing records) and drop the source.
 #[tokio::test]

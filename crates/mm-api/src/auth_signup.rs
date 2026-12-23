@@ -190,7 +190,7 @@ pub async fn register(
 
     // 5. Audit-trail write (log-on-failure, do not abort signup)
     if let Err(e) = mm_db::signups::record_signup(
-        &state.signup_pool,
+        &state.db_pool,
         &username,
         &synapse_resp.user_id,
         &req.tos_version,

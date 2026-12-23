@@ -40,7 +40,7 @@ async fn rig(today: bool, rows: bool) -> Option<Rig> {
         |state| {
             state.switch_pool = Some(pool);
             if !rows {
-                state.pg_pool = None;
+                state.payments_on = false;
             }
         },
     )

@@ -7,7 +7,7 @@
 //! The active-selection ordering is `critical > warning > info`, then
 //! `starts_at DESC`. Rows whose `expires_at <= now()` are ignored.
 //!
-//! Backed by `signup_pool` (the always-present `PgPool` on `AppState`) so
+//! Backed by `db_pool` (the always-present `PgPool` on `AppState`) so
 //! the feature works on deployments that have monetization disabled.
 
 use chrono::{DateTime, Utc};

@@ -66,6 +66,25 @@ pub async fn start_with(edit: impl FnOnce(&mut Config)) -> Option<ApiServer> {
     start_custom(edit, |_| {}).await
 }
 
+/// [`start_custom`], as a server runs with `monetization.enabled = false`.
+pub async fn start_without_payments(
+    edit: impl FnOnce(&mut Config),
+    replace: impl FnOnce(&mut AppState),
+) -> Option<ApiServer> {
+    start_custom(
+        |config| {
+            config.monetization.enabled = false;
+            edit(config);
+        },
+        |state| {
+            state.payments_on = false;
+            state.entitlement_service = None;
+            replace(state);
+        },
+    )
+    .await
+}
+
 /// [`start_with`], with `replace` swapping parts of the state, such as the media servers.
 pub async fn start_custom(
     edit: impl FnOnce(&mut Config),
@@ -121,7 +140,7 @@ pub async fn start_custom(
         settings,
         metrics: Metrics::new(),
         started_at: std::time::Instant::now(),
-        pg_pool: Some(pool.clone()),
+        payments_on: true,
         stripe_client: None,
         payment_registry: None,
         lnurl_client: mm_payment::lnurl::LnurlPayClient::new(),
@@ -137,7 +156,7 @@ pub async fn start_custom(
             DEAD,
             String::new(),
         )),
-        signup_pool: pool.clone(),
+        db_pool: pool.clone(),
         announcement_cache: Arc::new(moka::future::Cache::builder().max_capacity(1).build()),
         feed_cache: Arc::new(moka::future::Cache::builder().max_capacity(10).build()),
         feed_limiter: mm_api::rate_limit::SignupRateLimiter::new(1800),
@@ -203,6 +222,11 @@ impl ApiServer {
     /// An admin API `DELETE` with the admin token.
     pub async fn admin_delete(&self, path: &str) -> (StatusCode, Value) {
         send("DELETE", &format!("{}{path}", self.admin_base), Some(ADMIN_TOKEN.into()), None).await
+    }
+
+    /// An admin API `PUT` with the admin token.
+    pub async fn admin_put(&self, path: &str, body: Value) -> (StatusCode, Value) {
+        send("PUT", &format!("{}{path}", self.admin_base), Some(ADMIN_TOKEN.into()), Some(body)).await
     }
 
     /// An admin API `POST` with the admin token.

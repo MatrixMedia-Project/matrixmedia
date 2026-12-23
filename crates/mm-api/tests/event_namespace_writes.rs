@@ -211,7 +211,7 @@ impl Harness {
             marker: self.ctx(),
             sfu: &sfu,
             switch: None,
-            pg_pool: None,
+            payments_pool: None,
             catalogue_pool: None,
             trending: None,
             public_url: "https://mm.example.org",

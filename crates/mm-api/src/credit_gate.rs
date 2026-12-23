@@ -143,7 +143,7 @@ fn when_unpriced(mode: LadderMode) -> &'static str {
 
 /// [`start_decision_with`] on the state's database, now.
 pub async fn start_decision(state: &SharedState, cfg: &Config, host_user_id: &str) -> StartDecision {
-    start_decision_with(state.pg_pool.as_ref(), cfg, host_user_id, Utc::now()).await
+    start_decision_with(state.payments_pool(), cfg, host_user_id, Utc::now()).await
 }
 
 /// The credits route's answer while the rules are not in force for this caller.

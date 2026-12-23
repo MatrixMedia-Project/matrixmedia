@@ -75,7 +75,7 @@ pub(crate) async fn delete_recording(
     crate::catalogue::on_recordings_deleted(state, std::slice::from_ref(id)).await;
     match switch {
         Some(switch) => {
-            let (pool, id) = (state.signup_pool.clone(), id.clone());
+            let (pool, id) = (state.db_pool.clone(), id.clone());
             tokio::spawn(async move { delete_files(&pool, &switch, &id).await });
         }
         None => delete_without_switch(id, &recording.storage_backend, &recording.storage_key).await,
@@ -96,7 +96,7 @@ async fn mark_deleted(
     let db = |e: sqlx::Error| MMError::Database(e.to_string());
     // The row is locked from the look at its status to the change, also while a takedown waits
     // for mm-switch: a press, a pause or the end of the stream comes before or after.
-    let mut tx = state.signup_pool.begin().await.map_err(db)?;
+    let mut tx = state.db_pool.begin().await.map_err(db)?;
     let row: Option<(bool, bool)> = sqlx::query_as(&format!(
         "SELECT {RUNNING},
                 NOT EXISTS (SELECT 1 FROM mm_recordings n
@@ -163,7 +163,7 @@ pub(crate) async fn delete_older_than(
 }
 
 async fn delete_some_older_than(state: &SharedState, cutoff: DateTime<Utc>) -> sqlx::Result<usize> {
-    let mut tx = state.signup_pool.begin().await?;
+    let mut tx = state.db_pool.begin().await?;
     let rows: Vec<(String, String, String)> = sqlx::query_as(&format!(
         "WITH old AS (
              SELECT r.id FROM mm_recordings r

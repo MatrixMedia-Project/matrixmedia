@@ -878,7 +878,7 @@ pub(crate) async fn create_stream_record(
     let effective_min_tier = match min_tier {
         Some(v) if (0..=5).contains(&v) => v,
         Some(_) => 0,
-        None => match state.pg_pool.as_ref() {
+        None => match state.payments_pool() {
             Some(pool) => sqlx::query_scalar::<_, i32>(
                 "SELECT default_stream_min_tier FROM mm_creator_defaults WHERE creator_user_id = $1",
             )
@@ -1142,7 +1142,7 @@ async fn create_stream(
     Json(body): Json<CreateStreamRequest>,
 ) -> Result<(axum::http::StatusCode, Json<CreateStreamResponse>), ApiError> {
     // E3 moderation: suspended users may not start a stream.
-    if mm_db::moderation_db::is_user_suspended(&state.signup_pool, &auth.user_id.0)
+    if mm_db::moderation_db::is_user_suspended(&state.db_pool, &auth.user_id.0)
         .await
         .unwrap_or(false)
     {
@@ -1194,7 +1194,7 @@ async fn create_stream(
         let mut default_category: Option<uuid::Uuid> = None;
         let mut default_language: Option<String> = None;
         let mut default_rating: Option<String> = None;
-        if let Some(pool) = state.pg_pool.as_ref() {
+        if let Some(pool) = state.payments_pool() {
             let row: Option<(Option<uuid::Uuid>, Option<String>, Option<String>)> =
                 sqlx::query_as(
                     "SELECT default_category_id, default_language, default_content_rating \
@@ -1423,7 +1423,7 @@ async fn create_stream(
     // the source registers; consent also rides record-start, so a failed
     // push only logs. Fail-closed: unreadable consent means no push.
     if let (Some(pool), Some(switch)) =
-        (state.pg_pool.as_ref(), state.origin_switch())
+        (state.payments_pool(), state.origin_switch())
     {
         let wants_live_captions: bool =
             mm_db::captions_db::for_broadcast(pool, &stream.id)
@@ -1588,10 +1588,10 @@ pub struct ViewerGate<'a> {
     pub entitlements: Option<&'a mm_payment::EntitlementService>,
     pub permissions_cache:
         &'a moka::future::Cache<(String, String), mm_core::permissions::TierPermissions>,
-    pub pg_pool: Option<&'a sqlx::PgPool>,
-    /// The always-present pool share grants live on (`state.signup_pool`),
-    /// NOT the monetization-gated `pg_pool`: a public share link must work
-    /// on a deployment with monetization off.
+    /// `None` with payments off: nobody's tier is looked up then.
+    pub payments_pool: Option<&'a sqlx::PgPool>,
+    /// The pool share grants live on, NOT [`Self::payments_pool`]: a public
+    /// share link must work on a deployment with monetization off.
     pub share_pool: &'a sqlx::PgPool,
 }
 
@@ -1605,8 +1605,8 @@ impl<'a> ViewerGate<'a> {
             monetization_enabled: cfg.monetization.enabled,
             entitlements: state.entitlement_service.as_deref(),
             permissions_cache: &state.permissions_cache,
-            pg_pool: state.pg_pool.as_ref(),
-            share_pool: &state.signup_pool,
+            payments_pool: state.payments_pool(),
+            share_pool: &state.db_pool,
         }
     }
 }
@@ -1696,7 +1696,7 @@ pub async fn authorize_viewer(
         {
             crate::middleware::tier_gate::require_permission_in(
                 gate.permissions_cache,
-                gate.pg_pool,
+                gate.payments_pool,
                 &caller.0,
                 &stream.host_user_id,
                 &room.matrix_room_id,
@@ -1732,7 +1732,7 @@ pub(crate) async fn tier_to_watch(
     state: &SharedState,
     stream_id: &str,
 ) -> Result<Option<i32>, MMError> {
-    mm_db::monetization_db::tier_to_watch(&state.signup_pool, stream_id, gates_count(state)).await
+    mm_db::monetization_db::tier_to_watch(&state.db_pool, stream_id, gates_count(state)).await
 }
 
 /// Does [`authorize_viewer`] ask anybody for the gate on a stream?
@@ -2706,7 +2706,7 @@ async fn update_stream_info(
     // for it.
     let new_category = body.category_id.flatten();
     if title.is_some() || new_category.is_some() {
-        let pool = state.signup_pool.clone();
+        let pool = state.db_pool.clone();
         let stream_id = stream.id.clone();
         let title = title.map(str::to_string);
         let body_line = title
@@ -2884,7 +2884,7 @@ async fn resume_stream(
     Path(id): Path<String>,
 ) -> Result<Json<CreateStreamResponse>, ApiError> {
     // Parity with create_stream: suspended users may not (re)publish.
-    if mm_db::moderation_db::is_user_suspended(&state.signup_pool, &auth.user_id.0)
+    if mm_db::moderation_db::is_user_suspended(&state.db_pool, &auth.user_id.0)
         .await
         .unwrap_or(false)
     {
@@ -3538,7 +3538,7 @@ async fn create_share_grant(
         sqlx::query("UPDATE mm_streams SET link_access = $1 WHERE id = $2")
             .bind(requested)
             .bind(&stream.id)
-            .execute(&state.signup_pool)
+            .execute(&state.db_pool)
             .await
             .map_err(|e| MMError::Database(e.to_string()))?;
         link_access = requested.to_string();
@@ -3557,7 +3557,7 @@ async fn create_share_grant(
     let grant_id = mm_db::share_grants_db::new_share_grant_id();
     let expires_at = chrono::Utc::now() + chrono::Duration::seconds(ttl_secs);
     mm_db::share_grants_db::insert_share_grant(
-        &state.signup_pool,
+        &state.db_pool,
         &grant_id,
         "stream",
         &stream.id,
@@ -3615,7 +3615,7 @@ async fn delete_share_grant(
         .into());
     }
 
-    let grant = mm_db::share_grants_db::grant_by_id(&state.signup_pool, &grant_id)
+    let grant = mm_db::share_grants_db::grant_by_id(&state.db_pool, &grant_id)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?
         .ok_or_else(|| MMError::api(ErrorCode::NotFound, "share grant not found"))?;
@@ -3623,7 +3623,7 @@ async fn delete_share_grant(
         return Err(MMError::api(ErrorCode::NotFound, "share grant not found").into());
     }
 
-    mm_db::share_grants_db::revoke_share_grant(&state.signup_pool, &grant_id)
+    mm_db::share_grants_db::revoke_share_grant(&state.db_pool, &grant_id)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?;
 
@@ -3814,7 +3814,7 @@ async fn create_recording_share_grant(
         sqlx::query("UPDATE mm_recordings SET link_access = $1 WHERE id = $2")
             .bind(requested)
             .bind(&recording.id)
-            .execute(&state.signup_pool)
+            .execute(&state.db_pool)
             .await
             .map_err(|e| MMError::Database(e.to_string()))?;
         link_access = requested.to_string();
@@ -3833,7 +3833,7 @@ async fn create_recording_share_grant(
     let grant_id = mm_db::share_grants_db::new_share_grant_id();
     let expires_at = chrono::Utc::now() + chrono::Duration::seconds(ttl_secs);
     mm_db::share_grants_db::insert_share_grant(
-        &state.signup_pool,
+        &state.db_pool,
         &grant_id,
         "recording",
         &recording.id,
@@ -3891,7 +3891,7 @@ async fn delete_recording_share_grant(
         .into());
     }
 
-    let grant = mm_db::share_grants_db::grant_by_id(&state.signup_pool, &grant_id)
+    let grant = mm_db::share_grants_db::grant_by_id(&state.db_pool, &grant_id)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?
         .ok_or_else(|| MMError::api(ErrorCode::NotFound, "share grant not found"))?;
@@ -3899,7 +3899,7 @@ async fn delete_recording_share_grant(
         return Err(MMError::api(ErrorCode::NotFound, "share grant not found").into());
     }
 
-    mm_db::share_grants_db::revoke_share_grant(&state.signup_pool, &grant_id)
+    mm_db::share_grants_db::revoke_share_grant(&state.db_pool, &grant_id)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?;
 
@@ -3994,7 +3994,7 @@ async fn public_view_recording(
 // donations. Settlement mints a bearer
 // access token (only its hash is stored) that the public gates accept
 // via require_paywall_admission. Claims live in mm_paywall_claims on
-// the always-present signup pool, like share grants; invoice creation
+// the server's own pool, like share grants; invoice creation
 // needs the payment rails, so it (and setting a price) requires
 // monetization — clearing a price never does.
 // ---------------------------------------------------------------------------
@@ -4137,7 +4137,7 @@ async fn set_paywall_price(
     ))
     .bind(paywall_price_sats)
     .bind(target_id)
-    .execute(&state.signup_pool)
+    .execute(&state.db_pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
     Ok(())
@@ -4155,7 +4155,7 @@ async fn scoped_paywall_claim(
     claim_id: &str,
 ) -> Result<mm_db::paywall_db::PaywallClaim, ApiError> {
     let not_found = || MMError::api(ErrorCode::NotFound, "paywall claim not found");
-    let claim = mm_db::paywall_db::claim_by_id(&state.signup_pool, claim_id)
+    let claim = mm_db::paywall_db::claim_by_id(&state.db_pool, claim_id)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?
         .ok_or_else(not_found)?;
@@ -4165,7 +4165,7 @@ async fn scoped_paywall_claim(
     if claim.kind != kind || claim.target_id != target_id || !grant_ok {
         return Err(not_found().into());
     }
-    let grant = mm_db::share_grants_db::grant_by_id(&state.signup_pool, grant_id)
+    let grant = mm_db::share_grants_db::grant_by_id(&state.db_pool, grant_id)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?
         .ok_or_else(not_found)?;
@@ -4189,7 +4189,7 @@ async fn settle_paywall_claim(
     let token = mm_db::paywall_db::new_access_token();
     let hash = mm_db::paywall_db::hash_access_token(&token);
     let rows = mm_db::paywall_db::settle_claim_with_token(
-        &state.signup_pool,
+        &state.db_pool,
         &claim.id.to_string(),
         &claim.payment_hash,
         &hash,
@@ -4266,7 +4266,7 @@ async fn create_paywall_invoice(
 
     let expires_at = chrono::Utc::now() + chrono::Duration::minutes(PAYWALL_CLAIM_TTL_MINS);
     mm_db::paywall_db::insert_claim(
-        &state.signup_pool,
+        &state.db_pool,
         &claim_id,
         grant_id,
         kind,
@@ -5055,7 +5055,7 @@ pub struct SetStreamTranscodeRequest {
 
 /// The opt-in lives in Postgres alongside the fleet that acts on it.
 fn transcode_pool(state: &SharedState) -> Result<&sqlx::PgPool, MMError> {
-    state.pg_pool.as_ref().ok_or_else(|| {
+    state.payments_pool().ok_or_else(|| {
         MMError::api(
             ErrorCode::FeatureDisabled,
             "transcode opt-in requires the PostgreSQL backend",
@@ -5185,7 +5185,7 @@ pub struct SetStreamCaptionsRequest {
 
 /// The opt-in lives in Postgres alongside the caption jobs that act on it.
 fn captions_pool(state: &SharedState) -> Result<&sqlx::PgPool, MMError> {
-    state.pg_pool.as_ref().ok_or_else(|| {
+    state.payments_pool().ok_or_else(|| {
         MMError::api(
             ErrorCode::FeatureDisabled,
             "captions opt-in requires the PostgreSQL backend",
@@ -5405,7 +5405,7 @@ async fn start_recording(
     // recording goes on, `recording_restart`, has the same check. Without it, a recording the
     // ladder stopped on a low balance came back the moment the host pressed record.
     if let Some(refusal) =
-        crate::ladder_actuator::recording_refusal(state.pg_pool.as_ref(), &stream.id).await
+        crate::ladder_actuator::recording_refusal(state.payments_pool(), &stream.id).await
     {
         return Err(MMError::api(ErrorCode::BalanceTooLow, refusal).into());
     }
@@ -5414,7 +5414,7 @@ async fn start_recording(
     let is_audio = stream.media_type == "audio";
 
     // Determine segment number: count existing recordings for this stream.
-    let segment: i64 = if let Some(pool) = state.pg_pool.as_ref() {
+    let segment: i64 = if let Some(pool) = state.payments_pool() {
         sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM mm_recordings WHERE stream_id = $1",
         )
@@ -5433,7 +5433,7 @@ async fn start_recording(
     // doesn't exist in mm-switch and we fall through to LiveKit
     // egress below (the `_seg{N}.mp4` path).
     if let Some(switch) = state.origin_switch() {
-        let start = RecordingStart { pool: state.pg_pool.clone(), switch, stream: stream.clone() };
+        let start = RecordingStart { pool: state.payments_pool().cloned(), switch, stream: stream.clone() };
         match start.press().await {
             Ok(recording_id) => {
                 return Ok(Json(StartRecordingResponse {
@@ -5454,7 +5454,7 @@ async fn start_recording(
     }
 
     // Read before anything starts: a recording whose tier is unknown must not be made.
-    let min_tier_level = match state.pg_pool.as_ref() {
+    let min_tier_level = match state.payments_pool() {
         Some(pool) => recording_min_tier(pool, &stream).await?,
         None => None,
     };
@@ -5484,7 +5484,7 @@ async fn start_recording(
         format!("Recording: {stream_title} (part {segment})")
     };
 
-    if let Some(pool) = state.pg_pool.as_ref() {
+    if let Some(pool) = state.payments_pool() {
         let db = |e: sqlx::Error| MMError::Database(e.to_string());
         let mut tx = begin_row(pool).await.map_err(db)?;
         sqlx::query(&format!(
@@ -5616,7 +5616,7 @@ async fn stop_active_recording(
                     "The media server did not confirm the pause, so the recording may still be running. Try again.",
                 ));
             }
-            if let Some(pool) = state.pg_pool.as_ref() {
+            if let Some(pool) = state.payments_pool() {
                 // By id: all parts of a stream share one egress_id, and the
                 // finished ones must stay finished.
                 let paused = sqlx::query(
@@ -5636,7 +5636,7 @@ async fn stop_active_recording(
             if let Err(e) = state.sfu.stop_egress(eid).await {
                 tracing::warn!(egress_id = %eid, error = %e, "Failed to stop egress (may have already ended)");
             }
-            if let Some(pool) = state.pg_pool.as_ref() {
+            if let Some(pool) = state.payments_pool() {
                 sqlx::query(
                     "UPDATE mm_recordings SET status = 'ready', completed_at = now() WHERE egress_id = $1 AND status = 'recording'",
                 )
@@ -5657,7 +5657,7 @@ async fn active_recording(
     state: &SharedState,
     stream_id: &str,
 ) -> Result<Option<(String, Option<String>)>, MMError> {
-    let Some(pool) = state.pg_pool.as_ref() else {
+    let Some(pool) = state.payments_pool() else {
         return Ok(None);
     };
     sqlx::query_as(
@@ -5693,7 +5693,7 @@ async fn recording_watchdog(
         tokio::time::sleep(CHECK_INTERVAL).await;
 
         // Check if recording is still marked as active in DB.
-        let still_recording = if let Some(pool) = state.pg_pool.as_ref() {
+        let still_recording = if let Some(pool) = state.payments_pool() {
             sqlx::query_scalar::<_, i64>(
                 "SELECT COUNT(*) FROM mm_recordings WHERE egress_id = $1 AND status = 'recording'",
             )
@@ -5760,7 +5760,7 @@ async fn watchdog_stop_recording(state: &SharedState, egress_id: &str) {
     }
 
     // Mark recording as ready.
-    if let Some(pool) = state.pg_pool.as_ref() {
+    if let Some(pool) = state.payments_pool() {
         if let Err(e) = sqlx::query(
             "UPDATE mm_recordings SET status = 'ready', completed_at = now() WHERE egress_id = $1 AND status = 'recording'",
         )
@@ -5975,7 +5975,7 @@ async fn provision_dynamic_credential(
     let expires = chrono::DateTime::from_timestamp(expires_at as i64, 0)
         .ok_or_else(|| MMError::api(ErrorCode::Internal, "credential expiry out of range"))?;
     mm_db::turn_db::insert_turn_user(
-        &state.signup_pool,
+        &state.db_pool,
         &call_id,
         &username,
         &auth.user_id.0,
@@ -6141,7 +6141,7 @@ async fn get_credits(auth: AuthUser, State(state): State<SharedState>) -> Json<C
     let cfg = state.config();
     Json(
         crate::credit_gate::credits_for(
-            state.pg_pool.as_ref(),
+            state.payments_pool(),
             &cfg,
             &auth.user_id.0,
             chrono::Utc::now(),
@@ -6506,7 +6506,7 @@ async fn get_recording(
 
     // VoD ad policy: run ad decision for pre-roll.
     // Skip entirely if the recording's host has opted out of advertising.
-    let creator_ads_enabled = if let Some(pool) = state.pg_pool.as_ref() {
+    let creator_ads_enabled = if let Some(pool) = state.payments_pool() {
         sqlx::query_scalar::<_, bool>(
             "SELECT ads_enabled FROM mm_creator_defaults WHERE creator_user_id = $1",
         )

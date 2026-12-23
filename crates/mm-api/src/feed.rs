@@ -99,7 +99,7 @@ pub async fn get_feed(
     let muted = fetch_muted_rooms(&state, &auth.user_id.0).await;
 
     let page = mm_db::feed_db::get_feed_items(
-        &state.signup_pool,
+        &state.db_pool,
         &auth.user_id.0,
         since,
         limit,
@@ -154,7 +154,7 @@ pub async fn post_feed_seen(
         decoded.push(bytes);
     }
 
-    mm_db::feed_db::mark_seen(&state.signup_pool, &auth.user_id.0, &decoded)
+    mm_db::feed_db::mark_seen(&state.db_pool, &auth.user_id.0, &decoded)
         .await
         .map_err(|e| ApiError(MMError::Database(e.to_string())))?;
 

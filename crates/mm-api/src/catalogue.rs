@@ -765,7 +765,7 @@ async fn deactivation_candidates(
     let mut users = std::collections::BTreeSet::new();
     match scope {
         ReconcileScope::User(u) => {
-            let suspended = mm_db::moderation_db::is_user_suspended(&state.signup_pool, u)
+            let suspended = mm_db::moderation_db::is_user_suspended(&state.db_pool, u)
                 .await
                 .map_err(|e| {
                     mm_core::error::MMError::Internal(format!("suspension lookup: {e}"))
@@ -900,7 +900,7 @@ async fn suspend_deactivated(
             continue;
         }
         if let Err(e) = mm_db::moderation_db::set_user_suspended(
-            &state.signup_pool,
+            &state.db_pool,
             &user_id,
             true,
             "system",

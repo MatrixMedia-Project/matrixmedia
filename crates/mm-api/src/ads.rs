@@ -586,7 +586,7 @@ async fn ad_decision(
     }
 
     // Creator opt-out: skip ads entirely if the host has disabled advertising.
-    if let Some(pool) = state.pg_pool.as_ref() {
+    if let Some(pool) = state.payments_pool() {
         let ads_enabled = sqlx::query_scalar::<_, bool>(
             "SELECT ads_enabled FROM mm_creator_defaults WHERE creator_user_id = $1",
         )
@@ -1029,7 +1029,7 @@ async fn trigger_ad_break(
         return Err(MMError::api(ErrorCode::InvalidAmount, "stream is not active").into());
     }
 
-    if let Some(pool) = state.pg_pool.as_ref() {
+    if let Some(pool) = state.payments_pool() {
         let ads_enabled = sqlx::query_scalar::<_, bool>(
             "SELECT ads_enabled FROM mm_creator_defaults WHERE creator_user_id = $1",
         )

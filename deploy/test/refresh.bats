@@ -325,6 +325,20 @@ _untouched() {
   [ ! -e "$(_stage_dir)" ]
 }
 
+@test "mm-postgres is not restarted with a pg_hba.conf that could not be put back" {
+  _installed; cp "$MM_ROOT/$HBA" "$MM_ROOT/hba.before"; _newer_templates; _new_hba '# v2'
+  cat() { case "$1" in *"/.new-config/new/"*/nginx.conf|*"/.new-config/old/"*) return 1 ;; esac; command cat "$@"; }
+  run mm_upgrade
+  [ "$status" -ne 0 ]
+  [ ! -s "$MM_ROOT/$HBA" ]                       # empty, it lets nobody in
+  [ "$(grep -c '^docker restart matrixmedia-mm-postgres-1 ' "$LOG")" -eq 1 ] || { cat "$LOG"; false; }
+  grep -q '# v2' "$RUN/hba-in-use"               # it goes on with the rules it was tried with
+  unset -f cat
+  run refresh_recover; [ "$status" -eq 0 ]
+  cmp "$MM_ROOT/hba.before" "$MM_ROOT/$HBA"
+  cmp "$MM_ROOT/hba.before" "$RUN/hba-in-use"
+}
+
 @test "taking a run back deletes only files that were not there before" {
   _installed; _newer_templates; _template added.tmpl.conf 'new here'; _own_folder_as_installed
   refresh_plan

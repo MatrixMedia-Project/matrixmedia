@@ -79,33 +79,43 @@ pub async fn enqueue_caption_jobs(pool: &PgPool, stream_id: &str) {
     };
     for (rec_id, storage_key) in rows {
         let key = vtt_storage_key(&storage_key, SOURCE_LANG);
-        let inserted = sqlx::query(
-            "INSERT INTO mm_recording_captions (recording_id, lang, kind, status, storage_key) \
-             VALUES ($1, $2, 'source', 'pending', $3) \
-             ON CONFLICT (recording_id, lang, kind) DO NOTHING",
-        )
-        .bind(&rec_id)
-        .bind(SOURCE_LANG)
-        .bind(&key)
-        .execute(pool)
-        .await;
-        match inserted {
-            Ok(r) => {
-                // Fresh row, or a re-run over an existing one. The row is
-                // the whole handoff: mm-caption-worker polls `pending` rows
-                // and resolves them (ready + sidecar, or failed + error).
-                // Nothing is spawned here — the worker owns the lifecycle,
-                // so a duplicate resolve can never race it.
-                if r.rows_affected() > 0 {
-                    tracing::info!(recording_id = %rec_id, "caption job enqueued");
-                }
-            }
+        match queue_source(pool, &rec_id, &key, "DO NOTHING").await {
+            // The row is the whole handoff: mm-caption-worker polls `pending` rows
+            // and resolves them (ready + sidecar, or failed + error).
+            // Nothing is spawned here — the worker owns the lifecycle,
+            // so a duplicate resolve can never race it.
+            Ok(true) => tracing::info!(recording_id = %rec_id, "caption job enqueued"),
+            // A re-run over an existing row, or the recording was deleted meanwhile.
+            Ok(false) => {}
             Err(e) => {
                 tracing::warn!(recording_id = %rec_id, error = %e,
                     "end: failed to enqueue caption job");
             }
         }
     }
+}
+
+/// Write the pending source row of a recording that captions can be made of; `on_conflict` is
+/// for one that has a row. False when nothing was written. The recording is locked meanwhile: a
+/// deletion comes before this, and then there is no job, or after it, and then it ends the job.
+async fn queue_source(
+    pool: &PgPool,
+    recording_id: &str,
+    vtt_key: &str,
+    on_conflict: &str,
+) -> sqlx::Result<bool> {
+    sqlx::query(&format!(
+        "INSERT INTO mm_recording_captions (recording_id, lang, kind, status, storage_key) \
+         SELECT r.id, $2, 'source', 'pending', $3 FROM mm_recordings r \
+          WHERE r.id = $1 AND {CAPTIONABLE} FOR SHARE OF r \
+         ON CONFLICT (recording_id, lang, kind) {on_conflict}"
+    ))
+    .bind(recording_id)
+    .bind(SOURCE_LANG)
+    .bind(vtt_key)
+    .execute(pool)
+    .await
+    .map(|done| done.rows_affected() > 0)
 }
 
 /// Mark a live-captions VTT ready without worker STT (P2).
@@ -219,21 +229,8 @@ pub async fn rerun_source_captions(
         ));
     }
     let key = vtt_storage_key(&storage_key, SOURCE_LANG);
-    // The conditions again, with the row locked: a deletion comes before this, or after it and
-    // then ends the job.
-    let queued = sqlx::query(&format!(
-        "INSERT INTO mm_recording_captions (recording_id, lang, kind, status, storage_key, error) \
-         SELECT r.id, $2, 'source', 'pending', $3, NULL FROM mm_recordings r \
-          WHERE r.id = $1 AND {CAPTIONABLE} FOR SHARE OF r \
-         ON CONFLICT (recording_id, lang, kind) DO UPDATE \
-            SET status = 'pending', error = NULL, updated_at = now()"
-    ))
-    .bind(recording_id)
-    .bind(SOURCE_LANG)
-    .bind(&key)
-    .execute(pool)
-    .await?;
-    if queued.rows_affected() == 0 {
+    let again = "DO UPDATE SET status = 'pending', error = NULL, updated_at = now()";
+    if !queue_source(pool, recording_id, &key, again).await? {
         return Ok(RerunOutcome::NoRecording);
     }
     Ok(RerunOutcome::ResetToPending)

@@ -12,7 +12,9 @@ use std::collections::HashMap;
 use mm_core::switch_client::switch_source_id;
 use mm_core::types::StreamId;
 
-use crate::recording_start::{LostPart, RecordingStart, StartFailure, try_turn};
+use crate::recording_start::{
+    LostPart, LostRecorder, RecordingStart, StartFailure, log_stopped, try_turn,
+};
 use crate::state::SharedState;
 use crate::stream_pause::SourceState;
 
@@ -52,16 +54,17 @@ pub(crate) async fn running(state: &SharedState) -> Vec<Running> {
     })
 }
 
-/// What `source` says about the recorder of `recording_id`: `None` when it is there, or when
-/// that is not known. `Some(true)`: it is there, and over.
-fn lost_recorder(source: &SourceState, recording_id: &str) -> Option<bool> {
+/// What `source` says about the recorder of `recording_id`: `None` when it is at work, or when
+/// that is not known.
+fn lost_recorder(source: &SourceState, recording_id: &str) -> Option<LostRecorder> {
     if !source.active || source.paused {
         return None;
     }
     let of_another = source.recording_id.as_deref().is_some_and(|id| id != recording_id);
     match source.recorder.as_deref()? {
-        "none" => Some(false),
-        "failed" | "finished" => Some(!of_another),
+        "failed" if !of_another => Some(LostRecorder::Failed),
+        "finished" if !of_another => Some(LostRecorder::Finished),
+        "none" | "failed" | "finished" => Some(LostRecorder::Gone),
         _ => None,
     }
 }
@@ -92,7 +95,7 @@ impl Restarts {
         let mut failures = 0;
         for Running { id, stream_id } in recordings {
             let source = sources.get(&switch_source_id(&stream_id));
-            let Some(recorder_over) = source.and_then(|source| lost_recorder(source, &id)) else {
+            let Some(recorder) = source.and_then(|source| lost_recorder(source, &id)) else {
                 continue;
             };
             if let Some(tries) = self.tries.get_mut(&id).filter(|tries| tries.wait > 0) {
@@ -103,7 +106,7 @@ impl Restarts {
             let Some(_turn) = try_turn(&stream_id) else {
                 continue;
             };
-            let part = LostPart { id: id.clone(), recorder_over };
+            let part = LostPart { id: id.clone(), recorder };
             let Err(e) = go_on(state, &stream_id, part.clone()).await else {
                 continue;
             };
@@ -112,6 +115,8 @@ impl Restarts {
             tries.made += 1;
             tries.wait = (1 << (tries.made - 1)) - 1;
             if tries.made >= MAX_TRIES {
+                // Also when mm-switch does not close the recorder, which is over in any case.
+                let part = LostPart { recorder: LostRecorder::Gone, ..part };
                 give_up(state, &stream_id, part, "its next part does not start").await;
             }
             failures += 1;
@@ -186,7 +191,7 @@ async fn give_up(state: &SharedState, stream_id: &str, part: LostPart, why: &str
         }
     };
     match closed {
-        Ok(()) => tracing::error!(recording_id = %id, stream_id, why, "a recording has stopped while its stream goes on"),
+        Ok(()) => log_stopped(&id, stream_id, why),
         Err(StartFailure::Error(e)) => {
             tracing::warn!(recording_id = %id, error = %e, "could not close a recording that lost its recorder");
         }
@@ -211,13 +216,13 @@ mod tests {
             (Some("recording"), Some("a"), None),
             (Some("paused"), Some("a"), None),
             (Some("a state from later"), None, None),
-            (Some("none"), None, Some(false)),
-            (Some("failed"), Some("a"), Some(true)),
-            (Some("finished"), Some("a"), Some(true)),
+            (Some("none"), None, Some(LostRecorder::Gone)),
+            (Some("failed"), Some("a"), Some(LostRecorder::Failed)),
+            (Some("finished"), Some("a"), Some(LostRecorder::Finished)),
             // Before the source list named the recording.
-            (Some("failed"), None, Some(true)),
+            (Some("failed"), None, Some(LostRecorder::Failed)),
             // Of a part before: the next start puts it away.
-            (Some("failed"), Some("b"), Some(false)),
+            (Some("failed"), Some("b"), Some(LostRecorder::Gone)),
         ] {
             assert_eq!(lost_recorder(&source(recorder, of), "a"), lost, "{recorder:?} of {of:?}");
         }

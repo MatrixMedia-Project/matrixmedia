@@ -1021,6 +1021,8 @@ pub struct DonationFeedResponse {
 pub struct DonationDetailResponse {
     pub id: Uuid,
     pub stream_id: String,
+    /// For the host the donor's Matrix id: the apps add up a person's donations by it, and
+    /// two people can have the same name. For everybody else only its localpart.
     pub donor_display_name: String,
     pub amount_cents: i64,
     pub currency: String,
@@ -1032,13 +1034,17 @@ pub struct DonationDetailResponse {
     pub created_at: String,
 }
 
-/// Return recent successful donations for a stream (overlay feed).
+/// Return recent successful donations for a stream (overlay feed), to someone who may see
+/// the stream (else 404).
 pub async fn get_donation_feed(
+    auth: AuthUser,
     State(state): State<SharedState>,
     Path(stream_id): Path<String>,
     Query(query): Query<DonationFeedQuery>,
 ) -> Result<Json<DonationFeedResponse>, ApiError> {
     require_donations(&state)?;
+    let stream = crate::client::visible_stream_or_404(&state, &stream_id, &auth.user_id).await?;
+    let is_host = stream.host_user_id == auth.user_id.0;
     let db = db(&state);
 
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
@@ -1057,7 +1063,11 @@ pub async fn get_donation_feed(
             DonationDetailResponse {
                 id: d.id,
                 stream_id: d.stream_id,
-                donor_display_name: d.donor_user_id, // Use user_id as display name for now
+                donor_display_name: if is_host {
+                    d.donor_user_id
+                } else {
+                    crate::catalogue::localpart(&d.donor_user_id).to_string()
+                },
                 amount_cents: d.amount_cents,
                 currency: d.currency,
                 message: d.message,

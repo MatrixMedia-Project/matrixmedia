@@ -22,7 +22,7 @@ pub async fn category_slug(state: &SharedState, category_id: uuid::Uuid) -> Opti
 }
 
 /// The MXID localpart (`@ana:x` -> `ana`).
-fn localpart(user_id: &str) -> &str {
+pub(crate) fn localpart(user_id: &str) -> &str {
     let rest = user_id.strip_prefix('@').unwrap_or(user_id);
     rest.split(':').next().unwrap_or(rest)
 }

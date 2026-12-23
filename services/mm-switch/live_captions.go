@@ -504,8 +504,7 @@ func (t *captionTap) attachRecording(recordingID string) {
 		return // stopped: nothing would close the file any more
 	}
 	if t.recording != recordingID {
-		t.closeWindowLocked(t.clockSec)
-		t.closeFinalsFile()
+		t.endRecordingLocked()
 		t.recording = recordingID
 	}
 	t.openFinalsFile()
@@ -515,13 +514,29 @@ func (t *captionTap) attachRecording(recordingID string) {
 	}
 }
 
-// detachRecording is the end of attachRecording: it closes the window and the file of
-// recordingID. A no-op when the tap has another recording.
+// detachRecording is the end of attachRecording for recordingID (see endRecordingLocked). A
+// no-op when the tap has another recording.
 func (t *captionTap) detachRecording(recordingID string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.recording != recordingID {
-		return
+	if t.recording == recordingID {
+		t.endRecordingLocked()
+	}
+}
+
+// endRecording is detachRecording for whichever recording the tap has.
+func (t *captionTap) endRecording() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.endRecordingLocked()
+}
+
+// endRecordingLocked stores what is still pending, closes the window and the file, and takes
+// the recording off the tap. For the viewers nothing changes: the text is still pending, and
+// becomes their final line when its time comes.
+func (t *captionTap) endRecordingLocked() {
+	if t.pending != "" {
+		t.appendFinal(captionFinal{T0: t.pendingT0, T1: t.pendingT1, Text: t.pending, Language: "en", Epoch: t.epoch})
 	}
 	t.closeWindowLocked(t.clockSec)
 	t.closeFinalsFile()
@@ -926,18 +941,25 @@ func (ms *MediaSwitch) attachCaptionIfOptedIn(id string) {
 // windows stay for finalise. The tail is flushed synchronously inside the
 // still-open window so toggle-off keeps the recorded span to the toggle.
 func (ms *MediaSwitch) StopCaptionTap(sourceID string) {
+	ms.mu.RLock()
+	tap := ms.captionTaps[sourceID]
+	ms.mu.RUnlock()
+	if tap == nil {
+		return
+	}
+	tap.cancel() // first, so that no recording is attached to it any more
+	// While the tap can still be found: a finalise at the same moment waits for this in
+	// EndCaptionRecording, and reads the file only then.
+	tap.endRecording()
 	ms.mu.Lock()
-	tap, ok := ms.captionTaps[sourceID]
-	if ok {
+	if ms.captionTaps[sourceID] == tap {
 		delete(ms.captionTaps, sourceID)
 	}
 	ms.mu.Unlock()
-	if ok && tap != nil {
-		tap.flushPending()
-		tap.pauseRecording()
-		tap.stop()
-		log.Printf("[live-captions:%s] tap stopped", sourceID)
-	}
+	tap.flushPending() // for the viewers
+	tap.pauseRecording()
+	tap.stop()
+	log.Printf("[live-captions:%s] tap stopped", sourceID)
 }
 
 // emitCaptionBatch best-effort-sends a caption message to every viewer of

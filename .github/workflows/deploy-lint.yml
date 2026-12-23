@@ -2,9 +2,10 @@ name: deploy-lint
 on:
   # Cargo.toml: the release commit bumps the workspace version, and versions.bats
   # fails until deploy/versions.env pins the same tag. .github/workflows: ci_runners.bats
-  # checks where each job runs, so it must see every workflow change.
-  pull_request: { paths: ['deploy/**', 'Cargo.toml', '.github/workflows/**'] }
-  push: { branches: [main], paths: ['deploy/**', 'Cargo.toml'] }
+  # checks where each job runs, so it must see every workflow change. infra/docker: the nginx
+  # tests run the all-in-one image's nginx.conf, and mm-web's in the nginx of its Dockerfile.
+  pull_request: { paths: ['deploy/**', 'Cargo.toml', '.github/workflows/**', 'infra/docker/allinone/nginx.conf', 'infra/docker/Dockerfile.web'] }
+  push: { branches: [main], paths: ['deploy/**', 'Cargo.toml', 'infra/docker/allinone/nginx.conf', 'infra/docker/Dockerfile.web'] }
 # A new push to a pull request cancels that PR's older, now-superseded run of
 # this workflow. The group carries the workflow name and the PR number, so other
 # PRs and other workflows are never touched. Every other event (pushes to main or

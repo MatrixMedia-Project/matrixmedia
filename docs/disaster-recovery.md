@@ -23,6 +23,12 @@ A new installation takes a backup every night at 03:17 and keeps 14 days of them
 `/opt/mm/backups`. The job is `/etc/cron.d/matrixmedia-backup`, and its messages are in the
 system log (`journalctl -t matrixmedia-backup`).
 
+No backup is taken beside an upgrade, a restore or another run that changes the server's files,
+because it could save a half-finished state. `mmctl backup` stops with an error then; the nightly
+job writes "another run is changing this server" into the system log and tries again the next
+night. It is the same the other way round: an upgrade does not start while a backup is running,
+the copy to a second location included.
+
 A server that was installed before this feature gets no job by itself, because daily backups
 could fill a small disk. Switch it on after you have looked at the free space:
 

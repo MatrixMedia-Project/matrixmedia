@@ -30,6 +30,7 @@ setup() {
 }
 teardown() {
   rm -f "$RUN/hold"
+  if [ -s "$RUN/left-running" ]; then kill "$(cat "$RUN/left-running")" 2>/dev/null || true; fi
   if [ -n "${UPGRADE:-}" ]; then kill -9 -- "-$UPGRADE" 2>/dev/null || true; fi
   teardown_tmp
 }
@@ -106,10 +107,10 @@ _all_there() {
   _start_upgrade; _until "$RUN/restarted"
   # install.sh wants to be root; it must not come as far as needing it.
   printf '#!/bin/bash\n[ "$*" = -u ] && echo 0 || exec /usr/bin/id "$@"\n' > "$MM_ROOT/bin/id"; chmod +x "$MM_ROOT/bin/id"
-  before="$(cksum "$MM_ROOT/.env.secrets")"
+  before="$(cksum "$MM_ROOT/.env.secrets"; ls -A "$MM_ROOT/backups")"
   local out="" args
   for args in "mmctl upgrade --dry-run" "mmctl upgrade" "mmctl upgrade --to v9.9.9" "mmctl init" \
-              "mmctl rotate REDIS_PASSWORD --yes" "mmctl restore" "install.sh --no-domain --non-interactive"; do
+              "mmctl rotate REDIS_PASSWORD --yes" "mmctl restore" "mmctl backup" "install.sh --no-domain --non-interactive"; do
     # Into a file, and ended after 30 s: a run that goes ahead would wait for `hold` too.
     status=0; perl -e 'alarm 30; exec @ARGV' bash "$DEPLOY_ROOT/"$args > "$RUN/out" 2>&1 3>&- < /dev/null || status=$?
     if [ "$status" -eq 0 ] || ! grep -q "mmctl upgrade (process $UPGRADE," "$RUN/out"; then out="$out[$args: $status $(tail -3 "$RUN/out")]"; fi
@@ -117,7 +118,7 @@ _all_there() {
   rm "$RUN/hold"; rc=0; wait "$UPGRADE" || rc=$?
   _all_there
   [ -z "$out" ] || { echo "$out"; false; }
-  [ "$(cksum "$MM_ROOT/.env.secrets")" = "$before" ]
+  [ "$(cksum "$MM_ROOT/.env.secrets"; ls -A "$MM_ROOT/backups")" = "$before" ]
   [ "$rc" -eq 0 ] || { cat "$RUN/upgrade.out"; false; }
   grep -q '# v2' "$MM_ROOT/config/nginx.conf"
   # and with that run gone the next one goes ahead
@@ -130,6 +131,38 @@ _all_there() {
   run _lib "lock_server 'mmctl upgrade --to'; bash -c '$child' '$DEPLOY_ROOT'; env -u MM_LOCK_HELD bash -c '$child' '$DEPLOY_ROOT' 9>&-"
   [ "$(grep -c '^went-ahead$' <<<"$output")" -eq 1 ] || { echo "$output"; false; }
   [[ "$output" == *"another run"*"mmctl upgrade --to (process "* ]] || { echo "$output"; false; }
+}
+
+@test "the nightly job beside another run leaves one line in the system log and no part of a backup" {
+  printf '#!/bin/bash\nexit 1\n' > "$MM_ROOT/bin/crontab"; printf '#!/bin/bash\ncat >> "$MM_ROOT/run/syslog"\n' > "$MM_ROOT/bin/logger"
+  chmod +x "$MM_ROOT"/bin/*; mkdir "$RUN/cron.d"; export MM_CRON_DIR="$RUN/cron.d" MM_CRON_OTHER="$RUN/crontab"
+  _beside() { _lib "lock_server 'mmctl upgrade'; env -u MM_LOCK_HELD sh -c '$1' 9>&-"; }
+  # Switching the job on touches no configuration file: that one need not wait.
+  run _beside "bash $DEPLOY_ROOT/mmctl backup --nightly on"
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  local job; job="$(sed -n "s|^17 3 .* root /usr/local/bin/mmctl |bash $DEPLOY_ROOT/mmctl |p" "$MM_CRON_DIR/matrixmedia-backup")"
+  _beside "$job"
+  [ "$(grep -c . "$RUN/syslog")" -eq 1 ] || { cat "$RUN/syslog"; false; }
+  grep -q 'another run.*mmctl upgrade (process ' "$RUN/syslog"
+  [ ! -e "$MM_ROOT/backups" ]
+  sh -c "$job"
+  [ "$(ls -A "$MM_ROOT/backups" | grep -c .)" -eq 3 ] || { cat "$RUN/syslog"; false; }
+}
+
+@test "what the copy command of a backup leaves running does not keep the next run out" {
+  cat > "$MM_ROOT/bin/copy" <<'STUB'
+#!/bin/sh
+echo "${MM_LOCK_HELD:-none}" > "$MM_ROOT/run/copy-has"
+sleep 300 > /dev/null 2>&1 3>&- &
+echo $! > "$MM_ROOT/run/left-running"
+STUB
+  chmod +x "$MM_ROOT/bin/copy"
+  MM_BACKUP_COPY_CMD="$MM_ROOT/bin/copy" run bash "$DEPLOY_ROOT/mmctl" backup
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  kill -0 "$(cat "$RUN/left-running")"
+  [ "$(cat "$RUN/copy-has")" = none ]        # or an mmctl it starts later would go beside any other run
+  run bash "$DEPLOY_ROOT/mmctl" backup
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
 }
 
 # ── a run that is stopped half-way ───────────────────────────────────────────
@@ -189,6 +222,21 @@ _as_before() {
   _as_before
   cmp "$RUN/before/${HBA#config/}" "$RUN/hba-in-use"
   tar xzOf "$MM_ROOT"/backups/config-*.tar.gz "$HBA" | cmp - "$RUN/before/${HBA#config/}"
+  [ "$(grep -n '^docker restart' "$LOG" | head -1 | cut -d: -f1)" -lt "$(grep -n 'pg_dump' "$LOG" | head -1 | cut -d: -f1)" ]
+  [ ! -e "$MM_ROOT/.new-config" ]
+}
+
+@test "after an upgrade that was killed a backup holds the old files, and puts them back first" {
+  _new_release_files LOCKOUT
+  _upgrade_waits_for_logins
+  kill -9 -- "-$UPGRADE"; wait "$UPGRADE" || true
+  rm -rf "$MM_ROOT/backups"; : > "$LOG"
+  run bash "$DEPLOY_ROOT/mmctl" backup
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  tar xzOf "$MM_ROOT"/backups/config-*.tar.gz "$HBA" | cmp - "$RUN/before/${HBA#config/}"
+  [[ "$output" == *"cut off"*"config backup"* ]] || { echo "$output"; false; }
+  _as_before
+  cmp "$RUN/before/${HBA#config/}" "$RUN/hba-in-use"
   [ "$(grep -n '^docker restart' "$LOG" | head -1 | cut -d: -f1)" -lt "$(grep -n 'pg_dump' "$LOG" | head -1 | cut -d: -f1)" ]
   [ ! -e "$MM_ROOT/.new-config" ]
 }

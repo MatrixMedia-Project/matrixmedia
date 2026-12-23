@@ -48,8 +48,11 @@ case "$cmd" in
   restart)  fleet_runner_guard restart "$@" && "${DC[@]}" restart "$@" ;;
   logs)     "${DC[@]}" logs --tail=200 "$@" ;;
   update)   fleet_runner_guard update && "${DC[@]}" pull && "${DC[@]}" up -d ;;
-  backup)   backup "$@" ;;
-  # The verbs with start_run or lock_server make or replace files in $MM_ROOT: one at a time.
+  # The verbs with start_run or lock_server make, replace or save files in $MM_ROOT: one at a time.
+  backup)
+    # --nightly on|off only writes or removes the cron job.
+    if [ "${1:-}" != --nightly ]; then start_run "mmctl backup"; fi
+    backup "$@" ;;
   rotate)
     case " $* " in *" --dry-run "*|*" --list "*) ;; *) start_run "mmctl rotate"; assert_env_readable ;; esac
     rotate_cmd "$@" ;;

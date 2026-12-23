@@ -34,7 +34,7 @@ var transcodeSem = make(chan struct{}, 1)
 
 // One preview picture at a time, for the same reason: several streams may end together, and
 // after a restart mm-core may ask for many recordings at once. Not transcodeSem, because the
-// picture is wanted right away and a conversion can take an hour. It is one thread for at
+// picture is wanted right away and a conversion can take hours. It is one thread for at
 // most 30 seconds, so at any time all recordings together get one conversion
 // (transcodeThreads) and that.
 var thumbnailSem = make(chan struct{}, 1)
@@ -188,13 +188,35 @@ func mp4StatusOf(id string) (status string, meta recMetaEntry) {
 	return status, meta
 }
 
-func transcodeTimeout() time.Duration {
+const (
+	// transcodeTimePerLength is how much time a conversion gets, in lengths of the recording.
+	// With two threads (see transcodeThreads) a minute of 720p at 30 pictures a second took 9 s
+	// on a fast laptop and 27 s on a slow machine. 1080p takes about twice as long, so nearly
+	// its own length on the slow one, and the live streams next to it take what they need
+	// first. Three times the length leaves room for that. A limit that is too long costs little,
+	// because an ffmpeg that fails does so at once; one that is too short throws away hours of
+	// work, and there is never an MP4.
+	transcodeTimePerLength = 3
+	// transcodeTimeoutFloor is the limit for everything up to 20 minutes.
+	transcodeTimeoutFloor = 60 * time.Minute
+	// transcodeUnknownLength is taken for a recording whose length cannot be read: that of the
+	// longest broadcast mm-core allows by default.
+	transcodeUnknownLength = 12 * time.Hour
+)
+
+// transcodeTimeout is how long the conversion of a recording of durationMs (-1: not known) may
+// take. MM_TRANSCODE_TIMEOUT_MIN is a fixed limit for all of them instead.
+func transcodeTimeout(durationMs int64) time.Duration {
 	if v := os.Getenv("MM_TRANSCODE_TIMEOUT_MIN"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			return time.Duration(n) * time.Minute
 		}
 	}
-	return 60 * time.Minute
+	length := time.Duration(durationMs) * time.Millisecond
+	if durationMs < 0 {
+		length = transcodeUnknownLength
+	}
+	return max(transcodeTimeoutFloor, transcodeTimePerLength*length)
 }
 
 // transcodeThreads is how many threads the MP4 encoder gets: 2, or MM_TRANSCODE_THREADS.
@@ -347,8 +369,14 @@ func transcodeToMP4(id, webmPath string) error {
 	setTranscodeState(id, "pending")
 	transcodeSem <- struct{}{}
 	defer func() { <-transcodeSem }()
-	err := convertToMP4(id, webmPath)
-	// Before the status: nobody asks again after "ready" or "failed".
+	// The time limit depends on the length, which is not known yet after a restart.
+	measureRecording(id, webmPath, true)
+	meta, _ := recordingMetaFor(id)
+	limit := transcodeTimeout(meta.durationMs)
+	log.Printf("[transcode:%s] converting %d ms to mp4, for at most %s", id, meta.durationMs, limit)
+	err := convertToMP4(id, webmPath, limit)
+	// Again if that did not tell the length: the MP4 may. Before the status, because nobody
+	// asks again after "ready" or "failed".
 	measureRecording(id, webmPath, true)
 	if err != nil {
 		setTranscodeState(id, "failed")
@@ -358,12 +386,12 @@ func transcodeToMP4(id, webmPath string) error {
 	return nil
 }
 
-// convertToMP4 runs the conversion. Writes to a .part
+// convertToMP4 runs the conversion, for at most limit. Writes to a .part
 // temp file and renames on success so nginx never serves a torso.
-func convertToMP4(id, webmPath string) error {
+func convertToMP4(id, webmPath string, limit time.Duration) error {
 	mp4Path := strings.TrimSuffix(webmPath, ".webm") + ".mp4"
 	tmpPath := mp4Path + ".part"
-	ctx, cancel := context.WithTimeout(context.Background(), transcodeTimeout())
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "ffmpeg",
 		"-loglevel", "error", "-y",

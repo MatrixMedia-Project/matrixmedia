@@ -1596,7 +1596,9 @@ components:
           description: Participant row id.
         user_id:
           type: string
-          description: Matrix user ID of the participant.
+          description: |
+            Matrix user ID of the participant. A share-link guest has none and is
+            shown as `guest-` and eight characters, a different label for each guest.
         role:
           type: string
           description: Participant role (e.g. host, viewer).

@@ -50,6 +50,7 @@ use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
 use mm_core::event_namespace::{BUILTIN_READ_NAMESPACES, EventSuffix, is_builtin, match_event_type};
+use mm_core::federation::{is_allow_listed, is_deny_listed};
 
 use crate::events::{
     FEED_BROADCAST_ENDED_EVENT_TYPE, FEED_BROADCAST_STARTED_EVENT_TYPE, FEED_POST_EVENT_TYPE,
@@ -466,7 +467,8 @@ impl FeedIndexer {
         sender: &str,
     ) {
         let host = content.get("host").and_then(|h| h.as_str()).unwrap_or_default();
-        let Some(origin) = host.rsplit_once(':').map(|(_, s)| s.to_string()) else {
+        // The server is all that follows the first colon: it may have a port of its own.
+        let Some(origin) = host.split_once(':').map(|(_, s)| s.to_string()) else {
             return;
         };
         if origin == self.local_server_name {
@@ -487,16 +489,16 @@ impl FeedIndexer {
         // everything else. For server-written events the announcer must
         // be from the origin server itself (its bot), never a third
         // party claiming someone else's stream.
-        if self.deny_list.iter().any(|d| d == &origin) {
+        if is_deny_listed(&origin, &self.deny_list) {
             debug!(origin, "catalogue mirror skipped: origin deny-listed");
             return;
         }
-        if !self.allow_list.is_empty() && !self.allow_list.iter().any(|a| a == &origin) {
+        if !self.allow_list.is_empty() && !is_allow_listed(&origin, &self.allow_list) {
             debug!(origin, "catalogue mirror skipped: origin not allow-listed");
             return;
         }
         if suffix.server_written() {
-            let sender_domain = sender.rsplit_once(':').map(|(_, s)| s);
+            let sender_domain = sender.split_once(':').map(|(_, s)| s);
             if sender_domain != Some(origin.as_str()) && sender != self.bot_user_id {
                 warn!(room_id, sender, origin, "catalogue mirror skipped: announcer is not the origin server");
                 return;
@@ -1943,5 +1945,71 @@ mod tests {
         assert!(!has_row(&pool, &origin, "live", &stream).await);
 
         drop_origin(&pool, &origin).await;
+    }
+
+    /// Stores a live row of `origin`, handles `origin`'s `broadcast.ended` for it with `deny`
+    /// as deny list, and says whether the row is still there.
+    async fn row_survives_its_end(pool: &PgPool, origin: &str, deny: &[String]) -> bool {
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let room = format!("!mirror_{tag}:{origin}");
+        let stream = format!("s-{tag}");
+        let synced = mm_db::models::CatalogueEntry {
+            kind: "live".to_string(),
+            resource_id: stream.clone(),
+            host_user_id: Some(format!("@alice:{origin}")),
+            status: "live".to_string(),
+            ..mm_db::catalog_db::room_entry(origin, &room, "Peer stream")
+        };
+        mm_db::catalog_db::upsert_entry(pool, &synced)
+            .await
+            .expect("synced row");
+        let ended = broadcast_from(
+            LEGACY_FEED_BROADCAST_ENDED_EVENT_TYPE,
+            origin,
+            &room,
+            &format!("$end-{tag}"),
+            &stream,
+            "Peer stream",
+        );
+        let mut indexer = mirror_indexer(pool);
+        indexer.set_federation_lists(Vec::new(), deny.to_vec());
+        indexer.handle_event(&ended).await.expect("handle ended");
+        let left = has_row(pool, origin, "live", &stream).await;
+        drop_origin(pool, origin).await;
+        left
+    }
+
+    /// The server of a user id is everything after the first colon, its port included.
+    #[tokio::test]
+    async fn the_mirror_reads_a_server_name_with_a_port() {
+        let Some(pool) = try_pool().await else { return };
+        ensure_migrations(&pool).await;
+        let _guard = appservice_lock().lock().await;
+        truncate(&pool).await;
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let origin = format!("peer-{tag}.test:8448");
+        assert!(!row_survives_its_end(&pool, &origin, &[]).await);
+    }
+
+    #[tokio::test]
+    async fn the_mirror_skips_a_denied_server_however_its_name_is_written() {
+        let Some(pool) = try_pool().await else { return };
+        ensure_migrations(&pool).await;
+        let _guard = appservice_lock().lock().await;
+        truncate(&pool).await;
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let host = format!("peer-{tag}.test");
+        for (origin, entry) in [
+            (host.clone(), host.to_uppercase()),
+            (host.to_uppercase(), host.clone()),
+            (host.clone(), format!("{host}:8448")),
+            (format!("{host}:8448"), host.clone()),
+        ] {
+            let deny = [entry.clone()];
+            assert!(
+                row_survives_its_end(&pool, &origin, &deny).await,
+                "{origin} with {entry} on the list"
+            );
+        }
     }
 }

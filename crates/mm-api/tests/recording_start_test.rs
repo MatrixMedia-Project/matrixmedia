@@ -586,6 +586,66 @@ async fn without_rows_the_press_goes_on_with_the_part_that_runs() {
     }
 }
 
+/// Without an answer nobody knows whether it still records, so the host is not told that it is
+/// paused.
+#[tokio::test]
+async fn a_pause_that_mm_switch_does_not_confirm_is_an_error() {
+    for today in BOTH {
+        let rig = rig_or_skip!(today);
+        rig.press().await;
+        rig.switch.lock().unwrap().down = true;
+        let (status, body) = rig.call("DELETE", "record").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["error"], "MM_SFU_UNAVAILABLE");
+        assert_eq!(rig.rows().await, ["rec1 recording"], "today = {today}");
+        assert_eq!(rig.recorder(), Some(("rec1".into(), "recording")));
+
+        // The next try works, also when there is nothing left to pause.
+        rig.switch.lock().unwrap().down = false;
+        if today {
+            rig.switch.lock().unwrap().restart();
+        }
+        let (status, body) = rig.call("DELETE", "record").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(rig.rows().await, ["rec1 paused"]);
+    }
+}
+
+/// The host is told that it did not work, so a recording that was paused is paused again.
+#[tokio::test]
+async fn a_paused_recording_stays_paused_when_the_press_fails_half_way() {
+    let _alone = ALONE.lock().await;
+    for today in BOTH {
+        for fault in ["the answer is lost", "the row cannot be written"] {
+            let rig = rig_or_skip!(today);
+            rig.press().await;
+            rig.call("DELETE", "record").await;
+            let name = format!("refuse_{}", rig.stream.id.replace('-', "_"));
+            if fault == "the answer is lost" {
+                rig.switch.lock().unwrap().lose_start = true;
+            } else {
+                rig.sql(&format!(
+                    "ALTER TABLE mm_recordings ADD CONSTRAINT {name}
+                         CHECK (stream_id <> '{{stream}}' OR status <> 'recording') NOT VALID"
+                ))
+                .await;
+            }
+            let (status, _) = rig.press().await;
+            rig.sql(&format!("ALTER TABLE mm_recordings DROP CONSTRAINT IF EXISTS {name}")).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{fault}, today = {today}");
+            assert_eq!(rig.rows().await, ["rec1 paused"]);
+            assert_eq!(rig.recorder(), Some(("rec1".into(), "paused")), "{fault}, today = {today}");
+
+            // One that runs goes on: nobody asked for a pause.
+            rig.press().await;
+            rig.switch.lock().unwrap().lose_start = true;
+            assert_eq!(rig.press().await.0, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(rig.rows().await, ["rec1 recording"]);
+            assert_eq!(rig.recorder(), Some(("rec1".into(), "recording")));
+        }
+    }
+}
+
 /// The recording is deleted, or ends, while its pause is on the way.
 #[tokio::test]
 async fn a_pause_never_reopens_a_recording_that_is_closed() {

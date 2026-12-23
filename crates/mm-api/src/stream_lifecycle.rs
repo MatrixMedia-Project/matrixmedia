@@ -1514,14 +1514,14 @@ pub async fn sweep_tick(
 /// rules.
 ///
 /// Lists mm-switch's sources at most once per tick: while the liveness rule is on (the
-/// duration cap needs no liveness), or a recording should be running. Otherwise a paused
+/// duration cap needs no liveness), or a recording is open. Otherwise a paused
 /// liveness sweep never calls the switch.
 pub async fn run_stream_sweep(state: &SharedState, sweeper: &mut StreamSweeper) -> SweepReport {
     let cfg = state.config();
     let liveness = sweep_grace(&cfg).is_some();
     // Before the list: a recording has its row after its recorder, so one that is read here
     // and has no recorder in the list has lost it.
-    let recordings = crate::recording_restart::running(state).await;
+    let recordings = crate::recording_restart::open(state).await;
     let switch = state.origin_switch_ref();
     let states = if liveness || !recordings.is_empty() {
         crate::stream_pause::switch_source_states_within(

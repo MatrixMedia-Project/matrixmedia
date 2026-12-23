@@ -114,6 +114,13 @@ pub(crate) enum LostRecorder {
     Failed,
 }
 
+/// The newest recording of the stream that mm-switch should be making, or that is paused.
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct OpenPart {
+    id: String,
+    paused: bool,
+}
+
 /// The part that a new one goes on from.
 struct Previous {
     id: String,
@@ -185,7 +192,7 @@ impl RecordingStart {
     async fn start(&self, lost: Option<LostPart>) -> Result<String, StartFailure> {
         let Some(part) = lost else {
             let open = self.open_part().await?;
-            let previous = open.clone().map(|id| Previous { id, must_run: false });
+            let previous = open.clone().map(|part| Previous { id: part.id, must_run: false });
             return self.start_after(open, None, previous).await;
         };
         let failed = self.put_away(&part).await?;
@@ -206,7 +213,7 @@ impl RecordingStart {
     /// that fails changes nothing.
     async fn start_after(
         &self,
-        mut open: Option<String>,
+        mut open: Option<OpenPart>,
         mut over: Option<String>,
         previous: Option<Previous>,
     ) -> Result<String, StartFailure> {
@@ -222,14 +229,14 @@ impl RecordingStart {
             next_part += 1;
             id
         };
-        let mut asked = open.clone().unwrap_or_else(&mut new_id);
+        let mut asked = open.as_ref().map_or_else(&mut new_id, |part| part.id.clone());
         let by_itself = previous.as_ref().is_some_and(|part| part.must_run);
         let (mut waits, mut moves, mut orphan_closed) = (0, 0, false);
         loop {
-            let e = match self.ask(&asked, captions).await {
-                Ok(()) if open.as_deref() == Some(&asked) => return self.resumed(asked).await,
-                Ok(()) => return self.started(asked, over, previous, min_tier_level).await,
-                Err(e) => e,
+            let e = match (self.ask(&asked, captions).await, open.as_ref().filter(|part| part.id == asked)) {
+                (Ok(()), Some(part)) => return self.resumed(part).await,
+                (Ok(()), None) => return self.started(asked, over, previous, min_tier_level).await,
+                (Err(e), _) => e,
             };
             tracing::info!(stream_id = %self.stream.id, asked, answer = %e, "mm-switch does not record this part");
             match e {
@@ -242,7 +249,7 @@ impl RecordingStart {
                 RecordStartError::SourceNotFound(_) => return Err(StartFailure::NoSource),
                 RecordStartError::IdTaken(_) if moves < MAX_MOVES => {
                     moves += 1;
-                    over = over.or(open.take_if(|id| *id == asked));
+                    over = over.or(open.take_if(|part| part.id == asked).map(|part| part.id));
                     asked = new_id();
                 }
                 RecordStartError::RecorderOver { recording_id, failed, kept } if moves < MAX_MOVES => {
@@ -255,7 +262,7 @@ impl RecordingStart {
                     }
                     // The recorder of another part was only in the way: ask for the same again.
                     if recording_id == asked {
-                        over = over.or(open.take_if(|id| *id == asked));
+                        over = over.or(open.take_if(|part| part.id == asked).map(|part| part.id));
                         asked = new_id();
                     }
                 }
@@ -270,7 +277,7 @@ impl RecordingStart {
                         // Another request started it.
                         Some("recording") => return Ok(recording_id),
                         Some("paused") => {
-                            open = Some(recording_id.clone());
+                            open = Some(OpenPart { id: recording_id.clone(), paused: true });
                             asked = recording_id;
                         }
                         // Closed here, so its recorder should have been closed as well.
@@ -284,7 +291,7 @@ impl RecordingStart {
                 RecordStartError::UnsupportedCodec(_) => {
                     // mm-switch looks at the codec only when it has no recorder, so the open
                     // part is over.
-                    if let (Some(pool), Some(part)) = (&self.pool, over.or(open)) {
+                    if let (Some(pool), Some(part)) = (&self.pool, over.or(open.map(|part| part.id))) {
                         close_part(pool, &part).await?;
                         track_switch_mp4s(pool, &self.switch, &self.stream.id).await;
                         if by_itself {
@@ -298,8 +305,11 @@ impl RecordingStart {
                     .into());
                 }
                 e => {
-                    if matches!(e, RecordStartError::NoAnswer(_)) && open.as_deref() != Some(&asked) {
-                        self.discard(&asked).await;
+                    if matches!(e, RecordStartError::NoAnswer(_)) {
+                        match open.filter(|part| part.id == asked) {
+                            Some(part) => self.pause_again(&part).await,
+                            None => self.discard(&asked).await,
+                        }
                     }
                     return Err(internal(e));
                 }
@@ -322,21 +332,34 @@ impl RecordingStart {
         switch_call_value(END_SWITCH_CALL_TIMEOUT, request).await
     }
 
-    /// mm-switch goes on with the open recording `id`.
-    async fn resumed(&self, id: String) -> Result<String, StartFailure> {
+    /// The press for this part ends with an error, so a part that was paused must not go on.
+    async fn pause_again(&self, part: &OpenPart) {
+        let source = switch_source_id(&self.stream.id);
+        if part.paused
+            && let Err(e) = switch_call_value(END_SWITCH_CALL_TIMEOUT, self.switch.record_pause(&source)).await
+        {
+            tracing::warn!(recording_id = %part.id, error = %e, "a paused recording may be running");
+        }
+    }
+
+    /// mm-switch goes on with the open recording `part`.
+    async fn resumed(&self, part: &OpenPart) -> Result<String, StartFailure> {
+        let id = part.id.clone();
         let Some(pool) = &self.pool else {
             return Ok(id);
         };
-        let still_open = sqlx::query(
-            "UPDATE mm_recordings SET status = 'recording'
+        // It has a recorder again, whatever was noted about the one before.
+        let updated = sqlx::query(
+            "UPDATE mm_recordings SET status = 'recording', completed_at = NULL
               WHERE id = $1 AND status IN ('recording', 'paused')",
         )
         .bind(&id)
         .execute(pool)
-        .await?
-        .rows_affected()
-            == 1;
-        if still_open {
+        .await;
+        if updated.is_err() {
+            self.pause_again(part).await;
+        }
+        if updated?.rows_affected() == 1 {
             tracing::info!(recording_id = %id, "mm-switch recording resumed");
             return Ok(id);
         }
@@ -457,13 +480,12 @@ impl RecordingStart {
         }
     }
 
-    /// The newest recording of the stream that mm-switch should be making, or that is paused.
-    async fn open_part(&self) -> sqlx::Result<Option<String>> {
+    async fn open_part(&self) -> sqlx::Result<Option<OpenPart>> {
         let Some(pool) = &self.pool else {
             return Ok(None);
         };
-        sqlx::query_scalar(
-            "SELECT id FROM mm_recordings \
+        sqlx::query_as(
+            "SELECT id, status = 'paused' AS paused FROM mm_recordings \
              WHERE stream_id = $1 AND status IN ('recording', 'paused') AND egress_id LIKE 'mm-switch:%' \
              ORDER BY created_at DESC, id DESC LIMIT 1",
         )

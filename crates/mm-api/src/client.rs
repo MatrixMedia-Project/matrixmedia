@@ -5542,6 +5542,7 @@ async fn start_recording(
         (status = 200, description = "Recording stopped", body = serde_json::Value),
         (status = 401, description = "Missing/invalid MM JWT or caller is not the host", body = ErrorResponse),
         (status = 404, description = "Stream or active recording not found", body = ErrorResponse),
+        (status = 503, description = "MM_SFU_UNAVAILABLE: the media server did not confirm it, and the recording may still be running", body = ErrorResponse),
     ),
     security(("mm_jwt" = [])),
 )]
@@ -5594,10 +5595,20 @@ async fn stop_active_recording(
         // mm-switch path: pause (NOT finalise — file stays open for
         // resume). The egress_id starts with "mm-switch:" sentinel.
         if let Some(switch_source) = eid.strip_prefix("mm-switch:") {
-            if let Some(switch) = state.origin_switch() {
-                if let Err(e) = switch.record_pause(switch_source).await {
-                    tracing::warn!(source = %switch_source, error = %e, "mm-switch record pause failed");
-                }
+            // It answers also when there is nothing to pause. Without an answer the recording may
+            // go on, so the row stays as it is and the host learns about it.
+            if let Some(switch) = state.origin_switch()
+                && let Err(e) = crate::stream_lifecycle::switch_call_value(
+                    crate::stream_lifecycle::END_SWITCH_CALL_TIMEOUT,
+                    switch.record_pause(switch_source),
+                )
+                .await
+            {
+                tracing::warn!(source = %switch_source, error = %e, "mm-switch record pause failed");
+                return Err(MMError::api(
+                    ErrorCode::SfuUnavailable,
+                    "The media server did not confirm the pause, so the recording may still be running. Try again.",
+                ));
             }
             if let Some(pool) = state.pg_pool.as_ref() {
                 // By id: all parts of a stream share one egress_id, and the

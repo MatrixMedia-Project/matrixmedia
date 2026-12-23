@@ -1,6 +1,28 @@
 # shellcheck shell=bash
 : "${MM_ROOT:=/opt/mm}"
 
+# assert_env_readable -- die, naming file and line but not what is in it, when an env file has a
+# line that docker compose and bash may read differently.
+#
+# _render_load_env lets bash read these files. At `NAME=Bob <bob@example.com>`, which compose
+# takes as it is, bash stops: every setting below would silently get its default. `NAME=My
+# Server` or a `&` in a URL loses the one setting. So only what both read alike may pass: a
+# plain value, a quoted one, and $NAME or ${NAME} in it.
+assert_env_readable() {
+  local f lines b=$' \t' ref='\$([A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})' no plain single double
+  no="$b"$'\r'"\"'\`\$\\;&|<>()"         # special to bash outside of quotes
+  plain="([^#~$no]|$ref)([^$no]|$ref)*"
+  single="'[^']*'"
+  double="\"([^\"\`\$\\]|$ref)*\""
+  for f in "$MM_ROOT/versions.env" "$MM_ROOT/.env" "$MM_ROOT/.env.secrets"; do
+    [ -f "$f" ] || continue
+    lines="$(LC_ALL=C grep -nvE "^[$b]*(#.*)?\$|^[$b]*(export[$b]+)?[A-Za-z_][A-Za-z0-9_]*=($plain|$single|$double)?([$b]+#.*)?[$b]*\$" "$f" \
+             | cut -d: -f1 | tr '\n' ' ' || true)"
+    [ -z "$lines" ] \
+      || die "$f, line ${lines% }: mmctl and docker compose may read this differently, so nothing was changed. Write NAME='value', or NAME=\"value\" when there is a ' in it."
+  done
+}
+
 # Load env (.env then .env.secrets, secrets win) into the current shell, exported.
 _render_load_env() {
   set -a
@@ -75,11 +97,15 @@ _stage_dir() { echo "${MM_STAGE_DIR:-$MM_ROOT/.new-config}"; }
 # $MM_ROOT: config/<name> for every templates/*.tmpl.*, asserting each is fully substituted,
 # and docker-compose.yml. Dies when one cannot be made; no live file has changed then.
 #
+# The settings are checked here, for every render. `mmctl upgrade` and `mmctl rotate` also do it
+# at their start: they have taken a backup, or made a new secret, by the time they come here.
+#
 # The compose template keeps its ${VAR} refs for `docker compose --env-file` to interpolate at
 # up-time, so it is copied, not envsubst'd. It may be absent (a harness may supply
 # docker-compose.yml directly).
 stage_templates() {
   local dir="$1" t new
+  assert_env_readable
   if ! { rm -rf "$dir" && ( umask 077; mkdir -p "$dir/config" ); }; then die "render: cannot create $dir"; fi
   for t in "$MM_ROOT/templates/"*.tmpl.*; do
     [ -e "$t" ] || continue

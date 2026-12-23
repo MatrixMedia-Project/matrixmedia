@@ -317,6 +317,7 @@ refresh_summary() {
 mm_upgrade_dry_run() {
   [ -f "$MM_ROOT/.env" ] || die "no install in $MM_ROOT (no .env)"
   assert_unlocked
+  assert_env_readable
   if [ -e "$(_stage_dir)/undo" ]; then
     warn "the last run was cut off while it replaced configuration files. The next upgrade first puts the ones from before it back, so it may do more than this says."
   fi

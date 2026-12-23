@@ -216,3 +216,87 @@ _as_before() {
   grep -q '^# repaired by hand$' "$MM_ROOT/$HBA"
   [[ "$output" == *"$MM_ROOT/$HBA was changed"* ]] || { echo "$output"; false; }
 }
+
+# ── what a run reads from .env ───────────────────────────────────────────────
+# docker compose reads .env itself, mmctl lets bash read it. bash stops at a line it cannot
+# parse, or gives a setting another value, and every setting it has not seen gets a default.
+
+@test "a setting in .env reaches the file that uses it" {
+  echo 'MM_VPN_CIDR=10.8.0.0/24' >> "$MM_ROOT/.env"
+  run bash "$DEPLOY_ROOT/mmctl" upgrade
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [ "$(cat "$MM_ROOT/config/traefik-dynamic.yaml")" = 'from: 10.8.0.0/24 # v1' ]
+}
+
+@test "a line in .env that bash and docker compose read differently stops every run that needs the settings, by its number" {
+  echo 'MM_VPN_CIDR=10.8.0.0/24' >> "$MM_ROOT/.env"
+  run bash "$DEPLOY_ROOT/mmctl" upgrade
+  [ "$status" -eq 0 ]
+  cp "$MM_ROOT/.env" "$RUN/env"; rm -rf "$MM_ROOT/backups"
+  local line cmd secrets; secrets="$(cksum "$MM_ROOT/.env.secrets")"
+  for line in 'MM_FROM=Zyx <noreply@example.com>' "MM_NAME=Zyx's server" 'MM_NAME=Zyx server' 'MM_URL=https://zyx.example/?a=1&b=2'; do
+    awk -v l="$line" 'NR == 3 { print l } { print }' "$RUN/env" > "$MM_ROOT/.env"
+    for cmd in "upgrade" "upgrade --dry-run" "init" "rotate REDIS_PASSWORD --yes"; do
+      run bash "$DEPLOY_ROOT/mmctl" $cmd
+      [ "$status" -ne 0 ] || { echo "$cmd went ahead with: $line"; false; }
+      [[ "$output" == *"$MM_ROOT/.env, line 3"* ]] || { echo "$cmd: $output"; false; }
+      [[ "$output" != *[Zz]yx* ]] || { echo "$cmd shows the line: $output"; false; }
+    done
+  done
+  [ "$(cat "$MM_ROOT/config/traefik-dynamic.yaml")" = 'from: 10.8.0.0/24 # v1' ]
+  [ "$(cksum "$MM_ROOT/.env.secrets")" = "$secrets" ]
+  [ ! -e "$MM_ROOT/backups" ]
+  # in quotes both read it alike
+  awk 'NR == 3 { print "MM_FROM='"'Zyx <noreply@example.com>'"'" } { print }' "$RUN/env" > "$MM_ROOT/.env"
+  run bash "$DEPLOY_ROOT/mmctl" upgrade
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [ "$(cat "$MM_ROOT/config/traefik-dynamic.yaml")" = 'from: 10.8.0.0/24 # v1' ]
+}
+
+@test "every line that is accepted has the value it shows, and the files mmctl itself writes are accepted" {
+  source "$DEPLOY_ROOT/lib/common.sh"; source "$DEPLOY_ROOT/lib/render.sh"
+  assert_env_readable            # what generate_secrets wrote
+  cp "$DEPLOY_ROOT/.env.example" "$MM_ROOT/.env"; cp "$DEPLOY_ROOT/versions.env" "$MM_ROOT/versions.env"
+  assert_env_readable
+  # LINE|VALUE
+  local pair n=0
+  while IFS='|' read -r line value; do
+    printf '%s\n' "$line" > "$MM_ROOT/.env"
+    ( assert_env_readable ) || { echo "refused: $line"; false; }
+    [ "$(unset A; . "$MM_ROOT/.env"; printf %s "$A")" = "$value" ] || { echo "another value: $line"; false; }
+    n=$((n + 1))
+  done <<'LINES'
+A=|
+A=a@b.example,c:d/e+f=g%h#i~j*k?l[m]{n}!|a@b.example,c:d/e+f=g%h#i~j*k?l[m]{n}!
+A=x # note|x
+A=x  |x
+  export A=x|x
+A='a <b> "c" $d `e` \f & #g'|a <b> "c" $d `e` \f & #g
+A="it's <b> & c" # note|it's <b> & c
+LINES
+  [ "$n" -eq 7 ]
+  while IFS= read -r line; do
+    printf '# one\n\n%s\n' "$line" > "$MM_ROOT/.env"
+    run assert_env_readable
+    [ "$status" -ne 0 ] || { echo "accepted: $line"; false; }
+    [[ "$output" == *"line 3"* ]] || { echo "$line: $output"; false; }
+  done <<'LINES'
+A=~/x
+A= x
+A =x
+A
+A=#x
+A=a;b
+A=a|b
+A=$(b)
+A=`b`
+A=a\b
+A="a\b"
+A='a'b
+A="a
+A='a
+LINES
+  printf 'B=1\nA=x\r\n' > "$MM_ROOT/.env"
+  run assert_env_readable
+  [ "$status" -ne 0 ]
+}

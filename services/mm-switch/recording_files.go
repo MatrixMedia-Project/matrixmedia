@@ -8,6 +8,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -78,31 +79,57 @@ func (u *recordingUse) lockForDelete(id string) (unlock func(), ok bool) {
 }
 
 // isRecordingFile reports whether name belongs to recording id: "{id}.webm", ".mp4",
-// ".mp4.part", ".jpg", ".live.json", ".{language}.vtt" and whatever else follows the id
-// and a dot, plus "{id}_screen.mp4", the screen share LiveKit writes next to it.
+// ".jpg", their ".part", ".live.json", ".{language}.vtt", the caption worker's
+// ".{language}.vtt.tmp-{pid}" and whatever else follows the id and a dot, plus
+// "{id}_screen.mp4", the screen share LiveKit writes next to it.
 func isRecordingFile(id, name string) bool {
 	return strings.HasPrefix(name, id+".") || name == id+"_screen.mp4"
+}
+
+// recordingFilesIn finds the names of recording id's files in dir. They cannot be listed
+// without looking: any language can be in them, and the number of a process that was killed.
+// The folder may hold tens of thousands of others, so it is read in parts and not sorted.
+// With an error, what was found until then is returned too.
+func recordingFilesIn(dir, id string) (found []string, err error) {
+	// A missing folder is an error, not "nothing to delete": it usually means the
+	// recordings volume is not mounted.
+	folder, err := os.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer folder.Close()
+	for {
+		names, err := folder.Readdirnames(1024)
+		for _, name := range names {
+			if isRecordingFile(id, name) {
+				found = append(found, name)
+			}
+		}
+		if err == io.EOF {
+			return found, nil
+		}
+		if err != nil {
+			return found, err
+		}
+	}
 }
 
 // removeRecordingFiles deletes every file of recording id in dir and returns how many
 // there were. It goes on after a failure, so a repeat has less left to do.
 func removeRecordingFiles(dir, id string) (removed int, err error) {
-	// A missing folder is an error, not "nothing to delete": it usually means the
-	// recordings volume is not mounted.
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return 0, err
-	}
+	// All names first: deleting while a folder is being read can make the reader skip some.
+	names, err := recordingFilesIn(dir, id)
 	var failed []error
-	for _, e := range entries {
-		if !isRecordingFile(id, e.Name()) {
+	if err != nil {
+		failed = append(failed, err)
+	}
+	for _, name := range names {
+		path := filepath.Join(dir, name)
+		if fi, err := os.Lstat(path); err == nil && !fi.Mode().IsRegular() {
+			failed = append(failed, fmt.Errorf("%s is not a regular file", name))
 			continue
 		}
-		if !e.Type().IsRegular() {
-			failed = append(failed, fmt.Errorf("%s is not a regular file", e.Name()))
-			continue
-		}
-		if err := os.Remove(filepath.Join(dir, e.Name())); err == nil {
+		if err := os.Remove(path); err == nil {
 			removed++
 		} else if !errors.Is(err, os.ErrNotExist) {
 			failed = append(failed, err)

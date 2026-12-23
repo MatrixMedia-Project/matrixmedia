@@ -356,7 +356,7 @@ func NewWebMRecorder(id, path string, src *WebRTCSource, whenClosed func()) (*We
 		// not race with the writer's loop.
 		go r.writeLoop(r.queue)
 	}
-	r.unsubFn = src.Subscribe("recorder-"+id, r.onPacket)
+	r.subscribeTo(src)
 	// Ask the publisher for an immediate keyframe (PLI). The keyframe-start
 	// gate in handleVP8 drops video until the first keyframe arrives; without
 	// this nudge the recording would begin only at the publisher's next
@@ -452,18 +452,27 @@ func (r *WebMRecorder) moveTo(src *WebRTCSource) {
 	r.section++
 	r.lastKeyReq = time.Time{}
 	r.mu.Unlock()
-	newUnsub := src.Subscribe("recorder-"+r.id, r.onPacket)
-	r.mu.Lock()
-	if r.closed {
-		// Finalised or failed while subscribing: it no longer owns a subscription.
-		r.mu.Unlock()
-		newUnsub()
+	if !r.subscribeTo(src) {
 		return
 	}
-	r.unsubFn = newUnsub
-	r.mu.Unlock()
 	src.RequestKeyframe()
 	log.Printf("[recorder:%s] moved to a re-published source", r.id)
+}
+
+// subscribeTo makes src the recorder's source of packets. It returns false when the recorder
+// was finalised or failed while subscribing: it no longer owns a subscription then.
+func (r *WebMRecorder) subscribeTo(src *WebRTCSource) bool {
+	unsub := src.Subscribe("recorder-"+r.id, r.onPacket)
+	r.mu.Lock()
+	closed := r.closed
+	if !closed {
+		r.unsubFn = unsub
+	}
+	r.mu.Unlock()
+	if closed {
+		unsub()
+	}
+	return !closed
 }
 
 // markFailed transitions the recorder to RecordingFailed: stops intake,
@@ -587,11 +596,13 @@ func (r *WebMRecorder) pauseLocked() {
 }
 
 // Resume continues writing to the same file, in a new section: the time
-// paused is not in the file. Idempotent.
-func (r *WebMRecorder) Resume() {
+// paused is not in the file. Idempotent. It returns false, and does nothing, when the
+// recording has ended or failed: then nothing is recorded any more.
+func (r *WebMRecorder) Resume() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.resumeLocked()
+	return !r.closed
 }
 
 // resumeAfterHold resumes the recording only if a programme hold paused it: a recording
@@ -762,6 +773,13 @@ func (r *WebMRecorder) generateThumbnail() {
 			r.id, offset, err, strings.TrimSpace(string(out)))
 	}
 	log.Printf("[recorder:%s] thumbnail generation gave up", r.id)
+}
+
+// Open reports whether the recording is running or paused, and has neither ended nor failed.
+func (r *WebMRecorder) Open() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return !r.closed
 }
 
 // State reports the current state. Lock-protected.

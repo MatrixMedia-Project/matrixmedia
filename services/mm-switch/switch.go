@@ -15,6 +15,10 @@ type MediaSwitch struct {
 	// on what a replace has just moved. Taken before mu, never under it.
 	replaceMu sync.Mutex
 
+	// recordLocks makes record start and finalise one at a time per source: each looks at
+	// the recorder and then acts on it. Taken before replaceMu and mu, never under them.
+	recordLocks sourceLocks
+
 	mu        sync.RWMutex
 	sources   map[string]Source        // sourceID -> Source
 	viewers   map[string]*Viewer       // viewerID -> Viewer
@@ -64,12 +68,14 @@ func (ms *MediaSwitch) RegisterRecorder(sourceID string, rec *WebMRecorder) {
 	ms.recorders[sourceID] = rec
 }
 
-// UnregisterRecorder drops the recorder from the registry. Does not
-// finalise — caller is responsible.
-func (ms *MediaSwitch) UnregisterRecorder(sourceID string) {
+// UnregisterRecorder drops rec from the registry, and only rec: the source may have a new
+// recorder by now. Does not finalise — caller is responsible.
+func (ms *MediaSwitch) UnregisterRecorder(sourceID string, rec *WebMRecorder) {
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
-	delete(ms.recorders, sourceID)
+	if ms.recorders[sourceID] == rec {
+		delete(ms.recorders, sourceID)
+	}
 }
 
 // FailRecorderBySubscriber flips the recorder whose fan-out subscriber
@@ -413,6 +419,7 @@ func (ms *MediaSwitch) ListSources() []SourceInfo {
 	for i, rec := range recs {
 		if rec != nil {
 			result[i].Recorder = string(rec.State())
+			result[i].RecordingID = rec.ID()
 		}
 	}
 	return result
@@ -461,6 +468,8 @@ type SourceInfo struct {
 	// Recorder is the state of the source's recorder (a RecordingState), "none" without
 	// one. Always present, so a reader can tell "none" from a build without the field.
 	Recorder string `json:"recorder"`
+	// RecordingID is the recording of that recorder; left out without one.
+	RecordingID string `json:"recording_id,omitempty"`
 }
 
 type ViewerInfo struct {

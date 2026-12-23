@@ -469,6 +469,25 @@ async fn a_press_and_the_end_of_the_stream_at_once_leave_nothing_running() {
     }
 }
 
+/// The end closes the recorder, which takes a moment, and a press starts the next part in that
+/// moment: its recorder is closed as well, not only its row.
+#[tokio::test]
+async fn a_part_that_starts_while_the_end_closes_the_recorder_is_closed_with_it() {
+    for today in BOTH {
+        let rig = rig_or_skip!(today);
+        rig.press().await;
+        rig.switch.lock().unwrap().slow_finalise = Duration::from_millis(300);
+        let ((status, body), pressed) = tokio::join!(rig.call("POST", "end"), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            rig.press().await
+        });
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(rig.part_of(pressed), "rec2");
+        assert_eq!(rig.rows().await, ["rec1 ready", "rec2 ready"]);
+        assert_eq!(rig.recorder(), None, "today = {today}");
+    }
+}
+
 /// The last moment for a press: the end has closed the recordings, and the stream is still
 /// active. The end looks again once the stream is over.
 #[tokio::test]

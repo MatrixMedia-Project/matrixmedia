@@ -191,10 +191,10 @@ Safeguards:
   reads the new rules before they are in force, then mm-core's login is tried. If either
   fails, the old files are put back and the upgrade stops.
 - Ctrl-C or a lost connection while the files are being replaced puts the old ones back. After
-  a power failure or a `kill -9` the next `mmctl upgrade`, or run of the installer, does that
-  before it takes its backup.
-- `mmctl upgrade`, `init`, `rotate`, `restore` and the installer never run beside each other: the
-  second one stops at once and names the first.
+  a power failure or a `kill -9` the next `mmctl upgrade`, `mmctl backup` (the nightly one too) or
+  run of the installer does that before it takes its backup.
+- `mmctl upgrade`, `backup`, `init`, `rotate`, `restore` and the installer never run beside each
+  other: the second one stops at once, with an error, and names the first.
 - A file may be a link. It stays one through an upgrade. The backup has its content, so after a
   restore it is a file of its own.
 - Templates of another release than the images are not used. That is the case after a restore

@@ -197,7 +197,7 @@ refresh_recover() {
   refresh_clean
 }
 
-# start_run WHAT -- how every run begins that makes files from the templates.
+# start_run WHAT -- how every run begins that makes files from the templates, or saves them.
 start_run() { lock_server "$1"; refresh_recover; }
 
 # refresh_apply -- carry out refresh_plan. mm-postgres's files come first, on their own. Non-zero

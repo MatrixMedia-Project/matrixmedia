@@ -258,8 +258,9 @@ backup_copy() {
     return 1
   fi
   for f in "$MM_ROOT/backups"/*-"$1".*; do [ -f "$f" ] && files+=("$f"); done
-  # 9>&-: what it leaves running (an ssh master, say) must not hold the lock (lib/common.sh).
-  if ! "$cmd" "${files[@]}" </dev/null 9>&-; then
+  # 9>&-: what it leaves running (an ssh master, say) must not hold the lock (lib/common.sh), nor
+  # say that it does to an mmctl it starts later.
+  if ! env -u MM_LOCK_HELD "$cmd" "${files[@]}" </dev/null 9>&-; then
     warn "MM_BACKUP_COPY_CMD ($cmd) failed: the backup is in $MM_ROOT/backups, but NOT at the second location"
     return 1
   fi

@@ -54,10 +54,11 @@ compose_env_files() {
 
 # ── One run at a time ────────────────────────────────────────────────────────
 #
-# A run that makes or replaces files in $MM_ROOT holds this lock from its start to its end: two
-# at once would take each other's half-made files away. The kernel keeps it, on file descriptor
-# 9, so it is gone when the run is, however that ends; nothing can stay behind. The programs a
-# run starts hold it too: MM_LOCK_HELD says so to the install.sh that `mmctl upgrade --to` runs.
+# A run that makes, replaces or saves files in $MM_ROOT holds this lock from its start to its end:
+# two at once would take each other's half-made files away, or into a backup. The kernel keeps
+# it, on file descriptor 9, so it is gone when the run is, however that ends; nothing can stay
+# behind. The programs a run starts hold it too: MM_LOCK_HELD says so to the install.sh that
+# `mmctl upgrade --to` runs.
 
 # _lock_now -- take the lock on descriptor 9 without waiting; non-zero when another run has it.
 # macOS, where the tests also run, has no flock program but a perl that can do the same.

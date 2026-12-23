@@ -347,6 +347,42 @@ func TestAPressAfterADiskError(t *testing.T) {
 	})
 }
 
+// The source is gone and its recording is being closed. How it ended is known only when that is
+// done: the last blocks can still fail.
+func TestAPressWhileTheRecordingIsBeingClosed(t *testing.T) {
+	for want, closeErr := range map[string]error{"recording_exists": nil, "recording_failed": errDiskFull} {
+		t.Run(want, func(t *testing.T) {
+			bothModes(t, func(t *testing.T) {
+				dir := useRecordingsDir(t)
+				setSwitch(NewMediaSwitch())
+				disk := onTestDisk(t, "D_rec1")
+				disk.closeErr = closeErr
+				b := goLive(t, "stream-1", "D_rec1")
+				b.send(0, 1000)
+
+				disk.mu.Lock() // nothing is written, and the file cannot be closed
+				mediaSwitch.RemoveSource("stream-1")
+				waitForState(t, b.rec, RecordingFinished)
+				var code int
+				var body map[string]any
+				answered := make(chan struct{})
+				go func() { defer close(answered); code, body = startRecording(t, "D_rec1") }()
+				select {
+				case <-answered:
+					t.Errorf("answered %v before the file was closed", body)
+				case <-time.After(100 * time.Millisecond):
+				}
+				disk.mu.Unlock()
+				<-answered
+				if code != http.StatusConflict || body["error"] != want {
+					t.Errorf("%d %v, want 409 %s", code, body, want)
+				}
+				waitDeleted(t, dir, "D_rec1")
+			})
+		})
+	}
+}
+
 // The disk can fail at any moment: while the recording starts, while it moves to a re-published
 // source and while it is finalised. It never keeps the stream waiting, and the recorder never
 // writes to a track that is closed already, which would be a panic.

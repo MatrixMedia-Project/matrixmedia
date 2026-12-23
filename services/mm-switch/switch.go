@@ -207,6 +207,11 @@ func (ms *MediaSwitch) RemoveSourceIf(id string, want Source) {
 // next polls. Removing any other source (an ad, a file) only detaches its viewers; mm-core
 // moves them on.
 //
+// The recorder of the source is closed: its source was all it recorded. Nothing that goes on
+// comes through here. A re-publish keeps the id and moves the recorder (ReplaceProgramme),
+// moving the viewers away leaves the source (MoveProgramme), and a programme that only
+// leaves this node is a relay's copy, which is never recorded.
+//
 // leave finishes each dropped viewer of a programme: endViewer when the broadcast is
 // over, moveViewer when the programme only leaves this node.
 func (ms *MediaSwitch) removeSource(id string, want Source, leave func(v *Viewer, sourceID string)) {
@@ -222,6 +227,7 @@ func (ms *MediaSwitch) removeSource(id string, want Source, leave func(v *Viewer
 		return
 	}
 	delete(ms.sources, id)
+	rec := ms.recorders[id]
 
 	programme := isProgrammeSourceID(id)
 	var ended []*Viewer
@@ -245,6 +251,12 @@ func (ms *MediaSwitch) removeSource(id string, want Source, leave func(v *Viewer
 	// persisted stay on disk for finalise. By id, so before the stop, which can take a
 	// while: the id may have a new source by then.
 	ms.StopCaptionTap(id)
+	if rec != nil {
+		// It stays registered, closed: when an encoder hangs up, mm-core hears of it only
+		// after this and then asks how the recording ended (handleFinaliseRecording). In
+		// the background, so that a disk that hangs cannot keep the publisher connected.
+		go rec.Finalise()
+	}
 	src.Stop()
 	log.Printf("[switch] source removed: %s", id)
 }

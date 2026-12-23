@@ -64,7 +64,7 @@ func (s *stubBlockWriter) Close() error { return nil }
 
 func newTestRecorder(t *testing.T, src *WebRTCSource, id string) *WebMRecorder {
 	t.Helper()
-	rec, err := NewWebMRecorder(id, filepath.Join(t.TempDir(), id+".webm"), src)
+	rec, err := NewWebMRecorder(id, filepath.Join(t.TempDir(), id+".webm"), src, func() {})
 	if err != nil {
 		t.Fatalf("NewWebMRecorder: %v", err)
 	}

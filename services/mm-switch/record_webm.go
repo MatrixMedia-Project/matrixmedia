@@ -154,9 +154,10 @@ type WebMRecorder struct {
 	source   *WebRTCSource
 	unsubFn  func()
 
-	// releaseFiles ends the hold on the recording's files that record-start took (see
-	// recordingUse). Set once, before the recorder is registered.
-	releaseFiles func()
+	// whenClosed runs once, when the recording has ended or failed and nothing writes its
+	// file any more. done is closed right after it.
+	whenClosed func()
+	done       chan struct{}
 
 	// now is time.Now; tests set their own clock.
 	now func() time.Time
@@ -240,8 +241,8 @@ func createRecordingFile(path string) (*os.File, error) {
 // NewWebMRecorder creates the output file (errRecordingExists if there is one), writes the WebM header (EBML
 // + Tracks), starts subscribed in active state, and returns the
 // recorder. The file is held open across pause/resume; only Finalise
-// closes it.
-func NewWebMRecorder(id, path string, src *WebRTCSource) (*WebMRecorder, error) {
+// and a failure close it, and then whenClosed runs (not after an error here).
+func NewWebMRecorder(id, path string, src *WebRTCSource, whenClosed func()) (*WebMRecorder, error) {
 	f, err := createRecordingFile(path)
 	if err != nil {
 		return nil, err
@@ -344,7 +345,8 @@ func NewWebMRecorder(id, path string, src *WebRTCSource) (*WebMRecorder, error) 
 		video:      trackClock{rate: 90, lastMs: -1},
 		audio:      trackClock{rate: 48, lastMs: -1},
 
-		releaseFiles: func() {},
+		whenClosed: whenClosed,
+		done:       make(chan struct{}),
 	}
 	if r.async {
 		r.queue = make(chan recorderItem, recorderQueueSize)
@@ -515,7 +517,42 @@ func (r *WebMRecorder) markFailed(reason string, fromWriter bool) {
 	if at != nil {
 		at.Close()
 	}
+	r.fileClosed()
 	log.Printf("[recorder:%s] FAILED (%s) — partial file kept at %s", r.id, reason, r.path)
+}
+
+// fileClosed ends the recording for everybody else, once the tracks are closed: whenClosed
+// runs as soon as the writer goroutine is gone too. That is in the background, because
+// markFailed may be running on that goroutine, or have stopped waiting for it.
+func (r *WebMRecorder) fileClosed() {
+	go func() {
+		if r.async {
+			<-r.writerDone
+		}
+		r.whenClosed()
+		close(r.done)
+	}()
+}
+
+// waitClosed waits for what fileClosed does, but not for ever on a disk that hangs.
+func (r *WebMRecorder) waitClosed() {
+	select {
+	case <-r.done:
+	case <-time.After(recorderDrainTimeout):
+		log.Printf("[recorder:%s] still not closed after %s", r.id, recorderDrainTimeout)
+	}
+}
+
+// discard drops a recording that never got going. Nobody knows about it, so nobody would
+// ever delete its file.
+func (r *WebMRecorder) discard(reason string) {
+	release, _ := recordingsInUse.hold(r.id) // until the file is gone
+	defer release()
+	r.markFailed(reason, false)
+	r.waitClosed()
+	if err := os.Remove(r.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("[recorder:%s] could not remove the file: %v", r.id, err)
+	}
 }
 
 // Pause stops accepting packets without closing the file. Idempotent. A pause the host
@@ -588,8 +625,8 @@ func (r *WebMRecorder) resumeLocked() {
 }
 
 // Finalise closes the WebM trailer + file and unsubscribes from the
-// source. Idempotent; a no-op (state preserved) if the recorder
-// already failed. In async mode the bounded queue is flushed first,
+// source. Idempotent; if the recorder is closed or failed already, it only
+// waits for that to be complete. In async mode the bounded queue is flushed first,
 // with a drain timeout so a wedged disk can't hang the HTTP handler.
 //
 // NOTE: unsubscription deliberately happens *outside* r.mu. The
@@ -603,6 +640,7 @@ func (r *WebMRecorder) Finalise() {
 	if r.closed {
 		r.mu.Unlock()
 		release()
+		r.waitClosed()
 		return
 	}
 	r.closed = true
@@ -662,6 +700,8 @@ func (r *WebMRecorder) Finalise() {
 	if at != nil {
 		at.Close()
 	}
+	r.fileClosed()
+	r.waitClosed()
 	log.Printf("[recorder:%s] finalised → %s", r.id, r.path)
 	// Record the finalised file size + playback duration so the status
 	// endpoint can hand them to mm-core (size_bytes / duration_ms).

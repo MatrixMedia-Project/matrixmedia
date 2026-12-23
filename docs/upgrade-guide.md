@@ -109,8 +109,8 @@ curl -X POST http://mm-core:6168/_mm/admin/v1/migrate/state-v2 \
 # 2. Backup DB
 pg_dump matrixmedia | gzip > backup-pre-upgrade.sql.gz
 
-# 3. Pull the new image (0.12.1 stands for the release you upgrade to)
-docker pull ghcr.io/matrixmedia-project/matrixmedia-mm-core:0.12.1
+# 3. Pull the new image (0.13.0 stands for the release you upgrade to)
+docker pull ghcr.io/matrixmedia-project/matrixmedia-mm-core:0.13.0
 
 # 4. Stop service
 systemctl stop matrixmedia
@@ -138,13 +138,13 @@ Requires:
 
 ```bash
 # 1. Apply DB migrations first (forward-compatible)
-kubectl run mm-migrate --rm -it --image=ghcr.io/matrixmedia-project/matrixmedia-mm-core:0.12.1 \
+kubectl run mm-migrate --rm -it --image=ghcr.io/matrixmedia-project/matrixmedia-mm-core:0.13.0 \
   -- matrixmedia-admin migrate up
 
 # 2. Update Helm values
 helm upgrade matrixmedia ./infra/helm/matrixmedia \
   --set image.repository=ghcr.io/matrixmedia-project/matrixmedia-mm-core \
-  --set image.tag=0.12.1 \
+  --set image.tag=0.13.0 \
   --reuse-values
 
 # 3. Watch rollout

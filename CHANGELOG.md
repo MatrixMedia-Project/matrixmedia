@@ -7,75 +7,419 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-23
+
 ### Upgrade notes
-- **Order:** start the new mm-core first, then the new mm-switch. To go back, mm-switch first, then
-  mm-core. Every combination in between works.
-- **Traefik 3.7.3 or newer** is needed for the new access log option. The compose file pins such a
-  version. The mm-web image needs nginx 1.27.3 or newer and stops its build otherwise.
-- **`mmctl upgrade` renews the configuration files.** A file that you edited stays, and the new version
-  goes beside it as `<file>.mm-new`; `mmctl upgrade --dry-run` says what would happen. A value in `.env`
-  with a space or a special character needs quotes, otherwise the upgrade stops and names the line.
-- **Ad links must be `https://`.** Migration V085 removes other links from existing ads, `http://`
-  included, and keeps them in `mm_ad_removed_links`. The runbook has the query.
-- **Lightning wallets must be reachable at a public `https://` address.** Wallets on `localhost`, `*.local`
-  or `*.test` work in demo mode only.
+- **Upgrade with `mmctl upgrade --to <tag>`, or run the new installer.** Both take the images,
+  `docker-compose.yml` and the configuration files from the same release, and these belong together. Plain
+  `mmctl upgrade` stays on the release you have.
+  - **Copy your `.env` first.** The installer and `mmctl upgrade --to` write it anew and keep only the
+    settings the installer knows. Other lines are gone afterwards, without a message, and the defaults apply.
+    Examples are `MM_FLEET_MODE`, `MM_BILLING_ENABLED`, `MM_LADDER_MODE`, `MM_FLEET_FANOUT_IMAGE`,
+    `MM_FLEET_FANOUT_SSH_KEY`, `MM_TURN_SHARED_SECRET`, `MM_SWITCH_PRIVATE_VIEWER_LIST` and `TRAEFIK_IMAGE`.
+    Add your lines again right after the upgrade and run `mmctl start`. The backup taken before the upgrade
+    (`config-<time>.tar.gz`) has the old file too. Settings saved in the Operator Console stay.
+  - If `.env` sets `MM_VERSION` or `MM_SWITCH_VERSION`, remove these lines first: they win over the new
+    release.
+  - If you installed with `MM_PUBLIC_IP` (and `MM_ALLOW_PRIVATE_IP=1`) set, set them again, for example
+    `MM_PUBLIC_IP=<address> mmctl upgrade --to <tag>`. The installer does not read them from `.env`. It looks
+    the address up again, and a server installed with `--no-domain` gets its name from that address.
+  - A configuration file that you edited is replaced, because it has to fit the new release. Yours is kept
+    beside it as `<file>.mm-yours-<time>`: copy over what you still need.
+  - In `.env` a value with a space or a special character needs quotes (`NAME='My Server'`). Plain
+    `mmctl upgrade`, `mmctl init` and `mmctl rotate` stop at a line without them and name it.
+- **The way back to v0.12.1 is the backup (`mmctl restore`).** The database only moves forward, so do not
+  start an older mm-core on it. After going back, `mmctl restore` ends with the error that the server does not
+  pass its test, and `mmctl check` fails: the new `mmctl` also tests the recording links of this release. If
+  the warning about recordings is the only one, the restore is complete.
+- **Saved links to recordings stop working.** A link to a video or a caption track under `/_mm/recordings/`
+  now works only with the signature mm-core puts on it, and it ends after 12 to 13 hours. Links saved earlier
+  answer 403, and so do the caption links in older `feed.recording.available` events. Apps must ask the API
+  for a current link. Links to preview pictures keep working.
+  - The installer and the all-in-one image set the check up by themselves. If another proxy serves
+    `/_mm/recordings/`, update mm-core first, because the check needs its new route. Then take over the
+    recordings part of `deploy/templates/nginx.tmpl.conf`, which needs nginx 1.27.3 or newer.
+- **Deleting a recording now deletes its files for good.** This includes the retention cleanup
+  (`POST /_mm/admin/v1/recordings/cleanup`, `recording.retention_days`, default 90). Files of recordings that
+  were deleted before this upgrade are left alone and may still be in the recordings folder; their rows in
+  `mm_recordings` have the status `deleted`. Migration V084 only adds the empty table
+  `mm_recording_file_deletions`.
 - **Servers without payments** (`MM_MONETIZATION_ENABLED=false`, the default) now keep and show their
-  recordings: in the app, in the room, for followers, and in search for listed rooms. Captions run for creators
-  who chose them. Recordings made before the upgrade have no entry; their files stay on the volume. End
-  running streams before the upgrade of such a server.
-- **`MM_SYNAPSE_ADMIN_TOKEN`** is needed for everybody but the host to change a room's streaming settings or
-  edit a stream. Without it such changes are refused.
-- **Federation deny list:** an entry blocks the whole host, whatever port or spelling is used.
+  recordings: in the app, in the room, for followers, and in search for listed rooms. Captions run for
+  creators who chose them. End running streams before the upgrade of such a server. Recordings made before it
+  have no entry; their files stay on the volume.
+- **Some recordings that were free may need a subscription.** On its first start mm-core runs migration V083,
+  which raises existing recordings to the strictest tier that applied to them (see "Recordings get the
+  strictest tier that applies"). It never lowers a tier. The host's default counts only when it was last saved
+  before the recording was made. A host opens a recording again with
+  `DELETE /_mm/client/v1/gates/recording/{id}`.
+- **`MM_SWITCH_AUTH_SECRET` is required.** Without it mm-switch does not start, and the compose template and
+  the example stop with an error. A value of only spaces counts as empty. Installs made with `install.sh` and
+  the all-in-one image already have one. With a setup of your own, set it before you upgrade
+  (`openssl rand -hex 32`), to the same value for mm-core and mm-switch. `MM_ALLOW_UNSIGNED_SWITCH=true` lets
+  mm-switch start without a secret and without authentication. Use it only for development, or where nothing
+  but mm-core can reach the port. Fleet nodes always need the secret.
+- **H.264 streams published to mm-switch, as OBS does over WHIP, can no longer be recorded.** Such recordings
+  had no usable picture. Starting one is now refused with a clear error (see "Changed"). Watching these
+  streams works as before.
+- **New networks and limits in the compose file.**
+  - Two Docker networks have fixed addresses, `10.213.47.0/24` and `10.213.48.0/24`. Check that nothing else
+    on the server uses them.
+  - `mm-live-engine` is limited to 1 GB of memory and 2 processors. If many streams have live captions, raise
+    `MM_LIVE_ENGINE_CPUS` in `.env`, but not above the number of processors the server has.
+- **Traefik no longer reads container labels.** Its routes come only from `config/traefik-dynamic.yaml`. If a
+  container of your own was published by its labels, add a route for it to that file. A later
+  `mmctl upgrade --to` or installer run replaces the file and keeps yours beside it: copy the route over
+  again.
+- **Traefik 3.7.3 or newer** is needed for the new access log option. The compose file uses `traefik:v3.7`; an
+  image of your own (`TRAEFIK_IMAGE`, see the first note) has to be that new as well. The mm-web image needs
+  nginx 1.27.3 or newer and stops its build otherwise.
+- **Backups on an existing server.** The upgrade does not switch the new nightly backup on, because it could
+  fill a small disk. Look at the free space, then run `mmctl backup --nightly on`. Media archives are now kept
+  by number and no longer by age: the next successful `mmctl backup --media` deletes all but the newest two.
+  To keep more, set `MM_BACKUP_KEEP_MEDIA` in `.env` first (`0` keeps all). With `MM_BACKUP_KEEP_DAYS=0` all
+  are kept unless you set a number.
+- **Rooms with a recorded streaming owner.** Owners recorded before the upgrade stay. One who does not manage
+  the Matrix room can no longer change its streaming settings, and nobody else can until the record is
+  removed. "Streaming Owner of a Room" in `docs/operations-runbook.md` has the query that lists the owners and
+  the call that removes one.
+- **`MM_SYNAPSE_ADMIN_TOKEN` is needed for more.** Without it nobody can change a room's streaming settings,
+  and only the host can edit a stream. The installer sets it.
+- **If you roll the images one by one,** start the new mm-core first, then mm-switch and the others. The new
+  mm-core works with the old mm-switch. The old mm-core answers 500 `MM_INTERNAL` when the new mm-switch
+  refuses a recording. The new `config/nginx.conf`, which is not part of the mm-web image, cannot send
+  recordings without the new mm-core. mm-switch alone can go back to v0.12.1; mm-core cannot.
+- **Building from source needs Rust 1.94.1 or newer.** An old local copy of the build image stops with a clear
+  message; `docker pull rust:1-slim-bookworm` renews it. The image build fetches Go 1.26.12 by itself. The
+  images of this project need nothing.
+- **Setups made from the examples or the manual guide.**
+  - This project publishes its images only under `ghcr.io/matrixmedia-project`. If `.env` has
+    `MM_REGISTRY=ghcr.io/matrixmedia`, change it. The manual guide (`docs/deploy-poc.md`) named other images
+    in the compose file and the manifests: change them to `ghcr.io/matrixmedia-project/matrixmedia-mm-core`
+    and `ghcr.io/matrixmedia-project/matrixmedia-mm-switch` with the new version.
+  - Set `MM_SWITCH_AUTH_SECRET` for mm-switch in the guide's Kubernetes example too, with the value mm-core
+    has, and fill it in if you use `examples/selfhost/.env.example`.
+  - If your proxy sends all of `/_mm/` to mm-core, use the public paths listed in the guide instead.
+- **Helm: upgrade with `--reset-then-reuse-values`** (Helm 3.14 or later). `--reuse-values` keeps the old
+  chart's image name and health checks. With an older Helm, pass your own values file with `-f`. Before you
+  upgrade `infra/helm/matrixmedia`:
+  - if your values set `path: /` for an Ingress host, remove that host's `paths`; it then gets the public
+    paths from `ingress.paths`;
+  - check `config.database.maxConnections`: it now takes effect as the size of the database pool.
+- **Relays need `fleet.create_backend_fanout = api`.** With `fleet.media_path = relay_after_threshold` and the
+  default backend (`terraform`), no relay is made and every viewer stays on the main server. The upgrade does
+  not change saved settings: mm-core starts as before and logs a warning. Set the backend to `api` to get
+  relays (mm-fleet-runner then rents machines, up to `fleet.max_relay_nodes`), or set `fleet.media_path` to
+  `core`.
+  - Rented relays boot the image in `fleet.fanout_image` (`MM_FLEET_FANOUT_IMAGE`). If you pinned it in the
+    config file or in a setup of your own, set it to the new release, or relays do not get the relay fixes
+    below. `mmctl upgrade --to` and the installer remove a pin in `.env`; relays then boot the `latest` image
+    unless you add it again.
+- **TURN and private addresses.** The TURN server relays to public addresses only. If your server was
+  installed with a private address (`MM_ALLOW_PRIVATE_IP=1`) and your devices need TURN, add
+  `--allowed-peer-ip=<MM_PUBLIC_IP>` to the command of `coturn` in `docker-compose.yml` and run `mmctl start`.
+  Add it again after every `mmctl upgrade --to`. With the coturn chart, list media servers that have private
+  addresses in `allowedPeerIps`.
+- **Ad links must be `https://`.** Migration V085 removes other links from existing ads, `http://` included,
+  and keeps them in `mm_ad_removed_links`. The ads keep playing, without a link. The query that lists them is
+  in `docs/operations-runbook.md`; ask the ad's owner for an `https://` link.
+- **Lightning wallets need a public `https://` address.** Demo mode also takes wallets on `localhost`,
+  `*.local` and `*.test`.
+- **Federation lists:** a deny entry now covers the whole host, on every port. Check that you do not block a
+  host of which you want to allow one port. Capital letters make no difference in either list. An allow entry
+  must still have exactly the port of the server name.
+- **mm-switch in single-port mode** (`MM_SWITCH_UDP_MODE=mux`) needs `MM_SWITCH_PUBLIC_IP` on a host with
+  several addresses; otherwise packets can arrive out of order. mm-switch says so when it starts. The default
+  mode with a range of ports and the all-in-one image need no change.
+- **An empty `MM_SWITCH_STUN` now switches STUN off.** Before, mm-switch used its default server
+  (`stun:stun.l.google.com:19302`) for an empty value too. To keep it, do not pass the variable.
+- **mm-dns: claiming a name needs a secret.** This matters only if you run the separate `mm-dns` service; the
+  installer does not set it up. Put a secret of at least 32 characters into a file, name the file in
+  `MM_DNS_CLAIM_SECRET_FILE`, and send the secret in the `X-MM-Claim-Secret` header of every `POST /v1/claim`.
+  Without the setting the call answers 403 `claims_disabled`. If the setting names a file that is missing,
+  unreadable or too short, mm-dns does not start.
 
 ### Added
-- A recording goes on by itself, in a new part, after mm-switch was restarted or an encoder came back.
-- `MM_TRANSCODE_THREADS` (mm-switch, default 2): threads of the MP4 encoder.
-- `mmctl upgrade --dry-run`.
-- `DELETE /_mm/admin/v1/rooms/{room_id}/stream-permissions` removes the recorded streaming owner of a room.
-- Heartbeats for four more background loops: `recording_file_deletions`, `federated_catalogue_pull`,
-  `subscription_reconcile`, `lapsed_cancellations`; counter `mm_switch_recorder_write_errors_total`.
+- **A recording goes on by itself** after mm-switch was restarted or an encoder came back. mm-core looks once
+  a minute and goes on in a new part: `{stream_id}_rec2`, `_rec3` and so on. What was recorded before is kept,
+  so one stream can have several recordings. A recording that its host paused stays paused. After five parts
+  in an hour, or five starts that fail, mm-core gives up and logs an error; the host then has to press record.
+  - **For client developers:** use the `recording_id` and `segment` that
+    `POST /_mm/client/v1/streams/{id}/record` returns.
+- **Nightly backups, and a copy at a second location.** A first install now writes a job that runs
+  `mmctl backup` every night at 03:17 (`/etc/cron.d/matrixmedia-backup`), unless a backup job already exists
+  or `MM_BACKUP_NIGHTLY=false` is set. `mmctl backup --nightly on` and `off` switch it.
+  - `MM_BACKUP_COPY_CMD` in `.env` is the full path of a program that gets the new files after every
+    successful backup. If only that copy fails, `mmctl backup` ends with exit code 3, and an upgrade goes on.
+    The files contain every secret of the server, so the second location must be encrypted.
+  - `docs/disaster-recovery.md` now describes backup, restore and the move to a new server.
+- **`mmctl upgrade --dry-run`** says which configuration files an upgrade would change, and changes nothing.
+- **Admin API: captions of recordings.** `GET /_mm/admin/v1/recordings` now returns `caption_urls`, `summary`,
+  `caption_status` (`none`, `processing`, `ready` or `failed`), `caption_error` and `encrypted` (the stream
+  was end-to-end encrypted). `POST /_mm/admin/v1/recordings/{id}/captions/rerun` queues the captions again,
+  like the same route of the client API.
+- **Admin API: `DELETE /_mm/admin/v1/rooms/{room_id}/stream-permissions`** forgets who controls streaming in a
+  room: the recorded owner, the mode and the list of allowed people. Everybody in the room may stream there
+  until somebody who manages it claims it again and sets new rules. It answers 404 when nothing is recorded.
+- **mm-switch: routes for the files of a recording.** They need the server role.
+  - `DELETE /api/recordings/{id}` deletes the video, the MP4, the picture and the caption files, and answers
+    with `id` and `deleted`, the number of files. It can be repeated. While the recording is being written,
+    finalised or converted it answers 409 `recording_in_use`.
+  - `POST /api/recordings/{id}/mp4` makes what a recording lacks: the MP4, the picture, its size and duration.
+    It answers 202 when the conversion is queued or running, 200 when there is an MP4 already, 404
+    `no_recording` when there is no `.webm`, and 409 `recording_in_use` while the recording is being made or
+    deleted. mm-core calls it when a restart of mm-switch cut a conversion off.
+  - `GET /api/sources` has the new field `recorder` for each source (`none`, `recording`, `paused`, `finished`
+    or `failed`), and `recording_id` when there is a recorder.
+- **`MM_TRANSCODE_THREADS`** (environment variable of mm-switch, default 2): the threads of the MP4 encoder.
+- **Metrics.** New: `mm_fleet_relay_start_failures_total{provider}`, `mm_fleet_relays_silent` and
+  `mm_fleet_relays_lost_total{provider}`. `mm_background_task_heartbeat_timestamp_seconds` covers four more
+  background loops: `recording_file_deletions`, `federated_catalogue_pull`, `subscription_reconcile` and
+  `lapsed_cancellations`.
+- **Flutter SDK: `MMRecording.thumbnailUrl`,** the link to a recording's preview picture (`thumbnail_url`), or
+  null when the server has none.
 
 ### Changed
 - **Recordings**
-  - Deleting a recording that is still running answers 409 `MM_STREAM_ACTIVE`; end the stream first. A
-    moderator's takedown stops the recording and then deletes it.
-  - The MP4 encoder uses 2 threads, so that live streams keep the processor. A conversion takes two to
-    three times as long, and may take three times the length of the recording (at least an hour).
-  - Captions are run again only for a finished recording that is stored on this server and not encrypted.
+  - mm-switch records only VP8 video and refuses anything else at the start.
+    `POST /_mm/client/v1/streams/{id}/record` answers 400 `MM_INVALID_REQUEST` with the reason, and no
+    recording is created. When the codec is known only later, or the host publishes again with another one,
+    the recording stops and gets the status `failed`.
+  - Deleting a recording that is still running answers 409 `MM_STREAM_ACTIVE`; end the stream first. The
+    retention cleanup leaves such a recording for later. A moderator's takedown stops the recording and then
+    deletes it. Without the media server's answer it is 503 `MM_SFU_UNAVAILABLE`, and nothing is deleted.
+  - The MP4 encoder uses 2 threads, so that live streams keep the processor. A conversion takes two to three
+    times as long, and may take three times the length of the recording (at least an hour).
+    `MM_TRANSCODE_TIMEOUT_MIN` still sets one fixed limit instead.
+  - Captions are run again only for a finished recording that is stored on this server and not encrypted. An
+    unfinished one answers 409 `MM_STREAM_ACTIVE`, one that captions cannot be made of 400
+    `MM_INVALID_REQUEST` with the reason, and an unknown or deleted one 404.
   - Followers hear about a new recording in the background, and only those who may watch it. Without
     subscriptions that is everybody.
+- **mm-switch: starting and closing a recording checks its id.** `POST /api/sources/{id}/record` answers 409
+  `recording_id_mismatch` while another recording is running or paused, `recording_exists` when the id has a
+  file already, `recording_failed` when the recorder of this id gave up, and `recording_in_use` while its
+  files are being deleted. Video that is not VP8 answers 422 `unsupported_codec`.
+  `POST /api/sources/{id}/record/finalise` takes an optional `recording_id` and then closes only that one.
+- **`mm_switch_recorder_write_errors_total` counts recordings, not writes.** A recording that a disk error
+  ended or kept from starting counts once. If you have an alert on this metric, let it fire on any increase.
+- **Rooms:** claiming a room, changing who may stream there and switching MatrixMedia on or off need a member
+  of the room who may change its settings (power level 50 or more, and at least the room's `state_default`).
+- **Room routes check the room id.** The routes under `/_mm/client/v1/rooms/{room_id}/` answer 400
+  `MM_INVALID_REQUEST` when `room_id` is not a Matrix room id, such as an alias (`#room:example.org`). Ids of
+  version 12 rooms, which have no server part, are accepted.
 - **Editing a live stream** (`PATCH /streams/{id}`): a moderator has to be a member of the room, too.
-- **Rooms:** claiming a room, changing who may stream there and switching MatrixMedia on or off need a
-  member of the room who may change its settings (power level 50 or more, and at least the room's
-  `state_default`).
-- **Ads:** an ad is given to someone who is watching, one at a time and at most six a minute.
-- **Donations of a stream** are listed for people who may see the stream. Only the host sees full Matrix ids.
-- Share-link guests are shown to others as `guest-` and a short code.
-- A failed Lightning payment says whether the amount, the message or the wallet is the reason.
-- The proxy's access log holds paths without query strings.
+- **Donations of a stream** (`GET /streams/{id}/donations`) are listed for signed-in people who may see the
+  stream; others get 404, and a request without a login 401, so clients must send the user's token. Only the
+  host sees full Matrix ids in `donor_display_name`, everybody else the part between `@` and `:`.
+- **Ads:** an ad is given to someone who is watching, one at a time and at most six a minute. Otherwise
+  `GET /streams/{id}/ad-decision` answers `no_ad` with the reason `not_watching`, `ad_break_active` or
+  `rate_limited`, and 404 for a stream the caller may not see. `GET /recordings/{id}` keeps the same two
+  limits: while an ad is running for this person on the same stream, or after six in a minute, the recording
+  comes without `ad_policy`. Play it without an ad then.
+- **Share-link guests** are shown to others as `guest-` and a short code. The operator's federation page no
+  longer lists them as viewers from another server.
+- **A failed Lightning payment** says whether the amount, the message or the wallet is the reason. A wallet
+  may redirect a request at most three times, each time to a public `https://` address.
+- **`mmctl upgrade` renews the configuration files** of the installed release, so a setting you changed in
+  `.env` reaches the files that use it. A file that you edited stays, and the new version goes beside it as
+  `<file>.mm-new`. The new files are checked first, and containers that use a changed file are restarted.
+- **`mmctl backup --media` saves more, and `mmctl check` warns earlier.** The media archive now also holds the
+  `mm-data` volume (such as the pictures of support tiers) and the two advertising folders. It is written only
+  if 1 GB stays free. Otherwise the configuration and database backup of that run is kept, but the command
+  ends with an error, and nothing is copied to the second location. `mmctl check` warns when the newest backup
+  is older than two days (before: a week) and when `MM_BACKUP_COPY_CMD` is not set.
+- **The proxy's access log** holds paths without query strings.
+- **The server says so when relays are asked for but nothing makes them.** `PATCH /_mm/admin/v1/settings`
+  answers 400 to `fleet.media_path = relay_after_threshold` until `fleet.create_backend_fanout` is `api`; both
+  may come in the same request. The backend cannot go back to `terraform` while the media path counts on
+  relays. The `fleet tick` log line of mm-fleet-runner gives the first reasons why something was not done.
+- **No transcoder is rented for a broadcast yet,** because it had no work to do and was billed until the
+  broadcast ended. This holds whether `fleet.create_backend_transcode` is `api` or `terraform`. A broadcast
+  that opted in to GPU transcoding runs without it, and the opt-in stays saved. Test boots work as before.
+- **mm-switch needs less processor time for each viewer:** it no longer keeps statistics for every packet.
+- **Search results on Creator Studio's Discover page are no longer links:** viewer pages need a share link.
 
 ### Fixed
-- Recordings and captions work on servers without payments; before, a recording there had no entry and the stop
-  button did not reach the media server.
-- Recordings: a pause that the media server did not confirm answers 503 `MM_SFU_UNAVAILABLE` and no longer looks
-  done; a force-stop hides every part of the recording; a new recording has the tier its stream has at that moment.
-- A moderation action is carried out and recorded also when the moderator's connection breaks.
-- Recordings: a restart of mm-switch no longer costs a recording its MP4, picture, size and duration; the
-  record button follows what is really recorded; a full disk or a damaged ad file ends only that recording
-  or ad and not every live stream; a failed recording can be deleted; files of deleted recordings are
-  removed in small steps that are repeated until they succeed; the last words are in the captions.
-- Playback: nginx asks mm-core about a recording link once a minute instead of for every part; recordings
-  play when the disk is full and as soon as mm-core is back; the viewer loads a recording again after a
-  network problem, at the same place, and keeps its captions.
-- Dashboard: the recordings page names what failed and why, and plays recordings kept in the homeserver.
-- Flutter SDK: a failed publish switches camera and microphone off; a stream left while it connects can be
-  joined again; events of an earlier connection no longer change the one in use.
-- `mmctl`: one run at a time; an upgrade that is cut off is taken back; a restore restarts Postgres before it
-  replays the data.
-- Lightning wallets that answer with a redirect or send a picture in their metadata can be paid.
-- Search shows the tier that a stream or recording needs now.
-- Matrix ids with special characters are encoded in every request to the homeserver; power levels written
-  with a fraction count.
+- **Recordings, captions and the stop button work on servers without payments** (see the upgrade notes).
+- **Recordings get the strictest tier that applies.** A new recording has the tier its stream has at that
+  moment: the strictest of the stream's tier, the gate its host put on the stream, and the host's default for
+  recordings. When these cannot be read, `POST /streams/{id}/record` fails and nothing is recorded. A gate on
+  a recording now sets that recording's `min_tier_level`, and removing the host's gate opens it again. A gate
+  added to a stream also raises the recordings still being made. Migration V083 raises existing recordings in
+  the same way (see the upgrade notes). Search shows the tier that a stream or recording needs now.
+- **A restart of mm-switch no longer costs a recording** what was made so far, nor its MP4, picture, size and
+  duration. mm-switch never writes over an existing recording. A half-finished MP4 is removed at the next
+  start, and mm-core asks for the conversion again. A recording that mm-switch could not finish gets the
+  status `failed`, not `ready`.
+- **Recordings: the state is the real one.**
+  - The record button follows what is really recorded.
+  - A pause that the media server did not confirm answers 503 `MM_SFU_UNAVAILABLE` and no longer looks done.
+  - A force-stop hides every part of the recording.
+  - A full disk ends only the recordings that are written to it.
+- **Recordings keep their pictures,** also when the first key picture comes late. Sound and picture now share
+  one timeline, also after a pause or when the host publishes again. A recording begins with its first key
+  picture, or with the sound when none comes within 3 seconds. Its duration counts the sound too. Recordings
+  made before the upgrade are not repaired.
+- **MP4 copies have the full picture size.** The MP4 takes the largest size in the recording, not that of the
+  first picture. Smaller or turned pictures are fitted in with black bars and are not stretched. MP4 files
+  made before the upgrade stay as they are.
+- **Deleting a recording deletes all its files:** the video, the MP4, the picture and the captions, whether
+  the host, an administrator, a moderator or the retention cleanup deletes it. This includes failed ones.
+  - mm-core asks mm-switch to remove the files and repeats that until it succeeds: after 5 minutes, then later
+    and later, up to every 6 hours. After two days it logs an error. Open requests and their last error are in
+    `mm_recording_file_deletions`.
+  - A recording deleted by a moderator leaves the search at once, and a transcription that is still running
+    does not publish its captions. Objects in S3 are still not deleted; mm-core logs a warning for each.
+- **The web viewer and the widget play recordings.** They play `mp4_url`, or `playback_url` while there is no
+  MP4 copy, and use every link exactly as sent, so signed links work. On the recording page also:
+  - when a file cannot be loaded, the page fetches the links again and goes on at the same place. After three
+    tries it says what is wrong and shows "Retry";
+  - a viewer who has paid is not shown the payment sheet again: when the server sends no playable file, the
+    page says so and offers "Check again";
+  - a recording for subscribers says so instead of showing an error, and a missing title or length is handled.
+- **Dashboard: administrators can manage recordings again.**
+  - The Captions column shows the real state, with the reason of a failure as a tooltip. "Re-run captions"
+    works again, for finished recordings only.
+  - Preview plays the MP4 first, then the original, also of recordings kept in the homeserver, and says so
+    when neither can be played.
+  - Encrypted recordings offer only Delete. Deleted recordings show "Files deleted", and those still running
+    "Not finished"; neither can be selected.
+  - The delete dialog names the recording. When something fails, the page names each recording and the reason.
+- **Captions for long recordings.** The time limit for transcribing now grows with the recording: four times
+  its length, and at least `MM_CAPTION_STT_TIMEOUT_SECS` (default 600). In the compose template the extracted
+  sound goes to a volume of its own (`MM_CAPTION_WORK_DIR`) instead of 256 MB of memory.
+- **Live captions need less memory and do not hold up a stream.** mm-switch keeps only the audio it still
+  needs, and starting the caption decoder does not stop the packets to viewers. A decoder that fails is
+  started again after 5 seconds, and the caption times go on. The last words of a recording are in its
+  captions, and what is said after its end is not. A second recording of a stream gets its own caption file.
+- **mm-switch can write recordings on a new install.** Install and upgrade now set the owner of the recordings
+  folder before the services start; the files in it are not changed. The image contains `/data/recordings`
+  with the right owner for a new, empty volume. The user stays uid 100, gid 101.
+- **`mmctl restore` checks first, and stops safely when a step fails.** It reads the whole backup before it
+  changes anything, then stops every service except the two databases. If restoring a database fails, the
+  services stay stopped, so that nothing writes into it. Correct the cause and run the same command again.
+  Until a restore has finished, `mmctl backup` refuses to run.
+  - A restore now also works on a second server and after a password rotation: it creates the database roles
+    the backup needs and sets the restored passwords.
+  - Restore and `mmctl upgrade` wait up to 5 minutes for healthy containers before they test the server.
+- **`mmctl`: one run at a time.** Upgrade, backup, restore, `init`, `rotate` and the installer no longer run
+  beside each other: the second one stops at once and names the first. An `mmctl upgrade` that is cut off
+  while it replaces configuration files is taken back.
+- **Moderation:** an action is carried out and recorded also when the moderator's connection breaks.
+- **Lightning wallets** that send a picture in their metadata can be paid: up to 256 KiB are read (before:
+  16 KiB).
+- **Matrix ids** with special characters work everywhere. Power levels with a fraction (such as 100.0) count.
+- **Viewers on a relay can repair lost packets, and relays reconnect cleanly.** Viewers of a relay now get the
+  publisher's packet numbers, as on the main server. A relay no longer reconnects over and over.
+- **Viewers are no longer sent back to a relay that is going away.** mm-core now takes the relay out of the
+  pool first and then tells its viewers to move, all at the same time and within 5 seconds.
+  `POST /api/sources/{id}/move` works on a relay and waits at most 4 seconds; it answered 400 before. A relay
+  on an older image still refuses the call, and its viewers rejoin when it goes away.
+- **Renting pauses when relays do not start.** A rented relay that does not answer within 20 minutes is
+  destroyed. From the second failed start in a row, mm-fleet-runner now leaves that provider alone for
+  30 minutes, then for 1, 2, 4 and at most 8 hours, instead of renting the next one at once. A relay that
+  answers ends the pause, and so does a passing Test connection. The pause is shown as the provider's last
+  error. Also fixed:
+  - a relay that never got an address is given up after the same wait, not only when its lease runs out;
+  - relays that are being destroyed still bill, so they now count against `fleet.max_relay_nodes`. At the
+    limit, a replacement waits until the old machine is gone.
+- **A rented relay that stops answering is replaced.** mm-fleet-runner now asks every relay in use that it
+  rented, on each tick. One that is silent for 5 minutes, in at least 10 checks in a row, is destroyed, and
+  its place in the pool is free again. Silence counts only while the provider's own API answers, and any HTTP
+  answer from the relay counts as alive.
+- **A slow Hetzner teardown no longer holds up the fleet.** mm-fleet-runner looks again on the next tick
+  instead of waiting, and the node stays `destroying` until Hetzner confirms that it is gone. Up to 4 machines
+  are torn down at the same time, and no new rental starts once a tick has run for a minute. Scaleway and
+  RunPod teardowns still wait.
+- **A Hetzner create whose answer was lost is looked up, not sent again.** mm-fleet-runner looks for the
+  machine when the connection breaks after the create, or when Hetzner says that the name is taken.
+- **Viewers who join just before the picture starts now get it.** A stream from OBS is announced a moment
+  before its video arrives. mm-switch attaches viewers who join in between as soon as the video is there. It
+  also no longer takes a stream for VP8 before it knows the codec.
+- **mm-switch: smaller faults.**
+  - Publishers and viewers wait at most 5 seconds while mm-switch looks for its network addresses, also when
+    the STUN server does not reply.
+  - Key pictures of H.264 streams are counted, so mm-switch stops asking for more once a joining viewer has
+    one.
+  - A stream that is slow to stop no longer holds up the other streams on the server.
+  - An ad file that cannot be read is skipped, and the stream goes on.
+- **Flutter SDK: camera and microphone go off before the server is called, and requests have a time limit.**
+  - `MMStream.leave()` and `end()` switch camera and microphone off and close the connection first. Then they
+    tell the server and wait at most 5 seconds. A server error or a `TimeoutException` still reaches the
+    caller, but the stream is already closed on the device. `MMClient.disconnect()` clears the active stream
+    in that case too.
+  - A failed publish switches camera and microphone off. The media server has 15 seconds to answer a host or a
+    viewer who connects.
+  - Every other request of `MMApiClient` fails after 15 seconds without an answer, with an `MMException` of
+    code `MM_NETWORK` and no HTTP status. The SDK does not repeat it: the server may have carried it out.
+  - A stream left while it connects can be joined again. Events of an earlier connection no longer change it.
+  - The viewer count is asked for every 15 seconds instead of every 3.
+- **The Helm charts install this project's images.** Both mm-core charts now use
+  `ghcr.io/matrixmedia-project/matrixmedia-mm-core`, and an empty `image.tag` means the chart's `appVersion`.
+  In `infra/helm/matrixmedia` (chart 0.2.0):
+  - readiness asks `/readyz`, and liveness and startup ask `/.well-known/matrix/matrixmedia`;
+  - `MM_DATABASE_URL` moves from the ConfigMap to the Secret;
+  - `config.database.maxConnections` reaches mm-core as `MM_PG_MAX_CONNS`.
+- **mm-dns removes its ACME TXT records after a restart too.** Their ids are now in its SQLite file, in a new
+  table that is created at start. A record that could not be deleted is tried again later, and releasing a
+  claim removes what is left. Records left in the zone by an older version are not known to mm-dns: delete
+  them by hand. Calls to Cloudflare now end after 15 seconds.
+
+### Security
+- **Links to recordings are signed and end after 12 to 13 hours.** `playback_url` (when it points to the
+  server's own file), `mp4_url` and `caption_urls` now carry an end time and a signature for that one file
+  (`exp` and `sig`). mm-core makes them after the viewer's access check. Before nginx sends a video or a
+  caption track, it asks mm-core (`GET /_mm/internal/v1/recordings/authorize`) and keeps a yes for a minute;
+  for a link that is wrong or has ended it answers 403. Preview pictures stay public, other files in the
+  folder answer 404, and the links are kept out of the logs of nginx and Traefik.
+  - Playing a recording now needs mm-core. While it is down, nginx answers 500 to every link that it has not
+    checked in the last minute.
+  - **For client developers:** use a link exactly as the server sends it, query part included. Do not store
+    it; ask the API for a new one. Do not build one link from another: `thumbnail_url` is plain and does not
+    end.
+  - New `feed.recording.available` events carry no `caption_url_hint`. Read `caption_urls` from the API.
+  - `GET /rooms/{room_id}/recordings` withholds the links of a gated recording when the viewer's rights cannot
+    be read. The admin list of recordings now returns full links.
+  - Signing needs a `MM_JWT_SIGNING_KEY` of at least 32 bytes. Without one the links are left out and an error
+    is logged. Changing the key ends all links within a minute.
+  - `install.sh`, `mmctl check`, `mmctl doctor`, `mmctl upgrade` and `mmctl restore` now fail their smoke
+    check when recordings are served without this check.
+- **Only the host can change a gate.** `POST /gates` and `DELETE /gates/{content_type}/{content_id}` answer
+  403 `MM_PERMISSION_DENIED` unless the caller hosts the stream or recording, and 404 `MM_NOT_FOUND` when
+  there is no such content. Saving a gate also updates the creator stored with it.
+- **mm-switch needs an auth secret and limits request bodies.** For the secret see the upgrade notes; with
+  `MM_ALLOW_UNSIGNED_SWITCH=true` mm-switch logs a warning at each start. The `/api/` routes read at most
+  256 KiB of a request body and answer 413 above that; WHIP keeps its own limit of 64 KiB.
+- **The caption worker has its own rights and no internet.** `mm-caption-worker` logs in as the new database
+  role `mm_caption_worker`, which has only the rights captions need. It runs on a network without internet and
+  with a read-only file system, and it no longer runs migrations. The installer, `mmctl upgrade` and
+  `mmctl restore` set the role up, and `mmctl rotate POSTGRES_CAPTION_WORKER_PASS` changes its password.
+  `mm-live-engine` now runs without extra privileges and with limits.
+- **The TURN server relays to public addresses only.** coturn refuses private, loopback and link-local
+  addresses, except its own, in the compose file and in the Helm chart (see the upgrade notes), and has a
+  Docker network of its own. The compose template no longer gives mm-switch a TURN login, so
+  `mmctl rotate TURN_PASS` restarts only coturn.
+- **Public routes are defined in one place.** Traefik takes its routes only from its file and no longer gets
+  the Docker socket. Its `security-headers` middleware now also sends `X-Content-Type-Options: nosniff` and
+  `Referrer-Policy: strict-origin-when-cross-origin`.
+- **The charts, the manual guide and the example name each public path.** The Ingress of both mm-core Helm
+  charts takes its paths from the new `ingress.paths`, and `docs/deploy-poc.md` lists them for other proxies.
+  The guide and the self-host example now set `MM_SWITCH_PRIVATE_VIEWER_LIST=true`, like the installer.
+- **Ads open only `https` links.** Creating or editing an ad with another link answers 400
+  `MM_INVALID_REQUEST`; an empty text means no link. The Flutter ad player and `adDecision()` in
+  `@matrixmedia/client` pass on only an absolute `https` link. Any other value counts as no link: the ad still
+  plays, the Flutter player shows no "Learn More", and `clickThroughUrl` is `null` in the web client. Flutter
+  web apps open the link with `noopener`.
+- **mm-dns checks the claim secret.** `POST /v1/claim` answers 401 `unauthorized` when the `X-MM-Claim-Secret`
+  header is missing or wrong (see the upgrade notes). `MM_DNS_OPEN_CLAIMS=true` opens the call without a
+  secret, for local tests only. New setting `MM_DNS_CLAIMS_PER_DAY`: with a secret it limits the claims of the
+  whole service (default 50), in open mode those of each address (default 3).
+- **Dependencies are updated.** The web apps ship no package with a known weakness any more (react-router,
+  solid-js, seroval, es-toolkit). mm-switch is built with Go 1.26.12, newer WebRTC packages and the LiveKit
+  SDK 2.16.7. In mm-core, rustls, h2, tokio, the AWS crates and others are newer.
+- **Images are built from fixed inputs.** The builds use the versions in `Cargo.lock` and
+  `web/package-lock.json`, and the two speech models are checked against a checksum.
 
 ## [0.12.1] - 2026-12-16
 
@@ -1819,7 +2163,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - AGPL-3.0 + Commercial dual license
 - Security audit passed (see docs/security-audit.md)
 
-[Unreleased]: https://github.com/MatrixMedia-Project/matrixmedia/compare/v0.12.1...HEAD
+[Unreleased]: https://github.com/MatrixMedia-Project/matrixmedia/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/MatrixMedia-Project/matrixmedia/compare/v0.12.1...v0.13.0
 [0.12.1]: https://github.com/MatrixMedia-Project/matrixmedia/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/MatrixMedia-Project/matrixmedia/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/MatrixMedia-Project/matrixmedia/compare/v0.10.0...v0.11.0

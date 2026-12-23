@@ -5,10 +5,10 @@
 Every release of mm-core is published as an image (x86-64):
 
 ```bash
-docker pull ghcr.io/matrixmedia-project/matrixmedia-mm-core:0.12.1
+docker pull ghcr.io/matrixmedia-project/matrixmedia-mm-core:0.13.0
 
 # Verify
-docker run --rm ghcr.io/matrixmedia-project/matrixmedia-mm-core:0.12.1 --help
+docker run --rm ghcr.io/matrixmedia-project/matrixmedia-mm-core:0.13.0 --help
 
 # Run
 docker run -d \
@@ -25,7 +25,7 @@ docker run -d \
   -e MM_SFU_LIVEKIT_API_KEY=devkey \
   -e MM_SFU_LIVEKIT_API_SECRET=devsecret \
   -e MM_DATABASE_URL=postgresql://user:password@postgres:5432/matrixmedia \
-  ghcr.io/matrixmedia-project/matrixmedia-mm-core:0.12.1
+  ghcr.io/matrixmedia-project/matrixmedia-mm-core:0.13.0
 ```
 
 ## Image Details
@@ -39,10 +39,10 @@ docker run -d \
 ## Publishing your own copy to GHCR
 
 ```bash
-docker pull ghcr.io/matrixmedia-project/matrixmedia-mm-core:0.12.1
-docker tag ghcr.io/matrixmedia-project/matrixmedia-mm-core:0.12.1 ghcr.io/YOUR_ORG/mm-core:0.12.1
+docker pull ghcr.io/matrixmedia-project/matrixmedia-mm-core:0.13.0
+docker tag ghcr.io/matrixmedia-project/matrixmedia-mm-core:0.13.0 ghcr.io/YOUR_ORG/mm-core:0.13.0
 
 # Login and push
 echo $GITHUB_TOKEN | docker login ghcr.io -u YOUR_USERNAME --password-stdin
-docker push ghcr.io/YOUR_ORG/mm-core:0.12.1
+docker push ghcr.io/YOUR_ORG/mm-core:0.13.0
 ```

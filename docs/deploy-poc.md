@@ -84,7 +84,7 @@ Create `docker-compose.yml`:
 services:
   # ---------- mm-core (API server) ----------
   mm-core:
-    image: ghcr.io/matrixmedia-project/matrixmedia-mm-core:0.12.1
+    image: ghcr.io/matrixmedia-project/matrixmedia-mm-core:0.13.0
     ports:
       - "6167:6167"
     environment:
@@ -126,7 +126,7 @@ services:
 
   # ---------- mm-switch (WebRTC media router) ----------
   mm-switch:
-    image: ghcr.io/matrixmedia-project/matrixmedia-mm-switch:0.12.1
+    image: ghcr.io/matrixmedia-project/matrixmedia-mm-switch:0.13.0
     ports:
       - "7890:7890"
       - "50100-50300:50100-50300/udp"
@@ -428,7 +428,7 @@ spec:
     spec:
       containers:
         - name: mm-core
-          image: ghcr.io/matrixmedia-project/matrixmedia-mm-core:0.12.1
+          image: ghcr.io/matrixmedia-project/matrixmedia-mm-core:0.13.0
           ports:
             - containerPort: 6167
           envFrom:
@@ -462,7 +462,7 @@ spec:
       hostNetwork: true  # required for UDP media
       containers:
         - name: mm-switch
-          image: ghcr.io/matrixmedia-project/matrixmedia-mm-switch:0.12.1
+          image: ghcr.io/matrixmedia-project/matrixmedia-mm-switch:0.13.0
           env:
             - name: MM_SWITCH_PUBLIC_IP
               valueFrom:

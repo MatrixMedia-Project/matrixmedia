@@ -5,4 +5,4 @@ type: application
 version: 0.1.0
 # The image tag used when image.tag is empty. Keep it equal to MM_VERSION in
 # deploy/versions.env; deploy/test/helm_charts.bats fails when they differ.
-appVersion: "0.12.1"
+appVersion: "0.13.0"

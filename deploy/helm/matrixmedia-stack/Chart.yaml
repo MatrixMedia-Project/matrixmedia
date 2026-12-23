@@ -3,7 +3,7 @@ name: matrixmedia-stack
 description: MatrixMedia full stack (mm-core + Synapse + LiveKit + coturn)
 type: application
 version: 0.1.0
-appVersion: "0.12.1"
+appVersion: "0.13.0"
 dependencies:
   - name: mm-core
     version: 0.1.0

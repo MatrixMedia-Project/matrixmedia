@@ -634,8 +634,10 @@ mm_restore() {
   local again="The other services stay stopped, so that they do not write into it. Fix the cause and run again: mmctl restore $cfg"
 
   : > "$MM_ROOT/backups/$MM_RESTORE_MARK"      # until both databases are in place: no backup
-  local db_files; db_files="$(_db_config_sum)"
 
+  # What mmctl noted about its files, and what a cut-off upgrade left to put back, is about the
+  # files that are replaced now. The backup brings its own notes, if it is not from before them.
+  rm -rf "${MM_ROOT:?}/.new-config" "$MM_ROOT/config/.rendered" "$MM_ROOT/config/.in-use"
   # A template that only the newer release has must not stay among the restored ones: the next
   # upgrade would make a file from it. (Not grep -q, see restore_signing_key.)
   if tar tzf "$cfg" 2>/dev/null | grep '^templates/' >/dev/null; then rm -rf "${MM_ROOT:?}/templates"; fi
@@ -647,6 +649,13 @@ mm_restore() {
     write_secret_files || die "could not write the secret files. The databases were not touched. $again"
   fi
   log "restored config from $cfg"
+
+  # mm-postgres ran through all this, with the pg_hba.conf from before the restore. The replay
+  # needs its logins. Always, not only when a file changed: when a restore runs again after a
+  # failure, the files are the restored ones already.
+  if ! docker restart "$MM_PG_APP_CONTAINER" >/dev/null || ! _database_answers 0; then
+    die "mm-postgres takes no logins with the restored configuration (see mmctl logs mm-postgres). The databases were not touched. $again"
+  fi
 
   # One after the other, stopping at the first failure: the second database then still has
   # its old state, and running the restore again brings both to the same point.
@@ -660,11 +669,6 @@ mm_restore() {
   fi
 
   rm -f "$MM_ROOT/backups/$MM_RESTORE_MARK"
-
-  # mm-postgres ran through all this, with the pg_hba.conf from before the restore.
-  if [ "$db_files" != "$(_db_config_sum)" ] && ! docker restart "$MM_PG_APP_CONTAINER" >/dev/null; then
-    warn "could not restart mm-postgres, so it still runs with the configuration from before the restore: mmctl restart mm-postgres"
-  fi
 
   # --remove-orphans, as in the upgrade: a service the restored compose file does not know
   # would stay behind as a stopped container.

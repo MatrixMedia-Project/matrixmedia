@@ -226,11 +226,6 @@ refresh_apply() {
 
 _app_psql() { docker exec "$MM_PG_APP_CONTAINER" psql -U "$MM_PG_APP_SUPERUSER" -d postgres -tAc "$1"; }
 
-# _db_config_sum -- a checksum over mm-postgres's files as they are now.
-_db_config_sum() {
-  local f; for f in $MM_DB_CONFIGS; do cat "$MM_ROOT/$f" 2>/dev/null || echo none; done | cksum
-}
-
 # _core_can_log_in -- 0 when mm_admin can log in to mm-postgres from mm-core's network. The
 # password does not leave the container, which has it as a file.
 _core_can_log_in() {

@@ -135,7 +135,7 @@ put_rendered() {
 # first and named (MM_REPLACED_EDITS lists the copies). `mmctl upgrade` does not come here, it
 # leaves such a file alone (lib/refresh.sh).
 render_templates() {
-  local stage f state mine
+  local stage f state mine why
   stage="$(_stage_dir)"
   mkdir -p "$MM_ROOT/config"
   stage_templates "$stage"
@@ -147,7 +147,9 @@ render_templates() {
         mine="$f.mm-yours-$(date -u +%Y%m%d-%H%M%S)"
         ( umask 077; cp "$MM_ROOT/$f" "$MM_ROOT/$mine" ) || die "could not keep a copy of $MM_ROOT/$f, so it was not replaced"
         MM_REPLACED_EDITS="${MM_REPLACED_EDITS:-} $MM_ROOT/$mine"
-        warn "$MM_ROOT/$f is not the file mmctl wrote. It is replaced now; the one you had is $MM_ROOT/$mine" ;;
+        why="$MM_ROOT/$f is not the file mmctl wrote."
+        if [ "$state" = unknown ]; then why="mmctl has no record of $MM_ROOT/$f, so it may have been edited."; fi
+        warn "$why It is replaced now; the one you had is $MM_ROOT/$mine" ;;
     esac
     put_rendered "$f" "$stage/$f" || die "render: could not write $MM_ROOT/$f"
   done

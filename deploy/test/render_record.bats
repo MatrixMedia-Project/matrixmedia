@@ -67,6 +67,15 @@ _inode() { stat -c %i "$1" 2>/dev/null || stat -f %i "$1"; }
   [[ "$output" == *"$mine"* ]] || false
 }
 
+@test "a render that has no record of a file says so, and does not claim that somebody edited it" {
+  render_templates; rm "$MM_ROOT/config/.rendered"
+  echo 'server ${MM_DOMAIN} v2' > "$MM_ROOT/templates/nginx.tmpl.conf"
+  run render_templates
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"no record of $MM_ROOT/config/nginx.conf"* && "$output" != *"not the file mmctl wrote"* ]] || { echo "$output"; false; }
+  grep -q 'v1' "$MM_ROOT"/config/nginx.conf.mm-yours-*
+}
+
 # A container has the file itself mounted: a file that takes its place by a rename is one the
 # running container never sees. And an untouched file must not look like a new one.
 @test "a render writes into the existing file, and leaves a file alone that is right already" {

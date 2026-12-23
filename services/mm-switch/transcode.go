@@ -3,17 +3,20 @@
 // MP4 rendition of finalised recordings. The .webm written by
 // WebMRecorder stays the source of truth; transcodeToMP4 derives an
 // H.264/AAC faststart MP4 sibling so AVPlayer / ExoPlayer / <video>
-// can play VOD natively. Runs async after Finalise (like the
-// thumbnail); mm-core polls GET /api/recordings/{id}/mp4 and owns
-// the mm_recordings.mp4_status column.
+// can play VOD natively. Runs async after Finalise, together with the
+// preview picture; mm-core polls GET /api/recordings/{id}/mp4 and owns
+// the mm_recordings.mp4_status column. What a restart cut off is made
+// when mm-core asks for it (POST on the same path).
 
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -28,6 +31,10 @@ import (
 // also relays live media; never fork N x264 encoders concurrently.
 var transcodeSem = make(chan struct{}, 1)
 
+// One preview picture at a time, for the same reason: after a restart mm-core may ask for
+// many recordings at once. Not transcodeSem, because the picture is wanted right away.
+var thumbnailSem = make(chan struct{}, 1)
+
 var (
 	transcodeMu     sync.Mutex
 	transcodeStates = map[string]string{}       // recording id → pending|ready|failed
@@ -37,7 +44,8 @@ var (
 // recMetaEntry carries the measured size + playback duration of a finalised
 // recording so the status endpoint can hand them to mm-core (which persists
 // size_bytes / duration_ms — they were NULL because mm-switch never reported
-// them and mm-core's mark-ready UPDATE left them unset).
+// them and mm-core's mark-ready UPDATE left them unset). -1 is a value that could not be
+// read from the files.
 type recMetaEntry struct {
 	sizeBytes  int64
 	durationMs int64
@@ -62,6 +70,66 @@ func recordingMetaFor(id string) (recMetaEntry, bool) {
 	m, ok := recordingMeta[id]
 	transcodeMu.Unlock()
 	return m, ok
+}
+
+// measureRecording finds out size and duration of a recording this process did not write
+// itself, because of a restart. The size is that of the .webm. A .webm written live has no
+// duration in its header, so the MP4's is taken; only with scan, because it reads the whole
+// file (about a second per GB from memory), is the .webm searched for its last packet.
+func measureRecording(id, webmPath string, scan bool) {
+	if m, ok := recordingMetaFor(id); ok && (m.durationMs >= 0 || !scan) {
+		return
+	}
+	mp4Path := strings.TrimSuffix(webmPath, ".webm") + ".mp4"
+	sizeBytes, durationMs := int64(-1), int64(-1)
+	for _, path := range []string{webmPath, mp4Path} {
+		if fi, err := os.Stat(path); err == nil {
+			sizeBytes = fi.Size()
+			break
+		}
+	}
+	if hasContent(mp4Path) {
+		durationMs = largestTimeMs(id, mp4Path, "format=duration", 10*time.Second)
+	}
+	if durationMs < 0 && scan {
+		durationMs = largestTimeMs(id, webmPath, "packet=pts_time", 5*time.Minute)
+	}
+	setRecordingMeta(id, sizeBytes, durationMs)
+}
+
+// largestTimeMs is the largest of the times ffprobe prints for entry, in ms; -1 without any.
+func largestTimeMs(id, path, entry string, limit time.Duration) int64 {
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ffprobe", "-v", "error",
+		"-show_entries", entry, "-of", "csv=p=0", path)
+	out, err := cmd.StdoutPipe()
+	if err == nil {
+		err = cmd.Start()
+	}
+	largest := int64(-1)
+	if err == nil {
+		// Line by line: there is one for every packet of the recording.
+		for lines := bufio.NewScanner(out); lines.Scan(); {
+			if sec, err := strconv.ParseFloat(strings.Trim(lines.Text(), ", "), 64); err == nil {
+				largest = max(largest, int64(math.Round(sec*1000)))
+			}
+		}
+		err = cmd.Wait()
+	}
+	if err != nil {
+		log.Printf("[transcode:%s] duration of %s: %v", id, filepath.Base(path), err)
+	}
+	if ctx.Err() != nil {
+		return -1 // cut off, so the last one was not reached
+	}
+	return largest
+}
+
+// hasContent reports whether path is a file that is not empty.
+func hasContent(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && fi.Mode().IsRegular() && fi.Size() > 0
 }
 
 // forgetRecording drops what is remembered about a recording whose files are gone.
@@ -91,6 +159,29 @@ func transcodeStateIn(dir, id string) string {
 		return "pending"
 	}
 	return "unknown"
+}
+
+// mp4StatusOf is the status of a recording's MP4 with what is known about the recording.
+// "ready" is the last thing mm-core asks for, so it comes with size and duration, also when
+// the MP4 is from before a restart.
+func mp4StatusOf(id string) (status string, meta recMetaEntry) {
+	status = transcodeState(id)
+	meta, known := recordingMetaFor(id)
+	if !known {
+		meta = recMetaEntry{sizeBytes: -1, durationMs: -1}
+	}
+	if known || status != "ready" {
+		return status, meta
+	}
+	// Held, so that a delete at the same moment is not followed by remembering its result.
+	release, ok := recordingsInUse.hold(id)
+	defer release()
+	if !ok || transcodeState(id) != "ready" {
+		return "unknown", meta // being deleted, or just gone
+	}
+	measureRecording(id, filepath.Join(recordingsDir, id+".webm"), false)
+	meta, _ = recordingMetaFor(id)
+	return status, meta
 }
 
 func transcodeTimeout() time.Duration {
@@ -165,15 +256,81 @@ func mp4PictureFilter(size pictureSize) string {
 		"pad=%[1]d:%[2]d:(ow-iw)/2:(oh-ih)/2,setsar=1", size.w, size.h)
 }
 
-// transcodeToMP4 derives {id}.mp4 from webmPath. Writes to a .part
-// temp file and renames on success so nginx never serves a torso.
+// completeRecording makes what a closed recording still lacks: the preview picture first
+// (fast, feeds the VOD tile), then the MP4. The caller holds the recording's files.
+// Best effort: a failure is logged and, for the MP4, reported as the status.
+func completeRecording(id, webmPath string) {
+	makeThumbnail(id, webmPath)
+	if err := transcodeToMP4(id, webmPath); err != nil {
+		log.Printf("[transcode:%s] mp4 transcode failed: %v", id, err)
+	}
+}
+
+// makeThumbnail extracts a single JPG frame from a closed recording, or from its MP4, via
+// ffmpeg, unless there is one. Tries 3s first (a stable post-keyframe moment),
+// falls back to 0s for very short recordings. Output goes alongside
+// the recording so nginx serves it under the same /_mm/recordings prefix
+// without any new mount, and like the MP4 it gets its name when it is complete.
+func makeThumbnail(id, videoPath string) {
+	thumbPath := strings.TrimSuffix(videoPath, filepath.Ext(videoPath)) + ".jpg"
+	if hasContent(thumbPath) {
+		return
+	}
+	thumbnailSem <- struct{}{}
+	defer func() { <-thumbnailSem }()
+	tmpPath := thumbPath + ".part"
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for _, offset := range []string{"00:00:03", "00:00:00.5"} {
+		cmd := exec.CommandContext(ctx,
+			"ffmpeg",
+			"-loglevel", "error",
+			"-y",
+			"-ss", offset,
+			"-i", videoPath,
+			"-frames:v", "1",
+			"-vf", "scale='min(640,iw)':-1",
+			"-q:v", "5",
+			// ffmpeg cannot tell the format from the temporary name.
+			"-f", "image2", "-update", "1",
+			tmpPath,
+		)
+		out, err := cmd.CombinedOutput()
+		if err == nil && hasContent(tmpPath) {
+			if err = os.Rename(tmpPath, thumbPath); err == nil {
+				log.Printf("[transcode:%s] thumbnail at %s (offset=%s)", id, thumbPath, offset)
+				return
+			}
+		}
+		log.Printf("[transcode:%s] ffmpeg thumbnail offset=%s failed: %v %s",
+			id, offset, err, strings.TrimSpace(string(out)))
+	}
+	os.Remove(tmpPath)
+	log.Printf("[transcode:%s] thumbnail generation gave up", id)
+}
+
+// transcodeToMP4 derives {id}.mp4 from webmPath, one recording at a time, and keeps the
+// status that mm-core polls.
 func transcodeToMP4(id, webmPath string) error {
-	mp4Path := strings.TrimSuffix(webmPath, ".webm") + ".mp4"
-	tmpPath := mp4Path + ".part"
 	setTranscodeState(id, "pending")
 	transcodeSem <- struct{}{}
 	defer func() { <-transcodeSem }()
+	err := convertToMP4(id, webmPath)
+	// Before the status: nobody asks again after "ready" or "failed".
+	measureRecording(id, webmPath, true)
+	if err != nil {
+		setTranscodeState(id, "failed")
+		return err
+	}
+	setTranscodeState(id, "ready")
+	return nil
+}
 
+// convertToMP4 runs the conversion. Writes to a .part
+// temp file and renames on success so nginx never serves a torso.
+func convertToMP4(id, webmPath string) error {
+	mp4Path := strings.TrimSuffix(webmPath, ".webm") + ".mp4"
+	tmpPath := mp4Path + ".part"
 	ctx, cancel := context.WithTimeout(context.Background(), transcodeTimeout())
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "ffmpeg",
@@ -195,58 +352,58 @@ func transcodeToMP4(id, webmPath string) error {
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		os.Remove(tmpPath)
-		setTranscodeState(id, "failed")
 		return fmt.Errorf("ffmpeg mp4: %v: %s", err, strings.TrimSpace(string(out)))
 	}
 	fi, statErr := os.Stat(tmpPath)
 	if statErr != nil || fi.Size() == 0 {
 		os.Remove(tmpPath)
-		setTranscodeState(id, "failed")
 		return fmt.Errorf("ffmpeg mp4: produced no output")
 	}
 	if err := os.Rename(tmpPath, mp4Path); err != nil {
 		os.Remove(tmpPath)
-		setTranscodeState(id, "failed")
 		return fmt.Errorf("ffmpeg mp4: rename: %w", err)
 	}
-	setTranscodeState(id, "ready")
 	log.Printf("[transcode:%s] mp4 ready → %s (%d bytes)", id, mp4Path, fi.Size())
 	return nil
 }
 
-// removeUnfinishedMP4s deletes the partial files of conversions that a restart cut off.
-// While such a file exists, its recording reads "pending" though nothing works on it;
-// without it, "unknown", and mm-core can ask for the conversion again (handleConvertToMP4).
-// Only for the start, before anything converts.
-func removeUnfinishedMP4s(dir string) {
+// removeUnfinishedFiles deletes the partial MP4s and pictures of a process that was stopped
+// while it made them. While a partial MP4 exists, its recording reads "pending" though
+// nothing works on it; without it, "unknown", and mm-core can ask for the conversion again
+// (handleConvertToMP4). Only for the start, before anything converts.
+func removeUnfinishedFiles(dir string) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return // no recordings here, a relay for example
 	}
 	for _, e := range entries {
 		id, isPart := strings.CutSuffix(e.Name(), ".mp4.part")
+		if !isPart {
+			id, isPart = strings.CutSuffix(e.Name(), ".jpg.part")
+		}
 		if !isPart || !validRecordingID(id) || !e.Type().IsRegular() {
 			continue
 		}
 		if err := os.Remove(filepath.Join(dir, e.Name())); err != nil {
-			log.Printf("[transcode:%s] could not remove the unfinished mp4: %v", id, err)
+			log.Printf("[transcode:%s] could not remove the unfinished %s: %v", id, e.Name(), err)
 			continue
 		}
-		log.Printf("[transcode:%s] removed an mp4 left unfinished by a restart", id)
+		log.Printf("[transcode:%s] removed %s, left unfinished by a restart", id, e.Name())
 	}
 }
 
-// POST /api/recordings/{id}/mp4 — convert a recording to MP4 again. For one whose status is
-// "unknown": a restart cut its conversion off. No body.
+// POST /api/recordings/{id}/mp4 — make what a recording lacks: the MP4, the preview picture,
+// its size and duration. For one whose status is "unknown": a restart cut that off. No body.
 //
 //	202 {"id", "status": "pending"}: the conversion is queued or running already or from now
 //	    on; follow it with GET on the same path
-//	200 {"id", "status": "ready"}: there is an MP4 already, nothing was started
+//	200 {"id", "status": "ready"}: there is an MP4 already; a missing picture follows
 //	400 not a recording id
 //	404 {"error": "no_recording"}: there is no .webm to convert
-//	409 {"error": "recording_in_use"}: still being recorded, or being deleted
+//	409 {"error": "recording_in_use"}: still being recorded, worked on, or being deleted
 //
-// A build without this route answers 405.
+// A build without this route answers 405. Until the work is done, also after a 200, the
+// recording cannot be deleted: a file made afterwards would stay for ever.
 func handleConvertToMP4(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if !validRecordingID(id) {
@@ -267,9 +424,17 @@ func handleConvertToMP4(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"recording_in_use"}`, http.StatusConflict)
 		return
 	}
-	webmPath := filepath.Join(recordingsDir, id+".webm")
-	if fi, err := os.Stat(filepath.Join(recordingsDir, id+".mp4")); err == nil && fi.Size() > 0 {
-		release()
+	webmPath, mp4Path := filepath.Join(recordingsDir, id+".webm"), filepath.Join(recordingsDir, id+".mp4")
+	if hasContent(mp4Path) {
+		go func() {
+			defer release()
+			if hasContent(webmPath) {
+				makeThumbnail(id, webmPath)
+			} else {
+				makeThumbnail(id, mp4Path)
+			}
+			measureRecording(id, webmPath, true)
+		}()
 		reply(http.StatusOK, "ready")
 		return
 	}
@@ -282,9 +447,7 @@ func handleConvertToMP4(w http.ResponseWriter, r *http.Request) {
 	setTranscodeState(id, "pending")
 	go func() {
 		defer release()
-		if err := transcodeToMP4(id, webmPath); err != nil {
-			log.Printf("[transcode:%s] mp4 transcode failed: %v", id, err)
-		}
+		completeRecording(id, webmPath)
 	}()
 	reply(http.StatusAccepted, "pending")
 }

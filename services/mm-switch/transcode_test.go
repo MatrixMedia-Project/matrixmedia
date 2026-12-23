@@ -179,12 +179,12 @@ func TestAConversionCutOffByARestartCanBeAskedForAgain(t *testing.T) {
 	makeTestWebM(t, dir) // rec_test.webm
 	t.Cleanup(func() { forgetRecording("rec_test") })
 	forgetRecording("rec_test")
-	writeFiles(t, dir, "rec_test.mp4.part", "rec_done.webm", "rec_done.mp4", "notes.part", "a.b.mp4.part")
+	writeFiles(t, dir, "rec_test.mp4.part", "rec_test.jpg.part", "rec_done.webm", "rec_done.mp4", "notes.part", "a.b.mp4.part")
 	if st := transcodeState("rec_test"); st != "pending" {
 		t.Fatalf("before the start: state = %q", st)
 	}
 
-	removeUnfinishedMP4s(dir)
+	removeUnfinishedFiles(dir)
 	want := "a.b.mp4.part notes.part rec_done.mp4 rec_done.webm rec_test.webm"
 	if got := strings.Join(filesIn(t, dir), " "); got != want {
 		t.Fatalf("files after the start: %s; want %s", got, want)

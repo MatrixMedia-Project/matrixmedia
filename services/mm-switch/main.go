@@ -86,7 +86,7 @@ func main() {
 	}
 
 	setSwitch(NewMediaSwitch())
-	removeUnfinishedMP4s(recordingsDir)
+	removeUnfinishedFiles(recordingsDir)
 
 	log.Printf("[mm-switch] listening on %s", listenAddr)
 	if stunServer == "" {
@@ -1165,11 +1165,14 @@ func handleMP4Status(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad recording id", 400)
 		return
 	}
-	resp := map[string]any{"id": id, "status": transcodeState(id)}
+	status, meta := mp4StatusOf(id)
+	resp := map[string]any{"id": id, "status": status}
 	// Hand mm-core the finalised file size + playback duration so it can
 	// persist size_bytes / duration_ms (NULL otherwise — see recMetaEntry).
-	if meta, ok := recordingMetaFor(id); ok {
+	if meta.sizeBytes >= 0 {
 		resp["size_bytes"] = meta.sizeBytes
+	}
+	if meta.durationMs >= 0 {
 		resp["duration_ms"] = meta.durationMs
 	}
 	jsonReply(w, resp)

@@ -91,6 +91,8 @@ func TestInlineRecordingWithBothTracksAtOnce(t *testing.T) {
 	old := recordOnStream1(t, "I_rec1")
 	fresh := newTestWebRTCSource("stream-1")
 	stop := make(chan struct{})
+	stopHosts := sync.OnceFunc(func() { close(stop) })
+	defer stopHosts() // also after a failure: they would slow down the tests after this one
 	var tracks sync.WaitGroup
 	for _, src := range []*WebRTCSource{old, fresh} {
 		setCodec(src, "video/VP8")
@@ -136,7 +138,7 @@ func TestInlineRecordingWithBothTracksAtOnce(t *testing.T) {
 	case <-time.After(60 * time.Second):
 		t.Fatal("the recording and its source wait for each other")
 	}
-	close(stop)
+	stopHosts()
 	tracks.Wait()
 	last := map[uint64]int64{}
 	tracksOf, times := blocksOf(t, dir+"/I_rec1.webm")

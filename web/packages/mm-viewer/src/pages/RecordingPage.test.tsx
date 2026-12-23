@@ -194,11 +194,13 @@ describe('RecordingPage', () => {
     afterEach(() => vi.useRealTimers());
 
     /** The element forgets its place when it loads again, as in a browser; jsdom has neither. */
-    async function openAt(seconds: number, query?: string) {
+    async function openAt(seconds: number, query?: string, duration = NaN) {
       const { container } = open(query);
       await playerReady(container);
       const video = container.querySelector('video')!;
       Object.defineProperty(video, 'currentTime', { value: 0, writable: true });
+      Object.defineProperty(video, 'duration', { value: duration });
+      video.play = vi.fn(async () => {});
       const loads = vi.fn(() => {
         video.currentTime = 0;
       });
@@ -230,9 +232,12 @@ describe('RecordingPage', () => {
       // Links made within the same hour are equal.
       serve(() => (++views, FREE));
       const { container, video, loads } = await openAt(42);
+      const captions = { language: 'en', mode: 'showing' };
+      Object.defineProperty(video, 'textTracks', { value: [captions] });
       fireEvent.timeUpdate(video);
       expect(screen.getByText(/^0:42 \//)).toBeDefined();
       fireEvent.change(screen.getByLabelText('Subtitle language'), { target: { value: '' } });
+      expect(captions.mode).toBe('disabled');
 
       fireEvent.error(video);
       await waitFor(() => expect(loads).toHaveBeenCalled());
@@ -240,12 +245,14 @@ describe('RecordingPage', () => {
       expect(video.getAttribute('src')).toBe(MP4);
       fireEvent.timeUpdate(video);
       expect(screen.getByText(/^0:42 \//)).toBeDefined();
+      // Loading may switch captions on or off: the viewer's choice holds.
+      captions.mode = 'showing';
       fireEvent.loadedMetadata(video);
       expect(video.currentTime).toBe(42);
       expect(play().disabled).toBe(false);
-      // The captions are as they were: same signed link, still off.
       expect(container.querySelector('track')!.getAttribute('src')).toBe(VTT);
       expect((screen.getByLabelText('Subtitle language') as HTMLSelectElement).value).toBe('');
+      expect(captions.mode).toBe('disabled');
     });
 
     it('tries a few times with a pause between, then says so and offers Retry', async () => {
@@ -286,6 +293,25 @@ describe('RecordingPage', () => {
       expect(play().disabled).toBe(false);
     });
 
+    it('has new automatic tries after Retry', async () => {
+      serve(() => (++views, FREE));
+      const { video, loads } = await openAt(42);
+      const failUntilItSaysSo = async () => {
+        for (let i = 0; i < 10 && !retry(); i++) {
+          fireEvent.error(video);
+          await wait(LONG);
+        }
+        expect(retry()).not.toBeNull();
+      };
+      await failUntilItSaysSo();
+      expect(loads).toHaveBeenCalledTimes(3);
+      fireEvent.click(retry()!);
+      await wait(0);
+      await failUntilItSaysSo();
+      expect(loads).toHaveBeenCalledTimes(6);
+      expect(views).toBe(7);
+    });
+
     it('does not try for ever when the file always breaks at the same place', async () => {
       serve(() => FREE);
       const { video, loads } = await openAt(42);
@@ -313,6 +339,91 @@ describe('RecordingPage', () => {
       }
       expect(video.currentTime).toBe(72);
       expect(retry()).toBeNull();
+    });
+
+    describe('again, much later', () => {
+      /** An outage at `seconds` that takes all tries: only the last one works. */
+      async function openAfterOutage(seconds: number) {
+        serve(() => (++views, FREE));
+        const opened = await openAt(seconds, undefined, 3600);
+        const { video, loads } = opened;
+        for (let i = 0; i < 3; i++) {
+          fireEvent.error(video);
+          await wait(LONG);
+        }
+        fireEvent.loadedMetadata(video);
+        expect(video.currentTime).toBe(seconds);
+        expect(play().disabled).toBe(false);
+        expect(loads).toHaveBeenCalledTimes(3);
+        expect(views).toBe(4);
+        return opened;
+      }
+      /** Fresh links, a new load at the same place, and nothing on the page. */
+      async function expectNewTry({ video, loads }: Awaited<ReturnType<typeof openAt>>, at: number) {
+        fireEvent.error(video);
+        await wait(0);
+        expect(screen.queryByRole('alert')).toBeNull();
+        expect(views).toBe(5);
+        expect(loads).toHaveBeenCalledTimes(4);
+        fireEvent.loadedMetadata(video);
+        expect(video.currentTime).toBe(at);
+      }
+
+      it('has all its tries when the viewer went back and watched on from there', async () => {
+        const opened = await openAfterOutage(1800);
+        fireEvent.change(screen.getByLabelText('Seek'), { target: { value: '60' } });
+        expect(opened.video.currentTime).toBe(60);
+        for (opened.video.currentTime = 61; opened.video.currentTime < 1260; opened.video.currentTime += 10) {
+          fireEvent.timeUpdate(opened.video);
+        }
+        await expectNewTry(opened, opened.video.currentTime);
+      });
+
+      it('has all its tries when it failed near the end and is watched again', async () => {
+        const opened = await openAfterOutage(3597);
+        opened.video.currentTime = 3600;
+        fireEvent.timeUpdate(opened.video);
+        fireEvent.ended(opened.video);
+        // Play starts an ended file from the beginning.
+        fireEvent.click(play());
+        await screen.findByRole('button', { name: 'Pause' });
+        opened.video.currentTime = 1200;
+        fireEvent.timeUpdate(opened.video);
+        await expectNewTry(opened, 1200);
+      });
+
+      it('has no new ones from clicks on the picture while it still loads', async () => {
+        serve(() => (++views, FREE));
+        const { video, loads } = await openAt(42);
+        for (let i = 0; i < 10 && !retry(); i++) {
+          fireEvent.error(video);
+          fireEvent.click(video);
+          await wait(LONG);
+        }
+        expect(retry()).not.toBeNull();
+        expect(loads).toHaveBeenCalledTimes(3);
+      });
+    });
+
+    it('keeps the place when new links come late, while the file plays again', async () => {
+      const renewed = MP4.replace('exp=1798000000', 'exp=1798050000');
+      serve(() => FREE);
+      const { video, loads } = await openAt(42);
+      let answer!: (response: Response) => void;
+      vi.mocked(fetch).mockReturnValue(new Promise((resolve) => (answer = resolve)));
+      fireEvent.error(video);
+      await wait(11_000);
+      expect(loads).toHaveBeenCalledTimes(1);
+      fireEvent.loadedMetadata(video);
+      video.currentTime = 50;
+      Object.defineProperty(video, 'paused', { value: false });
+
+      await act(async () => answer(new Response(JSON.stringify({ ...FREE, mp4_url: renewed }))));
+      await waitFor(() => expect(video.getAttribute('src')).toBe(renewed));
+      expect(video.currentTime).toBe(0);
+      fireEvent.loadedMetadata(video);
+      expect(video.currentTime).toBe(50);
+      expect(video.play).toHaveBeenCalledTimes(1);
     });
 
     it('goes on with the links in hand when the server gives no new ones', async () => {

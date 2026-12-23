@@ -86,7 +86,10 @@ export function RecordingPlayer({
 }: RecordingPlayerProps) {
   /** Where to go on after the next load, in seconds, and whether to play. */
   const resumeRef = useRef({ at: 0, play: false });
-  /** Automatic tries used up since the file last played well. */
+  /**
+   * Automatic tries used up since the file last played on past a failure, or
+   * the viewer last chose a place or pressed Play.
+   */
   const triesRef = useRef(0);
   const failedAtRef = useRef(0);
   /** The try that waits or fetches links; every load of the file ends it. */
@@ -317,6 +320,8 @@ export function RecordingPlayer({
         media.pause();
         setPlaying(false);
       } else {
+        // The file has loaded: a failure from here on is a new one.
+        if (!loading) triesRef.current = 0;
         await media.play();
         setPlaying(true);
       }
@@ -327,7 +332,7 @@ export function RecordingPlayer({
       if (media.error || (err as Error | null)?.name === 'AbortError') return;
       setError(err instanceof Error ? err.message : 'Playback failed');
     }
-  }, [playing, isVideo, error]);
+  }, [playing, isVideo, error, loading]);
 
   const handleSeek = useCallback(
     (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -336,6 +341,7 @@ export function RecordingPlayer({
         : audioRef.current;
       const t = Number(e.target.value);
       if (media && isFinite(t)) {
+        triesRef.current = 0;
         media.currentTime = t;
         setCurrentTime(t);
       }

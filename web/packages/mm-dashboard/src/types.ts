@@ -296,6 +296,7 @@ export interface UpdateAdRequest {
   title?: string;
   placement?: string;
   status?: string;
+  /** An `https` link; an empty text removes the stored one, leaving the field out keeps it. */
   click_through_url?: string;
   categories?: string[];
 }

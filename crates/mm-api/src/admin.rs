@@ -1524,6 +1524,8 @@ async fn admin_upload_ad(
     if AdSlot::from_str(placement).is_none() {
         return Err(bad_placement().into());
     }
+    let link = req["click_through_url"].as_str();
+    crate::ads::check_click_through(link)?;
     let id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now();
     let creative = mm_ads::AdCreative {
@@ -1539,7 +1541,7 @@ async fn admin_upload_ad(
         cdn_url: None,
         mime_type: "video/webm".to_string(),
         file_size_bytes: 0,
-        click_through_url: req["click_through_url"].as_str().map(String::from),
+        click_through_url: link.filter(|link| !link.is_empty()).map(String::from),
         categories: req.get("categories").cloned().unwrap_or(serde_json::json!([])),
         status: AdStatus::Draft.as_str().to_string(),
         created_at: now,
@@ -1593,6 +1595,9 @@ async fn admin_update_ad(
         None => None,
         Some(p) => Some(AdSlot::from_str(p).ok_or_else(bad_placement)?),
     };
+    // Absent keeps the link, an empty text removes it.
+    let link = req["click_through_url"].as_str();
+    crate::ads::check_click_through(link)?;
     // Some(true) = pause, Some(false) = resume.
     let pause = match req["status"].as_str() {
         None => None,
@@ -1654,7 +1659,7 @@ async fn admin_update_ad(
         req["title"].as_str(),
         placement.map(|slot| slot.as_str()),
         None, // status moves only through the lifecycle above
-        req["click_through_url"].as_str(),
+        link,
         req.get("categories"),
         None, None, None, None, // duration, cdn_url, size and mime come from conversion
     ).await.map_err(|e| MMError::Database(e.to_string()))?;

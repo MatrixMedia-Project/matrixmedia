@@ -2237,6 +2237,159 @@ async fn the_decision_engine_serves_no_ad_for_a_cdn_url_that_is_not_its_own_file
     cleanup(&server.pool, &ad_id).await;
 }
 
+// ── an ad's link: https only, in the database and out of it ──────────────────────────────────
+
+const GOOD_LINK: &str = "https://advertiser.example/landing?from=ad&x=%20#top";
+
+/// Links no ad may carry.
+fn bad_links() -> Vec<String> {
+    vec![
+        "http://advertiser.example/landing".into(),
+        "javascript:alert(1)".into(),
+        "JavaScript:alert(1)//https://advertiser.example".into(),
+        "java\nscript:alert(1)".into(),
+        "data:text/html,hello".into(),
+        "advertiser.example/landing".into(),
+        "//advertiser.example/landing".into(),
+        "https:advertiser.example".into(),
+        "https://".into(),
+        " https://advertiser.example".into(),
+        "https://advertiser.example/a b".into(),
+        "https://advertiser.example/a\tb".into(),
+        format!("https://advertiser.example/{}", "a".repeat(2048)),
+    ]
+}
+
+async fn stored_link(pool: &PgPool, ad_id: &str) -> Option<String> {
+    sqlx::query_scalar("SELECT click_through_url FROM mm_ad_creatives WHERE id = $1")
+        .bind(ad_id)
+        .fetch_one(pool)
+        .await
+        .expect("read the link")
+}
+
+async fn set_link(pool: &PgPool, ad_id: &str, link: &str) {
+    sqlx::query("UPDATE mm_ad_creatives SET click_through_url = $2 WHERE id = $1")
+        .bind(ad_id)
+        .bind(link)
+        .execute(pool)
+        .await
+        .expect("write the link");
+}
+
+#[tokio::test]
+async fn an_ad_is_created_with_an_https_link_or_none() {
+    let Some(server) = start().await else { return };
+    let admin = admin_base(&server).await;
+    let owner = user("owner");
+    let title = format!("link-{}", Uuid::new_v4().simple());
+    let body = |link: Value| json!({ "title": title, "placement": "pre_roll", "click_through_url": link });
+
+    for link in bad_links() {
+        for (who, (status, answer)) in [
+            ("creator", create_ad(&server, &owner, body(json!(link))).await),
+            ("admin", admin_call(&admin, reqwest::Method::POST, "/ads", Some(body(json!(link)))).await),
+        ] {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{who} {link:?}: {answer}");
+            assert_eq!(answer["error"], "MM_INVALID_REQUEST", "{who} {link:?}: {answer}");
+            assert!(answer["message"].as_str().unwrap().contains("click_through_url"), "{answer}");
+        }
+    }
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM mm_ad_creatives WHERE title = $1")
+        .bind(&title)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "a refused create leaves nothing");
+
+    // The link is kept as it was typed. A form without one sends an empty text or nothing.
+    for (link, want) in [(json!(GOOD_LINK), Some(GOOD_LINK)), (json!(""), None), (Value::Null, None)] {
+        for (who, (status, answer)) in [
+            ("creator", create_ad(&server, &owner, body(link.clone())).await),
+            ("admin", admin_call(&admin, reqwest::Method::POST, "/ads", Some(body(link.clone()))).await),
+        ] {
+            assert_eq!(status, StatusCode::OK, "{who} {link}: {answer}");
+            let ad_id = answer["id"].as_str().unwrap();
+            assert_eq!(stored_link(&server.pool, ad_id).await.as_deref(), want, "{who} {link}");
+            cleanup(&server.pool, ad_id).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_admin_changes_and_removes_an_ads_link() {
+    let Some(server) = start().await else { return };
+    let admin = admin_base(&server).await;
+    let ad_id = creative(&server, &user("owner")).await;
+    let path = format!("/ads/{ad_id}");
+    let put = |body: Value| admin_call(&admin, reqwest::Method::PUT, &path, Some(body));
+
+    let (status, body) = put(json!({ "click_through_url": GOOD_LINK })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(stored_link(&server.pool, &ad_id).await.as_deref(), Some(GOOD_LINK));
+
+    // A refused link refuses the whole edit: the pause next to it is not applied either.
+    for link in bad_links() {
+        let (status, body) = put(json!({ "click_through_url": link, "status": "paused", "title": "after" })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{link:?}: {body}");
+        assert_eq!(body["error"], "MM_INVALID_REQUEST", "{link:?}: {body}");
+        let (st, title): (String, String) =
+            sqlx::query_as("SELECT status, title FROM mm_ad_creatives WHERE id = $1")
+                .bind(&ad_id)
+                .fetch_one(&server.pool)
+                .await
+                .unwrap();
+        assert_eq!((st.as_str(), title.as_str()), ("ready", "Test creative"), "{link:?}");
+        assert_eq!(stored_link(&server.pool, &ad_id).await.as_deref(), Some(GOOD_LINK), "{link:?}");
+    }
+
+    // An edit that does not name the link keeps it; an empty text removes it.
+    for body in [json!({ "title": "after" }), json!({ "click_through_url": null })] {
+        let (status, answer) = put(body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}: {answer}");
+        assert_eq!(stored_link(&server.pool, &ad_id).await.as_deref(), Some(GOOD_LINK), "{body}");
+    }
+    let (status, body) = put(json!({ "click_through_url": "" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(stored_link(&server.pool, &ad_id).await, None);
+    cleanup(&server.pool, &ad_id).await;
+}
+
+/// A link stored before links were checked: the ad plays, without it.
+#[tokio::test]
+async fn a_stored_link_that_is_not_https_is_not_handed_out() {
+    let Some(server) = start().await else { return };
+    let host = user("host");
+    let ad_id = creative(&server, &host).await;
+    set_cdn_url(&server.pool, &ad_id, &rendition_url(&ad_id)).await;
+    // Platform ads off: other tests' platform creatives must not answer for this one.
+    let mut cfg = server.state.config().advertising.clone();
+    cfg.platform_ads_enabled = false;
+    let engine = mm_ads::AdDecisionEngine::new(cfg, server.pool.clone(), String::new());
+    let served_link = || async {
+        let context = mm_ads::StreamAdContext {
+            viewer_count: 10,
+            stream_duration_secs: 600,
+            categories: vec![],
+            last_ad_at: None,
+            host_user_id: host.clone(),
+        };
+        let stream = format!("stream-{}", Uuid::new_v4().simple());
+        match engine.decide(&stream, &user("viewer"), AdSlot::PreRoll, &context, true).await {
+            mm_ads::AdDecision::ServeAd { ad, .. } => ad.click_through_url,
+            other => panic!("not served: {other:?}"),
+        }
+    };
+
+    for link in bad_links().into_iter().chain([String::new()]) {
+        set_link(&server.pool, &ad_id, &link).await;
+        assert_eq!(served_link().await, None, "{link:?}");
+    }
+    set_link(&server.pool, &ad_id, GOOD_LINK).await;
+    assert_eq!(served_link().await.as_deref(), Some(GOOD_LINK));
+    cleanup(&server.pool, &ad_id).await;
+}
+
 /// `GET /ads/{id}/media` hands out the creative's own file and nothing else. It used to fall back
 /// to an address built from the server's public URL when `cdn_url` was empty.
 #[tokio::test]

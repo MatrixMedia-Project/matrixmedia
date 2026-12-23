@@ -13,13 +13,15 @@ use mm_core::error::MMError;
 use sqlx::PgPool;
 
 use crate::models::{CatalogueEntry, Stream};
+use crate::monetization_db::TIER_TO_WATCH;
 
 fn db_err(e: sqlx::Error) -> MMError {
     MMError::Internal(format!("catalogue db error: {e}"))
 }
 
 /// The catalogue entry for a local stream, or `None` when the stream
-/// must never be catalogued (unlisted, or E2EE enabled).
+/// must never be catalogued (unlisted, or E2EE enabled). Its tier is the stream's own; the
+/// caller adds the gate on it (`monetization_db::tier_to_watch`).
 pub fn live_entry_for_stream(
     origin_server: &str,
     stream: &Stream,
@@ -179,6 +181,35 @@ pub async fn upsert_entry_if_changed(
     }
     clear_tombstone(pool, entry).await?;
     Ok(true)
+}
+
+/// Bring the tier that search shows for the stream or recording `id` in line with what is
+/// stored now: a live stream shows what a viewer needs ([`TIER_TO_WATCH`]), a recording its own.
+/// For a stream its recordings are looked at too. Never adds or removes a row. Returns how
+/// many were changed.
+pub async fn sync_tiers(
+    pool: &PgPool,
+    origin: &str,
+    id: &str,
+    gates_count: bool,
+) -> Result<u64, MMError> {
+    sqlx::query(&format!(
+        "UPDATE mm_public_catalogue c SET min_tier_level = n.tier, updated_at = now()
+           FROM (SELECT 'live' AS kind, s.id, {TIER_TO_WATCH} AS tier
+                   FROM mm_streams s WHERE s.id = $3
+                 UNION ALL
+                 SELECT 'vod', r.id, r.min_tier_level
+                   FROM mm_recordings r WHERE r.id = $3 OR r.stream_id = $3) n
+          WHERE c.origin_server = $2 AND c.kind = n.kind AND c.resource_id = n.id
+            AND c.min_tier_level IS DISTINCT FROM n.tier"
+    ))
+    .bind(gates_count)
+    .bind(origin)
+    .bind(id)
+    .execute(pool)
+    .await
+    .map(|done| done.rows_affected())
+    .map_err(db_err)
 }
 
 /// The catalogue entry for a finished local recording (kind=vod), or

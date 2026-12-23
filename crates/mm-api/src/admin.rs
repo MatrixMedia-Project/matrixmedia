@@ -954,7 +954,7 @@ async fn admin_remove_content_gate(
 
     // A recording opens with its host's gate, as in `delete_gate`. A row written by anyone else
     // never set the recording's tier, so removing it leaves that tier alone.
-    let removed: i64 = sqlx::query_scalar(
+    let content_id: Option<String> = sqlx::query_scalar(
         "WITH gate AS (
              DELETE FROM mm_content_gates WHERE id = $1::uuid
              RETURNING content_type, content_id, creator_user_id
@@ -964,16 +964,17 @@ async fn admin_remove_content_gate(
               WHERE gate.content_type = 'recording' AND r.id = gate.content_id
                 AND r.host_user_id = gate.creator_user_id
          )
-         SELECT COUNT(*) FROM gate",
+         SELECT content_id FROM gate",
     )
     .bind(&id)
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
 
-    if removed == 0 {
+    let Some(content_id) = content_id else {
         return Err(MMError::api(ErrorCode::NotFound, "content gate not found").into());
-    }
+    };
+    crate::catalogue::on_gate_changed(&state, &content_id).await;
     Ok(Json(json!({ "ok": true, "id": id })))
 }
 

@@ -149,9 +149,16 @@ pub async fn on_stream_started(
         Some(cid) => category_slug(state, cid).await,
         None => None,
     };
-    if let Some(entry) =
+    if let Some(mut entry) =
         mm_db::catalog_db::live_entry_for_stream(&origin, stream, matrix_room_id, category_slug)
     {
+        entry.min_tier_level = match crate::client::tier_to_watch(state, &stream.id).await {
+            Ok(tier) => tier,
+            Err(e) => {
+                tracing::warn!(stream_id = %stream.id, error = %e, "catalogue: tier lookup failed, no live row");
+                return;
+            }
+        };
         if let Err(e) = mm_db::catalog_db::upsert_entry(pool, &entry).await {
             tracing::warn!(stream_id = %stream.id, error = %e, "catalogue live upsert failed");
         }
@@ -164,7 +171,7 @@ pub async fn on_stream_started(
 /// The live row `stream_id` should have now, read from the stream as stored (not a
 /// caller's copy, which an edit or end that landed since may have outdated): `None`
 /// when the stream is gone, ended, unlisted, E2EE, outside a listed channel, or its
-/// host is suspended. A failed stream lookup counts as `None` (fail closed).
+/// host is suspended. A failed stream or tier lookup counts as `None` (fail closed).
 async fn current_live_entry(
     state: &SharedState,
     pool: &sqlx::PgPool,
@@ -193,7 +200,16 @@ async fn current_live_entry(
         Some(cid) => category_slug(state, cid).await,
         None => None,
     };
-    mm_db::catalog_db::live_entry_for_stream(origin, &stream, matrix_room_id, category_slug)
+    let mut entry =
+        mm_db::catalog_db::live_entry_for_stream(origin, &stream, matrix_room_id, category_slug)?;
+    entry.min_tier_level = match crate::client::tier_to_watch(state, stream_id).await {
+        Ok(tier) => tier,
+        Err(e) => {
+            tracing::warn!(stream_id, error = %e, "catalogue: tier lookup failed, live row removed");
+            return None;
+        }
+    };
+    Some(entry)
 }
 
 /// Drop trending's cached list (5 minutes), so its next read sees the catalogue as
@@ -1114,6 +1130,19 @@ pub struct BackfillRequest {
 
 fn yes() -> bool {
     true
+}
+
+/// The gate on the stream or recording `content_id` was saved or removed: search shows the tier
+/// it needs now. Best-effort: a failure is logged and swallowed.
+pub async fn on_gate_changed(state: &SharedState, content_id: &str) {
+    let pool = crate::guards::catalogue_pool(state);
+    let origin = state.config().matrix.server_name.clone();
+    let gates_count = crate::client::gates_count(state);
+    if let Err(e) =
+        mm_db::catalog_db::sync_tiers(pool, &origin, content_id, gates_count).await
+    {
+        tracing::warn!(content_id, error = %e, "catalogue: tier update after a gate change failed");
+    }
 }
 
 /// Recordings were deleted (the host's own delete, an admin delete, retention

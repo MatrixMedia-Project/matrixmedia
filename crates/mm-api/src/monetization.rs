@@ -4796,6 +4796,7 @@ pub async fn create_gate(
             req.preview_seconds.unwrap_or(120),
         )
         .await?;
+    crate::catalogue::on_gate_changed(&state, &req.content_id).await;
 
     Ok(Json(GateResponse {
         id: gate.id,
@@ -4837,6 +4838,7 @@ pub async fn delete_gate(
     let db = db(&state);
     require_content_host(db, &auth.user_id, &content_type, &content_id).await?;
     db.delete_content_gate(&content_type, &content_id).await?;
+    crate::catalogue::on_gate_changed(&state, &content_id).await;
     Ok(Json(serde_json::json!({"ok": true})))
 }
 

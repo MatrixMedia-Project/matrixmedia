@@ -1682,8 +1682,12 @@ pub(crate) async fn tier_to_watch(
     state: &SharedState,
     stream_id: &str,
 ) -> Result<Option<i32>, MMError> {
-    let gates_count = state.entitlement_service.is_some() && state.config().monetization.enabled;
-    mm_db::monetization_db::tier_to_watch(&state.signup_pool, stream_id, gates_count).await
+    mm_db::monetization_db::tier_to_watch(&state.signup_pool, stream_id, gates_count(state)).await
+}
+
+/// Does [`authorize_viewer`] ask anybody for the gate on a stream?
+pub(crate) fn gates_count(state: &SharedState) -> bool {
+    state.entitlement_service.is_some() && state.config().monetization.enabled
 }
 
 /// The stream `id` and its grant, if an anonymous caller holding share

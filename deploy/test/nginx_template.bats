@@ -36,3 +36,10 @@ TEMPLATE="$DEPLOY_ROOT/templates/nginx.tmpl.conf"
   grep -qx 'return 404;' <<<"$web"
   [ "$web" = "$(_rec "$DEPLOY_ROOT/../infra/docker/allinone/nginx.conf")" ]
 }
+
+@test "both nginx files ask mm-core in the same way, and keep only a yes, for a minute" {
+  _check() { sed -n '/^ *location = \/_mm_recording_check {/,/^ *}/p' "$1" | sed -E 's/^ *//' | grep '^proxy_'; }
+  web="$(_check "$TEMPLATE")"
+  [ "$(grep '^proxy_cache_valid' <<<"$web")" = "proxy_cache_valid 204 60s;" ]
+  [ "$web" = "$(_check "$DEPLOY_ROOT/../infra/docker/allinone/nginx.conf")" ]
+}

@@ -32,6 +32,13 @@ func waitDeleted(t *testing.T, dir, id string) {
 	}
 }
 
+// holdsOn is how many are writing the files of a recording.
+func holdsOn(id string) int {
+	recordingsInUse.mu.Lock()
+	defer recordingsInUse.mu.Unlock()
+	return recordingsInUse.holds[id]
+}
+
 // recordOnStream1 starts recording id on a new source stream-1.
 func recordOnStream1(t *testing.T, id string) *WebRTCSource {
 	t.Helper()

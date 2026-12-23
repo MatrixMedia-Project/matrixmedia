@@ -692,10 +692,14 @@ func (r *WebMRecorder) resumeLocked() {
 
 // Finalise closes the recording (see closeFile) and then makes its picture and its MP4 in
 // the background. Idempotent.
-func (r *WebMRecorder) Finalise() {
+func (r *WebMRecorder) Finalise() { r.finaliseOn(nil) }
+
+// finaliseOn is Finalise, but only as long as src is what the recording records (nil: whatever
+// it is). One that has moved to another source goes on.
+func (r *WebMRecorder) finaliseOn(src *WebRTCSource) {
 	// From before the state changes until the picture and the MP4 are written.
 	release, _ := recordingsInUse.hold(r.id)
-	if !r.closeFile() {
+	if !r.closeFile(src) {
 		release()
 		return
 	}
@@ -711,13 +715,18 @@ func (r *WebMRecorder) Finalise() {
 // source. If the recorder is closed or failed already, it only waits for that to be
 // complete, and returns false. In async mode the bounded queue is flushed first,
 // with a drain timeout so a wedged disk can't hang the HTTP handler.
+// With src it does nothing, and returns false, when the recording has moved to another source.
 //
 // NOTE: unsubscription deliberately happens *outside* r.mu. The
 // fan-out path locks source.RLock → r.mu (onPacket), while unsubFn
 // locks the source mutex — running it under r.mu was a latent ABBA
 // deadlock in the pre-Phase-1 code.
-func (r *WebMRecorder) closeFile() bool {
+func (r *WebMRecorder) closeFile(src *WebRTCSource) bool {
 	r.mu.Lock()
+	if src != nil && r.source != src {
+		r.mu.Unlock()
+		return false
+	}
 	if r.closed {
 		r.mu.Unlock()
 		r.waitClosed()
@@ -839,6 +848,13 @@ func (r *WebMRecorder) Path() string { return r.path }
 
 // ID is the recording id passed at record-start (file name stem).
 func (r *WebMRecorder) ID() string { return r.id }
+
+// Source is what it records. A re-publish changes it (see moveTo).
+func (r *WebMRecorder) Source() *WebRTCSource {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.source
+}
 
 // onPacket is the PacketHandler the source's fan-out calls.
 // Packets are taken only while state == RecordingActive.

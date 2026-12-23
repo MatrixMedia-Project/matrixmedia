@@ -4,11 +4,16 @@ import (
 	"log"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	lksdk "github.com/livekit/server-sdk-go/v2"
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 )
+
+// liveKitJoinTimeout bounds joining a LiveKit room. The SDK default is 5 s; mm-core asks for a
+// source only once per stream, so a slow join must not be given up that early.
+const liveKitJoinTimeout = 15 * time.Second
 
 // LiveKitSource subscribes to a LiveKit room and forwards original RTP packets.
 type LiveKitSource struct {
@@ -57,7 +62,7 @@ func NewLiveKitSource(id, lkURL, apiKey, apiSecret, roomName, identity string) (
 		APISecret:           apiSecret,
 		RoomName:            roomName,
 		ParticipantIdentity: identity,
-	}, roomCB, lksdk.WithAutoSubscribe(true))
+	}, roomCB, lksdk.WithAutoSubscribe(true), lksdk.WithConnectTimeout(liveKitJoinTimeout))
 	if err != nil {
 		return nil, err
 	}

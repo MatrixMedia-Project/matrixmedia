@@ -448,6 +448,26 @@ async fn nothing_is_recorded_for_a_stream_that_has_ended() {
     }
 }
 
+/// The end of the stream is being written while the press writes its row. The row waits to see
+/// how that comes out: the end has looked for open recordings and will not see this one.
+#[tokio::test]
+async fn a_row_is_not_written_past_the_end_of_the_stream() {
+    let _alone = ALONE.lock().await;
+    for today in BOTH {
+        let rig = rig_or_skip!(today);
+        let mut end = rig.connection().await;
+        let ends = format!("BEGIN; UPDATE mm_streams SET status = 'ended' WHERE id = '{}'", rig.stream.id);
+        sqlx::raw_sql(&ends).execute(&mut end).await.unwrap();
+        let ((status, body), ()) = tokio::join!(rig.press(), async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            sqlx::raw_sql("COMMIT").execute(&mut end).await.unwrap();
+        });
+        assert_eq!(status, StatusCode::BAD_REQUEST, "today = {today}: {body}");
+        assert!(rig.rows().await.is_empty());
+        assert_eq!(rig.recorder(), None);
+    }
+}
+
 /// The host ends the stream while the press is on its way: whichever is first, no recording
 /// stays open and no recorder goes on.
 #[tokio::test]

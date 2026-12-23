@@ -1023,7 +1023,15 @@ func handleSourceCaptions(w http.ResponseWriter, r *http.Request) {
 // Idempotent.
 func handlePauseRecording(w http.ResponseWriter, r *http.Request) {
 	sourceID := r.PathValue("id")
-	rec := mediaSwitch.GetRecorder(sourceID)
+	ms := switchRef()
+	// Not while a recording is closed and the next one starts: the captions below are found
+	// by the source, and would be those of the next one.
+	unlock, ok := ms.recordLocks.lock(r.Context(), sourceID)
+	if !ok {
+		return // the caller has left
+	}
+	defer unlock()
+	rec := ms.GetRecorder(sourceID)
 	if rec == nil {
 		http.Error(w, "no active recording", 404)
 		return
@@ -1031,7 +1039,7 @@ func handlePauseRecording(w http.ResponseWriter, r *http.Request) {
 	rec.Pause()
 	// The tap keeps running for the live overlay; only the recording
 	// window closes so paused speech stays out of the VTT.
-	mediaSwitch.PauseCaptionRecording(sourceID)
+	ms.PauseCaptionRecording(sourceID)
 	jsonReply(w, map[string]string{
 		"id":    sourceID,
 		"state": string(rec.State()),

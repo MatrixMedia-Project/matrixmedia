@@ -15,8 +15,8 @@ type MediaSwitch struct {
 	// on what a replace has just moved. Taken before mu, never under it.
 	replaceMu sync.Mutex
 
-	// recordLocks makes record start and finalise one at a time per source: each looks at
-	// the recorder and then acts on it. Taken before replaceMu and mu, never under them.
+	// recordLocks makes record start, pause and finalise one at a time per source: each looks
+	// at the recorder and then acts on it. Taken before replaceMu and mu, never under them.
 	recordLocks sourceLocks
 
 	mu        sync.RWMutex

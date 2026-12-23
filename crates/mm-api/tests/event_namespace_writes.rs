@@ -216,6 +216,7 @@ impl Harness {
             trending: None,
             public_url: "https://mm.example.org",
             switch_call_timeout: Duration::from_secs(1),
+            state: None,
         };
         let mut row = self.row(stream).await.0;
         row.e2ee_enabled = true;

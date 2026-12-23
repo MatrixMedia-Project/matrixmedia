@@ -92,6 +92,9 @@ pub struct EndContext<'a> {
     pub public_url: &'a str,
     /// Time limit of each mm-switch call in the end path ([`END_SWITCH_CALL_TIMEOUT`]).
     pub switch_call_timeout: Duration,
+    /// For what goes on after the end: telling the followers about the recordings.
+    /// `None` only where a test builds the context by hand.
+    pub state: Option<&'a SharedState>,
 }
 
 /// Time limit of each mm-switch call in the end path. mm-switch bounds its own recorder
@@ -114,6 +117,7 @@ impl<'a> EndContext<'a> {
             trending: state.trending_engine.as_deref(),
             public_url: cfg.server.public_url.as_deref().unwrap_or(""),
             switch_call_timeout: END_SWITCH_CALL_TIMEOUT,
+            state: Some(state),
         }
     }
 }
@@ -179,7 +183,8 @@ pub struct EndOutcome {
 /// the sweep retries next tick — the row is still active — and every media step is
 /// idempotent), and it is returned only after steps 5-6, so the media is cut regardless.
 /// Only the call that actually ends the stream goes on to the metrics, the terminal
-/// marker, `feed.broadcast.ended`, and `feed.recording.available` per ready recording: a
+/// marker, `feed.broadcast.ended`, and `feed.recording.available` per ready recording (in the
+/// channel; the followers' rooms get theirs in the background, after everything else): a
 /// second end (the host tapping Stop after the sweep ended the broadcast, or the sweep
 /// acting on a row the host ended meanwhile) repeats the media cleanup only, steps 5-6
 /// included.
@@ -325,10 +330,11 @@ pub async fn end_and_finalise_stream_with_reason(
         );
     }
 
+    let mut announced = Vec::new();
     if release == RecordingRelease::Publish
         && let Some(pool) = ctx.pg_pool
     {
-        announce_ready_recordings(ctx, pool, stream, &room.matrix_room_id, duration_ms).await;
+        announced = announce_ready_recordings(ctx, pool, stream, &room.matrix_room_id, duration_ms).await;
     }
 
     // Public catalogue (V070, C1): the live entry dies with the stream, and trending's
@@ -345,6 +351,11 @@ pub async fn end_and_finalise_stream_with_reason(
         tracing::warn!(stream_id = %stream.id, error = %e, "catalogue live tombstone failed");
     }
     crate::catalogue::invalidate_trending(ctx.trending).await;
+
+    // New-video follow fan-out (V065): the same content into the followers' own rooms.
+    if let Some(state) = ctx.state {
+        crate::follow_rooms::spawn_notify_new_videos(state, &stream.host_user_id, announced);
+    }
 
     Ok(EndOutcome { ended_now: true, marker_written: terminal.is_some(), withheld_recordings })
 }
@@ -544,7 +555,7 @@ pub(crate) async fn track_switch_mp4s(pool: &sqlx::PgPool, switch: &Arc<SwitchCl
 }
 
 /// Emit `feed.recording.available` for each of the stream's visible `ready` recordings
-/// (never one a moderator hid). Local
+/// (never one a moderator hid) into the channel, and return them for the followers. Local
 /// recordings get a thumbnail hint derived from `public_url` (Matrix-MXC thumbnails aren't
 /// generated for them). Best-effort: failures are logged.
 async fn announce_ready_recordings(
@@ -553,7 +564,7 @@ async fn announce_ready_recordings(
     stream: &Stream,
     matrix_room_id: &str,
     stream_duration_ms: i64,
-) {
+) -> Vec<events::FeedRecordingAvailableContent> {
     let rows = match sqlx::query_as::<_, (String, Option<String>, Option<i64>, String, String, Option<i32>)>(
         "SELECT id, title, duration_ms, storage_key, storage_backend, min_tier_level \
          FROM mm_recordings \
@@ -567,7 +578,7 @@ async fn announce_ready_recordings(
         Err(e) => {
             tracing::warn!(stream_id = %stream.id, error = %e,
                 "Failed to query finalized recordings for feed.recording.available emission");
-            return;
+            return Vec::new();
         }
     };
     // Ready caption tracks for this stream's recordings (V057): the feed
@@ -594,6 +605,7 @@ async fn announce_ready_recordings(
             }
         };
     let public_url = ctx.public_url.trim_end_matches('/');
+    let mut announced = Vec::with_capacity(rows.len());
     for (rec_id, title, rec_duration_ms, storage_key, storage_backend, min_tier_level) in rows {
         let thumbnail_url_hint = if storage_backend == "local" && !public_url.is_empty() {
             storage_key.rsplit('/').next().map(|filename| {
@@ -634,9 +646,6 @@ async fn announce_ready_recordings(
             tracing::warn!(stream_id = %stream.id, recording_id = %rec_id, error = %e,
                 "Failed to emit feed recording.available event");
         }
-        // New-video follow fan-out (V065): same content into qualifying
-        // followers' personal rooms. Best-effort like the emit above.
-        crate::follow_rooms::notify_new_video(&ctx.marker, stream, &content).await;
         // Public catalogue (V070, C1): VOD entry for this recording, only when the
         // stream's room is a listed channel (its `kind=room` row exists; a failed
         // lookup writes nothing) and the stream, as stored now, is discoverable and
@@ -683,7 +692,9 @@ async fn announce_ready_recordings(
                     "catalogue vod upsert failed");
             }
         }
+        announced.push(content);
     }
+    announced
 }
 
 /// Is `matrix_room_id` a listed channel of `origin` (so its recordings may be

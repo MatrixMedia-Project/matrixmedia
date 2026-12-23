@@ -16,12 +16,16 @@
 //!
 //! Every homeserver touch here is best-effort: a failed room create or
 //! post is logged and never fails a follow, a stream start, or a
-//! recording finalisation. Fan-out runs on spawned tasks.
+//! recording finalisation. Fan-out runs on spawned tasks. They end with the server: followers
+//! who were not told by then are not told later.
+
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use mm_core::error::{ErrorCode, MMError};
 use mm_db::Database;
 use mm_matrix::client::HomeserverClient;
 use mm_matrix::events;
+use tokio::sync::Semaphore;
 
 use crate::state::SharedState;
 use crate::stream_lifecycle::MarkerContext;
@@ -251,12 +255,12 @@ async fn fan_out(
     }
 }
 
-/// Fan a go-live update out to the creator's followers. Audience is the
-/// stream's own gate (`min_tier_level`), defaulting to everyone.
-pub async fn notify_go_live(
+/// Fan a go-live update out to those of the creator's followers who may watch the stream.
+async fn notify_go_live(
     ctx: &MarkerContext<'_>,
     stream: &mm_db::models::Stream,
     title: Option<&str>,
+    min_tier: i32,
 ) {
     let content = events::build_feed_broadcast_started(
         &stream.id,
@@ -264,28 +268,11 @@ pub async fn notify_go_live(
         title,
         stream.started_at.timestamp_millis(),
     );
-    let min_tier = stream.min_tier_level.unwrap_or(0);
     fan_out(
         ctx,
         &stream.host_user_id,
         min_tier,
         &FollowUpdate::GoLive(&content),
-    )
-    .await;
-}
-
-/// Fan a new-video (recording available) update out to followers.
-pub async fn notify_new_video(
-    ctx: &MarkerContext<'_>,
-    stream: &mm_db::models::Stream,
-    content: &events::FeedRecordingAvailableContent,
-) {
-    let min_tier = stream.min_tier_level.unwrap_or(0);
-    fan_out(
-        ctx,
-        &stream.host_user_id,
-        min_tier,
-        &FollowUpdate::NewVideo(content),
     )
     .await;
 }
@@ -299,9 +286,60 @@ pub fn spawn_notify_go_live(
     let state = state.clone();
     let stream = stream.clone();
     tokio::spawn(async move {
+        let min_tier = match crate::client::tier_to_watch(&state, &stream.id).await {
+            Ok(tier) => tier.unwrap_or(0),
+            // Not "free": the title of a paid stream is for those who pay for it.
+            Err(e) => {
+                tracing::warn!(stream_id = %stream.id, error = %e, "follow fan-out: no go-live update, its tier is unknown");
+                return;
+            }
+        };
         let cfg = state.config();
         let ctx = MarkerContext::from_state(&state, &cfg);
-        notify_go_live(&ctx, &stream, title.as_deref()).await;
+        notify_go_live(&ctx, &stream, title.as_deref(), min_tier).await;
+    });
+}
+
+/// How many creators' new recordings are announced to followers at the same time.
+const NEW_VIDEO_LANES: usize = 4;
+static NEW_VIDEOS: [Semaphore; NEW_VIDEO_LANES] = [const { Semaphore::const_new(1) }; NEW_VIDEO_LANES];
+
+/// The lane of a creator is always the same one, so their announcements come one after another.
+fn lane(creator_user_id: &str) -> &'static Semaphore {
+    let mut hasher = DefaultHasher::new();
+    creator_user_id.hash(&mut hasher);
+    &NEW_VIDEOS[(hasher.finish() % NEW_VIDEO_LANES as u64) as usize]
+}
+
+/// Tell the followers of `creator_user_id` about recordings that are ready, without making the
+/// end of the stream wait for it.
+pub(crate) fn spawn_notify_new_videos(
+    state: &SharedState,
+    creator_user_id: &str,
+    videos: Vec<events::FeedRecordingAvailableContent>,
+) {
+    if videos.is_empty() {
+        return;
+    }
+    let state = state.clone();
+    let creator = creator_user_id.to_string();
+    tokio::spawn(async move {
+        let _turn = lane(&creator).acquire().await;
+        let cfg = state.config();
+        let ctx = MarkerContext::from_state(&state, &cfg);
+        for content in &videos {
+            // Read now: it may have been hidden, deleted or put behind a tier while it waited.
+            // Its own tier is the whole answer, it includes the stream's from the start.
+            let min_tier = match state.db.get_recording(&content.recording_id).await {
+                Ok(Some(r)) if r.status == "ready" => r.min_tier_level.unwrap_or(0),
+                Ok(_) => continue,
+                Err(e) => {
+                    tracing::warn!(recording_id = %content.recording_id, error = %e, "follow fan-out: recording lookup failed, skipping");
+                    continue;
+                }
+            };
+            fan_out(&ctx, &creator, min_tier, &FollowUpdate::NewVideo(content)).await;
+        }
     });
 }
 

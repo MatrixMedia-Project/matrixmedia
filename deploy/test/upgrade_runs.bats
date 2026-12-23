@@ -29,7 +29,7 @@ setup() {
   cp -R "$MM_ROOT/config" "$RUN/before"; cp "$MM_ROOT/docker-compose.yml" "$RUN/before/"
 }
 teardown() {
-  rm -f "$RUN/hold"
+  rm -f "$RUN/hold" "$RUN/hold-check"
   if [ -s "$RUN/left-running" ]; then kill "$(cat "$RUN/left-running")" 2>/dev/null || true; fi
   if [ -n "${UPGRADE:-}" ]; then kill -9 -- "-$UPGRADE" 2>/dev/null || true; fi
   teardown_tmp
@@ -46,7 +46,7 @@ _lib() { bash -c 'for l in common preflight secrets render up smoke backup lifec
 
 # docker: a few running containers with a start time and a config file each, and a Postgres that
 # works with the pg_hba.conf it was last started with. While $RUN/hold exists, `docker restart`
-# does not return. curl: every probe of the self-test gets the answer it wants.
+# does not return, and `docker compose config` not while $RUN/hold-check does. curl: every probe of the self-test gets the answer it wants.
 _fake_programs() {
   cat > "$MM_ROOT/bin/docker" <<'STUB'
 #!/bin/bash
@@ -69,7 +69,10 @@ case "$1" in
       *"exec -i"*) cat > /dev/null ;;
       *mm_db_admin_password*) ! grep -qs LOCKOUT "$RUN/hba-in-use" ;;
     esac ;;
-  compose) case "$*" in *" exec -T "*) cat > /dev/null ;; esac ;;
+  compose) case "$*" in
+      *" exec -T "*) cat > /dev/null ;;
+      *" config -q"*) : > "$RUN/checking"; while [ -e "$RUN/hold-check" ]; do sleep 0.1; done ;;
+    esac ;;
 esac
 STUB
   cat > "$MM_ROOT/bin/curl" <<'STUB'
@@ -83,12 +86,12 @@ STUB
   PATH="$MM_ROOT/bin:$PATH"; export PATH
 }
 
-# _start_upgrade [OUT] -- `mmctl upgrade` in the background, in a process group of its own as in
+# _start_upgrade [OUT [OPTION]] -- `mmctl upgrade` in the background, in a process group of its own as in
 # a terminal, so that a signal reaches the program it waits for too. UPGRADE is the group.
 _start_upgrade() {
   local out="${1:-$RUN/upgrade.out}"
   perl -MPOSIX -e 'POSIX::setsid(); $SIG{INT} = "DEFAULT"; exec @ARGV' \
-    bash "$DEPLOY_ROOT/mmctl" upgrade > "$out" 2>&1 3>&- &
+    bash "$DEPLOY_ROOT/mmctl" upgrade ${2:+"$2"} > "$out" 2>&1 3>&- &
   UPGRADE=$!
 }
 # _until FILE -- wait until FILE exists; a minute at most, for a busy computer.
@@ -163,6 +166,24 @@ STUB
   [ "$(cat "$RUN/copy-has")" = none ]        # or an mmctl it starts later would go beside any other run
   run bash "$DEPLOY_ROOT/mmctl" backup
   [ "$status" -eq 0 ] || { echo "$output"; false; }
+}
+
+@test "a run removes what a killed dry run left, and not the folder of one that is at work" {
+  _new_release_files; : > "$RUN/hold-check"
+  _start_upgrade "" --dry-run; _until "$RUN/checking"
+  local at_work="$UPGRADE" its killed rc=0
+  its="$(echo "$MM_ROOT"/.dry-run.*)"; [ -s "$its/env/.env.secrets" ]
+  rm "$RUN/checking"; _start_upgrade "$RUN/second.out" --dry-run; _until "$RUN/checking"
+  kill -9 -- "-$UPGRADE"; wait "$UPGRADE" || true; UPGRADE="$at_work"
+  killed="$(ls -d "$MM_ROOT"/.dry-run.* | grep -vxF "$its")"; [ -s "$killed/env/.env.secrets" ]
+  run bash "$DEPLOY_ROOT/mmctl" backup
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [ ! -e "$killed" ]
+  [ -s "$its/env/.env.secrets" ]
+  rm "$RUN/hold-check"; wait "$at_work" || rc=$?
+  [ "$rc" -eq 0 ] || { cat "$RUN/upgrade.out"; false; }
+  grep -q 'dry run: nothing was changed' "$RUN/upgrade.out"
+  [ -z "$(find "$MM_ROOT" -maxdepth 1 -name '.dry-run*')" ]
 }
 
 # ── a run that is stopped half-way ───────────────────────────────────────────

@@ -25,7 +25,7 @@ services:
 
   # ── Traefik (own instance) ────────────────────────────────────────────────
   traefik:
-    image: ${TRAEFIK_IMAGE:-traefik:v3.5}
+    image: ${TRAEFIK_IMAGE:-traefik:v3.7}
     restart: unless-stopped
     logging: *default-logging
     ports:
@@ -54,6 +54,11 @@ services:
       - --certificatesresolvers.production.acme.storage=/acme/acme.json
       - --log.level=INFO
       - --accesslog=true
+      # The link to a recording has its permission in the query string, so the log gets the path
+      # without it. Request headers stay out as well: a Referer can be such a link. The first
+      # option came with Traefik 3.7.3 (and 3.6.19). An older one does not start with it.
+      - --accesslog.fields.queryparameters.defaultmode=drop
+      - --accesslog.fields.headers.defaultmode=drop
     volumes:
       - ${MM_ROOT:-/opt/mm}/config/traefik-dynamic.yaml:/etc/traefik/dynamic.yaml:ro
       - acme-data:/acme

@@ -11,6 +11,9 @@ import 'dart:js_interop';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:matrixmedia_flutter/src/mm_api_client.dart';
+import 'package:matrixmedia_flutter/src/mm_stream.dart';
+import 'package:matrixmedia_flutter/src/mm_types.dart';
 import 'package:matrixmedia_flutter/src/webrtc_platform.dart';
 
 @JS('eval')
@@ -215,5 +218,103 @@ void main() {
     );
     expect(webrtc.connected, isFalse);
     expect(_open, 0);
+  });
+
+  group('watching: left while it connects, and joined again on the same '
+      'stream:', () {
+    late MMStream stream;
+    late List<Map<String, dynamic>> servers;
+    setUp(() {
+      stream = MMStream(
+        api: MMApiClient(
+          baseUrl: 'https://mm.example',
+          httpClient: MockClient((_) async => http.Response('{}', 200)),
+        ),
+        info: MMStreamInfo(
+          streamId: 's1',
+          roomId: '7',
+          hostUserId: '@h:example',
+          mediaType: MMMediaType.video,
+          status: MMStreamStatus.active,
+          participantCount: 1,
+          startedAt: DateTime.utc(2026, 6, 7),
+        ),
+        isHost: false,
+        webrtc: webrtc,
+      );
+      servers = [];
+      webrtc.iceServers = () async => servers;
+    });
+    tearDown(() => stream.dispose());
+
+    Future<void> join(Future<http.Response> Function(http.Request) answer) =>
+        withSwitch(answer, () => stream.connectViaSwitch(url, 'stream-s1'));
+
+    /// Leaves, joins again while [goOn] has not let the first attempt go on
+    /// yet, and looks at the new connection once that attempt has ended.
+    Future<void> leaveAndJoin(Future<void> first, void Function() goOn) async {
+      final ended = expectLater(
+        first,
+        throwsA(predicate((e) => '$e'.contains('left'))),
+      );
+      final before = asked;
+      await stream.leave();
+      expect(_open, 0);
+      servers = [];
+      await join(_accept);
+      expect(stream.connected, isTrue);
+      expect(asked, before + 1);
+      final picture = webrtc.switchMediaStream;
+      expect(picture, isNotNull);
+      goOn();
+      await ended;
+      await Future<void>.delayed(const Duration(seconds: 1));
+      expect(stream.connected, isTrue);
+      expect(webrtc.connected, isTrue);
+      expect(webrtc.switchMediaStream, same(picture));
+      expect(asked, before + 1);
+      expect(_open, 1);
+      await stream.leave();
+      expect(_open, 0);
+    }
+
+    test('waiting for the TURN credentials', () async {
+      final credentials = Completer<List<Map<String, dynamic>>>();
+      webrtc.iceServers = () => credentials.future;
+      final first = join(_accept);
+      webrtc.iceServers = () async => [];
+      await leaveAndJoin(first, () => credentials.complete([]));
+      expect(_made, 1);
+    });
+
+    test('gathering its addresses', () async {
+      // Nobody answers there, so that it takes the full 8 seconds.
+      servers = [
+        {'urls': 'stun:192.0.2.1:3478'},
+      ];
+      final first = join(_accept);
+      await until(
+        () =>
+            _count(
+              "mmTest.connections.filter((c) => c.iceGatheringState === 'gathering').length",
+            ) ==
+            1,
+      );
+      await leaveAndJoin(first, () {});
+      expect(_made, 2);
+    });
+
+    test('waiting for the answer', () async {
+      final answer = Completer<http.Response>();
+      late http.Request request;
+      final first = join((r) {
+        request = r;
+        return answer.future;
+      });
+      await until(() => asked == 1);
+      final accepted = await _accept(request);
+      await leaveAndJoin(first, () => answer.complete(accepted));
+      expect(_made, 2);
+    });
   });
 }

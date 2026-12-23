@@ -14,6 +14,7 @@ use mm_api::catalogue;
 use mm_db::Database;
 use mm_db::models::{Recording, Stream};
 use serde_json::json;
+use sqlx::{Connection, PgConnection};
 
 /// A host streaming in a listed channel.
 struct Rig {
@@ -195,4 +196,107 @@ async fn a_gate_that_comes_during_the_end_is_shown_in_search() {
     let ((status, body), ()) = tokio::join!(end, gate);
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(rig.shown("vod", &id).await, Some(Some(2)));
+}
+
+/// A connection of the test itself: the pool has none to spare while a writer waits.
+async fn own_connection() -> PgConnection {
+    let url = std::env::var("MM_DATABASE_URL").expect("the tests run with a database");
+    PgConnection::connect(&url).await.expect("connect")
+}
+
+/// Wait until somebody waits for what `tx` has locked.
+async fn somebody_waits_for(tx: &mut PgConnection) {
+    for _ in 0..250 {
+        let waits: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks
+                             WHERE NOT granted AND pg_backend_pid() = ANY (pg_blocking_pids(pid)))",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        if waits {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("nobody waits");
+}
+
+/// The host saves a gate after the tier was read for the entry in search, and before the entry
+/// is there.
+#[tokio::test]
+async fn a_gate_that_comes_while_the_entry_of_a_stream_is_written_is_shown() {
+    for edit in [false, true] {
+        let rig = rig_or_skip!(None);
+        let id = rig.stream.id.clone();
+        // An entry that never comes to be: the real one waits for it, and nobody else sees it.
+        let mut own = own_connection().await;
+        let mut tx = own.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO mm_public_catalogue (origin_server, kind, resource_id, status, provenance)
+             VALUES ($1, 'live', $2, 'live', 'local')",
+        )
+        .bind(&rig.s.state.config().matrix.server_name)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let write = async {
+            if edit {
+                let title = json!({ "title": "another title" });
+                let path = format!("/streams/{id}");
+                let host = rig.stream.host_user_id.as_str();
+                let (status, body) = rig.s.call("PATCH", &path, Some(host), Some(title)).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            } else {
+                rig.starts().await;
+            }
+        };
+        let gate = async {
+            somebody_waits_for(&mut tx).await;
+            rig.gate("stream", &id, 3).await;
+            tx.rollback().await.unwrap();
+        };
+        tokio::join!(write, gate);
+        assert_eq!(rig.shown("live", &id).await, Some(Some(3)), "edit {edit}");
+    }
+}
+
+/// A reconcile reads the tiers of all recordings and then writes one entry after the other.
+#[tokio::test]
+async fn a_gate_that_comes_during_a_reconcile_is_shown() {
+    let rig = rig_or_skip!(None);
+    let first = rig.recording(None).await.id;
+    let second = format!("{}_rec2", rig.stream.id);
+    sqlx::query(
+        "INSERT INTO mm_recordings (id, stream_id, room_id, host_user_id, status, media_type, storage_key)
+         SELECT $1, stream_id, room_id, host_user_id, 'ready', 'video', 'x' FROM mm_recordings WHERE id = $2",
+    )
+    .bind(&second)
+    .bind(&first)
+    .execute(&rig.s.pool)
+    .await
+    .unwrap();
+    let scope = || catalogue::ReconcileScope::User(rig.stream.host_user_id.clone());
+    catalogue::reconcile(&rig.s.state, scope(), false).await.expect("reconcile");
+    // Whichever of the two is written first: the other one is gated while it waits.
+    for (held, gated) in [(&first, &second), (&second, &first)] {
+        assert_eq!(rig.shown("vod", gated).await, Some(None));
+        let mut own = own_connection().await;
+        let mut tx = own.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM mm_public_catalogue WHERE resource_id = $1 FOR UPDATE")
+            .bind(held)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let gate = async {
+            somebody_waits_for(&mut tx).await;
+            rig.gate("recording", gated, 2).await;
+            tx.rollback().await.unwrap();
+        };
+        let (report, ()) =
+            tokio::join!(catalogue::reconcile(&rig.s.state, scope(), false), gate);
+        report.expect("reconcile");
+        assert_eq!(rig.shown("vod", gated).await, Some(Some(2)));
+    }
 }

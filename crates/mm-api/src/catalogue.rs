@@ -162,6 +162,8 @@ pub async fn on_stream_started(
         if let Err(e) = mm_db::catalog_db::upsert_entry(pool, &entry).await {
             tracing::warn!(stream_id = %stream.id, error = %e, "catalogue live upsert failed");
         }
+        // A gate saved after the tier was read found no row to change.
+        on_gate_changed(state, &stream.id).await;
         // Same condition as the live row: unlisted and E2EE streams
         // never create a creator row. The room and host gates ran above.
         upsert_creator(state, &stream.host_user_id).await;
@@ -261,6 +263,8 @@ pub async fn on_stream_changed(
             if let Err(e) = mm_db::catalog_db::upsert_entry_if_changed(pool, &entry).await {
                 tracing::warn!(stream_id = %stream.id, error = %e, "catalogue: live row update failed");
             }
+            // A gate may have been saved after the tier was read.
+            on_gate_changed(state, &stream.id).await;
             let still_listed = match state
                 .db
                 .get_stream(&mm_core::types::StreamId(stream.id.clone()))
@@ -972,6 +976,14 @@ async fn reconcile_recordings(
         counts.eligible += 1;
         if !dry_run {
             let res = catalog_db::upsert_entry_if_changed(pool, &entry).await;
+            // Its tier was read before the first of these writes: a gate may have been saved since.
+            // (`false`: the gate of a recording is in its row.)
+            if let Ok(true) = res
+                && let Err(e) =
+                    catalog_db::sync_tiers(pool, origin, &rec.recording_id, false).await
+            {
+                tracing::warn!(id = %rec.recording_id, error = %e, "catalogue: vod tier update failed");
+            }
             count_upsert(&mut counts, res, "vod", &rec.recording_id);
         }
     }

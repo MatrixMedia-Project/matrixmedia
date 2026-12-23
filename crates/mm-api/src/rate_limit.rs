@@ -29,6 +29,7 @@ pub const STREAM_EDITS_PER_MINUTE: u32 = 10;
 
 /// Ads one person may ask for per minute, over all streams
 /// (`GET /streams/{id}/ad-decision`). An app asks once per join.
+/// The same number may come with recordings (`GET /recordings/{id}`).
 pub const AD_REQUESTS_PER_MINUTE: u32 = 6;
 
 /// The window a quota of `n` calls is spread over.

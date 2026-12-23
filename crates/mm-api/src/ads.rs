@@ -149,6 +149,7 @@ struct UploadAdRequest {
     title: String,
     placement: String,
     // A `duration_secs` in the body is ignored: conversion measures the real one.
+    /// An `https` link ([`check_click_through`]); empty means none.
     click_through_url: Option<String>,
     /// Refused since conversion (D8): upload a file instead.
     media_url: Option<String>,
@@ -168,6 +169,20 @@ struct AdCreativeResponse {
     created_at: String,
 }
 
+/// 400 unless an ad may be stored with `link`: absent or empty (both mean no link on a
+/// create; on an edit, absent keeps the old one), or a link that
+/// [`mm_ads::clean_click_through`] takes.
+pub(crate) fn check_click_through(link: Option<&str>) -> Result<(), MMError> {
+    match link {
+        None | Some("") => Ok(()),
+        Some(link) if mm_ads::clean_click_through(link).is_some() => Ok(()),
+        Some(_) => Err(MMError::api(
+            ErrorCode::InvalidRequest,
+            "click_through_url must be an https:// link of at most 2048 bytes without spaces, or empty for no link",
+        )),
+    }
+}
+
 async fn upload_ad(
     auth: AuthUser,
     State(state): State<SharedState>,
@@ -184,6 +199,7 @@ async fn upload_ad(
         return Err(MMError::api(ErrorCode::InvalidRequest,
             "placement must be one of pre_roll, mid_roll, post_roll, any").into());
     }
+    check_click_through(req.click_through_url.as_deref())?;
     let cfg = state.config();
     let max = cfg.advertising.max_ads_per_creator;
     if max > 0 {
@@ -208,7 +224,7 @@ async fn upload_ad(
         cdn_url: None,
         mime_type: "video/webm".to_string(),
         file_size_bytes: 0,
-        click_through_url: req.click_through_url,
+        click_through_url: req.click_through_url.filter(|link| !link.is_empty()),
         categories: serde_json::json!(req.categories),
         status: "draft".to_string(),
         created_at: now,

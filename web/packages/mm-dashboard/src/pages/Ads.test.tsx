@@ -836,6 +836,33 @@ describe('Ads page — dialogs while work is running', () => {
   });
 });
 
+describe('Ads page — editing the link', () => {
+  const LINK = 'https://advertiser.example/landing';
+
+  async function saveWithLink(link: string) {
+    m.listAds.mockResolvedValue([readyAd({ click_through_url: LINK })]);
+    m.updateAd.mockResolvedValue({ ok: true });
+    render(<Ads />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+    fireEvent.change(within(dialog()).getByDisplayValue(LINK), { target: { value: link } });
+    fireEvent.click(within(dialog()).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(m.updateAd).toHaveBeenCalledTimes(1));
+    // What goes over the wire: a field that is undefined is not in it, and the server keeps the link.
+    return JSON.parse(JSON.stringify(m.updateAd.mock.calls[0]![1]));
+  }
+
+  it('sends an empty text for a cleared link, which removes it', async () => {
+    expect(await saveWithLink('  ')).toEqual({ click_through_url: '' });
+  });
+
+  it('sends a changed link, and nothing when it is the same', async () => {
+    expect(await saveWithLink('https://advertiser.example/new ')).toEqual({ click_through_url: 'https://advertiser.example/new' });
+    cleanup();
+    m.updateAd.mockClear();
+    expect(await saveWithLink(`${LINK} `)).toEqual({});
+  });
+});
+
 describe('Ads page — deleting', () => {
   async function openDeleteConfirmation() {
     fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));

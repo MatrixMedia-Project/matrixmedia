@@ -111,6 +111,27 @@ pub struct AdCreative {
     pub updated_at: DateTime<Utc>,
 }
 
+/// The longest link an ad may carry, in bytes.
+pub const MAX_CLICK_THROUGH_BYTES: usize = 2048;
+
+/// `raw`, when it is a link an ad may send viewers to: `https://` and a host, no spaces or
+/// control characters, at most [`MAX_CLICK_THROUGH_BYTES`]. Else `None`.
+///
+/// Asked where a link is stored and again where one is handed out, so an ad whose link was
+/// stored before links were checked plays without it. Migration V085 cleared such links by
+/// the same rule.
+pub fn clean_click_through(raw: &str) -> Option<&str> {
+    // Both are checked, the text as it is stored and the URL it is read as.
+    let (scheme, rest) = raw.split_at_checked("https://".len())?;
+    let written_out = scheme.eq_ignore_ascii_case("https://")
+        && !rest.starts_with('/')
+        && raw.len() <= MAX_CLICK_THROUGH_BYTES
+        && !raw.chars().any(|c| c.is_whitespace() || c.is_control());
+    let url = reqwest::Url::parse(raw).ok()?;
+    let is_https = url.scheme() == "https" && url.host_str().is_some_and(|h| !h.is_empty());
+    (written_out && is_https).then_some(raw)
+}
+
 /// Service for CRUD operations on ad creatives.
 pub struct CreativeService {
     pool: PgPool,
@@ -246,8 +267,8 @@ impl CreativeService {
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
-    /// Partial update of an ad creative. Only non-None fields are updated. A deleted creative is
-    /// never touched. Returns the rows changed: 0 when the id is unknown or the creative is deleted.
+    /// Partial update of an ad creative. Only non-None fields are updated; an empty
+    /// `click_through_url` removes the link. A deleted creative is never touched. Returns the rows changed: 0 when the id is unknown or the creative is deleted.
     pub async fn update(
         &self,
         id: &str,
@@ -268,7 +289,7 @@ impl CreativeService {
              title = COALESCE($2, title), \
              placement = COALESCE($3, placement), \
              status = COALESCE($4, status), \
-             click_through_url = COALESCE($5, click_through_url), \
+             click_through_url = CASE WHEN $5 = '' THEN NULL ELSE COALESCE($5, click_through_url) END, \
              categories = COALESCE($6, categories), \
              duration_secs = COALESCE($7, duration_secs), \
              cdn_url = COALESCE($8, cdn_url), \
@@ -333,6 +354,60 @@ impl From<AdCreativeRow> for AdCreative {
             status: r.status,
             created_at: r.created_at,
             updated_at: r.updated_at,
+        }
+    }
+}
+
+#[cfg(test)]
+mod click_through_tests {
+    use super::{MAX_CLICK_THROUGH_BYTES, clean_click_through};
+
+    #[test]
+    fn an_https_link_with_a_host_is_kept_as_it_was_written() {
+        let longest = format!("https://a.example/{}", "x".repeat(MAX_CLICK_THROUGH_BYTES - 18));
+        assert_eq!(longest.len(), MAX_CLICK_THROUGH_BYTES);
+        for link in [
+            "https://a.example",
+            "HTTPS://A.example/Path",
+            "https://a.example:8443/p?q=%20&r=1#top",
+            "https://m\u{fc}nchen.example/stra\u{df}e",
+            "https://[2001:db8::1]/",
+            longest.as_str(),
+        ] {
+            assert_eq!(clean_click_through(link), Some(link));
+        }
+    }
+
+    #[test]
+    fn anything_else_is_no_link() {
+        let too_long = format!("https://a.example/{}", "x".repeat(MAX_CLICK_THROUGH_BYTES - 17));
+        for link in [
+            "",
+            "https",
+            "https://",
+            "https:///a.example",
+            "https://?q",
+            "https:a.example",
+            "https:\\\\a.example",
+            "http://a.example",
+            "ftp://a.example",
+            "javascript:alert(1)",
+            "JavaScript://a.example/%0aalert(1)",
+            "data:text/html,x",
+            "//a.example",
+            "a.example",
+            " https://a.example",
+            "https://a.example ",
+            "https://a.example/a b",
+            "https://a.example/a\nb",
+            "ht\ttps://a.example",
+            "https://a.example/\u{a0}",
+            "https://a.example/\u{0}",
+            "https://a.example:port",
+            "h\u{fc}ttps:/a",
+            too_long.as_str(),
+        ] {
+            assert_eq!(clean_click_through(link), None, "{link:?}");
         }
     }
 }

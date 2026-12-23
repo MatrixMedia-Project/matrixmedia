@@ -210,6 +210,25 @@ curl -X DELETE \
 The answer names the previous owner; `mm_security_audit` keeps who removed the claim, with
 the old mode and allowlist. The MatrixMedia switch (`mm_room_config`) stays as it is.
 
+### Links Removed from Ads
+
+An ad's link has to be an `https://` link. The upgrade that brought this rule (migration V085)
+removed every other link from existing ads, `http://` ones included. The ads keep playing,
+without a link. The removed links are kept:
+
+```sql
+SELECT r.creative_id, c.owner_type, c.owner_id, c.title, c.status,
+       r.click_through_url AS removed_link, r.removed_at
+FROM mm_ad_removed_links r
+JOIN mm_ad_creatives c ON c.id = r.creative_id
+WHERE c.status <> 'deleted' AND c.click_through_url IS NULL
+ORDER BY r.removed_at DESC;
+```
+
+Ask the owner for an `https://` link and set it on the dashboard's Ads page, or upgrade an
+`http://` one yourself when the same page answers over `https://`. Do not open a removed link
+that does not start with `http`.
+
 ## Monitoring
 
 ### Key Metrics to Watch

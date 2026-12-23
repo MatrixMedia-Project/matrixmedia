@@ -174,12 +174,16 @@ func transcodeStateIn(dir, id string) string {
 
 // mp4StatusOf is the status of a recording's MP4 with what is known about the recording.
 // "ready" is the last thing mm-core asks for, so it comes with size and duration, also when
-// the MP4 is from before a restart.
+// the MP4 is from before a restart. While the recording is being deleted it is "unknown".
 func mp4StatusOf(id string) (status string, meta recMetaEntry) {
+	nothing := recMetaEntry{sizeBytes: -1, durationMs: -1}
+	if recordingsInUse.beingDeleted(id) {
+		return "unknown", nothing
+	}
 	status = transcodeState(id)
 	meta, known := recordingMetaFor(id)
 	if !known {
-		meta = recMetaEntry{sizeBytes: -1, durationMs: -1}
+		meta = nothing
 	}
 	if known || status != "ready" {
 		return status, meta
@@ -188,7 +192,7 @@ func mp4StatusOf(id string) (status string, meta recMetaEntry) {
 	release, ok := recordingsInUse.hold(id)
 	defer release()
 	if !ok || transcodeState(id) != "ready" {
-		return "unknown", meta // being deleted, or just gone
+		return "unknown", nothing // being deleted by now, or just gone
 	}
 	measureRecording(id, filepath.Join(recordingsDir, id+".webm"), false)
 	meta, _ = recordingMetaFor(id)

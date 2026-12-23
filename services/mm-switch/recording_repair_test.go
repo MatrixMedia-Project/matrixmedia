@@ -217,6 +217,31 @@ func TestAnMP4FromBeforeTheRestartIsReportedWithSizeAndDuration(t *testing.T) {
 	}
 }
 
+// While a recording is being deleted nothing more is said about it, whether this process made
+// its MP4 or finds it on the disk.
+func TestARecordingThatIsBeingDeletedHasNoStatus(t *testing.T) {
+	t.Setenv("PATH", "") // no ffprobe
+	dir := useRecordingsDir(t)
+	writeFiles(t, dir, "Q_rec8.webm", "Q_rec8.mp4", "Q_rec9.webm", "Q_rec9.mp4")
+	restartSwitch(t, dir, "Q_rec8")
+	restartSwitch(t, dir, "Q_rec9")
+	setRecordingMeta("Q_rec8", 10, 20)
+	setTranscodeState("Q_rec8", "ready")
+	for _, id := range []string{"Q_rec8", "Q_rec9"} {
+		unlock, ok := recordingsInUse.lockForDelete(id)
+		if !ok {
+			t.Fatalf("%s is in use", id)
+		}
+		if body := mp4Status(t, id); body["status"] != "unknown" || len(body) != 2 {
+			t.Errorf("during the delete: %v, want unknown and nothing else", body)
+		}
+		unlock()
+		if body := mp4Status(t, id); body["status"] != "ready" {
+			t.Errorf("it was not deleted after all: %v, want ready", body)
+		}
+	}
+}
+
 // Only the MP4 is left. The picture comes from there.
 func TestAnMP4WithoutItsRecordingGetsAPicture(t *testing.T) {
 	needFFmpeg(t)

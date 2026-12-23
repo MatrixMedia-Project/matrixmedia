@@ -260,9 +260,9 @@ pub fn privileged_creators(create: &serde_json::Value) -> Vec<String> {
 /// The policy lives in [`mm_core::ssrf::ip_is_forbidden`], shared with
 /// mm-fleet: loopback, private (RFC 1918), link-local (169.254.x -- includes
 /// the AWS metadata endpoint), 0.x, multicast, reserved (240.x and up), CGN
-/// (100.64-127.x), IPv6 loopback/unspecified/unique-local/link-local/multicast,
-/// and IPv6 forms that carry one of those IPv4 addresses (mapped, compatible,
-/// NAT64, 6to4).
+/// (100.64-127.x), IPv6 loopback/unspecified/unique-local/link-local/
+/// site-local/multicast, and IPv6 forms that carry one of those IPv4 addresses
+/// (mapped, compatible, translated, NAT64, 6to4, ISATAP).
 pub fn is_private_or_reserved_ip(ip: IpAddr) -> bool {
     mm_core::ssrf::ip_is_forbidden(ip)
 }
@@ -1404,12 +1404,12 @@ mod tests {
 
     #[test]
     fn test_ipv6_private_ranges_blocked() {
-        for ip in ["fd00::1", "fc00::1", "fe80::1", "febf::1"] {
+        for ip in ["fd00::1", "fc00::1", "fe80::1", "febf::1", "fec0::1"] {
             let ip: IpAddr = ip.parse().unwrap();
             assert!(is_private_or_reserved_ip(ip), "{ip}");
         }
         // Neighbours of those ranges stay public.
-        for ip in ["fe00::1", "fec0::1", "2001:db8::1"] {
+        for ip in ["fe00::1", "2001:db8::1"] {
             let ip: IpAddr = ip.parse().unwrap();
             assert!(!is_private_or_reserved_ip(ip), "{ip}");
         }

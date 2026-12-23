@@ -62,10 +62,10 @@ fn range_edges_follow_the_cidr_not_the_first_octet() {
     assert!(!ip_is_forbidden(ip("100.63.255.255")));
     assert!(ip_is_forbidden(ip("100.127.255.255")));
     assert!(!ip_is_forbidden(ip("100.128.0.1")));
-    // fc00::/7 covers fd00::; fe80::/10 stops before fec0::.
+    // fc00::/7 covers fd00::; fe80::/10 and fec0::/10 are neighbours.
     assert!(ip_is_forbidden(ip("fd12:3456::1")));
     assert!(ip_is_forbidden(ip("febf::1")));
-    assert!(!ip_is_forbidden(ip("fec0::1")));
+    assert!(ip_is_forbidden(ip("fec0::1")));
 }
 
 #[test]

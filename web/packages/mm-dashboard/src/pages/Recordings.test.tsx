@@ -243,6 +243,18 @@ describe('Recordings: the message of an action', () => {
 });
 
 describe('Recordings: captions', () => {
+  it.each([
+    ['ready', true],
+    ['recording', false],
+    ['paused', false],
+    ['processing', false],
+    ['failed', false],
+  ] as const)('of a recording that is %s: re-run offered is %s', async (status, offered) => {
+    await open(recording({ status }));
+    expect(button('Re-run captions') !== null).toBe(offered);
+    expect(button('Delete')).not.toBeNull();
+  });
+
   it('shows a failed caption job and why', async () => {
     await open(recording({ caption_status: 'failed', caption_error: 'no usable audio' }));
     expect(screen.getByText('failed', { selector: '.mm-pill' }).closest('[title]')?.getAttribute('title')).toBe(

@@ -457,7 +457,7 @@ export function Recordings() {
                         Preview
                       </button>
                     )}
-                    {!r.encrypted && (r.status === 'ready' || r.status === 'failed') && (
+                    {!r.encrypted && r.status === 'ready' && (
                       <button
                         className="btn btn-ghost btn-sm cc-action-gap"
                         onClick={() => void handleRerunCaptions(r.id)}

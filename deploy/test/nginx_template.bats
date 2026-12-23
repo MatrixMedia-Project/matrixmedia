@@ -29,7 +29,7 @@ TEMPLATE="$DEPLOY_ROOT/templates/nginx.tmpl.conf"
 # What nginx really answers is tested in recordings_nginx.bats, which needs docker. This is
 # the part that can be seen in the text: both files have the check, and they agree.
 @test "both nginx files ask mm-core before they send a recording, with the same rules" {
-  _rec() { sed -n '/^ *location ^~ \/_mm\/recordings\/ {/,/^ *location = \/_mm_recording_check {/p' "$1" \
+  _rec() { sed -nE '/^ *location \^~ \/_mm\/recordings\/ \{/,/^ *location (=|\^~) \/_mm_recording_check \{/p' "$1" \
     | sed -E 's/^ *//' | grep -E '^(return|location ~|auth_request|set |types|default_type|add_header|autoindex)'; }
   web="$(_rec "$TEMPLATE")"
   grep -qx 'auth_request /_mm_recording_check;' <<<"$web"
@@ -38,11 +38,13 @@ TEMPLATE="$DEPLOY_ROOT/templates/nginx.tmpl.conf"
 }
 
 @test "both nginx files ask mm-core in the same way, and keep only a yes, for a minute" {
+  # up to the first closing brace: mm-web's file has a second way to find mm-core after it
   _check() {
     grep -A1 -E '^ *proxy_cache_path ' "$1" | sed -E 's/^ *//'
-    sed -n '/^ *location = \/_mm_recording_check {/,/^ *}/p' "$1" | sed -E 's/^ *//' | grep '^proxy_'
+    sed -nE '/^ *location (=|\^~) \/_mm_recording_check \{/,/^ *\}/p' "$1" | sed -E 's/^ *//' | grep '^proxy_' | sort
   }
   web="$(_check "$TEMPLATE")"
   [ "$(grep '^proxy_cache_valid' <<<"$web")" = "proxy_cache_valid 204 60s;" ]
+  grep -qx 'proxy_pass http://mm-core-links/_mm/internal/v1/recordings/authorize;' <<<"$web"
   [ "$web" = "$(_check "$DEPLOY_ROOT/../infra/docker/allinone/nginx.conf")" ]
 }

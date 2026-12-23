@@ -82,15 +82,16 @@ STUB
   PATH="$MM_ROOT/bin:$PATH"; export PATH
 }
 
-# _start_upgrade -- `mmctl upgrade` in the background, in a process group of its own as in a
-# terminal, so that a signal reaches the program it waits for too. UPGRADE is the group.
+# _start_upgrade [OUT] -- `mmctl upgrade` in the background, in a process group of its own as in
+# a terminal, so that a signal reaches the program it waits for too. UPGRADE is the group.
 _start_upgrade() {
+  local out="${1:-$RUN/upgrade.out}"
   perl -MPOSIX -e 'POSIX::setsid(); $SIG{INT} = "DEFAULT"; exec @ARGV' \
-    bash "$DEPLOY_ROOT/mmctl" upgrade > "$RUN/upgrade.out" 2>&1 3>&- &
+    bash "$DEPLOY_ROOT/mmctl" upgrade > "$out" 2>&1 3>&- &
   UPGRADE=$!
 }
-# _until FILE -- wait until FILE exists; 20 s at most.
-_until() { local n=0; until [ -e "$1" ]; do n=$((n + 1)); [ "$n" -lt 200 ] || { cat "$RUN/upgrade.out"; return 1; }; sleep 0.1; done; }
+# _until FILE -- wait until FILE exists; a minute at most, for a busy computer.
+_until() { local n=0; until [ -e "$1" ]; do n=$((n + 1)); [ "$n" -lt 600 ] || { cat "$RUN/upgrade.out"; return 1; }; sleep 0.1; done; }
 _all_there() {
   local f
   for f in config/nginx.conf config/livekit.yaml config/traefik-dynamic.yaml "$HBA" docker-compose.yml; do
@@ -109,8 +110,8 @@ _all_there() {
   local out="" args
   for args in "mmctl upgrade --dry-run" "mmctl upgrade" "mmctl upgrade --to v9.9.9" "mmctl init" \
               "mmctl rotate REDIS_PASSWORD --yes" "mmctl restore" "install.sh --no-domain --non-interactive"; do
-    # Into a file, and ended after 10 s: a run that goes ahead would wait for `hold` too.
-    status=0; perl -e 'alarm 10; exec @ARGV' bash "$DEPLOY_ROOT/"$args > "$RUN/out" 2>&1 3>&- < /dev/null || status=$?
+    # Into a file, and ended after 30 s: a run that goes ahead would wait for `hold` too.
+    status=0; perl -e 'alarm 30; exec @ARGV' bash "$DEPLOY_ROOT/"$args > "$RUN/out" 2>&1 3>&- < /dev/null || status=$?
     if [ "$status" -eq 0 ] || ! grep -q "mmctl upgrade (process $UPGRADE," "$RUN/out"; then out="$out[$args: $status $(tail -3 "$RUN/out")]"; fi
   done
   rm "$RUN/hold"; rc=0; wait "$UPGRADE" || rc=$?
@@ -129,4 +130,89 @@ _all_there() {
   run _lib "lock_server 'mmctl upgrade --to'; bash -c '$child' '$DEPLOY_ROOT'; env -u MM_LOCK_HELD bash -c '$child' '$DEPLOY_ROOT' 9>&-"
   [ "$(grep -c '^went-ahead$' <<<"$output")" -eq 1 ] || { echo "$output"; false; }
   [[ "$output" == *"another run"*"mmctl upgrade --to (process "* ]] || { echo "$output"; false; }
+}
+
+# ── a run that is stopped half-way ───────────────────────────────────────────
+# The new pg_hba.conf keeps mm-core out. The upgrade has written it, has restarted mm-postgres
+# with it, and waits up to a minute for a login that never comes: the time when somebody presses
+# Ctrl-C or the connection drops.
+
+_upgrade_waits_for_logins() {
+  rm -f "$RUN/restarted"; _start_upgrade; _until "$RUN/restarted"; sleep 0.5
+  grep -q LOCKOUT "$RUN/hba-in-use" && grep -q LOCKOUT "$MM_ROOT/$HBA"      # else this tests nothing
+}
+_as_before() {
+  local f
+  for f in config/nginx.conf config/livekit.yaml "$HBA" docker-compose.yml; do
+    cmp "$RUN/before/${f#config/}" "$MM_ROOT/$f" || return 1
+  done
+}
+
+@test "an upgrade that is interrupted puts the old files back, and mm-postgres runs with them" {
+  _new_release_files LOCKOUT
+  local sig rc
+  for sig in INT HUP TERM; do
+    _upgrade_waits_for_logins
+    kill "-$sig" -- "-$UPGRADE"; rc=0; wait "$UPGRADE" || rc=$?
+    [ "$rc" -ne 0 ]
+    _as_before || { echo "after $sig"; cat "$RUN/upgrade.out"; false; }
+    cmp "$RUN/before/${HBA#config/}" "$RUN/hba-in-use" || { echo "after $sig mm-postgres runs with the new file"; false; }
+    [ ! -e "$MM_ROOT/.new-config" ] || { echo "after $sig files with secrets are left"; false; }
+    grep -q 'interrupted' "$RUN/upgrade.out" || { cat "$RUN/upgrade.out"; false; }
+  done
+  ! grep -q ' up -d' "$LOG" || false
+}
+
+@test "an upgrade whose output nobody reads any more still puts the old files back" {
+  _new_release_files LOCKOUT
+  mkfifo "$RUN/pipe"; cat "$RUN/pipe" > "$RUN/upgrade.out" 3>&- & local reader=$!
+  _start_upgrade "$RUN/pipe"; _until "$RUN/restarted"; sleep 0.5
+  kill "$reader"; wait "$reader" || true
+  kill -HUP -- "-$UPGRADE"; wait "$UPGRADE" || true
+  _as_before
+  cmp "$RUN/before/${HBA#config/}" "$RUN/hba-in-use"
+}
+
+@test "after an upgrade that was killed the next one puts the old files back before its backup" {
+  _new_release_files LOCKOUT
+  _upgrade_waits_for_logins
+  kill -9 -- "-$UPGRADE"; wait "$UPGRADE" || true
+  rm -rf "$MM_ROOT/backups"; : > "$LOG"
+  # A dry run says so, and leaves the repair to the upgrade.
+  run bash "$DEPLOY_ROOT/mmctl" upgrade --dry-run
+  [[ "$output" == *"cut off"* ]] || { echo "$output"; false; }
+  grep -q LOCKOUT "$MM_ROOT/$HBA"
+
+  MM_DB_WAIT=2 run bash "$DEPLOY_ROOT/mmctl" upgrade          # the template still keeps mm-core out
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"cut off"*"rollback point"*"did not take logins"* ]] || { echo "$output"; false; }
+  _as_before
+  cmp "$RUN/before/${HBA#config/}" "$RUN/hba-in-use"
+  tar xzOf "$MM_ROOT"/backups/config-*.tar.gz "$HBA" | cmp - "$RUN/before/${HBA#config/}"
+  [ "$(grep -n '^docker restart' "$LOG" | head -1 | cut -d: -f1)" -lt "$(grep -n 'pg_dump' "$LOG" | head -1 | cut -d: -f1)" ]
+  [ ! -e "$MM_ROOT/.new-config" ]
+}
+
+@test "after an upgrade that was killed install.sh puts the old files back too, before it does anything else" {
+  _new_release_files LOCKOUT
+  _upgrade_waits_for_logins
+  kill -9 -- "-$UPGRADE"; wait "$UPGRADE" || true
+  # It stops soon after, for want of real root rights.
+  printf '#!/bin/bash\n[ "$*" = -u ] && echo 0 || exec /usr/bin/id "$@"\n' > "$MM_ROOT/bin/id"
+  printf '#!/bin/bash\nexit 1\n' > "$MM_ROOT/bin/install"; chmod +x "$MM_ROOT/bin/id" "$MM_ROOT/bin/install"
+  run bash "$DEPLOY_ROOT/install.sh" --no-domain --non-interactive < /dev/null
+  [ "$status" -ne 0 ]
+  _as_before || { echo "$output"; false; }
+  cmp "$RUN/before/${HBA#config/}" "$RUN/hba-in-use"
+}
+
+@test "a file somebody repaired by hand after the killed upgrade is not taken back" {
+  _new_release_files LOCKOUT
+  _upgrade_waits_for_logins
+  kill -9 -- "-$UPGRADE"; wait "$UPGRADE" || true
+  sed -i.bak 's/^# v2 LOCKOUT$/# repaired by hand/' "$MM_ROOT/$HBA"
+  run bash "$DEPLOY_ROOT/mmctl" upgrade
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  grep -q '^# repaired by hand$' "$MM_ROOT/$HBA"
+  [[ "$output" == *"$MM_ROOT/$HBA was changed"* ]] || { echo "$output"; false; }
 }

@@ -254,6 +254,38 @@ _untouched() {
   _untouched
 }
 
+# The disk is full, and somebody else takes the space an emptied file sets free: neither the new
+# file nor the old one can be written. Later runs took the empty file for an edited one.
+@test "a file that could not be put back keeps its old copy, and the next upgrade repairs it" {
+  _installed; _newer_templates
+  cat() { case "$1" in *"/.new-config/"*/nginx.conf) echo "no space left on device" >&2; return 1 ;; esac; command cat "$@"; }
+  run mm_upgrade
+  [ "$status" -ne 0 ]
+  [ ! -s "$MM_ROOT/config/nginx.conf" ]
+  [[ "$output" == *"could not be put back"*"$(_stage_dir)/old/config/nginx.conf"* ]] || { echo "$output"; false; }
+  [ "$(< "$(_stage_dir)/old/config/nginx.conf")" = 'server example.com; # v1' ]
+  unset -f cat; rm -rf "$MM_ROOT/backups"
+  run refresh_recover; [ "$status" -eq 0 ]       # as mmctl does first
+  _upgrade
+  [ "$(cat "$MM_ROOT/config/nginx.conf")" = 'server example.com; # v2' ]
+  [ "$(tar xzOf "$MM_ROOT"/backups/config-*.tar.gz config/nginx.conf)" = 'server example.com; # v1' ]
+  [[ "$output" != *"NOT up to date"* ]] || { echo "$output"; false; }
+  [ ! -e "$(_stage_dir)" ]
+}
+
+@test "taking a run back deletes only files that were not there before" {
+  _installed; _newer_templates; _template added.tmpl.conf 'new here'; _own_folder_as_installed
+  refresh_plan
+  _refresh_note_old
+  local f; for f in $REFRESH_PUT; do put_rendered "$f" "$(_stage_dir)/new/$f"; done
+  rm "$(_stage_dir)/old/docker-compose.yml"
+  run _refresh_undo
+  [ "$status" -ne 0 ]                              # its copy is gone: that is no reason to delete it
+  [ "$(cat "$MM_ROOT/docker-compose.yml")" = 'services: {} # v2' ]
+  [ "$(cat "$MM_ROOT/config/nginx.conf")" = 'server example.com; # v1' ]
+  [ ! -e "$MM_ROOT/config/added.conf" ]
+}
+
 # ── mm-postgres-pg_hba.conf: a wrong one locks everybody out ─────────────────
 
 _new_hba() { echo "$1" >> "$MM_ROOT/templates/mm-postgres-pg_hba.tmpl.conf"; _own_folder_as_installed; }
@@ -289,6 +321,18 @@ _new_hba() { echo "$1" >> "$MM_ROOT/templates/mm-postgres-pg_hba.tmpl.conf"; _ow
   [ "$(grep -c '^docker restart matrixmedia-mm-postgres-1 ' "$LOG")" -eq 2 ]
   ! grep -q ' up -d' "$LOG" || false
   [ "$(cat "$MM_ROOT/config/nginx.conf")" = 'server example.com; # v1' ]
+}
+
+# Start times and file times are compared by the second, and a clock can be wrong. A server that
+# was not restarted passes every login check with its old rules.
+@test "a new pg_hba.conf is tried by a restart of its own, whatever the start time says" {
+  _installed; cp "$MM_ROOT/$HBA" "$MM_ROOT/hba.before"
+  echo 2099-01-01T00:00:00Z > "$RUN/matrixmedia-mm-postgres-1.started"
+  _new_hba '# LOCKOUT'
+  run mm_upgrade
+  [ "$status" -ne 0 ]
+  cmp "$MM_ROOT/hba.before" "$MM_ROOT/$HBA"
+  cmp "$MM_ROOT/hba.before" "$RUN/hba-in-use"
 }
 
 @test "a pg_hba.conf the operator broke stops the upgrade before the database restarts on it" {
@@ -487,8 +531,6 @@ _real_postgres_gone() { command docker rm -f "$PG" >/dev/null 2>&1 || true; comm
   PG="mmtest-hba-$$"; local net=10.219.78.0/24
   # The real docker, with names of its own instead of those of a server on this host.
   docker() { command docker "${@//matrixmedia_mm-db-net/$PG}"; }
-  eval "$(declare -f restart_config_users | sed '1s/restart_config_users/real_restart/')"
-  restart_config_users() { real_restart "$PG" "$2"; }
   sleep() { command sleep "$1"; }
   MM_PG_APP_CONTAINER="$PG"; MM_DB_WAIT=8
 

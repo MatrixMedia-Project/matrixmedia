@@ -229,6 +229,15 @@ wait_and_smoke() {
 # _upgrade_die MESSAGE -- stop an upgrade that has not started the new images yet.
 _upgrade_die() { refresh_clean; die "$@"; }
 
+# _upgrade_interrupted -- Ctrl-C, or the connection is gone, before the new images started.
+_upgrade_interrupted() {
+  # Nothing may cut this short: no second Ctrl-C, and no message to a terminal that is gone.
+  trap '' INT TERM HUP PIPE; set +e
+  warn "interrupted: putting the configuration files from before back"
+  _refresh_undo restart
+  _upgrade_die "the upgrade was interrupted before it started the new images"
+}
+
 # mm_upgrade -- back up, renew the configuration files, pull, roll, smoke.
 #
 # The backup is not a courtesy. The DB rolls forward only (see the contract at the top of
@@ -245,6 +254,7 @@ mm_upgrade() {
   # Checked before anything is pulled or restarted: the new release may need them.
   generate_secrets \
     || die "could not generate the secrets this release adds to $MM_ROOT/.env.secrets (see the error above) — refusing to upgrade; nothing was pulled or restarted"
+  trap _upgrade_interrupted INT TERM HUP PIPE
   refresh_plan \
     || _upgrade_die "the configuration files cannot be renewed (see above) — refusing to upgrade; nothing was pulled or restarted"
 
@@ -256,6 +266,7 @@ mm_upgrade() {
   refresh_apply \
     || _upgrade_die "the new configuration files could not be put in place (see above). No other service was touched."
   refresh_clean
+  trap - INT TERM HUP PIPE
 
   if ! compose_passes_settings_key; then
     warn "docker-compose.yml predates dashboard settings: secret settings stay .env-managed" \

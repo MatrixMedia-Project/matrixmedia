@@ -26,7 +26,7 @@ if [ ! -f "$HERE/lib/common.sh" ]; then
   exec bash "$MM_ROOT/src/deploy/install.sh" "$@" </dev/null
 fi
 
-for f in common preflight dns secrets render up smoke bootstrap backup build wizard landing; do
+for f in common preflight dns secrets render up smoke bootstrap backup refresh build wizard landing; do
   # shellcheck disable=SC1090
   source "$HERE/lib/$f.sh"
 done
@@ -84,7 +84,7 @@ MM_INSTALL_STEPS=1   # announce steps (lib/common.sh: mm_step); MM_PROGRESS_FILE
 
 [ "$(id -u)" -eq 0 ] || die "run as root"
 mkdir -p "$MM_ROOT"; chmod 700 "$MM_ROOT"     # host-side guard: rendered configs hold secrets
-lock_server "install.sh"      # not beside an mmctl run that makes or replaces the same files
+start_run "install.sh"        # not beside an mmctl run that works on the same files (lib/refresh.sh)
 # Ad media (internal spec 2026-10-11 §5.10): private uploads/originals/work (0750), and the
 # public dir mm-web serves (0755: nginx reads it under its own uid). 100:101 is the image's
 # `matrixmedia` system user, which both mm-core and mm-media-worker run as.

@@ -1676,6 +1676,16 @@ pub async fn authorize_viewer(
     Ok(stream)
 }
 
+/// The tier [`authorize_viewer`] asks of a viewer of `stream_id`, as stored now; `None` or 0 is
+/// free. For telling people about a stream, never for letting them in.
+pub(crate) async fn tier_to_watch(
+    state: &SharedState,
+    stream_id: &str,
+) -> Result<Option<i32>, MMError> {
+    let gates_count = state.entitlement_service.is_some() && state.config().monetization.enabled;
+    mm_db::monetization_db::tier_to_watch(&state.signup_pool, stream_id, gates_count).await
+}
+
 /// The stream `id` and its grant, if an anonymous caller holding share
 /// grant `grant_id` may know about it at all. The 404 half of the public
 /// stream gate, shared by [`authorize_public_viewer`] (watch) and

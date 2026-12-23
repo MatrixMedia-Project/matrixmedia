@@ -75,6 +75,8 @@ pub struct StubHomeserver {
     get_answers: Mutex<Vec<(String, StatusCode, Value)>>,
     /// `POST` answers by path suffix; the first match wins over the defaults.
     post_answers: Mutex<Vec<(String, StatusCode, Value)>>,
+    /// Requests whose path contains the text wait until the sender says `true` (`hold`).
+    held: Mutex<Vec<(String, tokio::sync::watch::Receiver<bool>)>>,
 }
 
 impl StubHomeserver {
@@ -131,6 +133,14 @@ impl StubHomeserver {
             .lock()
             .unwrap()
             .push((suffix.to_string(), status, body));
+    }
+
+    /// Requests whose path contains `path_part` are recorded, and answered when the returned
+    /// sender sends `true`.
+    pub fn hold(&self, path_part: &str) -> tokio::sync::watch::Sender<bool> {
+        let (release, held) = tokio::sync::watch::channel(false);
+        self.held.lock().unwrap().push((path_part.to_string(), held));
+        release
     }
 
     fn should_fail(&self, path: &str) -> bool {
@@ -253,6 +263,10 @@ async fn handle(State(stub): State<Arc<StubHomeserver>>, req: Request<Body>) -> 
     };
 
     stub.records.lock().unwrap().push(rec);
+    let held = stub.held.lock().unwrap().iter().find(|(p, _)| path.contains(p.as_str())).cloned();
+    if let Some((_, mut held)) = held {
+        let _ = held.wait_for(|released| *released).await;
+    }
     response
 }
 

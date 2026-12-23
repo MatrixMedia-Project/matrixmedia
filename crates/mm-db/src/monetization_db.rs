@@ -268,6 +268,27 @@ pub(crate) const DELETE_CONTENT_GATE: &str = "
     )
     UPDATE mm_recordings SET min_tier_level = NULL WHERE $1 = 'recording' AND id = $2";
 
+/// SQL: the tier a viewer needs to watch the stream `s`, NULL when it is free: the stricter of
+/// its own `min_tier_level` and the gate on it, which is where a creator's default tier goes.
+/// `$1` says whether gates count: without subscriptions nobody is asked for them.
+pub(crate) const TIER_TO_WATCH: &str = "GREATEST(s.min_tier_level,
+    (SELECT g.min_tier_level FROM mm_content_gates g
+      WHERE $1 AND g.content_type = 'stream' AND g.content_id = s.id))";
+
+/// [`TIER_TO_WATCH`] of `stream_id`, read now. A stream that does not exist is an error.
+pub async fn tier_to_watch(
+    pool: &PgPool,
+    stream_id: &str,
+    gates_count: bool,
+) -> Result<Option<i32>, MMError> {
+    sqlx::query_scalar(&format!("SELECT {TIER_TO_WATCH} FROM mm_streams s WHERE s.id = $2"))
+        .bind(gates_count)
+        .bind(stream_id)
+        .fetch_one(pool)
+        .await
+        .map_err(db_err)
+}
+
 /// PostgreSQL implementation of MonetizationDb.
 pub struct PgMonetizationDb {
     pool: PgPool,

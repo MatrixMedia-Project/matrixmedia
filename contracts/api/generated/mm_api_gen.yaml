@@ -362,7 +362,8 @@ paths:
       - recordings
       summary: |-
         GET /recordings/:recording_id -- Get recording details.
-        When advertising is enabled, includes `ad_policy` with pre-roll decision.
+        When advertising is enabled, includes `ad_policy` with pre-roll decision, unless the caller
+        is being shown an ad already or was given several in the last minute.
       description: |-
         Only the recording's host and members of its room see it. Anyone else gets
         the same 404 as for a recording that does not exist, as does a caller whose

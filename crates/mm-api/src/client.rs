@@ -26,6 +26,7 @@ use mm_sfu::{
 
 use crate::error::ApiError;
 use crate::middleware::{AdminAuth, AuthUser};
+use crate::rate_limit::{AD_REQUESTS_PER_MINUTE, SignupRateLimiter};
 use crate::recording_links::RecordingLinks;
 use crate::recording_start::{RecordingStart, StartFailure, recording_min_tier, recording_part};
 use crate::state::SharedState;
@@ -34,7 +35,7 @@ use crate::state::SharedState;
 // Shared state for auth handlers (legacy, kept for auth endpoints)
 // ---------------------------------------------------------------------------
 
-/// Shared state needed by the auth handlers.
+/// Shared state needed by the auth handlers, and the limit `get_recording` keeps.
 ///
 /// Passed to routes via `axum::Extension<Arc<ClientState>>`.
 pub struct ClientState {
@@ -49,6 +50,9 @@ pub struct ClientState {
     /// Separate from `token_cache` because federated validations use a
     /// longer TTL (see `FederationConfig::validation_cache_ttl_secs`).
     pub federated_token_cache: TokenCache,
+    /// Ads per person that come with recordings. Not shared with `GET /streams/{id}/ad-decision`:
+    /// looking through recordings must not cost a creator the ads of a live stream.
+    recording_ads: SignupRateLimiter,
 }
 
 // ---------------------------------------------------------------------------
@@ -477,6 +481,7 @@ pub fn routes(state: SharedState) -> Router {
         homeserver_client: state.hs_client.clone(),
         token_cache: TokenCache::default(),
         federated_token_cache: TokenCache::new(10_000, fed_ttl),
+        recording_ads: SignupRateLimiter::per_minute(AD_REQUESTS_PER_MINUTE),
     });
 
     let (router, _openapi) = api_router().split_for_parts();
@@ -6317,7 +6322,8 @@ async fn list_room_recordings(
 }
 
 /// GET /recordings/:recording_id -- Get recording details.
-/// When advertising is enabled, includes `ad_policy` with pre-roll decision.
+/// When advertising is enabled, includes `ad_policy` with pre-roll decision, unless the caller
+/// is being shown an ad already or was given several in the last minute.
 ///
 /// Only the recording's host and members of its room see it. Anyone else gets
 /// the same 404 as for a recording that does not exist, as does a caller whose
@@ -6338,6 +6344,7 @@ async fn list_room_recordings(
 async fn get_recording(
     auth: AuthUser,
     State(state): State<SharedState>,
+    Extension(limits): Extension<Arc<ClientState>>,
     Path(recording_id): Path<String>,
 ) -> Result<Json<RecordingResponse>, ApiError> {
     let recording = state
@@ -6436,8 +6443,12 @@ async fn get_recording(
     } else {
         true
     };
+    // Deciding records an ad, and an app reads a recording more often than it plays it. The same
+    // two limits as `ads::ad_decision`; past them the recording comes without an ad.
     if creator_ads_enabled
         && let Some(ref engine) = state.ad_engine
+        && !ad_is_running(engine, &recording.stream_id, &auth.user_id.0).await
+        && limits.recording_ads.allow(&auth.user_id.0).is_ok()
     {
         let context = mm_ads::StreamAdContext {
             viewer_count: 0,
@@ -6477,6 +6488,15 @@ async fn get_recording(
     }
 
     Ok(Json(resp))
+}
+
+/// Is `viewer` being shown an ad on this stream or one of its recordings? Yes when that
+/// cannot be read: no ad, and the recording is served.
+async fn ad_is_running(engine: &mm_ads::AdDecisionEngine, stream_id: &str, viewer: &str) -> bool {
+    engine.impression_service().has_active_ad_break(stream_id, viewer).await.unwrap_or_else(|e| {
+        tracing::warn!(stream_id, error = %e, "recording details: no ad, the running one is unknown");
+        true
+    })
 }
 
 /// DELETE /recordings/:recording_id -- Delete a recording (host only).

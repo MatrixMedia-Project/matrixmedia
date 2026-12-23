@@ -14,7 +14,8 @@
 //!
 //! `GET /streams/{id}/ad-decision`: only someone who is watching the stream is given an ad,
 //! one at a time and a few times a minute. The homeserver is a stand-in that says who is in
-//! which room.
+//! which room. `GET /recordings/{id}` brings the ad to play before a recording, under the same
+//! two limits, and answers with the recording either way.
 //!
 //! `POST /ads`, `PUT` / `DELETE /admin/v1/ads/{id}` and the admin list: ads are drafts until
 //! their upload is converted, `PUT` only pauses and resumes, a placement change cannot put a
@@ -3150,4 +3151,69 @@ async fn ad_requests_are_limited_per_person() {
     let body = ad_decision(&server, &other, &stream_id).await;
     assert_eq!(body["type"], "serve_ad", "another person has their own limit: {body}");
     cleanup(&server.pool, &ad_id).await;
+}
+
+/// A finished recording of `stream_id`; returns its id.
+async fn finished_recording(server: &Server, stream_id: &str) -> String {
+    let id = format!("{stream_id}_rec1");
+    sqlx::query(
+        "INSERT INTO mm_recordings (id, stream_id, room_id, host_user_id, status, media_type,
+                                    storage_key, storage_backend, title)
+         SELECT $1, id, room_id, host_user_id, 'ready', 'video', '/data/recordings/x.webm', 'local', 'VOD'
+           FROM mm_streams WHERE id = $2",
+    )
+    .bind(&id)
+    .bind(stream_id)
+    .execute(&server.pool)
+    .await
+    .expect("store a recording");
+    id
+}
+
+/// Opens a recording: the token of the ad that comes with it, if any.
+async fn open(server: &Server, viewer: &str, recording_id: &str) -> Option<String> {
+    let path = format!("/recordings/{recording_id}");
+    let (status, body) = call(server, reqwest::Method::GET, viewer, &path).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["title"], "VOD", "the recording is there with and without an ad: {body}");
+    let ad = &body["ad_policy"]["pre_roll"];
+    ad["impression_token"].as_str().map(str::to_string)
+}
+
+/// The apps read a recording more often than they play it, for example for a fresh link. Such a
+/// read brings no second ad while one is running, and never more than six in a minute.
+#[tokio::test]
+async fn reading_a_recording_brings_few_ads() {
+    let Some(server) = start_for_relay_ads(None).await else { return };
+    let (stream_id, ad_id, _) = live_stream_with_ad(&server, AdFile::Converted).await;
+    let recording = finished_recording(&server, &stream_id).await;
+    let id = mm_core::types::StreamId(stream_id.clone());
+    server.state.db.end_stream_if_active(&id).await.unwrap();
+    let (viewer, other) = (user("viewer"), user("other"));
+    in_the_room(&server, &stream_id, &viewer).await;
+    in_the_room(&server, &stream_id, &other).await;
+
+    let mut ad = open(&server, &viewer, &recording).await.expect("an ad");
+    for _ in 0..3 {
+        assert_eq!(open(&server, &viewer, &recording).await, None, "one is running");
+    }
+    assert_eq!(decisions(&server, &stream_id).await, 1, "no second record");
+
+    for n in 2..=6 {
+        let (status, body) = report_as(&server, &viewer, &ad, "skipped").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        ad = open(&server, &viewer, &recording).await.unwrap_or_else(|| panic!("ad {n}"));
+    }
+    report_as(&server, &viewer, &ad, "skipped").await;
+    assert_eq!(open(&server, &viewer, &recording).await, None, "six in this minute");
+    assert_eq!(decisions(&server, &stream_id).await, 6);
+
+    assert!(open(&server, &other, &recording).await.is_some(), "another person has their own limit");
+    // Nor do recordings use up the ads of a live stream.
+    let (live, live_ad, _) = live_stream_with_ad(&server, AdFile::Converted).await;
+    watch(&server, &live, &viewer).await;
+    let body = ad_decision(&server, &viewer, &live).await;
+    assert_eq!(body["type"], "serve_ad", "{body}");
+    cleanup(&server.pool, &ad_id).await;
+    cleanup(&server.pool, &live_ad).await;
 }

@@ -1,6 +1,6 @@
 //! Database access for `mm_feed_items` (per-user newsfeed index).
 //!
-//! Backed by `signup_pool` (the always-present `PgPool` on `AppState`).
+//! Backed by `db_pool` (the always-present `PgPool` on `AppState`).
 //! The Application Service fan-out writes one row per (user, feed-event)
 //! when a `com.steegler.matrixmedia.feed.*` event arrives in a local
 //! MM-enabled room. The client API reads keyset-paginated pages over

@@ -126,8 +126,8 @@ async fn server(path: Path, pool: Option<PgPool>) -> Option<(ApiServer, Starts)>
         |state| {
             state.sfu = Box::new(sfu);
             state.switch_pool = switch;
-            if pool.is_some() {
-                state.pg_pool = pool;
+            if let Some(pool) = pool {
+                state.db_pool = pool;
             }
         },
     )

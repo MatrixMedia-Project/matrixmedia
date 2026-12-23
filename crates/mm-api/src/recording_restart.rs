@@ -41,7 +41,7 @@ pub(crate) struct Open {
 
 /// The recordings that mm-switch should be making now, and the paused ones.
 pub(crate) async fn open(state: &SharedState) -> Vec<Open> {
-    let (Some(pool), Some(_)) = (state.pg_pool.as_ref(), state.origin_switch_ref()) else {
+    let (Some(pool), Some(_)) = (state.payments_pool(), state.origin_switch_ref()) else {
         return Vec::new();
     };
     sqlx::query_as(
@@ -88,7 +88,7 @@ fn disagree(source: &SourceState, recording: &Open) -> bool {
 /// stays paused only when its host asked for that; and one that runs under a paused row was
 /// started by a press that its host was told has failed.
 async fn settle(state: &SharedState, recording: &Open) -> Result<(), String> {
-    let (Some(pool), Some(switch)) = (state.pg_pool.as_ref(), state.origin_switch()) else {
+    let (Some(pool), Some(switch)) = (state.payments_pool(), state.origin_switch()) else {
         return Ok(());
     };
     // Its host is at it right now.
@@ -200,7 +200,7 @@ async fn go_on(state: &SharedState, stream_id: &str, part: LostPart) -> Result<(
     let Some((start, parts)) = still_running(state, stream_id, &part.id).await? else {
         return Ok(());
     };
-    if crate::ladder_actuator::recording_refusal(state.pg_pool.as_ref(), stream_id).await.is_some() {
+    if crate::ladder_actuator::recording_refusal(state.payments_pool(), stream_id).await.is_some() {
         return Ok(());
     }
     if parts >= MAX_PARTS_AN_HOUR {
@@ -226,7 +226,7 @@ async fn still_running(
     stream_id: &str,
     recording_id: &str,
 ) -> Result<Option<(RecordingStart, i64)>, String> {
-    let (Some(pool), Some(switch)) = (state.pg_pool.clone(), state.origin_switch()) else {
+    let (Some(pool), Some(switch)) = (state.payments_pool().cloned(), state.origin_switch()) else {
         return Ok(None);
     };
     let stream = state.db.get_stream(&StreamId(stream_id.to_owned())).await.map_err(|e| e.to_string())?;

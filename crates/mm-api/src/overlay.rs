@@ -70,7 +70,7 @@ async fn get_my_overlay_token(
     auth: AuthUser,
     State(state): State<SharedState>,
 ) -> Result<Json<Value>, ApiError> {
-    let row = overlay_db::get_for_creator(&state.signup_pool, auth.user_id.0.as_str())
+    let row = overlay_db::get_for_creator(&state.db_pool, auth.user_id.0.as_str())
         .await
         .map_err(db_err)?;
     Ok(Json(match row {
@@ -93,7 +93,7 @@ async fn create_my_overlay_token(
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let req = body.map(|Json(b)| b).unwrap_or_default();
     let me = auth.user_id.0.as_str();
-    let existing = overlay_db::get_for_creator(&state.signup_pool, me)
+    let existing = overlay_db::get_for_creator(&state.db_pool, me)
         .await
         .map_err(db_err)?;
     if let Some(r) = &existing
@@ -107,7 +107,7 @@ async fn create_my_overlay_token(
     }
     let generated = overlay_db::generate_token();
     let row = overlay_db::upsert_token(
-        &state.signup_pool,
+        &state.db_pool,
         me,
         &generated,
         req.room_id.as_deref(),
@@ -128,7 +128,7 @@ async fn rotate_my_overlay_token(
 ) -> Result<Json<Value>, ApiError> {
     let req = body.map(|Json(b)| b).unwrap_or_default();
     let me = auth.user_id.0.as_str();
-    let existing = overlay_db::get_for_creator(&state.signup_pool, me)
+    let existing = overlay_db::get_for_creator(&state.db_pool, me)
         .await
         .map_err(db_err)?;
     if existing.is_none() {
@@ -136,7 +136,7 @@ async fn rotate_my_overlay_token(
     }
     let generated = overlay_db::generate_token();
     let row = overlay_db::upsert_token(
-        &state.signup_pool,
+        &state.db_pool,
         me,
         &generated,
         req.room_id.as_deref(),
@@ -155,7 +155,7 @@ async fn revoke_my_overlay_token(
     State(state): State<SharedState>,
 ) -> Result<Json<Value>, ApiError> {
     let me = auth.user_id.0.as_str();
-    let existed = overlay_db::revoke(&state.signup_pool, me)
+    let existed = overlay_db::revoke(&state.db_pool, me)
         .await
         .map_err(db_err)?;
     if !existed {
@@ -199,7 +199,7 @@ async fn put_overlay_config(
         })
         .filter(|s| !s.is_empty());
     let updated = overlay_db::update_config(
-        &state.signup_pool,
+        &state.db_pool,
         me,
         kinds.as_deref(),
         req.settings.as_ref(),
@@ -210,7 +210,7 @@ async fn put_overlay_config(
     if !updated {
         return Err(MMError::api(ErrorCode::NotFound, "no overlay token").into());
     }
-    let row = overlay_db::get_for_creator(&state.signup_pool, me)
+    let row = overlay_db::get_for_creator(&state.db_pool, me)
         .await
         .map_err(db_err)?;
     Ok(Json(match row {
@@ -245,7 +245,7 @@ async fn send_test_overlay_alert(
     State(state): State<SharedState>,
 ) -> Result<Json<Value>, ApiError> {
     let me = auth.user_id.0.as_str();
-    let row = overlay_db::get_for_creator(&state.signup_pool, me)
+    let row = overlay_db::get_for_creator(&state.db_pool, me)
         .await
         .map_err(db_err)?;
     let Some(row) = row else {
@@ -259,7 +259,7 @@ async fn send_test_overlay_alert(
         .into());
     }
     let id = overlay_db::append_event(
-        &state.signup_pool,
+        &state.db_pool,
         me,
         "test",
         &json!({
@@ -288,7 +288,7 @@ pub async fn queue_tip_event(state: &SharedState, donation: &mm_db::models::Dona
         "stream_id": donation.stream_id,
     });
     if let Err(e) = overlay_db::append_event(
-        &state.signup_pool,
+        &state.db_pool,
         &donation.recipient_user_id,
         "tip",
         &payload,
@@ -309,7 +309,7 @@ pub async fn queue_subscription_event(
         "message": "New subscription",
     });
     if let Err(e) =
-        overlay_db::append_event(&state.signup_pool, creator_user_id, "subscription", &payload)
+        overlay_db::append_event(&state.db_pool, creator_user_id, "subscription", &payload)
             .await
     {
         tracing::warn!(error = %e, "queue overlay subscription event failed (non-fatal)");
@@ -320,20 +320,20 @@ async fn overlay_event_stream(
     State(state): State<SharedState>,
     Path(token): Path<String>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
-    let Some(row) = overlay_db::resolve_token(&state.signup_pool, &token)
+    let Some(row) = overlay_db::resolve_token(&state.db_pool, &token)
         .await
         .map_err(db_err)?
     else {
         return Err(MMError::api(ErrorCode::InvalidToken, "invalid overlay token").into());
     };
     let creator = row.creator_user_id.clone();
-    overlay_db::touch_last_used(&state.signup_pool, &creator).await;
+    overlay_db::touch_last_used(&state.db_pool, &creator).await;
     // Cursor starts at the newest event: alerts are live-only, a reconnect
     // must not replay history into OBS.
-    let cursor = overlay_db::latest_event_id(&state.signup_pool, &creator)
+    let cursor = overlay_db::latest_event_id(&state.db_pool, &creator)
         .await
         .map_err(db_err)?;
-    let pool = state.signup_pool.clone();
+    let pool = state.db_pool.clone();
     // One unfold step per poll tick: fetch a batch, emit its first event,
     // keep the rest buffered for immediate follow-up steps.
     struct Poll {

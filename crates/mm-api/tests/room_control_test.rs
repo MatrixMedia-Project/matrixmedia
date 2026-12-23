@@ -726,7 +726,7 @@ async fn only_room_ids_are_taken_as_rooms() {
 /// With payments off the three calls are off too, whoever asks and whatever Synapse says.
 #[tokio::test]
 async fn with_payments_off_the_answer_stays_501() {
-    let Some(s) = start_custom(|_| {}, |state| state.pg_pool = None).await else {
+    let Some(s) = start_custom(|_| {}, |state| state.payments_on = false).await else {
         return;
     };
     for (method, path, body) in control_calls(&room_id()) {

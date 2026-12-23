@@ -166,7 +166,7 @@ async fn room_badges(
     let user_ids = parse_user_ids(&q.user_ids.unwrap_or_default())?;
     let cfg = state.config();
     let body = room_badges_for(
-        &state.signup_pool,
+        &state.db_pool,
         &state.hs_client,
         mm_core::http::shared(),
         &cfg.matrix.homeserver_url,
@@ -303,7 +303,7 @@ async fn get_badge_prefs(
     auth: AuthUser,
     State(state): State<SharedState>,
 ) -> Result<Json<Value>, ApiError> {
-    let hide = badge_db::hides_tier_badge(&state.signup_pool, auth.user_id.0.as_str())
+    let hide = badge_db::hides_tier_badge(&state.db_pool, auth.user_id.0.as_str())
         .await
         .map_err(db_err)?;
     Ok(Json(json!({ "hide_tier_badge": hide })))
@@ -320,7 +320,7 @@ async fn put_badge_prefs(
     Json(req): Json<BadgePrefsRequest>,
 ) -> Result<Json<Value>, ApiError> {
     badge_db::set_hide_tier_badge(
-        &state.signup_pool,
+        &state.db_pool,
         auth.user_id.0.as_str(),
         req.hide_tier_badge,
     )

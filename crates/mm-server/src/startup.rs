@@ -173,10 +173,8 @@ pub async fn run(
     let media_storage = Arc::<dyn MediaStorage>::from(storage);
 
     // ---------------------------------------------------------------
-    // 6. Appservice handler — wired with the always-present signup pool
-    //    so the newsfeed indexer fan-out has a Postgres connection. The
-    //    `signup_pool` (cloned a few lines below) is the right pool here
-    //    because it exists regardless of monetization enablement.
+    // 6. Appservice handler — wired with the database pool, so the newsfeed
+    //    indexer fan-out has a Postgres connection.
     // ---------------------------------------------------------------
     //    ADR-0011: it reads the built-in namespaces plus the configured one and
     //    every namespace this server has written (read once here; both
@@ -242,9 +240,8 @@ pub async fn run(
     // Each Stripe webhook in flight holds two of its connections: size the
     // webhook slots for this pool, so a burst cannot starve API traffic.
     mm_api::monetization::init_webhook_slots(db.pool().options().get_max_connections());
-    let signup_pool = db.pool().clone();
-    let pg_pool_clone = db.pool().clone();
-    let (pg_pool, stripe_client, payment_registry, entitlement_service) =
+    let db_pool = db.pool().clone();
+    let (stripe_client, payment_registry, entitlement_service) =
         if config.monetization.enabled {
             // Last check before the keys are used, with the same rules and build policy
             // (release build, MM_ALLOW_MOCK) the settings overlay applied: a stored value
@@ -319,7 +316,7 @@ pub async fn run(
             let ent_service = if config.monetization.subscriptions_enabled {
                 info!("Entitlement service initialized (subscriptions enabled)");
                 Some(Arc::new(EntitlementService::new(
-                    pg_pool_clone.clone(),
+                    db_pool.clone(),
                     redis_cache.clone(),
                     Some(metrics.redis_fallback_total.clone()),
                 )))
@@ -328,15 +325,18 @@ pub async fn run(
             };
 
             (
-                Some(pg_pool_clone),
                 Some(stripe),
                 Some(Arc::new(registry)),
                 ent_service,
             )
         } else {
             info!("Monetization disabled -- skipping Stripe init");
-            (None, None, None, None)
+            (None, None, None)
         };
+    // What works only with payments goes by this, not by the setting: it is never on without
+    // the Stripe client and the registry that were made above.
+    let payments_on = stripe_client.is_some() && payment_registry.is_some();
+    let payments_pool = payments_on.then(|| db_pool.clone());
 
     // ---------------------------------------------------------------
     // 8. Build shared AppState
@@ -345,7 +345,7 @@ pub async fn run(
     // 8a. Advertising engine (Phase 9)
     // ---------------------------------------------------------------
     let ad_engine = if config.advertising.enabled {
-        if let Some(ref pool) = pg_pool {
+        if let Some(ref pool) = payments_pool {
             let public_url = config.server.public_url.clone().unwrap_or_default();
             let engine = mm_ads::AdDecisionEngine::new(
                 config.advertising.clone(),
@@ -426,7 +426,7 @@ pub async fn run(
     // Built once, here. The discovery handlers used to construct one per request, which
     // meant the engine's 5-minute cache started cold every single time — so the
     // unauthenticated trending endpoint ran a full recalculation on every hit.
-    let trending_engine = pg_pool.clone().map(|pool| {
+    let trending_engine = payments_pool.clone().map(|pool| {
         Arc::new(mm_recommendations::trending::TrendingEngine::new(
             pool,
             config.matrix.server_name.clone(),
@@ -435,7 +435,7 @@ pub async fn run(
 
     // The bot's DMs to subscribers (a creator's Stripe disconnect notice), sent
     // into the same account room the credit notices use.
-    let subscriber_notifier = pg_pool.clone().map(|pool| {
+    let subscriber_notifier = payments_pool.map(|pool| {
         mm_api::account_notices::SubscriberNotifier::new(Arc::new(
             mm_api::account_notices::BotNotifier::new(pool, hs_client.clone()),
         ))
@@ -451,7 +451,8 @@ pub async fn run(
         appservice_handler,
         metrics,
         started_at: std::time::Instant::now(),
-        pg_pool,
+        db_pool,
+        payments_on,
         stripe_client,
         payment_registry,
         // The demo wallet (mm-fakestripe) is a local one, over plain HTTP. Demo mode is
@@ -475,7 +476,6 @@ pub async fn run(
             &config.matrix.homeserver_url,
             config.matrix.synapse_registration_secret.clone(),
         )),
-        signup_pool,
         media_storage,
         announcement_cache: Arc::new(
             moka::future::Cache::builder()
@@ -530,7 +530,7 @@ pub async fn run(
 
     // Subscription reconcile (TWITCH-72): daily Stripe-vs-DB comparison,
     // recorded for the operator report. Runs only make sense with a pool.
-    if shared_state.pg_pool.is_some() {
+    if shared_state.payments_on {
         let (state, reconcile_cancel) = (shared_state.clone(), cancel.clone());
         supervise("subscription_reconcile", cancel.clone(), move || {
             let state = state.clone();
@@ -557,7 +557,7 @@ pub async fn run(
     // (one-shot sweep; see mm_api::mp4_tracker).
     // Recordings live on the origin, so the tracker polls the origin.
     if let (Some(pool), Some(switch)) = (
-        shared_state.pg_pool.clone(),
+        shared_state.payments_pool().cloned(),
         shared_state.origin_switch(),
     ) {
         tokio::spawn(mm_api::mp4_tracker::resume_pending(
@@ -568,7 +568,7 @@ pub async fn run(
     }
     // Files of deleted recordings that the media server still has.
     if let Some(switch) = shared_state.origin_switch() {
-        let pool = shared_state.signup_pool.clone();
+        let pool = shared_state.db_pool.clone();
         let files_cancel = cancel.clone();
         supervise("recording_file_deletions", cancel.clone(), move || {
             mm_api::recording_files::run(pool.clone(), switch.clone(), files_cancel.clone())
@@ -801,7 +801,7 @@ pub async fn run(
                 tokio::select! {
                     _ = turn_reap_cancel.cancelled() => break,
                     _ = ticker.tick() => {
-                        match mm_db::turn_db::reap_expired_turn_users(&turn_reap_state.signup_pool).await {
+                        match mm_db::turn_db::reap_expired_turn_users(&turn_reap_state.db_pool).await {
                             Ok(n) if n > 0 => info!(removed = n, "turn reaper: expired TURN rows"),
                             Ok(_) => {}
                             Err(e) => tracing::warn!(error = %e, "turn reaper failed, retrying next tick"),
@@ -817,7 +817,7 @@ pub async fn run(
     // (V058; liveness is also enforced at read time, so this is hygiene)
     // and flip expired pending `mm_paywall_claims` to `expired` (V059;
     // succeeded claims never lapse). Unconditional: two cheap statements
-    // on the signup pool that no-op while the tables are empty.
+    // that no-op while the tables are empty.
     let share_sweep_state = shared_state.clone();
     let share_sweep_cancel = cancel.clone();
     supervise("share_sweep", cancel.clone(), move || {
@@ -830,12 +830,12 @@ pub async fn run(
                 tokio::select! {
                     _ = share_sweep_cancel.cancelled() => break,
                     _ = ticker.tick() => {
-                        match mm_db::share_grants_db::reap_expired_grants(&share_sweep_state.signup_pool).await {
+                        match mm_db::share_grants_db::reap_expired_grants(&share_sweep_state.db_pool).await {
                             Ok(n) if n > 0 => info!(removed = n, "share sweep: expired share grants"),
                             Ok(_) => {}
                             Err(e) => tracing::warn!(error = %e, "share sweep: grant reap failed, retrying next tick"),
                         }
-                        match mm_db::paywall_db::expire_pending_claims(&share_sweep_state.signup_pool).await {
+                        match mm_db::paywall_db::expire_pending_claims(&share_sweep_state.db_pool).await {
                             Ok(n) if n > 0 => info!(expired = n, "share sweep: expired paywall claims"),
                             Ok(_) => {}
                             Err(e) => tracing::warn!(error = %e, "share sweep: claim expiry failed, retrying next tick"),
@@ -1015,7 +1015,7 @@ pub async fn run(
     match (
         meter_secs > 0,
         shared_state.switch_pool.as_ref(),
-        shared_state.pg_pool.as_ref(),
+        shared_state.payments_pool(),
     ) {
         (true, Some(pool), Some(pg)) => {
             let billing = config.fleet.billing_enabled;
@@ -1103,7 +1103,7 @@ pub async fn run(
     // stopped for balance reasons. The credit settings are read live every tick;
     // billing, the mode, the interval and the batch as read at start.
     let ladder_secs = config.fleet.ladder_interval_secs;
-    match (ladder_secs > 0, shared_state.pg_pool.as_ref()) {
+    match (ladder_secs > 0, shared_state.payments_pool()) {
         (true, Some(pg)) => {
             let mode = config.fleet.ladder_mode;
             let billing_enabled = config.fleet.billing_enabled;
@@ -1210,7 +1210,7 @@ pub async fn run(
     //
     // See `fleet_health_loop` for when it beats.
     {
-        let health_db = shared_state.signup_pool.clone();
+        let health_db = shared_state.db_pool.clone();
         let health_cancel = cancel.clone();
         supervise("fleet_health", cancel.clone(), move || {
             fleet_health_loop(health_db.clone(), health_cancel.clone())
@@ -1226,7 +1226,7 @@ pub async fn run(
     // (`PgTranscodeSupply`).
     match (
         shared_state.switch_pool.as_ref(),
-        shared_state.pg_pool.as_ref(),
+        shared_state.payments_pool(),
     ) {
         (Some(switch_pool), Some(pg)) => {
             let live_config = shared_state.config_handle.clone();
@@ -1414,7 +1414,7 @@ pub async fn run(
     // have anything to sync.
     match (
         shared_state.switch_pool.as_ref(),
-        shared_state.pg_pool.as_ref(),
+        shared_state.payments_pool(),
     ) {
         (Some(switch_pool), Some(pg)) => {
             let pool_sync_pool = switch_pool.clone();

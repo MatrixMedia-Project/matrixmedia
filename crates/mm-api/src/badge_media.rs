@@ -55,7 +55,7 @@ pub struct BadgeMedia {
 impl BadgeMedia {
     pub fn from_state(s: &SharedState) -> Self {
         Self {
-            pool: s.signup_pool.clone(),
+            pool: s.db_pool.clone(),
             storage: s.media_storage.clone(),
             config: s.config_handle.clone(),
             limiter: Arc::new(SignupRateLimiter::new(UPLOADS_PER_CREATOR_PER_HOUR)),

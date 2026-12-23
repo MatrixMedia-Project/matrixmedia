@@ -179,7 +179,7 @@ async fn resolve_ingest_key(
             .with_label_values(&[result])
             .inc();
     };
-    let primary = mm_db::ingest_db::resolve_key(&state.signup_pool, &req.key)
+    let primary = mm_db::ingest_db::resolve_key(&state.db_pool, &req.key)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?;
     let row = match primary {
@@ -189,7 +189,7 @@ async fn resolve_ingest_key(
             labelled_key_id: None,
         },
         None => {
-            let labelled = mm_db::creator_keys::resolve_labelled_key(&state.signup_pool, &req.key)
+            let labelled = mm_db::creator_keys::resolve_labelled_key(&state.db_pool, &req.key)
                 .await
                 .map_err(|e| MMError::Database(e.to_string()))?
                 .filter(|k| {
@@ -213,7 +213,7 @@ async fn resolve_ingest_key(
     };
 
     let suspended =
-        mm_db::moderation_db::is_user_suspended(&state.signup_pool, &row.creator_user_id)
+        mm_db::moderation_db::is_user_suspended(&state.db_pool, &row.creator_user_id)
             .await
             .map_err(|e| MMError::Database(e.to_string()))?;
     if suspended {
@@ -233,7 +233,7 @@ async fn resolve_ingest_key(
          FROM mm_creator_defaults WHERE creator_user_id = $1",
     )
     .bind(&row.creator_user_id)
-    .fetch_optional(&state.signup_pool)
+    .fetch_optional(&state.db_pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
     let (min_stream, min_recording, ads) = match &defaults {
@@ -263,8 +263,8 @@ async fn resolve_ingest_key(
     // Best-effort last-used stamp: never fail a publish over bookkeeping. A
     // labelled key stamps only its own row; the primary key, its creator's.
     let stamped = match row.labelled_key_id {
-        None => mm_db::ingest_db::touch_last_used(&state.signup_pool, &row.creator_user_id).await,
-        Some(id) => mm_db::creator_keys::touch_labelled_last_used(&state.signup_pool, id).await,
+        None => mm_db::ingest_db::touch_last_used(&state.db_pool, &row.creator_user_id).await,
+        Some(id) => mm_db::creator_keys::touch_labelled_last_used(&state.db_pool, id).await,
     };
     if let Err(e) = stamped {
         tracing::warn!(error = %e, "ingest resolve: last-used stamp failed (continuing)");
@@ -307,7 +307,7 @@ async fn ensure_ingest_stream(
     default_stream_min_tier: i32,
 ) -> Result<String, ApiError> {
     if let Some(live) = mm_db::ingest_db::find_live_stream(
-        &state.signup_pool,
+        &state.db_pool,
         creator_user_id,
         room_id,
     )

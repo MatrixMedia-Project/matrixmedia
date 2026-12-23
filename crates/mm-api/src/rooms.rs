@@ -188,7 +188,7 @@ async fn load_permissions(
     state: &SharedState,
     matrix_room_id: &str,
 ) -> Result<StreamPermissions, ApiError> {
-    let pool = match state.pg_pool.as_ref() {
+    let pool = match state.payments_pool() {
         Some(p) => p,
         None => return Ok(StreamPermissions::default()),
     };
@@ -213,8 +213,7 @@ async fn load_permissions(
 
 fn pg(state: &SharedState) -> Result<&sqlx::PgPool, ApiError> {
     state
-        .pg_pool
-        .as_ref()
+        .payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::FeatureDisabled, "PostgreSQL not configured").into())
 }
 
@@ -625,7 +624,7 @@ pub(crate) async fn load_mm_config(
         matrix_room_id: matrix_room_id.to_owned(),
         mm_enabled: true,
     };
-    let pool = match state.pg_pool.as_ref() {
+    let pool = match state.payments_pool() {
         Some(p) => p,
         None => return Ok(default),
     };

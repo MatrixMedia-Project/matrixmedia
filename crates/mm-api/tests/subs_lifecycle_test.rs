@@ -71,7 +71,7 @@ async fn start() -> Option<Server> {
     config.server.public_url = Some("https://mm.example".into());
 
     let hs_client = HomeserverClient::new(DEAD.into(), String::new(), "@bot:example.org".into());
-    let signup_pool = db.pool().clone();
+    let db_pool = db.pool().clone();
     let state: SharedState = Arc::new(AppState {
         sfu: Box::new(CircuitBreakerAdapter::new(LiveKitAdapter::new(
             DEAD.into(),
@@ -87,7 +87,7 @@ async fn start() -> Option<Server> {
         settings,
         metrics: Metrics::new(),
         started_at: std::time::Instant::now(),
-        pg_pool: Some(pool.clone()),
+        payments_on: true,
         stripe_client: None,
         payment_registry: None,
         lnurl_client: mm_payment::lnurl::LnurlPayClient::new(),
@@ -103,7 +103,7 @@ async fn start() -> Option<Server> {
             DEAD,
             String::new(),
         )),
-        signup_pool,
+        db_pool,
         announcement_cache: Arc::new(moka::future::Cache::builder().max_capacity(1).build()),
         feed_cache: Arc::new(moka::future::Cache::builder().max_capacity(10).build()),
         feed_limiter: mm_api::rate_limit::SignupRateLimiter::new(1800),

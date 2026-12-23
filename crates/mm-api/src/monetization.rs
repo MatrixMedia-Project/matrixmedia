@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::error::ApiError;
 use crate::guards::{
-    db, entitlement_service, payment_registry, pg_pool, require_donations, require_monetization,
+    db, entitlement_service, payment_registry, payments_pool, require_donations, require_monetization,
     require_subscriptions,
 };
 use crate::middleware::{AuthUser, tier_gate};
@@ -103,7 +103,7 @@ pub async fn creator_onboard(
 ) -> Result<Json<CreatorOnboardResponse>, ApiError> {
     require_monetization(&state)?;
     let db = db(&state);
-    let pool = pg_pool(&state)?;
+    let pool = payments_pool(&state)?;
     let registry = payment_registry(&state)?;
     let cfg = state.config();
 
@@ -340,7 +340,7 @@ pub async fn get_creator_profile(
         .ok_or_else(|| MMError::api(ErrorCode::NotFound, "Creator profile not found"))?;
 
     let mut resp = CreatorProfileResponse::from_db(profile);
-    let pool = pg_pool(&state)?;
+    let pool = payments_pool(&state)?;
     if let Some(account) =
         stripe_accounts::creator_payment_account(pool, auth.user_id.0.as_str()).await?
     {
@@ -538,7 +538,7 @@ pub async fn create_donation(
     require_donations(&state)?;
 
     // E3 moderation: suspended users may not create donations (guard the donor).
-    if mm_db::moderation_db::is_user_suspended(&state.signup_pool, &auth.user_id.0)
+    if mm_db::moderation_db::is_user_suspended(&state.db_pool, &auth.user_id.0)
         .await
         .unwrap_or(false)
     {
@@ -656,7 +656,7 @@ pub async fn create_donation(
     // setting). A direct creator's tip is a Checkout Session on their own
     // account; everything else, the sandbox included, is the destination form.
     let direct_account: Option<String> = if provider == "stripe" {
-        match crate::stripe_accounts::creator_payment_account(pg_pool(&state)?, &stream.host_user_id)
+        match crate::stripe_accounts::creator_payment_account(payments_pool(&state)?, &stream.host_user_id)
             .await?
         {
             Some(acct) if acct.mode == ChargeMode::Direct => acct.account_id,
@@ -1222,7 +1222,7 @@ pub(crate) async fn process_verified_event(
     // Claim the event for the whole of processing. Only a processed event
     // (or one that failed for good) leaves a log row, so a delivery that
     // fails on an error that can pass is redelivered and run again.
-    let pool = pg_pool(&state)?;
+    let pool = payments_pool(&state)?;
     let claim = match claim_webhook_event(pool, event_id).await {
         Ok(WebhookClaim::Held(claim)) => claim,
         Ok(WebhookClaim::InFlight) => {
@@ -1690,7 +1690,7 @@ async fn handle_checkout_completed(
         .map(|pi| pi.id().as_str().to_owned());
 
     // The binding: the tip's row must be on the event's account.
-    let pool = pg_pool(state)?;
+    let pool = payments_pool(state)?;
     let tip = sqlx::query_as::<_, OwnedRow>(
         "SELECT id, stripe_account_id FROM mm_donations WHERE stripe_session_id = $1",
     )
@@ -1850,7 +1850,7 @@ async fn handle_subscription_checkout_completed(
     session: &stripe::CheckoutSession,
     session_id: &str,
 ) -> Result<(), MMError> {
-    let pool = match pg_pool(state) {
+    let pool = match payments_pool(state) {
         Ok(p) => p,
         Err(_) => return Ok(()),
     };
@@ -2074,7 +2074,7 @@ async fn handle_subscription_deleted(
     };
 
     let stripe_sub_id = sub.id.as_str();
-    let pool = match pg_pool(state) {
+    let pool = match payments_pool(state) {
         Ok(p) => p,
         Err(_) => return Ok(()),
     };
@@ -2133,7 +2133,7 @@ async fn handle_invoice_payment_failed(
     let Some(stripe_sub_id) = invoice_subscription_id(invoice) else {
         return Ok(());
     };
-    let pool = match pg_pool(state) {
+    let pool = match payments_pool(state) {
         Ok(p) => p,
         Err(_) => return Ok(()),
     };
@@ -2199,7 +2199,7 @@ async fn handle_invoice_paid(
     let Some(stripe_sub_id) = invoice_subscription_id(invoice) else {
         return Ok(());
     };
-    let pool = match pg_pool(state) {
+    let pool = match payments_pool(state) {
         Ok(p) => p,
         Err(_) => return Ok(()),
     };
@@ -2311,7 +2311,7 @@ async fn handle_subscription_updated(
             "Expected Subscription in customer.subscription.updated".into(),
         ));
     };
-    let pool = match pg_pool(state) {
+    let pool = match payments_pool(state) {
         Ok(p) => p,
         Err(_) => return Ok(()),
     };
@@ -2455,7 +2455,7 @@ async fn handle_charge_revoked(
         stripe::EventObject::Charge(c) => (c.invoice.as_ref().map(|i| i.id()), None),
         _ => (None, None),
     };
-    let pool = match pg_pool(state) {
+    let pool = match payments_pool(state) {
         Ok(p) => p,
         Err(_) => return Ok(()),
     };
@@ -2751,7 +2751,7 @@ pub(crate) async fn handle_account_updated(
         return Ok(());
     }
     let charges_enabled = account.charges_enabled.unwrap_or(false);
-    let pool = pg_pool(state)?;
+    let pool = payments_pool(state)?;
     let Some(creator) = stripe_accounts::creator_by_account(pool, account_id).await? else {
         if origin == WebhookOrigin::Connect {
             warn_not_owner(event_id, event_account, &account_id);
@@ -2850,7 +2850,7 @@ async fn handle_account_deauthorized(
         warn_not_owner(event_id, None, &"(no account)");
         return Ok(());
     };
-    let pool = pg_pool(state)?;
+    let pool = payments_pool(state)?;
     let creator = stripe_accounts::creator_by_account(pool, account_id).await?;
     match &creator {
         Some(c) if c.account_id.as_deref() == Some(account_id) => {
@@ -3260,7 +3260,7 @@ pub async fn create_tier(
     // fails, and the tier is withdrawn, when Stripe refuses it); in destination
     // mode on the platform account, falling back to a synthetic `price_<tier_id>`
     // when the Stripe client is unavailable or the call fails.
-    let direct_account = match pg_pool(&state) {
+    let direct_account = match payments_pool(&state) {
         Ok(pool) => match crate::stripe_accounts::creator_payment_account(pool, user_id).await? {
             Some(acct) if acct.mode == ChargeMode::Direct => acct.account_id,
             _ => None,
@@ -3273,7 +3273,7 @@ pub async fn create_tier(
         {
             Ok(id) => id,
             Err(e) => {
-                if let Ok(pool) = pg_pool(&state) {
+                if let Ok(pool) = payments_pool(&state) {
                     let _ = sqlx::query("DELETE FROM mm_subscription_tiers WHERE id = $1")
                         .bind(tier.id)
                         .execute(pool)
@@ -3297,7 +3297,7 @@ pub async fn create_tier(
     // the tier row already exists, so we surface the error rather than returning a
     // success that describes permissions the database does not actually hold.
     let permissions = req.permissions.unwrap_or_default();
-    if let Ok(pool) = pg_pool(&state) {
+    if let Ok(pool) = payments_pool(&state) {
         let perm_json = serde_json::to_value(&permissions).map_err(|e| {
             tracing::error!(tier_id = %tier.id, error = %e, "serializing tier permissions failed");
             MMError::api(ErrorCode::Internal, "failed to serialize tier permissions")
@@ -3367,7 +3367,7 @@ pub async fn update_tier(
     if let Some(u) = req.badge_url.as_deref() {
         validate_badge_url(u, state.config().server.public_url.as_deref())?;
     }
-    let pool = pg_pool(&state)?;
+    let pool = payments_pool(&state)?;
     let user_id = auth.user_id.0.as_str();
 
     // Fetch existing tier and verify ownership.
@@ -3463,7 +3463,7 @@ pub async fn delete_tier(
     Path(tier_id): Path<Uuid>,
 ) -> Result<axum::http::StatusCode, ApiError> {
     require_subscriptions(&state)?;
-    let pool = pg_pool(&state)?;
+    let pool = payments_pool(&state)?;
     let user_id = auth.user_id.0.as_str();
 
     // Verify ownership.
@@ -3513,7 +3513,7 @@ pub async fn list_creator_tiers(
     Path(creator_id): Path<String>,
 ) -> Result<Json<TierListResponse>, ApiError> {
     require_subscriptions(&state)?;
-    let pool = pg_pool(&state)?;
+    let pool = payments_pool(&state)?;
 
     // Show creator's own tiers first; for any tier_level the creator hasn't
     // overridden, fall back to the platform default (creator_user_id IS NULL).
@@ -3699,7 +3699,7 @@ async fn end_lapsed(
 /// Ends the lapsed pending cancels (see [`end_lapsed_cancellations`]); mm-server
 /// calls it every 5 minutes. A failed pass is logged and the next one tries again.
 pub async fn sweep_lapsed_cancellations(state: &SharedState) {
-    let Some(pool) = state.pg_pool.as_ref() else {
+    let Some(pool) = state.payments_pool() else {
         return;
     };
     match end_lapsed_cancellations(state, pool, None).await {
@@ -3779,7 +3779,7 @@ pub async fn create_subscription(
     Json(req): Json<CreateSubscriptionRequest>,
 ) -> Result<Json<CreateSubscriptionResponse>, ApiError> {
     require_subscriptions(&state)?;
-    let pool = pg_pool(&state)?;
+    let pool = payments_pool(&state)?;
     let user_id = auth.user_id.0.as_str();
 
     // Fetch the tier.
@@ -4107,7 +4107,7 @@ pub async fn cancel_subscription(
     Path(subscription_id): Path<Uuid>,
 ) -> Result<axum::http::StatusCode, ApiError> {
     require_subscriptions(&state)?;
-    let pool = pg_pool(&state)?;
+    let pool = payments_pool(&state)?;
     let user_id = auth.user_id.0.as_str();
     let sub = load_owned_sub(&state, pool, subscription_id, user_id).await?;
 
@@ -4339,7 +4339,7 @@ pub async fn resume_subscription(
     Path(subscription_id): Path<Uuid>,
 ) -> Result<Json<ResumeSubscriptionResponse>, ApiError> {
     require_subscriptions(&state)?;
-    let pool = pg_pool(&state)?;
+    let pool = payments_pool(&state)?;
     let user_id = auth.user_id.0.as_str();
     let sub = load_owned_sub(&state, pool, subscription_id, user_id).await?;
 
@@ -4432,7 +4432,7 @@ pub async fn change_subscription_tier(
     Json(req): Json<ChangeTierRequest>,
 ) -> Result<Json<Value>, ApiError> {
     require_subscriptions(&state)?;
-    let pool = pg_pool(&state)?;
+    let pool = payments_pool(&state)?;
     let user_id = auth.user_id.0.as_str();
     let sub = load_owned_sub(&state, pool, subscription_id, user_id).await?;
     if !matches!(sub.status.as_str(), "active" | "past_due") {
@@ -4574,7 +4574,7 @@ pub async fn list_subscriptions(
     State(state): State<SharedState>,
 ) -> Result<Json<SubscriptionListResponse>, ApiError> {
     require_subscriptions(&state)?;
-    let pool = pg_pool(&state)?;
+    let pool = payments_pool(&state)?;
     let user_id = auth.user_id.0.as_str();
 
     // A pending cancel past its period end reads `cancelled`, not `active`.
@@ -4959,7 +4959,7 @@ async fn settle_mock_subscription(
     auth: &AuthUser,
     auto: bool,
 ) -> Result<String, MMError> {
-    let pool = pg_pool(state)?;
+    let pool = payments_pool(state)?;
     let row: Option<SubscriptionChangeRow> = sqlx::query_as(
         "SELECT id, subscriber_user_id, creator_user_id, room_id
          FROM mm_subscriptions WHERE id = $1",

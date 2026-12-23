@@ -432,8 +432,7 @@ async fn room_top_donors(
 
 fn pool(state: &SharedState) -> Result<&sqlx::PgPool, ApiError> {
     state
-        .pg_pool
-        .as_ref()
+        .payments_pool()
         .ok_or_else(|| {
             MMError::api(ErrorCode::MonetizationDisabled, "Monetization not enabled").into()
         })

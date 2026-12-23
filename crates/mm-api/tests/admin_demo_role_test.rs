@@ -48,7 +48,7 @@ const REFUSED: StatusCode = StatusCode::UNAUTHORIZED;
 /// Which router the test server mounts. Both nest `admin::routes` under `/_mm/admin/v1`.
 #[derive(Clone, Copy)]
 enum Surface {
-    /// The admin port: `mm_api::admin_router`, monetization off (`pg_pool` None).
+    /// The admin port: `mm_api::admin_router`, monetization off.
     Admin,
     /// The public client port: `mm_api::client_router`. The three ad reads were exposed here.
     Client,
@@ -78,7 +78,7 @@ async fn start_on(surface: Surface) -> Option<String> {
     .expect("settings boot");
 
     let hs_client = HomeserverClient::new(DEAD.into(), String::new(), "@bot:example.org".into());
-    let signup_pool = db.pool().clone();
+    let db_pool = db.pool().clone();
     let state: SharedState = Arc::new(AppState {
         sfu: Box::new(CircuitBreakerAdapter::new(LiveKitAdapter::new(
             DEAD.into(),
@@ -94,7 +94,7 @@ async fn start_on(surface: Surface) -> Option<String> {
         settings,
         metrics: Metrics::new(),
         started_at: std::time::Instant::now(),
-        pg_pool: None,
+        payments_on: false,
         stripe_client: None,
         payment_registry: None,
         lnurl_client: mm_payment::lnurl::LnurlPayClient::new(),
@@ -110,7 +110,7 @@ async fn start_on(surface: Surface) -> Option<String> {
             DEAD,
             String::new(),
         )),
-        signup_pool,
+        db_pool,
         announcement_cache: Arc::new(moka::future::Cache::builder().max_capacity(1).build()),
         feed_cache: Arc::new(moka::future::Cache::builder().max_capacity(10).build()),
         feed_limiter: mm_api::rate_limit::SignupRateLimiter::new(1800),
@@ -543,7 +543,7 @@ async fn the_ad_reads_need_a_token_on_the_public_client_router_too() {
 }
 
 /// The GPU provider routes (`admin_fleet_providers`) are on the admin router whether or not
-/// monetization is on: the state here has no `pg_pool`, as with monetization off, and they
+/// monetization is on: it is off in the state here, and they
 /// still answer. They follow the role contract: the demo role reads the structure and acts
 /// on nothing, and no token reads nothing. Paths and bodies are valid, so every refusal
 /// comes from the handler's own check.

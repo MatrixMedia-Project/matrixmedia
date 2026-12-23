@@ -151,7 +151,7 @@ struct LocalSub {
 /// run is recorded as skipped (checked=0, error set) so the dashboard
 /// shows why there is nothing to compare.
 pub async fn run_once(state: &SharedState) -> Result<Uuid, ApiError> {
-    let pool = crate::guards::pg_pool(state)?.clone();
+    let pool = crate::guards::payments_pool(state)?.clone();
     let run_id = Uuid::new_v4();
     sqlx::query("INSERT INTO mm_subscription_reconcile_runs (id) VALUES ($1)")
         .bind(run_id)
@@ -500,7 +500,7 @@ mod tests {
 }
 
 pub async fn latest_runs(state: &SharedState, limit: i64) -> Result<Value, ApiError> {
-    let pool = crate::guards::pg_pool(state)?.clone();
+    let pool = crate::guards::payments_pool(state)?.clone();
     let rows = sqlx::query(
         "SELECT id, started_at, finished_at, checked, mismatches, error
          FROM mm_subscription_reconcile_runs ORDER BY started_at DESC LIMIT $1",

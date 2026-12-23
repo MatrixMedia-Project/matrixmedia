@@ -5,7 +5,7 @@
 //! (long-term mechanism); `hmackey` is `md5(username:realm:password)` so the
 //! cleartext password exists only in flight and never here.
 //!
-//! Backed by `signup_pool` (the always-present `PgPool` on `AppState`),
+//! Backed by `db_pool` (the always-present `PgPool` on `AppState`),
 //! matching the modern feature-module pattern (signups/feed_db/moderation).
 //! Postgres-only; this table is never created in SQLite.
 

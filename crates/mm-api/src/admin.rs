@@ -435,7 +435,7 @@ async fn admin_list_recordings(
     let links = RecordingLinks::from_config(&state.config());
     let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
     let tracks = state.db.get_ready_caption_tracks(&ids).await?;
-    let (mut jobs, encrypted) = match &state.pg_pool {
+    let (mut jobs, encrypted) = match state.payments_pool() {
         Some(pool) => tokio::try_join!(
             crate::caption_tracker::source_jobs(pool, &ids),
             encrypted_recordings(pool, &ids),
@@ -528,7 +528,7 @@ async fn admin_cleanup_recordings(
     let deleted = crate::recording_files::delete_older_than(&state, cutoff).await?;
 
     if let Some(switch) = state.origin_switch() {
-        let pool = state.signup_pool.clone();
+        let pool = state.db_pool.clone();
         tokio::spawn(async move { crate::recording_files::delete_pending(&pool, &switch).await });
     }
 
@@ -555,8 +555,7 @@ async fn admin_list_donations(
 ) -> Result<Json<Value>, ApiError> {
     auth.require_admin()?;
     let pool = state
-        .pg_pool
-        .as_ref()
+        .payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::MonetizationDisabled, "Monetization not enabled"))?;
 
     let limit = q.limit.unwrap_or(50).min(200);
@@ -617,8 +616,7 @@ async fn admin_update_donation_status(
 ) -> Result<Json<Value>, ApiError> {
     admin.require_admin()?;
     let pool = state
-        .pg_pool
-        .as_ref()
+        .payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::MonetizationDisabled, "Monetization not enabled"))?;
 
     let valid = ["pending", "succeeded", "failed", "refunded"];
@@ -675,8 +673,7 @@ async fn admin_lightning_stats(
 ) -> Result<Json<Value>, ApiError> {
     auth.require_admin()?;
     let pool = state
-        .pg_pool
-        .as_ref()
+        .payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::MonetizationDisabled, "Monetization not enabled"))?;
 
     // Pull all relevant rows once, aggregate in-memory. The donations table
@@ -842,8 +839,7 @@ async fn admin_list_subscriptions(
 ) -> Result<Json<Value>, ApiError> {
     auth.require_admin()?;
     let pool = state
-        .pg_pool
-        .as_ref()
+        .payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::MonetizationDisabled, "Monetization not enabled"))?;
 
     let limit = q.limit.unwrap_or(200).clamp(1, 1000);
@@ -901,8 +897,7 @@ async fn admin_list_content_gates(
 ) -> Result<Json<Value>, ApiError> {
     auth.require_admin()?;
     let pool = state
-        .pg_pool
-        .as_ref()
+        .payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::MonetizationDisabled, "Monetization not enabled"))?;
 
     // Left-join the creator's tier at min_tier_level so we can return tier_name.
@@ -949,8 +944,7 @@ async fn admin_remove_content_gate(
 ) -> Result<Json<Value>, ApiError> {
     admin.require_admin()?;
     let pool = state
-        .pg_pool
-        .as_ref()
+        .payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::MonetizationDisabled, "Monetization not enabled"))?;
 
     // A recording opens with its host's gate, as in `delete_gate`. A row written by anyone else
@@ -992,8 +986,7 @@ async fn admin_set_onboarding(
 ) -> Result<Json<Value>, ApiError> {
     admin.require_admin()?;
     let pool = state
-        .pg_pool
-        .as_ref()
+        .payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::MonetizationDisabled, "Monetization not enabled"))?;
 
     sqlx::query("UPDATE mm_creator_profiles SET onboarding_complete = $1, updated_at = now() WHERE user_id = $2")
@@ -1015,8 +1008,7 @@ async fn admin_list_creators(
 ) -> Result<Json<Value>, ApiError> {
     auth.require_admin()?;
     let pool = state
-        .pg_pool
-        .as_ref()
+        .payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::MonetizationDisabled, "Monetization not enabled"))?;
 
     let rows = sqlx::query_as::<_, mm_db::models::CreatorProfile>(
@@ -1088,7 +1080,7 @@ async fn platform_metrics_summary(
     // Stream + participant counts via direct SQL on the PG pool. If
     // monetization is off there's no PG pool, so report zeros.
     let (active_streams, active_participants, donations_total_cents, subscriptions_active) =
-        if let Some(pool) = state.pg_pool.as_ref() {
+        if let Some(pool) = state.payments_pool() {
             let streams: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*)::BIGINT FROM mm_streams WHERE status = 'active'",
             )
@@ -1136,7 +1128,7 @@ async fn platform_revenue(
     State(state): State<SharedState>,
 ) -> Result<Json<Value>, ApiError> {
     auth.require_admin()?;
-    let Some(pool) = state.pg_pool.as_ref() else {
+    let Some(pool) = state.payments_pool() else {
         return Ok(Json(json!({
             "enabled": false,
             "reason": "monetization disabled",
@@ -1214,7 +1206,7 @@ async fn platform_federation(
 
     // Remote server breakdown (best-effort from mm_participants). A share-link guest has no
     // server.
-    let remote_servers: Vec<Value> = if let Some(pool) = state.pg_pool.as_ref() {
+    let remote_servers: Vec<Value> = if let Some(pool) = state.payments_pool() {
         #[derive(sqlx::FromRow)]
         struct ServerRow {
             server: String,
@@ -1436,7 +1428,7 @@ async fn synapse_deactivate_user(
     // out for good, then take its rows out of the catalogue.
     let op = crate::moderation::operator_id(&admin, &state);
     mm_db::moderation_db::set_user_suspended(
-        &state.signup_pool,
+        &state.db_pool,
         &user_id,
         true,
         &op,
@@ -1674,7 +1666,7 @@ async fn admin_get_ad_stats(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     admin.require_admin()?;
-    let pool = state.pg_pool.as_ref()
+    let pool = state.payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::FeatureDisabled, "no database"))?;
 
     // An impression is a billable switch, not a decision (MD1); same counts as the creator's.
@@ -1702,7 +1694,7 @@ async fn admin_ad_analytics(
     State(state): State<SharedState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     admin.require_admin()?;
-    let pool = state.pg_pool.as_ref()
+    let pool = state.payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::FeatureDisabled, "no database"))?;
 
     // An impression is a billable switch, not a decision (MD1); same counts as per ad.
@@ -1967,7 +1959,7 @@ async fn system_health(
     };
 
     // PG pool statistics (if configured).
-    let pg_pool_stats = state.pg_pool.as_ref().map(|p| {
+    let pg_pool_stats = state.payments_pool().map(|p| {
         json!({
             "size": p.size(),
             "idle": p.num_idle(),
@@ -2011,7 +2003,7 @@ async fn system_health(
 // All three honour the existing `AdminAuth` extractor and reject `AdminRole::Demo`
 // (the banner text is operator data, and the demo dashboard never fetches it).
 //
-// `signup_pool` (always-present) is used — announcements MUST work on
+// `db_pool` (always-present) is used — announcements MUST work on
 // instances with monetization disabled.
 //
 // Create + delete invalidate the moka cache immediately so the next client
@@ -2143,7 +2135,7 @@ async fn admin_create_announcement(
         created_by: admin.user_id.as_deref(),
     };
 
-    let id = mm_db::announcements::create(&state.signup_pool, &create)
+    let id = mm_db::announcements::create(&state.db_pool, &create)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?;
 
@@ -2159,7 +2151,7 @@ async fn admin_list_announcements(
     State(state): State<SharedState>,
 ) -> Result<Json<Value>, ApiError> {
     admin.require_admin()?;
-    let rows = mm_db::announcements::list_all(&state.signup_pool, 100)
+    let rows = mm_db::announcements::list_all(&state.db_pool, 100)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?;
     let count = rows.len();
@@ -2188,7 +2180,7 @@ async fn admin_expire_announcement(
     Path(id): Path<i64>,
 ) -> Result<Json<Value>, ApiError> {
     admin.require_admin()?;
-    let ok = mm_db::announcements::expire_now(&state.signup_pool, id)
+    let ok = mm_db::announcements::expire_now(&state.db_pool, id)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?;
     if !ok {
@@ -2207,7 +2199,7 @@ async fn admin_expire_announcement(
 //   - GET    /server-requests           — ADMIN role only
 //   - PUT    /server-requests/{id}/status — ADMIN role only
 //
-// All three use `signup_pool` so the feature works when monetization is
+// All three use `db_pool` so the feature works when monetization is
 // disabled (same approach as announcements). A fire-and-forget webhook
 // notification is sent after a successful insert when
 // `MM_SERVER_REQUEST_WEBHOOK_URL` is set.
@@ -2273,7 +2265,7 @@ async fn admin_create_server_request(
         );
     }
 
-    let pool = &state.signup_pool;
+    let pool = &state.db_pool;
 
     let row: ServerRequestRow = sqlx::query_as::<_, ServerRequestRow>(
         "INSERT INTO mm_server_requests \
@@ -2337,7 +2329,7 @@ async fn admin_list_server_requests(
 ) -> Result<Json<Value>, ApiError> {
     admin.require_admin()?;
 
-    let pool = &state.signup_pool;
+    let pool = &state.db_pool;
 
     let rows: Vec<ServerRequestRow> = sqlx::query_as::<_, ServerRequestRow>(
         "SELECT id, org_name, contact_email, region, instance_size, \
@@ -2394,7 +2386,7 @@ async fn admin_update_server_request_status(
         .into());
     }
 
-    let pool = &state.signup_pool;
+    let pool = &state.db_pool;
 
     let row: Option<ServerRequestRow> = sqlx::query_as::<_, ServerRequestRow>(
         "UPDATE mm_server_requests \
@@ -2763,7 +2755,7 @@ async fn admin_reset_stream_permissions(
     )
     .bind(&room_id)
     .bind(actor)
-    .fetch_optional(&state.signup_pool)
+    .fetch_optional(&state.db_pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
     let Some(previous_owner) = previous_owner else {

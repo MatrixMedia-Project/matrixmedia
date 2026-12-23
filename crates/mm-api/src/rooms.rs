@@ -132,35 +132,35 @@ async fn claim_owner(
     let me = auth.user_id.0.as_str();
     require_room_control(&state.config(), &state.hs_client, me, &room_id).await?;
 
-    let cur = load_permissions(&state, &room_id).await?;
-    if let Some(owner) = cur.owner_user_id.as_deref() {
-        if owner != me {
-            return Err(MMError::api(
-                ErrorCode::Forbidden,
-                format!("room is already owned by {owner}"),
-            )
-            .into());
-        }
-        return Ok(Json(cur));
+    let mut cur = load_permissions(&state, &room_id).await?;
+    if cur.owner_user_id.is_none() {
+        sqlx::query(
+            "INSERT INTO mm_room_stream_hosts
+                (matrix_room_id, mode, owner_user_id, allowed_user_ids, updated_at)
+             VALUES ($1, 'open', $2, ARRAY[$2], now())
+             ON CONFLICT (matrix_room_id) DO UPDATE
+                SET owner_user_id = EXCLUDED.owner_user_id,
+                    allowed_user_ids = EXCLUDED.allowed_user_ids,
+                    updated_at = now()
+             WHERE mm_room_stream_hosts.owner_user_id IS NULL",
+        )
+        .bind(&room_id)
+        .bind(me)
+        .execute(pool)
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?;
+        // Who owns the room now is not known from the INSERT: it changes nothing when
+        // someone else claimed the room after it was read above.
+        cur = load_permissions(&state, &room_id).await?;
     }
 
-    sqlx::query(
-        "INSERT INTO mm_room_stream_hosts
-            (matrix_room_id, mode, owner_user_id, allowed_user_ids, updated_at)
-         VALUES ($1, 'open', $2, ARRAY[$2], now())
-         ON CONFLICT (matrix_room_id) DO UPDATE
-            SET owner_user_id = EXCLUDED.owner_user_id,
-                allowed_user_ids = EXCLUDED.allowed_user_ids,
-                updated_at = now()
-         WHERE mm_room_stream_hosts.owner_user_id IS NULL",
-    )
-    .bind(&room_id)
-    .bind(me)
-    .execute(pool)
-    .await
-    .map_err(|e| MMError::Database(e.to_string()))?;
-
-    Ok(Json(load_permissions(&state, &room_id).await?))
+    let refusal = match cur.owner_user_id.as_deref() {
+        Some(owner) if owner == me => return Ok(Json(cur)),
+        Some(owner) => format!("room is already owned by {owner}"),
+        // Only when an administrator removes the claim in this very moment.
+        None => "the claim was removed; try again".to_owned(),
+    };
+    Err(MMError::api(ErrorCode::Forbidden, refusal).into())
 }
 
 /// Permission gate used by stream creation.

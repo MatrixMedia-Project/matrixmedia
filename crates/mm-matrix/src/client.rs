@@ -91,16 +91,20 @@ pub struct PowerLevelsContent {
     pub users_default: i64,
 }
 
-/// One numeric level: an integer or an integer string (rooms before v10);
-/// anything else (float, null, junk) gives `default`.
+/// A level as Synapse reads it: an integer, a number whose fraction is cut off
+/// (rooms before v6) or an integer string (rooms before v10).
+fn read_level(value: &serde_json::Value) -> Option<i64> {
+    value
+        .as_i64()
+        // `as` cuts towards zero, and gives the nearest end for a number out of range.
+        .or_else(|| value.as_f64().map(|f| f as i64))
+        .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
+}
+
+/// One numeric level; anything [`read_level`] does not know gives `default`.
 fn lenient_level<'de, D: serde::Deserializer<'de>>(d: D, default: i64) -> Result<i64, D::Error> {
     let value = Option::<serde_json::Value>::deserialize(d)?;
-    Ok(value
-        .and_then(|v| {
-            v.as_i64()
-                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
-        })
-        .unwrap_or(default))
+    Ok(value.as_ref().and_then(read_level).unwrap_or(default))
 }
 
 fn level_state_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
@@ -115,8 +119,8 @@ fn level_users_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D:
     lenient_level(d, 0)
 }
 
-/// A `users`/`events` map: integers, and integer strings as rooms before
-/// v10 allow; other entries are dropped.
+/// A `users`/`events` map of levels; entries [`read_level`] does not know are
+/// dropped.
 fn level_map<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<std::collections::HashMap<String, i64>, D::Error> {
@@ -126,12 +130,7 @@ fn level_map<'de, D: serde::Deserializer<'de>>(
     };
     Ok(map
         .into_iter()
-        .filter_map(|(k, v)| {
-            let level = v
-                .as_i64()
-                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))?;
-            Some((k, level))
-        })
+        .filter_map(|(k, v)| Some((k, read_level(&v)?)))
         .collect())
 }
 
@@ -1800,6 +1799,32 @@ mod tests {
         assert_eq!(pl.events.get("dev.matrixmedia.room_config"), Some(&100));
         assert!(levels(json!({"events": null})).events.is_empty());
         assert!(levels(json!({})).events.is_empty());
+    }
+
+    /// Rooms before version 6 may hold numbers with a fraction. Synapse cuts it off.
+    #[test]
+    fn levels_with_a_fraction_are_read_as_whole_numbers() {
+        let power = RoomPower {
+            levels: levels(json!({
+                "users": {"@admin:x": 100.0, "@mod:x": 50, "@almost:x": 99.9, "@none:x": 0.0, "@low:x": -0.5},
+                "events": {"m.room.name": 75.0, "m.room.topic": 1e2},
+                "state_default": 100.0, "events_default": 1.5, "users_default": 50.9
+            })),
+            privileged_creators: vec![],
+        };
+        let level = |user| power.level_of(user);
+        assert_eq!((level("@admin:x"), level("@almost:x")), (100, 99));
+        assert_eq!((level("@none:x"), level("@low:x")), (0, 0));
+        assert_eq!(level("@fan:x"), 50, "users_default");
+        assert_eq!(power.levels.events_default, 1);
+        assert_eq!(power.creators(), ["@admin:x"]);
+        assert!(power.can_send_state("@admin:x", "dev.matrixmedia.room_config"));
+        assert!(!power.can_send_state("@mod:x", "dev.matrixmedia.room_config"));
+        assert!(!power.can_send_state("@mod:x", "m.room.name"));
+        assert!(!power.can_send_state("@almost:x", "m.room.topic"));
+        // A number too large for a level is still the highest or the lowest.
+        let far = levels(json!({"users": {"@a:x": 1e300, "@b:x": -1e300}}));
+        assert_eq!((far.users["@a:x"], far.users["@b:x"]), (i64::MAX, i64::MIN));
     }
 
     #[test]

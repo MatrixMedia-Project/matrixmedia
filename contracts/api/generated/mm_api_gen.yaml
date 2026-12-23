@@ -1817,6 +1817,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: 'MM_SFU_UNAVAILABLE: the media server did not confirm it, and the recording may still be running'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
       security:
       - mm_jwt: []
   /_mm/client/v1/streams/{id}/resume:

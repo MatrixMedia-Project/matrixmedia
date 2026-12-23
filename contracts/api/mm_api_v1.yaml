@@ -5055,6 +5055,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/StreamNotFound"
+        "503":
+          $ref: "#/components/responses/SfuUnavailable"
 
   /_mm/client/v1/streams/{stream_id}/rotate-key:
     post:

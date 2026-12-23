@@ -6,8 +6,12 @@
 //! Only a recording that should be running goes on: its row is the stream's newest and says
 //! `recording`. So one that its host paused, or that was deleted or is over, stays as it is.
 //! And it does not go on for ever: a disk that is full fails the next part as well.
+//!
+//! The same sweep settles what is left when the answer to a pause or a press was lost
+//! ([`disagree`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use mm_core::switch_client::switch_source_id;
 use mm_core::types::StreamId;
@@ -16,7 +20,8 @@ use crate::recording_start::{
     LostPart, LostRecorder, RecordingStart, StartFailure, log_stopped, try_turn,
 };
 use crate::state::SharedState;
-use crate::stream_pause::SourceState;
+use crate::stream_lifecycle::{END_SWITCH_CALL_TIMEOUT, SWITCH_LIST_TIMEOUT_SECS, switch_call_value};
+use crate::stream_pause::{SourceState, switch_source_states_within};
 
 /// A recording that has had this many parts in the last hour does not go on by itself.
 const MAX_PARTS_AN_HOUR: i64 = 5;
@@ -26,22 +31,23 @@ const MAX_TRIES: u32 = 5;
 /// and every try may take a while.
 const MAX_FAILURES_A_SWEEP: u32 = 3;
 
-/// A recording that should be running.
+/// A recording that should be running, or that is paused.
 #[derive(Debug, sqlx::FromRow)]
-pub(crate) struct Running {
+pub(crate) struct Open {
     id: String,
     stream_id: String,
+    paused: bool,
 }
 
-/// The recordings that mm-switch should be making now.
-pub(crate) async fn running(state: &SharedState) -> Vec<Running> {
+/// The recordings that mm-switch should be making now, and the paused ones.
+pub(crate) async fn open(state: &SharedState) -> Vec<Open> {
     let (Some(pool), Some(_)) = (state.pg_pool.as_ref(), state.origin_switch_ref()) else {
         return Vec::new();
     };
     sqlx::query_as(
-        "SELECT r.id, r.stream_id
+        "SELECT r.id, r.stream_id, r.status = 'paused' AS paused
            FROM mm_recordings r JOIN mm_streams s ON s.id = r.stream_id
-          WHERE r.status = 'recording' AND r.egress_id LIKE 'mm-switch:%'
+          WHERE r.status IN ('recording', 'paused') AND r.egress_id LIKE 'mm-switch:%'
             AND s.status = 'active' AND s.paused_since IS NULL
             AND NOT EXISTS (SELECT 1 FROM mm_recordings n
                              WHERE n.stream_id = r.stream_id AND n.created_at > r.created_at)",
@@ -49,7 +55,7 @@ pub(crate) async fn running(state: &SharedState) -> Vec<Running> {
     .fetch_all(pool)
     .await
     .unwrap_or_else(|e| {
-        tracing::warn!(error = %e, "could not read which recordings should be running");
+        tracing::warn!(error = %e, "could not read which recordings are open");
         Vec::new()
     })
 }
@@ -69,10 +75,55 @@ fn lost_recorder(source: &SourceState, recording_id: &str) -> Option<LostRecorde
     }
 }
 
-/// The recordings whose next part did not start.
+/// Is the recorder of this recording at work while the row says `paused`, or the other way
+/// round?
+fn disagree(source: &SourceState, recording: &Open) -> bool {
+    source.active
+        && !source.paused
+        && source.recording_id.as_ref().is_none_or(|id| *id == recording.id)
+        && source.recorder.as_deref() == Some(if recording.paused { "recording" } else { "paused" })
+}
+
+/// Make the row and the recorder say `paused`, both, if they still [`disagree`]. A recorder
+/// stays paused only when its host asked for that; and one that runs under a paused row was
+/// started by a press that its host was told has failed.
+async fn settle(state: &SharedState, recording: &Open) -> Result<(), String> {
+    let (Some(pool), Some(switch)) = (state.pg_pool.as_ref(), state.origin_switch()) else {
+        return Ok(());
+    };
+    // Its host is at it right now.
+    let Some(_turn) = try_turn(&recording.stream_id) else {
+        return Ok(());
+    };
+    let limit = Duration::from_secs(SWITCH_LIST_TIMEOUT_SECS);
+    let now = open(state).await.into_iter().find(|r| r.id == recording.id);
+    let sources = switch_source_states_within(Some(&switch), limit, "a recording waits for the next sweep").await;
+    let source = switch_source_id(&recording.stream_id);
+    let (Some(now), Some(listed)) = (now, sources.as_ref().and_then(|all| all.get(&source))) else {
+        return Ok(());
+    };
+    if !disagree(listed, &now) {
+        return Ok(());
+    }
+    tracing::info!(recording_id = %now.id, "a recording and its recorder disagree; pausing both");
+    if now.paused {
+        return switch_call_value(END_SWITCH_CALL_TIMEOUT, switch.record_pause(&source)).await;
+    }
+    sqlx::query("UPDATE mm_recordings SET status = 'paused' WHERE id = $1 AND status = 'recording'")
+        .bind(&now.id)
+        .execute(pool)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// What the sweeps before have seen.
 #[derive(Default)]
 pub(crate) struct Restarts {
+    /// The recordings whose next part did not start.
     tries: HashMap<String, Tries>,
+    /// Those whose recorder said something else than their row.
+    disagreed: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -88,14 +139,31 @@ impl Restarts {
     pub(crate) async fn run(
         &mut self,
         state: &SharedState,
-        recordings: Vec<Running>,
+        recordings: Vec<Open>,
         sources: &HashMap<String, SourceState>,
     ) {
         self.tries.retain(|id, _| recordings.iter().any(|r| r.id == *id));
+        let disagreed = std::mem::take(&mut self.disagreed);
         let mut failures = 0;
-        for Running { id, stream_id } in recordings {
-            let source = sources.get(&switch_source_id(&stream_id));
-            let Some(recorder) = source.and_then(|source| lost_recorder(source, &id)) else {
+        for recording in recordings {
+            let Some(source) = sources.get(&switch_source_id(&recording.stream_id)) else {
+                continue;
+            };
+            if disagree(source, &recording) {
+                // Not at first sight: when a publisher comes back, mm-switch goes on with its
+                // recording a moment later.
+                if disagreed.contains(&recording.id)
+                    && let Err(e) = settle(state, &recording).await
+                {
+                    tracing::warn!(recording_id = %recording.id, error = %e, "could not pause a recording");
+                }
+                self.disagreed.insert(recording.id);
+                continue;
+            }
+            let Open { id, stream_id, paused: false } = recording else {
+                continue;
+            };
+            let Some(recorder) = lost_recorder(source, &id) else {
                 continue;
             };
             if let Some(tries) = self.tries.get_mut(&id).filter(|tries| tries.wait > 0) {

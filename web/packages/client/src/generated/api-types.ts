@@ -5720,6 +5720,7 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["StreamNotFound"];
+            503: components["responses"]["SfuUnavailable"];
         };
     };
     rotateStreamKey: {

@@ -534,6 +534,89 @@ async fn a_recording_that_its_host_paused_during_the_sweep_stays_paused() {
     }
 }
 
+/// The answer to a pause or to a press was lost, and the row and the recorder say different
+/// things. The host does not see that, so the second sweep that finds it makes both say `paused`.
+#[tokio::test]
+async fn a_recorder_and_a_row_that_disagree_are_both_paused() {
+    for today in BOTH {
+        let mut rig = rig_or_skip!(today);
+        rig.call("POST", "record").await;
+        rig.switch.lock().unwrap().lose_pause = true;
+        let path = format!("/streams/{}/record", rig.stream.id);
+        let (status, _) = rig.s.call("DELETE", &path, Some(&rig.stream.host_user_id), None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(rig.recorder(), Some(("rec1".into(), "paused")));
+        rig.sweep().await;
+        assert_eq!(rig.rows().await, ["rec1 recording"], "not at first sight");
+        rig.sweep().await;
+        assert_eq!(rig.rows().await, ["rec1 paused"], "today = {today}");
+        assert_eq!(rig.recorder(), Some(("rec1".into(), "paused")));
+
+        rig.set_recorder("rec1", "recording");
+        rig.sweep().await;
+        rig.sweep().await;
+        assert_eq!(rig.rows().await, ["rec1 paused"]);
+        assert_eq!(rig.recorder(), Some(("rec1".into(), "paused")), "today = {today}");
+
+        // And then it is left alone.
+        rig.calls();
+        rig.sweep().await;
+        assert_eq!(rig.calls(), ["list"]);
+    }
+}
+
+/// mm-switch itself pauses a recorder while the publisher is away, and goes on a moment after it
+/// is back; the list is older than the turn; and the host may be at it.
+#[tokio::test]
+async fn a_recording_is_paused_by_the_sweep_only_when_that_is_still_so() {
+    for why in ["publisher is back", "resumed meanwhile", "paused meanwhile", "stream paused", "another recording"] {
+        let mut rig = rig_or_skip!(false);
+        rig.call("POST", "record").await;
+        rig.set_recorder("rec1", "paused");
+        let source = rig.source.clone();
+        let running = Recorder { id: rig.id("rec1"), state: "recording" };
+        let mut left = ("rec1 recording", Some(("rec1".to_owned(), "recording")));
+        match why {
+            "publisher is back" => {
+                rig.sweep().await;
+                rig.set_recorder("rec1", "recording");
+                rig.sweep().await;
+                // The next time it is seen for the first time again.
+                rig.set_recorder("rec1", "paused");
+                left.1 = Some(("rec1".into(), "paused"));
+            }
+            "resumed meanwhile" => {
+                rig.sweep().await;
+                rig.switch.lock().unwrap().after_list = Some((source, running));
+            }
+            "paused meanwhile" => {
+                rig.sql("UPDATE mm_recordings SET status = 'paused' WHERE stream_id = '{stream}'").await;
+                rig.set_recorder("rec1", "recording");
+                rig.sweep().await;
+                let paused = Recorder { state: "paused", ..running };
+                rig.switch.lock().unwrap().after_list = Some((source, paused));
+                left = ("rec1 paused", Some(("rec1".into(), "paused")));
+            }
+            "stream paused" => {
+                rig.sql("UPDATE mm_streams SET paused_since = now() WHERE id = '{stream}'").await;
+                rig.sweep().await;
+                left.1 = Some(("rec1".into(), "paused"));
+            }
+            _ => {
+                rig.set_recorder("rec7", "paused");
+                rig.sweep().await;
+                left.1 = Some(("rec7".into(), "paused"));
+            }
+        }
+        rig.calls();
+        rig.sweep().await;
+        assert_eq!(rig.rows().await, [left.0], "{why}");
+        assert_eq!(rig.recorder(), left.1, "{why}");
+        let calls = rig.calls();
+        assert!(calls.iter().all(|c| c == "list"), "{why}: {calls:?}");
+    }
+}
+
 /// One host whose press takes long does not hold up the recordings of the others.
 #[tokio::test]
 async fn the_sweep_does_not_wait_for_a_press() {

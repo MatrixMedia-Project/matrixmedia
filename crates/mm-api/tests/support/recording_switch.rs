@@ -61,6 +61,12 @@ pub struct Switch {
     pub finalise_finds_nothing: bool,
     /// The next finalise is done, and its answer is lost.
     pub lose_finalise: bool,
+    /// The next start is done, and its answer breaks off.
+    pub lose_start: bool,
+    /// The next pause is done, and its answer is lost.
+    pub lose_pause: bool,
+    /// Put there right after the next source list.
+    pub after_list: Option<(String, Recorder)>,
     /// No request gets a usable answer.
     pub down: bool,
     /// How long a start takes, after the recorder is there.
@@ -194,7 +200,13 @@ async fn record(State(shared): State<Shared>, Path(source): Path<String>, body: 
     };
     run(on_start).await;
     tokio::time::sleep(wait).await;
-    answer
+    match std::mem::take(&mut shared.lock().unwrap().lose_start) {
+        true => {
+            let broken = futures::stream::iter([Err::<&str, _>(std::io::Error::other("gone"))]);
+            axum::body::Body::from_stream(broken).into_response()
+        }
+        false => answer,
+    }
 }
 
 async fn pause(State(shared): State<Shared>, Path(source): Path<String>) -> Response {
@@ -216,7 +228,10 @@ async fn pause(State(shared): State<Shared>, Path(source): Path<String>) -> Resp
         (answer, s.on_pause.take())
     };
     run(on_pause).await;
-    answer
+    match std::mem::take(&mut shared.lock().unwrap().lose_pause) {
+        true => down(),
+        false => answer,
+    }
 }
 
 async fn run(sql: Option<(PgPool, String)>) {
@@ -310,5 +325,8 @@ async fn list(State(shared): State<Shared>) -> Response {
             source
         })
         .collect();
+    if let Some((source, recorder)) = s.after_list.take() {
+        s.recorders.insert(source, recorder);
+    }
     Json(json!({ "sources": sources })).into_response()
 }

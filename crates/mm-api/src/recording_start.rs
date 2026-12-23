@@ -153,7 +153,7 @@ impl RecordingStart {
     pub(crate) async fn give_up(&self, part: LostPart) -> Result<(), StartFailure> {
         self.put_away(&part).await?;
         if let Some(pool) = &self.pool {
-            close_part(pool, &part.id).await?;
+            close_parts(pool, &self.stream.id, None).await?;
             track_switch_mp4s(pool, &self.switch, &self.stream.id).await;
         }
         Ok(())
@@ -193,11 +193,11 @@ impl RecordingStart {
         let Some(part) = lost else {
             let open = self.open_part().await?;
             let previous = open.clone().map(|part| Previous { id: part.id, must_run: false });
-            return self.start_after(open, None, previous).await;
+            return self.start_after(open, previous).await;
         };
         let failed = self.put_away(&part).await?;
         let previous = Previous { id: part.id.clone(), must_run: true };
-        let started = self.start_after(None, Some(part.id.clone()), Some(previous)).await;
+        let started = self.start_after(None, Some(previous)).await;
         // Nobody goes on with it, so it is closed here.
         if failed
             && matches!(started, Err(StartFailure::Overtaken))
@@ -208,13 +208,12 @@ impl RecordingStart {
         started
     }
 
-    /// Go on with the part that is `open`, or else start the next one. `over`: a part that is
-    /// known to have no recorder. It is closed together with the row of the next one, so a start
-    /// that fails changes nothing.
+    /// Go on with the part that is `open`, or else start the next one. A part that has no
+    /// recorder any more is closed together with the row of the next one, so a start that fails
+    /// changes nothing.
     async fn start_after(
         &self,
         mut open: Option<OpenPart>,
-        mut over: Option<String>,
         previous: Option<Previous>,
     ) -> Result<String, StartFailure> {
         // Read before anything starts: a recording whose tier is unknown must not be made.
@@ -235,7 +234,7 @@ impl RecordingStart {
         loop {
             let e = match (self.ask(&asked, captions).await, open.as_ref().filter(|part| part.id == asked)) {
                 (Ok(()), Some(part)) => return self.resumed(part).await,
-                (Ok(()), None) => return self.started(asked, over, previous, min_tier_level).await,
+                (Ok(()), None) => return self.started(asked, previous, min_tier_level).await,
                 (Err(e), _) => e,
             };
             tracing::info!(stream_id = %self.stream.id, asked, answer = %e, "mm-switch does not record this part");
@@ -249,7 +248,6 @@ impl RecordingStart {
                 RecordStartError::SourceNotFound(_) => return Err(StartFailure::NoSource),
                 RecordStartError::IdTaken(_) if moves < MAX_MOVES => {
                     moves += 1;
-                    over = over.or(open.take_if(|part| part.id == asked).map(|part| part.id));
                     asked = new_id();
                 }
                 RecordStartError::RecorderOver { recording_id, failed, kept } if moves < MAX_MOVES => {
@@ -262,7 +260,6 @@ impl RecordingStart {
                     }
                     // The recorder of another part was only in the way: ask for the same again.
                     if recording_id == asked {
-                        over = over.or(open.take_if(|part| part.id == asked).map(|part| part.id));
                         asked = new_id();
                     }
                 }
@@ -291,12 +288,12 @@ impl RecordingStart {
                 RecordStartError::UnsupportedCodec(_) => {
                     // mm-switch looks at the codec only when it has no recorder, so the open
                     // part is over.
-                    if let (Some(pool), Some(part)) = (&self.pool, over.or(open.map(|part| part.id))) {
-                        close_part(pool, &part).await?;
+                    if let Some(pool) = &self.pool {
+                        close_parts(pool, &self.stream.id, None).await?;
                         track_switch_mp4s(pool, &self.switch, &self.stream.id).await;
-                        if by_itself {
-                            log_stopped(&part, &self.stream.id, "its video cannot be recorded any more");
-                        }
+                    }
+                    if let Some(Previous { id, must_run: true }) = &previous {
+                        log_stopped(id, &self.stream.id, "its video cannot be recorded any more");
                     }
                     return Err(MMError::api(
                         ErrorCode::InvalidRequest,
@@ -370,18 +367,17 @@ impl RecordingStart {
         Err(MMError::api(ErrorCode::InvalidRequest, "this recording has ended; press record again").into())
     }
 
-    /// mm-switch has started the new part `id`: write its row, and close the part before it.
+    /// mm-switch has started the new part `id`: write its row, and close the parts before it.
     async fn started(
         &self,
         id: String,
-        over: Option<String>,
         previous: Option<Previous>,
         min_tier_level: Option<i32>,
     ) -> Result<String, StartFailure> {
         let Some(pool) = &self.pool else {
             return Ok(id);
         };
-        let written = self.write_row(pool, &id, over.as_deref(), previous, min_tier_level).await;
+        let written = self.write_row(pool, &id, previous, min_tier_level).await;
         let failure = match written {
             Ok(true) => None,
             Ok(false) => Some(StartFailure::Overtaken),
@@ -396,10 +392,8 @@ impl RecordingStart {
             self.discard(&id).await;
             return Err(failure);
         }
-        if over.is_some() {
-            track_switch_mp4s(pool, &self.switch, &self.stream.id).await;
-        }
-        tracing::info!(recording_id = %id, closed = ?over, "mm-switch recording started");
+        track_switch_mp4s(pool, &self.switch, &self.stream.id).await;
+        tracing::info!(recording_id = %id, "mm-switch recording started");
         Ok(id)
     }
 
@@ -409,7 +403,6 @@ impl RecordingStart {
         &self,
         pool: &PgPool,
         id: &str,
-        over: Option<&str>,
         previous: Option<Previous>,
         min_tier_level: Option<i32>,
     ) -> sqlx::Result<bool> {
@@ -428,9 +421,8 @@ impl RecordingStart {
                 return Ok(status.is_some_and(|status| is_open(&status)));
             }
         }
-        if let Some(part) = over {
-            close_part(&mut *tx, part).await?;
-        }
+        // The recorder of the source is making this one now, so the others have none.
+        close_parts(&mut *tx, &stream.id, Some(id)).await?;
         // The lock on the stream's row makes this and the end of the stream take turns, so the
         // end finds every recording that is written here.
         let written = sqlx::query(
@@ -559,12 +551,20 @@ pub(crate) fn log_stopped(recording_id: &str, stream_id: &str, why: &str) {
     tracing::error!(recording_id, stream_id, why, "a recording has stopped while its stream goes on");
 }
 
-/// Close a part while its stream goes on.
-async fn close_part(db: impl sqlx::PgExecutor<'_>, id: &str) -> sqlx::Result<()> {
+/// Close every open part that mm-switch made of this stream, but `running`, while the stream
+/// goes on.
+async fn close_parts(
+    db: impl sqlx::PgExecutor<'_>,
+    stream_id: &str,
+    running: Option<&str>,
+) -> sqlx::Result<()> {
     sqlx::query(&format!(
-        "UPDATE mm_recordings SET {CLOSED} WHERE id = $1 AND status IN ('recording', 'paused')",
+        "UPDATE mm_recordings SET {CLOSED} \
+         WHERE stream_id = $1 AND id IS DISTINCT FROM $2 \
+           AND status IN ('recording', 'paused') AND egress_id LIKE 'mm-switch:%'",
     ))
-    .bind(id)
+    .bind(stream_id)
+    .bind(running)
     .execute(db)
     .await
     .map(|_| ())

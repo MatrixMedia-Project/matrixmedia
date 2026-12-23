@@ -195,6 +195,31 @@ async fn a_recorder_that_was_closed_leaves_a_ready_part_and_the_next_one_starts(
     }
 }
 
+/// A source has one recorder, so whatever else is open has none: also a part that was left open
+/// behind a newer one. What LiveKit records is not mm-switch's.
+#[tokio::test]
+async fn a_new_part_closes_every_part_before_it() {
+    for today in BOTH {
+        for codec in [false, true] {
+            let rig = rig_or_skip!(today);
+            for (part, status) in [("rec1", "recording"), ("rec2", "paused"), ("seg3", "recording")] {
+                rig.row(part, status).await;
+                rig.switch.lock().unwrap().files.insert(rig.id(part));
+            }
+            rig.sql("UPDATE mm_recordings SET egress_id = 'EG_x' WHERE id = '{stream}_seg3'").await;
+            if codec {
+                rig.switch.lock().unwrap().h264.insert(rig.source.clone());
+                assert_eq!(rig.press().await.0, StatusCode::BAD_REQUEST);
+                assert_eq!(rig.rows().await, ["rec1 ready", "rec2 ready", "seg3 recording"]);
+            } else {
+                assert_eq!(rig.part_of(rig.press().await), "rec3", "today = {today}");
+                let rows = ["rec1 ready", "rec2 ready", "seg3 recording", "rec3 recording"];
+                assert_eq!(rig.rows().await, rows, "today = {today}");
+            }
+        }
+    }
+}
+
 /// A recorder that failed while no part was open is only in the way.
 #[tokio::test]
 async fn a_dead_recorder_of_a_closed_part_is_put_away() {

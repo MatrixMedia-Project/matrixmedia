@@ -48,9 +48,15 @@ fn v6_is_forbidden(ip: Ipv6Addr) -> bool {
     if ip.is_loopback() || ip.is_unspecified() {
         return true;
     }
-    let s0 = ip.segments()[0];
+    let [s0, s1, s2, ..] = ip.segments();
     // ULA fc00::/7, link-local fe80::/10 and multicast ff00::/8.
     if (s0 & 0xfe00) == 0xfc00 || (s0 & 0xffc0) == 0xfe80 || ip.is_multicast() {
+        return true;
+    }
+    // NAT64 with a prefix of the network's own, 64:ff9b:1::/48 (RFC 8215), and Teredo
+    // 2001::/32 (RFC 4380) lead to an IPv4 address too. Where the first one carries it is up
+    // to that network, and no server is reached through either: refused whatever they carry.
+    if (s0, s1, s2) == (0x0064, 0xff9b, 1) || (s0, s1) == (0x2001, 0) {
         return true;
     }
     // `::ffff:a.b.c.d` (mapped) and `::a.b.c.d` (compatible) are the IPv4 address in
@@ -63,8 +69,8 @@ fn v6_is_forbidden(ip: Ipv6Addr) -> bool {
 /// True for an address an outbound request must never connect to: loopback,
 /// private, link-local (cloud metadata), CGNAT, 0.0.0.0/8, multicast, reserved
 /// (240.0.0.0/4, broadcast included), IPv6 unspecified/unique-local/link-local,
-/// and any IPv6 form that carries one of those IPv4 addresses (mapped,
-/// compatible, NAT64, 6to4).
+/// any IPv6 form that carries one of those IPv4 addresses (mapped, compatible,
+/// NAT64, 6to4), and all of 64:ff9b:1::/48 (local NAT64) and 2001::/32 (Teredo).
 pub fn ip_is_forbidden(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4_is_forbidden(v4),
@@ -233,6 +239,12 @@ mod tests {
             "ff0e::1",
             "::ffff:224.0.0.1", // the same inside IPv6
             "64:ff9b::f000:1",
+            "64:ff9b:1::", // NAT64 with a network's own prefix, whatever it carries
+            "64:ff9b:1::808:808",
+            "64:ff9b:1:ffff:ffff:ffff:ffff:ffff",
+            "2001::1", // Teredo
+            "2001:0:4136:e378:8000:63bf:f7f7:f7f7",
+            "2001:0:ffff:ffff:ffff:ffff:ffff:ffff",
         ] {
             assert!(forbidden(ip), "{ip}");
         }
@@ -241,6 +253,10 @@ mod tests {
             "223.255.255.255",
             "2606:4700::1111",
             "::ffff:223.255.255.255",
+            "64:ff9b::808:808", // 8.8.8.8
+            "64:ff9b:2::1",
+            "2001:1::1",
+            "2001:4860:4860::8888",
         ] {
             assert!(!forbidden(ip), "{ip}");
         }

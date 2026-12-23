@@ -400,7 +400,9 @@ impl ImpressionService {
         Ok(row.map(Into::into))
     }
 
-    /// Check if viewer has an active (uncompleted) ad break.
+    /// Whether the viewer is in an ad break on this stream: an ad was decided for them that
+    /// has not been reported as completed, skipped or failed. An app that was closed during
+    /// an ad reports nothing, so a break counts for at most five minutes.
     pub async fn has_active_ad_break(
         &self,
         stream_id: &str,

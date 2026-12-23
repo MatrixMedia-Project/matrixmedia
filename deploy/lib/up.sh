@@ -67,9 +67,12 @@ ensure_caption_role() {
 }
 
 # _changed_at FILE -- when FILE was last written, copied over or moved here, as
-# 2026-01-31T23:59:59 (UTC). Its ctime: `cp -p` and `mv` bring an old mtime along.
+# 2026-01-31T23:59:59 (UTC). Its ctime: `cp -p` and `mv` bring an old mtime along. Of a link, the
+# later of two: when it was made, and when the file it leads to was written.
 _changed_at() {
-  local n; n="$(stat -c %Z "$1" 2>/dev/null || stat -f %c "$1")" || return 1
+  local n
+  n="$( { stat -c %Z "$1" && stat -L -c %Z "$1"; } 2>/dev/null || { stat -f %c "$1" && stat -L -f %c "$1"; } )" || return 1
+  n="$(sort -n <<<"$n" | tail -1)"
   date -u -d "@$n" +%Y-%m-%dT%H:%M:%S 2>/dev/null || date -u -r "$n" +%Y-%m-%dT%H:%M:%S
 }
 
@@ -80,21 +83,27 @@ _changed_at() {
 # has changed, mm-web goes on with the old one. A container that was started after the change
 # needs nothing, so one that `up -d` or `mmctl rotate` has just made is left alone. `docker
 # restart` also mounts the file again, should a new one have taken its place under that name.
+#
+# Where .in-use has the content a file has now, there is nothing to do, unless the container was
+# started after that note: it may have read something else in between.
 restart_config_users() {
-  local proj="$1" only="${2:-}" f changed="" names name info started at hit=()
+  local proj="$1" only="${2:-}" f files="" changed="" noted names name info started at hit=()
   for f in $(awk '{ print $2 }' "$MM_ROOT/config/.in-use" 2>/dev/null || true); do
     # Only an empty database reads this one.
     if [ "$f" = config/mm-postgres-init.sql ] || [ ! -f "$MM_ROOT/$f" ]; then continue; fi
-    if [ "$(_sum_of .in-use "$f")" != "$(_sha256 "$MM_ROOT/$f")" ]; then changed="$changed $f"; fi
+    files="$files $f"
+    if [ "$(_sum_of .in-use "$f")" != "$(_sha256 "$MM_ROOT/$f")" ]; then changed="$changed $f "; fi
   done
-  [ -n "$changed" ] || return 0
+  [ -n "$files" ] || return 0
+  noted="$(_changed_at "$MM_ROOT/config/.in-use")" || return 1
   names="$(docker ps --filter "label=com.docker.compose.project=$proj" --format '{{.Names}}')" || return 1
   for name in $names; do
     if [ -n "$only" ] && [ "$name" != "$only" ]; then continue; fi
     info="$(docker inspect -f '{{.State.StartedAt}}{{range .Mounts}} {{.Source}}{{end}}' "$name")" || return 1
     started="${info%% *}"
-    for f in $changed; do
+    for f in $files; do
       case "$info " in *" $MM_ROOT/$f "*) ;; *) continue ;; esac
+      if [[ "$changed" != *" $f "* && "$started" < "$noted" ]]; then continue; fi
       at="$(_changed_at "$MM_ROOT/$f")" || return 1
       if [[ "$started" < "$at" ]]; then hit+=("$name"); break; fi
     done

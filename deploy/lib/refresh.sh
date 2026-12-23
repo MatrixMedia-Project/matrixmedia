@@ -88,10 +88,11 @@ _pg_hba_keeps_logins() {
 # with each. Changes no live file. Non-zero, having said why, when they cannot be used. Sets
 #   REFRESH_PUT   files to make anew      REFRESH_KEEP  files that stay as they are
 #   REFRESH_SAME  files that are right    REFRESH_DC    DC, with the compose file that will run
+#   REFRESH_WORK  files whose .mm-new somebody has changed: they are merging in it
 # ENV_ROOT is where .env and the secrets are read from (a dry run has a copy of them).
 refresh_plan() {
-  local env_root="${1:-$MM_ROOT}" new f a
-  REFRESH_PUT=""; REFRESH_KEEP=""; REFRESH_SAME=""; REFRESH_OFFER=""; REFRESH_DC=("${DC[@]}")
+  local env_root="${1:-$MM_ROOT}" new f a sum
+  REFRESH_WORK=""; REFRESH_PUT=""; REFRESH_KEEP=""; REFRESH_SAME=""; REFRESH_OFFER=""; REFRESH_DC=("${DC[@]}")
   templates_usable || return 0
   new="$(_stage_dir)/new"
   # In a subshell: rendering loads every secret into the environment, where compose would find
@@ -103,6 +104,11 @@ refresh_plan() {
       ours|missing) REFRESH_PUT="$REFRESH_PUT $f" ;;
       *)            REFRESH_KEEP="$REFRESH_KEEP $f" ;;
     esac
+    # Neither the version offered last nor the one of now.
+    if [ -e "$MM_ROOT/$f.mm-new" ]; then
+      sum="$(_sha256 "$MM_ROOT/$f.mm-new")"
+      if [ "$sum" != "$(_sum_of .rendered "$f")" ] && [ "$sum" != "$(_sha256 "$new/$f")" ]; then REFRESH_WORK="$REFRESH_WORK $f"; fi
+    fi
   done
 
   if _in config/mm-postgres-pg_hba.conf "$REFRESH_PUT" && ! _pg_hba_keeps_logins "$new/config/mm-postgres-pg_hba.conf"; then
@@ -202,11 +208,14 @@ refresh_apply() {
   done
   rm -f "$dir/undo"
   for f in $REFRESH_SAME; do _note_sum .rendered "$f" "$(_sha256 "$dir/new/$f")" || true; done
-  for f in $REFRESH_SAME $REFRESH_PUT; do rm -f "${MM_ROOT:?}/${f:?}.mm-new"; done
+  for f in $REFRESH_SAME $REFRESH_PUT; do
+    if ! _in "$f" "$REFRESH_WORK"; then rm -f "${MM_ROOT:?}/${f:?}.mm-new"; fi
+  done
 
   # The record holds the version offered last. While that is the same and its .mm-new is gone,
   # the operator has dealt with it: no reason to come back to it at every upgrade.
   for f in $REFRESH_KEEP; do
+    if _in "$f" "$REFRESH_WORK"; then REFRESH_OFFER="$REFRESH_OFFER $f"; continue; fi
     sum="$(_sha256 "$dir/new/$f")"
     if [ "$(_sum_of .rendered "$f")" = "$sum" ] && [ ! -e "$MM_ROOT/$f.mm-new" ]; then continue; fi
     if ( umask 077; cat "$dir/new/$f" > "$MM_ROOT/$f.mm-new" ); then _note_sum .rendered "$f" "$sum" || true
@@ -301,6 +310,7 @@ _list() { local f; for f in $1; do printf '       %s\n' "$MM_ROOT/$f" >&2; done;
 
 # refresh_summary BACKUP -- what refresh_apply did.
 refresh_summary() {
+  local f
   if [ -n "$REFRESH_PUT" ]; then
     log "configuration files made anew (what they were before is in $1):"; _list "$REFRESH_PUT"
   elif [ -n "$REFRESH_SAME" ] && [ -z "$REFRESH_OFFER" ]; then log "configuration files: nothing to renew"; fi
@@ -308,6 +318,10 @@ refresh_summary() {
     warn "these files are NOT up to date. mmctl leaves them alone, because they are not what it wrote: they were edited, or this server is from before mmctl kept a record."
     _list "$REFRESH_OFFER"
     warn "The new version of each lies beside it as <file>.mm-new. Compare them (diff shows passwords) and copy over what is missing, or take the new one whole: cp <file>.mm-new <file> (cp, not mv). Then delete the .mm-new file and run mmctl upgrade again: it restarts what uses the file."
+  fi
+  if [ -n "$REFRESH_WORK" ]; then
+    warn "somebody has changed these, so they stay as they are. If the release has changed since, they do not have its version: for that one, move them away and run mmctl upgrade again."
+    for f in $REFRESH_WORK; do _list "$f.mm-new"; done
   fi
 }
 

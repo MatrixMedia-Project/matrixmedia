@@ -34,20 +34,36 @@ class _FakeNative {
   /// When set, the question for the camera stays open until it completes.
   Completer<void>? permission;
 
-  /// A call with one of these names is not answered until this completes.
+  /// A call with one of these names, alone or with what it is about, is not
+  /// answered until this completes.
   final Map<String, Completer<void>> held = {};
   final Map<Object, MockStreamHandlerEventSink> _events = {};
+  final Map<Object, MockStreamHandlerEventSink> _control = {};
 
   Iterable<String> called(String name) =>
       calls.where((c) => c.startsWith(name));
   Set<String> get stopped => called('trackDispose').toSet();
   int get closed => called('peerConnectionClose').toSet().length;
 
+  void ice(String connection, String state) => _events[connection]!.success({
+    'event': 'iceConnectionState',
+    'state': state,
+  });
+
+  /// mm-switch says something on the data channel of a connection.
+  void say(String connection, Map<String, Object> message) =>
+      _control[connection]!.success({
+        'event': 'dataChannelReceiveMessage',
+        'id': 1,
+        'type': 'text',
+        'data': jsonEncode(message),
+      });
+
   Future<Object?> _answer(MethodCall call) async {
     final args = call.arguments is Map ? call.arguments as Map : const {};
     final target = args['peerConnectionId'] ?? args['trackId'] ?? '';
     calls.add('${call.method} $target');
-    await held[call.method]?.future;
+    await (held[call.method] ?? held['${call.method} $target'])?.future;
     switch (call.method) {
       case 'getUserMedia':
         await permission?.future;
@@ -102,9 +118,15 @@ class _FakeNative {
       case 'createDataChannel':
         messenger.setMockStreamHandler(
           EventChannel('FlutterWebRTC/dataChannelEvent${target}dc'),
-          MockStreamHandler.inline(onListen: (_, _) {}),
+          MockStreamHandler.inline(
+            onListen: (_, sink) {
+              _control[target] = sink;
+            },
+          ),
         );
         return {'id': 1, 'label': 'mm-control', 'flutterId': 'dc'};
+      case 'createLocalMediaStream':
+        return {'streamId': 'rebuilt'};
       case 'createOffer':
       case 'getLocalDescription':
         return {'type': 'offer', 'sdp': 'v=0'};
@@ -667,6 +689,71 @@ void main() {
         await closed(tester);
       });
     });
+
+    testWidgets('what an earlier connection still says is not heard', (
+      tester,
+    ) async {
+      final heard = <String>[];
+      webrtc.captionBatches.listen((b) => heard.addAll(b.map((s) => s.text)));
+      watch(() async => _accepted());
+      await sent(tester);
+      // It breaks, and the viewer connects again without leaving.
+      native.ice('pc1', 'disconnected');
+      await tester.pump();
+      asked.clear();
+      watch(() async => _accepted());
+      await sent(tester);
+      expect(webrtc.connected, isTrue);
+
+      Future<void> say(String connection) async {
+        native.say(connection, {'type': 'codec', 'video': 'h264'});
+        native.say(connection, {
+          'type': 'caption',
+          'segments': [
+            {'id': '1', 'text': 'from $connection', 'final': true},
+          ],
+        });
+        await tester.pump();
+      }
+
+      await say('pc1');
+      expect(heard, isEmpty);
+      expect(webrtc.switchMediaStream!.id, 'pc2');
+      await say('pc2');
+      expect(heard, ['from pc2']);
+      expect(webrtc.switchMediaStream!.id, 'rebuilt');
+      webrtc.dispose();
+      await tester.pump();
+    });
+
+    for (final step in [
+      'createLocalMediaStream ',
+      'mediaStreamAddTrack audio',
+      'mediaStreamAddTrack video',
+    ]) {
+      testWidgets('left and joined again while it changes the codec '
+          '($step): the new picture stays', (tester) async {
+        watch(() async => _accepted());
+        await sent(tester);
+        final held = native.held[step] = Completer();
+        native.say('pc1', {'type': 'codec', 'video': 'h264'});
+        await tester.pump();
+        expect(native.calls.last, step);
+        unawaited(webrtc.disconnect());
+        asked.clear();
+        watch(() async => _accepted());
+        await sent(tester);
+        expect(webrtc.switchMediaStream!.id, 'pc2');
+
+        native.calls.clear();
+        held.complete();
+        await tester.pump();
+        expect(webrtc.switchMediaStream!.id, 'pc2');
+        expect(native.calls, isEmpty);
+        webrtc.dispose();
+        await tester.pump();
+      });
+    }
 
     testWidgets('closes its connection when mm-switch refuses', (tester) async {
       final outcome = watch(() async => http.Response('gone', 404));

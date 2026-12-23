@@ -185,6 +185,7 @@ class PlatformWebRTC {
     _switchMediaStream = ms;
 
     pc.onTrack.listen((e) {
+      if (run != _viewerRun) return;
       final track = e.track;
       if (track == null) return;
       debugPrint(
@@ -196,6 +197,7 @@ class PlatformWebRTC {
     });
     pc.onIceConnectionStateChange.listen((_) {
       debugPrint('[PlatformWebRTC] ICE: ${pc.iceConnectionState}');
+      if (run != _viewerRun) return;
       connected =
           pc.iceConnectionState == 'connected' ||
           pc.iceConnectionState == 'completed';
@@ -207,6 +209,7 @@ class PlatformWebRTC {
     // `MMSwitchViewer` and the flutter_webrtc mobile path below.
     final control = pc.createDataChannel('mm-control');
     control.onMessage.listen((event) {
+      if (run != _viewerRun) return;
       final data = event.data;
       if (data is! String) return;
       // Codec handoff (ad <-> programme across VP8/H264): the switch

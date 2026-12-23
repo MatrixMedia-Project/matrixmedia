@@ -118,8 +118,8 @@ pub const MAX_CLICK_THROUGH_BYTES: usize = 2048;
 /// control characters, at most [`MAX_CLICK_THROUGH_BYTES`]. Else `None`.
 ///
 /// Asked where a link is stored and again where one is handed out, so an ad whose link was
-/// stored before links were checked plays without it. Migration V085 cleared such links by
-/// the same rule.
+/// stored before links were checked plays without it. Migration V085 cleared such links as far
+/// as SQL can tell them.
 pub fn clean_click_through(raw: &str) -> Option<&str> {
     // Both are checked, the text as it is stored and the URL it is read as.
     let (scheme, rest) = raw.split_at_checked("https://".len())?;

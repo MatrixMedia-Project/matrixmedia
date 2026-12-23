@@ -1,5 +1,5 @@
 //! Migration V085 clears the links of existing ads by the rule new ones are stored under
-//! ([`mm_ads::clean_click_through`]) and keeps what it removed.
+//! ([`mm_ads::clean_click_through`]), as far as SQL can tell, and keeps what it removed.
 //!
 //! Its own test binary: re-applying a migration works on every ad in the database, and
 //! cargo runs test binaries one after the other.
@@ -9,10 +9,17 @@ use mm_db::test_support::require_or_try_pool;
 use sqlx::PgPool;
 
 /// What an ad could have been stored with, and whether V085 leaves it.
-const LINKS: [(&str, bool); 15] = [
+const LINKS: [(&str, bool); 29] = [
     ("https://a.example", true),
     ("HTTPS://A.example/Path?q=%20#top", true),
     ("https://m\u{fc}nchen.example/stra\u{df}e", true),
+    ("https://a.example:8443/x", true),
+    ("https://[2001:db8::1]:8443/", true),
+    ("https://a.example/@:8443/", true),
+    ("https://a.example?u@:8443", true),
+    ("https://user:word@a.example/", true),
+    ("https://:word@a.example/", true),
+    ("https://a@:b@a.example/", true),
     ("http://a.example/landing", false),
     ("javascript:alert(1)", false),
     ("data:text/html,x", false),
@@ -21,10 +28,24 @@ const LINKS: [(&str, bool); 15] = [
     ("https://", false),
     ("https:///a.example", false),
     ("https://?q", false),
+    ("https://:8443/x", false),
+    ("https://:8443", false),
+    ("https://:", false),
+    ("https://@/x", false),
+    ("https://user:word@/x", false),
+    ("https://user:word@:8443/x", false),
+    ("https://a@b@:8443", false),
     (" https://a.example", false),
     ("https://a.example/a b", false),
     ("https://a.example/a\nb", false),
     ("https://a.example/\u{7f}", false),
+];
+
+/// Links only a URL parser refuses. V085 leaves them, and the server does not hand them out.
+const LEFT: [&str; 3] = [
+    "https://a.example:port/",
+    "https://a.example:99999/",
+    "https://a%2fb.example/",
 ];
 
 async fn ad(pool: &PgPool, tag: &str, link: Option<&str>) -> String {
@@ -82,8 +103,16 @@ async fn links_that_are_not_https_are_removed_and_kept_aside() {
     let at_limit = format!("https://a.example/{}", "\u{e9}".repeat((2048 - 18) / 2));
     let over_limit = format!("{at_limit}x");
     assert_eq!((at_limit.len(), over_limit.len()), (2048, 2049));
+    // Every space and control character there is, the no-break space included. Postgres stores
+    // no NUL.
+    let spaced: Vec<String> = ('\u{1}'..=char::MAX)
+        .filter(|c| c.is_whitespace() || c.is_control())
+        .map(|c| format!("https://a.example/{c}"))
+        .collect();
+    assert!(spaced.iter().any(|link| link.ends_with('\u{a0}')));
     let mut links = LINKS.to_vec();
     links.extend([(at_limit.as_str(), true), (over_limit.as_str(), false)]);
+    links.extend(spaced.iter().map(|link| (link.as_str(), false)));
 
     let mut seeded = vec![];
     for (link, stays) in links {
@@ -92,6 +121,11 @@ async fn links_that_are_not_https_are_removed_and_kept_aside() {
     }
     let none = ad(&pool, &tag, None).await;
     let empty = ad(&pool, &tag, Some("")).await;
+    let mut left = vec![];
+    for link in LEFT {
+        assert_eq!(clean_click_through(link), None, "{link:?}");
+        left.push((ad(&pool, &tag, Some(link)).await, link));
+    }
 
     apply_v085(&pool).await;
     for (id, link, stays) in &seeded {
@@ -104,6 +138,9 @@ async fn links_that_are_not_https_are_removed_and_kept_aside() {
     }
     assert_eq!(read(&pool, &none).await, (None, false, vec![]));
     assert_eq!(read(&pool, &empty).await, (None, true, vec![]), "an empty text is no link to ask about");
+    for (id, link) in &left {
+        assert_eq!(read(&pool, id).await, (Some(link.to_string()), false, vec![]));
+    }
 
     // Applied again, as after a crash before it was recorded: nothing is lost or kept twice.
     let (id, link, _) = seeded.iter().find(|(_, _, stays)| !stays).expect("a removed link");

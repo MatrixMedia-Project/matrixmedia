@@ -83,6 +83,59 @@ describe('Recordings: a deleted one', () => {
   });
 });
 
+describe('Recordings: one that is not finished', () => {
+  const REFUSED = 'the recording is still running: end the stream first';
+  const refusal = (message?: string) =>
+    new api.AdminApiError(409, message ? { error: 'MM_STREAM_ACTIVE', message, retry_after_ms: null } : null);
+
+  it.each(['recording', 'paused'] as const)('cannot be selected while it is %s, and says why', async (status) => {
+    await open(recording(), recording({ id: 'rec-0002', title: 'On air', status }));
+    const row = screen.getByTitle('rec-0002').closest('tr') as HTMLElement;
+    expect((within(row).getByRole('checkbox') as HTMLInputElement).disabled).toBe(true);
+    expect(within(row).getByText('Not finished').getAttribute('title')).toMatch(/cannot be selected.*once its stream has ended/i);
+
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select all' }));
+    expect(button('Delete 1 selected')).not.toBeNull();
+    expect((screen.getByRole('checkbox', { name: 'Select all' }) as HTMLInputElement).checked).toBe(true);
+  });
+
+  it('is no longer selected once it goes on recording', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    await open(recording({ status: 'processing' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select recording rec-0001-abcdef' }));
+    expect(button('Delete 1 selected')).not.toBeNull();
+    m.listRecordings.mockResolvedValue([recording({ status: 'recording' })]);
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    expect(button('Delete 1 selected')).toBeNull();
+  });
+
+  // The list does not tell a live stream from one that ended and left its recording open: the
+  // server knows, and its answer is shown.
+  it('can be deleted when its stream has ended', async () => {
+    m.deleteRecording.mockResolvedValue({ ok: true });
+    await open(recording({ status: 'recording' }));
+    fireEvent.click(button('Delete')!);
+    const dialog = screen.getByRole('dialog');
+    expect(dialog.textContent).toMatch(/not finished.*end the stream first/i);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(m.deleteRecording.mock.calls).toEqual([['rec-0001-abcdef']]);
+  });
+
+  it.each([
+    ['in the words of the server', REFUSED, REFUSED],
+    ['in our own when the server sends none', undefined, /still running.*end the stream/i],
+  ])('says %s that it is really running, and keeps the dialog open', async (_, message, shown) => {
+    m.deleteRecording.mockRejectedValue(refusal(message));
+    await open(recording({ status: 'recording' }));
+    fireEvent.click(button('Delete')!);
+    const dialog = screen.getByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
+    expect((await within(dialog).findByRole('alert')).textContent).toMatch(shown);
+    expect(screen.queryByRole('dialog')).not.toBeNull();
+  });
+});
+
 describe('Recordings: delete', () => {
   it('names the recording, and shows a failure in the dialog', async () => {
     m.deleteRecording.mockRejectedValueOnce(new Error('the media server is down')).mockResolvedValueOnce({ ok: true });

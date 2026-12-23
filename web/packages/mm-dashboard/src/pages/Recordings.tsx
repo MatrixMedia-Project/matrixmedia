@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import type { Recording, RecordingStatus } from '../types';
 import {
+  AdminApiError,
   listRecordings,
   deleteRecording,
   cleanupRecordings,
@@ -62,6 +63,26 @@ function truncateId(id: string, max = 12): string {
 function describe(r: Recording): string {
   const title = r.title?.trim();
   return `${title ? `“${title}”` : `recording ${r.id}`} by ${r.host_user_id}`;
+}
+
+/**
+ * Running, or left open by a stream that ended without closing it. The list does not say which,
+ * and only the server knows: it refuses to delete the first and deletes the second.
+ */
+function isUnfinished(r: Recording): boolean {
+  return r.status === 'recording' || r.status === 'paused';
+}
+
+/** For deleting many at once: an unfinished one is deleted by itself, with the server's answer in view. */
+function isSelectable(r: Recording): boolean {
+  return r.status !== 'deleted' && !isUnfinished(r);
+}
+
+function deleteErrorMessage(err: unknown): string {
+  if (err instanceof AdminApiError && err.status === 409 && !err.body?.message) {
+    return 'This recording is still running. End the stream first, then delete it.';
+  }
+  return err instanceof Error ? err.message : 'Delete failed';
 }
 
 /**
@@ -135,7 +156,7 @@ export function Recordings() {
   useEffect(() => {
     setSelected((prev) => {
       const next = new Set<string>();
-      const ids = new Set(recordings.filter((r) => r.status !== 'deleted').map((r) => r.id));
+      const ids = new Set(recordings.filter(isSelectable).map((r) => r.id));
       for (const id of prev) {
         if (ids.has(id)) next.add(id);
       }
@@ -143,7 +164,7 @@ export function Recordings() {
     });
   }, [recordings]);
 
-  const selectable = useMemo(() => recordings.filter((r) => r.status !== 'deleted'), [recordings]);
+  const selectable = useMemo(() => recordings.filter(isSelectable), [recordings]);
   const allSelected = selectable.length > 0 && selected.size === selectable.length;
 
   const toggleAll = () => {
@@ -172,7 +193,7 @@ export function Recordings() {
       setMessage(`Deleted recording ${truncateId(id)}`);
       await fetchRecordings();
     } catch (err) {
-      setDeleteError(err instanceof Error ? err.message : 'Delete failed');
+      setDeleteError(deleteErrorMessage(err));
     } finally {
       setBusy(false);
     }
@@ -337,6 +358,7 @@ export function Recordings() {
                         type="checkbox"
                         checked={selected.has(r.id)}
                         onChange={() => toggleOne(r.id)}
+                        disabled={isUnfinished(r)}
                         aria-label={`Select recording ${r.id}`}
                       />
                     )}
@@ -384,6 +406,14 @@ export function Recordings() {
                   <td>
                     {r.status === 'deleted' && (
                       <span className="rec-note">Files deleted</span>
+                    )}
+                    {isUnfinished(r) && (
+                      <span
+                        className="rec-note"
+                        title="It cannot be selected. Once its stream has ended, it can be deleted by itself."
+                      >
+                        Not finished
+                      </span>
                     )}
                     {r.encrypted && r.status !== 'deleted' && (
                       <span
@@ -468,7 +498,11 @@ export function Recordings() {
       <ConfirmDialog
         open={confirmDelete !== null}
         title={confirmDelete ? `Delete ${describe(confirmDelete)}?` : ''}
-        body="Its video, preview picture and captions are deleted for good. This cannot be undone."
+        body={`${
+          confirmDelete && isUnfinished(confirmDelete)
+            ? 'This recording is not finished. If its stream is still live, end the stream first. '
+            : ''
+        }Its video, preview picture and captions are deleted for good. This cannot be undone.`}
         confirmLabel="Delete"
         tone="danger"
         busy={busy}

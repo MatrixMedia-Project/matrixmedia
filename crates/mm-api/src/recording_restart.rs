@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use mm_core::switch_client::switch_source_id;
 use mm_core::types::StreamId;
 
-use crate::recording_start::{LostPart, RecordingStart, StartFailure};
+use crate::recording_start::{LostPart, RecordingStart, StartFailure, try_turn};
 use crate::state::SharedState;
 use crate::stream_pause::SourceState;
 
@@ -99,6 +99,10 @@ impl Restarts {
                 tries.wait -= 1;
                 continue;
             }
+            // Its host is pressing or pausing right now, and the others must not wait for that.
+            let Some(_turn) = try_turn(&stream_id) else {
+                continue;
+            };
             let part = LostPart { id: id.clone(), recorder_over };
             let Err(e) = go_on(state, &stream_id, part.clone()).await else {
                 continue;

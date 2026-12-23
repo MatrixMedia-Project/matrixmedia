@@ -398,6 +398,52 @@ async fn a_press_and_a_sweep_at_once_make_one_part() {
     }
 }
 
+/// The next part starts late: the publisher is not back yet. Meanwhile the host presses record
+/// and pauses again.
+#[tokio::test]
+async fn a_recording_that_its_host_paused_during_the_sweep_stays_paused() {
+    for today in BOTH {
+        let mut rig = rig_or_skip!(today);
+        rig.call("POST", "record").await;
+        rig.switch.lock().unwrap().restart();
+        rig.switch.lock().unwrap().gone.insert(rig.source.clone());
+        let state = rig.s.state.clone();
+        let mut sweeper = std::mem::take(&mut rig.sweeper);
+        let sweep = tokio::spawn(async move { run_stream_sweep(&state, &mut sweeper).await });
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        rig.switch.lock().unwrap().gone.clear();
+        rig.call("POST", "record").await;
+        rig.call("DELETE", "record").await;
+        sweep.await.unwrap();
+        assert_eq!(rig.rows().await, ["rec1 ready", "rec2 paused"], "today = {today}");
+        assert_eq!(rig.recorder(), Some(("rec2".into(), "paused")));
+    }
+}
+
+/// One host whose press takes long does not hold up the recordings of the others.
+#[tokio::test]
+async fn the_sweep_does_not_wait_for_a_press() {
+    let mut rig = rig_or_skip!(false);
+    rig.call("POST", "record").await;
+    rig.switch.lock().unwrap().restart();
+    let wait = "SELECT pg_sleep(1.5)".to_owned();
+    rig.switch.lock().unwrap().on_start = Some((rig.s.pool.clone(), wait));
+    let path = format!("/streams/{}/record", rig.stream.id);
+    let ((status, body), took) = tokio::join!(
+        rig.s.call("POST", &path, Some(&rig.stream.host_user_id), None),
+        async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            rig.switch.lock().unwrap().restart();
+            let started = std::time::Instant::now();
+            run_stream_sweep(&rig.s.state, &mut rig.sweeper).await;
+            started.elapsed()
+        }
+    );
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(took < Duration::from_millis(1000), "{took:?}");
+    assert_eq!(rig.rows().await, ["rec1 ready", "rec2 recording"]);
+}
+
 /// A takedown stops the recorder first. The sweep sees that it is gone, and must not go on.
 #[tokio::test]
 async fn a_recording_that_is_being_taken_down_does_not_go_on() {

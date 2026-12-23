@@ -698,3 +698,58 @@ async fn the_next_part_of_a_hidden_recording_is_hidden() {
     .unwrap();
     assert_eq!(hidden, [(true, true)]);
 }
+
+/// An administrator or a moderator stops the stream: every part of what was recorded is
+/// withheld, also one that was closed before because mm-switch was restarted.
+#[tokio::test]
+async fn a_force_stop_withholds_every_part_of_the_recording() {
+    for restarts in 0..3 {
+        let mut rig = rig_or_skip!(false);
+        rig.call("POST", "record").await;
+        for restart in 0..restarts {
+            match restart {
+                0 => rig.switch.lock().unwrap().restart(),
+                _ => rig.set_recorder("rec2", "failed"),
+            }
+            rig.sweep().await;
+        }
+        // What was public before this broadcast stays as it is.
+        let (_, room) = rig.s.room().await;
+        let before = rig.s.stream(room, &rig.stream.host_user_id, None).await;
+        let before = rig.s.recording(&before, None).await.id;
+        rig.sql(&format!("UPDATE mm_recordings SET egress_id = 'mm-switch:x' WHERE id = '{before}'")).await;
+
+        let (status, body) = rig.s.admin_delete(&format!("/streams/{}", rig.stream.id)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let mut withheld: Vec<&str> =
+            body["withheld_recordings"].as_array().unwrap().iter().map(|id| id.as_str().unwrap()).collect();
+        withheld.sort();
+        let parts: Vec<String> = (1..=restarts + 1).map(|n| rig.id(&format!("rec{n}"))).collect();
+        assert_eq!(withheld, parts, "{restarts} restarts");
+        let host = Some(rig.stream.host_user_id.as_str());
+        for part in &parts {
+            let answer = rig.s.call("GET", &format!("/recordings/{part}"), host, None).await.0;
+            assert_eq!(answer, StatusCode::NOT_FOUND, "{part}, {restarts} restarts");
+        }
+        let answer = rig.s.call("GET", &format!("/recordings/{before}"), host, None).await.0;
+        assert_eq!(answer, StatusCode::OK);
+    }
+}
+
+/// The stream had ended before, and its recording is public: stopping it again hides nothing.
+#[tokio::test]
+async fn a_force_stop_of_an_ended_stream_leaves_its_recording() {
+    let mut rig = rig_or_skip!(false);
+    rig.call("POST", "record").await;
+    rig.switch.lock().unwrap().restart();
+    rig.sweep().await;
+    rig.call("POST", "end").await;
+    let (status, body) = rig.s.admin_delete(&format!("/streams/{}", rig.stream.id)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["withheld_recordings"], serde_json::json!([]));
+    for part in ["rec1", "rec2"] {
+        let path = format!("/recordings/{}", rig.id(part));
+        let answer = rig.s.call("GET", &path, Some(&rig.stream.host_user_id), None).await.0;
+        assert_eq!(answer, StatusCode::OK, "{part}");
+    }
+}

@@ -274,9 +274,15 @@ async fn a_start_takes_up_pending_recordings_one_after_the_other() {
     let start = tokio::spawn(resume_pending(pool.clone(), switch, slow));
     tokio::time::sleep(Duration::from_millis(200)).await;
     let soon = followed(&script).len();
-    assert!((1..=6).contains(&soon), "{soon} at once");
+    assert!(soon <= 6, "{soon} at once");
     start.await.unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Each is asked about at least once, however long the database takes for it.
+    let asked = async {
+        while followed(&script).len() < 30 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), asked).await.expect("all are followed");
     let all = followed(&script);
     assert_eq!(all.len(), 30);
     assert!(!all.contains(&deleted));

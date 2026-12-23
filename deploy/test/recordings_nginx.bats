@@ -6,8 +6,14 @@ load helper
 # The stand-in knows one end and one signature: exp=99, sig=good. For abc_rec1.webm it also takes
 # sig=good-<anything>: nginx keeps a yes for a while, so a test that looks at what mm-core was
 # asked needs a link of its own.
+#
+# The all-in-one image has the older nginx of its Debian, so its file runs in that version. The
+# real image works here too:
+#   MM_TEST_AIO_IMAGE=ghcr.io/matrixmedia-project/matrixmedia-allinone:dev bats recordings_nginx.bats
 
 IMAGE=nginx:alpine
+DEBIAN_NGINX=nginx:1.26.3-alpine
+AIO_IMAGE="${MM_TEST_AIO_IMAGE:-$DEBIAN_NGINX}"
 GOOD='exp=99&sig=good'
 
 setup_file() {
@@ -27,7 +33,8 @@ setup_file() {
   # shellcheck disable=SC2016
   sed 's/\${MM_DOMAIN}/example.test/g' "$DEPLOY_ROOT/templates/nginx.tmpl.conf" > "$T/web.conf"
   # The all-in-one image is Debian: its nginx user has another name there.
-  sed 's/^user www-data;/user nginx;/' "$DEPLOY_ROOT/../infra/docker/allinone/nginx.conf" > "$T/aio.conf"
+  user="$(docker run --rm --name "$ID-user" --entrypoint id "$AIO_IMAGE" -un www-data 2>/dev/null)" || user=nginx
+  sed "s/^user www-data;/user $user;/" "$DEPLOY_ROOT/../infra/docker/allinone/nginx.conf" > "$T/aio.conf"
   cat > "$T/core.conf" <<'CONF'
 log_format seen 'SEEN $request_method $request_uri [$http_cookie$http_authorization$http_range]'
                 ' $connection_requests $http_x_mm_recording_sig';
@@ -47,6 +54,8 @@ server {
   error_page 403 =403 /refused;
   location = /refused { internal; return 200 ""; }
   location = /_mm/internal/v1/recordings/authorize {
+    # A test takes a yes back with this file.
+    if (-f /tmp/ended-$http_x_mm_recording_sig) { return 403; }
     if ($answer = 204) { return 204; }
     return 403;
   }
@@ -58,25 +67,32 @@ CONF
   docker run -d --name "$ID-web" --network "$NET" -p 127.0.0.1::80 \
     -v "$T/web.conf:/etc/nginx/conf.d/default.conf:ro" -v "$T/rec:/recordings:ro" "$IMAGE" >/dev/null
   # mm-web comes up without mm-core: remember what it answers, then start mm-core.
-  export WEB AIO DOWN_PICTURE DOWN_VIDEO
+  export WEB AIO DOWN_PICTURE DOWN_VIDEO KEPT KEPT_FROM KEPT_TO
   WEB="http://$(docker port "$ID-web" 80/tcp | head -1)/_mm/recordings"
   curl -s -o /dev/null --retry 20 --retry-delay 1 --retry-all-errors "$WEB/abc_rec1.jpg"
   DOWN_PICTURE="$(code "$WEB/abc_rec1.jpg")"
-  DOWN_VIDEO="$(code "$WEB/abc_rec1.webm?$GOOD")"
+  DOWN_VIDEO="$(ask "$WEB" absent)"
 
   # In the all-in-one image everything shares 127.0.0.1.
   docker run -d --name "$ID-core" --network "$NET" --network-alias mm-core -p 127.0.0.1::8008 \
     -v "$T/core.conf:/etc/nginx/conf.d/default.conf:ro" "$IMAGE" >/dev/null
-  docker run -d --name "$ID-aio" --network "container:$ID-core" \
-    -v "$T/aio.conf:/etc/nginx/nginx.conf:ro" -v "$T/rec:/data/recordings:ro" "$IMAGE" >/dev/null
+  aio aio --network "container:$ID-core"
   AIO="http://$(docker port "$ID-core" 8008/tcp | head -1)/_mm/recordings"
   curl -s -o /dev/null --retry 20 --retry-delay 1 --retry-all-errors "$AIO/abc_rec1.jpg"
   until_sent "$WEB" ready
+
+  # "a yes ends after a minute" needs a minute, so it starts here: mm-core has said yes to this
+  # link once, and says no from now on.
+  KEPT_FROM="$(date +%s)"
+  KEPT="$(ask "$WEB" kept) $(ask "$AIO" kept)"
+  KEPT_TO="$(date +%s)"
+  docker exec "$ID-core" touch /tmp/ended-good-kept
 }
 
 teardown_file() {
   [ -n "${ID:-}" ] || return 0
-  docker rm -f "$ID-web" "$ID-aio" "$ID-core" "$ID-web2" "$ID-core2" "$ID-other" >/dev/null 2>&1 || true
+  # -v: the real all-in-one image has a volume
+  docker rm -fv "$ID-web" "$ID-aio" "$ID-core" "$ID-web2" "$ID-core2" "$ID-other" >/dev/null 2>&1 || true
   docker network rm "$NET" "$NET-2" >/dev/null 2>&1 || true
   rm -rf "$T"
 }
@@ -84,6 +100,17 @@ teardown_file() {
 setup() { [ -n "${ID:-}" ] || skip "docker is not running"; }
 
 code() { curl -s -o /dev/null -w '%{http_code}' --path-as-is "$@"; }
+
+# aio NAME [docker args] -- the all-in-one file in its nginx
+aio() {
+  local name="$1"; shift
+  docker run -d --name "$ID-$name" "$@" --entrypoint nginx \
+    -v "$T/aio.conf:/etc/nginx/nginx.conf:ro" -v "$T/rec:/data/recordings:ro" \
+    "$AIO_IMAGE" -g 'daemon off;' >/dev/null
+}
+
+# ask BASE NAME -- the status for a link of its own, sig=good-NAME
+ask() { code -m 10 "$1/abc_rec1.webm?exp=99&sig=good-$2"; }
 
 # asked SIG -- how many times mm-core was asked about links with this signature
 asked() { docker logs "$ID-core" 2>&1 | grep -c "^SEEN .* $1\$" || true; }
@@ -236,8 +263,8 @@ expect() {
   expect 200 "abc_rec1.webm?exp=99&sig=good-before"
   docker pause "$ID-core" >/dev/null
   # Unpause before anything can fail.
-  web="$(code -m 10 "$WEB/abc_rec1.webm?exp=99&sig=good-hangs")" || true
-  aio="$(code -m 10 "$AIO/abc_rec1.webm?exp=99&sig=good-hangs")" || true
+  web="$(ask "$WEB" hangs)" || true
+  aio="$(ask "$AIO" hangs)" || true
   kept="$(code -m 10 "$WEB/abc_rec1.webm?exp=99&sig=good-before")" || true
   docker unpause "$ID-core" >/dev/null
   [ "$web $aio" = "500 500" ] || { echo "mm-web $web, all-in-one $aio"; return 1; }
@@ -282,6 +309,19 @@ expect() {
   [ "$(grep -c '^SEEN GET /_mm/internal/v1/recordings/authorize \[---\] [0-9]* good-only$' <<<"$output")" -eq 2 ]
   run grep -E 'SEEN .*(HEAD|a=b|Bearer|bytes)' <<<"$output"
   [ "$status" -eq 1 ]
+}
+
+@test "a yes ends after a minute, also for a viewer who never stops asking" {
+  [ "$KEPT" = "200 200" ]
+  while :; do
+    before="$(date +%s)"
+    got="$(ask "$WEB" kept) $(ask "$AIO" kept)" || true
+    # nginx counts in whole seconds
+    [ "$before" -le "$((KEPT_TO + 62))" ] || break
+    [ "$(date +%s)" -ge "$((KEPT_FROM + 59))" ] || [ "$got" = "200 200" ] || { echo "ended early: $got"; return 1; }
+    sleep 1
+  done
+  [ "$got" = "403 403" ] || { echo "after a minute: $got"; return 1; }
 }
 
 @test "links do not reach the logs" {

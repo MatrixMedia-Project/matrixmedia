@@ -452,6 +452,16 @@ _new_hba() { echo "$1" >> "$MM_ROOT/templates/mm-postgres-pg_hba.tmpl.conf"; _ow
   [[ "$output" == *"mmctl upgrade --to v0.12.1"* ]] || { echo "$output"; false; }
 }
 
+@test "templates an installer did not finish copying are not used, and the way out is named" {
+  _installed; _newer_templates; echo incomplete > "$MM_ROOT/templates/.release"
+  _upgrade
+  [ "$(cat "$MM_ROOT/config/nginx.conf")" = 'server example.com; # v1' ]
+  [[ "$output" == *"installer stopped"*"mmctl upgrade --to <tag>"* ]] || { echo "$output"; false; }
+  rm "$MM_ROOT/versions.env"                     # a release whose pins nobody knows changes nothing about it
+  _upgrade
+  [ "$(cat "$MM_ROOT/config/nginx.conf")" = 'server example.com; # v1' ]
+}
+
 @test "with templates and images of one release nothing points at another one" {
   _installed
   _upgrade
@@ -471,6 +481,7 @@ _new_hba() { echo "$1" >> "$MM_ROOT/templates/mm-postgres-pg_hba.tmpl.conf"; _ow
   grep -qx 'pass [0-9a-f]\{32\}' "$MM_ROOT/config/added.conf"
   grep -q 'ran-on \[services: {} # v2\].* run .*mm-switch' "$LOG"                       # the recordings folder
   grep -q 'ran-on \[services: {} # v2\].* exec -T mm-postgres psql' "$LOG"              # the caption role
+  [ "$(_line ' pull ')" -lt "$(_line ' run .*mm-switch')" ]
   [ "$(_line ' run .*mm-switch')" -lt "$(_line ' up -d ')" ]
   [ "$(_line '^wait_healthy')" -lt "$(_line ' exec -T mm-postgres psql')" ]
   [[ "$output" == *"mmctl backup --nightly on"* ]] || false

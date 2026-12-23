@@ -138,10 +138,43 @@ _inode() { stat -c %i "$1" 2>/dev/null || stat -f %i "$1"; }
   [ "$output" = "[]" ]
 }
 
+# _install_step DIR [CODE] -- run install.sh's own lines, from its step `config` to the first
+# setting it makes, for the release in DIR; CODE comes first.
+_install_step() {
+  local lines; lines="$(sed -n '/^mm_step config$/,/^MM_TEMP_MODE=/p' "$DEPLOY_ROOT/install.sh")"
+  [ "$(wc -l <<<"$lines")" -gt 2 ] || return 99
+  bash -c 'set -euo pipefail; source "$1/lib/common.sh"; source "$1/lib/render.sh"; HERE="$2"; eval "$3"; eval "$4"' \
+    _ "$DEPLOY_ROOT" "$1" "${2:-}" "$lines"
+}
+_next_release() {
+  mkdir -p "$MM_ROOT/src/deploy/templates"
+  echo 'server ${MM_DOMAIN} v2'  > "$MM_ROOT/src/deploy/templates/nginx.tmpl.conf"
+  echo 'key ${LK_API_SECRET} v2' > "$MM_ROOT/src/deploy/templates/livekit.tmpl.yaml"
+  echo 'services: {} # v2'       > "$MM_ROOT/src/deploy/docker-compose.tmpl.yml"
+  echo 'MM_VERSION=0.13.0'       > "$MM_ROOT/src/deploy/versions.env"
+}
+
 @test "install.sh notes the old files before it copies the new templates, and which release these are" {
-  note="$(grep -n '^remember_rendered ' "$DEPLOY_ROOT/install.sh" | cut -d: -f1)"
-  cp="$(grep -n '^cp -r "\$HERE/templates"' "$DEPLOY_ROOT/install.sh" | cut -d: -f1)"
-  rel="$(grep -n '> "\$MM_ROOT/templates/.release"$' "$DEPLOY_ROOT/install.sh" | cut -d: -f1)"
-  [ -n "$note" ] && [ -n "$cp" ] && [ -n "$rel" ]
-  [ "$note" -lt "$cp" ] && [ "$cp" -lt "$rel" ]
+  ( render_templates ); rm "$MM_ROOT/config/.rendered"; echo '# mine' >> "$MM_ROOT/config/livekit.yaml"
+  _next_release; echo 'MM_VERSION=0.12.1' > "$MM_ROOT/versions.env"
+  _install_step "$MM_ROOT/src/deploy"
+  [ "$(_sum_of .rendered config/nginx.conf)" = "$(_sha256 "$MM_ROOT/config/nginx.conf")" ]
+  [ -z "$(_sum_of .rendered config/livekit.yaml)" ]
+  cmp "$MM_ROOT/src/deploy/templates/nginx.tmpl.conf" "$MM_ROOT/templates/nginx.tmpl.conf"
+  cmp "$MM_ROOT/src/deploy/docker-compose.tmpl.yml" "$MM_ROOT/docker-compose.tmpl.yml"
+  cmp "$MM_ROOT/src/deploy/versions.env" "$MM_ROOT/versions.env"
+  [ "$(cat "$MM_ROOT/templates/.release")" = 0.13.0 ]
+}
+
+@test "a copy of the templates that breaks off is marked as such, whatever was there before" {
+  _next_release; echo 'MM_VERSION=0.12.1' > "$MM_ROOT/versions.env"
+  local before
+  for before in 0.12.1 ''; do
+    echo "$before" > "$MM_ROOT/templates/.release"; [ -n "$before" ] || rm "$MM_ROOT/templates/.release"
+    run _install_step "$MM_ROOT/src/deploy" \
+      'cp() { command cp "$HERE/templates/livekit.tmpl.yaml" "$MM_ROOT/templates/"; echo "no space left on device" >&2; return 1; }'
+    [ "$status" -eq 1 ] || { echo "$output"; false; }
+    [ "$(cat "$MM_ROOT/templates/.release")" = incomplete ] || { echo "$output"; false; }
+    [ "$(cat "$MM_ROOT/versions.env")" = 'MM_VERSION=0.12.1' ]
+  done
 }

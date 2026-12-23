@@ -102,6 +102,8 @@ preflight "$DOMAIN"
 preinstall_backup
 mm_step config
 remember_rendered     # before the templates it needs are replaced
+# A copy that breaks off leaves a mix of two releases, which `mmctl upgrade` must not use.
+mkdir -p "$MM_ROOT/templates"; echo incomplete > "$MM_ROOT/templates/.release"
 cp -r "$HERE/templates" "$MM_ROOT/"; cp "$HERE/docker-compose.tmpl.yml" "$MM_ROOT/"
 cp "$HERE/versions.env" "$MM_ROOT/"   # the pinned image set; passed to compose ahead of .env
 # The release these templates are of: `mmctl upgrade` renders them only for its own images.

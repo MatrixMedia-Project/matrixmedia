@@ -16,7 +16,8 @@
 //! `MM_CAPTION_FFMPEG`, `MM_CAPTION_WHISPER_BIN`, `MM_CAPTION_MODEL`.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::LazyLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mm_media_worker::ffmpeg::{RunError, capture};
 use sqlx::PgPool;
@@ -44,7 +45,13 @@ pub struct Config {
     pub stt_timeout: Duration,
     /// Where the extracted sound goes: 115 MB for each hour of recording.
     pub work_dir: PathBuf,
+    /// See [`LOCK_LIMIT`].
+    pub lock_limit: Duration,
 }
+
+/// How long a worker that hangs while it publishes (a stuck disk, a paused container) keeps
+/// the row, and with it the deletion of the recording, waiting. Publishing takes milliseconds.
+const LOCK_LIMIT: Duration = Duration::from_secs(30);
 
 impl Config {
     pub fn from_env() -> Self {
@@ -66,6 +73,7 @@ impl Config {
             stt_timeout: Duration::from_secs(stt_secs),
             work_dir: std::env::var_os("MM_CAPTION_WORK_DIR")
                 .map_or_else(std::env::temp_dir, PathBuf::from),
+            lock_limit: LOCK_LIMIT,
         }
     }
 }
@@ -274,15 +282,38 @@ async fn process_inner(
     if !vtt_bytes.starts_with(b"WEBVTT") {
         return fail(pool, job, "transcriber output is not WebVTT").await;
     }
-    publish(pool, job, &vtt_bytes).await
+    publish(pool, cfg, job, &vtt_bytes).await
 }
 
-/// Put the captions in place and mark the row `ready`. The row stays locked in between, and
+/// Write the captions under a temporary name, then put them in place. Writing takes the
+/// longest and is done before the row is locked.
+async fn publish(pool: &PgPool, cfg: &Config, job: &Job, vtt_bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = Path::new(&job.vtt_path).parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("vtt dir: {e}"))?;
+    }
+    let tmp = tmp_path(job);
+    let res = match std::fs::write(&tmp, vtt_bytes) {
+        Ok(()) => put_in_place(pool, cfg, job, &tmp).await,
+        Err(e) => Err(format!("write sidecar: {e}")),
+    };
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Rename the finished file and mark the row `ready`. The row stays locked in between, and
 /// deleting a recording changes it before the files are deleted. So either the deletion comes
-/// first, and nothing is written here, or it waits for this and then finds the file.
-async fn publish(pool: &PgPool, job: &Job, vtt_bytes: &[u8]) -> Result<(), String> {
+/// first, and nothing is published here, or it waits for this and then finds the file.
+async fn put_in_place(pool: &PgPool, cfg: &Config, job: &Job, tmp: &Path) -> Result<(), String> {
     let mut tx = pool
         .begin()
+        .await
+        .map_err(|e| format!("check before publishing: {e}"))?;
+    // After this time without a word from us Postgres ends the connection, and the lock with it.
+    sqlx::query("SELECT set_config('idle_in_transaction_session_timeout', $1, true)")
+        .bind(cfg.lock_limit.as_millis().to_string())
+        .execute(&mut *tx)
         .await
         .map_err(|e| format!("check before publishing: {e}"))?;
     // Transcribing takes minutes. A row that is no longer pending means the captions are not
@@ -304,14 +335,7 @@ async fn publish(pool: &PgPool, job: &Job, vtt_bytes: &[u8]) -> Result<(), Strin
     if !Path::new(&job.media_path).exists() {
         return Err("media missing at publish time".into());
     }
-    if let Some(parent) = Path::new(&job.vtt_path).parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("vtt dir: {e}"))?;
-    }
-    // Unique temp name then rename: a late duplicate worker can only ever
-    // clean up after itself, never clobber a published sidecar mid-read.
-    let tmp = format!("{}.tmp-{}", job.vtt_path, std::process::id());
-    std::fs::write(&tmp, vtt_bytes).map_err(|e| format!("write sidecar: {e}"))?;
-    std::fs::rename(&tmp, &job.vtt_path).map_err(|e| format!("publish sidecar: {e}"))?;
+    std::fs::rename(tmp, &job.vtt_path).map_err(|e| format!("publish sidecar: {e}"))?;
     if let Err(e) = mark_ready(&mut tx, job).await {
         // The lock goes with the connection: the recording may have been deleted before the
         // file was in place.
@@ -319,6 +343,19 @@ async fn publish(pool: &PgPool, job: &Job, vtt_bytes: &[u8]) -> Result<(), Strin
         return Err(e);
     }
     tx.commit().await.map_err(|e| format!("mark ready: {e}"))
+}
+
+/// Where the captions are written before they are put in place. The name is this process's
+/// own (the process id alone is 1 in every container), so a late duplicate worker can only
+/// ever clean up after itself.
+fn tmp_path(job: &Job) -> PathBuf {
+    static FIRST_USED: LazyLock<u128> = LazyLock::new(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    });
+    format!("{}.tmp-{}-{}", job.vtt_path, std::process::id(), *FIRST_USED).into()
 }
 
 /// Mark the row `failed` with a truncated error. Guarded on `pending` like
@@ -385,6 +422,7 @@ fn test_paths(tag: &str) -> (PathBuf, PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
 
     /// The database tests here share one job queue, and `run_once` claims the oldest
     /// pending row in it, whichever test inserted that row: two tests running at once
@@ -399,6 +437,7 @@ mod tests {
             poll_interval: Duration::from_secs(0),
             stt_timeout: Duration::from_secs(30),
             work_dir: std::env::temp_dir(),
+            lock_limit: LOCK_LIMIT,
         }
     }
 
@@ -843,12 +882,12 @@ mod tests {
 
         let res = process(&pool, &test_config(&dir), &job).await;
         let (status, err) = job_outcome(&pool, &rec).await;
-        let wrote = vtt.exists();
+        let left = files_of(&vtt);
 
         delete_job(&pool, &rec).await;
         let _ = std::fs::remove_dir_all(&dir);
 
-        assert!(!wrote, "the late worker leaves no file behind");
+        assert_eq!(left, Vec::<String>::new(), "the late worker leaves no file");
         assert!(
             res.is_err(),
             "the late worker reports that it lost: {res:?}"
@@ -877,17 +916,57 @@ mod tests {
         (test_config(dir), job)
     }
 
+    /// The published file and any temporary one.
+    fn files_of(vtt: &Path) -> Vec<String> {
+        let name = vtt.file_name().unwrap().to_str().unwrap();
+        std::fs::read_dir(vtt.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|file| file.starts_with(name))
+            .collect()
+    }
+
+    /// Stops the worker's only thread.
+    struct Stop(tokio::sync::oneshot::Sender<StopAndGoOn>);
+    type StopAndGoOn = (mpsc::Sender<()>, mpsc::Receiver<()>);
+
+    impl Stop {
+        /// Returns once the worker hangs. It goes on when the returned value is dropped.
+        fn now(self) -> mpsc::Sender<()> {
+            let (stopped, has_stopped) = mpsc::channel();
+            let (go_on, wait) = mpsc::channel();
+            let _ = self.0.send((stopped, wait));
+            has_stopped.recv().expect("the worker is still running");
+            go_on
+        }
+    }
+
     /// [`process`] with the rights of the worker's role, on a thread of its own: a test holds it
-    /// back at the file system, and that must not hold back the test.
-    fn work(pool: &PgPool, cfg: Config, job: Job) -> tokio::task::JoinHandle<Result<(), String>> {
+    /// back, and that must not hold back the test.
+    fn work(
+        pool: &PgPool,
+        cfg: Config,
+        job: Job,
+    ) -> (tokio::task::JoinHandle<Result<(), String>>, Stop) {
         let pool = pool.clone();
-        tokio::task::spawn_blocking(move || {
+        let (stop, stopped_by) = tokio::sync::oneshot::channel::<StopAndGoOn>();
+        let work = tokio::task::spawn_blocking(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap();
-            rt.block_on(async { process(&as_worker(&pool).await, &cfg, &job).await })
-        })
+            rt.block_on(async {
+                tokio::spawn(async move {
+                    if let Ok((stopped, go_on)) = stopped_by.await {
+                        let _ = stopped.send(());
+                        // Blocks the thread, unlike an `await`.
+                        let _ = go_on.recv();
+                    }
+                });
+                process(&as_worker(&pool).await, &cfg, &job).await
+            })
+        });
+        (work, Stop(stop))
     }
 
     /// What mm-core stores when a recording is deleted, in one transaction. mm-switch is asked
@@ -912,6 +991,30 @@ mod tests {
         panic!("{what} did not happen");
     }
 
+    /// What mm-core and then mm-switch do when a recording is deleted.
+    fn delete_recording(pool: &PgPool, rec: &str, vtt: &Path) -> tokio::task::JoinHandle<()> {
+        let (pool, rec, vtt) = (pool.clone(), rec.to_string(), vtt.to_path_buf());
+        tokio::spawn(async move {
+            let mut tx = pool.begin().await.unwrap();
+            store_deletion(&mut tx, &rec).await;
+            tx.commit().await.unwrap();
+            let _ = std::fs::remove_file(vtt);
+        })
+    }
+
+    async fn until_the_worker_waits_for_the_row(pool: &PgPool) {
+        until("the worker waiting for the row", async || {
+            sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
+                  AND query LIKE '%mm_recording_captions%' AND datname = current_database())",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        })
+        .await;
+    }
+
     /// The deletion has begun when the worker wants to publish: it waits for the outcome.
     #[tokio::test]
     async fn captions_are_not_published_while_the_recording_is_being_deleted() {
@@ -925,42 +1028,34 @@ mod tests {
 
         let mut deletion = pool.begin().await.unwrap();
         store_deletion(&mut deletion, &rec).await;
-        let work = work(&pool, cfg, job);
-        until("the worker waiting for the row", async || {
-            sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
-                  AND query LIKE '%mm_recording_captions%' AND datname = current_database())",
-            )
-            .fetch_one(&pool)
-            .await
-            .unwrap()
-        })
-        .await;
+        let (work, _stop) = work(&pool, cfg, job);
+        until_the_worker_waits_for_the_row(&pool).await;
+        let in_place = vtt.exists();
         deletion.commit().await.unwrap();
         let result = work.await.unwrap();
         let outcome = job_outcome(&pool, &rec).await;
-        let left = vtt.exists();
+        let left = files_of(&vtt);
         delete_job(&pool, &rec).await;
         let _ = std::fs::remove_dir_all(vtt.parent().unwrap());
 
-        assert!(!left, "a file was left behind for a deleted recording");
+        assert!(!in_place, "published before the outcome was known");
+        assert_eq!(left, Vec::<String>::new());
         assert!(result.is_err(), "{result:?}");
         assert_eq!(outcome, ("failed".into(), Some("recording deleted".into())));
     }
 
-    /// The recording is deleted after the worker's last look at the row and before the file is
-    /// in place. A named pipe under the sidecar's temporary name holds the worker there: writing
-    /// to it waits for a reader.
+    /// The recording is deleted while the worker writes the file. A named pipe under the name
+    /// of the temporary file holds the worker there: writing to it waits for a reader.
     #[tokio::test]
-    async fn a_deletion_during_publishing_still_finds_the_file() {
+    async fn a_deletion_does_not_wait_while_the_file_is_written() {
         let _serial = SERIAL.lock().await;
         let Some(pool) = mm_db::test_support::require_or_try_pool().await else {
             eprintln!("MM_DATABASE_URL not set — skipping");
             return;
         };
-        let (cfg, job) = deletable_job(&pool, "delete-during").await;
+        let (cfg, job) = deletable_job(&pool, "delete-early").await;
         let (rec, vtt) = (job.recording_id.clone(), PathBuf::from(&job.vtt_path));
-        let pipe = format!("{}.tmp-{}", job.vtt_path, std::process::id());
+        let pipe = tmp_path(&job);
         let made = std::process::Command::new("mkfifo")
             .arg(&pipe)
             .status()
@@ -970,38 +1065,121 @@ mod tests {
         let work_dir = cfg
             .work_dir
             .join(format!("{SCRATCH_PREFIX}{rec}-{}", std::process::id()));
-        let work = work(&pool, cfg, job);
+        let (work, _stop) = work(&pool, cfg, job);
         until("the transcription", async || {
             work_dir.join("out.vtt").exists()
         })
         .await;
         tokio::time::sleep(Duration::from_millis(300)).await;
 
-        let (owner, id, file) = (pool.clone(), rec.clone(), vtt.clone());
-        let mut deletion = tokio::spawn(async move {
-            let mut tx = owner.begin().await.unwrap();
-            store_deletion(&mut tx, &id).await;
-            tx.commit().await.unwrap();
-            // mm-switch, which deletes what is there.
-            let _ = std::fs::remove_file(file);
-        });
-        let early = tokio::time::timeout(Duration::from_millis(500), &mut deletion).await;
+        let mut deletion = delete_recording(&pool, &rec, &vtt);
+        let deleted = tokio::time::timeout(Duration::from_secs(2), &mut deletion).await;
         // Read and write: opening it so does not wait for the other side.
         let reader = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(&pipe)
             .unwrap();
-        let _ = work.await.unwrap();
-        if early.is_err() {
+        let result = work.await.unwrap();
+        if deleted.is_err() {
             deletion.await.unwrap();
         }
         drop(reader);
-        let left = vtt.exists();
+        let left = files_of(&vtt);
+        let outcome = job_outcome(&pool, &rec).await;
         delete_job(&pool, &rec).await;
         let _ = std::fs::remove_dir_all(vtt.parent().unwrap());
 
-        assert!(!left, "a file was left behind for a deleted recording");
+        assert!(deleted.is_ok(), "the deletion waited for the file");
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(left, Vec::<String>::new());
+        assert_eq!(outcome, ("failed".into(), Some("recording deleted".into())));
+    }
+
+    /// A job whose worker hangs from the moment it has locked the row. The row is locked by
+    /// somebody else at first, so that the worker can be stopped just before its turn comes.
+    /// The value that comes last lets the worker go on when it is dropped.
+    async fn worker_that_hangs_with_the_row(
+        pool: &PgPool,
+        cfg: Config,
+        job: Job,
+    ) -> (tokio::task::JoinHandle<Result<(), String>>, mpsc::Sender<()>) {
+        let mut other = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM mm_recording_captions WHERE recording_id = $1 FOR UPDATE")
+            .bind(&job.recording_id)
+            .execute(&mut *other)
+            .await
+            .unwrap();
+        let (work, stop) = work(pool, cfg, job);
+        until_the_worker_waits_for_the_row(pool).await;
+        let go_on = stop.now();
+        other.rollback().await.unwrap();
+        (work, go_on)
+    }
+
+    /// The recording is deleted between the worker's last look at the row and the moment the
+    /// file is in place.
+    #[tokio::test]
+    async fn a_deletion_during_publishing_still_finds_the_file() {
+        let _serial = SERIAL.lock().await;
+        let Some(pool) = mm_db::test_support::require_or_try_pool().await else {
+            eprintln!("MM_DATABASE_URL not set — skipping");
+            return;
+        };
+        let (cfg, job) = deletable_job(&pool, "delete-during").await;
+        let (rec, vtt) = (job.recording_id.clone(), PathBuf::from(&job.vtt_path));
+
+        let (work, go_on) = worker_that_hangs_with_the_row(&pool, cfg, job).await;
+        let in_place = vtt.exists();
+        let mut deletion = delete_recording(&pool, &rec, &vtt);
+        let early = tokio::time::timeout(Duration::from_millis(500), &mut deletion).await;
+        drop(go_on);
+        let result = work.await.unwrap();
+        if early.is_err() {
+            deletion.await.unwrap();
+        }
+        let left = files_of(&vtt);
+        delete_job(&pool, &rec).await;
+        let _ = std::fs::remove_dir_all(vtt.parent().unwrap());
+
+        assert!(!in_place, "published without the row's lock");
+        assert!(early.is_err(), "the deletion did not wait for the worker");
+        assert_eq!(result, Ok(()));
+        assert_eq!(left, Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_hangs_holds_up_a_deletion_for_a_limited_time() {
+        let _serial = SERIAL.lock().await;
+        let Some(pool) = mm_db::test_support::require_or_try_pool().await else {
+            eprintln!("MM_DATABASE_URL not set — skipping");
+            return;
+        };
+        let (cfg, job) = deletable_job(&pool, "hangs").await;
+        let cfg = Config {
+            lock_limit: Duration::from_secs(1),
+            ..cfg
+        };
+        let (rec, vtt) = (job.recording_id.clone(), PathBuf::from(&job.vtt_path));
+
+        let (work, go_on) = worker_that_hangs_with_the_row(&pool, cfg, job).await;
+        let mut deletion = delete_recording(&pool, &rec, &vtt);
+        let deleted = tokio::time::timeout(Duration::from_secs(10), &mut deletion).await;
+        // The worker wakes up after the recording is gone.
+        drop(go_on);
+        let result = work.await.unwrap();
+        if deleted.is_err() {
+            deletion.await.unwrap();
+        }
+        let left = files_of(&vtt);
+        let outcome = job_outcome(&pool, &rec).await;
+        delete_job(&pool, &rec).await;
+        let _ = std::fs::remove_dir_all(vtt.parent().unwrap());
+
+        assert!(deleted.is_ok(), "the deletion still waits for the worker");
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(left, Vec::<String>::new());
+        assert_eq!(outcome, ("failed".into(), Some("recording deleted".into())));
     }
 
     /// The row was made after the recording was deleted, so the deletion did not change it.
@@ -1022,11 +1200,11 @@ mod tests {
 
         let result = process(&as_worker(&pool).await, &cfg, &job).await;
         let outcome = job_outcome(&pool, &job.recording_id).await;
-        let left = Path::new(&job.vtt_path).exists();
+        let left = files_of(Path::new(&job.vtt_path));
         delete_job(&pool, &job.recording_id).await;
         let _ = std::fs::remove_dir_all(Path::new(&job.vtt_path).parent().unwrap());
 
-        assert!(!left, "a file was left behind for a deleted recording");
+        assert_eq!(left, Vec::<String>::new());
         assert!(result.is_err(), "{result:?}");
         assert_eq!(outcome.0, "failed");
     }

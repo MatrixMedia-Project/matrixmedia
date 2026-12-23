@@ -271,10 +271,11 @@ A=a@b.example,c:d/e+f=g%h#i~j*k?l[m]{n}!|a@b.example,c:d/e+f=g%h#i~j*k?l[m]{n}!
 A=x # note|x
 A=x  |x
   export A=x|x
+A=https://x.example:8443/~b/c:d~|https://x.example:8443/~b/c:d~
 A='a <b> "c" $d `e` \f & #g'|a <b> "c" $d `e` \f & #g
 A="it's <b> & c" # note|it's <b> & c
 LINES
-  [ "$n" -eq 7 ]
+  [ "$n" -eq 8 ]
   while IFS= read -r line; do
     printf '# one\n\n%s\n' "$line" > "$MM_ROOT/.env"
     run assert_env_readable
@@ -282,6 +283,7 @@ LINES
     [[ "$output" == *"line 3"* ]] || { echo "$line: $output"; false; }
   done <<'LINES'
 A=~/x
+A=/a:~/x
 A= x
 A =x
 A

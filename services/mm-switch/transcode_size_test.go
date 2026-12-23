@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestTheMP4SizeIsTheLargestPicture(t *testing.T) {
@@ -147,6 +148,30 @@ func TestAnMP4IsMadeWhenTheSizesCannotBeRead(t *testing.T) {
 	}
 	if got := probeLargestPicture(t.Context(), filepath.Join(t.TempDir(), "missing.webm")); got != (pictureSize{}) {
 		t.Fatalf("size of a missing file = %v", got)
+	}
+}
+
+// Reading the sizes is a small part of a conversion. If it hangs, it must not use up the
+// hour of the conversion, and what it has found until then still counts.
+func TestReadingTheSizesHasItsOwnTimeLimit(t *testing.T) {
+	bin := t.TempDir()
+	// The last line is cut off by the end: 1920x1080 it was going to be.
+	script := "#!/bin/sh\necho 320x240\necho 360x480\nprintf 1920x108\nexec /bin/sleep 30\n"
+	if err := os.WriteFile(filepath.Join(bin, "ffprobe"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	old := pictureSizesLimit
+	pictureSizesLimit = 500 * time.Millisecond
+	defer func() { pictureSizesLimit = old }()
+
+	begin := time.Now()
+	got := probeLargestPicture(t.Context(), "any.webm")
+	if took := time.Since(begin); took > 10*time.Second {
+		t.Errorf("gave up after %s", took)
+	}
+	if want := (pictureSize{360, 480}); got != want {
+		t.Errorf("size = %v, want the largest one read so far, %v", got, want)
 	}
 }
 

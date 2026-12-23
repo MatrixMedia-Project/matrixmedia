@@ -13,9 +13,10 @@ interface UseRecordingResult {
   reload: () => void;
   /**
    * Fetch the links again behind the recording on screen, which stays when
-   * that fails (a single-use share link answers only once).
+   * that fails (a single-use share link answers only once); the promise then
+   * rejects.
    */
-  renewLinks: () => void;
+  renewLinks: () => Promise<void>;
 }
 
 /**
@@ -37,7 +38,7 @@ export function useRecording(
   const [subscribersOnly, setSubscribersOnly] = useState(false);
   const [round, setRound] = useState(0);
   const reload = useCallback(() => setRound((n) => n + 1), []);
-  const renewRef = useRef<() => void>(() => {});
+  const renewRef = useRef<() => Promise<void>>(async () => {});
   const renewLinks = useCallback(() => renewRef.current(), []);
 
   useEffect(() => {
@@ -58,11 +59,9 @@ export function useRecording(
         ? viewerApi.getPublicRecording(recordingId, grantId, accessToken)
         : viewerApi.getRecording(recordingId);
     renewRef.current = () =>
-      void fetchRecording()
-        .then((info) => {
-          if (!cancelled) setRecording(info);
-        })
-        .catch(() => {});
+      fetchRecording().then((info) => {
+        if (!cancelled) setRecording(info);
+      });
 
     void fetchRecording()
       .then((info) => {

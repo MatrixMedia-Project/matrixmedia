@@ -1,6 +1,6 @@
 /// <reference types="vite/client" />
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, cleanup, waitFor, fireEvent } from '@testing-library/react';
+import { act, render, screen, cleanup, waitFor, fireEvent } from '@testing-library/react';
 import { MemoryRouter, Routes, Route } from 'react-router-dom';
 import contract from '../../../../../contracts/api/generated/mm_api_gen.yaml?raw';
 import { RecordingPage } from './RecordingPage';
@@ -182,42 +182,194 @@ describe('RecordingPage', () => {
     await playerReady(container);
   });
 
-  it('fetches the links again, once, when the file cannot be loaded', async () => {
-    const renewed = MP4.replace('exp=1798000000', 'exp=1798050000');
-    let views = 0;
-    serve(() => (++views === 1 ? FREE : { ...FREE, mp4_url: renewed }));
-    const { container } = open();
-    await playerReady(container);
-    const video = container.querySelector('video')!;
-    Object.defineProperty(video, 'currentTime', { value: 42, writable: true });
+  describe('when the file cannot be loaded', () => {
+    /** Longer than all pauses between the automatic tries. */
+    const LONG = 60_000;
+    let views: number;
 
-    // The links in hand have expired (they are signed for a limited time).
-    fireEvent.error(video);
-    await waitFor(() => expect(video.getAttribute('src')).toBe(renewed));
-    video.currentTime = 0;
-    fireEvent.loadedMetadata(video);
-    expect(video.currentTime).toBe(42);
-    expect(screen.queryByText('Failed to load recording')).toBeNull();
+    beforeEach(() => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      views = 0;
+    });
+    afterEach(() => vi.useRealTimers());
 
-    // A file that is really broken must not be asked for in a loop.
-    fireEvent.error(video);
-    expect(await screen.findByText('Failed to load recording')).toBeTruthy();
-    expect(views).toBe(2);
-  });
+    /** The element forgets its place when it loads again, as in a browser; jsdom has neither. */
+    async function openAt(seconds: number, query?: string) {
+      const { container } = open(query);
+      await playerReady(container);
+      const video = container.querySelector('video')!;
+      Object.defineProperty(video, 'currentTime', { value: 0, writable: true });
+      const loads = vi.fn(() => {
+        video.currentTime = 0;
+      });
+      video.load = loads;
+      fireEvent.loadedMetadata(video);
+      video.currentTime = seconds;
+      return { container, video, loads };
+    }
+    const wait = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+    const play = () => screen.getByRole('button', { name: 'Play' }) as HTMLButtonElement;
+    const retry = () => screen.queryByRole('button', { name: 'Retry' });
 
-  it('keeps the page when the links cannot be fetched again', async () => {
-    let views = 0;
-    serve(() => FREE);
-    const answer = vi.mocked(fetch).getMockImplementation()!;
-    vi.mocked(fetch).mockImplementation(async (url, init) =>
-      ++views === 1 ? answer(url, init) : new Response('{}', { status: 404 }),
-    );
-    const { container } = open();
-    await playerReady(container);
-    fireEvent.error(container.querySelector('video')!);
-    await waitFor(() => expect(views).toBe(2));
-    expect(await screen.findByText('Failed to load recording')).toBeTruthy();
-    expect(screen.queryByText('Recording not found')).toBeNull();
+    it('fetches the links again and goes on at the same place', async () => {
+      const renewed = MP4.replace('exp=1798000000', 'exp=1798050000');
+      serve(() => (++views === 1 ? FREE : { ...FREE, mp4_url: renewed }));
+      const { video } = await openAt(42);
+
+      // The links in hand have expired (they are signed for a limited time).
+      fireEvent.error(video);
+      await waitFor(() => expect(video.getAttribute('src')).toBe(renewed));
+      fireEvent.loadedMetadata(video);
+      expect(video.currentTime).toBe(42);
+      expect(play().disabled).toBe(false);
+      expect(screen.queryByText(/Failed to load recording/)).toBeNull();
+      expect(views).toBe(2);
+    });
+
+    it('loads the file again when the fresh link is the same one', async () => {
+      // Links made within the same hour are equal.
+      serve(() => (++views, FREE));
+      const { container, video, loads } = await openAt(42);
+      fireEvent.timeUpdate(video);
+      expect(screen.getByText(/^0:42 \//)).toBeDefined();
+      fireEvent.change(screen.getByLabelText('Subtitle language'), { target: { value: '' } });
+
+      fireEvent.error(video);
+      await waitFor(() => expect(loads).toHaveBeenCalled());
+      expect(container.querySelector('video')).toBe(video);
+      expect(video.getAttribute('src')).toBe(MP4);
+      fireEvent.timeUpdate(video);
+      expect(screen.getByText(/^0:42 \//)).toBeDefined();
+      fireEvent.loadedMetadata(video);
+      expect(video.currentTime).toBe(42);
+      expect(play().disabled).toBe(false);
+      // The captions are as they were: same signed link, still off.
+      expect(container.querySelector('track')!.getAttribute('src')).toBe(VTT);
+      expect((screen.getByLabelText('Subtitle language') as HTMLSelectElement).value).toBe('');
+    });
+
+    it('tries a few times with a pause between, then says so and offers Retry', async () => {
+      serve(() => (++views, FREE));
+      const { video, loads } = await openAt(42);
+      fireEvent.error(video);
+      await wait(0);
+      expect(loads).toHaveBeenCalledTimes(1);
+      expect(play().disabled).toBe(true);
+
+      // The next try waits.
+      fireEvent.error(video);
+      await wait(1_000);
+      expect(loads).toHaveBeenCalledTimes(1);
+      await wait(1_000);
+      expect(loads).toHaveBeenCalledTimes(2);
+      expect(retry()).toBeNull();
+
+      fireEvent.error(video);
+      await wait(LONG);
+      expect(loads).toHaveBeenCalledTimes(3);
+      fireEvent.error(video);
+      expect(screen.getByRole('alert').textContent).toMatch(/Failed to load recording\..*not available/);
+      expect(retry()).not.toBeNull();
+
+      // A file that is really gone is not asked for in a loop.
+      await wait(10 * LONG);
+      expect(loads).toHaveBeenCalledTimes(3);
+      expect(views).toBe(4);
+
+      // It is there again: the place is not lost after all this.
+      fireEvent.click(retry()!);
+      await wait(0);
+      expect(loads).toHaveBeenCalledTimes(4);
+      expect(screen.queryByRole('alert')).toBeNull();
+      fireEvent.loadedMetadata(video);
+      expect(video.currentTime).toBe(42);
+      expect(play().disabled).toBe(false);
+    });
+
+    it('does not try for ever when the file always breaks at the same place', async () => {
+      serve(() => FREE);
+      const { video, loads } = await openAt(42);
+      for (let i = 0; i < 10; i++) {
+        fireEvent.error(video);
+        await wait(LONG);
+        if (retry()) break;
+        fireEvent.loadedMetadata(video);
+        fireEvent.timeUpdate(video);
+      }
+      expect(loads).toHaveBeenCalledTimes(3);
+      expect(retry()).not.toBeNull();
+    });
+
+    it('has all its tries again once playback went on past the place', async () => {
+      serve(() => FREE);
+      const { video, loads } = await openAt(42);
+      for (let i = 1; i <= 5; i++) {
+        fireEvent.error(video);
+        await wait(LONG);
+        expect(loads).toHaveBeenCalledTimes(i);
+        fireEvent.loadedMetadata(video);
+        video.currentTime += 6;
+        fireEvent.timeUpdate(video);
+      }
+      expect(video.currentTime).toBe(72);
+      expect(retry()).toBeNull();
+    });
+
+    it('goes on with the links in hand when the server gives no new ones', async () => {
+      // A single-use share link answers only once.
+      serve(() => FREE);
+      const answer = vi.mocked(fetch).getMockImplementation()!;
+      vi.mocked(fetch).mockImplementation(async (url, init) =>
+        ++views === 1 ? answer(url, init) : new Response('{}', { status: 404 }),
+      );
+      const { video, loads } = await openAt(42);
+      fireEvent.error(video);
+      await wait(0);
+      expect(loads).toHaveBeenCalledTimes(1);
+      expect(video.getAttribute('src')).toBe(MP4);
+
+      fireEvent.error(video);
+      await wait(LONG);
+      fireEvent.error(video);
+      await wait(LONG);
+      fireEvent.error(video);
+      expect(screen.getByRole('alert').textContent).toMatch(/no longer available|used up/);
+      expect(screen.queryByText('Recording not found')).toBeNull();
+    });
+
+    it('does not wait for ever for new links', async () => {
+      serve(() => FREE);
+      const { video, loads } = await openAt(42);
+      vi.mocked(fetch).mockReturnValue(new Promise(() => {}));
+      fireEvent.error(video);
+      await wait(9_000);
+      expect(loads).not.toHaveBeenCalled();
+      await wait(2_000);
+      expect(loads).toHaveBeenCalledTimes(1);
+    });
+
+    it('sends the proof of payment along, and does not ask for money again', async () => {
+      window.localStorage.setItem('mm-paywall-token:recording:s1_rec1:g1', 'paid-token');
+      serve((token) => (token === 'paid-token' ? PAID : WITHHELD));
+      const { video, loads } = await openAt(42);
+      fireEvent.error(video);
+      await wait(0);
+      expect(loads).toHaveBeenCalledTimes(1);
+      expect(video.getAttribute('src')).toBe(MP4);
+      expect(calls.map((c) => c.body.access_token)).toEqual(['paid-token', 'paid-token']);
+      expect(payButton()).toBeNull();
+    });
+
+    it('stops trying when the page is left', async () => {
+      serve(() => (++views, FREE));
+      const { video } = await openAt(42);
+      fireEvent.error(video);
+      await wait(0);
+      fireEvent.error(video);
+      cleanup();
+      await wait(LONG);
+      expect(views).toBe(2);
+    });
   });
 
   it('says that a recording is for subscribers', async () => {

@@ -187,7 +187,7 @@ export function RecordingPage() {
         <RecordingPlayer
           recording={recording}
           recordingUrl={playbackUrl}
-          onLoadFailed={renewLinks}
+          renewLinks={renewLinks}
         />
       ) : (
         <div className="mm-rec-page__unavailable">

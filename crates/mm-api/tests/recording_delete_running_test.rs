@@ -256,6 +256,43 @@ async fn a_takedown_needs_the_answer_that_the_recording_has_stopped() {
     }
 }
 
+/// The media server has stopped the recording, and then the database fails once: the recording
+/// is deleted all the same, and nothing goes on with it.
+#[tokio::test]
+async fn a_takedown_outlives_one_failure_of_the_database() {
+    for failures in [1, 2] {
+        let rig = rig_or_skip!(false);
+        rig.row("rec1", "recording").await;
+        rig.set_recorder("rec1", "recording");
+        let name = format!("fails_{}", rig.stream.id.replace('-', "_"));
+        // A sequence counts on when the transaction is rolled back.
+        rig.sql(&format!(
+            "CREATE SEQUENCE {name};
+             CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                 IF nextval('{name}') <= {failures} THEN RAISE EXCEPTION 'the test says no'; END IF;
+                 RETURN NEW;
+             END $$;
+             CREATE TRIGGER {name} BEFORE UPDATE ON mm_recordings FOR EACH ROW
+                 WHEN (NEW.stream_id = '{{stream}}') EXECUTE FUNCTION {name}()"
+        ))
+        .await;
+        let (status, body) = rig.takedown("rec1").await;
+        rig.sql(&format!(
+            "DROP TRIGGER {name} ON mm_recordings; DROP FUNCTION {name}(); DROP SEQUENCE {name}"
+        ))
+        .await;
+        assert_eq!(rig.recorder(), None);
+        if failures == 1 {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(rig.rows().await, ["rec1 deleted"]);
+            rig.files_gone("rec1").await;
+        } else {
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            assert_eq!(rig.rows().await, ["rec1 recording"]);
+        }
+    }
+}
+
 /// The host goes on with a paused recording while it is being taken down.
 #[tokio::test]
 async fn a_takedown_and_a_press_at_once_leave_the_recording_deleted() {

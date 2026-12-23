@@ -60,8 +60,38 @@ pub(crate) async fn delete_recording(
     how: Deletion,
 ) -> Result<(), MMError> {
     let id = &recording.id;
-    let db = |e: sqlx::Error| MMError::Database(e.to_string());
     let switch = switch_with_files(state, &recording.storage_backend);
+    let mut stopped = false;
+    let mut marked = mark_deleted(state, recording, how, switch.is_some(), &mut stopped).await;
+    // Its recorder is gone now. A row that still said `recording` would go on by itself.
+    if stopped && let Err(MMError::Database(e)) = &marked {
+        tracing::warn!(recording_id = %id, error = %e, "takedown: could not delete a stopped recording; trying once more");
+        marked = mark_deleted(state, recording, how, switch.is_some(), &mut stopped).await;
+    }
+    marked?;
+    // Out of search too (best-effort).
+    crate::catalogue::on_recordings_deleted(state, std::slice::from_ref(id)).await;
+    match switch {
+        Some(switch) => {
+            let (pool, id) = (state.signup_pool.clone(), id.clone());
+            tokio::spawn(async move { delete_files(&pool, &switch, &id).await });
+        }
+        None => delete_without_switch(id, &recording.storage_backend, &recording.storage_key).await,
+    }
+    Ok(())
+}
+
+/// The status of `recording` and what goes with it, in one transaction. `stopped`: a takedown
+/// has stopped its recorder.
+async fn mark_deleted(
+    state: &SharedState,
+    recording: &Recording,
+    how: Deletion,
+    on_switch: bool,
+    stopped: &mut bool,
+) -> Result<(), MMError> {
+    let id = &recording.id;
+    let db = |e: sqlx::Error| MMError::Database(e.to_string());
     // The row is locked from the look at its status to the change, also while a takedown waits
     // for mm-switch: a press, a pause or the end of the stream comes before or after.
     let mut tx = state.signup_pool.begin().await.map_err(db)?;
@@ -77,7 +107,11 @@ pub(crate) async fn delete_recording(
     .await
     .map_err(db)?;
     let Some((running, newest)) = row else {
-        return Err(MMError::api(ErrorCode::NotFound, "recording not found"));
+        // The second time: only the answer to the commit was lost.
+        return match *stopped {
+            true => Ok(()),
+            false => Err(MMError::api(ErrorCode::NotFound, "recording not found")),
+        };
     };
     match how {
         Deletion::Finished if running => {
@@ -88,7 +122,10 @@ pub(crate) async fn delete_recording(
         }
         // An older part that was left open is not the one that runs, and an older mm-switch
         // would close the one that does.
-        Deletion::Takedown if running && newest => stop(state, recording).await?,
+        Deletion::Takedown if running && newest && !*stopped => {
+            stop(state, recording).await?;
+            *stopped = true;
+        }
         _ => {}
     }
     sqlx::query("UPDATE mm_recordings SET status = 'deleted' WHERE id = $1")
@@ -96,18 +133,8 @@ pub(crate) async fn delete_recording(
         .execute(&mut *tx)
         .await
         .map_err(db)?;
-    end_captions_and_files(&mut tx, std::slice::from_ref(id), switch.is_some()).await.map_err(db)?;
-    tx.commit().await.map_err(db)?;
-    // Out of search too (best-effort).
-    crate::catalogue::on_recordings_deleted(state, std::slice::from_ref(id)).await;
-    match switch {
-        Some(switch) => {
-            let (pool, id) = (state.signup_pool.clone(), id.clone());
-            tokio::spawn(async move { delete_files(&pool, &switch, &id).await });
-        }
-        None => delete_without_switch(id, &recording.storage_backend, &recording.storage_key).await,
-    }
-    Ok(())
+    end_captions_and_files(&mut tx, std::slice::from_ref(id), on_switch).await.map_err(db)?;
+    tx.commit().await.map_err(db)
 }
 
 /// Delete every recording that was made before `cutoff`, but not one that is still being made.

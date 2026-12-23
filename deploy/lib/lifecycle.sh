@@ -233,7 +233,9 @@ _upgrade_die() { refresh_clean; die "$@"; }
 _upgrade_interrupted() {
   # Nothing may cut this short: no second Ctrl-C, and no message to a terminal that is gone.
   trap '' INT TERM HUP PIPE; set +e
-  warn "interrupted: putting the configuration files from before back"
+  # When nobody can read the messages any more, do without. The echo empties bash's own buffer:
+  # bash 3.2 would put the unwritten message into the next $(...).
+  warn "interrupted: putting the configuration files from before back" || { exec >/dev/null 2>&1; echo; }
   _refresh_undo restart
   _upgrade_die "the upgrade was interrupted before it started the new images"
 }

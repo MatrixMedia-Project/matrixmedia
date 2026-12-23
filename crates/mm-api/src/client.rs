@@ -4733,7 +4733,7 @@ fn egress_cleanup_plan(rows: &[Recording]) -> EgressCleanup {
 /// `list_egresses` returns those too, and stopping one fails with a precondition error that
 /// the SFU circuit breaker counts as an outage. An egress in a status this build does not
 /// know is stopped.
-fn egresses_to_stop(egresses: &[EgressInfo]) -> Vec<String> {
+pub(crate) fn egresses_to_stop(egresses: &[EgressInfo]) -> Vec<String> {
     egresses
         .iter()
         .filter(|e| {

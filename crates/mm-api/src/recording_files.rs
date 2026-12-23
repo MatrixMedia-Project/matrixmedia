@@ -13,11 +13,13 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use mm_core::error::{ErrorCode, MMError};
 use mm_core::switch_client::{RecordingDeletion, SwitchClient};
+use mm_core::types::StreamId;
 use mm_db::models::Recording;
 use sqlx::PgPool;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::client::egresses_to_stop;
 use crate::state::SharedState;
 use crate::stream_lifecycle::{END_SWITCH_CALL_TIMEOUT, switch_call_value};
 
@@ -224,12 +226,24 @@ async fn stop(state: &SharedState, recording: &Recording) -> Result<(), MMError>
     let Some(egress) = recording.egress_id.as_deref() else {
         return Ok(());
     };
+    let not_confirmed = |e: String| {
+        tracing::warn!(recording_id = %recording.id, egress_id = %egress, error = %e, "takedown: could not stop the recording");
+        MMError::api(
+            ErrorCode::SfuUnavailable,
+            "The media server did not confirm that the recording has stopped. Nothing was deleted; try again.",
+        )
+    };
     let Some(source) = egress.strip_prefix("mm-switch:") else {
-        // LiveKit answers with an error also when this egress is over already.
-        if let Err(e) = state.sfu.stop_egress(egress).await {
-            tracing::warn!(recording_id = %recording.id, egress_id = %egress, error = %e, "takedown: could not stop the egress");
-        }
-        return Ok(());
+        let Err(e) = state.sfu.stop_egress(egress).await else {
+            return Ok(());
+        };
+        // LiveKit refuses also when this egress is over already, and its list says so.
+        let stream = state.db.get_stream(&StreamId(recording.stream_id.clone())).await?;
+        let room = stream.and_then(|s| s.sfu_room_id).unwrap_or_else(|| recording.stream_id.clone());
+        return match state.sfu.list_egresses(&room).await {
+            Ok(all) if !egresses_to_stop(&all).iter().any(|id| id == egress) => Ok(()),
+            _ => Err(not_confirmed(e.to_string())),
+        };
     };
     let Some(switch) = state.origin_switch() else {
         return Ok(());
@@ -240,13 +254,7 @@ async fn stop(state: &SharedState, recording: &Recording) -> Result<(), MMError>
     )
     .await
     .map(|_| ())
-    .map_err(|e| {
-        tracing::warn!(recording_id = %recording.id, error = %e, "takedown: could not stop the recording");
-        MMError::api(
-            ErrorCode::SfuUnavailable,
-            "The media server did not confirm that the recording has stopped. Nothing was deleted; try again.",
-        )
-    })
+    .map_err(not_confirmed)
 }
 
 /// The media server that has the files of a recording. Recordings are made on the origin.

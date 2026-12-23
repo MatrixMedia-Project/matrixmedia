@@ -5,6 +5,7 @@ package main
 // the transcriber is scripted and emission has no viewers.
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -20,7 +21,7 @@ type scriptTranscriber struct {
 	i     int
 }
 
-func (s *scriptTranscriber) Transcribe(_ []byte, t0 float64) (captionChunk, error) {
+func (s *scriptTranscriber) Transcribe(_ context.Context, _ []byte, t0 float64) (captionChunk, error) {
 	if s.i >= len(s.texts) {
 		return captionChunk{T0: t0}, nil
 	}
@@ -138,7 +139,7 @@ func TestEngineTranscriberParsesVerboseJSON(t *testing.T) {
 	}))
 	defer srv.Close()
 	tr := newEngineTranscriber(newCaptionEngine(captionConfig{}), srv.URL)
-	chunk, err := tr.transcribeWindow(make([]byte, 32000), 10)
+	chunk, err := tr.transcribeWindow(t.Context(), make([]byte, 32000), 10)
 	if err != nil {
 		t.Fatal(err)
 	}

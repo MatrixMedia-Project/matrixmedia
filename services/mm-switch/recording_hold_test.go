@@ -138,6 +138,42 @@ func TestCaptionsStopWritingIntoAFailedRecording(t *testing.T) {
 	}
 }
 
+// The same at any moment: captions that are being turned on while the recording fails and is
+// deleted must not bring its captions file back.
+func TestTurningCaptionsOnDuringADeleteLeavesNoFile(t *testing.T) {
+	dir := useRecordingsDir(t)
+	round := func() {
+		recordOnStream1(t, "F_rec5")
+		rec := mediaSwitch.GetRecorder("stream-1")
+		captionsOn(t)
+		var toggles sync.WaitGroup
+		stop := make(chan struct{})
+		for range 2 {
+			toggles.Go(func() {
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+						call(t, roleServer, "POST", "/api/sources/stream-1/captions", `{"on":true}`)
+					}
+				}
+			})
+		}
+		defer mediaSwitch.StopCaptionTap("stream-1")
+		defer toggles.Wait()
+		defer close(stop)
+		rec.markFailed("test", false)
+		waitDeleted(t, dir, "F_rec5")
+	}
+	for range 150 {
+		round()
+		if left := filesIn(t, dir); len(left) != 0 {
+			t.Fatalf("after the delete: %v", left)
+		}
+	}
+}
+
 // What was said while the recording is paused is not part of it, also when the captions are
 // turned on during the pause.
 func TestCaptionsTurnedOnDuringAPauseWaitForTheRecording(t *testing.T) {

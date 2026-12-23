@@ -255,7 +255,7 @@ pub async fn end_and_finalise_stream_with_reason(
     // A record press that was on its way may have started another part since step 2. From
     // here on none can: a row is written only for an active stream.
     if let Some(pool) = ctx.pg_pool
-        && has_open_recordings(pool, &stream.id).await
+        && !open_recordings(pool, &stream.id).await.is_empty()
     {
         withheld_recordings.extend(close_recordings(ctx, stream, &source_id, release).await);
     }
@@ -368,6 +368,12 @@ async fn close_recordings(
     source_id: &str,
     release: RecordingRelease,
 ) -> Vec<String> {
+    // Before the recorder is closed. A part that starts after that has a recorder of its own,
+    // so it stays open for the second look.
+    let open = match ctx.pg_pool {
+        Some(pool) => open_recordings(pool, &stream.id).await,
+        None => Vec::new(),
+    };
     // 2. Close the switch recorder before the row says `ready`. A live
     // captions VTT rendered from tap finals rides back here (None when the
     // stream never opted in or stayed silent).
@@ -388,7 +394,7 @@ async fn close_recordings(
     // 3-4. Recording rows.
     let mut withheld_recordings = Vec::new();
     if let Some(pool) = ctx.pg_pool {
-        let finalised = mark_recordings_ready(pool, &stream.id, release).await;
+        let finalised = mark_recordings_ready(pool, &stream.id, &open, release).await;
         if release == RecordingRelease::Withhold {
             withheld_recordings = finalised;
             withheld_recordings.extend(hide_closed_parts(pool, &stream.id).await);
@@ -428,18 +434,17 @@ async fn close_recordings(
     withheld_recordings
 }
 
-/// Is a recording of this stream still open? "No" when that cannot be read.
-async fn has_open_recordings(pool: &sqlx::PgPool, stream_id: &str) -> bool {
+/// The recordings of this stream that are still open. None when that cannot be read.
+async fn open_recordings(pool: &sqlx::PgPool, stream_id: &str) -> Vec<String> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM mm_recordings \
-                         WHERE stream_id = $1 AND status IN ('recording', 'paused'))",
+        "SELECT id FROM mm_recordings WHERE stream_id = $1 AND status IN ('recording', 'paused')",
     )
     .bind(stream_id)
-    .fetch_one(pool)
+    .fetch_all(pool)
     .await
     .unwrap_or_else(|e| {
         tracing::warn!(stream_id = %stream_id, error = %e, "end: could not look for open recordings");
-        false
+        Vec::new()
     })
 }
 
@@ -465,7 +470,7 @@ pub(crate) async fn switch_call_value<T>(
 }
 
 /// The recorder gave up on this recording, so it must not become `ready`. Runs before
-/// [`mark_recordings_ready`], which takes every row that is still open.
+/// [`mark_recordings_ready`], which closes what is still open.
 async fn mark_recording_failed(pool: &sqlx::PgPool, stream_id: &str, recording_id: &str) {
     if let Err(e) = fail_open_recording(pool, stream_id, recording_id).await {
         tracing::warn!(stream_id = %stream_id, recording_id = %recording_id, error = %e,
@@ -513,12 +518,13 @@ pub(crate) async fn fail_open_recording(
     Ok(())
 }
 
-/// Flip the stream's open (`recording` / `paused`) recording rows to `ready` (`failed` when
-/// their recorder gave up) — and, with [`RecordingRelease::Withhold`], hide them in the same
+/// Flip those of `ids` that are open (`recording` / `paused`) to `ready` (`failed` when their
+/// recorder gave up) — and, with [`RecordingRelease::Withhold`], hide them in the same
 /// statement. Returns their ids.
 async fn mark_recordings_ready(
     pool: &sqlx::PgPool,
     stream_id: &str,
+    ids: &[String],
     release: RecordingRelease,
 ) -> Vec<String> {
     let withhold = release == RecordingRelease::Withhold;
@@ -526,11 +532,12 @@ async fn mark_recordings_ready(
         "UPDATE mm_recordings SET {CLOSED}, \
              hidden = (hidden OR $2), \
              hidden_at = CASE WHEN $2 AND NOT hidden THEN now() ELSE hidden_at END \
-         WHERE stream_id = $1 AND status IN ('recording', 'paused') \
+         WHERE stream_id = $1 AND id = ANY($3) AND status IN ('recording', 'paused') \
          RETURNING id",
     ))
     .bind(stream_id)
     .bind(withhold)
+    .bind(ids)
     .fetch_all(pool)
     .await;
     match updated {
@@ -877,6 +884,7 @@ pub async fn finalise_open_recordings_with(
     .await
     .unwrap_or_default();
 
+    let ids: Vec<String> = open.iter().map(|(id, _)| id.clone()).collect();
     let mut live_vtts: Vec<mm_core::switch_client::LiveVtt> = Vec::new();
     for (id, eid) in open {
         let Some(eid) = eid else { continue };
@@ -905,7 +913,7 @@ pub async fn finalise_open_recordings_with(
 
     // Publish: the ladder stops a recording to stop its cost; the VOD stays the
     // broadcaster's, exactly as when the host stops it.
-    let n = mark_recordings_ready(pool, stream_id, RecordingRelease::Publish).await.len() as u64;
+    let n = mark_recordings_ready(pool, stream_id, &ids, RecordingRelease::Publish).await.len() as u64;
     // Live tap finals rendered by the switch: mark ready directly (same
     // skip-the-worker reasoning as the host end path).
     for vtt in live_vtts {

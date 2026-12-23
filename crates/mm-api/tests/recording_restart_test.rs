@@ -34,6 +34,10 @@ struct Rig {
 
 /// A stream that is live on mm-switch. The rule that ends streams that are not live is off.
 async fn rig(today: bool) -> Option<Rig> {
+    rig_with(today, true).await
+}
+
+async fn rig_with(today: bool, payments: bool) -> Option<Rig> {
     let turn = TURN.lock().await;
     let (switch, client) = recording_switch::spawn(today).await;
     let pool = Arc::new(SwitchPool::new(client));
@@ -41,8 +45,12 @@ async fn rig(today: bool) -> Option<Rig> {
         |config| {
             config.streaming.auto_end_grace_secs = 0;
             config.streaming.max_broadcast_secs = 0;
+            config.monetization.enabled = payments;
         },
-        |state| state.switch_pool = Some(pool),
+        |state| {
+            state.switch_pool = Some(pool);
+            state.payments_on = payments;
+        },
     )
     .await?;
     sqlx::query("UPDATE mm_streams SET status = 'ended' WHERE status = 'active'")
@@ -135,6 +143,18 @@ async fn a_recording_goes_on_after_a_restart_of_mm_switch() {
         assert_eq!(rig.rows().await, ["rec1 ready", "rec2 paused"]);
         assert_eq!(rig.recorder(), Some(("rec2".into(), "paused")));
     }
+}
+
+#[tokio::test]
+async fn a_recording_goes_on_with_payments_off_as_well() {
+    let Some(mut rig) = rig_with(false, false).await else {
+        eprintln!("MM_DATABASE_URL not set, skipping");
+        return;
+    };
+    rig.call("POST", "record").await;
+    rig.switch.lock().unwrap().restart();
+    rig.sweep().await;
+    assert_eq!(rig.rows().await, ["rec1 ready", "rec2 recording"]);
 }
 
 /// With the rule for streams that are not live on, the list is read once for both.

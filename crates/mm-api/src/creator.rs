@@ -369,8 +369,8 @@ async fn put_my_transcode_default(
 // row, so a client built before the field existed would reset the
 // broadcaster's captions choice every time it saved its tier defaults.
 // English source tracks only; there is no translation-target / MT surface
-// here. A server without a Postgres backend answers 501
-// (MM_FEATURE_DISABLED), like the transcode default.
+// here. Unlike the transcode default it works with payments off as well:
+// captions cost nobody anything.
 
 /// The broadcaster's default captions opt-in for their broadcasts,
 /// plus the BCP-47 translation targets produced for every captioned
@@ -394,12 +394,8 @@ async fn get_my_captions_default(
     auth: AuthUser,
     State(state): State<SharedState>,
 ) -> Result<Json<CaptionsDefault>, ApiError> {
-    let pool = state
-        .payments_pool()
-        .ok_or_else(|| MMError::api(ErrorCode::FeatureDisabled, "captions opt-in requires the PostgreSQL backend"))?;
-
     let (default_opt_in, default_target_langs) =
-        mm_db::captions_db::captions_default(pool, auth.user_id.0.as_str())
+        mm_db::captions_db::captions_default(&state.db_pool, auth.user_id.0.as_str())
             .await
             .map_err(|e| MMError::Database(e.to_string()))?;
     Ok(Json(CaptionsDefault {
@@ -413,12 +409,8 @@ async fn put_my_captions_default(
     State(state): State<SharedState>,
     Json(req): Json<CaptionsDefaultUpdate>,
 ) -> Result<Json<CaptionsDefault>, ApiError> {
-    let pool = state
-        .payments_pool()
-        .ok_or_else(|| MMError::api(ErrorCode::FeatureDisabled, "captions opt-in requires the PostgreSQL backend"))?;
-
     let (default_opt_in, default_target_langs) = mm_db::captions_db::set_captions_default(
-        pool,
+        &state.db_pool,
         auth.user_id.0.as_str(),
         req.default_opt_in,
         req.default_target_langs.as_deref(),

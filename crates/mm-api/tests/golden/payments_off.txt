@@ -10,10 +10,6 @@
 501 MM_FEATURE_DISABLED transcode opt-in requires the PostgreSQL backend
 > PUT /creator/me/transcode {"default_opt_in":true}
 501 MM_FEATURE_DISABLED transcode opt-in requires the PostgreSQL backend
-> GET /creator/me/captions
-501 MM_FEATURE_DISABLED captions opt-in requires the PostgreSQL backend
-> PUT /creator/me/captions {"default_opt_in":true}
-501 MM_FEATURE_DISABLED captions opt-in requires the PostgreSQL backend
 > GET /creator/me/tiers
 501 MM_MONETIZATION_DISABLED Monetization not enabled
 > GET /creator/me/tiers?room_id={room}
@@ -94,10 +90,6 @@
 501 MM_FEATURE_DISABLED transcode opt-in requires the PostgreSQL backend
 > PUT /streams/{stream}/transcode {"opt_in":"on"}
 501 MM_FEATURE_DISABLED transcode opt-in requires the PostgreSQL backend
-> GET /streams/{stream}/captions
-501 MM_FEATURE_DISABLED captions opt-in requires the PostgreSQL backend
-> PUT /streams/{stream}/captions {"opt_in":"on"}
-501 MM_FEATURE_DISABLED captions opt-in requires the PostgreSQL backend
 > GET /streams/{stream}/ad-decision?slot=pre_roll
 501 MM_FEATURE_DISABLED ad engine not initialized
 > POST /streams/{stream}/ad-break
@@ -146,8 +138,6 @@
 501 MM_FEATURE_DISABLED no database
 > GET admin/ads/analytics
 501 MM_FEATURE_DISABLED no database
-> POST admin/recordings/{stream}_rec1/captions/rerun
-501 MM_FEATURE_DISABLED captions opt-in requires the PostgreSQL backend
 > POST /_mm/webhooks/stripe
 501 MM_MONETIZATION_DISABLED Monetization is not enabled
 > POST /_mm/webhooks/stripe/connect

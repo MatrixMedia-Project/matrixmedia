@@ -3944,9 +3944,7 @@ async fn stream_end_writes_no_vod_row_for_a_stream_unlisted_meanwhile() {
     let pool = &server.pool;
     let origin = Config::default().matrix.server_name.clone();
     let cfg = server.state.config();
-    let mut ctx = mm_api::stream_lifecycle::EndContext::from_state(&server.state, &cfg);
-    // Recording rows (and so vod rows at the end) need the raw pool.
-    ctx.payments_pool = Some(pool);
+    let ctx = mm_api::stream_lifecycle::EndContext::from_state(&server.state, &cfg);
     let (listed, unlisted) = (live_fixture(&server).await, live_fixture(&server).await);
     for f in [&listed, &unlisted] {
         let pk: i64 = sqlx::query_scalar("SELECT room_id FROM mm_streams WHERE id = $1")

@@ -435,14 +435,11 @@ async fn admin_list_recordings(
     let links = RecordingLinks::from_config(&state.config());
     let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
     let tracks = state.db.get_ready_caption_tracks(&ids).await?;
-    let (mut jobs, encrypted) = match state.payments_pool() {
-        Some(pool) => tokio::try_join!(
-            crate::caption_tracker::source_jobs(pool, &ids),
-            encrypted_recordings(pool, &ids),
-        )
-        .map_err(|e| MMError::Database(e.to_string()))?,
-        None => Default::default(),
-    };
+    let (mut jobs, encrypted) = tokio::try_join!(
+        crate::caption_tracker::source_jobs(&state.db_pool, &ids),
+        encrypted_recordings(&state.db_pool, &ids),
+    )
+    .map_err(|e| MMError::Database(e.to_string()))?;
     let recordings = rows
         .into_iter()
         .map(|r| {

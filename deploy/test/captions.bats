@@ -83,11 +83,12 @@ _rec_loc() {
   # creator default on its own endpoint (never folded into PUT /defaults)
   grep -q '"/creator/me/captions", get(get_my_captions_default)' "$creator"
   grep -q '"/creator/me/captions", put(put_my_captions_default)' "$creator"
-  grep -q 'captions opt-in requires the PostgreSQL backend' "$creator"
   # per-broadcast opt-in next to the transcode opt-in, same auth shape
   grep -q 'routes!(get_stream_captions, put_stream_captions)' "$client"
   grep -q 'only the stream host can change its captions setting' "$client"
-  grep -q 'captions opt-in requires the PostgreSQL backend' "$client"
+  # neither needs payments: no "not on this server" in front of them
+  run grep -l 'captions opt-in requires' "$creator" "$client"
+  [ "$status" -eq 1 ]
   # operator re-run resets the source row; demo role refused
   grep -q 'routes!(rerun_recording_captions)' "$client"
   grep -q 'rerun_source_captions' "$client"

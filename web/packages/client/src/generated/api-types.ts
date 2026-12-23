@@ -345,16 +345,16 @@ export interface paths {
          * @description Returns the authenticated user's default captions opt-in for their
          *     broadcasts. Lives on its own endpoint rather than on the tier
          *     defaults: `PUT` on the defaults replaces the whole row, so folding
-         *     the field in there would let an older client reset it. A server
-         *     without a Postgres backend answers 501 (MM_FEATURE_DISABLED).
+         *     the field in there would let an older client reset it. Older
+         *     servers answer 501 (MM_FEATURE_DISABLED) with payments off.
          *     English source tracks only.
          */
         get: operations["getCaptionsDefault"];
         /**
          * Set the broadcaster's captions default
          * @description Replaces the authenticated user's default captions opt-in for their
-         *     broadcasts. A server without a Postgres backend answers 501
-         *     (MM_FEATURE_DISABLED).
+         *     broadcasts. Older servers answer 501 (MM_FEATURE_DISABLED) with
+         *     payments off.
          */
         put: operations["putCaptionsDefault"];
         post?: never;
@@ -856,15 +856,15 @@ export interface paths {
          * Get a broadcast's captions setting (host only)
          * @description Returns the broadcast's captions setting and what it resolves to
          *     against the host's default. Only the host may read it: a non-host
-         *     gets 401 (MM_FORBIDDEN), an unknown stream 404. A server without a
-         *     Postgres backend answers 501 (MM_FEATURE_DISABLED).
+         *     gets 401 (MM_FORBIDDEN), an unknown stream 404. Older servers
+         *     answer 501 (MM_FEATURE_DISABLED) with payments off.
          */
         get: operations["getStreamCaptions"];
         /**
          * Set a broadcast's captions setting (host only)
          * @description Sets the broadcast's captions setting. Only the host may set it,
-         *     and only while the broadcast is live (410 once it ended). A server
-         *     without a Postgres backend answers 501 (MM_FEATURE_DISABLED).
+         *     and only while the broadcast is live (410 once it ended). Older
+         *     servers answer 501 (MM_FEATURE_DISABLED) with payments off.
          */
         put: operations["putStreamCaptions"];
         post?: never;
@@ -892,8 +892,8 @@ export interface paths {
          *     gets 404. Captions are made of finished recordings only: another one
          *     is refused with 409 `MM_STREAM_ACTIVE`. One that failed, is stored
          *     elsewhere or is of an encrypted stream gets 400
-         *     `MM_INVALID_REQUEST`, and the message says why. A server without a
-         *     Postgres backend answers 501 (MM_FEATURE_DISABLED).
+         *     `MM_INVALID_REQUEST`, and the message says why. Older servers
+         *     answer 501 (MM_FEATURE_DISABLED) with payments off.
          */
         post: operations["rerunRecordingCaptions"];
         delete?: never;

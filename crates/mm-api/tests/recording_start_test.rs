@@ -32,16 +32,14 @@ struct Rig {
     source: String,
 }
 
-async fn rig(today: bool, rows: bool) -> Option<Rig> {
+async fn rig(today: bool, payments: bool) -> Option<Rig> {
     let (switch, client) = recording_switch::spawn(today).await;
     let pool = Arc::new(SwitchPool::new(client));
     let s = api_server::start_custom(
-        |_| {},
+        |config| config.monetization.enabled = payments,
         |state| {
             state.switch_pool = Some(pool);
-            if !rows {
-                state.payments_on = false;
-            }
+            state.payments_on = payments;
         },
     )
     .await?;
@@ -55,8 +53,8 @@ macro_rules! rig_or_skip {
     ($today:expr) => {
         rig_or_skip!($today, true)
     };
-    ($today:expr, $rows:expr) => {{
-        let Some(rig) = rig($today, $rows).await else {
+    ($today:expr, $payments:expr) => {{
+        let Some(rig) = rig($today, $payments).await else {
             eprintln!("MM_DATABASE_URL not set, skipping");
             return;
         };
@@ -654,15 +652,19 @@ async fn a_codec_that_cannot_be_recorded_closes_the_part_before_it() {
     assert_eq!(rig.rows().await, ["rec1 ready"]);
 }
 
-/// With payments off mm-core keeps no rows, and mm-switch alone knows which part runs.
+/// The rows do not depend on payments.
 #[tokio::test]
-async fn without_rows_the_press_goes_on_with_the_part_that_runs() {
+async fn with_payments_off_the_rows_follow_mm_switch_as_well() {
     for today in BOTH {
         let rig = rig_or_skip!(today, false);
-        rig.set_recorder("rec2", "paused");
+        assert_eq!(rig.part_of(rig.press().await), "rec1");
+        assert_eq!(rig.call("DELETE", "record").await.0, StatusCode::OK);
+        assert_eq!(rig.rows().await, ["rec1 paused"]);
+        assert_eq!(rig.recorder(), Some(("rec1".into(), "paused")));
+        rig.set_recorder("rec1", "failed");
         assert_eq!(rig.part_of(rig.press().await), "rec2", "today = {today}");
+        assert_eq!(rig.rows().await, ["rec1 failed", "rec2 recording"]);
         assert_eq!(rig.recorder(), Some(("rec2".into(), "recording")));
-        assert!(rig.finalised().is_empty());
     }
 }
 

@@ -874,22 +874,20 @@ pub(crate) async fn create_stream_record(
         .await?;
 
     // Apply min-tier gating: explicit value wins; otherwise fall back to the
-    // creator's stored default. 0 = open, no gate created.
+    // creator's stored default. 0 = open, no gate created. With payments off the
+    // gate does not close the live stream, but its recording takes the tier over.
     let effective_min_tier = match min_tier {
         Some(v) if (0..=5).contains(&v) => v,
         Some(_) => 0,
-        None => match state.payments_pool() {
-            Some(pool) => sqlx::query_scalar::<_, i32>(
-                "SELECT default_stream_min_tier FROM mm_creator_defaults WHERE creator_user_id = $1",
-            )
-            .bind(host_user_id.0.as_str())
-            .fetch_optional(pool)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or(0),
-            None => 0,
-        },
+        None => sqlx::query_scalar::<_, i32>(
+            "SELECT default_stream_min_tier FROM mm_creator_defaults WHERE creator_user_id = $1",
+        )
+        .bind(host_user_id.0.as_str())
+        .fetch_optional(&state.db_pool)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(0),
     };
     if effective_min_tier > 0 {
         if let Err(e) = state
@@ -1422,11 +1420,9 @@ async fn create_stream(
     // press. The switch stores pre-publish consent and attaches the tap when
     // the source registers; consent also rides record-start, so a failed
     // push only logs. Fail-closed: unreadable consent means no push.
-    if let (Some(pool), Some(switch)) =
-        (state.payments_pool(), state.origin_switch())
-    {
+    if let Some(switch) = state.origin_switch() {
         let wants_live_captions: bool =
-            mm_db::captions_db::for_broadcast(pool, &stream.id)
+            mm_db::captions_db::for_broadcast(&state.db_pool, &stream.id)
                 .await
                 .map(|b| b.map(|b| b.opt_in.opted_in()).unwrap_or(false))
                 .unwrap_or(false);
@@ -5183,16 +5179,6 @@ pub struct SetStreamCaptionsRequest {
     pub opt_in: CaptionOverride,
 }
 
-/// The opt-in lives in Postgres alongside the caption jobs that act on it.
-fn captions_pool(state: &SharedState) -> Result<&sqlx::PgPool, MMError> {
-    state.payments_pool().ok_or_else(|| {
-        MMError::api(
-            ErrorCode::FeatureDisabled,
-            "captions opt-in requires the PostgreSQL backend",
-        )
-    })
-}
-
 fn caption_override_refused(why: CaptionOverrideRefused) -> MMError {
     match why {
         CaptionOverrideRefused::NotFound => MMError::api(ErrorCode::NotFound, "stream not found"),
@@ -5214,7 +5200,7 @@ fn caption_override_refused(why: CaptionOverrideRefused) -> MMError {
         (status = 200, description = "The broadcast's captions setting", body = StreamCaptionsResponse),
         (status = 401, description = "Missing/invalid MM JWT or caller is not the host", body = ErrorResponse),
         (status = 404, description = "Stream not found", body = ErrorResponse),
-        (status = 501, description = "No PostgreSQL backend", body = ErrorResponse),
+        (status = 501, description = "MM_FEATURE_DISABLED: only an older server, with payments off", body = ErrorResponse),
     ),
     security(("mm_jwt" = [])),
 )]
@@ -5223,8 +5209,7 @@ async fn get_stream_captions(
     State(state): State<SharedState>,
     Path(id): Path<String>,
 ) -> Result<Json<StreamCaptionsResponse>, ApiError> {
-    let pool = captions_pool(&state)?;
-    let b = mm_db::captions_db::for_broadcast(pool, &id)
+    let b = mm_db::captions_db::for_broadcast(&state.db_pool, &id)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?
         .ok_or_else(|| caption_override_refused(CaptionOverrideRefused::NotFound))?;
@@ -5250,7 +5235,7 @@ async fn get_stream_captions(
         (status = 401, description = "Missing/invalid MM JWT or caller is not the host", body = ErrorResponse),
         (status = 404, description = "Stream not found", body = ErrorResponse),
         (status = 410, description = "Stream already ended", body = ErrorResponse),
-        (status = 501, description = "No PostgreSQL backend", body = ErrorResponse),
+        (status = 501, description = "MM_FEATURE_DISABLED: only an older server, with payments off", body = ErrorResponse),
     ),
     security(("mm_jwt" = [])),
 )]
@@ -5260,12 +5245,15 @@ async fn put_stream_captions(
     Path(id): Path<String>,
     Json(body): Json<SetStreamCaptionsRequest>,
 ) -> Result<Json<StreamCaptionsResponse>, ApiError> {
-    let pool = captions_pool(&state)?;
-    let stored =
-        mm_db::captions_db::set_broadcast_override(pool, &id, &auth.user_id.0, body.opt_in)
-            .await
-            .map_err(|e| MMError::Database(e.to_string()))?
-            .map_err(caption_override_refused)?;
+    let stored = mm_db::captions_db::set_broadcast_override(
+        &state.db_pool,
+        &id,
+        &auth.user_id.0,
+        body.opt_in,
+    )
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?
+    .map_err(caption_override_refused)?;
     tracing::info!(
         stream_id = %id,
         opt_in = %body.opt_in,
@@ -5303,8 +5291,7 @@ pub struct RerunCaptionsResponse {
 /// again.
 ///
 /// Admin (operator) only: the demo role is refused, like every other
-/// acting admin endpoint. A caller without a Postgres backend gets 501
-/// (MM_FEATURE_DISABLED); an unknown or deleted recording id gets 404. A
+/// acting admin endpoint. An unknown or deleted recording id gets 404. A
 /// recording that is not finished gets 409, and one that captions cannot be
 /// made of (failed, stored elsewhere, or of an encrypted stream) 400.
 #[utoipa::path(
@@ -5318,7 +5305,7 @@ pub struct RerunCaptionsResponse {
         (status = 401, description = "Missing/invalid admin credential or demo role", body = ErrorResponse),
         (status = 404, description = "Recording not found", body = ErrorResponse),
         (status = 409, description = "MM_STREAM_ACTIVE: the recording is not finished", body = ErrorResponse),
-        (status = 501, description = "No PostgreSQL backend", body = ErrorResponse),
+        (status = 501, description = "MM_FEATURE_DISABLED: only an older server, with payments off", body = ErrorResponse),
     ),
     security(("admin_token" = [])),
 )]
@@ -5328,8 +5315,7 @@ pub(crate) async fn rerun_recording_captions(
     Path(id): Path<String>,
 ) -> Result<Json<RerunCaptionsResponse>, ApiError> {
     admin.require_admin()?;
-    let pool = captions_pool(&state)?;
-    match crate::caption_tracker::rerun_source_captions(pool, &id)
+    match crate::caption_tracker::rerun_source_captions(&state.db_pool, &id)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?
     {
@@ -5414,18 +5400,14 @@ async fn start_recording(
     let is_audio = stream.media_type == "audio";
 
     // Determine segment number: count existing recordings for this stream.
-    let segment: i64 = if let Some(pool) = state.payments_pool() {
-        sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM mm_recordings WHERE stream_id = $1",
-        )
-        .bind(&stream.id)
-        .fetch_one(pool)
-        .await
-        .unwrap_or(0)
-            + 1
-    } else {
-        1
-    };
+    let segment: i64 = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM mm_recordings WHERE stream_id = $1",
+    )
+    .bind(&stream.id)
+    .fetch_one(&state.db_pool)
+    .await
+    .unwrap_or(0)
+        + 1;
 
     // mm-switch direct-publish path: the path mobile + web + FluffyChat web all take.
     //
@@ -5433,7 +5415,7 @@ async fn start_recording(
     // doesn't exist in mm-switch and we fall through to LiveKit
     // egress below (the `_seg{N}.mp4` path).
     if let Some(switch) = state.origin_switch() {
-        let start = RecordingStart { pool: state.payments_pool().cloned(), switch, stream: stream.clone() };
+        let start = RecordingStart { pool: state.db_pool.clone(), switch, stream: stream.clone() };
         match start.press().await {
             Ok(recording_id) => {
                 return Ok(Json(StartRecordingResponse {
@@ -5454,10 +5436,7 @@ async fn start_recording(
     }
 
     // Read before anything starts: a recording whose tier is unknown must not be made.
-    let min_tier_level = match state.payments_pool() {
-        Some(pool) => recording_min_tier(pool, &stream).await?,
-        None => None,
-    };
+    let min_tier_level = recording_min_tier(&state.db_pool, &stream).await?;
 
     // Use stream_id + segment for deterministic, grouped filenames.
     let recording_id = format!("{}_seg{}", stream.id, segment);
@@ -5484,29 +5463,27 @@ async fn start_recording(
         format!("Recording: {stream_title} (part {segment})")
     };
 
-    if let Some(pool) = state.payments_pool() {
-        let db = |e: sqlx::Error| MMError::Database(e.to_string());
-        let mut tx = begin_row(pool).await.map_err(db)?;
-        sqlx::query(&format!(
-            "INSERT INTO mm_recordings (id, stream_id, room_id, host_user_id, status, media_type, storage_key, storage_backend, mime_type, title, egress_id, created_at, min_tier_level)
-             SELECT $1, s.id, $3, $4, 'recording', $5, $6, 'local', $7, $8, $9, now(), NULLIF(GREATEST($10, {TIER_NOW}), 0)
-               FROM mm_streams s WHERE s.id = $2",
-        ))
-        .bind(&recording_id)
-        .bind(&stream.id)
-        .bind(room_id)
-        .bind(&stream.host_user_id)
-        .bind(if is_audio { "audio" } else { "video" })
-        .bind(&output_path)
-        .bind(if is_audio { "audio/ogg" } else { "video/mp4" })
-        .bind(&title)
-        .bind(&egress_info.egress_id)
-        .bind(min_tier_level)
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?;
-        tx.commit().await.map_err(db)?;
-    }
+    let db = |e: sqlx::Error| MMError::Database(e.to_string());
+    let mut tx = begin_row(&state.db_pool).await.map_err(db)?;
+    sqlx::query(&format!(
+        "INSERT INTO mm_recordings (id, stream_id, room_id, host_user_id, status, media_type, storage_key, storage_backend, mime_type, title, egress_id, created_at, min_tier_level)
+         SELECT $1, s.id, $3, $4, 'recording', $5, $6, 'local', $7, $8, $9, now(), NULLIF(GREATEST($10, {TIER_NOW}), 0)
+           FROM mm_streams s WHERE s.id = $2",
+    ))
+    .bind(&recording_id)
+    .bind(&stream.id)
+    .bind(room_id)
+    .bind(&stream.host_user_id)
+    .bind(if is_audio { "audio" } else { "video" })
+    .bind(&output_path)
+    .bind(if is_audio { "audio/ogg" } else { "video/mp4" })
+    .bind(&title)
+    .bind(&egress_info.egress_id)
+    .bind(min_tier_level)
+    .execute(&mut *tx)
+    .await
+    .map_err(db)?;
+    tx.commit().await.map_err(db)?;
 
     tracing::info!(
         recording_id = %recording_id,
@@ -5616,19 +5593,17 @@ async fn stop_active_recording(
                     "The media server did not confirm the pause, so the recording may still be running. Try again.",
                 ));
             }
-            if let Some(pool) = state.payments_pool() {
-                // By id: all parts of a stream share one egress_id, and the
-                // finished ones must stay finished.
-                let paused = sqlx::query(
-                    "UPDATE mm_recordings SET status = 'paused' WHERE id = $1 AND status = 'recording'",
-                )
-                .bind(recording_id)
-                .execute(pool)
-                .await
-                .map_err(|e| MMError::Database(e.to_string()))?;
-                if paused.rows_affected() == 0 {
-                    continue;
-                }
+            // By id: all parts of a stream share one egress_id, and the
+            // finished ones must stay finished.
+            let paused = sqlx::query(
+                "UPDATE mm_recordings SET status = 'paused' WHERE id = $1 AND status = 'recording'",
+            )
+            .bind(recording_id)
+            .execute(&state.db_pool)
+            .await
+            .map_err(|e| MMError::Database(e.to_string()))?;
+            if paused.rows_affected() == 0 {
+                continue;
             }
             tracing::info!(source = %switch_source, stream_id = %stream.id, "mm-switch recording paused");
         } else {
@@ -5636,15 +5611,13 @@ async fn stop_active_recording(
             if let Err(e) = state.sfu.stop_egress(eid).await {
                 tracing::warn!(egress_id = %eid, error = %e, "Failed to stop egress (may have already ended)");
             }
-            if let Some(pool) = state.payments_pool() {
-                sqlx::query(
-                    "UPDATE mm_recordings SET status = 'ready', completed_at = now() WHERE egress_id = $1 AND status = 'recording'",
-                )
-                .bind(eid)
-                .execute(pool)
-                .await
-                .map_err(|e| MMError::Database(e.to_string()))?;
-            }
+            sqlx::query(
+                "UPDATE mm_recordings SET status = 'ready', completed_at = now() WHERE egress_id = $1 AND status = 'recording'",
+            )
+            .bind(eid)
+            .execute(&state.db_pool)
+            .await
+            .map_err(|e| MMError::Database(e.to_string()))?;
             tracing::info!(egress_id = %eid, stream_id = %stream.id, "Recording stopped");
         }
         break;
@@ -5657,14 +5630,11 @@ async fn active_recording(
     state: &SharedState,
     stream_id: &str,
 ) -> Result<Option<(String, Option<String>)>, MMError> {
-    let Some(pool) = state.payments_pool() else {
-        return Ok(None);
-    };
     sqlx::query_as(
         "SELECT id, egress_id FROM mm_recordings WHERE stream_id = $1 AND status = 'recording' ORDER BY created_at DESC LIMIT 1",
     )
     .bind(stream_id)
-    .fetch_optional(pool)
+    .fetch_optional(&state.db_pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))
 }
@@ -5693,18 +5663,14 @@ async fn recording_watchdog(
         tokio::time::sleep(CHECK_INTERVAL).await;
 
         // Check if recording is still marked as active in DB.
-        let still_recording = if let Some(pool) = state.payments_pool() {
-            sqlx::query_scalar::<_, i64>(
-                "SELECT COUNT(*) FROM mm_recordings WHERE egress_id = $1 AND status = 'recording'",
-            )
-            .bind(&egress_id)
-            .fetch_one(pool)
-            .await
-            .unwrap_or(0)
-                > 0
-        } else {
-            false
-        };
+        let still_recording = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM mm_recordings WHERE egress_id = $1 AND status = 'recording'",
+        )
+        .bind(&egress_id)
+        .fetch_one(&state.db_pool)
+        .await
+        .unwrap_or(0)
+            > 0;
 
         if !still_recording {
             tracing::debug!(egress_id = %egress_id, "Watchdog: recording already finalized, exiting");
@@ -5760,16 +5726,14 @@ async fn watchdog_stop_recording(state: &SharedState, egress_id: &str) {
     }
 
     // Mark recording as ready.
-    if let Some(pool) = state.payments_pool() {
-        if let Err(e) = sqlx::query(
-            "UPDATE mm_recordings SET status = 'ready', completed_at = now() WHERE egress_id = $1 AND status = 'recording'",
-        )
-        .bind(egress_id)
-        .execute(pool)
-        .await
-        {
-            tracing::warn!(egress_id = %egress_id, error = %e, "Watchdog: failed to update recording status");
-        }
+    if let Err(e) = sqlx::query(
+        "UPDATE mm_recordings SET status = 'ready', completed_at = now() WHERE egress_id = $1 AND status = 'recording'",
+    )
+    .bind(egress_id)
+    .execute(&state.db_pool)
+    .await
+    {
+        tracing::warn!(egress_id = %egress_id, error = %e, "Watchdog: failed to update recording status");
     }
 }
 

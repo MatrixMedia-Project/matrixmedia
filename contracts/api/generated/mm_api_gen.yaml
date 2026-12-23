@@ -305,8 +305,7 @@ paths:
         again.
       description: |-
         Admin (operator) only: the demo role is refused, like every other
-        acting admin endpoint. A caller without a Postgres backend gets 501
-        (MM_FEATURE_DISABLED); an unknown or deleted recording id gets 404. A
+        acting admin endpoint. An unknown or deleted recording id gets 404. A
         recording that is not finished gets 409, and one that captions cannot be
         made of (failed, stored elsewhere, or of an encrypted stream) 400.
       operationId: rerun_recording_captions
@@ -349,7 +348,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '501':
-          description: No PostgreSQL backend
+          description: 'MM_FEATURE_DISABLED: only an older server, with payments off'
           content:
             application/json:
               schema:
@@ -1142,7 +1141,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '501':
-          description: No PostgreSQL backend
+          description: 'MM_FEATURE_DISABLED: only an older server, with payments off'
           content:
             application/json:
               schema:
@@ -1198,7 +1197,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '501':
-          description: No PostgreSQL backend
+          description: 'MM_FEATURE_DISABLED: only an older server, with payments off'
           content:
             application/json:
               schema:

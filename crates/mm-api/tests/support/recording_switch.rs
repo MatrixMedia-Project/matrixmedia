@@ -75,6 +75,11 @@ pub struct Switch {
     pub on_start: Option<(PgPool, String)>,
     /// Run once, before a pause is answered.
     pub on_pause: Option<(PgPool, String)>,
+    /// What every start of a recording and `POST /api/sources/{id}/captions` said about live
+    /// captions, in order.
+    pub captions: Vec<bool>,
+    /// The answer about every MP4; `pending` when empty.
+    pub mp4: &'static str,
     /// Every request that changes something, in order, plus `list`.
     pub calls: Vec<String>,
 }
@@ -91,7 +96,8 @@ pub async fn spawn(today: bool) -> (Shared, Arc<SwitchClient>) {
         .route("/api/sources/{id}/record/finalise", post(finalise))
         .route("/api/sources/{id}", delete(remove_source))
         .route("/api/recordings/{id}", delete(delete_recording))
-        .route("/api/recordings/{id}/mp4", get(|| async { Json(json!({ "status": "pending" })) }))
+        .route("/api/sources/{id}/captions", post(captions))
+        .route("/api/recordings/{id}/mp4", get(mp4))
         .with_state(switch.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -151,6 +157,7 @@ async fn record(State(shared): State<Shared>, Path(source): Path<String>, body: 
         }
         let asked = body["recording_id"].as_str().unwrap_or_default().to_owned();
         s.calls.push(format!("start {asked}"));
+        s.captions.extend(body["captions"].as_bool());
         if let Some(mut rec) = s.recorder(&source) {
             if s.today {
                 if rec.state == "paused" {
@@ -288,6 +295,16 @@ async fn remove_source(State(shared): State<Shared>, Path(source): Path<String>)
     }
     s.gone.insert(source);
     Json(json!({ "ok": "true" })).into_response()
+}
+
+async fn captions(State(shared): State<Shared>, body: Json<Value>) -> Response {
+    shared.lock().unwrap().captions.extend(body["on"].as_bool());
+    Json(json!({ "ok": "true" })).into_response()
+}
+
+async fn mp4(State(shared): State<Shared>) -> Response {
+    let status = shared.lock().unwrap().mp4;
+    Json(json!({ "status": if status.is_empty() { "pending" } else { status } })).into_response()
 }
 
 async fn delete_recording(State(shared): State<Shared>, Path(id): Path<String>) -> Response {

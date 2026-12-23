@@ -74,17 +74,17 @@ impl<'a> MarkerContext<'a> {
 }
 
 /// What the shared end path needs beyond the marker context: the media plane (SFU and
-/// mm-switch) and the Postgres pool the recording rows live in.
+/// mm-switch) and the Postgres pool.
 pub struct EndContext<'a> {
     pub marker: MarkerContext<'a>,
     pub sfu: &'a dyn SfuAdapter,
     /// `None` when no mm-switch is configured.
     pub switch: Option<&'a Arc<SwitchClient>>,
-    /// `None` with monetization off: no recording rows.
-    pub payments_pool: Option<&'a sqlx::PgPool>,
-    /// The public catalogue's pool: present with payments off too.
+    /// For the recordings and the public catalogue.
     /// `None` only where a test builds the context by hand.
-    pub catalogue_pool: Option<&'a sqlx::PgPool>,
+    pub db_pool: Option<&'a sqlx::PgPool>,
+    /// `None` with payments off: the stream's TURN rows then stay until they expire.
+    pub payments_pool: Option<&'a sqlx::PgPool>,
     /// Trending's engine, whose cache the end drops with the live row. `None` with
     /// payments off (no engine) and where a test builds the context by hand.
     pub trending: Option<&'a mm_recommendations::trending::TrendingEngine>,
@@ -112,8 +112,8 @@ impl<'a> EndContext<'a> {
             // The end path finalises recordings and removes the source: both on the
             // origin, where the publisher publishes.
             switch: state.origin_switch_ref(),
+            db_pool: Some(&state.db_pool),
             payments_pool: state.payments_pool(),
-            catalogue_pool: Some(crate::guards::catalogue_pool(state)),
             trending: state.trending_engine.as_deref(),
             public_url: cfg.server.public_url.as_deref().unwrap_or(""),
             switch_call_timeout: END_SWITCH_CALL_TIMEOUT,
@@ -162,9 +162,8 @@ pub struct EndOutcome {
 /// 1. LiveKit egress cleanup — only when an open recording row names a LiveKit egress
 ///    (`crate::client::cleanup_livekit_egresses`);
 /// 2. mm-switch `record/finalise` for `stream-{id}` — writes the WebM trailer and closes the
-///    file. Called whenever a switch is configured, row or not: with monetization off
-///    mm-core has no pool and keeps no recording row, but the switch still records. The
-///    call is idempotent (404 when nothing records);
+///    file. Called whenever a switch is configured, row or not: it may record something that
+///    mm-core has no row of. The call is idempotent (404 when nothing records);
 /// 3. open recording rows flip to `ready`;
 /// 4. MP4 rendition tracking for the mm-switch rows just finalised, plus
 ///    caption-job enqueue for every just-finalised local recording
@@ -254,7 +253,7 @@ pub async fn end_and_finalise_stream_with_reason(
 
     // A record press that was on its way may have started another part since step 2. From
     // here on none can: a row is written only for an active stream.
-    if let Some(pool) = ctx.payments_pool
+    if let Some(pool) = ctx.db_pool
         && !open_recordings(pool, &stream.id).await.is_empty()
     {
         withheld_recordings.extend(close_recordings(ctx, stream, &source_id, release).await);
@@ -333,14 +332,14 @@ pub async fn end_and_finalise_stream_with_reason(
 
     let mut announced = Vec::new();
     if release == RecordingRelease::Publish
-        && let Some(pool) = ctx.payments_pool
+        && let Some(pool) = ctx.db_pool
     {
         announced = announce_ready_recordings(ctx, pool, stream, &room.matrix_room_id, duration_ms).await;
     }
 
     // Public catalogue (V070, C1): the live entry dies with the stream, and trending's
     // cached list with it.
-    if let Some(pool) = ctx.catalogue_pool
+    if let Some(pool) = ctx.db_pool
         && let Err(e) = mm_db::catalog_db::tombstone(
             pool,
             &mctx.matrix.server_name,
@@ -370,7 +369,7 @@ async fn close_recordings(
 ) -> Vec<String> {
     // Before the recorder is closed. A part that starts after that has a recorder of its own,
     // so it stays open for the second look.
-    let open = match ctx.payments_pool {
+    let open = match ctx.db_pool {
         Some(pool) => open_recordings(pool, &stream.id).await,
         None => Vec::new(),
     };
@@ -381,7 +380,7 @@ async fn close_recordings(
     if let Some(switch) = ctx.switch {
         match switch_call_value(ctx.switch_call_timeout, switch.record_finalise(source_id, None)).await {
             Ok(closed) => {
-                if let (Some(pool), Some(id)) = (ctx.payments_pool, closed.failed_id()) {
+                if let (Some(pool), Some(id)) = (ctx.db_pool, closed.failed_id()) {
                     mark_recording_failed(pool, &stream.id, id).await;
                 }
                 live_vtt = closed.live_vtt;
@@ -393,7 +392,7 @@ async fn close_recordings(
 
     // 3-4. Recording rows.
     let mut withheld_recordings = Vec::new();
-    if let Some(pool) = ctx.payments_pool {
+    if let Some(pool) = ctx.db_pool {
         let finalised = mark_recordings_ready(pool, &stream.id, &open, release).await;
         if release == RecordingRelease::Withhold {
             withheld_recordings = finalised;
@@ -711,7 +710,7 @@ async fn announce_ready_recordings(
                 None
             }
         };
-        if let Some(pool) = ctx.catalogue_pool
+        if let Some(pool) = ctx.db_pool
             && let Some(stream) = current.as_ref()
             && stream.discoverable
             && !stream.e2ee_enabled
@@ -841,16 +840,13 @@ pub async fn finalise_open_recordings(
     stream_id: &str,
     stop_sfu_egress: bool,
 ) -> u64 {
-    let Some(pool) = state.payments_pool() else {
-        return 0;
-    };
     let sfu: Option<&dyn mm_sfu::SfuAdapter> = if stop_sfu_egress && state.sfu.supports_egress() {
         Some(state.sfu.as_ref())
     } else {
         None
     };
     finalise_open_recordings_with(
-        pool,
+        &state.db_pool,
         state.origin_switch_ref().map(|c| c.as_ref()),
         sfu,
         stream_id,

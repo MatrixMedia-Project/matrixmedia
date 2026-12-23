@@ -536,6 +536,7 @@ pub(crate) async fn track_switch_mp4s(pool: &sqlx::PgPool, switch: &Arc<SwitchCl
             pool.clone(),
             switch.clone(),
             rec_id,
+            crate::mp4_tracker::Pace::default(),
         ));
     }
 }

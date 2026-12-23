@@ -91,6 +91,19 @@ pub struct RecordMp4Status {
     pub duration_ms: Option<i64>,
 }
 
+/// The answer to [`SwitchClient::convert_to_mp4`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConversionAnswer {
+    /// The MP4 is there, being made or waiting for its turn.
+    Accepted,
+    /// mm-switch has no file of this recording, so there will never be an MP4.
+    NoRecording,
+    /// Not now: the files are in use, or something went wrong. Ask again later.
+    NotNow { status: u16 },
+    /// A build that cannot be asked.
+    Unsupported,
+}
+
 /// Why [`SwitchClient::switch_viewer`] failed. Both variants carry the message to log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SwitchViewerError {
@@ -908,6 +921,34 @@ impl SwitchClient {
                 .to_string(),
             size_bytes: v.get("size_bytes").and_then(|n| n.as_i64()),
             duration_ms: v.get("duration_ms").and_then(|n| n.as_i64()),
+        })
+    }
+
+    /// Ask for the MP4 of a finished recording, and for its picture, size and duration: what a
+    /// restart of mm-switch cut off. Follow it with [`Self::record_mp4_status`].
+    pub async fn convert_to_mp4(&self, recording_id: &str) -> Result<ConversionAnswer, String> {
+        let req = self.http.post(format!("{}/api/recordings/{recording_id}/mp4", self.base_url));
+        let resp = self
+            .apply_auth(req)
+            .send_timed(crate::http::DEP_SWITCH)
+            .await
+            .map_err(|e| format!("switch mp4 request failed: {e}"))?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(ConversionAnswer::Accepted);
+        }
+        if status == reqwest::StatusCode::NOT_FOUND {
+            // A build without the route answers 404 or 405 with a text of its own.
+            let text = resp.text().await.map_err(|e| format!("switch mp4 answer unread: {e}"))?;
+            let answer: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+            return Ok(match answer["error"].as_str() {
+                Some("no_recording") => ConversionAnswer::NoRecording,
+                _ => ConversionAnswer::Unsupported,
+            });
+        }
+        Ok(match status {
+            reqwest::StatusCode::METHOD_NOT_ALLOWED => ConversionAnswer::Unsupported,
+            _ => ConversionAnswer::NotNow { status: status.as_u16() },
         })
     }
 

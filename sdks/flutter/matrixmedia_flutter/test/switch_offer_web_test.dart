@@ -197,6 +197,40 @@ void main() {
     expect(_live, 2);
   });
 
+  test('published again while a stalled connection is being replaced: only '
+      'the new camera goes on air', () async {
+    await publish(_accept);
+    _eval(
+      'mmTest.connections[0].getSenders().forEach((s) => s.replaceTrack(null))'
+          .toJS,
+    );
+    // The browser asks for the camera again, and the replacement of the first
+    // connection waits for the TURN credentials meanwhile.
+    _eval('mmTest.permission = new Promise((r) => { mmTest.allow = r; })'.toJS);
+    final second = publish(_accept);
+    final credentials = Completer<List<Map<String, dynamic>>>();
+    var waiting = false;
+    webrtc.iceServers = () {
+      waiting = true;
+      return credentials.future;
+    };
+    await until(() => waiting);
+    expect(_open, 0);
+
+    webrtc.iceServers = () async => [];
+    _eval('mmTest.allow()'.toJS);
+    await second;
+    credentials.complete([]);
+    await Future<void>.delayed(const Duration(seconds: 1));
+    expect(asked, 2);
+    expect(_open, 1);
+    expect(_live, 2);
+    expect(webrtc.connected, isTrue);
+    webrtc.stopPublishing();
+    expect(_open, 0);
+    expect(_live, 0);
+  });
+
   test('watching: no answer in 15 seconds closes the connection, and it can '
       'be tried again', () async {
     await expectLater(

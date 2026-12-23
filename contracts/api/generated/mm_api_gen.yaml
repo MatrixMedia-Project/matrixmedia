@@ -2861,6 +2861,9 @@ components:
           type: string
         user_id:
           type: string
+          description: |-
+            Matrix user ID. A share-link guest has none and is shown as `guest-` and eight
+            characters, a different label for each guest.
     ParticipantsResponse:
       type: object
       description: Response for `GET /streams/{id}/participants`.

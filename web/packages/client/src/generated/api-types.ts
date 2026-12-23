@@ -2691,7 +2691,10 @@ export interface components {
         ParticipantEntry: {
             /** @description Participant row id. */
             id: string;
-            /** @description Matrix user ID of the participant. */
+            /**
+             * @description Matrix user ID of the participant. A share-link guest has none and is
+             *     shown as `guest-` and eight characters, a different label for each guest.
+             */
             user_id: string;
             /** @description Participant role (e.g. host, viewer). */
             role: string;

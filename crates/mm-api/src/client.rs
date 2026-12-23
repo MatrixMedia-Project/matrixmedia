@@ -255,6 +255,8 @@ pub struct ParticipantsResponse {
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct ParticipantEntry {
     pub id: String,
+    /// Matrix user ID. A share-link guest has none and is shown as `guest-` and eight
+    /// characters, a different label for each guest.
     pub user_id: String,
     pub role: String,
     pub joined_at: String,
@@ -1875,6 +1877,20 @@ fn is_grant_seat(user_id: &str, grant_id: &str) -> bool {
     user_id == base || user_id.starts_with(&format!("{base}:"))
 }
 
+/// The name other people see for the seat `user_id`, when it is a share-link guest's:
+/// `guest-` and the SHA-256 of the seat's name in hex. The seat's name is internal; other
+/// people see this label. The database keeps the real name: seats are found by it. `None`
+/// for a member, who is shown under their Matrix id.
+fn guest_alias(user_id: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    user_id
+        .starts_with("guest:")
+        .then(|| format!("guest-{}", hex::encode(Sha256::digest(user_id))))
+}
+
+/// How much of a [`guest_alias`] a list shows: `guest-` and eight digits.
+const GUEST_LABEL_LEN: usize = "guest-".len() + 8;
+
 /// The stream `id`, if an anonymous caller holding share grant `grant_id`
 /// may watch it (`POST /streams/{id}/public-join`). The public counterpart
 /// of [`authorize_viewer`]: room membership is replaced by the grant, so
@@ -3034,14 +3050,16 @@ async fn issue_viewer_join(
         num_participants: stream.participant_count as u32,
     };
 
-    // Generate SFU token with subscriber (viewer) permissions.
+    // Generate SFU token with subscriber (viewer) permissions. LiveKit shows this identity
+    // to everyone in the room. A guest gets the whole alias, not the short label: LiveKit
+    // disconnects a participant when another one joins under the same identity.
     let sfu_token = state
         .sfu
         .generate_token(
             &sfu_room,
             &ParticipantInfo {
                 sfu_participant_id: participant.id.clone(),
-                identity: user_id.0.clone(),
+                identity: guest_alias(&user_id.0).unwrap_or_else(|| user_id.0.clone()),
                 name: None,
             },
             ParticipantPermissions::viewer(),
@@ -4911,7 +4929,10 @@ async fn list_participants(
         .into_iter()
         .map(|p| ParticipantEntry {
             id: p.id,
-            user_id: p.user_id,
+            user_id: match guest_alias(&p.user_id) {
+                Some(alias) => alias[..GUEST_LABEL_LEN].to_string(),
+                None => p.user_id,
+            },
             role: p.role,
             joined_at: p.joined_at.to_rfc3339(),
         })

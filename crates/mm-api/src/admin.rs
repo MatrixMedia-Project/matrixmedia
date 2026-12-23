@@ -1222,7 +1222,8 @@ async fn platform_federation(
     // Count federated joins from the metrics registry.
     let federated_joins = state.metrics.federated_joins_total.get();
 
-    // Remote server breakdown (best-effort from mm_participants).
+    // Remote server breakdown (best-effort from mm_participants). A share-link guest has no
+    // server.
     let remote_servers: Vec<Value> = if let Some(pool) = state.pg_pool.as_ref() {
         #[derive(sqlx::FromRow)]
         struct ServerRow {
@@ -1234,6 +1235,7 @@ async fn platform_federation(
                     COUNT(*)::BIGINT AS viewers
              FROM mm_participants
              WHERE left_at IS NULL
+               AND user_id LIKE '@%'
                AND split_part(user_id, ':', 2) != $1
              GROUP BY server
              ORDER BY viewers DESC

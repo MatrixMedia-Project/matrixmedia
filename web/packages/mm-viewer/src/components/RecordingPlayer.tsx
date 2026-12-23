@@ -112,6 +112,8 @@ export function RecordingPlayer({
   const [error, setError] = useState<string | null>(null);
   /** Goes up to load the file again when its link stays the same. */
   const [reloads, setReloads] = useState(0);
+  /** Goes up when hls.js has emptied the captions, to fetch them again. */
+  const [captionReloads, setCaptionReloads] = useState(0);
 
   const isVideo =
     recording.media_type === 'video' || recording.media_type === 'screen';
@@ -146,7 +148,7 @@ export function RecordingPlayer({
           : 'disabled';
     }
   }, [selectedLang, isVideo]);
-  useEffect(showCaptions, [showCaptions, captionKey]);
+  useEffect(showCaptions, [showCaptions, captionKey, captionReloads]);
 
   /**
    * Keep the place for after the next load. An element that has not loaded
@@ -237,6 +239,11 @@ export function RecordingPlayer({
             if (cancelled) return;
             if (Hls.isSupported()) {
               const hls = new Hls({ enableWorker: true });
+              // Taking the element empties all its captions. A browser fetches
+              // a file of captions once only, for each <track> element.
+              hls.on(Hls.Events.MEDIA_ATTACHED, () =>
+                setCaptionReloads((n) => n + 1),
+              );
               hls.loadSource(recordingUrl);
               hls.attachMedia(media as HTMLVideoElement);
               hls.on(Hls.Events.ERROR, (_evt, data) => {
@@ -399,7 +406,7 @@ export function RecordingPlayer({
           >
             {captionLangs.map((lang) => (
               <track
-                key={lang}
+                key={`${lang} ${captionReloads}`}
                 kind="subtitles"
                 srcLang={lang}
                 label={captionLanguageLabel(lang)}

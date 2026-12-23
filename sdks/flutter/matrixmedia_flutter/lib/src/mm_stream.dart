@@ -26,7 +26,9 @@ class MMStream extends ChangeNotifier {
   // empty so the LK-based count is wrong; poll mm-switch instead).
   Timer? _viewerCountTimer;
   bool _connected = false;
-  bool _connecting = false;
+
+  /// The attempt to connect that is under way, if any. Leaving ends it.
+  Object? _connecting;
   bool _disposed = false;
   bool preRollAdRequested = false;
   int _viewerCount = 0;
@@ -133,8 +135,8 @@ class MMStream extends ChangeNotifier {
 
   /// Connect to the LiveKit SFU.
   Future<void> connect(String sfuUrl, String sfuToken) async {
-    if (_connected || _connecting) return;
-    _connecting = true;
+    if (_connected || _connecting != null) return;
+    final attempt = _connecting = Object();
     try {
       final wsUrl = sfuUrl
           .replaceFirst('http:', 'ws:')
@@ -145,7 +147,7 @@ class MMStream extends ChangeNotifier {
       _connected = true;
       _notify();
     } finally {
-      _connecting = false;
+      if (identical(_connecting, attempt)) _connecting = null;
     }
   }
 
@@ -159,8 +161,8 @@ class MMStream extends ChangeNotifier {
     String? viewerId,
     String? authToken,
   }) async {
-    if (_connected || _connecting) return;
-    _connecting = true;
+    if (_connected || _connecting != null) return;
+    final attempt = _connecting = Object();
     try {
       await _webrtc.connectViaSwitch(
         switchUrl,
@@ -172,7 +174,7 @@ class MMStream extends ChangeNotifier {
       _startViewerCountPolling();
       _notify();
     } finally {
-      _connecting = false;
+      if (identical(_connecting, attempt)) _connecting = null;
     }
   }
 
@@ -361,6 +363,16 @@ class MMStream extends ChangeNotifier {
     _cancelViewerCountPolling();
     final room = _room;
     _room = null;
+    // Left from here on: the stream can be joined again while the old
+    // connection still closes.
+    _connected = false;
+    _connecting = null;
+    preRollAdRequested = false;
+    _cameraEnabled = false;
+    _micEnabled = false;
+    _screenShareEnabled = false;
+    _remoteTracks.clear();
+    _localTracks.clear();
     // Camera and microphone first, on both transports.
     await _attempt(() => _webrtc.disconnect(isHost: isHost));
     if (room != null) {
@@ -372,14 +384,6 @@ class MMStream extends ChangeNotifier {
         }
       });
     }
-    _connected = false;
-    _connecting = false;
-    preRollAdRequested = false;
-    _cameraEnabled = false;
-    _micEnabled = false;
-    _screenShareEnabled = false;
-    _remoteTracks.clear();
-    _localTracks.clear();
     _notify();
     if (room != null) {
       await _attempt(room.disconnect);

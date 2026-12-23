@@ -86,8 +86,10 @@ class PlatformWebRTC {
   void Function()? onStateChanged;
   bool _viewerConnecting = false;
 
-  /// The stream was left while the viewer still connected.
-  bool _viewerLeft = false;
+  /// Goes up whenever the viewer connects or leaves. An attempt that finds
+  /// another number than its own was left; the viewer state may belong to the
+  /// next one already.
+  int _viewerRun = 0;
   bool connected = false;
   bool cameraEnabled = false;
   bool micEnabled = false;
@@ -131,30 +133,34 @@ class PlatformWebRTC {
   }) async {
     if (connected || _viewerConnecting) return;
     _viewerConnecting = true;
-    _viewerLeft = false;
+    final run = ++_viewerRun;
     var watching = false;
     try {
       await _connectViaSwitchImpl(
         switchUrl,
         sourceId,
+        run,
         viewerId: viewerId,
         authToken: authToken,
       );
       watching = true;
     } finally {
-      _viewerConnecting = false;
-      // Don't leave a half-negotiated PC behind for the next attempt.
-      if (!watching) _closeViewerPc();
+      if (run == _viewerRun) {
+        _viewerConnecting = false;
+        // Don't leave a half-negotiated PC behind for the next attempt.
+        if (!watching) _closeViewerPc();
+      }
     }
   }
 
-  void _checkNotLeft() {
-    if (_viewerLeft) throw StateError('the stream was left');
+  void _checkWatching(int run) {
+    if (run != _viewerRun) throw StateError('the stream was left');
   }
 
   Future<void> _connectViaSwitchImpl(
     String switchUrl,
-    String sourceId, {
+    String sourceId,
+    int run, {
     String? viewerId,
     String? authToken,
   }) async {
@@ -170,7 +176,7 @@ class PlatformWebRTC {
     );
 
     final servers = await iceServers();
-    _checkNotLeft();
+    _checkWatching(run);
     final pc = html.RtcPeerConnection({'iceServers': servers});
     _switchPc = pc;
 
@@ -258,7 +264,7 @@ class PlatformWebRTC {
     if (authToken != null && authToken.isNotEmpty) {
       viewerHeaders['Authorization'] = 'Bearer $authToken';
     }
-    _checkNotLeft();
+    _checkWatching(run);
     final resp = await postSwitchOffer(
       Uri.parse('$switchUrl/api/viewers/offer'),
       headers: viewerHeaders,
@@ -274,7 +280,7 @@ class PlatformWebRTC {
       );
       throw Exception('mm-switch offer: ${resp.statusCode} ${resp.body}');
     }
-    _checkNotLeft();
+    _checkWatching(run);
 
     final result = jsonDecode(resp.body) as Map<String, dynamic>;
     final answer = result['answer'] as Map<String, dynamic>;
@@ -287,7 +293,7 @@ class PlatformWebRTC {
       'type': answer['type'],
       'sdp': answer['sdp'],
     });
-    _checkNotLeft();
+    _checkWatching(run);
     connected = true;
     debugPrint('[PlatformWebRTC] connected to mm-switch');
     onStateChanged?.call();
@@ -588,7 +594,8 @@ class PlatformWebRTC {
 
   /// Disconnect and clean up all WebRTC resources.
   Future<void> disconnect({bool isHost = false}) async {
-    _viewerLeft = true;
+    _viewerRun++;
+    _viewerConnecting = false;
     _publishRun++;
     // Publisher (host camera+mic)
     _cancelPublisherWatchdog();
@@ -607,7 +614,7 @@ class PlatformWebRTC {
   }
 
   void dispose() {
-    _viewerLeft = true;
+    _viewerRun++;
     _publishRun++;
     _cancelPublisherWatchdog();
     // Previously the viewer MediaStream and `connected` survived

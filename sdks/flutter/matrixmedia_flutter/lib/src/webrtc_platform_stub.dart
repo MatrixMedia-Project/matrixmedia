@@ -34,8 +34,10 @@ class PlatformWebRTC {
   void Function()? onStateChanged;
   bool _viewerConnecting = false;
 
-  /// The stream was left while the viewer still connected.
-  bool _viewerLeft = false;
+  /// Goes up whenever the viewer connects or leaves. An attempt that finds
+  /// another number than its own was left; the viewer state may belong to the
+  /// next one already.
+  int _viewerRun = 0;
   bool connected = false;
   bool cameraEnabled = false;
   bool micEnabled = false;
@@ -95,30 +97,34 @@ class PlatformWebRTC {
   }) async {
     if (connected || _viewerConnecting) return;
     _viewerConnecting = true;
-    _viewerLeft = false;
+    final run = ++_viewerRun;
     var watching = false;
     try {
       await _connectViaSwitchImpl(
         switchUrl,
         sourceId,
+        run,
         viewerId: viewerId,
         authToken: authToken,
       );
       watching = true;
     } finally {
-      _viewerConnecting = false;
-      // Don't leave a half-negotiated PC behind for the next attempt.
-      if (!watching) _closeViewerPc().ignore();
+      if (run == _viewerRun) {
+        _viewerConnecting = false;
+        // Don't leave a half-negotiated PC behind for the next attempt.
+        if (!watching) _closeViewerPc().ignore();
+      }
     }
   }
 
-  void _checkNotLeft() {
-    if (_viewerLeft) throw StateError('the stream was left');
+  void _checkWatching(int run) {
+    if (run != _viewerRun) throw StateError('the stream was left');
   }
 
   Future<void> _connectViaSwitchImpl(
     String switchUrl,
-    String sourceId, {
+    String sourceId,
+    int run, {
     String? viewerId,
     String? authToken,
   }) async {
@@ -132,8 +138,10 @@ class PlatformWebRTC {
     );
 
     final servers = await iceServers();
-    _checkNotLeft();
+    _checkWatching(run);
     final pc = await createPeerConnection({'iceServers': servers});
+    if (run != _viewerRun) pc.close().ignore();
+    _checkWatching(run);
     _switchPc = pc;
 
     // Add recv-only transceivers for audio + video.
@@ -155,6 +163,7 @@ class PlatformWebRTC {
     );
 
     pc.onTrack = (RTCTrackEvent event) {
+      if (run != _viewerRun) return;
       debugPrint('[PlatformWebRTC-mobile] onTrack: kind=${event.track.kind}');
       if (event.track.kind == 'video') _viewerVideoTracks.add(event.track);
       if (event.streams.isNotEmpty) {
@@ -165,6 +174,8 @@ class PlatformWebRTC {
 
     pc.onIceConnectionState = (RTCIceConnectionState state) {
       debugPrint('[PlatformWebRTC-mobile] ICE: $state');
+      // A connection that was closed says so later.
+      if (run != _viewerRun) return;
       connected =
           state == RTCIceConnectionState.RTCIceConnectionStateConnected ||
           state == RTCIceConnectionState.RTCIceConnectionStateCompleted;
@@ -178,6 +189,7 @@ class PlatformWebRTC {
       'mm-control',
       RTCDataChannelInit(),
     );
+    _checkWatching(run);
     _controlChannel = control;
     control.onMessage = (RTCDataChannelMessage message) {
       if (message.isBinary) return;
@@ -211,7 +223,7 @@ class PlatformWebRTC {
     if (authToken != null && authToken.isNotEmpty) {
       headers['Authorization'] = 'Bearer $authToken';
     }
-    _checkNotLeft();
+    _checkWatching(run);
     final resp = await postSwitchOffer(
       Uri.parse('$switchUrl/api/viewers/offer'),
       headers: headers,
@@ -224,7 +236,7 @@ class PlatformWebRTC {
     if (resp.statusCode != 200) {
       throw Exception('mm-switch: ${resp.statusCode}');
     }
-    _checkNotLeft();
+    _checkWatching(run);
 
     final result = jsonDecode(resp.body) as Map<String, dynamic>;
     final answer = result['answer'] as Map<String, dynamic>;
@@ -234,7 +246,7 @@ class PlatformWebRTC {
         answer['type'] as String?,
       ),
     );
-    _checkNotLeft();
+    _checkWatching(run);
     connected = true;
     debugPrint('[PlatformWebRTC-mobile] connected to mm-switch');
     onStateChanged?.call();
@@ -506,25 +518,31 @@ class PlatformWebRTC {
 
   /// Disconnect and clean up all WebRTC resources.
   Future<void> disconnect({bool isHost = false}) async {
-    _viewerLeft = true;
+    _viewerRun++;
+    _viewerConnecting = false;
     _publishRun++;
     _cancelPublisherWatchdog();
     _watchdog.reset();
     publisherFailed = false;
     _publisherMediaStream?.getTracks().forEach((t) => t.stop());
-    await _publisherPc?.close();
+    // Everything is let go of before the first wait: closing can take long,
+    // and what is here after it may belong to the next connection.
+    final publisherPc = _publisherPc;
+    final controlChannel = _controlChannel;
     _publisherPc = null;
     _publisherMediaStream = null;
-    await _closeViewerPc();
-    await _controlChannel?.close();
     _controlChannel = null;
-    connected = false;
     cameraEnabled = false;
     micEnabled = false;
+    await Future.wait([
+      ?publisherPc?.close(),
+      _closeViewerPc(),
+      ?controlChannel?.close(),
+    ]);
   }
 
   void dispose() {
-    _viewerLeft = true;
+    _viewerRun++;
     _publishRun++;
     _cancelPublisherWatchdog();
     connected = false;

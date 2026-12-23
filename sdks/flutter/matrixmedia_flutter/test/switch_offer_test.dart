@@ -5,6 +5,9 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:matrixmedia_flutter/src/mm_api_client.dart';
+import 'package:matrixmedia_flutter/src/mm_stream.dart';
+import 'package:matrixmedia_flutter/src/mm_types.dart';
 import 'package:matrixmedia_flutter/src/webrtc_platform.dart';
 
 const _switch = 'https://switch.example';
@@ -31,6 +34,10 @@ class _FakeNative {
   /// When set, the question for the camera stays open until it completes.
   Completer<void>? permission;
 
+  /// A call with one of these names is not answered until this completes.
+  final Map<String, Completer<void>> held = {};
+  final Map<Object, MockStreamHandlerEventSink> _events = {};
+
   Iterable<String> called(String name) =>
       calls.where((c) => c.startsWith(name));
   Set<String> get stopped => called('trackDispose').toSet();
@@ -40,6 +47,7 @@ class _FakeNative {
     final args = call.arguments is Map ? call.arguments as Map : const {};
     final target = args['peerConnectionId'] ?? args['trackId'] ?? '';
     calls.add('${call.method} $target');
+    await held[call.method]?.future;
     switch (call.method) {
       case 'getUserMedia':
         await permission?.future;
@@ -52,9 +60,35 @@ class _FakeNative {
         final id = 'pc${++opened}';
         messenger.setMockStreamHandler(
           EventChannel('FlutterWebRTC/peerConnectionEvent$id'),
-          MockStreamHandler.inline(onListen: (_, _) {}),
+          MockStreamHandler.inline(
+            onListen: (_, sink) {
+              _events[id] = sink;
+            },
+          ),
         );
         return {'peerConnectionId': id};
+      case 'setRemoteDescription':
+        // The picture and the sound; the stream has the connection's name.
+        for (final kind in ['audio', 'video']) {
+          _events[target]?.success({
+            'event': 'onTrack',
+            'streams': [
+              {
+                'streamId': target,
+                'ownerTag': target,
+                'audioTracks': [_track('audio')],
+                'videoTracks': [_track('video')],
+              },
+            ],
+            'track': _track(kind),
+            'receiver': _receiver,
+          });
+        }
+      case 'peerConnectionClose':
+        _events[target]?.success({
+          'event': 'iceConnectionState',
+          'state': 'closed',
+        });
       case 'addTrack':
         return _sender;
       case 'addTransceiver':
@@ -63,11 +97,7 @@ class _FakeNative {
           'mid': '0',
           'direction': 'recvonly',
           'sender': _sender,
-          'receiver': {
-            'receiverId': 'r',
-            'track': _track('r'),
-            'rtpParameters': _rtp,
-          },
+          'receiver': _receiver,
         };
       case 'createDataChannel':
         messenger.setMockStreamHandler(
@@ -103,6 +133,11 @@ class _FakeNative {
     'senderId': 's',
     'ownsTrack': true,
     'track': <String, Object>{},
+    'rtpParameters': _rtp,
+  };
+  static final _receiver = {
+    'receiverId': 'r',
+    'track': _track('r'),
     'rtpParameters': _rtp,
   };
   static const _rtp = {
@@ -315,6 +350,227 @@ void main() {
       expect(native.closed, 1);
       webrtc.dispose();
       await tester.pump();
+    });
+
+    group('left while it connects, and joined again on the same stream:', () {
+      late MMStream stream;
+      late List<String> api;
+
+      /// The TURN credentials of the first attempt, and mm-switch's answer. Made
+      /// in the test itself: one from setUp() completes in real time.
+      late Completer<List<Map<String, dynamic>>> credentials;
+      late Completer<http.Response> answer;
+
+      setUp(() {
+        api = [];
+        stream = MMStream(
+          api: MMApiClient(
+            baseUrl: 'https://mm.example',
+            httpClient: MockClient((request) async {
+              api.add('${request.method} ${request.url.path}');
+              return http.Response('{"viewers":1}', 200);
+            }),
+          ),
+          info: MMStreamInfo(
+            streamId: 's1',
+            roomId: '7',
+            hostUserId: '@h:example',
+            mediaType: MMMediaType.video,
+            status: MMStreamStatus.active,
+            participantCount: 1,
+            startedAt: DateTime.utc(2026, 6, 7),
+          ),
+          isHost: false,
+          webrtc: webrtc,
+        );
+      });
+
+      _Outcome join(Future<http.Response> Function() answer) => withSwitch(
+        answer,
+        () => stream.connectViaSwitch(_switch, 'stream-s1'),
+      );
+
+      /// Lets a data channel end, which the plugin does in real time.
+      Future<void> closed(WidgetTester tester) async {
+        for (var i = 0; i < 3; i++) {
+          await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+          await tester.pump();
+        }
+      }
+
+      Future<void> hold(WidgetTester tester, String call) async {
+        native.held[call] = Completer();
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.pump();
+        expect(native.called(call), hasLength(1));
+      }
+
+      /// Where the first attempt is when the viewer leaves, and whether it has
+      /// sent its offer by then.
+      final places = <String, (Future<void> Function(WidgetTester), int)>{
+        'waiting for the TURN credentials': ((tester) => tester.pump(), 0),
+        'opening the connection': (
+          (tester) {
+            credentials.complete([]);
+            return hold(tester, 'createPeerConnection');
+          },
+          0,
+        ),
+        'opening the data channel': (
+          (tester) {
+            credentials.complete([]);
+            return hold(tester, 'createDataChannel');
+          },
+          0,
+        ),
+        'gathering its addresses': (
+          (tester) async {
+            credentials.complete([]);
+            await tester.pump();
+            await tester.pump(const Duration(milliseconds: 200));
+            expect(native.called('setLocalDescription'), hasLength(1));
+          },
+          0,
+        ),
+        'waiting for the answer': (
+          (tester) {
+            credentials.complete([]);
+            return sent(tester);
+          },
+          1,
+        ),
+        'taking the answer': (
+          (tester) {
+            credentials.complete([]);
+            answer.complete(_accepted());
+            return hold(tester, 'setRemoteDescription');
+          },
+          1,
+        ),
+      };
+
+      for (final MapEntry(key: place, value: (reach, before))
+          in places.entries) {
+        for (final waits in [true, false]) {
+          for (final late in [true, false]) {
+            testWidgets('$place, ${waits ? 'after' : 'without waiting for'} '
+                'leave(), and the old attempt goes on '
+                '${late ? 'after' : 'before'} the new one', (tester) async {
+              credentials = Completer();
+              answer = Completer();
+              webrtc.iceServers = () => credentials.future;
+              final first = join(() => answer.future);
+              await reach(tester);
+              expect(asked, hasLength(before));
+
+              final leaving = _Outcome(stream.leave());
+              if (waits) {
+                await closed(tester);
+                expect(leaving.done, isTrue);
+              }
+              webrtc.iceServers = () async => [];
+              final held = [...native.held.values];
+              native.held.clear();
+              void goOn() {
+                if (!credentials.isCompleted) credentials.complete([]);
+                if (!answer.isCompleted) answer.complete(_accepted());
+                for (final call in held) {
+                  call.complete();
+                }
+              }
+
+              final second = join(() async => _accepted());
+              if (!late) goOn();
+              await tester.pump();
+              await tester.pump(const Duration(milliseconds: 500));
+              await tester.pump();
+              expect(second.done, isTrue);
+              expect(stream.connected, isTrue);
+
+              if (late) goOn();
+              await tester.pump(const Duration(minutes: 1));
+              await closed(tester);
+              expect(leaving.done, isTrue);
+              expect('${first.error}', contains('left'));
+              expect(asked, hasLength(before + 1));
+              expect(stream.connected, isTrue);
+              // The only one still open is the one in use.
+              final used = native
+                  .called('setRemoteDescription')
+                  .last
+                  .split(' ');
+              expect(webrtc.switchMediaStream!.id, used.last);
+              expect(native.closed, native.opened - 1);
+              expect(
+                native.calls,
+                isNot(contains('peerConnectionClose ${used.last}')),
+              );
+
+              unawaited(stream.leave());
+              await closed(tester);
+              expect(native.closed, native.opened);
+              expect(native.calls, contains('dataChannelClose ${used.last}'));
+              expect(stream.connected, isFalse);
+              expect(webrtc.switchMediaStream, isNull);
+            });
+          }
+        }
+      }
+
+      testWidgets('a connection that closes slowly takes nothing from the next '
+          'one', (tester) async {
+        final first = join(() async => _accepted());
+        await sent(tester);
+        expect(first.done, isTrue);
+        asked.clear();
+        final closing = native.held['peerConnectionClose'] = Completer();
+        unawaited(stream.leave());
+        await tester.pump(const Duration(seconds: 1));
+        final second = join(() async => _accepted());
+        await sent(tester);
+        expect(second.done, isTrue);
+
+        native.held.clear();
+        closing.complete();
+        await tester.pump(const Duration(minutes: 1));
+        await closed(tester);
+        expect(stream.connected, isTrue);
+        expect(webrtc.switchMediaStream!.id, 'pc2');
+        expect(native.called('peerConnectionClose'), [
+          'peerConnectionClose pc1',
+        ]);
+        expect(native.called('dataChannelClose'), ['dataChannelClose pc1']);
+        unawaited(stream.leave());
+        await closed(tester);
+        expect(native.closed, 2);
+      });
+
+      testWidgets('the end of the old attempt does not let a third one begin', (
+        tester,
+      ) async {
+        answer = Completer();
+        join(() => answer.future);
+        await sent(tester);
+        unawaited(stream.leave());
+        final second = Completer<http.Response>();
+        join(() => second.future);
+        answer.complete(_accepted());
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.pump();
+        api.clear();
+        join(() async => _accepted());
+        await tester.pump(const Duration(seconds: 1));
+        expect(asked, hasLength(2));
+        // Nobody watches yet, so the viewers are not counted yet.
+        expect(api, isEmpty);
+        second.complete(_accepted());
+        await tester.pump();
+        expect(stream.connected, isTrue);
+        expect(api, hasLength(1));
+        unawaited(stream.leave());
+        await closed(tester);
+      });
     });
 
     testWidgets('closes its connection when mm-switch refuses', (tester) async {

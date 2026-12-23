@@ -5250,7 +5250,9 @@ pub struct RerunCaptionsResponse {
 ///
 /// Admin (operator) only: the demo role is refused, like every other
 /// acting admin endpoint. A caller without a Postgres backend gets 501
-/// (MM_FEATURE_DISABLED); an unknown recording id gets 404.
+/// (MM_FEATURE_DISABLED); an unknown or deleted recording id gets 404. A
+/// recording that is not finished gets 409, and one that captions cannot be
+/// made of (failed, stored elsewhere, or of an encrypted stream) 400.
 #[utoipa::path(
     post,
     path = "/recordings/{id}/captions/rerun",
@@ -5258,8 +5260,10 @@ pub struct RerunCaptionsResponse {
     params(("id" = String, Path, description = "Recording id")),
     responses(
         (status = 200, description = "The source caption row is pending again", body = RerunCaptionsResponse),
+        (status = 400, description = "MM_INVALID_REQUEST: captions cannot be made of this recording; the message says why", body = ErrorResponse),
         (status = 401, description = "Missing/invalid admin credential or demo role", body = ErrorResponse),
         (status = 404, description = "Recording not found", body = ErrorResponse),
+        (status = 409, description = "MM_STREAM_ACTIVE: the recording is not finished", body = ErrorResponse),
         (status = 501, description = "No PostgreSQL backend", body = ErrorResponse),
     ),
     security(("admin_token" = [])),
@@ -5285,6 +5289,14 @@ pub(crate) async fn rerun_recording_captions(
         }
         crate::caption_tracker::RerunOutcome::NoRecording => {
             Err(MMError::api(ErrorCode::NotFound, "recording not found").into())
+        }
+        crate::caption_tracker::RerunOutcome::NotFinished => Err(MMError::api(
+            ErrorCode::StreamActive,
+            "This recording is not finished yet. Its captions can be made when it is.",
+        )
+        .into()),
+        crate::caption_tracker::RerunOutcome::NotPossible(why) => {
+            Err(MMError::api(ErrorCode::InvalidRequest, why).into())
         }
     }
 }

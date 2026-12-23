@@ -3592,9 +3592,12 @@ paths:
         Resets the recording's English source caption row to `pending` (with
         a clear error) so mm-caption-worker transcribes it again; a recording
         that never got a row gains a fresh pending one. Admin (operator)
-        only: the demo role is refused. An unknown recording id gets 404. A
-        server without a Postgres backend answers 501
-        (MM_FEATURE_DISABLED).
+        only: the demo role is refused. An unknown or deleted recording id
+        gets 404. Captions are made of finished recordings only: another one
+        is refused with 409 `MM_STREAM_ACTIVE`. One that failed, is stored
+        elsewhere or is of an encrypted stream gets 400
+        `MM_INVALID_REQUEST`, and the message says why. A server without a
+        Postgres backend answers 501 (MM_FEATURE_DISABLED).
       security:
         - admin_token: []
       parameters:
@@ -3611,10 +3614,22 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/OkResponse"
+        "400":
+          description: Captions cannot be made of this recording (`MM_INVALID_REQUEST`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          description: The recording is not finished (`MM_STREAM_ACTIVE`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "501":
           $ref: "#/components/responses/FeatureDisabled"
 

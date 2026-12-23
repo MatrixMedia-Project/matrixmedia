@@ -1499,6 +1499,49 @@ pub(crate) async fn visible_stream_or_404(
     visible_stream(&ViewerGate::from_state(state, &cfg), id, caller).await
 }
 
+/// Who may see which live stream, as (stream, person): [`watched_stream_or_404`] let them in
+/// less than two minutes ago. Nobody is in here for having been refused.
+static LET_IN: std::sync::LazyLock<moka::future::Cache<(String, String), ()>> =
+    std::sync::LazyLock::new(|| {
+        moka::future::Cache::builder()
+            .max_capacity(50_000)
+            .time_to_live(std::time::Duration::from_secs(120))
+            .build()
+    });
+
+/// [`visible_stream_or_404`] for what every viewer asks again and again while they watch. For
+/// a live stream a yes holds for two minutes, so that the homeserver gets fewer questions.
+pub(crate) async fn watched_stream_or_404(
+    state: &SharedState,
+    id: &str,
+    caller: &mm_core::types::UserId,
+) -> Result<mm_db::models::Stream, ApiError> {
+    let key = (id.to_string(), caller.0.clone());
+    if LET_IN.get(&key).await.is_some()
+        && let Some(stream) = state.db.get_stream(&StreamId(id.to_string())).await?
+        && stream.status == "active"
+    {
+        return Ok(stream);
+    }
+    let stream = visible_stream_or_404(state, id, caller).await?;
+    if stream.status == "active" {
+        LET_IN.insert(key, ()).await;
+    }
+    Ok(stream)
+}
+
+#[cfg(test)]
+mod let_in_tests {
+    /// Two minutes from the yes itself: polling must not make it last longer.
+    #[test]
+    fn a_yes_holds_for_two_minutes_however_often_it_is_used() {
+        let policy = super::LET_IN.policy();
+        assert_eq!(policy.time_to_live(), Some(std::time::Duration::from_secs(120)));
+        assert_eq!(policy.time_to_idle(), None);
+        assert!(policy.max_capacity().is_some(), "bounded");
+    }
+}
+
 async fn visible_stream(
     gate: &ViewerGate<'_>,
     id: &str,

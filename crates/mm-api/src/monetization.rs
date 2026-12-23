@@ -1043,7 +1043,8 @@ pub async fn get_donation_feed(
     Query(query): Query<DonationFeedQuery>,
 ) -> Result<Json<DonationFeedResponse>, ApiError> {
     require_donations(&state)?;
-    let stream = crate::client::visible_stream_or_404(&state, &stream_id, &auth.user_id).await?;
+    // Every viewer polls this.
+    let stream = crate::client::watched_stream_or_404(&state, &stream_id, &auth.user_id).await?;
     let is_host = stream.host_user_id == auth.user_id.0;
     let db = db(&state);
 

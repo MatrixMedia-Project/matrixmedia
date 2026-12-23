@@ -9,6 +9,8 @@ mod stub_homeserver;
 
 use api_server::{ApiServer, start_with, user};
 use axum::http::StatusCode;
+use mm_core::types::{ParticipantRole, StreamId, UserId};
+use mm_db::Database;
 use serde_json::Value;
 
 /// A donation of `cents` that went through.
@@ -83,4 +85,49 @@ async fn the_donations_of_a_stream_are_for_the_people_who_may_see_it() {
     let (status, body) = s.admin_get("/donations").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.to_string().contains(&namesake), "the operator reads whole ids");
+}
+
+/// Every viewer asks for the donations every few seconds, so the homeserver is asked about them
+/// only once in a while. That they have a seat in the stream does not matter: they keep it when
+/// they are no longer in the room.
+#[tokio::test]
+async fn somebody_who_polls_is_not_looked_up_every_time() {
+    let Some(s) = start_with(|c| c.monetization.donations_enabled = true).await else { return };
+    let (room, room_row) = s.room().await;
+    let (viewer, neighbour) = (user("viewer"), user("neighbour"));
+    let stream = s.stream(room_row, &user("host"), None).await;
+    let (_, other_row) = s.room().await;
+    let elsewhere = s.stream(other_row, &user("host"), None).await;
+    let id = StreamId(stream.id.clone());
+    let who = UserId(viewer.clone());
+    s.db.add_participant(&id, &who, ParticipantRole::Viewer, None).await.expect("a seat");
+    // The answer, and how often the homeserver was asked for it.
+    let poll = async |who: &str, stream: &str| {
+        let asked = |s: &ApiServer| {
+            let path = format!("/users/{who}/joined_rooms");
+            s.homeserver.recorded().iter().filter(|r| r.path.ends_with(&path)).count()
+        };
+        let before = asked(&s);
+        let path = format!("/streams/{stream}/donations");
+        let (status, _) = s.call("GET", &path, Some(who), None).await;
+        (status, asked(&s) - before)
+    };
+
+    s.joins(&viewer, &[]);
+    for _ in 0..2 {
+        assert_eq!(poll(&viewer, &stream.id).await, (StatusCode::NOT_FOUND, 1), "not in the room");
+    }
+    s.joins(&viewer, &[room.as_str()]);
+    assert_eq!(poll(&viewer, &stream.id).await, (StatusCode::OK, 1), "in the room again");
+    for _ in 0..3 {
+        assert_eq!(poll(&viewer, &stream.id).await, (StatusCode::OK, 0), "known by now");
+    }
+    assert_eq!(poll(&viewer, &elsewhere.id).await, (StatusCode::NOT_FOUND, 1), "for one stream");
+    s.joins(&neighbour, &[]);
+    assert_eq!(poll(&neighbour, &stream.id).await, (StatusCode::NOT_FOUND, 1), "for one person");
+
+    s.db.end_stream_if_active(&id).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(poll(&viewer, &stream.id).await, (StatusCode::OK, 1), "after the stream");
+    }
 }

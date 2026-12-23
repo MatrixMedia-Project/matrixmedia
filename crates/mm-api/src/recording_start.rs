@@ -304,7 +304,7 @@ impl RecordingStart {
                 e => {
                     if matches!(e, RecordStartError::NoAnswer(_)) {
                         match open.filter(|part| part.id == asked) {
-                            Some(part) => self.pause_again(&part).await,
+                            Some(part) => self.undo(&part).await,
                             None => self.discard(&asked).await,
                         }
                     }
@@ -329,8 +329,15 @@ impl RecordingStart {
         switch_call_value(END_SWITCH_CALL_TIMEOUT, request).await
     }
 
-    /// The press for this part ends with an error, so a part that was paused must not go on.
-    async fn pause_again(&self, part: &OpenPart) {
+    /// The press for this part ends with an error, so nothing must run that did not before: a
+    /// part that was paused, or one that was closed or deleted meanwhile.
+    async fn undo(&self, part: &OpenPart) {
+        if let Some(pool) = &self.pool
+            && let Ok(status) = status_of(pool, &self.stream.id, &part.id).await
+            && !status.as_deref().is_some_and(is_open)
+        {
+            return self.discard(&part.id).await;
+        }
         let source = switch_source_id(&self.stream.id);
         if part.paused
             && let Err(e) = switch_call_value(END_SWITCH_CALL_TIMEOUT, self.switch.record_pause(&source)).await
@@ -354,16 +361,14 @@ impl RecordingStart {
         .execute(pool)
         .await;
         if updated.is_err() {
-            self.pause_again(part).await;
+            self.undo(part).await;
         }
         if updated?.rows_affected() == 1 {
             tracing::info!(recording_id = %id, "mm-switch recording resumed");
             return Ok(id);
         }
         // The stream ended or the recording was deleted meanwhile.
-        if let Err(e) = self.finalise(&id).await {
-            tracing::warn!(recording_id = %id, error = %e, "a recording that is closed may still be running");
-        }
+        self.discard(&id).await;
         Err(MMError::api(ErrorCode::InvalidRequest, "this recording has ended; press record again").into())
     }
 
@@ -458,17 +463,17 @@ impl RecordingStart {
         Ok(open)
     }
 
-    /// Close the recorder of `id`, which gets no row, and have its files deleted: nobody would
-    /// know about them.
+    /// Close the recorder of `id`, which has no open row, and have its files deleted when there
+    /// is no row at all or a deleted one: nobody would know about them.
     async fn discard(&self, id: &str) {
         if let Err(e) = self.finalise(id).await {
-            tracing::warn!(recording_id = %id, error = %e, "a recording without a row may still be running");
+            tracing::warn!(recording_id = %id, error = %e, "a recording without an open row may still be running");
             return;
         }
         if let Some(pool) = &self.pool
             && let Err(e) = crate::recording_files::request_deletion_of_unknown(pool, id).await
         {
-            tracing::warn!(recording_id = %id, error = %e, "the files of a recording without a row stay");
+            tracing::warn!(recording_id = %id, error = %e, "the files of a recording nobody knows stay");
         }
     }
 

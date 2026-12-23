@@ -262,11 +262,12 @@ fn switch_with_files(state: &SharedState, storage_backend: &str) -> Option<Arc<S
     (storage_backend == "local").then(|| state.origin_switch()).flatten()
 }
 
-/// Have the files of a recording deleted that mm-switch made and that has no row here.
+/// Have the files of a recording deleted that mm-switch made and that has no row here, or a
+/// deleted one: then it was made once more after its files had been deleted.
 pub(crate) async fn request_deletion_of_unknown(pool: &PgPool, id: &str) -> sqlx::Result<()> {
     sqlx::query(
         "INSERT INTO mm_recording_file_deletions (recording_id)
-         SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM mm_recordings WHERE id = $1)
+         SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM mm_recordings WHERE id = $1 AND status <> 'deleted')
          ON CONFLICT DO NOTHING",
     )
     .bind(id)

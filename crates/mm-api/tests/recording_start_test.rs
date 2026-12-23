@@ -540,22 +540,38 @@ async fn a_part_that_starts_during_the_end_of_the_stream_is_closed_with_it() {
     }
 }
 
-/// A row that is closed stays closed, also when the press had seen it open.
+/// A row that is closed stays closed, also when the press had seen it open. The recorder is
+/// closed too, and after a takedown nothing of the recording comes back.
 #[tokio::test]
 async fn a_recording_that_is_closed_meanwhile_is_not_opened_again() {
     for today in BOTH {
-        for closed in ["deleted", "ready", "failed"] {
-            let rig = rig_or_skip!(today);
-            rig.row("rec1", "paused").await;
-            rig.set_recorder("rec1", "paused");
-            let close =
-                format!("UPDATE mm_recordings SET status = '{closed}' WHERE id = '{}'", rig.id("rec1"));
-            rig.switch.lock().unwrap().on_start = Some((rig.s.pool.clone(), close));
-            let (status, body) = rig.press().await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-            assert_eq!(rig.rows().await, [format!("rec1 {closed}")]);
-            assert_eq!(rig.recorder(), None, "today = {today}");
-            assert_eq!(rig.finalised(), [rig.id("rec1")]);
+        for (before, closed) in [
+            ("paused", "deleted"),
+            ("recording", "deleted"),
+            ("paused", "ready"),
+            ("paused", "failed"),
+        ] {
+            for lost in [false, true] {
+                let case = format!("{before}, {closed}, answer lost: {lost}, today = {today}");
+                let rig = rig_or_skip!(today);
+                rig.row("rec1", before).await;
+                rig.set_recorder("rec1", before);
+                let close =
+                    format!("UPDATE mm_recordings SET status = '{closed}' WHERE id = '{}'", rig.id("rec1"));
+                {
+                    let mut switch = rig.switch.lock().unwrap();
+                    switch.on_start = Some((rig.s.pool.clone(), close));
+                    switch.lose_start = lost;
+                }
+                let (status, body) = rig.press().await;
+                let expected = if lost { StatusCode::INTERNAL_SERVER_ERROR } else { StatusCode::BAD_REQUEST };
+                assert_eq!(status, expected, "{case}: {body}");
+                assert_eq!(rig.rows().await, [format!("rec1 {closed}")], "{case}");
+                assert_eq!(rig.recorder(), None, "{case}");
+                assert_eq!(rig.finalised(), [rig.id("rec1")], "{case}");
+                let files = if closed == "deleted" { vec![rig.id("rec1")] } else { vec![] };
+                assert_eq!(rig.files_to_delete().await, files, "{case}");
+            }
         }
     }
 }

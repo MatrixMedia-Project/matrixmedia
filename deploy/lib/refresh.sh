@@ -160,15 +160,16 @@ _refresh_note_old() {
 _begins() { [ ! -s "$1" ] || head -c "$(( $(wc -c < "$1") ))" "$2" 2>/dev/null | cmp -s - "$1"; }
 
 # _refresh_undo [restart] -- put back what refresh_apply has replaced, with the record as it
-# was. With `restart`, mm-postgres may run with its new files already: start it again. Non-zero
-# when a file could not be put back; the list stays then.
+# was. With `restart`, mm-postgres may run with its new files already: start it again, but not
+# with a file of its own that is broken now. Non-zero when a file could not be put back; the
+# list stays then.
 _refresh_undo() {
-  local dir how f live db=0 rc=0
+  local dir how f live db="" db_bad="" rc=0
   dir="$(_stage_dir)"
   [ -e "$dir/undo" ] || return 0
   while read -r how f; do
     live="$MM_ROOT/$f"
-    if _in "$f" "$MM_DB_CONFIGS"; then db=1; fi
+    if _in "$f" "$MM_DB_CONFIGS"; then db="$f"; fi
     if [ "$how" = old ] && cmp -s "$dir/old/$f" "$live"; then
       _note_sum .rendered "$f" "$(_sha256 "$live")" || true
     elif ! _begins "$live" "$dir/new/$f" && ! _begins "$live" "$dir/old/$f"; then
@@ -176,10 +177,10 @@ _refresh_undo() {
     elif [ "$how" = none ]; then rm -f "$live"
     elif ! put_rendered "$f" "$dir/old/$f"; then
       warn "$live could not be put back. The one from before is $dir/old/$f; the next mmctl upgrade puts it back before it does anything else"
-      rc=1
+      rc=1; if [ "$db" = "$f" ]; then db_bad=1; fi
     fi
   done < "$dir/undo"
-  if [ "$db" = 1 ] && [ "${1:-}" = restart ]; then docker restart "$MM_PG_APP_CONTAINER" >/dev/null || true; fi
+  if [ -n "$db" ] && [ -z "$db_bad" ] && [ "${1:-}" = restart ]; then docker restart "$MM_PG_APP_CONTAINER" >/dev/null || true; fi
   [ "$rc" -ne 0 ] || rm -f "$dir/undo"
   return "$rc"
 }

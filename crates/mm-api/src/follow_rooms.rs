@@ -24,6 +24,7 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
 
 use mm_core::error::{ErrorCode, MMError};
+use mm_core::types::StreamId;
 use mm_db::Database;
 use mm_matrix::client::HomeserverClient;
 use mm_matrix::events;
@@ -212,15 +213,21 @@ enum FollowUpdate<'a> {
     NewVideo(&'a events::FeedRecordingAvailableContent),
 }
 
+/// Telling many followers takes minutes. After this many it is looked at again whether there
+/// still is something to tell, and which tier it needs.
+const LOOK_AGAIN_AFTER: usize = 25;
+
 /// Post one update into every qualifying follower's room. Delivery is
 /// filtered per follower: blocked users are not followers (follow-time
 /// enforcement), and the tier gate is `follower_tier >= min_tier`.
 async fn fan_out(
-    ctx: &MarkerContext<'_>,
+    state: &SharedState,
     creator_user_id: &str,
-    min_tier: i32,
+    mut min_tier: i32,
     update: &FollowUpdate<'_>,
 ) {
+    let cfg = state.config();
+    let ctx = &MarkerContext::from_state(state, &cfg);
     let followers = match ctx.db.get_creator_followers(creator_user_id).await {
         Ok(f) => f,
         Err(e) => {
@@ -228,7 +235,20 @@ async fn fan_out(
             return;
         }
     };
-    for follow in followers {
+    for (done, follow) in followers.into_iter().enumerate() {
+        if done > 0 && done % LOOK_AGAIN_AFTER == 0 {
+            match tier_now(state, update).await {
+                Ok(Some(tier)) => min_tier = tier,
+                Ok(None) => {
+                    tracing::info!(creator = %creator_user_id, done, "follow fan-out: ended or withheld meanwhile, the rest is not told");
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!(creator = %creator_user_id, done, error = %e, "follow fan-out: lookup failed, the rest is not told");
+                    return;
+                }
+            }
+        }
         let follower = follow.user_id.as_str();
         let tier = match follower_tier_level(ctx.db, follower, creator_user_id).await {
             Ok(t) => t,
@@ -275,9 +295,37 @@ fn tiers_count(state: &SharedState) -> bool {
     state.entitlement_service.is_some()
 }
 
+/// The tier a follower needs for a recording, as stored now; `None` when it was hidden or
+/// deleted. Its own tier is the whole answer, it includes the stream's from the start.
+async fn tier_of_video(state: &SharedState, recording_id: &str) -> Result<Option<i32>, MMError> {
+    let recording = state.db.get_recording(recording_id).await?.filter(|r| r.status == "ready");
+    Ok(recording.map(|r| r.min_tier_level.filter(|_| tiers_count(state)).unwrap_or(0)))
+}
+
+/// The tier a follower needs for a stream, as stored now.
+async fn tier_of_stream(state: &SharedState, stream_id: &str) -> Result<i32, MMError> {
+    if !tiers_count(state) {
+        return Ok(0);
+    }
+    Ok(crate::client::tier_to_watch(state, stream_id).await?.unwrap_or(0))
+}
+
+/// The tier a follower needs now for what `update` tells; `None` when the stream has ended, or
+/// the recording was hidden or deleted.
+async fn tier_now(state: &SharedState, update: &FollowUpdate<'_>) -> Result<Option<i32>, MMError> {
+    match update {
+        FollowUpdate::GoLive(content) => {
+            let id = StreamId(content.stream_id.clone());
+            let live = state.db.get_stream(&id).await?.is_some_and(|s| s.status == "active");
+            if live { tier_of_stream(state, &id.0).await.map(Some) } else { Ok(None) }
+        }
+        FollowUpdate::NewVideo(content) => tier_of_video(state, &content.recording_id).await,
+    }
+}
+
 /// Fan a go-live update out to those of the creator's followers who may watch the stream.
 async fn notify_go_live(
-    ctx: &MarkerContext<'_>,
+    state: &SharedState,
     stream: &mm_db::models::Stream,
     title: Option<&str>,
     min_tier: i32,
@@ -289,7 +337,7 @@ async fn notify_go_live(
         stream.started_at.timestamp_millis(),
     );
     fan_out(
-        ctx,
+        state,
         &stream.host_user_id,
         min_tier,
         &FollowUpdate::GoLive(&content),
@@ -306,22 +354,15 @@ pub fn spawn_notify_go_live(
     let state = state.clone();
     let stream = stream.clone();
     tokio::spawn(async move {
-        let tier = if tiers_count(&state) {
-            crate::client::tier_to_watch(&state, &stream.id).await
-        } else {
-            Ok(None)
-        };
-        let min_tier = match tier {
-            Ok(tier) => tier.unwrap_or(0),
+        let min_tier = match tier_of_stream(&state, &stream.id).await {
+            Ok(tier) => tier,
             // Not "free": the title of a paid stream is for those who pay for it.
             Err(e) => {
                 tracing::warn!(stream_id = %stream.id, error = %e, "follow fan-out: no go-live update, its tier is unknown");
                 return;
             }
         };
-        let cfg = state.config();
-        let ctx = MarkerContext::from_state(&state, &cfg);
-        notify_go_live(&ctx, &stream, title.as_deref(), min_tier).await;
+        notify_go_live(&state, &stream, title.as_deref(), min_tier).await;
     });
 }
 
@@ -374,21 +415,17 @@ pub(crate) fn spawn_notify_new_videos(
     let creator = creator_user_id.to_string();
     tokio::spawn(async move {
         let _turn = NEW_VIDEOS.wait(&creator).await;
-        let cfg = state.config();
-        let ctx = MarkerContext::from_state(&state, &cfg);
         for content in &videos {
             // Read now: it may have been hidden, deleted or put behind a tier while it waited.
-            // Its own tier is the whole answer, it includes the stream's from the start.
-            let min_tier = match state.db.get_recording(&content.recording_id).await {
-                Ok(Some(r)) if r.status == "ready" && !tiers_count(&state) => 0,
-                Ok(Some(r)) if r.status == "ready" => r.min_tier_level.unwrap_or(0),
-                Ok(_) => continue,
+            let min_tier = match tier_of_video(&state, &content.recording_id).await {
+                Ok(Some(tier)) => tier,
+                Ok(None) => continue,
                 Err(e) => {
                     tracing::warn!(recording_id = %content.recording_id, error = %e, "follow fan-out: recording lookup failed, skipping");
                     continue;
                 }
             };
-            fan_out(&ctx, &creator, min_tier, &FollowUpdate::NewVideo(content)).await;
+            fan_out(&state, &creator, min_tier, &FollowUpdate::NewVideo(content)).await;
         }
     });
 }

@@ -223,6 +223,10 @@ func TestConvertRouteAnswers(t *testing.T) {
 	defer releaseQueued()
 	setTranscodeState("queued", "pending")
 	defer forgetRecording("queued")
+	// Left over: nobody works on these.
+	writeFiles(t, dir, "live.mp4.part", "deleted.webm", "deleted.mp4.part")
+	unlock, _ := recordingsInUse.lockForDelete("deleted")
+	defer unlock()
 
 	for _, tc := range []struct {
 		name, role, id string
@@ -232,6 +236,7 @@ func TestConvertRouteAnswers(t *testing.T) {
 		{"no such recording", roleServer, "missing", 404, "error", "no_recording"},
 		{"still being recorded", roleServer, "live", 409, "error", "recording_in_use"},
 		{"already in the queue", roleServer, "queued", 202, "status", "pending"},
+		{"being deleted", roleServer, "deleted", 409, "error", "recording_in_use"},
 		{"not an id", roleServer, "a.b", 400, "error", "bad recording id"},
 		{"a viewer asks", roleViewer, "live", 401, "", ""},
 	} {

@@ -144,6 +144,13 @@ func forgetRecording(id string) {
 	transcodeMu.Unlock()
 }
 
+// converting reports whether this process has the conversion of id queued or running.
+func converting(id string) bool {
+	transcodeMu.Lock()
+	defer transcodeMu.Unlock()
+	return transcodeStates[id] == "pending"
+}
+
 // transcodeState resolves via the in-memory map first, then falls
 // back to disk so status survives an mm-switch restart.
 func transcodeState(id string) string { return transcodeStateIn(recordingsDir, id) }
@@ -482,7 +489,9 @@ func handleConvertToMP4(w http.ResponseWriter, r *http.Request) {
 	}
 	release, ok := recordingsInUse.holdAlone(id)
 	if !ok {
-		if transcodeState(id) == "pending" {
+		// Not transcodeState: part of an MP4 on the disk does not mean that anybody works on it.
+		// Its recording may just be deleted.
+		if converting(id) {
 			reply(http.StatusAccepted, "pending")
 			return
 		}

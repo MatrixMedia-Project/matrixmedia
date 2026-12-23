@@ -96,6 +96,10 @@ const (
 	// before the file goes on without it. It must exceed
 	// recorderVP8MaxDelay, for which the sample builder holds pictures back.
 	recorderMaxTrackLag = time.Second
+	// recorderSorterBlocks is how many blocks of one track may wait for the other. With more,
+	// the oldest is written. recorderMaxTrackLag comes first in every normal stream: the
+	// shortest Opus frames, 2.5 ms, make 400 blocks a second.
+	recorderSorterBlocks = 512
 	// recorderPictureWait: how long a new recording waits for its first
 	// keyframe, so that the file begins with a picture. After that it
 	// begins with the sound, and the picture joins in at its own time.
@@ -175,6 +179,12 @@ type WebMRecorder struct {
 	async      bool
 	queue      chan recorderItem
 	writerDone chan struct{}
+
+	// inlineMu lets one packet through at a time in inline mode, where every track is written
+	// on its own goroutine; the async writer is a single one anyway. The fan-out holds the
+	// source's lock while it waits here, and mu is taken under it, so nothing done with
+	// inlineMu held may wait for the source's lock: not unsubscribing, not RequestKeyframe.
+	inlineMu sync.Mutex
 
 	// Consecutive block-write failures (guarded by mu). Reset on any
 	// successful write; reaching recorderWriteErrorThreshold in async
@@ -312,6 +322,7 @@ func NewWebMRecorder(id, path string, src *WebRTCSource, whenClosed func()) (*We
 		// inter-frame would spoil the picture up to the next keyframe.
 		mkvcore.MustBlockInterceptor(mkvcore.NewMultiTrackBlockSorter(
 			mkvcore.WithMaxTimescaleDelay(recorderMaxTrackLag.Milliseconds()),
+			mkvcore.WithMaxDelayedPackets(recorderSorterBlocks),
 			mkvcore.WithSortRule(mkvcore.BlockSorterWriteOutdated),
 		))))
 	if err != nil {
@@ -768,7 +779,13 @@ func (r *WebMRecorder) ID() string { return r.id }
 // rtp.Packet.Unmarshal aliases the track-read buffer, which the source
 // reuses for the next packet — handing the pointer across goroutines
 // without copying would corrupt frames.
+//
+// Inline mode: packets are taken and written one at a time, whichever track they are of.
 func (r *WebMRecorder) onPacket(kind string, pkt *rtp.Packet) {
+	if !r.async {
+		r.inlineMu.Lock()
+		defer r.inlineMu.Unlock() // also when writing panics (see safeDispatch)
+	}
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()

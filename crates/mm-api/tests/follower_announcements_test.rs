@@ -313,3 +313,50 @@ async fn a_start_is_announced_to_those_who_may_watch() {
         assert_eq!(got, told, "subscriptions {subscriptions}, default {default}, {body}");
     }
 }
+
+/// Telling many followers takes minutes. The followers of all other creators do not wait for it.
+#[tokio::test]
+async fn one_creator_does_not_hold_up_the_others() {
+    let mut rig = rig_or_skip!();
+    let slow = rig.follower(0).await;
+    let stream = rig.stream(None).await;
+    rig.s.recording(&stream, None).await;
+    let release = rig.s.homeserver.hold(&format!("{slow}/send"));
+    rig.end(&stream).await;
+    assert!(until(|| rig.videos(&slow).len() == 1).await, "the first creator is telling theirs");
+    for n in 1..=12 {
+        rig.host = user("host");
+        let follower = rig.follower(0).await;
+        let stream = rig.stream(None).await;
+        rig.s.recording(&stream, None).await;
+        rig.end(&stream).await;
+        assert!(until(|| rig.videos(&follower).len() == 1).await, "another creator, number {n}");
+    }
+    release.send(true).unwrap();
+}
+
+/// The homeserver answers neither the invite nor the message for one follower. The next one is
+/// told all the same, after ten seconds for each of the two.
+#[tokio::test]
+async fn a_call_without_an_answer_holds_up_the_next_followers_only_shortly() {
+    let rig = rig_or_skip!();
+    let (stuck, next) = (rig.follower(0).await, rig.follower(0).await);
+    let stream = rig.stream(None).await;
+    rig.s.recording(&stream, None).await;
+    let _never = rig.s.homeserver.hold(&format!("{stuck}/"));
+    rig.end(&stream).await;
+    let invite = format!("{stuck}/invite");
+    let invited = || rig.s.homeserver.recorded().iter().any(|r| r.path.ends_with(&invite));
+    assert!(until(invited).await);
+    ten_seconds_later().await;
+    assert!(until(|| rig.videos(&stuck).len() == 1).await, "the message after the invite");
+    ten_seconds_later().await;
+    assert!(until(|| rig.videos(&next).len() == 1).await, "the next follower");
+}
+
+/// Moves the clock of this test forward.
+async fn ten_seconds_later() {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    tokio::time::resume();
+}

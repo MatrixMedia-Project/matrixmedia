@@ -12,7 +12,10 @@ mod api_server;
 #[path = "support/stub_homeserver.rs"]
 mod stub_homeserver;
 
+use std::time::Duration;
+
 use axum::http::StatusCode;
+use mm_db::test_support::require_or_try_pool;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -385,6 +388,84 @@ async fn the_recorded_owner_must_still_manage_the_room() {
         &create,
     );
     assert_refused(&s, &owner, &room).await;
+}
+
+/// Two claims of an unowned room at the same moment: the one that comes second is answered
+/// like a claim of a room that already has this owner.
+#[tokio::test]
+async fn of_two_claims_at_the_same_moment_the_first_counts() {
+    let Some(s) = start().await else { return };
+    // Its own connections: the server needs the two of its pool.
+    let pool = require_or_try_pool().await.expect("the database");
+    let (first, second) = (user("first"), user("second"));
+    // The same person twice, as after a double tap, is no conflict.
+    for (who, want) in [(&second, StatusCode::UNAUTHORIZED), (&first, StatusCode::OK)] {
+        let room = room_id();
+        s.joins(who, &[room.as_str()]);
+        bot_reads(
+            &s,
+            &room,
+            &json!({ "users": { &first: 50, &second: 50 } }),
+            &create_event("10", "@c:hs"),
+        );
+        let claim = format!(
+            "/rooms/{}/stream-permissions/claim",
+            urlencoding::encode(&room)
+        );
+
+        // The first claim is written but not committed: the other one still reads a room
+        // without an owner, and its own write has to wait.
+        let mut tx = pool.begin().await.expect("begin");
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *tx)
+            .await
+            .expect("the connection's id");
+        sqlx::query(
+            "INSERT INTO mm_room_stream_hosts (matrix_room_id, mode, owner_user_id, allowed_user_ids)
+             VALUES ($1, 'open', $2, ARRAY[$2])",
+        )
+        .bind(&room)
+        .bind(&first)
+        .execute(&mut *tx)
+        .await
+        .expect("the first claim");
+        let commit_when_it_waits = async {
+            let waits = async {
+                while !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks
+                                    WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(pid)
+                .fetch_one(&pool)
+                .await
+                .expect("read the locks")
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(60), waits)
+                .await
+                .expect("the second claim waits for the first");
+            tx.commit().await.expect("commit");
+        };
+        let (answer, ()) =
+            tokio::join!(s.call("POST", &claim, Some(who), None), commit_when_it_waits);
+
+        assert_eq!(answer.0, want, "{}", answer.1);
+        assert_eq!(
+            answer,
+            s.call("POST", &claim, Some(who), None).await,
+            "a claim made later is answered the same"
+        );
+        let owner: Option<String> = sqlx::query_scalar(
+            "SELECT owner_user_id FROM mm_room_stream_hosts WHERE matrix_room_id = $1",
+        )
+        .bind(&room)
+        .fetch_one(&pool)
+        .await
+        .expect("the claim");
+        assert_eq!(owner.as_ref(), Some(&first));
+    }
 }
 
 /// An administrator opens a room again whose recorded owner is the wrong person.

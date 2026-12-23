@@ -608,14 +608,16 @@ func (r *WebMRecorder) waitClosed() {
 }
 
 // discard drops a recording that never got going. Nobody knows about it, so nobody would
-// ever delete its file.
+// ever delete its files: its own, and the one of its captions, which may have begun already.
 func (r *WebMRecorder) discard(reason string) {
-	release, _ := recordingsInUse.hold(r.id) // until the file is gone
+	release, _ := recordingsInUse.hold(r.id) // until the files are gone
 	defer release()
 	r.markFailed(reason, false)
 	r.waitClosed()
-	if err := os.Remove(r.path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		log.Printf("[recorder:%s] could not remove the file: %v", r.id, err)
+	for _, path := range []string{r.path, liveFinalsPath(r.id)} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("[recorder:%s] could not remove a file: %v", r.id, err)
+		}
 	}
 }
 

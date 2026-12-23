@@ -322,6 +322,29 @@ func TestARecordingThatFailsWhileItStartsIsNotAnnounced(t *testing.T) {
 		expectRefused(t, dir, code, body)
 		waitDeleted(t, dir, "S_rec1")
 	})
+	t.Run("while its captions begin", func(t *testing.T) {
+		dir := useRecordingsDir(t)
+		setSwitch(NewMediaSwitch())
+		src := newTestWebRTCSource("stream-1")
+		mediaSwitch.AddSource("stream-1", src)
+		tap := captionsOn(t)
+		defer mediaSwitch.StopCaptionTap("stream-1")
+		var code int
+		var body map[string]any
+		answered := make(chan struct{})
+		tap.mu.Lock() // the press waits here, right before it creates the captions file
+		go func() {
+			defer close(answered)
+			code, body = postRecord(t, `{"recording_id":"S_rec1","captions":true}`)
+		}()
+		waitFor(t, "the captions to be attached", func() bool { return holdsOn("S_rec1") == 2 })
+		notVP8(src)
+		waitForState(t, mediaSwitch.GetRecorder("stream-1"), RecordingFailed)
+		tap.mu.Unlock()
+		<-answered
+		expectRefused(t, dir, code, body)
+		waitDeleted(t, dir, "S_rec1")
+	})
 	t.Run("after the answer", func(t *testing.T) {
 		dir := useRecordingsDir(t)
 		src := recordOnStream1(t, "S_rec1")
@@ -336,10 +359,13 @@ func TestARecordingThatFailsWhileItStartsIsNotAnnounced(t *testing.T) {
 		dir := useRecordingsDir(t)
 		for i := range 60 {
 			setSwitch(NewMediaSwitch())
+			mediaSwitch.captionCfg.Enabled = true
 			src := newTestWebRTCSource("stream-1")
 			mediaSwitch.AddSource("stream-1", src)
 			stop := make(chan struct{})
 			var host sync.WaitGroup
+			stopHost := sync.OnceFunc(func() { close(stop); host.Wait() })
+			defer stopHost()
 			host.Go(func() {
 				time.Sleep(time.Duration(i) * 10 * time.Microsecond)
 				for {
@@ -351,7 +377,7 @@ func TestARecordingThatFailsWhileItStartsIsNotAnnounced(t *testing.T) {
 					}
 				}
 			})
-			code, body := startRecording(t, "S_rec1")
+			code, body := postRecord(t, `{"recording_id":"S_rec1","captions":true}`)
 			if code == http.StatusOK {
 				if body["state"] != "recording" {
 					t.Fatalf("200 with state %v", body["state"])
@@ -360,8 +386,8 @@ func TestARecordingThatFailsWhileItStartsIsNotAnnounced(t *testing.T) {
 			} else {
 				expectRefused(t, dir, code, body)
 			}
-			close(stop)
-			host.Wait()
+			stopHost()
+			mediaSwitch.StopCaptionTap("stream-1")
 			waitDeleted(t, dir, "S_rec1")
 		}
 	})

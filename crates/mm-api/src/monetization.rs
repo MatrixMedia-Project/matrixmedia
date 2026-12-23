@@ -27,6 +27,7 @@ use mm_core::types::{StreamId, UserId};
 use mm_db::Database;
 use mm_db::models::{Donation, DonationStatus};
 use mm_payment::donations::{calculate_fees, tier_for_amount};
+use mm_payment::lnurl::LnurlError;
 use mm_payment::provider::{
     ChargeMode, CheckoutMode, CheckoutRequest, CheckoutResponse, ConnectAccountType,
     OnboardingRequest,
@@ -38,6 +39,32 @@ use mm_payment::subscriptions;
 /// to that address; there is no operator wallet to fall back to.
 pub const LIGHTNING_ADDRESS_REQUIRED: &str =
     "This creator can't receive Lightning payments yet: they haven't added a Lightning Address.";
+
+/// What a payer hears when the wallet behind a creator's Lightning Address gave no usable
+/// invoice (402, `PaymentFailed`). What this server saw at that address goes to the log only.
+pub(crate) fn lightning_wallet_failed(address: &str, detail: impl std::fmt::Display) -> MMError {
+    tracing::warn!(address, error = %detail, "a Lightning Address gave no usable invoice");
+    MMError::api(ErrorCode::PaymentFailed, "this Lightning Address did not answer correctly")
+}
+
+/// [`lightning_wallet_failed`] for a tip, with the reason where the donor can act on it: the
+/// amount, the message, or a creator to tell that their address is wrong.
+fn lightning_invoice_error(address: &str, error: LnurlError) -> MMError {
+    let reason = match &error {
+        LnurlError::AmountOutOfRange { min_msat, max_msat, .. } => format!(
+            "this Lightning Address takes between {} and {} sats",
+            min_msat.div_ceil(1_000),
+            max_msat / 1_000
+        ),
+        LnurlError::CommentTooLong { max_allowed, .. } => format!(
+            "the message is too long for this Lightning Address (at most {max_allowed} characters)"
+        ),
+        LnurlError::InvalidAddress(_) => "this Lightning Address is not valid".to_owned(),
+        _ => return lightning_wallet_failed(address, error),
+    };
+    tracing::warn!(address, error = %error, "no invoice from a Lightning Address");
+    MMError::api(ErrorCode::PaymentFailed, reason)
+}
 
 // ---------------------------------------------------------------------------
 // POST /creator/onboard
@@ -699,15 +726,13 @@ pub async fn create_donation(
             .lnurl_client
             .request_invoice(addr, amount_msat, message.as_deref())
             .await
-            .map_err(|e| MMError::Lightning(format!("LNURL-pay {addr}: {e}")))?;
+            .map_err(|e| lightning_invoice_error(addr, e))?;
 
         // Parse payment_hash up-front; if the BOLT11 we got back is
         // malformed, we want to fail FAST with a clean error rather than
         // silently storing an invoice we can never verify.
         let payment_hash = mm_payment::bolt11::extract_payment_hash(&invoice.pr).map_err(|e| {
-            MMError::Lightning(format!(
-                "LNURL-pay {addr} returned an invoice we could not parse: {e}"
-            ))
+            lightning_wallet_failed(addr, format!("invoice we could not parse: {e}"))
         })?;
         bolt11_for_storage = Some(invoice.pr.clone());
         payment_hash_for_storage = Some(payment_hash);
@@ -5093,6 +5118,40 @@ pub fn webhook_routes(state: SharedState) -> axum::Router {
         .route("/stripe", post(stripe_webhook))
         .route("/stripe/connect", post(stripe_connect_webhook))
         .with_state(state)
+}
+
+#[cfg(test)]
+mod lightning_error_tests {
+    use super::*;
+
+    fn heard(error: LnurlError) -> String {
+        match lightning_invoice_error("sats@wallet.example", error) {
+            MMError::Api { code: ErrorCode::PaymentFailed, message, .. } => message,
+            other => panic!("not a failed payment: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_reason_the_donor_can_act_on_is_given() {
+        let amount = LnurlError::AmountOutOfRange { amount_msat: 7_500_000, min_msat: 10_000_001, max_msat: 50_000_999 };
+        assert_eq!(heard(amount), "this Lightning Address takes between 10001 and 50000 sats");
+        assert_eq!(
+            heard(LnurlError::CommentTooLong { len: 150, max_allowed: 40 }),
+            "the message is too long for this Lightning Address (at most 40 characters)"
+        );
+        assert_eq!(heard(LnurlError::InvalidAddress("detail-7f3a".into())), "this Lightning Address is not valid");
+    }
+
+    #[test]
+    fn what_the_server_saw_at_the_address_is_not() {
+        for error in [
+            LnurlError::Network("detail-7f3a".into()),
+            LnurlError::Remote("detail-7f3a".into()),
+            LnurlError::InvalidMetadata("detail-7f3a".into()),
+        ] {
+            assert_eq!(heard(error), "this Lightning Address did not answer correctly");
+        }
+    }
 }
 
 #[cfg(test)]

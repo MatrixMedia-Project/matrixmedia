@@ -4169,6 +4169,8 @@ async fn create_paywall_invoice(
         )
         .into());
     };
+    // The price and the comment below are not the viewer's, so the viewer hears no reason.
+    let unusable = |detail: String| crate::monetization::lightning_wallet_failed(addr, detail);
     let amount_msat = (price_sats as u64).saturating_mul(1_000);
     let invoice = state
         .lnurl_client
@@ -4178,7 +4180,7 @@ async fn create_paywall_invoice(
             Some("MatrixMedia share-link access"),
         )
         .await
-        .map_err(|e| MMError::Lightning(format!("LNURL-pay {addr}: {e}")))?;
+        .map_err(|e| unusable(e.to_string()))?;
     let bolt11 = invoice.pr;
     // Invoices come from the host's wallet, never from a mock rail.
     let is_mock = false;
@@ -4187,11 +4189,10 @@ async fn create_paywall_invoice(
     // cheaper invoice would settle for less than the host asked, an
     // amountless one for whatever the payer chose.
     mm_payment::bolt11::assert_invoice_amount_sats(&bolt11, price_sats as u64).map_err(|e| {
-        MMError::Lightning(format!("invoice amount does not match the paywall price: {e}"))
+        unusable(format!("invoice amount does not match the paywall price: {e}"))
     })?;
-    let payment_hash = mm_payment::bolt11::extract_payment_hash(&bolt11).map_err(|e| {
-        MMError::Lightning(format!("invoice we could not parse: {e}"))
-    })?;
+    let payment_hash = mm_payment::bolt11::extract_payment_hash(&bolt11)
+        .map_err(|e| unusable(format!("invoice we could not parse: {e}")))?;
 
     let expires_at = chrono::Utc::now() + chrono::Duration::minutes(PAYWALL_CLAIM_TTL_MINS);
     mm_db::paywall_db::insert_claim(

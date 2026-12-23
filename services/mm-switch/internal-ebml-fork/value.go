@@ -164,10 +164,28 @@ func (d *valueDecoder) readVInt(r io.Reader) (int64, int, error) {
 	return v, n, nil
 }
 
-func (d *valueDecoder) readBinary(r io.Reader, n uint64) (interface{}, error) {
-	bs := make([]byte, n)
+// readFull reads n bytes. Its errors are those of io.ReadFull.
+//
+// MatrixMedia FORK NOTE (2026-12-22): upstream allocates n bytes and then reads them. A damaged
+// file can claim any size, and the process ends when it asks for more memory than there is. So
+// a large value gets its memory while it is read.
+func readFull(r io.Reader, n uint64) ([]byte, error) {
+	if n <= 1<<20 {
+		bs := make([]byte, n)
+		_, err := io.ReadFull(r, bs)
+		return bs, err
+	}
+	var buf bytes.Buffer
+	read, err := io.CopyN(&buf, r, int64(n))
+	if err == io.EOF && read > 0 {
+		err = io.ErrUnexpectedEOF
+	}
+	return buf.Bytes(), err
+}
 
-	switch _, err := io.ReadFull(r, bs); err {
+func (d *valueDecoder) readBinary(r io.Reader, n uint64) (interface{}, error) {
+	bs, err := readFull(r, n)
+	switch err {
 	case nil:
 		return bs, nil
 	case io.EOF:
@@ -204,9 +222,8 @@ func (d *valueDecoder) readInt(r io.Reader, n uint64) (interface{}, error) {
 }
 
 func (d *valueDecoder) readUInt(r io.Reader, n uint64) (interface{}, error) {
-	bs := make([]byte, n)
-
-	switch _, err := io.ReadFull(r, bs); err {
+	bs, err := readFull(r, n)
+	switch err {
 	case nil:
 	case io.EOF:
 		return 0, io.ErrUnexpectedEOF
@@ -230,9 +247,8 @@ func (d *valueDecoder) readDate(r io.Reader, n uint64) (interface{}, error) {
 }
 
 func (d *valueDecoder) readFloat(r io.Reader, n uint64) (interface{}, error) {
-	bs := make([]byte, n)
-
-	switch _, err := io.ReadFull(r, bs); err {
+	bs, err := readFull(r, n)
+	switch err {
 	case nil:
 	case io.EOF:
 		return bs, io.ErrUnexpectedEOF

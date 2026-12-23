@@ -26,6 +26,7 @@ This is a copy of ebml-go inside MatrixMedia. Each change is marked `MatrixMedia
 - `webm/webm.go`: `TrackEntry` writes `TrackType` before `CodecID` and `CodecPrivate`. ExoPlayer refuses the file otherwise.
 - `mkvcore/blockwriter.go`: after a fatal error, `NewSimpleBlockWriter` still takes the blocks of its tracks and drops them, until the tracks are closed. Before, the next `Write` blocked for ever.
 - `mkvcore/blockwriter.go`: an error of closing the output goes to the fatal handler. Before, it was ignored.
+- `value.go`, `unlacer.go`: memory for a large value is taken while it is read. Before, it was taken for the size that the file claims, and a damaged file ended the process.
 
 
 ## References

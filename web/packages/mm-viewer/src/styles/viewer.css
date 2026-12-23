@@ -123,6 +123,13 @@ body {
   max-width: 90%;
 }
 
+.mm-rec-player__error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--mm-space-sm);
+}
+
 .mm-rec-player__cc {
   display: inline-flex;
   align-items: center;

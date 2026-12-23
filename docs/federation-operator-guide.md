@@ -107,7 +107,10 @@ Alert recommendations:
 2. Check that `federation.enabled` is on there
 3. Check that mm-core is not in safe mode (a banner on the Settings page): in safe mode
    it runs from file + env, and dashboard values apply only once safe mode ends
-4. Server names are case-insensitive but list entries are case-sensitive
+4. Compare the entry with the server name. Capital letters make no difference in either list.
+   A `deny_list` entry blocks the whole host, on every port, whatever port is written. An
+   `allow_list` entry must have exactly the port of the server name: `example.org` does not
+   allow `example.org:8448`
 
 ## Security Best Practices
 

@@ -1334,7 +1334,8 @@ export interface paths {
         /**
          * Get donation feed for a stream
          * @description Returns recent successful donations for the specified stream, ordered newest
-         *     first. Used by the widget to render donation overlays.
+         *     first. Used by the widget to render donation overlays. A stream the caller may
+         *     not see answers 404.
          */
         get: operations["getDonationFeed"];
         put?: never;
@@ -2476,6 +2477,10 @@ export interface components {
             id: string;
             /** Format: uuid */
             stream_id: string;
+            /**
+             * @description The donor's Matrix user ID when the caller hosts the stream; for everybody
+             *     else only the part between `@` and `:`.
+             */
             donor_display_name: string;
             /** Format: int64 */
             amount_cents: number;

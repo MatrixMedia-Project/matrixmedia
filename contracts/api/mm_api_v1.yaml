@@ -1172,6 +1172,9 @@ components:
           format: uuid
         donor_display_name:
           type: string
+          description: |
+            The donor's Matrix user ID when the caller hosts the stream; for everybody
+            else only the part between `@` and `:`.
         amount_cents:
           type: integer
           format: int64
@@ -4208,7 +4211,8 @@ paths:
       summary: Get donation feed for a stream
       description: |
         Returns recent successful donations for the specified stream, ordered newest
-        first. Used by the widget to render donation overlays.
+        first. Used by the widget to render donation overlays. A stream the caller may
+        not see answers 404.
       security:
         - mm_jwt: []
       parameters:

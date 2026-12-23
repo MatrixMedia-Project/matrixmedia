@@ -1202,25 +1202,6 @@ impl Database for SqliteDatabase {
             .collect()
     }
 
-    async fn recordings_older_than(
-        &self,
-        older_than_rfc3339: &str,
-    ) -> Result<Vec<Recording>, MMError> {
-        let rows = sqlx::query(
-            "SELECT * FROM mm_recordings
-               WHERE created_at < ?1 AND status != 'deleted'
-               ORDER BY created_at ASC",
-        )
-        .bind(older_than_rfc3339)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
-
-        rows.iter()
-            .map(|r| Recording::from_row(r).map_err(db_err))
-            .collect()
-    }
-
     async fn set_recording_hidden(&self, recording_id: &str, hidden: bool) -> Result<bool, MMError> {
         let res = sqlx::query("UPDATE mm_recordings SET hidden = ?1 WHERE id = ?2")
             .bind(if hidden { 1 } else { 0 })

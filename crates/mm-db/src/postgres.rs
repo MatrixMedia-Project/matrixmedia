@@ -1166,29 +1166,6 @@ impl Database for PgDatabase {
             .collect()
     }
 
-    async fn recordings_older_than(
-        &self,
-        older_than_rfc3339: &str,
-    ) -> Result<Vec<Recording>, MMError> {
-        // Parse the RFC 3339 string into a proper TIMESTAMPTZ for PG comparison.
-        let cutoff: DateTime<Utc> = older_than_rfc3339.parse().unwrap_or(DateTime::UNIX_EPOCH);
-
-        let rows = sqlx::query(
-            "SELECT * FROM mm_recordings
-               WHERE created_at < $1 AND status != 'deleted'
-               ORDER BY created_at ASC
-               LIMIT 1000",
-        )
-        .bind(cutoff)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
-
-        rows.iter()
-            .map(|r| Recording::from_pg_row(r).map_err(db_err))
-            .collect()
-    }
-
     async fn set_recording_hidden(&self, recording_id: &str, hidden: bool) -> Result<bool, MMError> {
         let now = hidden.then(chrono::Utc::now);
         let res = sqlx::query("UPDATE mm_recordings SET hidden = $1, hidden_at = $2 WHERE id = $3")

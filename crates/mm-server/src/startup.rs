@@ -555,8 +555,13 @@ pub async fn run(
             mm_api::mp4_tracker::Pace::default(),
         ));
     }
+    // Files of deleted recordings that the media server still has.
     if let Some(switch) = shared_state.origin_switch() {
-        mm_api::recording_files::spawn(shared_state.signup_pool.clone(), switch);
+        let pool = shared_state.signup_pool.clone();
+        let files_cancel = cancel.clone();
+        supervise("recording_file_deletions", cancel.clone(), move || {
+            mm_api::recording_files::run(pool.clone(), switch.clone(), files_cancel.clone())
+        });
     }
 
     // No caption boot sweep: mm-caption-worker polls `pending` rows itself,

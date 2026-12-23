@@ -500,28 +500,30 @@ pub async fn tombstone(
     kind: &str,
     resource_id: &str,
 ) -> Result<(), MMError> {
-    let deleted = sqlx::query(
-        "DELETE FROM mm_public_catalogue
-         WHERE origin_server = $1 AND kind = $2 AND resource_id = $3",
-    )
-    .bind(origin_server)
-    .bind(kind)
-    .bind(resource_id)
-    .execute(pool)
-    .await
-    .map_err(db_err)?;
-    if deleted.rows_affected() == 0 {
-        return Ok(());
-    }
+    tombstone_all(pool, origin_server, kind, &[resource_id.to_owned()]).await
+}
+
+/// [`tombstone`] for many entries of one kind.
+pub async fn tombstone_all(
+    pool: &PgPool,
+    origin_server: &str,
+    kind: &str,
+    resource_ids: &[String],
+) -> Result<(), MMError> {
     sqlx::query(
-        "INSERT INTO mm_catalogue_tombstones (origin_server, kind, resource_id)
-         VALUES ($1, $2, $3)
+        "WITH gone AS (
+             DELETE FROM mm_public_catalogue
+              WHERE origin_server = $1 AND kind = $2 AND resource_id = ANY($3)
+          RETURNING resource_id
+         )
+         INSERT INTO mm_catalogue_tombstones (origin_server, kind, resource_id)
+         SELECT $1, $2, resource_id FROM gone
          ON CONFLICT (origin_server, kind, resource_id)
          DO UPDATE SET deleted_at = now()",
     )
     .bind(origin_server)
     .bind(kind)
-    .bind(resource_id)
+    .bind(resource_ids)
     .execute(pool)
     .await
     .map_err(db_err)?;

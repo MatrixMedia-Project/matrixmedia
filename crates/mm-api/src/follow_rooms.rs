@@ -19,13 +19,15 @@
 //! recording finalisation. Fan-out runs on spawned tasks. They end with the server: followers
 //! who were not told by then are not told later.
 
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::time::Duration;
 
 use mm_core::error::{ErrorCode, MMError};
 use mm_db::Database;
 use mm_matrix::client::HomeserverClient;
 use mm_matrix::events;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedMutexGuard, Semaphore, SemaphorePermit};
 
 use crate::state::SharedState;
 use crate::stream_lifecycle::MarkerContext;
@@ -110,6 +112,11 @@ fn follow_room_body(follower_user_id: &str, history_visible: bool) -> serde_json
     })
 }
 
+/// How long one invite or message may take: many followers may be waiting behind it. A new room
+/// has the longer limit of the HTTP client, because one that is given up may exist without
+/// anybody knowing its id.
+const ANSWER_WITHIN: Duration = Duration::from_secs(10);
+
 /// Ensure the (follower, creator) follow room exists and the follower is
 /// invited into it. Returns the room id. Blocked followers are refused —
 /// this is also the follow-time block enforcement point.
@@ -128,7 +135,8 @@ pub async fn ensure_follow_room(
     {
         // Re-invite (e.g. after a kick): an invite to an already-joined
         // user errors on the homeserver, which is fine to ignore here.
-        let _ = hs.invite_user(&room.room_id, follower_user_id).await;
+        let invite = hs.invite_user(&room.room_id, follower_user_id);
+        let _ = tokio::time::timeout(ANSWER_WITHIN, invite).await;
         return Ok(room.room_id);
     }
     let history_visible = db
@@ -241,14 +249,20 @@ async fn fan_out(
                 continue;
             }
         };
-        let posted = match update {
-            FollowUpdate::GoLive(content) => {
-                crate::matrix_writes::emit_feed_broadcast_started(ctx, &room_id, content).await
-            }
-            FollowUpdate::NewVideo(content) => {
-                crate::matrix_writes::emit_feed_recording_available(ctx, &room_id, content).await
+        let post = async {
+            match update {
+                FollowUpdate::GoLive(content) => {
+                    crate::matrix_writes::emit_feed_broadcast_started(ctx, &room_id, content).await
+                }
+                FollowUpdate::NewVideo(content) => {
+                    crate::matrix_writes::emit_feed_recording_available(ctx, &room_id, content)
+                        .await
+                }
             }
         };
+        let posted = tokio::time::timeout(ANSWER_WITHIN, post)
+            .await
+            .unwrap_or_else(|_| Err(MMError::Homeserver("no answer in time".into())));
         if let Err(e) = posted {
             tracing::warn!(follower = %follower, creator = %creator_user_id, room_id = %room_id, error = %e, "follow fan-out: post failed");
         }
@@ -300,16 +314,40 @@ pub fn spawn_notify_go_live(
     });
 }
 
-/// How many creators' new recordings are announced to followers at the same time.
-const NEW_VIDEO_LANES: usize = 4;
-static NEW_VIDEOS: [Semaphore; NEW_VIDEO_LANES] = [const { Semaphore::const_new(1) }; NEW_VIDEO_LANES];
-
-/// The lane of a creator is always the same one, so their announcements come one after another.
-fn lane(creator_user_id: &str) -> &'static Semaphore {
-    let mut hasher = DefaultHasher::new();
-    creator_user_id.hash(&mut hasher);
-    &NEW_VIDEOS[(hasher.finish() % NEW_VIDEO_LANES as u64) as usize]
+/// Who may tell their followers now. The announcements of one creator come one after the other,
+/// and only so many creators are served at the same time.
+struct Turns {
+    places: Semaphore,
+    /// A lock for every creator who has announcements under way or waiting.
+    creators: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
 }
+
+impl Turns {
+    fn new(places: usize) -> Self {
+        Self { places: Semaphore::new(places), creators: Mutex::default() }
+    }
+
+    /// Wait for the creator's own earlier announcements, and only then for a place, so that a
+    /// creator with several of them takes no more than one.
+    async fn wait(&self, creator_user_id: &str) -> (OwnedMutexGuard<()>, SemaphorePermit<'_>) {
+        let own = self.lock_of(creator_user_id).lock_owned().await;
+        (own, self.places.acquire().await.expect("the places are never closed"))
+    }
+
+    fn lock_of(&self, creator_user_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut creators = self.creators.lock().expect("nothing panics with this lock");
+        creators.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = creators.get(creator_user_id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::default();
+        creators.insert(creator_user_id.to_string(), Arc::downgrade(&lock));
+        lock
+    }
+}
+
+/// New recordings are announced for at most four creators at the same time.
+static NEW_VIDEOS: LazyLock<Turns> = LazyLock::new(|| Turns::new(4));
 
 /// Tell the followers of `creator_user_id` about recordings that are ready, without making the
 /// end of the stream wait for it.
@@ -324,7 +362,7 @@ pub(crate) fn spawn_notify_new_videos(
     let state = state.clone();
     let creator = creator_user_id.to_string();
     tokio::spawn(async move {
-        let _turn = lane(&creator).acquire().await;
+        let _turn = NEW_VIDEOS.wait(&creator).await;
         let cfg = state.config();
         let ctx = MarkerContext::from_state(&state, &cfg);
         for content in &videos {
@@ -345,8 +383,38 @@ pub(crate) fn spawn_notify_new_videos(
 
 #[cfg(test)]
 mod tests {
-    use super::{follow_room_body, tier_allows};
+    use super::{Turns, follow_room_body, tier_allows};
     use serde_json::json;
+    use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn creators_take_turns() {
+        let turns = Turns::new(2);
+        let soon =
+            async |who: &str| tokio::time::timeout(Duration::from_secs(1), turns.wait(who)).await;
+        let first = soon("@a:x").await.expect("a free place");
+        let mut second = std::pin::pin!(turns.wait("@a:x"));
+        tokio::select! {
+            _ = &mut second => panic!("two announcements of one creator at the same time"),
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+        // The one that waits takes no place, so there is one for somebody else, and one only.
+        let other = soon("@b:x").await.expect("the second place");
+        assert!(soon("@c:x").await.is_err(), "both places are taken");
+        drop(first);
+        let second = second.await;
+        assert!(soon("@c:x").await.is_err(), "both places are taken again");
+        drop(other);
+        assert!(soon("@c:x").await.is_ok());
+
+        // Nobody is remembered who has nothing to announce.
+        for n in 0..50 {
+            drop(soon(&format!("@{n}:x")).await);
+        }
+        let known = turns.creators.lock().unwrap().len();
+        assert!(known <= 2, "{known} creators are remembered");
+        drop(second);
+    }
 
     #[test]
     fn everyone_reaches_everyone() {

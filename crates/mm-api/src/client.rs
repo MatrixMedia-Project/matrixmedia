@@ -5561,12 +5561,33 @@ async fn stop_recording(
         return Err(MMError::api(ErrorCode::Forbidden, "only the host can stop recording").into());
     }
 
+    // To its end also when the host's connection breaks: half-way there the recorder is paused
+    // and the row does not say so.
+    let stop = async move {
+        let _turn = crate::recording_start::turn(&stream.id).await;
+        stop_active_recording(&state, &stream).await
+    };
+    let egress_id = tokio::spawn(stop).await.map_err(|e| MMError::Internal(e.to_string()))??;
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "egress_id": egress_id,
+        "status": "ready",
+    })))
+}
+
+/// Pause the recording of `stream` that is running, or stop it when LiveKit makes it. Returns
+/// its egress id.
+async fn stop_active_recording(
+    state: &SharedState,
+    stream: &mm_db::models::Stream,
+) -> Result<Option<String>, MMError> {
     // Twice at most: a recording can go on in its next part between the look at the rows and
     // the change, and then that part is the one to pause.
     let mut active = None;
     for _ in 0..2 {
         // Find the active recording for this stream
-        active = active_recording(&state, &stream.id).await?;
+        active = active_recording(state, &stream.id).await?;
         let Some((recording_id, Some(eid))) = &active else {
             break;
         };
@@ -5611,12 +5632,7 @@ async fn stop_recording(
         }
         break;
     }
-
-    Ok(Json(serde_json::json!({
-        "ok": true,
-        "egress_id": active.and_then(|(_, egress_id)| egress_id),
-        "status": "ready",
-    })))
+    Ok(active.and_then(|(_, egress_id)| egress_id))
 }
 
 /// The recording of this stream that is running, newest first: its id and egress id.

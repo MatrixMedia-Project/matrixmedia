@@ -19,6 +19,11 @@ use mm_core::switch_client::switch_source_id;
 use mm_db::models::Stream;
 use recording_switch::{Recorder, Shared};
 use serde_json::Value;
+use sqlx::ConnectOptions;
+
+/// For a test that changes a table and one that keeps a lock: together they would hold up every
+/// other test.
+static ALONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct Rig {
     s: ApiServer,
@@ -99,6 +104,11 @@ impl Rig {
     async fn sql(&self, sql: &str) {
         let sql = sql.replace("{stream}", &self.stream.id);
         sqlx::raw_sql(&sql).execute(&self.s.pool).await.expect("sql");
+    }
+
+    /// One that is not of the small pool that the server and the tests share.
+    async fn connection(&self) -> sqlx::PgConnection {
+        self.s.pool.connect_options().connect().await.expect("connection")
     }
 
     async fn row(&self, part: &str, status: &str) {
@@ -271,6 +281,131 @@ async fn two_presses_at_once_make_one_recording() {
     }
 }
 
+/// Both change mm-switch first and the row afterwards. Whichever comes second counts.
+#[tokio::test]
+async fn a_press_and_a_pause_take_turns() {
+    const WAIT: &str = "SELECT pg_sleep(0.2)";
+    for today in BOTH {
+        // The pause comes while the press is on its way: a new recording, one that is running
+        // already, and one that goes on in its next part.
+        for before in ["nothing", "recording", "restart"] {
+            let rig = rig_or_skip!(today);
+            if before != "nothing" {
+                rig.press().await;
+            }
+            if before == "restart" {
+                rig.switch.lock().unwrap().restart();
+            }
+            rig.switch.lock().unwrap().on_start = Some((rig.s.pool.clone(), WAIT.into()));
+            let (pressed, (paused, body)) = tokio::join!(rig.press(), async {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                rig.call("DELETE", "record").await
+            });
+            let part = rig.part_of(pressed);
+            assert_eq!(paused, StatusCode::OK, "{body}");
+            let rows = rig.rows().await;
+            assert_eq!(rows.last(), Some(&format!("{part} paused")), "{before}, today = {today}");
+            assert_eq!(rig.recorder(), Some((part, "paused")), "{before}, today = {today}");
+        }
+
+        // The press comes while the pause is on its way.
+        let rig = rig_or_skip!(today);
+        rig.press().await;
+        rig.switch.lock().unwrap().on_pause = Some((rig.s.pool.clone(), WAIT.into()));
+        let ((paused, body), pressed) = tokio::join!(rig.call("DELETE", "record"), async {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            rig.press().await
+        });
+        assert_eq!(paused, StatusCode::OK, "{body}");
+        assert_eq!(rig.part_of(pressed), "rec1");
+        assert_eq!(rig.rows().await, ["rec1 recording"], "today = {today}");
+        assert_eq!(rig.recorder(), Some(("rec1".into(), "recording")));
+    }
+}
+
+/// The pause goes on without the host's connection, up to the row.
+#[tokio::test]
+async fn a_host_who_hangs_up_during_the_pause_has_paused_all_the_same() {
+    let rig = rig_or_skip!(false);
+    rig.press().await;
+    rig.switch.lock().unwrap().on_pause = Some((rig.s.pool.clone(), "SELECT pg_sleep(0.4)".into()));
+    let pause = rig.call("DELETE", "record");
+    assert!(tokio::time::timeout(Duration::from_millis(150), pause).await.is_err());
+    assert_eq!(rig.recorder(), Some(("rec1".into(), "paused")));
+    for _ in 0..50 {
+        if rig.rows().await == ["rec1 paused"] {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("{:?}", rig.rows().await);
+}
+
+/// The row of the first press takes its time. The second press waits for it.
+#[tokio::test]
+async fn a_press_waits_for_a_slow_press_before_it() {
+    let _alone = ALONE.lock().await;
+    for today in BOTH {
+        let rig = rig_or_skip!(today);
+        rig.press().await;
+        rig.switch.lock().unwrap().restart();
+        let mut busy = rig.connection().await;
+        let lock = format!("BEGIN; SELECT 1 FROM mm_streams WHERE id = '{}' FOR UPDATE", rig.stream.id);
+        sqlx::raw_sql(&lock).execute(&mut busy).await.unwrap();
+        let later = Duration::from_millis(100);
+        let (a, b, ()) = tokio::join!(
+            rig.press(),
+            async {
+                tokio::time::sleep(later).await;
+                rig.press().await
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(1800)).await;
+                sqlx::raw_sql("ROLLBACK").execute(&mut busy).await.unwrap();
+            }
+        );
+        assert_eq!((rig.part_of(a), rig.part_of(b)), ("rec2".into(), "rec2".into()));
+        assert_eq!(rig.rows().await, ["rec1 ready", "rec2 recording"], "today = {today}");
+    }
+}
+
+/// The end of the stream and a takedown do not wait for a press that takes long.
+#[tokio::test]
+async fn a_slow_press_does_not_hold_up_the_end_or_a_takedown() {
+    for end in [true, false] {
+        let rig = rig_or_skip!(false);
+        rig.press().await;
+        rig.switch.lock().unwrap().restart();
+        rig.switch.lock().unwrap().slow_start = Duration::from_secs(2);
+        let ((pressed, _), took) = tokio::join!(rig.press(), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let started = std::time::Instant::now();
+            let (status, body) = if end {
+                rig.call("POST", "end").await
+            } else {
+                let takedown = serde_json::json!({
+                    "action_type": "delete_recording", "target_type": "recording",
+                    "target_id": rig.id("rec1"), "reason": "test",
+                });
+                rig.s.admin_post("/moderation/actions", takedown).await
+            };
+            assert_eq!(status, StatusCode::OK, "{body}");
+            started.elapsed()
+        });
+        assert!(took < Duration::from_millis(1500), "{took:?}");
+        let running = rig.recorder().filter(|(_, state)| *state == "recording");
+        if end {
+            assert_eq!(pressed, StatusCode::BAD_REQUEST);
+            assert_eq!(rig.rows().await, ["rec1 ready"]);
+            assert_eq!(running, None);
+        } else {
+            assert_eq!(pressed, StatusCode::OK);
+            assert_eq!(rig.rows().await, ["rec1 deleted", "rec2 recording"]);
+            assert_eq!(running, Some(("rec2".into(), "recording")));
+        }
+    }
+}
+
 /// The stream ends between the start on mm-switch and the row.
 #[tokio::test]
 async fn nothing_is_recorded_for_a_stream_that_has_ended() {
@@ -313,6 +448,7 @@ async fn a_press_and_the_end_of_the_stream_at_once_leave_nothing_running() {
 /// active. The end looks again once the stream is over.
 #[tokio::test]
 async fn a_part_that_starts_during_the_end_of_the_stream_is_closed_with_it() {
+    let _alone = ALONE.lock().await;
     for today in BOTH {
         let rig = rig_or_skip!(today);
         rig.press().await;
@@ -362,6 +498,7 @@ async fn a_recording_that_is_closed_meanwhile_is_not_opened_again() {
 
 #[tokio::test]
 async fn a_recording_whose_row_cannot_be_written_is_stopped() {
+    let _alone = ALONE.lock().await;
     for today in BOTH {
         let rig = rig_or_skip!(today);
         let name = format!("refuse_{}", rig.stream.id.replace('-', "_"));

@@ -12,8 +12,11 @@
 //!   stream is active;
 //! - a row that is closed is never opened again;
 //! - a recorder that gets no row is closed.
+//!
+//! A press, a pause and an automatic restart also take turns ([`turn`]).
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use mm_core::error::{ErrorCode, MMError};
@@ -26,6 +29,10 @@ use sqlx::PgPool;
 use crate::stream_lifecycle::{
     END_SWITCH_CALL_TIMEOUT, fail_open_recording, switch_call_value, track_switch_mp4s,
 };
+
+/// The locks behind [`turn`], by stream, while somebody holds or awaits them.
+static TURNS: LazyLock<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(Mutex::default);
 
 /// How often a start goes on under another id before it gives up.
 const MAX_MOVES: u32 = 5;
@@ -54,6 +61,32 @@ impl From<sqlx::Error> for StartFailure {
 
 fn internal(e: impl std::fmt::Display) -> StartFailure {
     MMError::Internal(format!("mm-switch record failed: {e}")).into()
+}
+
+/// The recording of this stream is somebody's to change for as long as they keep this.
+pub(crate) type Turn = tokio::sync::OwnedMutexGuard<()>;
+
+/// Wait for the turn to press, pause or restart. Each of them changes mm-switch first and the
+/// row afterwards, so two at once could leave the one saying `paused` and the other `recording`.
+/// The end of the stream and a takedown do not wait here: they must not depend on a slow press.
+pub(crate) async fn turn(stream_id: &str) -> Turn {
+    lock_of(stream_id).lock_owned().await
+}
+
+/// `None`: somebody has the turn.
+pub(crate) fn try_turn(stream_id: &str) -> Option<Turn> {
+    lock_of(stream_id).try_lock_owned().ok()
+}
+
+fn lock_of(stream_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
+    turns.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = turns.get(stream_id).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::default();
+    turns.insert(stream_id.to_owned(), Arc::downgrade(&lock));
+    lock
 }
 
 pub(crate) struct RecordingStart {
@@ -92,11 +125,16 @@ impl RecordingStart {
     /// Runs to its end even when the caller stops waiting (a host whose connection broke):
     /// half-way there is a recorder without a row.
     pub(crate) async fn press(self) -> Result<String, StartFailure> {
-        tokio::spawn(async move { self.start(None).await }).await.unwrap_or_else(|e| Err(internal(e)))
+        let press = async move {
+            let _turn = turn(&self.stream.id).await;
+            self.start(None).await
+        };
+        tokio::spawn(press).await.unwrap_or_else(|e| Err(internal(e)))
     }
 
     /// Go on after a part that lost its recorder, unless anything has changed since that was
-    /// seen. Nobody pressed a button for this, so whatever a person did meanwhile wins.
+    /// seen. Nobody pressed a button for this, so whatever a person did meanwhile wins. The
+    /// caller has the [`turn`].
     pub(crate) async fn go_on(self, part: LostPart) -> Result<String, StartFailure> {
         tokio::spawn(async move { self.start(Some(part)).await }).await.unwrap_or_else(|e| Err(internal(e)))
     }

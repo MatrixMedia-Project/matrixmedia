@@ -21,7 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or `*.test` work in demo mode only.
 - **Servers without payments** (`MM_MONETIZATION_ENABLED=false`, the default) now keep and show their
   recordings: in the app, in the room, for followers, and in search for listed rooms. Captions run for creators
-  who chose them. Recordings made before the upgrade have no entry; their files stay on the volume.
+  who chose them. Recordings made before the upgrade have no entry; their files stay on the volume. End
+  running streams before the upgrade of such a server.
 - **`MM_SYNAPSE_ADMIN_TOKEN`** is needed for everybody but the host to change a room's streaming settings or
   edit a stream. Without it such changes are refused.
 - **Federation deny list:** an entry blocks the whole host, whatever port or spelling is used.
@@ -41,7 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The MP4 encoder uses 2 threads, so that live streams keep the processor. A conversion takes two to
     three times as long, and may take three times the length of the recording (at least an hour).
   - Captions are run again only for a finished recording that is stored on this server and not encrypted.
-  - Followers hear about a new recording in the background, and only those who may watch it.
+  - Followers hear about a new recording in the background, and only those who may watch it. Without
+    subscriptions that is everybody.
 - **Editing a live stream** (`PATCH /streams/{id}`): a moderator has to be a member of the room, too.
 - **Rooms:** claiming a room, changing who may stream there and switching MatrixMedia on or off need a
   member of the room who may change its settings (power level 50 or more, and at least the room's
@@ -55,8 +57,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Recordings and captions work on servers without payments; before, a recording there had no entry and the stop
   button did not reach the media server.
-- Recordings: a pause that the media server did not confirm is an error and no longer looks done; a force-stop
-  hides every part of the recording.
+- Recordings: a pause that the media server did not confirm answers 503 `MM_SFU_UNAVAILABLE` and no longer looks
+  done; a force-stop hides every part of the recording; a new recording has the tier its stream has at that moment.
+- A moderation action is carried out and recorded also when the moderator's connection breaks.
 - Recordings: a restart of mm-switch no longer costs a recording its MP4, picture, size and duration; the
   record button follows what is really recorded; a full disk or a damaged ad file ends only that recording
   or ad and not every live stream; a failed recording can be deleted; files of deleted recordings are

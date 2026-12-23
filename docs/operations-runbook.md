@@ -176,7 +176,9 @@ stream. mm-core keeps the rows and asks mm-switch for the rest.
 
 - **A restart of mm-switch during a recording** ends that part. Within about a minute the recording goes on in
   a new part (`..._rec2`, `..._rec3`). After five parts in an hour, or five starts that fail, mm-core gives up,
-  logs the error `a recording has stopped while its stream goes on`, and the host has to press record again.
+  logs the error `a recording has stopped while its stream goes on` with the reason, and the host has to press
+  record again. `a recording and its recorder disagree; pausing both` means that an answer to a press or a pause
+  was lost.
 - **A full disk** ends the recordings that are written to it, and nothing else. Watch
   `mm_switch_recorder_write_errors_total`.
 - **MP4 files** are made one after another with 2 encoder threads, about 2.7 cores in all.

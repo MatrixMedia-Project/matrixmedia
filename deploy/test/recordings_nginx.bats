@@ -3,7 +3,9 @@ load helper
 # after mm-core has said yes to its link. Text checks cannot show that, because the result
 # depends on how nginx orders its phases and which location it picks.
 #
-# The stand-in knows one link: file abc_rec1.webm, exp=99, sig=good.
+# The stand-in knows one end and one signature: exp=99, sig=good. For abc_rec1.webm it also takes
+# sig=good-<anything>: nginx keeps a yes for a while, so a test that looks at what mm-core was
+# asked needs a link of its own.
 
 IMAGE=nginx:alpine
 GOOD='exp=99&sig=good'
@@ -27,16 +29,23 @@ setup_file() {
   # The all-in-one image is Debian: its nginx user has another name there.
   sed 's/^user www-data;/user nginx;/' "$DEPLOY_ROOT/../infra/docker/allinone/nginx.conf" > "$T/aio.conf"
   cat > "$T/core.conf" <<'CONF'
-log_format seen 'SEEN $request_method $uri [$http_cookie$http_authorization$http_range]';
+log_format seen 'SEEN $request_method $request_uri [$http_cookie$http_authorization$http_range]'
+                ' $connection_requests $http_x_mm_recording_sig';
 map "$http_x_mm_recording_file|$http_x_mm_recording_exp|$http_x_mm_recording_sig" $answer {
   default 403;
-  "abc_rec1.webm|99|good" 204;
+  "~^abc_rec1\.webm\|99\|good(-[a-z0-9-]+)?$" 204;
   "missing.webm|99|good" 204;
   "abc_rec1.en-US.vtt|99|good" 204;
 }
 server {
   listen 6167;
   access_log /dev/stdout seen;
+  # mm-core sends this Vary and a refusal without a body. The Cache-Control is not mm-core's:
+  # no header of an answer may decide how long nginx keeps it.
+  add_header Vary "origin, access-control-request-method, access-control-request-headers" always;
+  add_header Cache-Control "public, max-age=600" always;
+  error_page 403 =403 /refused;
+  location = /refused { internal; return 200 ""; }
   location = /_mm/internal/v1/recordings/authorize {
     if ($answer = 204) { return 204; }
     return 403;
@@ -62,18 +71,31 @@ CONF
     -v "$T/aio.conf:/etc/nginx/nginx.conf:ro" -v "$T/rec:/data/recordings:ro" "$IMAGE" >/dev/null
   AIO="http://$(docker port "$ID-core" 8008/tcp | head -1)/_mm/recordings"
   curl -s -o /dev/null --retry 20 --retry-delay 1 --retry-all-errors "$AIO/abc_rec1.jpg"
+  until_sent "$WEB" ready
 }
 
 teardown_file() {
   [ -n "${ID:-}" ] || return 0
-  docker rm -f "$ID-web" "$ID-aio" "$ID-core" >/dev/null 2>&1 || true
-  docker network rm "$NET" >/dev/null 2>&1 || true
+  docker rm -f "$ID-web" "$ID-aio" "$ID-core" "$ID-web2" "$ID-core2" "$ID-other" >/dev/null 2>&1 || true
+  docker network rm "$NET" "$NET-2" >/dev/null 2>&1 || true
   rm -rf "$T"
 }
 
 setup() { [ -n "${ID:-}" ] || skip "docker is not running"; }
 
 code() { curl -s -o /dev/null -w '%{http_code}' --path-as-is "$@"; }
+
+# asked SIG -- how many times mm-core was asked about links with this signature
+asked() { docker logs "$ID-core" 2>&1 | grep -c "^SEEN .* $1\$" || true; }
+
+# until_sent BASE NAME -- wait until nginx has found mm-core, with a new link for each try
+until_sent() {
+  for i in $(seq 1 30); do
+    [ "$(code "$1/abc_rec1.webm?exp=99&sig=good-$2-$i")" != 200 ] || return 0
+    sleep 1
+  done
+  echo "$1: no recording after 30 tries"; return 1
+}
 
 # expect CODE PATH [curl args] -- the same answer from both nginx files
 expect() {
@@ -165,17 +187,99 @@ expect() {
   done
 }
 
+@test "a recording is read in many parts, but mm-core is asked about its link once" {
+  n=0
+  for base in "$WEB" "$AIO"; do
+    n=$((n + 1)); link="exp=99&sig=good-parts$n"
+    for i in 0 1 2 3 4 5 6 7 8 9; do
+      # Players on different sites share the answer too.
+      [ "$(curl -s -r "$i-$i" -H "Origin: https://site$i.example" "$base/abc_rec1.webm?$link")" = "$i" ]
+    done
+    # The yes is for this file and this end only.
+    [ "$(code "$base/other.webm?$link")" = 403 ]
+    [ "$(code "$base/abc_rec1.webm?exp=98&sig=good-parts$n")" = 403 ]
+    sleep 1
+    got="$(asked "good-parts$n")"
+    [ "$got" -eq 3 ] || { echo "$base: asked $got times, expected 1 and the two refusals"; return 1; }
+  done
+}
+
+@test "a refusal is never kept" {
+  n=0
+  for base in "$WEB" "$AIO"; do
+    n=$((n + 1))
+    for i in 1 2 3; do
+      [ "$(code -r 0-1 "$base/abc_rec1.webm?exp=99&sig=wrong$n")" = 403 ]
+    done
+    sleep 1
+    [ "$(asked "wrong$n")" -eq 3 ]
+  done
+}
+
+@test "nginx keeps its connection to mm-core, whatever the answer is" {
+  n=0
+  for base in "$WEB" "$AIO"; do
+    for sig in good-conn wrong-conn; do
+      n=$((n + 1)); urls=()
+      for i in 1 2 3 4 5; do urls+=("$base/abc_rec1.webm?exp=99&sig=$sig$n-$i"); done
+      # One curl is one connection, so all five are checked by the same nginx worker.
+      curl -s "${urls[@]}" >/dev/null
+      sleep 1
+      # the fifth check was at least the fifth request on its connection
+      nth="$(docker logs "$ID-core" 2>&1 | sed -n "s/^SEEN .* \([0-9]*\) $sig$n-5\$/\1/p")"
+      [ "$nth" -ge 5 ] || { echo "$base $sig: request $nth on its connection"; return 1; }
+    done
+  done
+}
+
+@test "a viewer does not wait long for an mm-core that hangs" {
+  expect 200 "abc_rec1.webm?exp=99&sig=good-before"
+  docker pause "$ID-core" >/dev/null
+  # Unpause before anything can fail.
+  web="$(code -m 10 "$WEB/abc_rec1.webm?exp=99&sig=good-hangs")" || true
+  aio="$(code -m 10 "$AIO/abc_rec1.webm?exp=99&sig=good-hangs")" || true
+  kept="$(code -m 10 "$WEB/abc_rec1.webm?exp=99&sig=good-before")" || true
+  docker unpause "$ID-core" >/dev/null
+  [ "$web $aio" = "500 500" ] || { echo "mm-web $web, all-in-one $aio"; return 1; }
+  # Who is watching already goes on watching.
+  [ "$kept" = 200 ]
+  # An error is not kept either.
+  expect 200 "abc_rec1.webm?exp=99&sig=good-hangs"
+}
+
+@test "mm-web finds an mm-core that was created again with another address" {
+  _core2() {
+    docker run -d --name "$ID-core2" --network "$NET-2" --network-alias mm-core \
+      -v "$T/core.conf:/etc/nginx/conf.d/default.conf:ro" "$IMAGE" >/dev/null
+    docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$ID-core2"
+  }
+  docker network create "$NET-2" >/dev/null
+  old="$(_core2)"
+  docker run -d --name "$ID-web2" --network "$NET-2" -p 127.0.0.1::80 \
+    -v "$T/web.conf:/etc/nginx/conf.d/default.conf:ro" -v "$T/rec:/recordings:ro" "$IMAGE" >/dev/null
+  base="http://$(docker port "$ID-web2" 80/tcp | head -1)/_mm/recordings"
+  until_sent "$base" first
+
+  docker rm -f "$ID-core2" >/dev/null
+  # takes the free address
+  docker run -d --name "$ID-other" --network "$NET-2" "$IMAGE" >/dev/null
+  new="$(_core2)"
+  [ -n "$new" ]
+  [ "$old" != "$new" ]
+  until_sent "$base" second
+}
+
 @test "mm-web starts and shows pictures while mm-core is down, but no video" {
   [ "$DOWN_PICTURE" = 200 ]
   [ "$DOWN_VIDEO" = 500 ]
 }
 
 @test "mm-core gets nothing of the viewer's request but the link" {
-  expect 200 "abc_rec1.webm?$GOOD" -H "Cookie: a=b" -H "Authorization: Bearer t"
+  expect 206 "abc_rec1.webm?exp=99&sig=good-only" -r 0-1 -H "Cookie: a=b" -H "Authorization: Bearer t"
   sleep 1
-  # nginx logs an absent header as "-"
+  # both nginx files asked; nginx logs an absent header as "-"
   run docker logs "$ID-core"
-  grep -qF 'SEEN GET /_mm/internal/v1/recordings/authorize [---]' <<<"$output"
+  [ "$(grep -c '^SEEN GET /_mm/internal/v1/recordings/authorize \[---\] [0-9]* good-only$' <<<"$output")" -eq 2 ]
   run grep -E 'SEEN .*(HEAD|a=b|Bearer|bytes)' <<<"$output"
   [ "$status" -eq 1 ]
 }

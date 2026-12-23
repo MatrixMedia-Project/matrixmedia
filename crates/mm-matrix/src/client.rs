@@ -101,6 +101,22 @@ fn read_level(value: &serde_json::Value) -> Option<i64> {
         .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
 }
 
+/// Whether power levels `content` hold a level that cannot be read among those that decide
+/// what `user_id` may do with the room's settings: the user's own, else `users_default`,
+/// and `state_default`. [`PowerLevelsContent`] has a default in its place, so a caller that
+/// must not guess asks here first. `null` is no level.
+pub fn has_unreadable_level(content: &serde_json::Value, user_id: &str) -> bool {
+    let users = &content["users"];
+    let own = match &users[user_id] {
+        serde_json::Value::Null => &content["users_default"],
+        listed => listed,
+    };
+    !(users.is_null() || users.is_object())
+        || [own, &content["state_default"]]
+            .into_iter()
+            .any(|level| !level.is_null() && read_level(level).is_none())
+}
+
 /// One numeric level; anything [`read_level`] does not know gives `default`.
 fn lenient_level<'de, D: serde::Deserializer<'de>>(d: D, default: i64) -> Result<i64, D::Error> {
     let value = Option::<serde_json::Value>::deserialize(d)?;

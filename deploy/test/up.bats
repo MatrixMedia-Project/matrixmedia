@@ -42,6 +42,41 @@ teardown() {
   grep -q ' up -d' "$MM_ROOT/docker.log"
 }
 
+# ── a changed file in a container that compose does not touch ────────────────
+# A re-run of the installer, and so `mmctl upgrade --to`, writes a new nginx.conf or pg_hba.conf
+# and calls stack_up. `up -d` makes no new container for that.
+
+@test "stack_up restarts what uses a changed config file, the database before the other services start" {
+  source "$DEPLOY_ROOT/lib/render.sh"
+  mkdir -p "$MM_ROOT/config"; echo 'MM_DOMAIN=x' > "$MM_ROOT/.env"
+  local f
+  for f in nginx.conf mm-postgres-pg_hba.conf livekit.yaml; do echo old > "$MM_ROOT/config/$f"; _note_sum .rendered "config/$f" x; done
+  note_config_in_use
+  echo new > "$MM_ROOT/new"
+  put_rendered config/nginx.conf "$MM_ROOT/new"; put_rendered config/mm-postgres-pg_hba.conf "$MM_ROOT/new"
+  docker() {
+    echo "$*" >> "$MM_ROOT/docker.log"
+    case "$1" in
+      ps) printf 'matrixmedia-%s-1\n' mm-web mm-postgres livekit ;;
+      inspect) case "$*" in
+        *mm-web*) echo "2020-01-01T00:00:00Z $MM_ROOT/config/nginx.conf /x" ;;
+        *mm-postgres*) echo "2020-01-01T00:00:00Z /x $MM_ROOT/config/mm-postgres-pg_hba.conf" ;;
+        *livekit*) echo "2020-01-01T00:00:00Z $MM_ROOT/config/livekit.yaml" ;; esac ;;
+    esac
+  }
+  wait_healthy() { return 0; }
+  mm_step() { :; }
+  stack_up matrixmedia
+  # mm-postgres is in the second one too: this docker keeps its old start time.
+  [ "$(grep '^restart' "$MM_ROOT/docker.log" | head -1)" = "restart matrixmedia-mm-postgres-1" ]
+  grep -q '^restart matrixmedia-mm-web-1' "$MM_ROOT/docker.log"
+  ! grep -q '^restart.*livekit' "$MM_ROOT/docker.log" || false
+  [ "$(grep -n '^restart' "$MM_ROOT/docker.log" | head -1 | cut -d: -f1)" -lt "$(grep -n ' up -d' "$MM_ROOT/docker.log" | head -1 | cut -d: -f1)" ]
+  : > "$MM_ROOT/docker.log"
+  stack_up matrixmedia
+  ! grep -q '^restart' "$MM_ROOT/docker.log" || false
+}
+
 @test "mmctl upgrade sets the owner too, before it starts the new images" {
   body="$(sed -n '/^mm_upgrade() {/,/^}/p' "$DEPLOY_ROOT/lib/lifecycle.sh")"
   pull="$(grep -n '" pull ' <<<"$body" | cut -d: -f1)"

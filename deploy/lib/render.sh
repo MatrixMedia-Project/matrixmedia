@@ -116,7 +116,11 @@ rendered_state() {
 # Into the existing file, never a rename over it: a container has the file itself mounted, so a
 # running one would keep the old file, and the owner and mode stay as they are.
 put_rendered() {
-  local live="$MM_ROOT/$1"
+  local live="$MM_ROOT/$1" sum
+  # Until its containers are restarted, they run with what it holds now.
+  case "$1" in config/*)
+    if [ -z "$(_sum_of .in-use "$1")" ]; then sum="$(_sha256 "$live" || true)"; _note_sum .in-use "$1" "${sum:-none}" || true; fi ;;
+  esac
   # This one holds two passwords (lib/secrets.sh): never readable by others, not even briefly.
   case "$1" in */mm-postgres-init.sql) [ -e "$live" ] || ( umask 077; : > "$live" ) ;; esac
   if ! { cat "$2" > "$live" && cmp -s "$2" "$live"; }; then warn "could not write $live"; return 1; fi

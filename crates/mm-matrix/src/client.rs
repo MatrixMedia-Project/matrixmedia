@@ -1,11 +1,12 @@
 use mm_core::http::SendTimed;
+use mm_core::ssrf::{error_chain, read_capped};
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::debug;
 
-use crate::federation::{FederationResolver, MAX_BODY_BYTES, error_chain, read_capped};
+use crate::federation::{FederationResolver, MAX_BODY_BYTES};
 
 /// A Matrix homeserver HTTP client.
 ///
@@ -258,9 +259,10 @@ pub fn privileged_creators(create: &serde_json::Value) -> Vec<String> {
 ///
 /// The policy lives in [`mm_core::ssrf::ip_is_forbidden`], shared with
 /// mm-fleet: loopback, private (RFC 1918), link-local (169.254.x -- includes
-/// the AWS metadata endpoint), broadcast, unspecified, CGN (100.64-127.x),
-/// IPv6 loopback/unspecified/unique-local/link-local, and IPv6 forms that
-/// carry one of those IPv4 addresses (mapped, compatible, NAT64, 6to4).
+/// the AWS metadata endpoint), 0.x, multicast, reserved (240.x and up), CGN
+/// (100.64-127.x), IPv6 loopback/unspecified/unique-local/link-local/multicast,
+/// and IPv6 forms that carry one of those IPv4 addresses (mapped, compatible,
+/// NAT64, 6to4).
 pub fn is_private_or_reserved_ip(ip: IpAddr) -> bool {
     mm_core::ssrf::ip_is_forbidden(ip)
 }

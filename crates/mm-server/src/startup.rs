@@ -454,7 +454,13 @@ pub async fn run(
         pg_pool,
         stripe_client,
         payment_registry,
-        lnurl_client: mm_payment::lnurl::LnurlPayClient::new(),
+        // The demo wallet (mm-fakestripe) is a local one, over plain HTTP. Demo mode is
+        // refused together with a live Stripe key.
+        lnurl_client: if config.monetization.demo_mode {
+            mm_payment::lnurl::LnurlPayClient::new_allowing_local()
+        } else {
+            mm_payment::lnurl::LnurlPayClient::new()
+        },
         entitlement_service,
         redis: redis_cache,
         ad_engine,

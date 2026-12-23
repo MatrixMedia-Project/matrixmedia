@@ -162,6 +162,7 @@ async fn room_badges(
     Path(room_id): Path<String>,
     Query(q): Query<BadgesQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    crate::access::require_room_id(&room_id)?;
     let user_ids = parse_user_ids(&q.user_ids.unwrap_or_default())?;
     let cfg = state.config();
     let body = room_badges_for(

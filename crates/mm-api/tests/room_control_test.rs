@@ -1,0 +1,549 @@
+//! Who may control streaming in a Matrix room: `POST /rooms/{id}/stream-permissions/claim`,
+//! `PUT /rooms/{id}/stream-permissions` and `PUT /rooms/{id}/mm-config`, over the real
+//! client router, a real Postgres and a stub Synapse.
+//!
+//! All three need a caller who has joined the room and whose power level there reaches 50
+//! and the room's `state_default`. The level is read as the bot where the bot is a member,
+//! and through Synapse's admin API everywhere else. When it cannot be read, the answer is
+//! the same refusal and nothing is written.
+
+#[path = "support/api_server.rs"]
+mod api_server;
+#[path = "support/stub_homeserver.rs"]
+mod stub_homeserver;
+
+use axum::http::StatusCode;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use api_server::{ApiServer, start, start_custom, start_with, user};
+
+/// The bot `ApiServer` talks to Synapse as.
+const BOT: &str = "@bot:example.org";
+const UNCHECKED: &str = "room rights could not be checked right now; try again shortly";
+
+/// A fresh room id as rooms before version 12 have it.
+fn room_id() -> String {
+    format!("!control-{}:hs", Uuid::new_v4().simple())
+}
+
+/// The three calls that change who controls a room, as `(method, path, body)`. The id is
+/// percent-encoded, as the apps send it.
+fn control_calls(room: &str) -> [(&'static str, String, Option<Value>); 3] {
+    let room = urlencoding::encode(room);
+    [
+        (
+            "POST",
+            format!("/rooms/{room}/stream-permissions/claim"),
+            None,
+        ),
+        (
+            "PUT",
+            format!("/rooms/{room}/stream-permissions"),
+            Some(json!({ "mode": "restricted", "owner_user_id": null, "allowed_user_ids": [] })),
+        ),
+        (
+            "PUT",
+            format!("/rooms/{room}/mm-config"),
+            Some(json!({ "enabled": false })),
+        ),
+    ]
+}
+
+/// The room's `m.room.create` event, whole.
+fn create_event(version: &str, sender: &str) -> Value {
+    json!({
+        "type": "m.room.create", "state_key": "", "sender": sender,
+        "content": { "room_version": version },
+    })
+}
+
+/// The bot is in `room` and reads these power levels and this create event.
+fn bot_reads(s: &ApiServer, room: &str, power_levels: &Value, create: &Value) {
+    let state = format!("/_matrix/client/v3/rooms/{room}/state");
+    let answers = [
+        (
+            format!("{state}/m.room.member/{BOT}"),
+            json!({ "membership": "join" }),
+        ),
+        (
+            format!("{state}/m.room.power_levels/"),
+            power_levels.clone(),
+        ),
+        (format!("{state}/m.room.create/"), create.clone()),
+    ];
+    for (path, body) in answers {
+        s.homeserver.answer_get(&path, StatusCode::OK, body);
+    }
+}
+
+/// Synapse's admin API answers this room state, among events that do not matter here.
+fn admin_reads(s: &ApiServer, room: &str, power_levels: &Value, create: &Value) {
+    let state = json!({ "state": [
+        { "type": "m.room.member", "state_key": "@someone:hs", "sender": "@someone:hs",
+          "content": { "membership": "join" } },
+        // Same type, other state key: not the room's power levels.
+        { "type": "m.room.power_levels", "state_key": "other", "sender": "@someone:hs",
+          "content": { "users_default": 100 } },
+        { "type": "m.room.power_levels", "state_key": "", "sender": "@someone:hs",
+          "content": power_levels },
+        create,
+    ]});
+    s.homeserver.answer_get(
+        &format!("/_synapse/admin/v1/rooms/{room}/state"),
+        StatusCode::OK,
+        state,
+    );
+}
+
+/// What is stored about `room`, whole: its claim and its MatrixMedia switch.
+async fn rows(s: &ApiServer, room: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT h::text FROM mm_room_stream_hosts h WHERE matrix_room_id = $1
+         UNION ALL SELECT c::text FROM mm_room_config c WHERE matrix_room_id = $1",
+    )
+    .bind(room)
+    .fetch_all(&s.pool)
+    .await
+    .expect("read rows")
+}
+
+/// How many events mm-core wrote into `room`.
+fn matrix_writes(s: &ApiServer, room: &str) -> usize {
+    s.homeserver
+        .writes()
+        .iter()
+        .filter(|w| w.path.contains(room))
+        .count()
+}
+
+/// `who` gets `MM_FORBIDDEN` on all three calls, and nothing about the room is stored or
+/// sent to Matrix. Returns the messages.
+async fn assert_refused(s: &ApiServer, who: &str, room: &str) -> Vec<String> {
+    let before = (rows(s, room).await, matrix_writes(s, room));
+    let mut messages = vec![];
+    for (method, path, body) in control_calls(room) {
+        let (status, answer) = s.call(method, &path, Some(who), body).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "{method} {path}: {answer}"
+        );
+        assert_eq!(answer["error"], "MM_FORBIDDEN", "{method} {path}: {answer}");
+        messages.push(answer["message"].as_str().unwrap_or_default().to_string());
+    }
+    assert_eq!(
+        (rows(s, room).await, matrix_writes(s, room)),
+        before,
+        "a refused call wrote"
+    );
+    messages
+}
+
+/// `who` may make all three calls.
+async fn assert_allowed(s: &ApiServer, who: &str, room: &str) {
+    for (method, path, body) in control_calls(room) {
+        let (status, answer) = s.call(method, &path, Some(who), body).await;
+        assert_eq!(status, StatusCode::OK, "{method} {path}: {answer}");
+    }
+    let (owner, mode): (Option<String>, String) = sqlx::query_as(
+        "SELECT owner_user_id, mode FROM mm_room_stream_hosts WHERE matrix_room_id = $1",
+    )
+    .bind(room)
+    .fetch_one(&s.pool)
+    .await
+    .expect("the claim");
+    assert_eq!((owner.as_deref(), mode.as_str()), (Some(who), "restricted"));
+    let enabled: bool =
+        sqlx::query_scalar("SELECT mm_enabled FROM mm_room_config WHERE matrix_room_id = $1")
+            .bind(room)
+            .fetch_one(&s.pool)
+            .await
+            .expect("the switch");
+    assert!(!enabled);
+}
+
+#[tokio::test]
+async fn someone_who_is_not_in_the_room_changes_nothing() {
+    let Some(s) = start().await else { return };
+    let (room, other) = (room_id(), room_id());
+    let outsider = user("outsider");
+    s.joins(&outsider, &[other.as_str()]);
+    // Still listed at 100, as a moderator who left the room is.
+    bot_reads(
+        &s,
+        &room,
+        &json!({ "users": { &outsider: 100 } }),
+        &create_event("10", "@c:hs"),
+    );
+
+    assert_refused(&s, &outsider, &room).await;
+}
+
+#[tokio::test]
+async fn a_member_needs_level_50_and_the_rooms_own_level_for_settings() {
+    let Some(s) = start().await else { return };
+    let create = create_event("10", "@c:hs");
+    // (the caller's level, the room's state_default, allowed)
+    for (level, state_default, allowed) in [
+        (0, None, false),
+        (49, None, false),
+        (49, Some(0), false),
+        (50, None, true),
+        (50, Some(75), false),
+        (75, Some(75), true),
+    ] {
+        let room = room_id();
+        let member = user("member");
+        s.joins(&member, &[room.as_str()]);
+        let mut levels = json!({ "users": { &member: level } });
+        if let Some(d) = state_default {
+            levels["state_default"] = json!(d);
+        }
+        bot_reads(&s, &room, &levels, &create);
+        if allowed {
+            assert_allowed(&s, &member, &room).await;
+        } else {
+            assert_refused(&s, &member, &room).await;
+        }
+    }
+}
+
+/// Room version 12: the creator outranks every level and is in no list, and the room id
+/// has no server part.
+#[tokio::test]
+async fn the_creator_of_a_version_12_room_controls_it() {
+    let Some(s) = start().await else { return };
+    let room = format!("!{}{}", Uuid::new_v4().simple(), "AbC-_9");
+    let (creator, member) = (user("creator"), user("member"));
+    s.joins(&creator, &[room.as_str()]);
+    s.joins(&member, &[room.as_str()]);
+    let (levels, create) = (
+        json!({ "state_default": 100 }),
+        create_event("12", &creator),
+    );
+    bot_reads(&s, &room, &levels, &create);
+
+    assert_refused(&s, &member, &room).await;
+    assert_allowed(&s, &creator, &room).await;
+}
+
+/// The apps offer the MatrixMedia switch in every room, also where the bot never was.
+#[tokio::test]
+async fn a_moderator_controls_a_room_the_bot_is_not_in() {
+    let Some(s) = start().await else { return };
+    let room = room_id();
+    let (moderator, member) = (user("moderator"), user("member"));
+    s.joins(&moderator, &[room.as_str()]);
+    s.joins(&member, &[room.as_str()]);
+    admin_reads(
+        &s,
+        &room,
+        &json!({ "users": { &moderator: 50 } }),
+        &create_event("10", "@c:hs"),
+    );
+
+    assert_refused(&s, &member, &room).await;
+    assert_allowed(&s, &moderator, &room).await;
+
+    // Version 12, where only the create event says who the creator is.
+    let room = room_id();
+    let creator = user("creator");
+    s.joins(&creator, &[room.as_str()]);
+    admin_reads(&s, &room, &json!({}), &create_event("12", &creator));
+    assert_allowed(&s, &creator, &room).await;
+}
+
+/// A bot that left a room still reads the state of the day it left. Those levels say
+/// nothing about today.
+#[tokio::test]
+async fn the_levels_from_before_the_bot_left_do_not_count() {
+    let Some(s) = start().await else { return };
+    let room = room_id();
+    let (former, current) = (user("former"), user("current"));
+    s.joins(&former, &[room.as_str()]);
+    s.joins(&current, &[room.as_str()]);
+    let create = create_event("10", "@c:hs");
+    bot_reads(&s, &room, &json!({ "users": { &former: 100 } }), &create);
+    s.homeserver.answer_get(
+        &format!("/_matrix/client/v3/rooms/{room}/state/m.room.member/{BOT}"),
+        StatusCode::OK,
+        json!({ "membership": "leave" }),
+    );
+    admin_reads(&s, &room, &json!({ "users": { &current: 100 } }), &create);
+
+    assert_refused(&s, &former, &room).await;
+    assert_allowed(&s, &current, &room).await;
+}
+
+#[tokio::test]
+async fn nothing_changes_while_synapse_does_not_answer() {
+    // Neither the rooms the caller joined nor anything else.
+    let Some(s) = start_with(|c| c.matrix.homeserver_url = "http://127.0.0.1:9".into()).await
+    else {
+        return;
+    };
+    for message in assert_refused(&s, &user("moderator"), &room_id()).await {
+        assert_eq!(message, UNCHECKED);
+    }
+
+    // No admin token: membership cannot be checked at all.
+    let s = start_with(|c| c.matrix.synapse_admin_token = String::new())
+        .await
+        .unwrap();
+    let (room, moderator) = (room_id(), user("moderator"));
+    s.joins(&moderator, &[room.as_str()]);
+    bot_reads(
+        &s,
+        &room,
+        &json!({ "users": { &moderator: 100 } }),
+        &create_event("10", "@c:hs"),
+    );
+    for message in assert_refused(&s, &moderator, &room).await {
+        assert_eq!(message, UNCHECKED);
+    }
+
+    // The caller is in the room, but nobody can say with which level: no answer at all, an
+    // error, and an answer without the power levels.
+    let s = start().await.unwrap();
+    let admin_state = |room: &str| format!("/_synapse/admin/v1/rooms/{room}/state");
+    for answer in [
+        None,
+        Some((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "error": "synapse-detail-7f3a" }),
+        )),
+        Some((
+            StatusCode::OK,
+            json!({ "state": [create_event("10", "@c:hs")] }),
+        )),
+        Some((
+            StatusCode::OK,
+            json!({ "state": [
+                { "type": "m.room.power_levels", "state_key": "", "content": { "users_default": 100 } },
+            ]}),
+        )),
+    ] {
+        let (room, moderator) = (room_id(), user("moderator"));
+        s.joins(&moderator, &[room.as_str()]);
+        if let Some((status, body)) = answer {
+            s.homeserver.answer_get(&admin_state(&room), status, body);
+        }
+        for message in assert_refused(&s, &moderator, &room).await {
+            assert_eq!(message, UNCHECKED);
+        }
+    }
+}
+
+/// The bot is in the room but its read fails: the admin API decides.
+#[tokio::test]
+async fn a_failed_read_as_the_bot_falls_back_to_the_admin_api() {
+    let Some(s) = start().await else { return };
+    let room = room_id();
+    let moderator = user("moderator");
+    s.joins(&moderator, &[room.as_str()]);
+    let (levels, create) = (
+        json!({ "users": { &moderator: 50 } }),
+        create_event("10", "@c:hs"),
+    );
+    bot_reads(&s, &room, &levels, &create);
+    s.homeserver.answer_get(
+        &format!("/_matrix/client/v3/rooms/{room}/state/m.room.power_levels/"),
+        StatusCode::BAD_GATEWAY,
+        json!({}),
+    );
+    admin_reads(&s, &room, &levels, &create);
+
+    assert_allowed(&s, &moderator, &room).await;
+}
+
+/// One owner per room, as before; and the owner stays the one who may change settings only
+/// while they manage the room.
+#[tokio::test]
+async fn the_recorded_owner_must_still_manage_the_room() {
+    let Some(s) = start().await else { return };
+    let room = room_id();
+    let (owner, second) = (user("owner"), user("second"));
+    s.joins(&owner, &[room.as_str()]);
+    s.joins(&second, &[room.as_str()]);
+    let create = create_event("10", "@c:hs");
+    bot_reads(
+        &s,
+        &room,
+        &json!({ "users": { &owner: 100, &second: 100 } }),
+        &create,
+    );
+    assert_allowed(&s, &owner, &room).await;
+
+    let messages = assert_refused(&s, &second, &room).await;
+    assert!(messages[0].contains("already owned"), "{messages:?}");
+
+    bot_reads(
+        &s,
+        &room,
+        &json!({ "users": { &owner: 0, &second: 100 } }),
+        &create,
+    );
+    assert_refused(&s, &owner, &room).await;
+}
+
+/// An administrator opens a room again whose recorded owner is the wrong person.
+#[tokio::test]
+async fn an_administrator_removes_a_claim() {
+    let Some(s) = start().await else { return };
+    let room = room_id();
+    let (wrong, moderator) = (user("wrong"), user("moderator"));
+    s.joins(&moderator, &[room.as_str()]);
+    bot_reads(
+        &s,
+        &room,
+        &json!({ "users": { &moderator: 50 } }),
+        &create_event("10", "@c:hs"),
+    );
+    let claim =
+        "INSERT INTO mm_room_stream_hosts (matrix_room_id, mode, owner_user_id, allowed_user_ids)
+                 VALUES ($1, 'restricted', $2, ARRAY[$2])";
+    sqlx::query(claim)
+        .bind(&room)
+        .bind(&wrong)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    assert_refused(&s, &moderator, &room).await;
+
+    let path = format!("/rooms/{}/stream-permissions", urlencoding::encode(&room));
+    let (status, body) = s.admin_delete(&path).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["previous_owner_user_id"], json!(wrong), "{body}");
+    assert!(rows(&s, &room).await.is_empty());
+
+    // Who removed what is on record.
+    let (event, details): (String, Value) =
+        sqlx::query_as("SELECT event_type, details FROM mm_security_audit WHERE user_id = $1")
+            .bind(&wrong)
+            .fetch_one(&s.pool)
+            .await
+            .expect("one record");
+    assert_eq!(event, "room_stream_permissions.reset");
+    assert_eq!(
+        details,
+        json!({ "room_id": room, "mode": "restricted", "allowed_user_ids": [wrong], "actor": "admin" })
+    );
+
+    // Removed once; and the room's real moderator can take over.
+    let (status, body) = s.admin_delete(&path).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_allowed(&s, &moderator, &room).await;
+
+    // A row whose key is no room id can be removed too: the route takes any text.
+    let odd = format!("!odd-{}/x?y", Uuid::new_v4().simple());
+    sqlx::query(claim)
+        .bind(&odd)
+        .bind(&wrong)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let (status, body) = s
+        .admin_delete(&format!(
+            "/rooms/{}/stream-permissions",
+            urlencoding::encode(&odd)
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(rows(&s, &odd).await.is_empty());
+}
+
+/// Text that is no room id is a 400 on every room route, and never reaches Synapse or the
+/// database; a real room id nobody knows yet still gets the defaults.
+#[tokio::test]
+async fn only_room_ids_are_taken_as_rooms() {
+    let Some(s) = start().await else { return };
+    let caller = user("caller");
+    s.joins(&caller, &[]);
+    let reads = |room: &str| {
+        let room = urlencoding::encode(room).into_owned();
+        [
+            format!("/rooms/{room}/stream-permissions"),
+            format!("/rooms/{room}/mm-config"),
+            format!("/rooms/{room}/badges?user_ids=%40a%3Ahs"),
+            format!("/rooms/{room}/streams"),
+            format!("/rooms/{room}/recordings"),
+        ]
+    };
+    let too_long = format!("!{}", "a".repeat(255));
+    for bad in [
+        "#alias:hs",
+        "@user:hs",
+        "room",
+        "!a:hs/state/x",
+        "!a:hs?x=y",
+        "!a:hs#x",
+        "!a b:hs",
+        &too_long,
+    ] {
+        let seen = s.homeserver.recorded().len();
+        let mut calls: Vec<_> = reads(bad).into_iter().map(|p| ("GET", p, None)).collect();
+        calls.extend(control_calls(bad));
+        calls.push((
+            "POST",
+            format!("/rooms/{}/enable-mm", urlencoding::encode(bad)),
+            None,
+        ));
+        for (method, path, body) in calls {
+            let (status, answer) = s.call(method, &path, Some(&caller), body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {path}: {answer}");
+            assert_eq!(
+                answer["error"], "MM_INVALID_REQUEST",
+                "{method} {path}: {answer}"
+            );
+        }
+        assert!(rows(&s, bad).await.is_empty());
+        assert_eq!(
+            s.homeserver.recorded().len(),
+            seen,
+            "{bad:?} reached Synapse"
+        );
+    }
+
+    for room in [room_id(), format!("!{}AbC-_9", Uuid::new_v4().simple())] {
+        for path in reads(&room) {
+            let (status, answer) = s.call("GET", &path, Some(&caller), None).await;
+            // The recordings list says 404 for a room it has never seen, as before.
+            let want = if path.ends_with("/recordings") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::OK
+            };
+            assert_eq!(status, want, "{path}: {answer}");
+        }
+    }
+    // The switch is read without a login too.
+    let path = format!("/rooms/{}/mm-config", urlencoding::encode(&room_id()));
+    let (status, answer) = s.call("GET", &path, None, None).await;
+    assert_eq!(
+        (status, &answer["mm_enabled"]),
+        (StatusCode::OK, &json!(true)),
+        "{answer}"
+    );
+}
+
+/// With payments off the three calls are off too, whoever asks and whatever Synapse says.
+#[tokio::test]
+async fn with_payments_off_the_answer_stays_501() {
+    let Some(s) = start_custom(|_| {}, |state| state.pg_pool = None).await else {
+        return;
+    };
+    for (method, path, body) in control_calls(&room_id()) {
+        let (status, answer) = s.call(method, &path, Some(&user("anyone")), body).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_IMPLEMENTED,
+            "{method} {path}: {answer}"
+        );
+        assert_eq!(
+            answer["error"], "MM_FEATURE_DISABLED",
+            "{method} {path}: {answer}"
+        );
+    }
+}

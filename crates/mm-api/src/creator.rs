@@ -805,7 +805,7 @@ async fn create_my_ingest_key(
     // A default room must be one the creator could go live in (SEARCH-18): checked
     // here so the dashboard says so, instead of a WHIP start failing later.
     if let Some(room) = req.default_room_id.as_deref() {
-        crate::client::require_joined_room(&state.config(), auth.user_id.0.as_str(), room).await?;
+        crate::access::require_joined_room(&state.config(), auth.user_id.0.as_str(), room).await?;
     }
     let existing = mm_db::ingest_db::get_for_creator(&state.signup_pool, auth.user_id.0.as_str())
         .await
@@ -844,7 +844,7 @@ async fn rotate_my_ingest_key(
     // A default room must be one the creator could go live in (SEARCH-18): checked
     // here so the dashboard says so, instead of a WHIP start failing later.
     if let Some(room) = req.default_room_id.as_deref() {
-        crate::client::require_joined_room(&state.config(), auth.user_id.0.as_str(), room).await?;
+        crate::access::require_joined_room(&state.config(), auth.user_id.0.as_str(), room).await?;
     }
     let existing = mm_db::ingest_db::get_for_creator(&state.signup_pool, auth.user_id.0.as_str())
         .await
@@ -895,7 +895,7 @@ async fn put_my_ingest_default_room(
     // A default room must be one the creator could go live in (SEARCH-18): checked
     // here so the dashboard says so, instead of a WHIP start failing later.
     if let Some(room) = req.default_room_id.as_deref() {
-        crate::client::require_joined_room(&state.config(), auth.user_id.0.as_str(), room).await?;
+        crate::access::require_joined_room(&state.config(), auth.user_id.0.as_str(), room).await?;
     }
     let updated = mm_db::ingest_db::set_default_room(
         &state.signup_pool,
@@ -1112,7 +1112,7 @@ async fn create_my_key(
     let publishes = keys::has_scope(&scopes, keys::SCOPE_INGEST_PUBLISH);
     match (publishes, req.default_room_id.as_deref()) {
         (true, Some(room)) => {
-            crate::client::require_joined_room(&state.config(), user, room).await?;
+            crate::access::require_joined_room(&state.config(), user, room).await?;
         }
         (true, None) => {
             return Err(invalid_key_request(

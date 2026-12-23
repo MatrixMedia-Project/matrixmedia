@@ -263,6 +263,11 @@ fn denied_writes() -> Vec<Route> {
         ),
         send("DELETE", "/content-gates/some-gate", Payload::None),
         send(
+            "DELETE",
+            "/rooms/!some-room:example.org/stream-permissions",
+            Payload::None,
+        ),
+        send(
             "PUT",
             "/creators/@someone:example.org/onboarding",
             Payload::Json(r#"{"onboarding_complete":true}"#),

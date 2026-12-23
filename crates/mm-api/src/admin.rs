@@ -59,6 +59,8 @@ pub fn routes(state: SharedState) -> Router {
         )
         .route("/content-gates", get(admin_list_content_gates))
         .route("/content-gates/{id}", delete(admin_remove_content_gate))
+        // Forget who controls streaming in a room (its recorded owner and allowlist).
+        .route("/rooms/{room_id}/stream-permissions", delete(admin_reset_stream_permissions))
         .route("/creators", get(admin_list_creators))
         // V047 per-user payments sandbox allowlist (dashboard "fake payment
         // allow"). Admin-only; the demo role is rejected by require_admin.
@@ -2732,6 +2734,46 @@ async fn admin_disable_mock_user(
         )
         .await?;
     Ok(Json(json!({ "user": row })))
+}
+
+/// DELETE /rooms/{room_id}/stream-permissions -- forget the room's recorded streaming owner,
+/// mode and allowlist, so anyone may stream there again and a person who manages the room can
+/// claim it. The way out when the recorded owner is the wrong person or no longer manages the
+/// room. 404 when nothing is recorded.
+///
+/// The id is taken as it is, whatever it looks like: a row with an odd key must be removable
+/// too. The row and the record of its removal change in one statement, because the record is
+/// the only trace of the owner that is left. Works with payments off as well.
+async fn admin_reset_stream_permissions(
+    admin: AdminAuth,
+    State(state): State<SharedState>,
+    Path(room_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    admin.require_admin()?;
+    let actor = admin.user_id.as_deref().unwrap_or("admin");
+    let previous_owner: Option<Option<String>> = sqlx::query_scalar(
+        "WITH removed AS (
+             DELETE FROM mm_room_stream_hosts WHERE matrix_room_id = $1
+             RETURNING matrix_room_id, mode, owner_user_id, allowed_user_ids
+         )
+         INSERT INTO mm_security_audit (event_type, user_id, details)
+         SELECT 'room_stream_permissions.reset', owner_user_id,
+                jsonb_build_object('room_id', matrix_room_id, 'mode', mode,
+                                   'allowed_user_ids', to_jsonb(allowed_user_ids),
+                                   'actor', $2::text)
+           FROM removed
+         RETURNING user_id",
+    )
+    .bind(&room_id)
+    .bind(actor)
+    .fetch_optional(&state.signup_pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
+    let Some(previous_owner) = previous_owner else {
+        return Err(MMError::api(ErrorCode::NotFound, "no stream permissions are recorded for this room").into());
+    };
+    tracing::info!(room_id = %room_id, actor, previous_owner = previous_owner.as_deref(), "stream permissions of a room reset");
+    Ok(Json(json!({ "ok": true, "previous_owner_user_id": previous_owner })))
 }
 
 // ---------------------------------------------------------------------------

@@ -112,10 +112,13 @@ components:
       name: room_id
       in: path
       required: true
-      description: Matrix room ID (URL-encoded, e.g. `!abc123%3Aexample.com`).
+      description: |
+        Matrix room ID (URL-encoded, e.g. `!abc123%3Aexample.com`). Rooms of version 12
+        and later have no server part.
       schema:
         type: string
-        pattern: "^!.+:.+$"
+        pattern: '^![^\s/?#]+$'
+        maxLength: 255
 
     txn_id:
       name: txn_id
@@ -2601,6 +2604,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/RecordingList"
+        "400":
+          description: "`MM_INVALID_REQUEST`: `room_id` is not a Matrix room ID."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -2690,6 +2699,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/StreamList"
+        "400":
+          description: "`MM_INVALID_REQUEST`: `room_id` is not a Matrix room ID."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "401":
           $ref: "#/components/responses/Unauthorized"
 
@@ -3902,6 +3917,43 @@ paths:
               schema: { type: object }
         "401":
           $ref: "#/components/responses/Unauthorized"
+
+  /_mm/admin/v1/rooms/{room_id}/stream-permissions:
+    delete:
+      operationId: adminResetStreamPermissions
+      tags: [admin]
+      summary: Forget a room's streaming owner, mode and allowlist (admin)
+      description: |
+        For a room whose recorded owner is the wrong person or no longer manages the
+        room. Afterwards anyone may stream there again, and a person who manages the
+        room can claim it. The previous owner is kept in the admin event log.
+      security:
+        - admin_token: []
+      parameters:
+        - name: room_id
+          in: path
+          required: true
+          description: The room id as it is recorded, percent-encoded.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Nothing is recorded for the room any more.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, previous_owner_user_id]
+                properties:
+                  ok:
+                    type: boolean
+                  previous_owner_user_id:
+                    type: [string, "null"]
+                    description: Matrix user ID of the owner that was recorded, if any.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
 
   # ========================================================================
   # Appservice API

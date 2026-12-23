@@ -274,7 +274,7 @@ The database only moves forward: a newer version can change it in ways an older 
 
 ### Configuration files you edited
 
-`/opt/mm/docker-compose.yml` and the files in `/opt/mm/config/` are made from the release's templates and your `/opt/mm/.env`. Where you can, change `.env` instead of these files: `mmctl upgrade` then carries the change into all of them.
+`/opt/mm/docker-compose.yml` and the files in `/opt/mm/config/` are made from the release's templates and your `/opt/mm/.env`. Where you can, change `.env` instead of these files: `mmctl upgrade` then carries the change into all of them. Put a value with a space or a special character in quotes, like `NAME='My Server'`.
 
 If you did edit one:
 

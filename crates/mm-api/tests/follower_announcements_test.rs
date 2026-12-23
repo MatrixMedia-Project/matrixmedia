@@ -204,10 +204,14 @@ async fn the_end_of_a_stream_does_not_wait_for_the_followers() {
 /// the host may change it, so it can be above and below the stream's.
 #[tokio::test]
 async fn a_recording_is_announced_to_those_who_may_watch_it() {
-    for (stream_tier, recording_tier, told) in
-        [(None, Some(2), [false, false, true]), (Some(2), None, [true, true, true]), (Some(3), Some(1), [false, true, true])]
-    {
-        let rig = rig_or_skip!();
+    for (subscriptions, stream_tier, recording_tier, told) in [
+        (true, None, Some(2), [false, false, true]),
+        (true, Some(2), None, [true, true, true]),
+        (true, Some(3), Some(1), [false, true, true]),
+        // Without subscriptions nobody is asked for a tier.
+        (false, Some(3), Some(2), [true, true, true]),
+    ] {
+        let rig = rig_or_skip!(subscriptions);
         let rooms = [rig.follower(0).await, rig.follower(1).await, rig.follower(2).await];
         let stream = rig.stream(stream_tier).await;
         let recording = rig.s.recording(&stream, recording_tier).await;
@@ -215,7 +219,10 @@ async fn a_recording_is_announced_to_those_who_may_watch_it() {
         assert!(until(|| !rig.videos(&rooms[2]).is_empty()).await, "the one with the highest tier");
         a_moment().await;
         let got = rooms.each_ref().map(|room| rig.videos(room) == [recording.id.clone()]);
-        assert_eq!(got, told, "stream {stream_tier:?}, recording {recording_tier:?}");
+        assert_eq!(
+            got, told,
+            "subscriptions {subscriptions}, stream {stream_tier:?}, recording {recording_tier:?}"
+        );
     }
 }
 
@@ -288,8 +295,9 @@ async fn a_start_is_announced_to_those_who_may_watch() {
         (true, 2, json!({ "min_tier_level": 1 }), [false, false, true]),
         (true, 0, json!({ "min_tier_level": 2, "min_tier": 1 }), [false, false, true]),
         (true, 2, json!({ "min_tier": 0 }), [true, true, true]),
-        // Without subscriptions the gate lets everybody in.
+        // Without subscriptions everybody may watch, whatever the gate and the stream say.
         (false, 2, json!({}), [true, true, true]),
+        (false, 0, json!({ "min_tier_level": 2 }), [true, true, true]),
     ] {
         let rig = rig_or_skip!(subscriptions);
         let rooms = [rig.follower(0).await, rig.follower(1).await, rig.follower(2).await];

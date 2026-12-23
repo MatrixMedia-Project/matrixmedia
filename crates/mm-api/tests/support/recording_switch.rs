@@ -55,6 +55,8 @@ pub struct Switch {
     pub gives_up: bool,
     /// How long a finalise takes, after the recorder is gone.
     pub slow_finalise: Duration,
+    /// Started right after the next finalise.
+    pub after_finalise: Option<Recorder>,
     /// A finalise finds no recorder, whatever the source list says.
     pub finalise_finds_nothing: bool,
     /// No request gets a usable answer.
@@ -250,7 +252,11 @@ fn finalise_now(shared: &Shared, source: String, body: String) -> Response {
     if rec.open() {
         rec.state = "finished";
     }
-    s.answer(&source, &rec)
+    let answer = s.answer(&source, &rec);
+    if let Some(next) = s.after_finalise.take() {
+        s.recorders.insert(source, next);
+    }
+    answer
 }
 
 async fn remove_source(State(shared): State<Shared>, Path(source): Path<String>) -> Response {

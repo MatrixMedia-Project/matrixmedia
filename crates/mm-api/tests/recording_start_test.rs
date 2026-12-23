@@ -309,6 +309,37 @@ async fn a_press_and_the_end_of_the_stream_at_once_leave_nothing_running() {
     }
 }
 
+/// The last moment for a press: the end has closed the recordings, and the stream is still
+/// active. The end looks again once the stream is over.
+#[tokio::test]
+async fn a_part_that_starts_during_the_end_of_the_stream_is_closed_with_it() {
+    for today in BOTH {
+        let rig = rig_or_skip!(today);
+        rig.press().await;
+        rig.switch.lock().unwrap().after_finalise =
+            Some(Recorder { id: rig.id("rec2"), state: "recording" });
+        // The row of the new part is committed just before the stream's status changes.
+        let name = format!("late_part_{}", rig.stream.id.replace('-', "_"));
+        rig.sql(&format!(
+            "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                 INSERT INTO mm_recordings (id, stream_id, room_id, host_user_id, status,
+                                            media_type, storage_key, egress_id)
+                 VALUES (NEW.id || '_rec2', NEW.id, NEW.room_id, NEW.host_user_id, 'recording',
+                         'video', 'x', 'mm-switch:stream-' || NEW.id);
+                 RETURN NEW;
+             END $$;
+             CREATE TRIGGER {name} BEFORE UPDATE ON mm_streams FOR EACH ROW
+                 WHEN (NEW.id = '{{stream}}' AND NEW.status = 'ended') EXECUTE FUNCTION {name}()"
+        ))
+        .await;
+        let (status, body) = rig.call("POST", "end").await;
+        rig.sql(&format!("DROP TRIGGER {name} ON mm_streams; DROP FUNCTION {name}()")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(rig.rows().await, ["rec1 ready", "rec2 ready"]);
+        assert_eq!(rig.recorder(), None, "today = {today}");
+    }
+}
+
 /// A row that is closed stays closed, also when the press had seen it open.
 #[tokio::test]
 async fn a_recording_that_is_closed_meanwhile_is_not_opened_again() {

@@ -32,7 +32,8 @@ pub enum LnurlError {
     #[error("network error: {0}")]
     Network(String),
 
-    /// The wallet, or the callback it named, is not a public https address.
+    /// The wallet, the callback it named, or where one of them redirects to is
+    /// not a public https address.
     #[error("refusing to call the {0}")]
     ForbiddenUrl(String),
 }

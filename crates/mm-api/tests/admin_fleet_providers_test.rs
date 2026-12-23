@@ -1747,7 +1747,12 @@ async fn gpu_servers_are_listed_with_cost_and_redacted_for_demo() {
         (dn["id"].as_str(), dn["state"].as_str(), dn["zone"].as_str()),
         (Some("node-0"), Some("booting"), Some("fr-par-2"))
     );
-    let text = d.to_string();
+    // Without the times: the digits of a fraction of a second can look like a price.
+    let mut shown = d.clone();
+    for time in ["billing_started_at", "destroy_deadline"] {
+        shown["nodes"][0][time] = json!(null);
+    }
+    let text = shown.to_string();
     for leaked in ["@argi:example", "0.75", "0.07", "tb-list", "r-list"] {
         assert!(!text.contains(leaked), "{leaked} leaked to demo: {text}");
     }

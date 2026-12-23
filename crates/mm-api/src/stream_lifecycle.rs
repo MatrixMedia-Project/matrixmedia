@@ -132,8 +132,9 @@ pub enum RecordingRelease {
     Publish,
     /// Admin and moderation force-stop: the recordings are finalised but hidden
     /// (`mm_recordings.hidden`) and nothing is announced. Publishing a force-stopped
-    /// broadcast is an operator's call — the moderation `unhide_recording` action. Rows that
-    /// were already `ready` (public or not) are left as they are.
+    /// broadcast is an operator's call — the moderation `unhide_recording` action. That goes
+    /// for every part mm-switch made of the broadcast, also those closed while it was live.
+    /// Other rows that were already `ready` (public or not) are left as they are.
     Withhold,
 }
 
@@ -145,8 +146,8 @@ pub struct EndOutcome {
     pub ended_now: bool,
     /// The terminal `com.matrixmedia.stream` marker was written by this call.
     pub marker_written: bool,
-    /// With [`RecordingRelease::Withhold`]: the recordings this end finalised and hid
-    /// (for the moderation audit log and the admin response). Empty otherwise.
+    /// With [`RecordingRelease::Withhold`]: the recordings this end hid (for the moderation
+    /// audit log and the admin response). Empty otherwise.
     pub withheld_recordings: Vec<String>,
 }
 
@@ -390,6 +391,7 @@ async fn close_recordings(
         let finalised = mark_recordings_ready(pool, &stream.id, release).await;
         if release == RecordingRelease::Withhold {
             withheld_recordings = finalised;
+            withheld_recordings.extend(hide_closed_parts(pool, &stream.id).await);
         }
         if let Some(switch) = ctx.switch {
             track_switch_mp4s(pool, switch, &stream.id).await;
@@ -544,6 +546,27 @@ async fn mark_recordings_ready(
             Vec::new()
         }
     }
+}
+
+/// A broadcast has several parts on mm-switch when its recorder was lost on the way. Hide those
+/// that were closed while the stream was live, which it still is here unless it had ended
+/// before. Returns the ones that were not hidden yet.
+async fn hide_closed_parts(pool: &sqlx::PgPool, stream_id: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "UPDATE mm_recordings r SET hidden = true, hidden_at = now() \
+           FROM mm_streams s \
+          WHERE r.stream_id = $1 AND r.egress_id LIKE 'mm-switch:%' \
+            AND r.status IN ('ready', 'failed') AND NOT r.hidden \
+            AND s.id = r.stream_id AND s.status = 'active' \
+         RETURNING r.id",
+    )
+    .bind(stream_id)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_else(|e| {
+        tracing::error!(stream_id = %stream_id, error = %e, "force-stop: could not hide the parts recorded before");
+        Vec::new()
+    })
 }
 
 /// Start MP4 rendition tracking for the stream's just-finalised mm-switch recordings (the

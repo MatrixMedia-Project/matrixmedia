@@ -78,6 +78,13 @@ func (u *recordingUse) lockForDelete(id string) (unlock func(), ok bool) {
 	}, true
 }
 
+// beingDeleted reports whether the files of id are being deleted right now.
+func (u *recordingUse) beingDeleted(id string) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.deleting[id]
+}
+
 // isRecordingFile reports whether name belongs to recording id: "{id}.webm", ".mp4",
 // ".jpg", their ".part", ".live.json", ".{language}.vtt", the caption worker's
 // ".{language}.vtt.tmp-{pid}" and whatever else follows the id and a dot, plus

@@ -495,6 +495,9 @@ func (t *captionTap) attachRecording(recordingID string) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.ctx.Err() != nil {
+		return // stopped: nothing would close the file any more
+	}
 	if t.recording != recordingID {
 		t.closeWindowLocked(t.clockSec)
 		t.closeFinalsFile()
@@ -820,6 +823,33 @@ func (ms *MediaSwitch) AttachCaptionRecording(sourceID, recordingID string) {
 	tap.attachRecording(recordingID)
 }
 
+// attachCaptionsTo is AttachCaptionRecording for the source's recorder (nil: none). Only a
+// recording that is running gets the captions; otherwise they stay live only.
+func (ms *MediaSwitch) attachCaptionsTo(sourceID string, rec *WebMRecorder) {
+	recordingID := ""
+	if rec != nil {
+		// Held across the check: the files of a recording that has failed may be deleted at
+		// any time, and attaching must not create one anew.
+		release, ok := recordingsInUse.hold(rec.ID())
+		defer release()
+		if ok && rec.State() == RecordingActive {
+			recordingID = rec.ID()
+		}
+	}
+	ms.AttachCaptionRecording(sourceID, recordingID)
+	if recordingID == "" {
+		return
+	}
+	// Whoever paused or closed the recording since the check found no captions to stop.
+	switch rec.State() {
+	case RecordingActive:
+	case RecordingPaused:
+		ms.PauseCaptionRecording(sourceID)
+	default:
+		ms.EndCaptionRecording(sourceID, recordingID)
+	}
+}
+
 // nextCaptionEpochLocked hands out the next tap lifetime id for a source.
 // A toggle off/on restarts the tap clock, so each lifetime needs its own
 // epoch for the finalise path to map times.
@@ -875,22 +905,16 @@ func (ms *MediaSwitch) attachCaptionIfOptedIn(id string) {
 	src, hasSrc := ms.sources[id]
 	rec := ms.recorders[id]
 	ms.mu.RUnlock()
-	// Only an active recording opens a caption recording window: one the host paused
-	// stays paused across a re-publish. State() is read outside ms.mu (recorder lock).
-	var recordingID string
-	if rec != nil && rec.State() == RecordingActive {
-		recordingID = rec.ID()
-	}
 	wsrc, ok := src.(*WebRTCSource)
 	if !ok || !hasSrc {
 		return
 	}
 	if hasTap && tap != nil {
 		tap.resubscribe(wsrc)
-		tap.attachRecording(recordingID)
-		return
 	}
-	ms.AttachCaptionRecording(id, recordingID)
+	// Only an active recording opens a caption recording window: one the host paused
+	// stays paused across a re-publish.
+	ms.attachCaptionsTo(id, rec)
 }
 
 // StopCaptionTap detaches the pipeline; persisted finals and closed

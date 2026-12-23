@@ -858,7 +858,7 @@ func handleStartOrResumeRecording(w http.ResponseWriter, r *http.Request) {
 		// A resume never clears consent, but a tap may be missing (e.g. it
 		// started before the flag arrived): re-attach when opted in, and
 		// open a new recording window so paused speech stays out of the VTT.
-		mediaSwitch.AttachCaptionRecording(sourceID, rec.ID())
+		mediaSwitch.attachCaptionsTo(sourceID, rec)
 		jsonReply(w, map[string]string{
 			"id":    sourceID,
 			"state": string(rec.State()),
@@ -903,14 +903,19 @@ func handleStartOrResumeRecording(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"unsupported_codec"}`, http.StatusUnprocessableEntity)
 		return
 	}
-	// Held until the recording is finalised (handleFinaliseRecording).
+	// Held until the recorder has closed its file.
 	release, ok := recordingsInUse.hold(req.RecordingID)
 	if !ok {
 		http.Error(w, `{"error":"recording_in_use"}`, http.StatusConflict)
 		return
 	}
 	path := filepath.Join(recordingsDir, req.RecordingID+".webm")
-	rec, err := NewWebMRecorder(req.RecordingID, path, wsrc)
+	ms := mediaSwitch
+	rec, err := NewWebMRecorder(req.RecordingID, path, wsrc, func() {
+		// The captions first: their file is one of the recording's.
+		ms.EndCaptionRecording(sourceID, req.RecordingID)
+		release()
+	})
 	if err != nil {
 		release()
 		if errors.Is(err, errRecordingExists) {
@@ -922,15 +927,18 @@ func handleStartOrResumeRecording(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"could not create the recording"}`, 500)
 		return
 	}
-	rec.releaseFiles = release
 	// Moves the recorder on if a re-publish replaced wsrc since GetSource above.
-	mediaSwitch.registerRecorderOn(sourceID, rec, wsrc)
+	if !mediaSwitch.registerRecorderOn(sourceID, rec, wsrc) {
+		rec.discard("its source was removed")
+		http.Error(w, "source not found", 404)
+		return
+	}
 	// Consent rides the record-start call so the tap decision needs no
 	// extra round trip (see SetCaptionFlag). Binding an already-running
 	// live tap opens the recording window at the current tap clock, so
 	// pre-record speech stays live-only.
 	mediaSwitch.SetCaptionFlag(sourceID, req.Captions)
-	mediaSwitch.AttachCaptionRecording(sourceID, req.RecordingID)
+	mediaSwitch.attachCaptionsTo(sourceID, rec)
 	jsonReply(w, map[string]string{
 		"id":    sourceID,
 		"state": string(rec.State()),
@@ -959,12 +967,8 @@ func handleSourceCaptions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	mediaSwitch.SetCaptionFlag(sourceID, req.On)
-	recordingID := ""
-	if rec := mediaSwitch.GetRecorder(sourceID); rec != nil {
-		recordingID = rec.ID()
-	}
 	if req.On {
-		mediaSwitch.AttachCaptionRecording(sourceID, recordingID)
+		mediaSwitch.attachCaptionsTo(sourceID, mediaSwitch.GetRecorder(sourceID))
 	} else {
 		mediaSwitch.StopCaptionTap(sourceID)
 	}
@@ -1055,16 +1059,15 @@ func handleFinaliseRecording(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no active recording", 404)
 		return
 	}
-	// The captions file is written after Finalise, so the files stay held until the end.
-	// A second finalise running alongside may release the recorder's own hold first.
+	// The captions file is written after Finalise, so the files stay held until the end. The
+	// recorder's own hold is gone once it has closed its file.
 	release, ok := recordingsInUse.hold(rec.ID())
 	if !ok {
-		// That one is done, and the files are already being deleted.
+		// It was closed before, and the files are already being deleted.
 		http.Error(w, "no active recording", 404)
 		return
 	}
 	defer release()
-	defer rec.releaseFiles()
 	path := rec.Path()
 	rec.Finalise()
 	mediaSwitch.UnregisterRecorder(sourceID)

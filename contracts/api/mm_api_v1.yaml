@@ -112,10 +112,13 @@ components:
       name: room_id
       in: path
       required: true
-      description: Matrix room ID (URL-encoded, e.g. `!abc123%3Aexample.com`).
+      description: |
+        Matrix room ID (URL-encoded, e.g. `!abc123%3Aexample.com`). Rooms of version 12
+        and later have no server part.
       schema:
         type: string
-        pattern: "^!.+:.+$"
+        pattern: '^![^\s/?#]+$'
+        maxLength: 255
 
     txn_id:
       name: txn_id
@@ -717,8 +720,11 @@ components:
           description: |
             Preferred playback URL. Returns the signed CDN URL when available,
             otherwise the raw MXC URL, otherwise a local `/_mm/recordings/...`
-            URL, otherwise `null`. Withheld (`null`) on the list endpoint when
-            the viewer does not meet `min_tier_level`.
+            URL, otherwise `null`. A local URL ends after 12 to 13 hours, as do
+            `mp4_url` and `caption_urls`: use it as it is, query part included,
+            and ask again for a new one instead of storing it. Withheld
+            (`null`) on the list endpoint when the viewer does not meet
+            `min_tier_level`.
         mxc_url:
           type: ["string", "null"]
           description: MXC URL after upload to the Matrix content repository.
@@ -736,9 +742,10 @@ components:
           type: ["integer", "null"]
           format: int32
           description: |
-            Per-content tier gate (V026), inherited from the parent stream's
-            gate at recording-create time. `null` = free. Clients use this to
-            show a paywall before playback.
+            Per-content tier gate (V026). `null` = free. Set when the recording
+            starts, to the strictest of the stream's tier, the stream's gate and
+            the creator's default for recordings; a gate on the recording itself
+            replaces it. Clients use this to show a paywall before playback.
         paywall_price_sats:
           type: ["integer", "null"]
           format: int64
@@ -1165,6 +1172,9 @@ components:
           format: uuid
         donor_display_name:
           type: string
+          description: |
+            The donor's Matrix user ID when the caller hosts the stream; for everybody
+            else only the part between `@` and `:`.
         amount_cents:
           type: integer
           format: int64
@@ -1589,7 +1599,9 @@ components:
           description: Participant row id.
         user_id:
           type: string
-          description: Matrix user ID of the participant.
+          description: |
+            Matrix user ID of the participant. A share-link guest has none and is
+            shown as `guest-` and eight characters, a different label for each guest.
         role:
           type: string
           description: Participant role (e.g. host, viewer).
@@ -2597,6 +2609,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/RecordingList"
+        "400":
+          description: "`MM_INVALID_REQUEST`: `room_id` is not a Matrix room ID."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -2639,8 +2657,12 @@ paths:
       summary: Delete a recording (host only)
       description: |
         Soft-deletes the recording. Only the host of the original stream may
-        call this endpoint. The server attempts to remove the underlying
-        storage object and then marks the recording status as `deleted`.
+        call this endpoint. The recording status becomes `deleted` at once, and
+        its files are removed as soon as the media server is done with them.
+
+        A recording that is still being made (`recording` or `paused`, and its
+        stream is active) is refused with 409 `MM_STREAM_ACTIVE`: end the
+        stream first.
       security:
         - mm_jwt: []
       parameters:
@@ -2663,6 +2685,12 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          description: The recording is still being made (`MM_STREAM_ACTIVE`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /_mm/client/v1/rooms/{room_id}/streams:
     get:
@@ -2686,6 +2714,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/StreamList"
+        "400":
+          description: "`MM_INVALID_REQUEST`: `room_id` is not a Matrix room ID."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "401":
           $ref: "#/components/responses/Unauthorized"
 
@@ -2698,8 +2732,8 @@ paths:
         Returns the authenticated user's default captions opt-in for their
         broadcasts. Lives on its own endpoint rather than on the tier
         defaults: `PUT` on the defaults replaces the whole row, so folding
-        the field in there would let an older client reset it. A server
-        without a Postgres backend answers 501 (MM_FEATURE_DISABLED).
+        the field in there would let an older client reset it. Older
+        servers answer 501 (MM_FEATURE_DISABLED) with payments off.
         English source tracks only.
       security:
         - mm_jwt: []
@@ -2720,8 +2754,8 @@ paths:
       summary: Set the broadcaster's captions default
       description: |
         Replaces the authenticated user's default captions opt-in for their
-        broadcasts. A server without a Postgres backend answers 501
-        (MM_FEATURE_DISABLED).
+        broadcasts. Older servers answer 501 (MM_FEATURE_DISABLED) with
+        payments off.
       security:
         - mm_jwt: []
       requestBody:
@@ -3486,8 +3520,8 @@ paths:
       description: |
         Returns the broadcast's captions setting and what it resolves to
         against the host's default. Only the host may read it: a non-host
-        gets 401 (MM_FORBIDDEN), an unknown stream 404. A server without a
-        Postgres backend answers 501 (MM_FEATURE_DISABLED).
+        gets 401 (MM_FORBIDDEN), an unknown stream 404. Older servers
+        answer 501 (MM_FEATURE_DISABLED) with payments off.
       security:
         - mm_jwt: []
       parameters:
@@ -3516,8 +3550,8 @@ paths:
       summary: Set a broadcast's captions setting (host only)
       description: |
         Sets the broadcast's captions setting. Only the host may set it,
-        and only while the broadcast is live (410 once it ended). A server
-        without a Postgres backend answers 501 (MM_FEATURE_DISABLED).
+        and only while the broadcast is live (410 once it ended). Older
+        servers answer 501 (MM_FEATURE_DISABLED) with payments off.
       security:
         - mm_jwt: []
       parameters:
@@ -3558,9 +3592,12 @@ paths:
         Resets the recording's English source caption row to `pending` (with
         a clear error) so mm-caption-worker transcribes it again; a recording
         that never got a row gains a fresh pending one. Admin (operator)
-        only: the demo role is refused. An unknown recording id gets 404. A
-        server without a Postgres backend answers 501
-        (MM_FEATURE_DISABLED).
+        only: the demo role is refused. An unknown or deleted recording id
+        gets 404. Captions are made of finished recordings only: another one
+        is refused with 409 `MM_STREAM_ACTIVE`. One that failed, is stored
+        elsewhere or is of an encrypted stream gets 400
+        `MM_INVALID_REQUEST`, and the message says why. Older servers
+        answer 501 (MM_FEATURE_DISABLED) with payments off.
       security:
         - admin_token: []
       parameters:
@@ -3577,10 +3614,22 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/OkResponse"
+        "400":
+          description: Captions cannot be made of this recording (`MM_INVALID_REQUEST`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          description: The recording is not finished (`MM_STREAM_ACTIVE`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "501":
           $ref: "#/components/responses/FeatureDisabled"
 
@@ -3899,6 +3948,43 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
 
+  /_mm/admin/v1/rooms/{room_id}/stream-permissions:
+    delete:
+      operationId: adminResetStreamPermissions
+      tags: [admin]
+      summary: Forget a room's streaming owner, mode and allowlist (admin)
+      description: |
+        For a room whose recorded owner is the wrong person or no longer manages the
+        room. Afterwards anyone may stream there again, and a person who manages the
+        room can claim it. The previous owner is kept in the admin event log.
+      security:
+        - admin_token: []
+      parameters:
+        - name: room_id
+          in: path
+          required: true
+          description: The room id as it is recorded, percent-encoded.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Nothing is recorded for the room any more.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, previous_owner_user_id]
+                properties:
+                  ok:
+                    type: boolean
+                  previous_owner_user_id:
+                    type: [string, "null"]
+                    description: Matrix user ID of the owner that was recorded, if any.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
   # ========================================================================
   # Appservice API
   # ========================================================================
@@ -4150,7 +4236,8 @@ paths:
       summary: Get donation feed for a stream
       description: |
         Returns recent successful donations for the specified stream, ordered newest
-        first. Used by the widget to render donation overlays.
+        first. Used by the widget to render donation overlays. A stream the caller may
+        not see answers 404.
       security:
         - mm_jwt: []
       parameters:
@@ -4968,6 +5055,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/StreamNotFound"
+        "503":
+          $ref: "#/components/responses/SfuUnavailable"
 
   /_mm/client/v1/streams/{stream_id}/rotate-key:
     post:

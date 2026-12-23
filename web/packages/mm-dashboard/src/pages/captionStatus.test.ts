@@ -34,6 +34,24 @@ describe('captionBadgeOf', () => {
     ).toBe('none');
   });
 
+  it('shows a failed job', () => {
+    expect(captionBadgeOf({ status: 'ready', caption_status: 'failed' })).toEqual({
+      state: 'failed',
+      langCount: 0,
+      label: 'failed',
+    });
+  });
+
+  it('is none for a deleted recording, whose captions are deleted too', () => {
+    for (const caption_status of ['ready', 'failed', 'processing'] as const) {
+      expect(captionBadgeOf({ status: 'deleted', caption_status })).toEqual({
+        state: 'none',
+        langCount: 0,
+        label: 'none',
+      });
+    }
+  });
+
   it('treats a recording still being produced as processing', () => {
     for (const status of ['recording', 'processing', 'paused'] as const) {
       expect(captionBadgeOf({ status }).state).toBe('processing');
@@ -45,6 +63,12 @@ describe('rerunCaptionsErrorMessage', () => {
   it('reads a missing rerun route (404) as unavailable for the recording', () => {
     expect(rerunCaptionsErrorMessage(new AdminApiError(404, null))).toBe(
       "Caption re-run isn't available for this recording.",
+    );
+  });
+
+  it('names the conditions when a refusal (409) comes without a message', () => {
+    expect(rerunCaptionsErrorMessage(new AdminApiError(409, null))).toMatch(
+      /ready, not encrypted, and stored on this server/,
     );
   });
 

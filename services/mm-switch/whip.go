@@ -351,7 +351,7 @@ func whipCreate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
 		return
 	}
-	<-gatherComplete
+	waitForCandidates(gatherComplete)
 
 	sess := &whipSession{id: newSessionID(), sourceID: sourceID, streamID: resolved.StreamID, src: src}
 	// A publisher that dies without DELETE (crash/kill/network drop)

@@ -9,13 +9,20 @@ use axum::http::StatusCode;
 use axum::routing::get;
 use serde_json::json;
 
-use mm_api::stream_lifecycle::{
-    SWITCH_LIST_TIMEOUT_SECS, switch_live_sources, switch_live_sources_within,
-};
+use mm_api::stream_lifecycle::{SWITCH_LIST_TIMEOUT_SECS, switch_live_sources};
+use mm_api::stream_pause::switch_source_states_within;
 use mm_core::switch_client::{SwitchClient, switch_source_id};
 
 /// A limit generous enough for a loopback answer, short enough to keep the hang test quick.
 const SHORT: Duration = Duration::from_millis(300);
+
+/// The way one sweep tick reads them.
+async fn switch_live_sources_within(
+    switch: Option<&SwitchClient>,
+    limit: Duration,
+) -> Option<HashSet<String>> {
+    switch_source_states_within(switch, limit, "test round").await.as_ref().map(switch_live_sources)
+}
 
 async fn stub(router: Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -157,7 +164,6 @@ async fn nothing_listening_is_unknown() {
 async fn no_switch_client_is_unknown_without_any_io() {
     // No client to ask: nothing to wait for, whatever the limit.
     let started = Instant::now();
-    assert_eq!(switch_live_sources(None).await, None);
     assert_eq!(switch_live_sources_within(None, SHORT).await, None);
     assert!(started.elapsed() < SHORT);
 }

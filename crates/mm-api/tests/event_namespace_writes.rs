@@ -211,11 +211,12 @@ impl Harness {
             marker: self.ctx(),
             sfu: &sfu,
             switch: None,
-            pg_pool: None,
-            catalogue_pool: None,
+            db_pool: None,
+            payments_pool: None,
             trending: None,
             public_url: "https://mm.example.org",
             switch_call_timeout: Duration::from_secs(1),
+            state: None,
         };
         let mut row = self.row(stream).await.0;
         row.e2ee_enabled = true;

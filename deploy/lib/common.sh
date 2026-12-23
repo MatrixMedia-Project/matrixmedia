@@ -52,6 +52,68 @@ compose_env_files() {
   COMPOSE_PROFILES="$(profiles_from_env "$MM_ROOT/.env")"; export COMPOSE_PROFILES
 }
 
+# ── One run at a time ────────────────────────────────────────────────────────
+#
+# A run that makes, replaces or saves files in $MM_ROOT holds this lock from its start to its end:
+# two at once would take each other's half-made files away, or into a backup. The kernel keeps
+# it, on file descriptor 9, so it is gone when the run is, however that ends; nothing can stay
+# behind. The programs a run starts hold it too: MM_LOCK_HELD says so to the install.sh that
+# `mmctl upgrade --to` runs.
+
+# _lock_now -- take the lock on descriptor 9 without waiting; non-zero when another run has it.
+# macOS, where the tests also run, has no flock program but a perl that can do the same.
+_lock_now() {
+  if command -v flock >/dev/null 2>&1; then flock -n 9; return; fi
+  require_cmd perl
+  perl -MFcntl=:flock -e 'open(my $f, ">>&=", 9) or exit 2; exit(flock($f, LOCK_EX | LOCK_NB) ? 0 : 1)'
+}
+
+# _die_locked -- another run has the lock: name it. It wrote itself into the file.
+_die_locked() {
+  die "another run is changing this server: $(head -1 "$MM_ROOT/.lock" 2>/dev/null). Nothing was changed. Wait until it has ended, then try again."
+}
+
+# lock_server WHAT -- for the rest of this program no other run may touch the files in $MM_ROOT.
+lock_server() {
+  if [ "${MM_LOCK_HELD:-}" = "$MM_ROOT" ]; then return 0; fi
+  if ! { exec 9>>"$MM_ROOT/.lock"; } 2>/dev/null; then die "cannot write $MM_ROOT/.lock (is there an install in $MM_ROOT, and are you root?)"; fi
+  _lock_now || _die_locked
+  printf '%s (process %s, since %s)\n' "$1" "$$" "$(date '+%Y-%m-%d %H:%M:%S')" > "$MM_ROOT/.lock"
+  export MM_LOCK_HELD="$MM_ROOT"
+}
+
+# assert_unlocked -- for a run that only looks: die when another one is changing the files.
+assert_unlocked() {
+  if [ -e "$MM_ROOT/.lock" ] && ! ( exec 9>>"$MM_ROOT/.lock" && _lock_now ); then _die_locked; fi
+}
+
+# ── Checksums of the files mmctl writes ──────────────────────────────────────
+#
+# Kept in $MM_ROOT/config, one "<sha256> <path below $MM_ROOT>" per line. They lie beside the
+# files they are about, so a backup and a restore carry both together. No secret in them.
+#
+#   .rendered   what the last render made of each file. A file that still has this checksum is
+#               mmctl's own and may be replaced; any other was edited by somebody.
+#   .in-use     what each config file held when the containers that mount it were last known to
+#               run with it (lib/up.sh: restart_config_users).
+
+# _sha256 FILE -- print FILE's checksum; nothing when it cannot be read.
+_sha256() { { sha256sum "$1" 2>/dev/null || shasum -a 256 "$1" 2>/dev/null; } | cut -d' ' -f1; }
+
+# _sum_of LIST PATH -- print the checksum LIST has for PATH, or nothing.
+_sum_of() { awk -v p="$2" '$2 == p { print $1; exit }' "$MM_ROOT/config/$1" 2>/dev/null || true; }
+
+# _note_sum LIST PATH SUM -- set PATH's checksum in LIST (mode 0600; atomic rename).
+_note_sum() {
+  local list="$MM_ROOT/config/$1" tmp
+  if [ "$(_sum_of "$1" "$2")" = "$3" ]; then return 0; fi
+  tmp="$(mktemp "$list.XXXXXX")" || return 1
+  if { awk -v p="$2" '$2 != p' "$list" 2>/dev/null || true; printf '%s %s\n' "$3" "$2"; } > "$tmp" \
+     && mv "$tmp" "$list"; then return 0; fi
+  rm -f "$tmp"
+  return 1
+}
+
 # ── Install steps (the machine-readable progress protocol) ───────────────────
 #
 # install.sh announces each step as it starts. The guided setup (lib/wizard.sh) draws them

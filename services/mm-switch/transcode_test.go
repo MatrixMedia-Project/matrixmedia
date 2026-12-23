@@ -170,3 +170,85 @@ func TestMP4StatusHandler(t *testing.T) {
 		t.Fatalf("status = %d, want 400 for id with dot", rr.Code)
 	}
 }
+
+// A restart in the middle of a conversion leaves a partial file. It is removed at the start
+// (the recording read "pending" for ever because of it), and mm-core can then ask for the
+// conversion again.
+func TestAConversionCutOffByARestartCanBeAskedForAgain(t *testing.T) {
+	dir := useRecordingsDir(t)
+	makeTestWebM(t, dir) // rec_test.webm
+	t.Cleanup(func() { forgetRecording("rec_test") })
+	forgetRecording("rec_test")
+	writeFiles(t, dir, "rec_test.mp4.part", "rec_test.jpg.part", "rec_done.webm", "rec_done.mp4", "notes.part", "a.b.mp4.part")
+	if st := transcodeState("rec_test"); st != "pending" {
+		t.Fatalf("before the start: state = %q", st)
+	}
+
+	removeUnfinishedFiles(dir)
+	want := "a.b.mp4.part notes.part rec_done.mp4 rec_done.webm rec_test.webm"
+	if got := strings.Join(filesIn(t, dir), " "); got != want {
+		t.Fatalf("files after the start: %s; want %s", got, want)
+	}
+	if st := transcodeState("rec_test"); st != "unknown" {
+		t.Fatalf("after the start: state = %q, want unknown", st)
+	}
+
+	code, body := call(t, roleServer, "POST", "/api/recordings/rec_test/mp4", "")
+	if code != http.StatusAccepted || body["id"] != "rec_test" || body["status"] != "pending" {
+		t.Fatalf("convert = %d %v, want 202 pending", code, body)
+	}
+	if code, _ := call(t, roleServer, "DELETE", "/api/recordings/rec_test", ""); code != http.StatusConflict {
+		t.Errorf("delete during the conversion = %d, want 409", code)
+	}
+	waitFor(t, "the mp4", func() bool { return transcodeState("rec_test") == "ready" })
+	if fi, err := os.Stat(filepath.Join(dir, "rec_test.mp4")); err != nil || fi.Size() == 0 {
+		t.Fatalf("no mp4: %v", err)
+	}
+	free := func() bool {
+		release, ok := recordingsInUse.holdAlone("rec_test")
+		release()
+		return ok
+	}
+	waitFor(t, "the recording to be free again", free)
+	if code, body := call(t, roleServer, "POST", "/api/recordings/rec_test/mp4", ""); code != http.StatusOK || body["status"] != "ready" {
+		t.Errorf("convert again = %d %v, want 200 ready", code, body)
+	}
+	// It looks for what is missing in the background: not in the next test.
+	waitFor(t, "the end of the repair", free)
+}
+
+func TestConvertRouteAnswers(t *testing.T) {
+	dir := useRecordingsDir(t)
+	writeFiles(t, dir, "live.webm", "queued.webm")
+	release, _ := recordingsInUse.hold("live")
+	defer release()
+	releaseQueued, _ := recordingsInUse.hold("queued")
+	defer releaseQueued()
+	setTranscodeState("queued", "pending")
+	defer forgetRecording("queued")
+	// Left over: nobody works on these.
+	writeFiles(t, dir, "live.mp4.part", "deleted.webm", "deleted.mp4.part")
+	unlock, _ := recordingsInUse.lockForDelete("deleted")
+	defer unlock()
+
+	for _, tc := range []struct {
+		name, role, id string
+		code           int
+		key, value     string
+	}{
+		{"no such recording", roleServer, "missing", 404, "error", "no_recording"},
+		{"still being recorded", roleServer, "live", 409, "error", "recording_in_use"},
+		{"already in the queue", roleServer, "queued", 202, "status", "pending"},
+		{"being deleted", roleServer, "deleted", 409, "error", "recording_in_use"},
+		{"not an id", roleServer, "a.b", 400, "error", "bad recording id"},
+		{"a viewer asks", roleViewer, "live", 401, "", ""},
+	} {
+		code, body := call(t, tc.role, "POST", "/api/recordings/"+tc.id+"/mp4", "")
+		if code != tc.code || (tc.key != "" && body[tc.key] != tc.value) {
+			t.Errorf("%s: %d %v, want %d %s=%s", tc.name, code, body, tc.code, tc.key, tc.value)
+		}
+	}
+	if st := transcodeState("missing"); st != "unknown" {
+		t.Errorf("a refused request left the state %q", st)
+	}
+}

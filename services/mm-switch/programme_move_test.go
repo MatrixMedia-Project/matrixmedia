@@ -9,6 +9,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -128,5 +129,77 @@ func TestMoveRouteMovesAndRequiresServerRole(t *testing.T) {
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("unknown source move status = %d, want 404", rec.Code)
+	}
+}
+
+// A relay taken out of use moves all of its viewers, and the time this takes does not grow
+// with their number: the caller has a time limit.
+func TestMoveProgrammeMovesARelaysViewersTogether(t *testing.T) {
+	const n = 200
+	ms := NewMediaSwitch()
+	src := newTestCascadeSource("stream-r")
+	ms.AddSource("stream-r", src)
+
+	// One real control channel, shared by all viewers, so that each of them waits for its
+	// message to go out.
+	app := connectViewerApp(t, NewMediaSwitch(), "carrier", true)
+	app.v.mu.RLock()
+	control := app.v.control
+	app.v.mu.RUnlock()
+	got := make(chan int, 1)
+	go func() {
+		count := 0
+		for count < n {
+			select {
+			case raw := <-app.messages:
+				if raw == moveMessage("stream-r", "drain") {
+					count++
+				}
+			case <-time.After(3 * time.Second):
+				got <- count
+				return
+			}
+		}
+		got <- count
+	}()
+	for i := 0; i < n; i++ {
+		id := fmt.Sprintf("viewer-r--%d", i)
+		v, err := NewViewer(id, mustPC(t, rigSettings(5*time.Second)), ms)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v.control = control
+		v.currentSource, v.billingSource = "stream-r", "stream-r"
+		ms.AddViewer(id, v)
+	}
+
+	started := time.Now()
+	moved, err := ms.MoveProgramme("stream-r", "drain")
+	if err != nil || moved != n {
+		t.Fatalf("MoveProgramme = %d, %v; want %d", moved, err, n)
+	}
+	if took := time.Since(started); took > 2*time.Second {
+		t.Fatalf("moving %d viewers took %s", n, took)
+	}
+	if count := <-got; count != n {
+		t.Fatalf("%d of %d viewers were told to move", count, n)
+	}
+	waitUntil(t, 5*time.Second, "moved viewers leave the switch", func() bool {
+		return len(ms.ListViewers()) == 0
+	})
+	if ms.GetSource("stream-r") != Source(src) {
+		t.Fatal("the move removed the source")
+	}
+}
+
+// Only a programme that viewers can find elsewhere is moved.
+func TestMoveProgrammeRefusesAnAd(t *testing.T) {
+	ms := NewMediaSwitch()
+	ms.AddSource("ad--someone-1", newTestCascadeSource("ad--someone-1"))
+	ms.AddSource("stream-file", &fakeSource{typ: "file"})
+	for _, id := range []string{"ad--someone-1", "stream-file"} {
+		if _, err := ms.MoveProgramme(id, "drain"); err != errNotProgramme {
+			t.Errorf("%s: err = %v, want errNotProgramme", id, err)
+		}
 	}
 }

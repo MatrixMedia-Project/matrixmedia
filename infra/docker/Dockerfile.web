@@ -36,9 +36,9 @@ WORKDIR /src
 # Copy the workspace manifests first so the dependency layer caches
 # independently of source churn. tsconfig.base.json must land at /src, because
 # every packages/*/tsconfig.json does `"extends": "../../tsconfig.base.json"`.
-COPY web/package.json web/package-lock.json* web/tsconfig.base.json ./
+COPY web/package.json web/package-lock.json web/tsconfig.base.json ./
 COPY web/packages ./packages
-RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
+RUN npm ci
 
 # @matrixmedia/client MUST be built first: mm-viewer imports it as a workspace
 # dependency, and its `tsc -b` needs the emitted .d.ts. (A native build appears
@@ -62,6 +62,9 @@ RUN npm run build --workspace @matrixmedia/dashboard -- --base=/_mm/dashboard/ \
 
 # ---- stage 2: serve ---------------------------------------------------------
 FROM nginx:alpine
+# The tag moves, so a build machine can have an old copy of it, and deploy/templates/nginx.tmpl.conf
+# does not start in an nginx older than this.
+RUN printf '%s\n' 1.27.3 "$NGINX_VERSION" | sort -V -c || { echo "nginx $NGINX_VERSION is too old, 1.27.3 is needed: docker pull nginx:alpine"; exit 1; }
 COPY --from=build /src/packages/mm-dashboard/dist /usr/share/nginx/html/dashboard
 COPY --from=build /src/packages/mm-dashboard/dist-studio /usr/share/nginx/html/studio
 COPY --from=build /src/packages/mm-viewer/dist    /usr/share/nginx/html/viewer

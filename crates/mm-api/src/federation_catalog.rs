@@ -8,7 +8,7 @@
 //! list the endpoint is closed. Peer base URLs are discovered via the
 //! peer's own well-known (see `pull_peer`).
 //!
-//! The puller (`pull_peer`) is invoked on a timer from mm-server
+//! The puller (`pull_peers`) is invoked on a timer from mm-server
 //! startup for every allow-listed, non-denied peer.
 
 use axum::{
@@ -19,7 +19,9 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
+use mm_core::config::FederationConfig;
 use mm_core::error::{ErrorCode, MMError};
+use mm_core::federation::{is_allow_listed, is_deny_listed};
 
 use crate::error::ApiError;
 use crate::state::SharedState;
@@ -68,11 +70,11 @@ fn export_page(
 /// Is `origin` allowed to pull our catalogue? Deny wins; an empty
 /// allow list closes the endpoint entirely.
 pub fn origin_allowed(state: &SharedState, origin: &str) -> bool {
-    let fed = &state.config().federation;
-    if fed.deny_list.iter().any(|d| d == origin) {
-        return false;
-    }
-    fed.allow_list.iter().any(|a| a == origin)
+    may_pull(&state.config().federation, origin)
+}
+
+fn may_pull(fed: &FederationConfig, origin: &str) -> bool {
+    !is_deny_listed(origin, &fed.deny_list) && is_allow_listed(origin, &fed.allow_list)
 }
 
 async fn get_catalog(
@@ -119,6 +121,17 @@ async fn get_catalog(
         tombstones,
         next_since: next_since.to_rfc3339(),
     }))
+}
+
+/// [`pull_peer`] for each of `peers`. A failure is logged, and the next peer comes.
+pub async fn pull_peers(state: &SharedState, peers: &[String]) {
+    for peer in peers {
+        match pull_peer(state, peer).await {
+            Ok(n) if n > 0 => tracing::info!(peer, applied = n, "catalogue pull applied"),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(peer, error = %e, "catalogue pull failed"),
+        }
+    }
 }
 
 /// Pull one peer's delta into our catalogue. Entries are written with
@@ -305,6 +318,27 @@ mod tests {
             provenance: "local".into(),
             updated_at: chrono::DateTime::<chrono::Utc>::from_timestamp(at, 0).unwrap(),
         }
+    }
+
+    #[test]
+    fn a_denied_server_may_not_pull_however_its_name_is_written() {
+        let fed = |allow: &[&str], deny: &[&str]| FederationConfig {
+            allow_list: allow.iter().map(|s| s.to_string()).collect(),
+            deny_list: deny.iter().map(|s| s.to_string()).collect(),
+            ..FederationConfig::default()
+        };
+        let both = fed(&["peer.example", "peer.example:8448"], &["Peer.example"]);
+        for origin in ["peer.example", "PEER.example", "peer.example:8448"] {
+            assert!(!may_pull(&both, origin), "{origin}");
+        }
+        let allowed = fed(&["Peer.example"], &["other.example"]);
+        assert!(may_pull(&allowed, "peer.example"));
+        assert!(!may_pull(&allowed, "peer.example:8448"));
+        assert!(
+            !may_pull(&fed(&[], &[]), "peer.example"),
+            "closed without an allow list"
+        );
+        assert!(!may_pull(&allowed, ""), "no server named");
     }
 
     #[test]

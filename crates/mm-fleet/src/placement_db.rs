@@ -9,7 +9,7 @@ use sqlx::PgPool;
 
 use crate::checks::Stock;
 use crate::nodes_db::LIVE_GPU;
-use crate::placement::{ProviderFacts, ZoneFacts};
+use crate::placement::{BroadcastTranscoding, ProviderFacts, ZoneFacts};
 use crate::providers_db as pdb;
 use crate::rent::QUOTA_HOLD_SECS;
 use crate::roles::{Backend, Purpose, Role};
@@ -22,15 +22,42 @@ pub struct CooldownRow {
     pub reason: String,
 }
 
+/// Every zone on hold, one row per zone, by provider and zone: the stored capacity and quota
+/// holds, and every zone of a provider whose last relays never answered
+/// ([`crate::relay_starts`]). Where both apply, the one that ends later.
 pub async fn cooldowns(pool: &PgPool) -> sqlx::Result<Vec<CooldownRow>> {
-    let rows: Vec<(String, String, DateTime<Utc>, String)> = sqlx::query_as(
-        "SELECT provider_id, zone, until, reason FROM mm_fleet_zone_cooldown ORDER BY provider_id, zone",
-    )
-    .fetch_all(pool)
-    .await?;
-    Ok(rows
+    let rows: Vec<(String, String, DateTime<Utc>, String)> =
+        sqlx::query_as("SELECT provider_id, zone, until, reason FROM mm_fleet_zone_cooldown")
+            .fetch_all(pool)
+            .await?;
+    let mut holds: BTreeMap<(String, String), (DateTime<Utc>, String)> = rows
         .into_iter()
-        .map(|(provider_id, zone, until, reason)| CooldownRow {
+        .map(|(provider_id, zone, until, reason)| ((provider_id, zone), (until, reason)))
+        .collect();
+    for paused in crate::relay_starts::failed_starts(pool).await? {
+        let Some(until) = paused.paused_until() else {
+            continue;
+        };
+        let zones: Vec<String> =
+            sqlx::query_scalar("SELECT zone FROM mm_fleet_provider_zones WHERE provider_id = $1")
+                .bind(&paused.provider_id)
+                .fetch_all(pool)
+                .await?;
+        for zone in zones {
+            let pause = (until, crate::relay_starts::HOLD_REASON.to_string());
+            holds
+                .entry((paused.provider_id.clone(), zone))
+                .and_modify(|hold| {
+                    if hold.0 < until {
+                        *hold = pause.clone();
+                    }
+                })
+                .or_insert(pause);
+        }
+    }
+    Ok(holds
+        .into_iter()
+        .map(|((provider_id, zone), (until, reason))| CooldownRow {
             provider_id,
             zone,
             until,
@@ -241,11 +268,22 @@ pub async fn relay_capacity(pool: &PgPool) -> sqlx::Result<Option<u32>> {
 pub struct PgTranscodeSupply {
     pool: PgPool,
     config: mm_core::config_handle::ConfigHandle,
+    transcoding: BroadcastTranscoding,
 }
 
 impl PgTranscodeSupply {
     pub fn new(pool: PgPool, config: mm_core::config_handle::ConfigHandle) -> Self {
-        Self { pool, config }
+        Self {
+            pool,
+            config,
+            transcoding: BroadcastTranscoding::default(),
+        }
+    }
+
+    /// For tests of the supply rules, which are kept for the day it is built.
+    pub fn with_broadcast_transcoding(mut self, transcoding: BroadcastTranscoding) -> Self {
+        self.transcoding = transcoding;
+        self
     }
 }
 
@@ -271,8 +309,10 @@ impl crate::runner::TranscodeSupply for PgTranscodeSupply {
             max_gpu_nodes: cfg.fleet.max_gpu_nodes,
             gpu_nodes_live: live,
         };
-        Ok(!crate::placement::eligible(&facts, &req, &limits)
-            .candidates
-            .is_empty())
+        Ok(
+            !crate::placement::eligible_when(&facts, &req, &limits, self.transcoding)
+                .candidates
+                .is_empty(),
+        )
     }
 }

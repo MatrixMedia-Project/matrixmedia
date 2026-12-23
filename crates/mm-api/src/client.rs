@@ -26,13 +26,18 @@ use mm_sfu::{
 
 use crate::error::ApiError;
 use crate::middleware::{AdminAuth, AuthUser};
+use crate::rate_limit::{AD_REQUESTS_PER_MINUTE, SignupRateLimiter};
+use crate::recording_links::RecordingLinks;
+use crate::recording_start::{
+    RecordingStart, StartFailure, TIER_NOW, begin_row, recording_min_tier, recording_part,
+};
 use crate::state::SharedState;
 
 // ---------------------------------------------------------------------------
 // Shared state for auth handlers (legacy, kept for auth endpoints)
 // ---------------------------------------------------------------------------
 
-/// Shared state needed by the auth handlers.
+/// Shared state needed by the auth handlers, and the limit `get_recording` keeps.
 ///
 /// Passed to routes via `axum::Extension<Arc<ClientState>>`.
 pub struct ClientState {
@@ -47,6 +52,9 @@ pub struct ClientState {
     /// Separate from `token_cache` because federated validations use a
     /// longer TTL (see `FederationConfig::validation_cache_ttl_secs`).
     pub federated_token_cache: TokenCache,
+    /// Ads per person that come with recordings. Not shared with `GET /streams/{id}/ad-decision`:
+    /// looking through recordings must not cost a creator the ads of a live stream.
+    recording_ads: SignupRateLimiter,
 }
 
 // ---------------------------------------------------------------------------
@@ -253,6 +261,8 @@ pub struct ParticipantsResponse {
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct ParticipantEntry {
     pub id: String,
+    /// Matrix user ID. A share-link guest has none and is shown as `guest-` and eight
+    /// characters, a different label for each guest.
     pub user_id: String,
     pub role: String,
     pub joined_at: String,
@@ -286,13 +296,17 @@ pub struct RecordingResponse {
     pub duration_ms: Option<i64>,
     pub size_bytes: Option<i64>,
     /// Preferred playback URL: signed CDN URL if available, otherwise
-    /// the raw MXC URL, otherwise `None`.
+    /// the raw MXC URL, otherwise the server's own file, otherwise `None`.
+    /// A link to the server's own file ends after 12 to 13 hours, as do
+    /// `mp4_url` and `caption_urls`: use it as it is, query part included,
+    /// and ask again for a new one instead of storing it.
     pub playback_url: Option<String>,
     pub mxc_url: Option<String>,
     /// Poster frame URL extracted at finalise time (`-ss 3s` then a
     /// 0.5s fallback). Only present for `local` storage with status
     /// `ready` and a `.webm` file (mm-switch path); LiveKit egress
-    /// MP4s don't get a thumbnail right now.
+    /// MP4s don't get a thumbnail right now. Unlike the playable URLs this
+    /// link does not end. Never derive it from `playback_url`.
     pub thumbnail_url: Option<String>,
     /// H.264/AAC faststart MP4 rendition transcoded by mm-switch at
     /// finalise (V030). Present only when the transcode is ready;
@@ -323,9 +337,10 @@ pub struct RecordingResponse {
     pub summary: Option<String>,
     pub created_at: String,
     /// Per-content tier gate (V026). `None` = free; `Some(n)` = requires
-    /// an active subscription at level >= n. Inherited from the parent
-    /// stream's gate at recording-create time. Clients use this to show a
-    /// paywall before playback.
+    /// an active subscription at level >= n. Set when the recording starts,
+    /// to the strictest of the stream's tier, the stream's gate and the
+    /// creator's default for recordings; a gate on the recording itself
+    /// replaces it. Clients use this to show a paywall before playback.
     pub min_tier_level: Option<i32>,
     /// Anonymous share-link Lightning price in sats (V059). `None` = no
     /// anonymous paywall; `Some(n)` = a share-link viewer must settle an
@@ -339,53 +354,29 @@ pub struct RecordingResponse {
 }
 
 impl RecordingResponse {
-    fn from_recording(r: Recording, public_url: &str) -> Self {
-        // Build playback URL: prefer cdn_url, then mxc_url, then derive
-        // from local storage_key (e.g. /data/recordings/abc.mp4 → /_mm/recordings/abc.mp4).
+    /// `links` signs the playable URLs, so call this only for a viewer who passed the access
+    /// check, or strip them again with [`Self::withhold_url`].
+    pub fn from_recording(r: Recording, links: &RecordingLinks) -> Self {
+        let served = r.storage_backend == "local" && r.status == "ready";
+        // Prefer cdn_url, then mxc_url, then the local file
+        // (/data/recordings/abc.webm → /_mm/recordings/abc.webm?exp=..&sig=..).
         let playback_url = r
             .cdn_url
             .clone()
             .or_else(|| r.mxc_url.clone())
-            .or_else(|| {
-                if r.storage_backend == "local" && r.status == "ready" {
-                    // storage_key is e.g. "/data/recordings/{id}.mp4"
-                    let filename = r.storage_key.rsplit('/').next()?;
-                    Some(format!("{public_url}/_mm/recordings/{filename}"))
-                } else {
-                    None
-                }
-            });
-        // Thumbnail derived from the storage_key — replace .webm/.mp4
-        // suffix with .jpg. The file is generated by mm-switch's
-        // WebMRecorder.Finalise (best-effort ffmpeg) and served by
-        // the same nginx mount as the playback file.
-        let thumbnail_url = if r.storage_backend == "local" && r.status == "ready" {
-            r.storage_key
-                .rsplit('/')
-                .next()
-                .map(|filename| {
-                    let stem = filename
-                        .strip_suffix(".webm")
-                        .or_else(|| filename.strip_suffix(".mp4"))
-                        .unwrap_or(filename);
-                    format!("{public_url}/_mm/recordings/{stem}.jpg")
-                })
-        } else {
-            None
-        };
-        // MP4 rendition URL — same stem-swap trick as thumbnail_url;
-        // gated on mp4_status so we never hand out a URL that 404s.
-        let mp4_url = if r.storage_backend == "local"
-            && r.status == "ready"
-            && r.mp4_status == "ready"
-        {
-            r.storage_key.rsplit('/').next().map(|filename| {
-                let stem = filename.strip_suffix(".webm").unwrap_or(filename);
-                format!("{public_url}/_mm/recordings/{stem}.mp4")
-            })
-        } else {
-            None
-        };
+            .or_else(|| served.then(|| links.signed(&r.storage_key)).flatten());
+        // The poster frame lies next to the recording as {stem}.jpg. mm-switch's
+        // WebMRecorder.Finalise writes it (best-effort ffmpeg). Its link is not signed.
+        let stem = r
+            .storage_key
+            .strip_suffix(".webm")
+            .or_else(|| r.storage_key.strip_suffix(".mp4"))
+            .unwrap_or(&r.storage_key);
+        let thumbnail_url = served.then(|| links.picture(&format!("{stem}.jpg"))).flatten();
+        // MP4 rendition: gated on mp4_status so we never hand out a URL that 404s.
+        let mp4_url = (served && r.mp4_status == "ready")
+            .then(|| links.signed(&format!("{stem}.mp4")))
+            .flatten();
         Self {
             id: r.id,
             stream_id: r.stream_id,
@@ -423,15 +414,12 @@ impl RecordingResponse {
     pub fn with_captions(
         mut self,
         recording: &Recording,
-        public_url: &str,
+        links: &RecordingLinks,
         tracks: &[mm_db::models::CaptionTrack],
     ) -> Self {
         if recording.storage_backend == "local" && recording.status == "ready" {
-            self.caption_urls = crate::caption_tracker::caption_urls_for(
-                public_url,
-                &recording.id,
-                tracks,
-            );
+            self.caption_urls =
+                crate::caption_tracker::caption_urls_for(links, &recording.id, tracks);
         }
         for t in tracks.iter().filter(|t| t.recording_id == recording.id) {
             if let Some(s) = t.summary_text.as_deref().filter(|s| !s.is_empty()) {
@@ -473,13 +461,6 @@ impl RecordingResponse {
     }
 }
 
-impl From<Recording> for RecordingResponse {
-    fn from(r: Recording) -> Self {
-        // Fallback without public_url context (used by admin endpoints).
-        Self::from_recording(r, "")
-    }
-}
-
 /// Response for `GET /rooms/{room_id}/recordings`.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct RecordingsResponse {
@@ -502,6 +483,7 @@ pub fn routes(state: SharedState) -> Router {
         homeserver_client: state.hs_client.clone(),
         token_cache: TokenCache::default(),
         federated_token_cache: TokenCache::new(10_000, fed_ttl),
+        recording_ads: SignupRateLimiter::per_minute(AD_REQUESTS_PER_MINUTE),
     });
 
     let (router, _openapi) = api_router().split_for_parts();
@@ -750,88 +732,6 @@ pub fn starting_media_path(cfg: &mm_core::config::Config) -> mm_core::config::Me
     mm_core::fleet::media_path::effective(cfg.fleet.media_path, cfg.fleet.mode)
 }
 
-/// Whether `id` is shaped like a Matrix room id: `!` and an opaque part, with or
-/// without the `:server` suffix (room v12 ids have none), at most 255 bytes, and
-/// no whitespace, control characters, `/`, `?` or `#`. A cheap first filter only:
-/// the real gate is the exact match against the caller's joined rooms.
-fn is_matrix_room_id(id: &str) -> bool {
-    id.len() > 1
-        && id.len() <= 255
-        && id.starts_with('!')
-        && !id.chars().any(|c| c.is_whitespace() || c.is_control() || c == '/' || c == '?' || c == '#')
-}
-
-/// Refuses unless `user_id` may go live in `matrix_room_id` (SEARCH-18): a Matrix
-/// room id (else 400) the user has joined, per Synapse's admin `joined_rooms`.
-/// Without this, any signed-in user could start a stream "in" a room they are not
-/// in: the bot would announce it there and a listed channel would show it in search.
-///
-/// Fails closed, like every membership gate here (owner ruling 2026-10-06: never
-/// 503). No admin token, a failed lookup and "not joined" are all `MM_FORBIDDEN`,
-/// each with its own message and a warning, so neither the caller nor the operator
-/// is told to "join" a room they are in. Used by every stream start (app and WHIP
-/// ingest) and when a WHIP default room is set.
-pub(crate) async fn require_joined_room(
-    cfg: &mm_core::config::Config,
-    user_id: &str,
-    matrix_room_id: &str,
-) -> Result<(), ApiError> {
-    if !is_matrix_room_id(matrix_room_id) {
-        tracing::warn!(user_id, room_id_len = matrix_room_id.len(), "go-live refused: room_id is not a Matrix room id");
-        return Err(MMError::api(ErrorCode::InvalidRequest, "room_id must be a Matrix room id").into());
-    }
-    if cfg.matrix.synapse_admin_token.is_empty() {
-        tracing::warn!(user_id, room_id = matrix_room_id, "go-live refused: room membership cannot be checked (MM_SYNAPSE_ADMIN_TOKEN is not set)");
-        return Err(MMError::api(
-            ErrorCode::Forbidden,
-            "this server cannot check room membership (MM_SYNAPSE_ADMIN_TOKEN is not set), so it cannot start streams",
-        )
-        .into());
-    }
-    match crate::membership::synapse_joined_rooms(
-        mm_core::http::shared(),
-        &cfg.matrix.homeserver_url,
-        &cfg.matrix.synapse_admin_token,
-        user_id,
-    )
-    .await
-    {
-        Ok(rooms) if rooms.iter().any(|r| r == matrix_room_id) => Ok(()),
-        Ok(_) => {
-            tracing::warn!(user_id, room_id = matrix_room_id, "go-live refused: the user has not joined the room");
-            Err(MMError::api(ErrorCode::Forbidden, "join the room before going live in it").into())
-        }
-        Err(e) => {
-            tracing::warn!(user_id, room_id = matrix_room_id, error = %e, "go-live refused: the room membership lookup failed");
-            Err(MMError::api(
-                ErrorCode::Forbidden,
-                "room membership could not be checked right now; try again shortly",
-            )
-            .into())
-        }
-    }
-}
-
-#[cfg(test)]
-mod room_id_shape_tests {
-    use super::is_matrix_room_id;
-
-    #[test]
-    fn room_ids_of_every_version_pass() {
-        assert!(is_matrix_room_id("!pwvCnMXTLiIieaxiku:steegler.com"));
-        assert!(is_matrix_room_id("!p_p8Z4wAR6dA86s3PL6OznNwFejJNSwUg_Plo8pLTAo"));
-    }
-
-    #[test]
-    fn anything_else_is_refused() {
-        for bad in ["", "!", "pwvCnMX:steegler.com", "#alias:steegler.com", "@user:s", "!a b:s", "!a/b:s", "!a?x", "!a#x", "!a\n:s"] {
-            assert!(!is_matrix_room_id(bad), "{bad:?}");
-        }
-        assert!(!is_matrix_room_id(&format!("!{}", "a".repeat(255))), "over 255 bytes");
-        assert!(is_matrix_room_id(&format!("!{}", "a".repeat(254))), "exactly 255 bytes is fine");
-    }
-}
-
 pub(crate) async fn create_stream_record(
     state: &SharedState,
     host_user_id: &mm_core::types::UserId,
@@ -847,7 +747,7 @@ pub(crate) async fn create_stream_record(
 
     // Only a joined member of a real room goes live in it (SEARCH-18). Runs before
     // any Matrix call or write below.
-    require_joined_room(&cfg, &host_user_id.0, matrix_room_id).await?;
+    crate::access::require_joined_room(&cfg, &host_user_id.0, matrix_room_id).await?;
 
     // Per-room stream-host permission check (no-op when room is in 'open' mode).
     crate::rooms::check_can_host(state, matrix_room_id, &host_user_id.0).await?;
@@ -974,22 +874,20 @@ pub(crate) async fn create_stream_record(
         .await?;
 
     // Apply min-tier gating: explicit value wins; otherwise fall back to the
-    // creator's stored default. 0 = open, no gate created.
+    // creator's stored default. 0 = open, no gate created. With payments off the
+    // gate does not close the live stream, but its recording takes the tier over.
     let effective_min_tier = match min_tier {
         Some(v) if (0..=5).contains(&v) => v,
         Some(_) => 0,
-        None => match state.pg_pool.as_ref() {
-            Some(pool) => sqlx::query_scalar::<_, i32>(
-                "SELECT default_stream_min_tier FROM mm_creator_defaults WHERE creator_user_id = $1",
-            )
-            .bind(host_user_id.0.as_str())
-            .fetch_optional(pool)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or(0),
-            None => 0,
-        },
+        None => sqlx::query_scalar::<_, i32>(
+            "SELECT default_stream_min_tier FROM mm_creator_defaults WHERE creator_user_id = $1",
+        )
+        .bind(host_user_id.0.as_str())
+        .fetch_optional(&state.db_pool)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(0),
     };
     if effective_min_tier > 0 {
         if let Err(e) = state
@@ -1242,7 +1140,7 @@ async fn create_stream(
     Json(body): Json<CreateStreamRequest>,
 ) -> Result<(axum::http::StatusCode, Json<CreateStreamResponse>), ApiError> {
     // E3 moderation: suspended users may not start a stream.
-    if mm_db::moderation_db::is_user_suspended(&state.signup_pool, &auth.user_id.0)
+    if mm_db::moderation_db::is_user_suspended(&state.db_pool, &auth.user_id.0)
         .await
         .unwrap_or(false)
     {
@@ -1294,7 +1192,7 @@ async fn create_stream(
         let mut default_category: Option<uuid::Uuid> = None;
         let mut default_language: Option<String> = None;
         let mut default_rating: Option<String> = None;
-        if let Some(pool) = state.pg_pool.as_ref() {
+        if let Some(pool) = state.payments_pool() {
             let row: Option<(Option<uuid::Uuid>, Option<String>, Option<String>)> =
                 sqlx::query_as(
                     "SELECT default_category_id, default_language, default_content_rating \
@@ -1522,11 +1420,9 @@ async fn create_stream(
     // press. The switch stores pre-publish consent and attaches the tap when
     // the source registers; consent also rides record-start, so a failed
     // push only logs. Fail-closed: unreadable consent means no push.
-    if let (Some(pool), Some(switch)) =
-        (state.pg_pool.as_ref(), state.origin_switch())
-    {
+    if let Some(switch) = state.origin_switch() {
         let wants_live_captions: bool =
-            mm_db::captions_db::for_broadcast(pool, &stream.id)
+            mm_db::captions_db::for_broadcast(&state.db_pool, &stream.id)
                 .await
                 .map(|b| b.map(|b| b.opt_in.opted_in()).unwrap_or(false))
                 .unwrap_or(false);
@@ -1601,6 +1497,49 @@ pub(crate) async fn visible_stream_or_404(
     visible_stream(&ViewerGate::from_state(state, &cfg), id, caller).await
 }
 
+/// Who may see which live stream, as (stream, person): [`watched_stream_or_404`] let them in
+/// less than two minutes ago. Nobody is in here for having been refused.
+static LET_IN: std::sync::LazyLock<moka::future::Cache<(String, String), ()>> =
+    std::sync::LazyLock::new(|| {
+        moka::future::Cache::builder()
+            .max_capacity(50_000)
+            .time_to_live(std::time::Duration::from_secs(120))
+            .build()
+    });
+
+/// [`visible_stream_or_404`] for what every viewer asks again and again while they watch. For
+/// a live stream a yes holds for two minutes, so that the homeserver gets fewer questions.
+pub(crate) async fn watched_stream_or_404(
+    state: &SharedState,
+    id: &str,
+    caller: &mm_core::types::UserId,
+) -> Result<mm_db::models::Stream, ApiError> {
+    let key = (id.to_string(), caller.0.clone());
+    if LET_IN.get(&key).await.is_some()
+        && let Some(stream) = state.db.get_stream(&StreamId(id.to_string())).await?
+        && stream.status == "active"
+    {
+        return Ok(stream);
+    }
+    let stream = visible_stream_or_404(state, id, caller).await?;
+    if stream.status == "active" {
+        LET_IN.insert(key, ()).await;
+    }
+    Ok(stream)
+}
+
+#[cfg(test)]
+mod let_in_tests {
+    /// Two minutes from the yes itself: polling must not make it last longer.
+    #[test]
+    fn a_yes_holds_for_two_minutes_however_often_it_is_used() {
+        let policy = super::LET_IN.policy();
+        assert_eq!(policy.time_to_live(), Some(std::time::Duration::from_secs(120)));
+        assert_eq!(policy.time_to_idle(), None);
+        assert!(policy.max_capacity().is_some(), "bounded");
+    }
+}
+
 async fn visible_stream(
     gate: &ViewerGate<'_>,
     id: &str,
@@ -1645,10 +1584,10 @@ pub struct ViewerGate<'a> {
     pub entitlements: Option<&'a mm_payment::EntitlementService>,
     pub permissions_cache:
         &'a moka::future::Cache<(String, String), mm_core::permissions::TierPermissions>,
-    pub pg_pool: Option<&'a sqlx::PgPool>,
-    /// The always-present pool share grants live on (`state.signup_pool`),
-    /// NOT the monetization-gated `pg_pool`: a public share link must work
-    /// on a deployment with monetization off.
+    /// `None` with payments off: nobody's tier is looked up then.
+    pub payments_pool: Option<&'a sqlx::PgPool>,
+    /// The pool share grants live on, NOT [`Self::payments_pool`]: a public
+    /// share link must work on a deployment with monetization off.
     pub share_pool: &'a sqlx::PgPool,
 }
 
@@ -1662,8 +1601,8 @@ impl<'a> ViewerGate<'a> {
             monetization_enabled: cfg.monetization.enabled,
             entitlements: state.entitlement_service.as_deref(),
             permissions_cache: &state.permissions_cache,
-            pg_pool: state.pg_pool.as_ref(),
-            share_pool: &state.signup_pool,
+            payments_pool: state.payments_pool(),
+            share_pool: &state.db_pool,
         }
     }
 }
@@ -1753,7 +1692,7 @@ pub async fn authorize_viewer(
         {
             crate::middleware::tier_gate::require_permission_in(
                 gate.permissions_cache,
-                gate.pg_pool,
+                gate.payments_pool,
                 &caller.0,
                 &stream.host_user_id,
                 &room.matrix_room_id,
@@ -1781,6 +1720,20 @@ pub async fn authorize_viewer(
         return Err(MMError::api(ErrorCode::RoomFull, "room has reached maximum capacity").into());
     }
     Ok(stream)
+}
+
+/// The tier [`authorize_viewer`] asks of a viewer of `stream_id`, as stored now; `None` or 0 is
+/// free. For telling people about a stream, never for letting them in.
+pub(crate) async fn tier_to_watch(
+    state: &SharedState,
+    stream_id: &str,
+) -> Result<Option<i32>, MMError> {
+    mm_db::monetization_db::tier_to_watch(&state.db_pool, stream_id, gates_count(state)).await
+}
+
+/// Does [`authorize_viewer`] ask anybody for the gate on a stream?
+pub(crate) fn gates_count(state: &SharedState) -> bool {
+    state.entitlement_service.is_some() && state.config().monetization.enabled
 }
 
 /// The stream `id` and its grant, if an anonymous caller holding share
@@ -1983,6 +1936,20 @@ fn is_grant_seat(user_id: &str, grant_id: &str) -> bool {
     let base = format!("guest:{}", canonical_grant_id(grant_id));
     user_id == base || user_id.starts_with(&format!("{base}:"))
 }
+
+/// The name other people see for the seat `user_id`, when it is a share-link guest's:
+/// `guest-` and the SHA-256 of the seat's name in hex. The seat's name is internal; other
+/// people see this label. The database keeps the real name: seats are found by it. `None`
+/// for a member, who is shown under their Matrix id.
+fn guest_alias(user_id: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    user_id
+        .starts_with("guest:")
+        .then(|| format!("guest-{}", hex::encode(Sha256::digest(user_id))))
+}
+
+/// How much of a [`guest_alias`] a list shows: `guest-` and eight digits.
+const GUEST_LABEL_LEN: usize = "guest-".len() + 8;
 
 /// The stream `id`, if an anonymous caller holding share grant `grant_id`
 /// may watch it (`POST /streams/{id}/public-join`). The public counterpart
@@ -2552,10 +2519,10 @@ mod writable_discoverable_tests {
 
 /// PATCH /streams/{id} -- Edit title/category/tags/language/rating and the
 /// unlist switch before, during or after a broadcast. Host, or a room manager
-/// (power level >= 50 in the stream's room); listing an unlisted stream again
-/// is the host's alone. An absent field is kept; `null` clears `category_id`
-/// and `language`, `[]` clears `tags`. The title is trimmed and must be 1 to
-/// 140 characters; `"title": null` keeps it. A PATCH with no field to change
+/// (in the stream's room, with power level >= 50 there); listing an unlisted
+/// stream again is the host's alone. An absent field is kept; `null` clears
+/// `category_id` and `language`, `[]` clears `tags`. The title is trimmed and
+/// must be 1 to 140 characters; `"title": null` keeps it. A PATCH with no field to change
 /// answers the stream as stored and changes nothing. At most 10 edits per
 /// stream per minute (a burst; the quota refills over the minute). A live
 /// stream's marker is republished with a bumped generation, keeping every
@@ -2573,7 +2540,7 @@ mod writable_discoverable_tests {
     responses(
         (status = 200, description = "Updated stream info", body = StreamResponse),
         (status = 400, description = "MM_INVALID_REQUEST: the trimmed title is empty or longer than 140 characters (`title must be 1 to 140 characters`), or `content_rating` is neither `general` nor `mature`. Nothing is stored", body = ErrorResponse),
-        (status = 401, description = "Missing/invalid MM JWT; or MM_FORBIDDEN: the caller is neither the host nor a room manager, or a moderator forced the stream's rating and the PATCH carries a different `content_rating` (resending the stored one is accepted), or a room manager sends `discoverable: true` for an unlisted stream (only the host lists it again; resending `true` for a listed stream is accepted). Nothing is stored", body = ErrorResponse),
+        (status = 401, description = "Missing/invalid MM JWT; or MM_FORBIDDEN: the caller is neither the host nor a room manager, or whether they are in the room could not be checked, or a moderator forced the stream's rating and the PATCH carries a different `content_rating` (resending the stored one is accepted), or a room manager sends `discoverable: true` for an unlisted stream (only the host lists it again; resending `true` for a listed stream is accepted). Nothing is stored", body = ErrorResponse),
         (status = 404, description = "Stream not found", body = ErrorResponse),
         (status = 429, description = "MM_RATE_LIMITED: more than 10 edits to this stream within a minute (`too many changes to this stream; try again in a minute`, with `retry_after_ms`). Counted per stream after every MM_FORBIDDEN refusal, so a refused caller spends none of the host's edits; a PATCH with no field to change spends none either. Nothing is stored", body = ErrorResponse),
     ),
@@ -2612,6 +2579,12 @@ async fn update_stream_info(
             "only the stream host or a room manager can edit stream info",
         )
         .into());
+    }
+    // The level of someone who left the room is still listed there.
+    if stream.host_user_id != auth.user_id.0
+        && let Some(room_id) = &matrix_room_id
+    {
+        crate::access::require_in_room(&cfg, auth.user_id.0.as_str(), room_id).await?;
     }
     // No field to change: no edit. Nothing is written or republished, and no edit is spent.
     if body.title.is_none()
@@ -2729,7 +2702,7 @@ async fn update_stream_info(
     // for it.
     let new_category = body.category_id.flatten();
     if title.is_some() || new_category.is_some() {
-        let pool = state.signup_pool.clone();
+        let pool = state.db_pool.clone();
         let stream_id = stream.id.clone();
         let title = title.map(str::to_string);
         let body_line = title
@@ -2907,7 +2880,7 @@ async fn resume_stream(
     Path(id): Path<String>,
 ) -> Result<Json<CreateStreamResponse>, ApiError> {
     // Parity with create_stream: suspended users may not (re)publish.
-    if mm_db::moderation_db::is_user_suspended(&state.signup_pool, &auth.user_id.0)
+    if mm_db::moderation_db::is_user_suspended(&state.db_pool, &auth.user_id.0)
         .await
         .unwrap_or(false)
     {
@@ -3143,14 +3116,16 @@ async fn issue_viewer_join(
         num_participants: stream.participant_count as u32,
     };
 
-    // Generate SFU token with subscriber (viewer) permissions.
+    // Generate SFU token with subscriber (viewer) permissions. LiveKit shows this identity
+    // to everyone in the room. A guest gets the whole alias, not the short label: LiveKit
+    // disconnects a participant when another one joins under the same identity.
     let sfu_token = state
         .sfu
         .generate_token(
             &sfu_room,
             &ParticipantInfo {
                 sfu_participant_id: participant.id.clone(),
-                identity: user_id.0.clone(),
+                identity: guest_alias(&user_id.0).unwrap_or_else(|| user_id.0.clone()),
                 name: None,
             },
             ParticipantPermissions::viewer(),
@@ -3559,7 +3534,7 @@ async fn create_share_grant(
         sqlx::query("UPDATE mm_streams SET link_access = $1 WHERE id = $2")
             .bind(requested)
             .bind(&stream.id)
-            .execute(&state.signup_pool)
+            .execute(&state.db_pool)
             .await
             .map_err(|e| MMError::Database(e.to_string()))?;
         link_access = requested.to_string();
@@ -3578,7 +3553,7 @@ async fn create_share_grant(
     let grant_id = mm_db::share_grants_db::new_share_grant_id();
     let expires_at = chrono::Utc::now() + chrono::Duration::seconds(ttl_secs);
     mm_db::share_grants_db::insert_share_grant(
-        &state.signup_pool,
+        &state.db_pool,
         &grant_id,
         "stream",
         &stream.id,
@@ -3636,7 +3611,7 @@ async fn delete_share_grant(
         .into());
     }
 
-    let grant = mm_db::share_grants_db::grant_by_id(&state.signup_pool, &grant_id)
+    let grant = mm_db::share_grants_db::grant_by_id(&state.db_pool, &grant_id)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?
         .ok_or_else(|| MMError::api(ErrorCode::NotFound, "share grant not found"))?;
@@ -3644,7 +3619,7 @@ async fn delete_share_grant(
         return Err(MMError::api(ErrorCode::NotFound, "share grant not found").into());
     }
 
-    mm_db::share_grants_db::revoke_share_grant(&state.signup_pool, &grant_id)
+    mm_db::share_grants_db::revoke_share_grant(&state.db_pool, &grant_id)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?;
 
@@ -3835,7 +3810,7 @@ async fn create_recording_share_grant(
         sqlx::query("UPDATE mm_recordings SET link_access = $1 WHERE id = $2")
             .bind(requested)
             .bind(&recording.id)
-            .execute(&state.signup_pool)
+            .execute(&state.db_pool)
             .await
             .map_err(|e| MMError::Database(e.to_string()))?;
         link_access = requested.to_string();
@@ -3854,7 +3829,7 @@ async fn create_recording_share_grant(
     let grant_id = mm_db::share_grants_db::new_share_grant_id();
     let expires_at = chrono::Utc::now() + chrono::Duration::seconds(ttl_secs);
     mm_db::share_grants_db::insert_share_grant(
-        &state.signup_pool,
+        &state.db_pool,
         &grant_id,
         "recording",
         &recording.id,
@@ -3912,7 +3887,7 @@ async fn delete_recording_share_grant(
         .into());
     }
 
-    let grant = mm_db::share_grants_db::grant_by_id(&state.signup_pool, &grant_id)
+    let grant = mm_db::share_grants_db::grant_by_id(&state.db_pool, &grant_id)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?
         .ok_or_else(|| MMError::api(ErrorCode::NotFound, "share grant not found"))?;
@@ -3920,7 +3895,7 @@ async fn delete_recording_share_grant(
         return Err(MMError::api(ErrorCode::NotFound, "share grant not found").into());
     }
 
-    mm_db::share_grants_db::revoke_share_grant(&state.signup_pool, &grant_id)
+    mm_db::share_grants_db::revoke_share_grant(&state.db_pool, &grant_id)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?;
 
@@ -3981,15 +3956,14 @@ async fn public_view_recording(
             // only happens for a `*_PAID` grant), so it rides as-is.
             let (recording, _grant) =
                 public_recording_or_404(&gate, &recording_id, &body.grant_id).await?;
-            let public_url = cfg.server.public_url.as_deref().unwrap_or("");
+            let links = RecordingLinks::from_config(&cfg);
             return Ok(Json(
-                RecordingResponse::from_recording(recording, public_url).withhold_url(),
+                RecordingResponse::from_recording(recording, &links).withhold_url(),
             ));
         }
         Err(err) => return Err(err),
     };
 
-    let public_url = cfg.server.public_url.as_deref().unwrap_or("");
     // Ready caption tracks (V057). Degrades to no tracks on failure — the
     // recording itself must stay servable when captions are unavailable.
     let caption_tracks = match state.db.get_ready_caption_tracks(&[recording.id.clone()]).await {
@@ -4000,8 +3974,9 @@ async fn public_view_recording(
             Vec::new()
         }
     };
-    let resp = RecordingResponse::from_recording(recording.clone(), public_url)
-        .with_captions(&recording, public_url, &caption_tracks);
+    let links = RecordingLinks::from_config(&cfg);
+    let resp = RecordingResponse::from_recording(recording.clone(), &links)
+        .with_captions(&recording, &links, &caption_tracks);
 
     Ok(Json(resp))
 }
@@ -4015,7 +3990,7 @@ async fn public_view_recording(
 // donations. Settlement mints a bearer
 // access token (only its hash is stored) that the public gates accept
 // via require_paywall_admission. Claims live in mm_paywall_claims on
-// the always-present signup pool, like share grants; invoice creation
+// the server's own pool, like share grants; invoice creation
 // needs the payment rails, so it (and setting a price) requires
 // monetization — clearing a price never does.
 // ---------------------------------------------------------------------------
@@ -4158,7 +4133,7 @@ async fn set_paywall_price(
     ))
     .bind(paywall_price_sats)
     .bind(target_id)
-    .execute(&state.signup_pool)
+    .execute(&state.db_pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
     Ok(())
@@ -4176,7 +4151,7 @@ async fn scoped_paywall_claim(
     claim_id: &str,
 ) -> Result<mm_db::paywall_db::PaywallClaim, ApiError> {
     let not_found = || MMError::api(ErrorCode::NotFound, "paywall claim not found");
-    let claim = mm_db::paywall_db::claim_by_id(&state.signup_pool, claim_id)
+    let claim = mm_db::paywall_db::claim_by_id(&state.db_pool, claim_id)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?
         .ok_or_else(not_found)?;
@@ -4186,7 +4161,7 @@ async fn scoped_paywall_claim(
     if claim.kind != kind || claim.target_id != target_id || !grant_ok {
         return Err(not_found().into());
     }
-    let grant = mm_db::share_grants_db::grant_by_id(&state.signup_pool, grant_id)
+    let grant = mm_db::share_grants_db::grant_by_id(&state.db_pool, grant_id)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?
         .ok_or_else(not_found)?;
@@ -4210,7 +4185,7 @@ async fn settle_paywall_claim(
     let token = mm_db::paywall_db::new_access_token();
     let hash = mm_db::paywall_db::hash_access_token(&token);
     let rows = mm_db::paywall_db::settle_claim_with_token(
-        &state.signup_pool,
+        &state.db_pool,
         &claim.id.to_string(),
         &claim.payment_hash,
         &hash,
@@ -4260,6 +4235,8 @@ async fn create_paywall_invoice(
         )
         .into());
     };
+    // The price and the comment below are not the viewer's, so the viewer hears no reason.
+    let unusable = |detail: String| crate::monetization::lightning_wallet_failed(addr, detail);
     let amount_msat = (price_sats as u64).saturating_mul(1_000);
     let invoice = state
         .lnurl_client
@@ -4269,7 +4246,7 @@ async fn create_paywall_invoice(
             Some("MatrixMedia share-link access"),
         )
         .await
-        .map_err(|e| MMError::Lightning(format!("LNURL-pay {addr}: {e}")))?;
+        .map_err(|e| unusable(e.to_string()))?;
     let bolt11 = invoice.pr;
     // Invoices come from the host's wallet, never from a mock rail.
     let is_mock = false;
@@ -4278,15 +4255,14 @@ async fn create_paywall_invoice(
     // cheaper invoice would settle for less than the host asked, an
     // amountless one for whatever the payer chose.
     mm_payment::bolt11::assert_invoice_amount_sats(&bolt11, price_sats as u64).map_err(|e| {
-        MMError::Lightning(format!("invoice amount does not match the paywall price: {e}"))
+        unusable(format!("invoice amount does not match the paywall price: {e}"))
     })?;
-    let payment_hash = mm_payment::bolt11::extract_payment_hash(&bolt11).map_err(|e| {
-        MMError::Lightning(format!("invoice we could not parse: {e}"))
-    })?;
+    let payment_hash = mm_payment::bolt11::extract_payment_hash(&bolt11)
+        .map_err(|e| unusable(format!("invoice we could not parse: {e}")))?;
 
     let expires_at = chrono::Utc::now() + chrono::Duration::minutes(PAYWALL_CLAIM_TTL_MINS);
     mm_db::paywall_db::insert_claim(
-        &state.signup_pool,
+        &state.db_pool,
         &claim_id,
         grant_id,
         kind,
@@ -4753,7 +4729,7 @@ fn egress_cleanup_plan(rows: &[Recording]) -> EgressCleanup {
 /// `list_egresses` returns those too, and stopping one fails with a precondition error that
 /// the SFU circuit breaker counts as an outage. An egress in a status this build does not
 /// know is stopped.
-fn egresses_to_stop(egresses: &[EgressInfo]) -> Vec<String> {
+pub(crate) fn egresses_to_stop(egresses: &[EgressInfo]) -> Vec<String> {
     egresses
         .iter()
         .filter(|e| {
@@ -5020,7 +4996,10 @@ async fn list_participants(
         .into_iter()
         .map(|p| ParticipantEntry {
             id: p.id,
-            user_id: p.user_id,
+            user_id: match guest_alias(&p.user_id) {
+                Some(alias) => alias[..GUEST_LABEL_LEN].to_string(),
+                None => p.user_id,
+            },
             role: p.role,
             joined_at: p.joined_at.to_rfc3339(),
         })
@@ -5072,7 +5051,7 @@ pub struct SetStreamTranscodeRequest {
 
 /// The opt-in lives in Postgres alongside the fleet that acts on it.
 fn transcode_pool(state: &SharedState) -> Result<&sqlx::PgPool, MMError> {
-    state.pg_pool.as_ref().ok_or_else(|| {
+    state.payments_pool().ok_or_else(|| {
         MMError::api(
             ErrorCode::FeatureDisabled,
             "transcode opt-in requires the PostgreSQL backend",
@@ -5200,16 +5179,6 @@ pub struct SetStreamCaptionsRequest {
     pub opt_in: CaptionOverride,
 }
 
-/// The opt-in lives in Postgres alongside the caption jobs that act on it.
-fn captions_pool(state: &SharedState) -> Result<&sqlx::PgPool, MMError> {
-    state.pg_pool.as_ref().ok_or_else(|| {
-        MMError::api(
-            ErrorCode::FeatureDisabled,
-            "captions opt-in requires the PostgreSQL backend",
-        )
-    })
-}
-
 fn caption_override_refused(why: CaptionOverrideRefused) -> MMError {
     match why {
         CaptionOverrideRefused::NotFound => MMError::api(ErrorCode::NotFound, "stream not found"),
@@ -5231,7 +5200,7 @@ fn caption_override_refused(why: CaptionOverrideRefused) -> MMError {
         (status = 200, description = "The broadcast's captions setting", body = StreamCaptionsResponse),
         (status = 401, description = "Missing/invalid MM JWT or caller is not the host", body = ErrorResponse),
         (status = 404, description = "Stream not found", body = ErrorResponse),
-        (status = 501, description = "No PostgreSQL backend", body = ErrorResponse),
+        (status = 501, description = "MM_FEATURE_DISABLED: only an older server, with payments off", body = ErrorResponse),
     ),
     security(("mm_jwt" = [])),
 )]
@@ -5240,8 +5209,7 @@ async fn get_stream_captions(
     State(state): State<SharedState>,
     Path(id): Path<String>,
 ) -> Result<Json<StreamCaptionsResponse>, ApiError> {
-    let pool = captions_pool(&state)?;
-    let b = mm_db::captions_db::for_broadcast(pool, &id)
+    let b = mm_db::captions_db::for_broadcast(&state.db_pool, &id)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?
         .ok_or_else(|| caption_override_refused(CaptionOverrideRefused::NotFound))?;
@@ -5267,7 +5235,7 @@ async fn get_stream_captions(
         (status = 401, description = "Missing/invalid MM JWT or caller is not the host", body = ErrorResponse),
         (status = 404, description = "Stream not found", body = ErrorResponse),
         (status = 410, description = "Stream already ended", body = ErrorResponse),
-        (status = 501, description = "No PostgreSQL backend", body = ErrorResponse),
+        (status = 501, description = "MM_FEATURE_DISABLED: only an older server, with payments off", body = ErrorResponse),
     ),
     security(("mm_jwt" = [])),
 )]
@@ -5277,12 +5245,15 @@ async fn put_stream_captions(
     Path(id): Path<String>,
     Json(body): Json<SetStreamCaptionsRequest>,
 ) -> Result<Json<StreamCaptionsResponse>, ApiError> {
-    let pool = captions_pool(&state)?;
-    let stored =
-        mm_db::captions_db::set_broadcast_override(pool, &id, &auth.user_id.0, body.opt_in)
-            .await
-            .map_err(|e| MMError::Database(e.to_string()))?
-            .map_err(caption_override_refused)?;
+    let stored = mm_db::captions_db::set_broadcast_override(
+        &state.db_pool,
+        &id,
+        &auth.user_id.0,
+        body.opt_in,
+    )
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?
+    .map_err(caption_override_refused)?;
     tracing::info!(
         stream_id = %id,
         opt_in = %body.opt_in,
@@ -5320,8 +5291,9 @@ pub struct RerunCaptionsResponse {
 /// again.
 ///
 /// Admin (operator) only: the demo role is refused, like every other
-/// acting admin endpoint. A caller without a Postgres backend gets 501
-/// (MM_FEATURE_DISABLED); an unknown recording id gets 404.
+/// acting admin endpoint. An unknown or deleted recording id gets 404. A
+/// recording that is not finished gets 409, and one that captions cannot be
+/// made of (failed, stored elsewhere, or of an encrypted stream) 400.
 #[utoipa::path(
     post,
     path = "/recordings/{id}/captions/rerun",
@@ -5329,20 +5301,21 @@ pub struct RerunCaptionsResponse {
     params(("id" = String, Path, description = "Recording id")),
     responses(
         (status = 200, description = "The source caption row is pending again", body = RerunCaptionsResponse),
+        (status = 400, description = "MM_INVALID_REQUEST: captions cannot be made of this recording; the message says why", body = ErrorResponse),
         (status = 401, description = "Missing/invalid admin credential or demo role", body = ErrorResponse),
         (status = 404, description = "Recording not found", body = ErrorResponse),
-        (status = 501, description = "No PostgreSQL backend", body = ErrorResponse),
+        (status = 409, description = "MM_STREAM_ACTIVE: the recording is not finished", body = ErrorResponse),
+        (status = 501, description = "MM_FEATURE_DISABLED: only an older server, with payments off", body = ErrorResponse),
     ),
     security(("admin_token" = [])),
 )]
-async fn rerun_recording_captions(
+pub(crate) async fn rerun_recording_captions(
     admin: AdminAuth,
     State(state): State<SharedState>,
     Path(id): Path<String>,
 ) -> Result<Json<RerunCaptionsResponse>, ApiError> {
     admin.require_admin()?;
-    let pool = captions_pool(&state)?;
-    match crate::caption_tracker::rerun_source_captions(pool, &id)
+    match crate::caption_tracker::rerun_source_captions(&state.db_pool, &id)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?
     {
@@ -5356,6 +5329,14 @@ async fn rerun_recording_captions(
         }
         crate::caption_tracker::RerunOutcome::NoRecording => {
             Err(MMError::api(ErrorCode::NotFound, "recording not found").into())
+        }
+        crate::caption_tracker::RerunOutcome::NotFinished => Err(MMError::api(
+            ErrorCode::StreamActive,
+            "This recording is not finished yet. Its captions can be made when it is.",
+        )
+        .into()),
+        crate::caption_tracker::RerunOutcome::NotPossible(why) => {
+            Err(MMError::api(ErrorCode::InvalidRequest, why).into())
         }
     }
 }
@@ -5406,11 +5387,11 @@ async fn start_recording(
         return Err(MMError::api(ErrorCode::InvalidRequest, "stream is not active").into());
     }
 
-    // The demotion ladder's gate (§17.4). This handler is the only way a recording
-    // starts or resumes, so one check here covers both. Without it, a recording the
+    // The demotion ladder's gate (§17.4), for a start and a resume. The other way a
+    // recording goes on, `recording_restart`, has the same check. Without it, a recording the
     // ladder stopped on a low balance came back the moment the host pressed record.
     if let Some(refusal) =
-        crate::ladder_actuator::recording_refusal(state.pg_pool.as_ref(), &stream.id).await
+        crate::ladder_actuator::recording_refusal(state.payments_pool(), &stream.id).await
     {
         return Err(MMError::api(ErrorCode::BalanceTooLow, refusal).into());
     }
@@ -5419,145 +5400,43 @@ async fn start_recording(
     let is_audio = stream.media_type == "audio";
 
     // Determine segment number: count existing recordings for this stream.
-    let segment: i64 = if let Some(pool) = state.pg_pool.as_ref() {
-        sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM mm_recordings WHERE stream_id = $1",
-        )
-        .bind(&stream.id)
-        .fetch_one(pool)
-        .await
-        .unwrap_or(0)
-            + 1
-    } else {
-        1
-    };
+    let segment: i64 = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM mm_recordings WHERE stream_id = $1",
+    )
+    .bind(&stream.id)
+    .fetch_one(&state.db_pool)
+    .await
+    .unwrap_or(0)
+        + 1;
 
-    // mm-switch direct-publish path: tap the existing source RTP
-    // pipe and write a single .webm per stream session. This is the
-    // path mobile + web + FluffyChat web all take.
+    // mm-switch direct-publish path: the path mobile + web + FluffyChat web all take.
     //
     // If the host published via LiveKit instead (legacy), the source
     // doesn't exist in mm-switch and we fall through to LiveKit
     // egress below (the `_seg{N}.mp4` path).
     if let Some(switch) = state.origin_switch() {
-        // Resume an in-flight recording for this stream if one exists.
-        let existing_id: Option<(String, String, String)> = if let Some(pool) = state.pg_pool.as_ref() {
-            sqlx::query_as::<_, (String, String, String)>(
-                "SELECT id, storage_key, status FROM mm_recordings \
-                 WHERE stream_id = $1 AND status IN ('recording', 'paused') \
-                 ORDER BY created_at DESC LIMIT 1",
-            )
-            .bind(&stream.id)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| MMError::Database(e.to_string()))?
-        } else {
-            None
-        };
-
-        let switch_source_id = mm_core::switch_client::switch_source_id(&stream.id);
-        // Live captions consent rides record-start so the switch tap needs
-        // no extra round trip. Fail-closed: unreadable consent means no tap.
-        let wants_live_captions: bool = if let Some(pool) = state.pg_pool.as_ref() {
-            mm_db::captions_db::for_broadcast(pool, &stream.id)
-                .await
-                .map(|b| b.map(|b| b.opt_in.opted_in()).unwrap_or(false))
-                .unwrap_or(false)
-        } else {
-            false
-        };
-        let recording_id = existing_id
-            .as_ref()
-            .map(|(id, _, _)| id.clone())
-            .unwrap_or_else(|| format!("{}_rec1", stream.id));
-        let output_path = existing_id
-            .as_ref()
-            .map(|(_, path, _)| path.clone())
-            .unwrap_or_else(|| format!("/data/recordings/{recording_id}.webm"));
-
-        // Retry up to 5x with 250ms backoff if mm-switch hasn't yet
-        // registered the source — covers the small race window where
-        // the host's local camera preview lights up (and the user can
-        // tap REC) before the publish/offer round-trip + ICE
-        // gathering finishes.
-        let mut attempt = 0;
-        let result = loop {
-            match switch.record_start_or_resume(&switch_source_id, &recording_id, wants_live_captions).await {
-                Ok(()) => break Ok(()),
-                Err(e) if e.contains("404") && attempt < 4 => {
-                    attempt += 1;
-                    tracing::debug!(
-                        stream_id = %stream.id, attempt,
-                        "mm-switch 404 — source not yet registered, retrying"
-                    );
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                    continue;
-                }
-                Err(e) => break Err(e),
-            }
-        };
-        match result {
-            Ok(()) => {
-                // Update or insert the row, flipping to 'recording'.
-                if let Some(pool) = state.pg_pool.as_ref() {
-                    if existing_id.is_some() {
-                        let _ = sqlx::query(
-                            "UPDATE mm_recordings SET status = 'recording' WHERE id = $1",
-                        )
-                        .bind(&recording_id)
-                        .execute(pool)
-                        .await;
-                    } else {
-                        let stream_title = stream.title.as_deref().unwrap_or("Untitled");
-                        let title = format!("Recording: {stream_title}");
-                        sqlx::query(
-                            "INSERT INTO mm_recordings (id, stream_id, room_id, host_user_id, status, media_type, storage_key, storage_backend, mime_type, title, egress_id, created_at, min_tier_level) \
-                             VALUES ($1, $2, $3, $4, 'recording', $5, $6, 'local', $7, $8, $9, now(), $10)",
-                        )
-                        .bind(&recording_id)
-                        .bind(&stream.id)
-                        .bind(stream.room_id.clone())
-                        .bind(&stream.host_user_id)
-                        .bind(if is_audio { "audio" } else { "video" })
-                        .bind(&output_path)
-                        .bind(if is_audio { "audio/webm" } else { "video/webm" })
-                        .bind(&title)
-                        // egress_id sentinel — distinguishes mm-switch
-                        // recordings from LiveKit egress: the end path's
-                        // egress cleanup skips them and MP4 tracking picks
-                        // them up.
-                        .bind(format!("mm-switch:{}", switch_source_id))
-                        // V026: inherit the parent stream's tier gate so the
-                        // VOD is at least as restricted as the live stream.
-                        .bind(stream.min_tier_level)
-                        .execute(pool)
-                        .await
-                        .map_err(|e| MMError::Database(e.to_string()))?;
-                    }
-                }
-                tracing::info!(
-                    recording_id = %recording_id, source = %switch_source_id,
-                    resumed = existing_id.is_some(),
-                    "mm-switch recording started/resumed"
-                );
+        let start = RecordingStart { pool: state.db_pool.clone(), switch, stream: stream.clone() };
+        match start.press().await {
+            Ok(recording_id) => {
                 return Ok(Json(StartRecordingResponse {
+                    segment: recording_part(&stream.id, &recording_id).unwrap_or(1),
                     recording_id,
-                    egress_id: format!("mm-switch:{}", switch_source_id),
+                    egress_id: format!("mm-switch:{}", mm_core::switch_client::switch_source_id(&stream.id)),
                     status: "recording".to_string(),
-                    segment: 1,
                 }));
             }
-            Err(e) => {
-                // 404 means source not in mm-switch — host probably
-                // published via LiveKit instead. Fall through to the
-                // egress path. Other errors are real.
-                if !e.contains("404") {
-                    return Err(MMError::Internal(format!("mm-switch record failed: {e}")).into());
-                }
+            Err(StartFailure::Error(e)) => return Err(e.into()),
+            Err(StartFailure::Overtaken) => {
+                return Err(MMError::api(ErrorCode::InvalidRequest, "stream is not active").into());
+            }
+            Err(StartFailure::NoSource) => {
                 tracing::info!(stream_id = %stream.id, "Source not in mm-switch, falling back to LiveKit egress");
             }
         }
     }
+
+    // Read before anything starts: a recording whose tier is unknown must not be made.
+    let min_tier_level = recording_min_tier(&state.db_pool, &stream).await?;
 
     // Use stream_id + segment for deterministic, grouped filenames.
     let recording_id = format!("{}_seg{}", stream.id, segment);
@@ -5584,53 +5463,27 @@ async fn start_recording(
         format!("Recording: {stream_title} (part {segment})")
     };
 
-    if let Some(pool) = state.pg_pool.as_ref() {
-        sqlx::query(
-            "INSERT INTO mm_recordings (id, stream_id, room_id, host_user_id, status, media_type, storage_key, storage_backend, mime_type, title, egress_id, created_at, min_tier_level)
-             VALUES ($1, $2, $3, $4, 'recording', $5, $6, 'local', $7, $8, $9, now(), $10)",
-        )
-        .bind(&recording_id)
-        .bind(&stream.id)
-        .bind(room_id)
-        .bind(&stream.host_user_id)
-        .bind(if is_audio { "audio" } else { "video" })
-        .bind(&output_path)
-        .bind(if is_audio { "audio/ogg" } else { "video/mp4" })
-        .bind(&title)
-        .bind(&egress_info.egress_id)
-        // V026: inherit the parent stream's tier gate so the VOD is at
-        // least as restricted as the live stream.
-        .bind(stream.min_tier_level)
-        .execute(pool)
-        .await
-        .map_err(|e| MMError::Database(e.to_string()))?;
-
-        // Apply creator's default recording min-tier as a content gate.
-        let recording_min_tier: i32 = sqlx::query_scalar::<_, i32>(
-            "SELECT default_recording_min_tier FROM mm_creator_defaults WHERE creator_user_id = $1",
-        )
-        .bind(stream.host_user_id.as_str())
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(0);
-        if recording_min_tier > 0 {
-            if let Err(e) = state
-                .db
-                .create_content_gate(
-                    "recording",
-                    &recording_id,
-                    &stream.host_user_id,
-                    recording_min_tier,
-                    120,
-                )
-                .await
-            {
-                tracing::warn!(recording_id = %recording_id, error = %e, "Failed to create recording content gate");
-            }
-        }
-    }
+    let db = |e: sqlx::Error| MMError::Database(e.to_string());
+    let mut tx = begin_row(&state.db_pool).await.map_err(db)?;
+    sqlx::query(&format!(
+        "INSERT INTO mm_recordings (id, stream_id, room_id, host_user_id, status, media_type, storage_key, storage_backend, mime_type, title, egress_id, created_at, min_tier_level)
+         SELECT $1, s.id, $3, $4, 'recording', $5, $6, 'local', $7, $8, $9, now(), NULLIF(GREATEST($10, {TIER_NOW}), 0)
+           FROM mm_streams s WHERE s.id = $2",
+    ))
+    .bind(&recording_id)
+    .bind(&stream.id)
+    .bind(room_id)
+    .bind(&stream.host_user_id)
+    .bind(if is_audio { "audio" } else { "video" })
+    .bind(&output_path)
+    .bind(if is_audio { "audio/ogg" } else { "video/mp4" })
+    .bind(&title)
+    .bind(&egress_info.egress_id)
+    .bind(min_tier_level)
+    .execute(&mut *tx)
+    .await
+    .map_err(db)?;
+    tx.commit().await.map_err(db)?;
 
     tracing::info!(
         recording_id = %recording_id,
@@ -5672,6 +5525,7 @@ async fn start_recording(
         (status = 200, description = "Recording stopped", body = serde_json::Value),
         (status = 401, description = "Missing/invalid MM JWT or caller is not the host", body = ErrorResponse),
         (status = 404, description = "Stream or active recording not found", body = ErrorResponse),
+        (status = 503, description = "MM_SFU_UNAVAILABLE: the media server did not confirm it, and the recording may still be running", body = ErrorResponse),
     ),
     security(("mm_jwt" = [])),
 )]
@@ -5691,36 +5545,65 @@ async fn stop_recording(
         return Err(MMError::api(ErrorCode::Forbidden, "only the host can stop recording").into());
     }
 
-    // Find the active recording for this stream
-    let egress_id: Option<String> = if let Some(pool) = state.pg_pool.as_ref() {
-        sqlx::query_scalar(
-            "SELECT egress_id FROM mm_recordings WHERE stream_id = $1 AND status = 'recording' ORDER BY created_at DESC LIMIT 1",
-        )
-        .bind(&stream.id)
-        .fetch_optional(pool)
-        .await
-        .map_err(|e| MMError::Database(e.to_string()))?
-    } else {
-        None
+    // To its end also when the host's connection breaks: half-way there the recorder is paused
+    // and the row does not say so.
+    let stop = async move {
+        let _turn = crate::recording_start::turn(&stream.id).await;
+        stop_active_recording(&state, &stream).await
     };
+    let egress_id = tokio::spawn(stop).await.map_err(|e| MMError::Internal(e.to_string()))??;
 
-    if let Some(ref eid) = egress_id {
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "egress_id": egress_id,
+        "status": "ready",
+    })))
+}
+
+/// Pause the recording of `stream` that is running, or stop it when LiveKit makes it. Returns
+/// its egress id.
+async fn stop_active_recording(
+    state: &SharedState,
+    stream: &mm_db::models::Stream,
+) -> Result<Option<String>, MMError> {
+    // Twice at most: a recording can go on in its next part between the look at the rows and
+    // the change, and then that part is the one to pause.
+    let mut active = None;
+    for _ in 0..2 {
+        // Find the active recording for this stream
+        active = active_recording(state, &stream.id).await?;
+        let Some((recording_id, Some(eid))) = &active else {
+            break;
+        };
         // mm-switch path: pause (NOT finalise — file stays open for
         // resume). The egress_id starts with "mm-switch:" sentinel.
         if let Some(switch_source) = eid.strip_prefix("mm-switch:") {
-            if let Some(switch) = state.origin_switch() {
-                if let Err(e) = switch.record_pause(switch_source).await {
-                    tracing::warn!(source = %switch_source, error = %e, "mm-switch record pause failed");
-                }
-            }
-            if let Some(pool) = state.pg_pool.as_ref() {
-                sqlx::query(
-                    "UPDATE mm_recordings SET status = 'paused' WHERE egress_id = $1",
+            // It answers also when there is nothing to pause. Without an answer the recording may
+            // go on, so the row stays as it is and the host learns about it.
+            if let Some(switch) = state.origin_switch()
+                && let Err(e) = crate::stream_lifecycle::switch_call_value(
+                    crate::stream_lifecycle::END_SWITCH_CALL_TIMEOUT,
+                    switch.record_pause(switch_source),
                 )
-                .bind(eid)
-                .execute(pool)
                 .await
-                .map_err(|e| MMError::Database(e.to_string()))?;
+            {
+                tracing::warn!(source = %switch_source, error = %e, "mm-switch record pause failed");
+                return Err(MMError::api(
+                    ErrorCode::SfuUnavailable,
+                    "The media server did not confirm the pause, so the recording may still be running. Try again.",
+                ));
+            }
+            // By id: all parts of a stream share one egress_id, and the
+            // finished ones must stay finished.
+            let paused = sqlx::query(
+                "UPDATE mm_recordings SET status = 'paused' WHERE id = $1 AND status = 'recording'",
+            )
+            .bind(recording_id)
+            .execute(&state.db_pool)
+            .await
+            .map_err(|e| MMError::Database(e.to_string()))?;
+            if paused.rows_affected() == 0 {
+                continue;
             }
             tracing::info!(source = %switch_source, stream_id = %stream.id, "mm-switch recording paused");
         } else {
@@ -5728,24 +5611,32 @@ async fn stop_recording(
             if let Err(e) = state.sfu.stop_egress(eid).await {
                 tracing::warn!(egress_id = %eid, error = %e, "Failed to stop egress (may have already ended)");
             }
-            if let Some(pool) = state.pg_pool.as_ref() {
-                sqlx::query(
-                    "UPDATE mm_recordings SET status = 'ready', completed_at = now() WHERE egress_id = $1",
-                )
-                .bind(eid)
-                .execute(pool)
-                .await
-                .map_err(|e| MMError::Database(e.to_string()))?;
-            }
+            sqlx::query(
+                "UPDATE mm_recordings SET status = 'ready', completed_at = now() WHERE egress_id = $1 AND status = 'recording'",
+            )
+            .bind(eid)
+            .execute(&state.db_pool)
+            .await
+            .map_err(|e| MMError::Database(e.to_string()))?;
             tracing::info!(egress_id = %eid, stream_id = %stream.id, "Recording stopped");
         }
+        break;
     }
+    Ok(active.and_then(|(_, egress_id)| egress_id))
+}
 
-    Ok(Json(serde_json::json!({
-        "ok": true,
-        "egress_id": egress_id,
-        "status": "ready",
-    })))
+/// The recording of this stream that is running, newest first: its id and egress id.
+async fn active_recording(
+    state: &SharedState,
+    stream_id: &str,
+) -> Result<Option<(String, Option<String>)>, MMError> {
+    sqlx::query_as(
+        "SELECT id, egress_id FROM mm_recordings WHERE stream_id = $1 AND status = 'recording' ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(stream_id)
+    .fetch_optional(&state.db_pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))
 }
 
 // ---------------------------------------------------------------------------
@@ -5772,18 +5663,14 @@ async fn recording_watchdog(
         tokio::time::sleep(CHECK_INTERVAL).await;
 
         // Check if recording is still marked as active in DB.
-        let still_recording = if let Some(pool) = state.pg_pool.as_ref() {
-            sqlx::query_scalar::<_, i64>(
-                "SELECT COUNT(*) FROM mm_recordings WHERE egress_id = $1 AND status = 'recording'",
-            )
-            .bind(&egress_id)
-            .fetch_one(pool)
-            .await
-            .unwrap_or(0)
-                > 0
-        } else {
-            false
-        };
+        let still_recording = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM mm_recordings WHERE egress_id = $1 AND status = 'recording'",
+        )
+        .bind(&egress_id)
+        .fetch_one(&state.db_pool)
+        .await
+        .unwrap_or(0)
+            > 0;
 
         if !still_recording {
             tracing::debug!(egress_id = %egress_id, "Watchdog: recording already finalized, exiting");
@@ -5839,16 +5726,14 @@ async fn watchdog_stop_recording(state: &SharedState, egress_id: &str) {
     }
 
     // Mark recording as ready.
-    if let Some(pool) = state.pg_pool.as_ref() {
-        if let Err(e) = sqlx::query(
-            "UPDATE mm_recordings SET status = 'ready', completed_at = now() WHERE egress_id = $1 AND status = 'recording'",
-        )
-        .bind(egress_id)
-        .execute(pool)
-        .await
-        {
-            tracing::warn!(egress_id = %egress_id, error = %e, "Watchdog: failed to update recording status");
-        }
+    if let Err(e) = sqlx::query(
+        "UPDATE mm_recordings SET status = 'ready', completed_at = now() WHERE egress_id = $1 AND status = 'recording'",
+    )
+    .bind(egress_id)
+    .execute(&state.db_pool)
+    .await
+    {
+        tracing::warn!(egress_id = %egress_id, error = %e, "Watchdog: failed to update recording status");
     }
 }
 
@@ -5909,6 +5794,7 @@ pub async fn room_streams_visible_to(
     params(("room_id" = String, Path, description = "Matrix room ID (URL-encoded)")),
     responses(
         (status = 200, description = "Streams in the room when the caller has joined it; otherwise only the caller's own (empty when MM has never seen the room)", body = RoomStreamsResponse),
+        (status = 400, description = "MM_INVALID_REQUEST: room_id is not a Matrix room ID", body = ErrorResponse),
         (status = 401, description = "Missing/invalid MM JWT", body = ErrorResponse),
     ),
     security(("mm_jwt" = [])),
@@ -5918,6 +5804,7 @@ async fn list_room_streams(
     State(state): State<SharedState>,
     Path(room_id): Path<String>,
 ) -> Result<Json<RoomStreamsResponse>, ApiError> {
+    crate::access::require_room_id(&room_id)?;
     // An unknown room answers "no streams", not 404: FluffyChat polls this on
     // every chat open, and a 404 floods the console.
     let cfg = state.config();
@@ -6052,7 +5939,7 @@ async fn provision_dynamic_credential(
     let expires = chrono::DateTime::from_timestamp(expires_at as i64, 0)
         .ok_or_else(|| MMError::api(ErrorCode::Internal, "credential expiry out of range"))?;
     mm_db::turn_db::insert_turn_user(
-        &state.signup_pool,
+        &state.db_pool,
         &call_id,
         &username,
         &auth.user_id.0,
@@ -6218,7 +6105,7 @@ async fn get_credits(auth: AuthUser, State(state): State<SharedState>) -> Json<C
     let cfg = state.config();
     Json(
         crate::credit_gate::credits_for(
-            state.pg_pool.as_ref(),
+            state.payments_pool(),
             &cfg,
             &auth.user_id.0,
             chrono::Utc::now(),
@@ -6256,12 +6143,28 @@ fn recording_is_tier_gated(min_tier_level: Option<i32>) -> bool {
     min_tier_level.is_some_and(|m| m > 0)
 }
 
+/// Whether the viewer's rights in the room allow gated recordings at all.
+fn permits_gated_recording(
+    viewer_user_id: &str,
+    perms: Result<mm_core::permissions::TierPermissions, ApiError>,
+) -> bool {
+    match perms {
+        Ok(p) => p.can_watch_recordings,
+        // The recording is known to be gated: without the rights there is no link.
+        Err(e) => {
+            tracing::warn!(viewer_user_id, error = %e.0,
+                "gated recording withheld: the viewer's rights are unavailable");
+            false
+        }
+    }
+}
+
 /// Whether `viewer` may receive the playable URL for `recording` in
 /// `matrix_room_id`. Combines the `can_watch_recordings` capability gate
 /// (V027) with the numeric `min_tier_level` per-content gate (V026), matching
-/// the single-recording GET. Fails open (`true`) when monetization is disabled
-/// or permission resolution errors, so unmonetized rooms keep working. The
-/// content host always sees their own recording.
+/// the single-recording GET. `true` when monetization is disabled, so
+/// unmonetized rooms keep working. The content host always sees their own
+/// recording.
 async fn is_entitled_to_recording(
     state: &SharedState,
     viewer_user_id: &str,
@@ -6284,18 +6187,14 @@ async fn is_entitled_to_recording(
         return true;
     }
     let min = recording.min_tier_level.unwrap(); // gated => Some(>0)
-    let perms = match crate::middleware::tier_gate::effective_permissions(
+    let perms = crate::middleware::tier_gate::effective_permissions(
         state,
         viewer_user_id,
         &recording.host_user_id,
         matrix_room_id,
     )
-    .await
-    {
-        Ok(p) => p,
-        Err(_) => return true, // resolution error — fail open, like the cache loader
-    };
-    if !perms.can_watch_recordings {
+    .await;
+    if !permits_gated_recording(viewer_user_id, perms) {
         return false;
     }
     let sub_level = entitlement_service
@@ -6395,6 +6294,7 @@ pub async fn recording_visible_to(
     ),
     responses(
         (status = 200, description = "Recordings in the room when the caller has joined it, otherwise only the caller's own (gated rows have playback URLs withheld)", body = RecordingsResponse),
+        (status = 400, description = "MM_INVALID_REQUEST: room_id is not a Matrix room ID", body = ErrorResponse),
         (status = 401, description = "Missing/invalid MM JWT", body = ErrorResponse),
         (status = 404, description = "Room unknown to MM", body = ErrorResponse),
     ),
@@ -6406,6 +6306,7 @@ async fn list_room_recordings(
     Path(room_id): Path<String>,
     Query(params): Query<PaginationParams>,
 ) -> Result<Json<RecordingsResponse>, ApiError> {
+    crate::access::require_room_id(&room_id)?;
     let matrix_room_id = RoomId(room_id);
     let limit = clamp_limit(params.limit);
     let cfg = state.config();
@@ -6424,7 +6325,7 @@ async fn list_room_recordings(
     .ok_or_else(|| MMError::api(ErrorCode::NotFound, "room not found"))?;
 
     let has_more = rows.len() > limit as usize;
-    let public_url = cfg.server.public_url.as_deref().unwrap_or("");
+    let links = RecordingLinks::from_config(&cfg);
     // Per-content tier gate: withhold the playable URL for rows the viewer is
     // not entitled to (V026 min_tier_level + V027 can_watch_recordings). The
     // row itself stays so clients can render a paywall tile. The single-row GET
@@ -6449,8 +6350,8 @@ async fn list_room_recordings(
     for r in page {
         let entitled =
             is_entitled_to_recording(&state, &auth.user_id.0, &matrix_room_id.0, &r).await;
-        let resp = RecordingResponse::from_recording(r.clone(), public_url)
-            .with_captions(&r, public_url, &caption_tracks);
+        let resp = RecordingResponse::from_recording(r.clone(), &links)
+            .with_captions(&r, &links, &caption_tracks);
         recordings.push(if entitled { resp } else { resp.withhold_url() });
     }
 
@@ -6461,7 +6362,8 @@ async fn list_room_recordings(
 }
 
 /// GET /recordings/:recording_id -- Get recording details.
-/// When advertising is enabled, includes `ad_policy` with pre-roll decision.
+/// When advertising is enabled, includes `ad_policy` with pre-roll decision, unless the caller
+/// is being shown an ad already or was given several in the last minute.
 ///
 /// Only the recording's host and members of its room see it. Anyone else gets
 /// the same 404 as for a recording that does not exist, as does a caller whose
@@ -6482,6 +6384,7 @@ async fn list_room_recordings(
 async fn get_recording(
     auth: AuthUser,
     State(state): State<SharedState>,
+    Extension(limits): Extension<Arc<ClientState>>,
     Path(recording_id): Path<String>,
 ) -> Result<Json<RecordingResponse>, ApiError> {
     let recording = state
@@ -6551,7 +6454,6 @@ async fn get_recording(
         }
     }
 
-    let public_url = cfg.server.public_url.as_deref().unwrap_or("");
     // Ready caption tracks (V057). Degrades to no tracks on failure — the
     // recording itself must stay servable when captions are unavailable.
     let caption_tracks = match state.db.get_ready_caption_tracks(&[recording.id.clone()]).await {
@@ -6562,12 +6464,13 @@ async fn get_recording(
             Vec::new()
         }
     };
-    let mut resp = RecordingResponse::from_recording(recording.clone(), public_url)
-        .with_captions(&recording, public_url, &caption_tracks);
+    let links = RecordingLinks::from_config(&cfg);
+    let mut resp = RecordingResponse::from_recording(recording.clone(), &links)
+        .with_captions(&recording, &links, &caption_tracks);
 
     // VoD ad policy: run ad decision for pre-roll.
     // Skip entirely if the recording's host has opted out of advertising.
-    let creator_ads_enabled = if let Some(pool) = state.pg_pool.as_ref() {
+    let creator_ads_enabled = if let Some(pool) = state.payments_pool() {
         sqlx::query_scalar::<_, bool>(
             "SELECT ads_enabled FROM mm_creator_defaults WHERE creator_user_id = $1",
         )
@@ -6580,8 +6483,12 @@ async fn get_recording(
     } else {
         true
     };
+    // Deciding records an ad, and an app reads a recording more often than it plays it. The same
+    // two limits as `ads::ad_decision`; past them the recording comes without an ad.
     if creator_ads_enabled
         && let Some(ref engine) = state.ad_engine
+        && !ad_is_running(engine, &recording.stream_id, &auth.user_id.0).await
+        && limits.recording_ads.allow(&auth.user_id.0).is_ok()
     {
         let context = mm_ads::StreamAdContext {
             viewer_count: 0,
@@ -6623,6 +6530,15 @@ async fn get_recording(
     Ok(Json(resp))
 }
 
+/// Is `viewer` being shown an ad on this stream or one of its recordings? Yes when that
+/// cannot be read: no ad, and the recording is served.
+async fn ad_is_running(engine: &mm_ads::AdDecisionEngine, stream_id: &str, viewer: &str) -> bool {
+    engine.impression_service().has_active_ad_break(stream_id, viewer).await.unwrap_or_else(|e| {
+        tracing::warn!(stream_id, error = %e, "recording details: no ad, the running one is unknown");
+        true
+    })
+}
+
 /// DELETE /recordings/:recording_id -- Delete a recording (host only).
 #[utoipa::path(
     delete,
@@ -6634,6 +6550,7 @@ async fn get_recording(
         (status = 401, description = "Missing/invalid MM JWT", body = ErrorResponse),
         (status = 403, description = "Caller is not the recording host", body = ErrorResponse),
         (status = 404, description = "Recording not found", body = ErrorResponse),
+        (status = 409, description = "MM_STREAM_ACTIVE: the recording is still running; end the stream first", body = ErrorResponse),
     ),
     security(("mm_jwt" = [])),
 )]
@@ -6661,65 +6578,14 @@ async fn delete_recording(
         .into());
     }
 
-    // Best-effort delete from storage.
-    delete_recording_storage(&state, &recording).await;
-
-    // Soft-delete in DB.
-    state
-        .db
-        .update_recording_status(&recording.id, RecordingStatus::Deleted)
-        .await?;
-    // Out of search too (best-effort).
-    crate::catalogue::on_recording_deleted(&state, &recording.id).await;
+    crate::recording_files::delete_recording(
+        &state,
+        &recording,
+        crate::recording_files::Deletion::Finished,
+    )
+    .await?;
 
     Ok(Json(OkResponse { ok: true }))
-}
-
-/// Best-effort removal of the recording's underlying storage object.
-///
-/// CDN cache purge is left as a future extension (see `CdnManager` trait
-/// placeholder noted in the Phase 3 plan). Failures are logged, not
-/// propagated, so DB state always advances even when remote deletion fails.
-pub(crate) async fn delete_recording_storage(_state: &SharedState, recording: &Recording) {
-    match recording.storage_backend.as_str() {
-        "local" => {
-            let path = std::path::Path::new(&recording.storage_key);
-            match tokio::fs::remove_file(path).await {
-                Ok(()) => {
-                    tracing::info!(
-                        recording_id = %recording.id,
-                        path = %recording.storage_key,
-                        "Deleted local recording file"
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        recording_id = %recording.id,
-                        path = %recording.storage_key,
-                        error = %e,
-                        "Failed to delete local recording file"
-                    );
-                }
-            }
-        }
-        "s3" => {
-            // S3 delete is performed via the storage adapter once the
-            // media API lands. For now, log and continue so the DB state
-            // stays consistent.
-            tracing::info!(
-                recording_id = %recording.id,
-                storage_key = %recording.storage_key,
-                "S3 recording delete requested (not yet wired to storage adapter)"
-            );
-        }
-        other => {
-            tracing::warn!(
-                recording_id = %recording.id,
-                backend = %other,
-                "Unknown storage backend; skipping object delete"
-            );
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6807,7 +6673,20 @@ mod transcode_opt_in_tests {
 
 #[cfg(test)]
 mod recording_gate_tests {
-    use super::recording_is_tier_gated;
+    use super::{permits_gated_recording, recording_is_tier_gated};
+    use mm_core::error::MMError;
+    use mm_core::permissions::TierPermissions;
+
+    #[test]
+    fn a_gated_recording_needs_known_rights_that_allow_it() {
+        let viewer = "@viewer:example.org";
+        assert!(permits_gated_recording(viewer, Ok(TierPermissions::full_size_user_default())));
+        assert!(!permits_gated_recording(viewer, Ok(TierPermissions::spectator_default())));
+        assert!(!permits_gated_recording(
+            viewer,
+            Err(MMError::Database("database away".into()).into())
+        ));
+    }
 
     // The "for all" rule: a recording is free (watchable by any room member,
     // no can_watch_recordings capability required) exactly when its parent
@@ -6835,8 +6714,15 @@ mod recording_gate_tests {
 
 #[cfg(test)]
 mod recording_caption_tests {
-    use super::RecordingResponse;
+    use super::{RecordingLinks, RecordingResponse};
     use mm_db::models::CaptionTrack;
+
+    fn links() -> RecordingLinks {
+        let mut config = mm_core::config::Config::default();
+        config.jwt_signing_key = "k".repeat(32);
+        config.server.public_url = Some("https://mm.example".into());
+        RecordingLinks::from_config(&config)
+    }
 
     fn row(status: &str) -> mm_db::models::Recording {
         mm_db::models::Recording {
@@ -6883,8 +6769,8 @@ mod recording_caption_tests {
     #[test]
     fn withhold_strips_captions_and_summaries() {
         let rec = row("ready");
-        let resp = RecordingResponse::from(rec.clone())
-            .with_captions(&rec, "https://mm.example", &tracks());
+        let resp = RecordingResponse::from_recording(rec.clone(), &links())
+            .with_captions(&rec, &links(), &tracks());
         assert_eq!(resp.caption_urls.len(), 1);
         assert_eq!(resp.summaries.len(), 1);
 
@@ -6911,10 +6797,10 @@ mod recording_caption_tests {
         ] {
             let mut rec = row(status);
             rec.storage_backend = backend.into();
-            let resp = RecordingResponse::from(rec.clone())
-                .with_captions(&rec, "https://mm.example", &tracks());
+            let resp = RecordingResponse::from_recording(rec.clone(), &links())
+                .with_captions(&rec, &links(), &tracks());
             assert_eq!(
-                resp.caption_urls.get("en").map(String::as_str),
+                resp.caption_urls.get("en").and_then(|u| u.split_once("?exp=")).map(|u| u.0),
                 expect.then_some("https://mm.example/_mm/recordings/rec_cap.en.vtt"),
                 "status={status} backend={backend}"
             );

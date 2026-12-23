@@ -153,7 +153,7 @@ impl Fixture {
             monetization_enabled: true,
             entitlements: Some(&self.entitlements),
             permissions_cache: &self.permissions_cache,
-            pg_pool: Some(&self.pool),
+            payments_pool: Some(&self.pool),
             share_pool: &self.pool,
         }
     }
@@ -440,7 +440,7 @@ async fn without_a_monetization_backend_no_gate_applies_but_membership_does() {
         .expect("create content gate");
     let member = f.member("viewer");
     let stranger = someone("stranger");
-    let gate = ViewerGate { entitlements: None, monetization_enabled: false, pg_pool: None, ..f.gate() };
+    let gate = ViewerGate { entitlements: None, monetization_enabled: false, payments_pool: None, ..f.gate() };
     let source = switch_source_id(&stream.id);
 
     for (caller, expected_status) in [(&member, None), (&stranger, Some(StatusCode::NOT_FOUND))] {

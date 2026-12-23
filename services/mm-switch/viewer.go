@@ -57,6 +57,10 @@ type Viewer struct {
 	audioLastTS    uint32
 	audioLastTSSet bool
 
+	// The programme this viewer waits for: it had no source when the viewer joined (see
+	// MediaSwitch.SwitchViewerOrWait). Guarded by mu; cleared when the viewer moves on.
+	wantedSource string
+
 	pendingSourceID string
 	pendingSource   Source
 
@@ -258,22 +262,39 @@ func NewViewer(id string, pc *webrtc.PeerConnection, sw *MediaSwitch) (*Viewer, 
 
 // SwitchTo changes the source.
 func (v *Viewer) SwitchTo(sourceID string, src Source) {
-	v.switchTo(sourceID, src, false)
+	v.switchTo(sourceID, src, nil)
+}
+
+// waitFor makes the viewer wait for a programme that has no source yet.
+func (v *Viewer) waitFor(sourceID string) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if !v.closed {
+		v.wantedSource = sourceID
+	}
+}
+
+// switchToIfWaiting is SwitchTo for a viewer that waits for sourceID; it reports whether
+// it did.
+func (v *Viewer) switchToIfWaiting(sourceID string, src Source) bool {
+	return v.switchTo(sourceID, src, func() bool { return v.wantedSource == sourceID })
 }
 
 // switchToIfOn is SwitchTo for a source replaced under the same id: it moves the viewer
 // only if its current source is still sourceID. A viewer that went on to an ad since the
 // caller looked stays on its ad.
 func (v *Viewer) switchToIfOn(sourceID string, src Source) {
-	v.switchTo(sourceID, src, true)
+	v.switchTo(sourceID, src, func() bool { return v.currentSource == sourceID })
 }
 
-func (v *Viewer) switchTo(sourceID string, src Source, onlyIfOn bool) {
+// switchTo switches unless onlyIf, called under v.mu, says no; it reports whether it did.
+func (v *Viewer) switchTo(sourceID string, src Source, onlyIf func() bool) bool {
 	v.mu.Lock()
-	if v.closed || (onlyIfOn && v.currentSource != sourceID) {
+	if v.closed || (onlyIf != nil && !onlyIf()) {
 		v.mu.Unlock()
-		return
+		return false
 	}
+	v.wantedSource = ""
 	unsub := v.unsubscribe
 	v.unsubscribe = nil
 	v.sourceGen++
@@ -308,6 +329,7 @@ func (v *Viewer) switchTo(sourceID string, src Source, onlyIfOn bool) {
 		log.Printf("[viewer:%s] timeout waiting for connection", v.id)
 		v.activateSource(sourceID, src)
 	}()
+	return true
 }
 
 // activateSource subscribes to source and forwards original RTP packets.
@@ -337,12 +359,15 @@ func (v *Viewer) activateSource(sourceID string, src Source) {
 	// The codec is the source's, fixed for the life of this subscription:
 	// it picks the outgoing track, so a VP8 ad handing off to an H264 live
 	// stream (or the reverse) never feeds one codec's bytes to the other
-	// track's decoder.
-	codec := SourceVideoCodec(src)
-	out := &v.videoVP8
-	if codec == VideoCodecH264 {
-		out = &v.videoH264
+	// track's decoder. A source whose video track has not arrived does not
+	// know it yet ("" here); then the first video packet decides.
+	var codec string
+	var out *videoOut
+	if videoCodecKnown(src) {
+		codec = SourceVideoCodec(src)
+		out = v.videoOutFor(codec)
 	}
+	codecAtStart := codec // the handler below owns codec from here on
 	waitingForKeyframe := true
 	var videoTSOffset, audioTSOffset uint32
 	var videoOffsetReady, audioOffsetReady bool
@@ -360,6 +385,16 @@ func (v *Viewer) activateSource(sourceID string, src Source) {
 	unsub := src.Subscribe(v.id, func(kind string, pkt *rtp.Packet) {
 		switch kind {
 		case "video":
+			if codec == "" {
+				codec = SourceVideoCodec(src)
+				out = v.videoOutFor(codec)
+				v.mu.Lock()
+				changedOn := v.setVideoCodec(gen, codec)
+				v.mu.Unlock()
+				if changedOn != nil {
+					go v.sendCodec(changedOn, codec) // not on the packet path
+				}
+			}
 			if waitingForKeyframe {
 				if codec == VideoCodecH264 {
 					if sps, pps := ExtractH264ParamSet(pkt.Payload); sps != nil || pps != nil {
@@ -494,28 +529,57 @@ func (v *Viewer) activateSource(sourceID string, src Source) {
 	}
 	v.unsubscribe = unsub
 	v.activeSource = src
-	// The first activation never signals: a viewer that only ever watches
-	// VP8 must see exactly what it saw before multicodec existed.
-	codecChanged := v.activeVideoCodec != "" && codec != v.activeVideoCodec
-	v.activeVideoCodec = codec
-	control := v.control
+	var changedOn *webrtc.DataChannel
+	if codecAtStart != "" {
+		changedOn = v.setVideoCodec(gen, codecAtStart)
+	}
 	v.mu.Unlock()
-
-	// Tell the app when the live video track changes, so a client that
-	// renders one track at a time can follow an ad-to-stream handoff across
-	// codecs without guessing. Silent on a steady codec — and a VP8-only
-	// programme sends nothing at all, byte-for-byte the old behavior, so
-	// older builds never see a message they do not understand. Like
-	// "ended", this is best-effort on an open channel.
-	if codecChanged && control != nil && control.ReadyState() == webrtc.DataChannelStateOpen {
-		if msg, err := json.Marshal(map[string]string{"type": "codec", "video": codec}); err == nil {
-			if err := control.SendText(string(msg)); err != nil {
-				log.Printf("[viewer:%s] could not send codec: %v", v.id, err)
-			}
-		}
+	if changedOn != nil {
+		v.sendCodec(changedOn, codecAtStart)
 	}
 
 	log.Printf("[viewer:%s] subscribed to %s (waiting for keyframe)", v.id, sourceID)
+}
+
+// videoOutFor is the outgoing video track for a codec.
+func (v *Viewer) videoOutFor(codec string) *videoOut {
+	if codec == VideoCodecH264 {
+		return &v.videoH264
+	}
+	return &v.videoVP8
+}
+
+// setVideoCodec records the codec of the subscription made as generation gen. If the app
+// must hear of a change, it returns the channel to tell it on (see sendCodec), otherwise
+// nil. The caller holds v.mu.
+//
+// The first codec never signals: a viewer that only ever watches VP8 must see exactly what
+// it saw before multicodec existed.
+func (v *Viewer) setVideoCodec(gen uint64, codec string) *webrtc.DataChannel {
+	if v.closed || v.sourceGen != gen {
+		return nil // the viewer has moved on
+	}
+	changed := v.activeVideoCodec != "" && codec != v.activeVideoCodec
+	v.activeVideoCodec = codec
+	if !changed {
+		return nil
+	}
+	return v.control
+}
+
+// sendCodec tells the app that the live video track changes, so a client that renders one
+// track at a time can follow an ad-to-stream handoff across codecs without guessing. Silent
+// on a steady codec — and a VP8-only programme sends nothing at all, byte-for-byte the old
+// behavior, so older builds never see a message they do not understand. Like "ended", this
+// is best-effort on an open channel.
+func (v *Viewer) sendCodec(control *webrtc.DataChannel, codec string) {
+	if control.ReadyState() != webrtc.DataChannelStateOpen {
+		return
+	}
+	msg, _ := json.Marshal(map[string]string{"type": "codec", "video": codec})
+	if err := control.SendText(string(msg)); err != nil {
+		log.Printf("[viewer:%s] could not send codec: %v", v.id, err)
+	}
 }
 
 // preservesPublisherSequence reports whether a source's packets carry the publisher's own
@@ -525,11 +589,14 @@ func (v *Viewer) activateSource(sourceID string, src Source) {
 // file used to, told the phone a stale re-send was the next fresh packet, and frame
 // assembly fell apart.
 //
+// A relay's source ("cascade") passes the origin's numbering on, which is the publisher's
+// again, and keeps it continuous over its own reconnects (see trackNumbers).
+//
 // File sources (ads) are packetized here, never lose or re-send anything, and replay
 // their cached keyframe as seqs 1..n before restarting at 1, so they keep the plain
 // counter that has always worked for them.
 func preservesPublisherSequence(src Source) bool {
-	return src.Type() == "webrtc"
+	return src.Type() == "webrtc" || src.Type() == "cascade"
 }
 
 // seqMap maps one source's RTP sequence numbers into a viewer's outgoing sequence space,
@@ -635,6 +702,7 @@ func (v *Viewer) DetachSource() {
 	v.unsubscribe = nil
 	v.sourceGen++
 	v.currentSource = ""
+	v.wantedSource = ""
 	v.activeSource = nil
 	v.mu.Unlock()
 
@@ -732,11 +800,7 @@ func (v *Viewer) writeTrack(kind, codec string, pkt *rtp.Packet) {
 	egressBytesTotal.Add(float64(n))
 
 	if kind == "video" {
-		out := &v.videoVP8
-		if codec == VideoCodecH264 {
-			out = &v.videoH264
-		}
-		out.track.WriteRTP(pkt)
+		v.videoOutFor(codec).track.WriteRTP(pkt)
 	} else {
 		v.audioTrack.WriteRTP(pkt)
 	}
@@ -790,6 +854,7 @@ func (v *Viewer) Close() {
 		return
 	}
 	v.closed = true
+	v.wantedSource = ""
 	unsub := v.unsubscribe
 	v.activeSource = nil
 	v.mu.Unlock()

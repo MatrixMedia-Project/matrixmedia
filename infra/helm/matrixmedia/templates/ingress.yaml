@@ -28,7 +28,14 @@ spec:
     - host: {{ .host | quote }}
       http:
         paths:
-          {{- range .paths }}
+          {{- $paths := .paths }}
+          {{- if not $paths }}
+          {{- $paths = list }}
+          {{- range $.Values.ingress.paths }}
+          {{- $paths = append $paths (dict "path" . "pathType" "Prefix") }}
+          {{- end }}
+          {{- end }}
+          {{- range $paths }}
           - path: {{ .path }}
             pathType: {{ .pathType }}
             backend:

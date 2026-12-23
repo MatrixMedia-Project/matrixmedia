@@ -601,8 +601,8 @@ export function Ads() {
       if (editTitle.trim() !== editingAd.title) updates.title = editTitle.trim();
       if (editPlacement !== editingAd.placement) updates.placement = editPlacement;
       if (editStatus !== editingAd.status) updates.status = editStatus;
-      const newClickUrl = editClickUrl.trim() || undefined;
-      if (newClickUrl !== (editingAd.click_through_url ?? undefined)) {
+      const newClickUrl = editClickUrl.trim();
+      if (newClickUrl !== (editingAd.click_through_url ?? '')) {
         updates.click_through_url = newClickUrl;
       }
       const newCats = editCategories

@@ -42,7 +42,7 @@ pub async fn effective_permissions(
 ) -> Result<TierPermissions, ApiError> {
     Ok(effective_permissions_in(
         &state.permissions_cache,
-        state.pg_pool.as_ref(),
+        state.payments_pool(),
         subscriber_user_id,
         creator_user_id,
         room_id,
@@ -55,7 +55,7 @@ pub async fn effective_permissions(
 /// state (the live viewer gate, `client::authorize_viewer`).
 pub async fn effective_permissions_in(
     cache: &moka::future::Cache<(String, String), TierPermissions>,
-    pg_pool: Option<&sqlx::PgPool>,
+    payments_pool: Option<&sqlx::PgPool>,
     subscriber_user_id: &str,
     creator_user_id: &str,
     room_id: &str,
@@ -64,7 +64,7 @@ pub async fn effective_permissions_in(
     if let Some(cached) = cache.get(&key).await {
         return cached;
     }
-    let resolved = match pg_pool {
+    let resolved = match payments_pool {
         Some(pool) => resolve_with_pool(pool, subscriber_user_id, creator_user_id, room_id).await,
         // No monetization backend — fail open to spectator (read + tip).
         None => TierPermissions::spectator_default(),
@@ -84,7 +84,7 @@ pub async fn require_permission(
 ) -> Result<(), ApiError> {
     require_permission_in(
         &state.permissions_cache,
-        state.pg_pool.as_ref(),
+        state.payments_pool(),
         subscriber_user_id,
         creator_user_id,
         room_id,
@@ -97,14 +97,14 @@ pub async fn require_permission(
 /// [`effective_permissions_in`].
 pub async fn require_permission_in(
     cache: &moka::future::Cache<(String, String), TierPermissions>,
-    pg_pool: Option<&sqlx::PgPool>,
+    payments_pool: Option<&sqlx::PgPool>,
     subscriber_user_id: &str,
     creator_user_id: &str,
     room_id: &str,
     predicate: fn(&TierPermissions) -> bool,
 ) -> Result<(), ApiError> {
     let perms =
-        effective_permissions_in(cache, pg_pool, subscriber_user_id, creator_user_id, room_id)
+        effective_permissions_in(cache, payments_pool, subscriber_user_id, creator_user_id, room_id)
             .await;
     if predicate(&perms) {
         Ok(())
@@ -124,7 +124,7 @@ pub async fn resolve_effective_permissions(
     creator_user_id: &str,
     room_id: &str,
 ) -> Result<TierPermissions, ApiError> {
-    let Some(pool) = state.pg_pool.as_ref() else {
+    let Some(pool) = state.payments_pool() else {
         // No monetization backend — fail open to spectator (read + tip).
         return Ok(TierPermissions::spectator_default());
     };

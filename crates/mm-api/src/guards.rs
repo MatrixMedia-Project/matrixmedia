@@ -55,20 +55,17 @@ pub(crate) fn require_subscriptions_cfg(cfg: &Config) -> Result<(), MMError> {
     Ok(())
 }
 
-/// Get the PgPool, returning an error if None.
-pub(crate) fn pg_pool(state: &SharedState) -> Result<&sqlx::PgPool, MMError> {
+/// The database for a payment route, or an error with payments off.
+pub(crate) fn payments_pool(state: &SharedState) -> Result<&sqlx::PgPool, MMError> {
     state
-        .pg_pool
-        .as_ref()
+        .payments_pool()
         .ok_or_else(|| MMError::Internal("PG pool not initialized".to_string()))
 }
 
 /// The pool every catalogue read and write uses (search, categories, live, VOD,
-/// creator and federation rows). `AppState.pg_pool` is `None` when payments are
-/// off, so catalogue code must not depend on it: discovery works on every server.
-/// `signup_pool` is the same database and is always present.
+/// creator and federation rows). Not [`payments_pool`]: discovery works on every server.
 pub(crate) fn catalogue_pool(state: &SharedState) -> &sqlx::PgPool {
-    &state.signup_pool
+    &state.db_pool
 }
 
 /// Get the EntitlementService, returning an error if None.

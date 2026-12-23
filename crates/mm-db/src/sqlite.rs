@@ -13,7 +13,7 @@ use crate::Database;
 use crate::models::{
     CaptionTrack, ContentCategory, ContentGate, CreatorBlock, CreatorFollow, CreatorProfile,
     Donation, FollowRoom,
-    DonationStatus, InteractionSummary, MockUser, Participant, Recording, RecordingStatus, Room,
+    DonationStatus, InteractionSummary, MockUser, Participant, Recording, Room,
     ServerConfigEntry, Stream, StreamSwitches, Subscription, SubscriptionStatus, SubscriptionTier,
     TrendingEntry, UserInteraction,
 };
@@ -1036,20 +1036,6 @@ impl Database for SqliteDatabase {
             .map_err(db_err)
     }
 
-    async fn update_recording_status(
-        &self,
-        recording_id: &str,
-        status: RecordingStatus,
-    ) -> Result<(), MMError> {
-        sqlx::query("UPDATE mm_recordings SET status = ?1 WHERE id = ?2")
-            .bind(status.as_str())
-            .bind(recording_id)
-            .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
-        Ok(())
-    }
-
     async fn update_recording_completed(
         &self,
         recording_id: &str,
@@ -1210,25 +1196,6 @@ impl Database for SqliteDatabase {
             .await
             .map_err(db_err)?,
         };
-
-        rows.iter()
-            .map(|r| Recording::from_row(r).map_err(db_err))
-            .collect()
-    }
-
-    async fn recordings_older_than(
-        &self,
-        older_than_rfc3339: &str,
-    ) -> Result<Vec<Recording>, MMError> {
-        let rows = sqlx::query(
-            "SELECT * FROM mm_recordings
-               WHERE created_at < ?1 AND status != 'deleted'
-               ORDER BY created_at ASC",
-        )
-        .bind(older_than_rfc3339)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
 
         rows.iter()
             .map(|r| Recording::from_row(r).map_err(db_err))

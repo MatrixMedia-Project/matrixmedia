@@ -1,6 +1,6 @@
 //! Content moderation (E3): report intake, operator queue, takedown actions,
 //! append-only audit. New tables via `mm_db::moderation_db` (raw PgPool on
-//! `state.signup_pool`); Synapse admin calls reuse the Bearer-token pattern.
+//! `state.db_pool`); Synapse admin calls reuse the Bearer-token pattern.
 
 use axum::{
     extract::{Path, Query, State},
@@ -53,7 +53,7 @@ async fn submit_report(
     }
 
     let id = mm_db::moderation_db::insert_report(
-        &state.signup_pool,
+        &state.db_pool,
         &mm_db::moderation_db::NewReport {
             source: "mm",
             target_type: &req.target_type,
@@ -226,9 +226,9 @@ pub(crate) fn operator_id(admin: &AdminAuth, state: &SharedState) -> String {
 // ===========================================================================
 
 /// Force-stop a live stream through the shared end path, like `admin::force_stop_stream`:
-/// the open recordings are finalised but withheld (hidden, never announced) — the
-/// moderator publishes one with `unhide_recording`. Returns the withheld recording ids
-/// for the audit log.
+/// its recordings, every part of the broadcast, are finalised but withheld (hidden, never
+/// announced) — the moderator publishes one with `unhide_recording`. Returns the withheld
+/// recording ids for the audit log.
 async fn actuate_force_stop_stream(
     state: &SharedState,
     stream_id: &str,
@@ -252,10 +252,8 @@ async fn actuate_force_stop_stream(
     Ok(outcome.withheld_recordings)
 }
 
-/// Force-delete a recording (storage + status). Core logic mirrors
-/// `admin::admin_delete_recording`, reusing `client::delete_recording_storage`.
+/// Force-delete a recording. One that is still being made is stopped first.
 async fn actuate_delete_recording(state: &SharedState, recording_id: &str) -> Result<(), ApiError> {
-    use crate::client::delete_recording_storage;
     use mm_db::models::RecordingStatus;
 
     let recording = state
@@ -268,12 +266,12 @@ async fn actuate_delete_recording(state: &SharedState, recording_id: &str) -> Re
         return Err(MMError::api(ErrorCode::NotFound, "recording not found").into());
     }
 
-    delete_recording_storage(state, &recording).await;
-
-    state
-        .db
-        .update_recording_status(&recording.id, RecordingStatus::Deleted)
-        .await?;
+    crate::recording_files::delete_recording(
+        state,
+        &recording,
+        crate::recording_files::Deletion::Takedown,
+    )
+    .await?;
     Ok(())
 }
 
@@ -331,7 +329,7 @@ async fn list_reports(
     let offset = params.offset.unwrap_or(0).max(0);
     let status = params.status.as_deref().filter(|s| !s.is_empty());
 
-    let rows = mm_db::moderation_db::list_reports(&state.signup_pool, status, limit, offset)
+    let rows = mm_db::moderation_db::list_reports(&state.db_pool, status, limit, offset)
         .await
         .map_err(|e| MMError::Internal(format!("list_reports: {e}")))?;
 
@@ -346,12 +344,12 @@ async fn get_report(
 ) -> Result<Json<Value>, ApiError> {
     require_operator(&admin)?;
 
-    let report = mm_db::moderation_db::get_report(&state.signup_pool, id)
+    let report = mm_db::moderation_db::get_report(&state.db_pool, id)
         .await
         .map_err(|e| MMError::Internal(format!("get_report: {e}")))?
         .ok_or_else(|| MMError::api(ErrorCode::NotFound, "report not found"))?;
 
-    let actions = mm_db::moderation_db::list_actions_for_report(&state.signup_pool, id)
+    let actions = mm_db::moderation_db::list_actions_for_report(&state.db_pool, id)
         .await
         .map_err(|e| MMError::Internal(format!("list_actions_for_report: {e}")))?;
 
@@ -381,7 +379,7 @@ async fn update_status(
     }
     let op = operator_id(&admin, &state);
 
-    let updated = mm_db::moderation_db::set_report_status(&state.signup_pool, id, &req.status, &op)
+    let updated = mm_db::moderation_db::set_report_status(&state.db_pool, id, &req.status, &op)
         .await
         .map_err(|e| MMError::Internal(format!("set_report_status: {e}")))?;
     if !updated {
@@ -391,7 +389,7 @@ async fn update_status(
     if req.status == "dismissed" {
         let id_str = id.to_string();
         mm_db::moderation_db::append_action(
-            &state.signup_pool,
+            &state.db_pool,
             &mm_db::moderation_db::NewAction {
                 report_id: Some(id),
                 action_type: "dismiss_report",
@@ -423,7 +421,7 @@ pub async fn run_sync(state: &SharedState) -> Result<u64, ApiError> {
         let reason = r.reason.clone().unwrap_or_else(|| "(none)".to_string());
 
         let id = mm_db::moderation_db::insert_report(
-            &state.signup_pool,
+            &state.db_pool,
             &mm_db::moderation_db::NewReport {
                 source: "matrix",
                 target_type: "event",
@@ -473,11 +471,22 @@ struct ApplyActionRequest {
 }
 
 /// `POST /moderation/actions` — apply a takedown/moderation action, then record
-/// it in the append-only audit log.
+/// it in the append-only audit log. An action that has begun is carried out and
+/// recorded also when the moderator's connection breaks.
 async fn apply_action(
     admin: AdminAuth,
     State(state): State<SharedState>,
     Json(req): Json<ApplyActionRequest>,
+) -> Result<Json<Value>, ApiError> {
+    tokio::spawn(carry_out(admin, state, req))
+        .await
+        .map_err(|e| MMError::Internal(format!("moderation action: {e}")))?
+}
+
+async fn carry_out(
+    admin: AdminAuth,
+    state: SharedState,
+    req: ApplyActionRequest,
 ) -> Result<Json<Value>, ApiError> {
     require_operator(&admin)?;
 
@@ -502,7 +511,7 @@ async fn apply_action(
         "suspend_user" => {
             synapse_set_suspended(&state, &req.target_id, true).await?;
             mm_db::moderation_db::set_user_suspended(
-                &state.signup_pool,
+                &state.db_pool,
                 &req.target_id,
                 true,
                 &op,
@@ -514,7 +523,7 @@ async fn apply_action(
         "unsuspend_user" => {
             synapse_set_suspended(&state, &req.target_id, false).await?;
             mm_db::moderation_db::set_user_suspended(
-                &state.signup_pool,
+                &state.db_pool,
                 &req.target_id,
                 false,
                 &op,
@@ -528,7 +537,7 @@ async fn apply_action(
             // Flag the erased account like a suspension, so every suspension gate
             // (catalogue eligibility, search) keeps it out for good.
             mm_db::moderation_db::set_user_suspended(
-                &state.signup_pool,
+                &state.db_pool,
                 &req.target_id,
                 true,
                 &op,
@@ -542,7 +551,7 @@ async fn apply_action(
     }
 
     mm_db::moderation_db::append_action(
-        &state.signup_pool,
+        &state.db_pool,
         &mm_db::moderation_db::NewAction {
             report_id: req.report_id,
             action_type: &req.action_type,
@@ -557,7 +566,7 @@ async fn apply_action(
     .map_err(|e| MMError::Internal(format!("append_action: {e}")))?;
 
     if let Some(rid) = req.report_id {
-        let _ = mm_db::moderation_db::set_report_status(&state.signup_pool, rid, "actioned", &op)
+        let _ = mm_db::moderation_db::set_report_status(&state.db_pool, rid, "actioned", &op)
             .await
             .map_err(|e| MMError::Internal(format!("set_report_status: {e}")))?;
     }
@@ -587,7 +596,7 @@ async fn list_audit(
 
     let limit = params.limit.unwrap_or(100).clamp(1, 500);
     let actions = mm_db::moderation_db::list_actions_for_target(
-        &state.signup_pool,
+        &state.db_pool,
         &params.target_type,
         &params.target_id,
         limit,
@@ -606,12 +615,12 @@ async fn user_status(
 ) -> Result<Json<Value>, ApiError> {
     require_operator(&admin)?;
 
-    let moderation = mm_db::moderation_db::get_user_moderation(&state.signup_pool, &user_id)
+    let moderation = mm_db::moderation_db::get_user_moderation(&state.db_pool, &user_id)
         .await
         .map_err(|e| MMError::Internal(format!("get_user_moderation: {e}")))?;
 
     let actions =
-        mm_db::moderation_db::list_actions_for_target(&state.signup_pool, "user", &user_id, 100)
+        mm_db::moderation_db::list_actions_for_target(&state.db_pool, "user", &user_id, 100)
             .await
             .map_err(|e| MMError::Internal(format!("list_actions_for_target: {e}")))?;
 

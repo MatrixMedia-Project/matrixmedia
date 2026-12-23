@@ -21,7 +21,7 @@ spec:
       args:
         - '--timeout=5'
         - '--spider'
-        - 'http://{{ include "matrixmedia.fullname" . }}-admin:{{ .Values.service.adminPort }}/_mm/admin/v1/health'
+        - 'http://{{ include "matrixmedia.fullname" . }}:{{ .Values.service.clientPort }}/readyz'
       securityContext:
         allowPrivilegeEscalation: false
         readOnlyRootFilesystem: true

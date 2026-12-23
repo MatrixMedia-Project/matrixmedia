@@ -9,7 +9,7 @@ TEMPLATE="$DEPLOY_ROOT/templates/nginx.tmpl.conf"
 API_ROOT="$DEPLOY_ROOT/../crates"
 
 _rec_loc() {
-  awk '$0 == "    location /_mm/recordings/ {" {on=1} on{print} on&&/^    \}/{exit}' "$TEMPLATE"
+  awk '$0 == "    location ^~ /_mm/recordings/ {" {on=1} on{print} on&&/^    \}/{exit}' "$TEMPLATE"
 }
 
 @test "recordings route serves .vtt siblings as text/vtt" {
@@ -36,7 +36,7 @@ _rec_loc() {
 @test "recordings route still allows cross-origin track fetches" {
   loc="$(_rec_loc)"
   [ -n "$loc" ]
-  grep -qxF '        add_header Access-Control-Allow-Origin *;' <<<"$loc"
+  grep -qxF '        add_header Access-Control-Allow-Origin * always;' <<<"$loc"
 }
 
 @test "caption_urls only ever names ready tracks (no URL that 404s)" {
@@ -52,13 +52,16 @@ _rec_loc() {
   grep -q 'storage_key.as_deref()?' "$API_ROOT/mm-api/src/caption_tracker.rs"
 }
 
-@test "feed recording.available announces captions + summary" {
+@test "feed recording.available announces the summary, never a caption link" {
   events="$API_ROOT/mm-matrix/src/events.rs"
+  # the field stays so that old events can still be read
   grep -q 'pub caption_url_hint: Option<String>,' "$events"
   grep -q 'pub summary: Option<String>,' "$events"
-  # the end path feeds both from the ready caption rows (not constants)
-  grep -q 'caption_url_hint,' "$API_ROOT/mm-api/src/stream_lifecycle.rs"
+  # the end path feeds the summary from the ready caption rows (not a constant)
   grep -q 'mm_recording_captions' "$API_ROOT/mm-api/src/stream_lifecycle.rs"
+  # links to captions end and room events stay for good
+  run grep 'caption_url_hint' "$API_ROOT/mm-api/src/stream_lifecycle.rs"
+  [ "$status" -eq 1 ]
 }
 
 @test "end path enqueues the caption job next to MP4 tracking" {
@@ -80,11 +83,12 @@ _rec_loc() {
   # creator default on its own endpoint (never folded into PUT /defaults)
   grep -q '"/creator/me/captions", get(get_my_captions_default)' "$creator"
   grep -q '"/creator/me/captions", put(put_my_captions_default)' "$creator"
-  grep -q 'captions opt-in requires the PostgreSQL backend' "$creator"
   # per-broadcast opt-in next to the transcode opt-in, same auth shape
   grep -q 'routes!(get_stream_captions, put_stream_captions)' "$client"
   grep -q 'only the stream host can change its captions setting' "$client"
-  grep -q 'captions opt-in requires the PostgreSQL backend' "$client"
+  # neither needs payments: no "not on this server" in front of them
+  run grep -l 'captions opt-in requires' "$creator" "$client"
+  [ "$status" -eq 1 ]
   # operator re-run resets the source row; demo role refused
   grep -q 'routes!(rerun_recording_captions)' "$client"
   grep -q 'rerun_source_captions' "$client"
@@ -143,10 +147,10 @@ _rec_loc() {
   firstparty_build_list /src | grep -q 'matrixmedia-mm-caption-worker:.*|.*/infra/docker/Dockerfile|.*|caption-worker'
   wf="$API_ROOT/../.github/workflows/deploy-stage.yml"
   grep -q 'mm-caption-worker' "$wf"
-  # The worker talks to mm-postgres, which listens on mm-db-net only: the
-  # service must join that network or it crash-loops on DNS (stage-proven).
+  # The worker talks to mm-postgres, which listens on mm-db-net and mm-captions-net only: the
+  # service must join one of them or it crash-loops on DNS (stage-proven).
   worker="$(sed -n '/^  mm-caption-worker:/,/^  [a-z-]*:/p' "$API_ROOT/../deploy/docker-compose.tmpl.yml")"
-  grep -q '\- mm-db-net' <<<"$worker"
+  grep -Eq '\- mm-(db|captions)-net' <<<"$worker"
   # Recording bytes live in the recordings volume, not mm-data: without the
   # nested mount the worker sees no media (stage-proven) and the .vtt would
   # land where nginx does not serve it.

@@ -2,7 +2,7 @@
 
 This guide covers procedures for upgrading MatrixMedia deployments: version compatibility, breaking changes, database migrations, zero-downtime strategies, and rollback.
 
-> **Installed with the one-line installer (`install.sh`)?** Run `mmctl upgrade --to <tag>`: it backs up, refuses a downgrade and runs the new release's installer. See [Upgrading to a new release](install.md#upgrading-to-a-new-release).
+> **Installed with the one-line installer (`install.sh`)?** Run `mmctl upgrade --to <tag>`: it backs up, refuses a downgrade and runs the new release's installer. See [Upgrading to a new release](install.md#upgrading-to-a-new-release), and [Configuration files you edited](install.md#configuration-files-you-edited) if you changed `docker-compose.yml` or a file in `/opt/mm/config/`.
 
 ---
 
@@ -109,9 +109,8 @@ curl -X POST http://mm-core:6168/_mm/admin/v1/migrate/state-v2 \
 # 2. Backup DB
 pg_dump matrixmedia | gzip > backup-pre-upgrade.sql.gz
 
-# 3. Pull new image / binary
-docker pull matrixmedia/mm-core:0.2.1
-# or: curl -LO https://github.com/matrixmedia/releases/mm-core-0.2.1
+# 3. Pull the new image (0.13.0 stands for the release you upgrade to)
+docker pull ghcr.io/matrixmedia-project/matrixmedia-mm-core:0.13.0
 
 # 4. Stop service
 systemctl stop matrixmedia
@@ -139,12 +138,13 @@ Requires:
 
 ```bash
 # 1. Apply DB migrations first (forward-compatible)
-kubectl run mm-migrate --rm -it --image=matrixmedia/mm-core:0.2.1 \
+kubectl run mm-migrate --rm -it --image=ghcr.io/matrixmedia-project/matrixmedia-mm-core:0.13.0 \
   -- matrixmedia-admin migrate up
 
 # 2. Update Helm values
 helm upgrade matrixmedia ./infra/helm/matrixmedia \
-  --set image.tag=0.2.1 \
+  --set image.repository=ghcr.io/matrixmedia-project/matrixmedia-mm-core \
+  --set image.tag=0.13.0 \
   --reuse-values
 
 # 3. Watch rollout
@@ -221,7 +221,7 @@ helm rollback matrixmedia 5
 systemctl stop matrixmedia
 
 # 2. Restore binary / image
-docker tag matrixmedia/mm-core:0.1.0 matrixmedia/mm-core:current
+docker tag ghcr.io/matrixmedia-project/matrixmedia-mm-core:0.12.0 matrixmedia-mm-core:current   # the release you ran before
 # or: cp /opt/matrixmedia/mm-core.prev /opt/matrixmedia/mm-core
 
 # 3. Restore DB only if schema incompatible
@@ -284,4 +284,4 @@ Redis used only for ephemeral coordination (if enabled). Safe to restart; mm-cor
 
 ## Contact
 
-For upgrade support: file an issue at https://github.com/matrixmedia/matrixmedia or contact ops@matrixmedia.example.com.
+For upgrade support: file an issue at https://github.com/MatrixMedia-Project/matrixmedia or contact ops@matrixmedia.example.com.

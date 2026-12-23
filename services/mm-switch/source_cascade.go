@@ -33,18 +33,26 @@ type CascadeSource struct {
 	// names this relay, not merely this broadcast — see validateCascadeToken.
 	relayNodeID string
 
-	mu          sync.RWMutex
-	token       string
-	pc          *webrtc.PeerConnection
-	active      bool
-	stopped     bool
-	subscribers map[string]PacketHandler
-	stopCh      chan struct{}
-	reconnectCh chan struct{}
+	mu            sync.RWMutex
+	token         string
+	pc            *webrtc.PeerConnection
+	conns         uint64                 // connections so far; the number of the one in pc
+	lost          *webrtc.PeerConnection // the last one that ended while it was in pc
+	active        bool
+	stopped       bool
+	subscribers   map[string]PacketHandler
+	stopCh        chan struct{}
+	reconnectCh   chan struct{}
+	reconnectBase time.Duration // cascadeReconnectBaseDelay when the source was made
 
 	videoTrack *webrtc.TrackRemote
 	// The origin video codec ("VP8"/"H264"), from the arrived remote track.
-	videoCodec string
+	videoCodec atomic.Value // string; read without mu (see VideoCoded)
+
+	// numbers["video"] and ["audio"] keep each track's RTP numbering going over reconnects.
+	// Its own lock: the reader of a replaced connection can overlap with the new one's.
+	numMu   sync.Mutex
+	numbers map[string]*trackNumbers
 
 	// Keyframe-request throttle shared by every relay-side viewer's PLI and Subscribe's
 	// join burst — mirrors WebRTCSource's pliMu/lastPLI (source_webrtc.go). Without it, N
@@ -93,6 +101,7 @@ func NewCascadeSource(id, originBaseURL, bearerToken, relayNodeID string) (*Casc
 		subscribers:   make(map[string]PacketHandler),
 		stopCh:        make(chan struct{}),
 		reconnectCh:   make(chan struct{}, 1),
+		reconnectBase: cascadeReconnectBaseDelay,
 	}
 
 	if err := src.connect(); err != nil {
@@ -172,12 +181,13 @@ func (s *CascadeSource) connect() error {
 		s.active = true
 		if kind == "video" {
 			s.videoTrack = track
-			s.videoCodec = CodecMimeSubtype(track.Codec().MimeType)
+			s.videoCodec.Store(CodecMimeSubtype(track.Codec().MimeType))
 		}
+		conn := s.conns
 		s.mu.Unlock()
 
 		log.Printf("[cascade-source:%s] track: %s (%s)", s.id, kind, track.Codec().MimeType)
-		go s.readTrack(track, kind)
+		go s.readTrack(track, kind, conn)
 	})
 
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
@@ -191,6 +201,7 @@ func (s *CascadeSource) connect() error {
 			return
 		}
 		s.active = false
+		s.lost = pc
 		stopped := s.stopped
 		s.mu.Unlock()
 		if stopped {
@@ -210,7 +221,7 @@ func (s *CascadeSource) connect() error {
 		_ = pc.Close()
 		return fmt.Errorf("cascade source: set local description: %w", err)
 	}
-	<-gatherComplete
+	waitForCandidates(gatherComplete)
 
 	answer, err := s.postOffer(pc.LocalDescription())
 	if err != nil {
@@ -236,6 +247,7 @@ func (s *CascadeSource) connect() error {
 	}
 	old := s.pc
 	s.pc = pc
+	s.conns++
 	s.mu.Unlock()
 	if old != nil {
 		old.Close()
@@ -332,12 +344,22 @@ func (s *CascadeSource) reconnectLoop() {
 			return
 		}
 
-		delay := cascadeReconnectBaseDelay
+		delay := s.reconnectBase
 		for attempt := 1; attempt <= cascadeMaxReconnectAttempts; attempt++ {
 			select {
 			case <-s.stopCh:
 				return
 			case <-time.After(delay):
+			}
+
+			// The origin closes our old connection when it accepts the new one. That close can
+			// arrive just before connect() has put the new one in place, and then asks for a
+			// reconnect nobody needs, which would cause the next one in the same way, for ever.
+			s.mu.RLock()
+			lost := s.lost == s.pc
+			s.mu.RUnlock()
+			if !lost {
+				break
 			}
 
 			if err := s.connect(); err != nil {
@@ -357,8 +379,10 @@ func (s *CascadeSource) reconnectLoop() {
 
 // readTrack reads RTP packets off a remote track and fans the ORIGINAL
 // packet out to subscribers — same semantics as source_webrtc.go /
-// source_livekit.go: no depacketization, no conversion.
-func (s *CascadeSource) readTrack(track *webrtc.TrackRemote, kind string) {
+// source_livekit.go: no depacketization, no conversion. Only the numbering is continued
+// from the connection before (see trackNumbers). conn is the number of the track's
+// connection.
+func (s *CascadeSource) readTrack(track *webrtc.TrackRemote, kind string, conn uint64) {
 	buf := make([]byte, 1500)
 	pktCount := int64(0)
 	dupCount := int64(0)
@@ -392,19 +416,100 @@ func (s *CascadeSource) readTrack(track *webrtc.TrackRemote, kind string) {
 				s.id, kind, pkt.SequenceNumber, pkt.Timestamp, len(pkt.Payload))
 		}
 
-		if !win.accept(pkt.SequenceNumber) {
+		if !s.ingest(&win, conn, kind, pkt) {
 			dupCount++
 			if dupCount == 1 || dupCount%1000 == 0 {
-				log.Printf("[cascade-source:%s] %d duplicate %s pkts dropped", s.id, dupCount, kind)
+				log.Printf("[cascade-source:%s] %d duplicate or stale %s pkts dropped", s.id, dupCount, kind)
 			}
-			continue
 		}
-		if kind == "video" && IsVP8Keyframe(pkt.Payload) {
-			s.keyframes.Add(1)
-		}
-
-		s.fanout(kind, pkt)
 	}
+}
+
+// One frame on each track's RTP clock (a 30 fps video frame, a 20 ms Opus frame).
+const (
+	vp8FrameTicks  = 90000 / 30
+	opusFrameTicks = 48000 / 50
+)
+
+// ingest fans out one packet read from connection conn, renumbered to follow what was sent
+// before. Returns false for a packet it dropped: a duplicate, or one from a replaced
+// connection.
+func (s *CascadeSource) ingest(win *seqWindow, conn uint64, kind string, pkt *rtp.Packet) bool {
+	if !win.accept(pkt.SequenceNumber) {
+		return false
+	}
+	s.numMu.Lock()
+	n := s.numbers[kind]
+	if n == nil {
+		n = &trackNumbers{clockRate: 48000, frame: opusFrameTicks}
+		if kind == "video" {
+			n = &trackNumbers{clockRate: 90000, frame: vp8FrameTicks}
+		}
+		if s.numbers == nil {
+			s.numbers = make(map[string]*trackNumbers)
+		}
+		s.numbers[kind] = n
+	}
+	ok := n.apply(conn, pkt)
+	s.numMu.Unlock()
+	if !ok {
+		return false
+	}
+	if kind == "video" && isKeyframe(s, pkt.Payload) {
+		s.keyframes.Add(1)
+	}
+	s.fanout(kind, pkt)
+	return true
+}
+
+// trackNumbers continues the RTP numbering of one track over the source's reconnects.
+//
+// The viewers of a relay stay subscribed while its source reconnects, and their mapping of
+// numbers (seqMap) stays too. The origin, though, begins each connection with new sequence
+// numbers. Near the old ones they would look like late repairs, elsewhere like a huge loss.
+// So the first packet of a new connection becomes the next number here, and gaps after it
+// stay gaps. The packets of the first connection are not changed.
+type trackNumbers struct {
+	clockRate uint32
+	frame     uint32 // one frame in clock ticks
+
+	conn      uint64 // the connection whose packets count
+	seqs      seqMap
+	lastSeq   uint16
+	tsOffset  uint32
+	lastTS    uint32
+	lastTSSet bool // a packet was sent
+}
+
+// trackNumbersMaxPause is the longest step in timestamps that can be the pause of a
+// reconnect (its tries take about half a minute).
+const trackNumbersMaxPause = 120 // seconds
+
+// apply renumbers pkt, or returns false when it must not be sent.
+func (n *trackNumbers) apply(conn uint64, pkt *rtp.Packet) bool {
+	if conn < n.conn {
+		return false // the reader of a connection that has been replaced
+	}
+	if conn > n.conn {
+		n.conn = conn
+		n.seqs = seqMap{}
+		if !n.lastTSSet {
+			n.lastSeq = pkt.SequenceNumber - 1
+		} else if step := int32(pkt.Timestamp + n.tsOffset - n.lastTS); step <= 0 ||
+			uint32(step) > trackNumbersMaxPause*n.clockRate {
+			// Timestamps are the publisher's own and normally just go on. These do not:
+			// the host has published again. Continue one frame after the last.
+			n.tsOffset = n.lastTS + n.frame - pkt.Timestamp
+		}
+	}
+	seq, ok := n.seqs.next(&n.lastSeq, pkt.SequenceNumber, true)
+	if !ok {
+		return false
+	}
+	pkt.SequenceNumber = seq
+	pkt.Timestamp += n.tsOffset
+	advanceLastTS(&n.lastTS, &n.lastTSSet, pkt.Timestamp, true)
+	return true
 }
 
 // fanout forwards one original packet to all subscribers (they MUST clone
@@ -421,9 +526,8 @@ func (s *CascadeSource) Type() string { return "cascade" }
 
 // VideoCodec reports the origin's video codec for per-codec viewer routing.
 func (s *CascadeSource) VideoCodec() string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.videoCodec
+	codec, _ := s.videoCodec.Load().(string)
+	return codec
 }
 
 func (s *CascadeSource) IsActive() bool {

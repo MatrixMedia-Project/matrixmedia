@@ -118,7 +118,7 @@ async fn start() -> Option<Server> {
     payments.register(Arc::new(MockProvider::new()));
 
     let hs_client = HomeserverClient::new(hs_url, String::new(), "@bot:example.org".into());
-    let signup_pool = db.pool().clone();
+    let db_pool = db.pool().clone();
     let state: SharedState = Arc::new(AppState {
         sfu: Box::new(OkSfu),
         appservice_handler: AppserviceHandler::new(hs_client.clone()),
@@ -129,10 +129,11 @@ async fn start() -> Option<Server> {
         settings,
         metrics: Metrics::new(),
         started_at: std::time::Instant::now(),
-        pg_pool: Some(pool.clone()),
+        payments_on: true,
         stripe_client: None,
         payment_registry: Some(Arc::new(payments)),
-        lnurl_client: mm_payment::lnurl::LnurlPayClient::new(),
+        // The wallet of these tests is on 127.0.0.1.
+        lnurl_client: mm_payment::lnurl::LnurlPayClient::new_allowing_local(),
         entitlement_service: None,
         redis: None,
         ad_engine: None,
@@ -145,7 +146,7 @@ async fn start() -> Option<Server> {
             DEAD,
             String::new(),
         )),
-        signup_pool,
+        db_pool,
         announcement_cache: Arc::new(moka::future::Cache::builder().max_capacity(1).build()),
         feed_cache: Arc::new(moka::future::Cache::builder().max_capacity(10).build()),
         feed_limiter: mm_api::rate_limit::SignupRateLimiter::new(1800),

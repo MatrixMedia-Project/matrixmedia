@@ -234,6 +234,61 @@ pub trait MonetizationDb: Send + Sync + 'static {
     async fn list_creators(&self, limit: i64, offset: i64) -> Result<Vec<CreatorProfile>, MMError>;
 }
 
+/// Saves a gate. Signed-in viewers of a recording are checked against the recording's own
+/// `min_tier_level`, so the same statement updates it: a gate on a recording sets it, and a
+/// gate on a stream raises it on the host's recordings that are still being made.
+/// Binds: content type, content id, creator, level, preview seconds.
+pub(crate) const UPSERT_CONTENT_GATE: &str = "
+    WITH gate AS (
+        INSERT INTO mm_content_gates
+            (content_type, content_id, creator_user_id, min_tier_level, preview_seconds)
+        VALUES ($1, $2, $3, $4, $5)
+        ON CONFLICT (content_type, content_id) DO UPDATE
+           SET creator_user_id = EXCLUDED.creator_user_id,
+               min_tier_level = EXCLUDED.min_tier_level,
+               preview_seconds = EXCLUDED.preview_seconds
+        RETURNING id, content_type, content_id, creator_user_id, min_tier_level,
+                  preview_seconds, created_at
+    ), recordings AS (
+        UPDATE mm_recordings r SET min_tier_level = gate.min_tier_level
+          FROM gate
+         WHERE r.host_user_id = gate.creator_user_id
+           AND (   (gate.content_type = 'recording' AND r.id = $2)
+                OR (gate.content_type = 'stream' AND r.stream_id = $2
+                    AND r.status IN ('recording', 'paused')
+                    AND COALESCE(r.min_tier_level, 0) < gate.min_tier_level))
+    )
+    SELECT * FROM gate";
+
+/// Deletes a gate by content type and id. A gate on a recording takes the recording's own
+/// `min_tier_level` with it, so only call this for the host.
+pub(crate) const DELETE_CONTENT_GATE: &str = "
+    WITH gate AS (
+        DELETE FROM mm_content_gates WHERE content_type = $1 AND content_id = $2
+    )
+    UPDATE mm_recordings SET min_tier_level = NULL WHERE $1 = 'recording' AND id = $2";
+
+/// SQL: the tier a viewer needs to watch the stream `s`, NULL when it is free: the stricter of
+/// its own `min_tier_level` and the gate on it, which is where a creator's default tier goes.
+/// `$1` says whether gates count: without subscriptions nobody is asked for them.
+pub(crate) const TIER_TO_WATCH: &str = "GREATEST(s.min_tier_level,
+    (SELECT g.min_tier_level FROM mm_content_gates g
+      WHERE $1 AND g.content_type = 'stream' AND g.content_id = s.id))";
+
+/// [`TIER_TO_WATCH`] of `stream_id`, read now. A stream that does not exist is an error.
+pub async fn tier_to_watch(
+    pool: &PgPool,
+    stream_id: &str,
+    gates_count: bool,
+) -> Result<Option<i32>, MMError> {
+    sqlx::query_scalar(&format!("SELECT {TIER_TO_WATCH} FROM mm_streams s WHERE s.id = $2"))
+        .bind(gates_count)
+        .bind(stream_id)
+        .fetch_one(pool)
+        .await
+        .map_err(db_err)
+}
+
 /// PostgreSQL implementation of MonetizationDb.
 pub struct PgMonetizationDb {
     pool: PgPool,
@@ -693,14 +748,7 @@ impl MonetizationDb for PgMonetizationDb {
         preview_seconds: i32,
     ) -> Result<ContentGate, MMError> {
         sqlx::query_as::<_, ContentGate>(
-            "INSERT INTO mm_content_gates
-                (content_type, content_id, creator_user_id, min_tier_level, preview_seconds)
-             VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT (content_type, content_id) DO UPDATE
-                SET min_tier_level = EXCLUDED.min_tier_level,
-                    preview_seconds = EXCLUDED.preview_seconds
-             RETURNING id, content_type, content_id, creator_user_id, min_tier_level,
-                       preview_seconds, created_at",
+            UPSERT_CONTENT_GATE,
         )
         .bind(content_type)
         .bind(content_id)
@@ -736,8 +784,7 @@ impl MonetizationDb for PgMonetizationDb {
         content_id: &str,
     ) -> Result<(), MMError> {
         sqlx::query(
-            "DELETE FROM mm_content_gates
-             WHERE content_type = $1 AND content_id = $2",
+            DELETE_CONTENT_GATE,
         )
         .bind(content_type)
         .bind(content_id)

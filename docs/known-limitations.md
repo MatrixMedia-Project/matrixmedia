@@ -113,6 +113,3 @@ Items are grouped by area. Each limitation notes the planned resolution where ap
   not yet implemented.
 - **Fixed donation tiers.** The 7 donation amounts ($1, $2, $5, $10, $25, $50,
   $100) are hard-coded. Custom amounts are not supported.
-- **Docker image does not yet include Phase 7 code.** The published
-  `matrixmedia/mm-core:0.1.0` image predates monetization. Rebuild with
-  `docker build -f infra/docker/Dockerfile -t matrixmedia/mm-core:0.2.0 .`

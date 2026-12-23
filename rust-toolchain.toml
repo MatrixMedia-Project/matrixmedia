@@ -7,5 +7,5 @@
 #
 # Bumping: raise `channel`, run `cargo test --all`, and commit the bump on its own.
 [toolchain]
-channel = "1.93.1"
+channel = "1.94.1"
 components = ["rustfmt", "clippy"]

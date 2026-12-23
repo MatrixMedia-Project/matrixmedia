@@ -63,7 +63,7 @@ fn states(entries: &[(&StreamId, bool)]) -> HashMap<String, SourceState> {
         .iter()
         .map(|(id, active)| {
             let state = if *active {
-                SourceState { active: true, paused: false, pause_reason: None }
+                SourceState { active: true, ..SourceState::default() }
             } else {
                 held("publisher_gone")
             };
@@ -73,7 +73,11 @@ fn states(entries: &[(&StreamId, bool)]) -> HashMap<String, SourceState> {
 }
 
 fn held(reason: &str) -> SourceState {
-    SourceState { active: false, paused: true, pause_reason: Some(reason.to_string()) }
+    SourceState {
+        paused: true,
+        pause_reason: Some(reason.to_string()),
+        ..SourceState::default()
+    }
 }
 
 /// The `if_unreadable` text the reader is given.
@@ -140,7 +144,7 @@ async fn a_connecting_source_is_not_marked() {
     // Listed inactive and NOT held: a publisher still negotiating (or an older switch).
     let connecting = HashMap::from([(
         switch_source_id(&id.0),
-        SourceState { active: false, paused: false, pause_reason: None },
+        SourceState::default(),
     )]);
     let report = pause_watch_tick(&db, Some(&connecting), Utc::now()).await;
     assert!(report.marked.is_empty() && report.cleared.is_empty());
@@ -177,7 +181,7 @@ async fn a_held_source_without_a_reason_marks_publisher_gone() {
     let id = new_stream(&db).await;
     let listed = HashMap::from([(
         switch_source_id(&id.0),
-        SourceState { active: false, paused: true, pause_reason: None },
+        SourceState { paused: true, ..SourceState::default() },
     )]);
     pause_watch_tick(&db, Some(&listed), Utc::now()).await;
     let row = db.get_stream(&id).await.unwrap().unwrap();
@@ -264,7 +268,7 @@ async fn a_non_webrtc_or_ad_source_is_ignored() {
     let map = switch_source_states_within(Some(&SwitchClient::new(&url)), Duration::from_secs(5), NO_READ)
         .await
         .expect("readable");
-    let idle = |active| SourceState { active, paused: false, pause_reason: None };
+    let idle = |active| SourceState { active, ..SourceState::default() };
     assert_eq!(
         map,
         HashMap::from([

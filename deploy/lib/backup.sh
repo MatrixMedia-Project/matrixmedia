@@ -31,7 +31,19 @@ MM_PG_APP_OWNER="mm_admin"
 
 MM_SYNAPSE_CONTAINER="matrixmedia-synapse-1"
 # The volumes `mmctl backup --media` archives (compose project "matrixmedia").
-MM_MEDIA_VOLUMES="synapse-data recordings-data"
+# mm-data holds what mm-core stores itself, such as the pictures of support tiers.
+MM_MEDIA_VOLUMES="synapse-data recordings-data mm-data"
+# The folders under $MM_ROOT it archives too, as name-in-the-archive:folder. An install from
+# before ads does not have them.
+MM_MEDIA_DIRS="ad-media:ad-media web-ads:web/ads"
+
+# backup's exit code when the backup itself is good but the copy to the second location
+# failed. Such a backup is still a way back, so an upgrade does not stop for it.
+MM_BACKUP_COPY_FAILED=3
+
+# Lies in backups/ from the moment a restore starts to replace the databases until both are
+# in place. A backup taken in between would hold a half-filled database and be the newest one.
+MM_RESTORE_MARK=".restore-unfinished"
 
 # The file names backup() writes. Retention deletes only these; anything else an operator
 # keeps in backups/ is left alone.
@@ -50,6 +62,13 @@ _backup_dir() {
   for p in $MM_BACKUP_PATTERNS; do
     find "$d" -maxdepth 1 -type f -name "$p" ! -perm 600 -exec chmod 600 {} + 2>/dev/null || true
   done
+}
+
+# _backup_setting KEY DEFAULT -- KEY from the environment, else from $MM_ROOT/.env, else DEFAULT.
+_backup_setting() {
+  local v="${!1:-}"
+  [ -n "$v" ] || v="$(_env_value "$1" | sed -E "s/^([\"'])(.*)\1\$/\2/")"
+  printf '%s\n' "${v:-$2}"
 }
 
 # _env_value KEY -- KEY's value in $MM_ROOT/.env, or empty.
@@ -75,17 +94,25 @@ _signing_key_to() {
   return 1
 }
 
-# backup_configs TS -- tar the config dir, env files, image pins and compose file (those
-# that exist), plus Synapse's signing key, into one 0600 tarball.
+# backup_configs TS -- tar the config dir, env files, image pins, compose file and templates
+# (those that exist), plus Synapse's signing key, into one 0600 tarball.
 #
 # versions.env and docker-compose.yml are in it because a release upgrade replaces them:
 # restoring the old config and databases under the NEW pins would start the new images on
-# the old database, and they would migrate it forward again.
+# the old database, and they would migrate it forward again. The templates are in it for the
+# same reason: the next `mmctl upgrade` makes the configuration from them. The
+# docker-compose.yml.mm-* files hold what an operator wrote; those of the other files are in
+# config.
+#
+# -h: of a link the file it leads to, or a restore would bring nothing back. A link that leads
+# nowhere is left out, GNU tar would fail over it.
 backup_configs() {
   local ts="$1"
   _backup_dir || return 1
-  local items=() key=() f out="$MM_ROOT/backups/config-$ts.tar.gz" stage
-  for f in config .env .env.secrets versions.env docker-compose.yml; do [ -e "$MM_ROOT/$f" ] && items+=("$f"); done
+  local items=() key=() dead=() f out="$MM_ROOT/backups/config-$ts.tar.gz" stage
+  for f in config .env .env.secrets versions.env docker-compose.yml templates docker-compose.tmpl.yml; do [ -e "$MM_ROOT/$f" ] && items+=("$f"); done
+  for f in "$MM_ROOT"/docker-compose.yml.mm-*; do [ -f "$f" ] && items+=("${f##*/}"); done
+  while IFS= read -r f; do dead+=(--exclude "$f"); done < <(cd "$MM_ROOT" && find -L "${items[@]}" -type l 2>/dev/null)
   stage="$(mktemp -d "$MM_ROOT/backups/.stage.XXXXXX")" || { warn "config backup FAILED (no temp dir)"; return 1; }
   if _signing_key_to "$stage/synapse.signing.key"; then key=(-C "$stage" synapse.signing.key); fi
 
@@ -95,7 +122,7 @@ backup_configs() {
   # that leaves a TRUNCATED tarball with a current mtime — which every freshness check then
   # trusts as a rollback point.
   # ${key[@]+...}: an empty array is "unbound" under set -u on bash < 4.4 (macOS bash 3.2).
-  if ! ( umask 077; tar czf "$out" -C "$MM_ROOT" "${items[@]}" ${key[@]+"${key[@]}"} ); then
+  if ! ( umask 077; tar czhf "$out" ${dead[@]+"${dead[@]}"} -C "$MM_ROOT" "${items[@]}" ${key[@]+"${key[@]}"} ); then
     rm -rf "$stage"
     rm -f "$out"        # leave no partial file for a freshness check to believe in
     warn "config backup FAILED (tar)"
@@ -149,25 +176,40 @@ backup_db() {
   return "$rc"
 }
 
-# backup_media TS -- archive the synapse-data and recordings-data volumes (opt-in: --media).
+# backup_media TS -- archive the media volumes and the ad folders (opt-in: --media).
 #
 # Uploaded media and recordings can be far larger than everything else together, so a plain
-# backup leaves them out. A throwaway container mounts both volumes read-only and streams a
+# backup leaves them out. A throwaway container mounts everything read-only and streams a
 # tar out; the image is the pinned Postgres one, which every install has already pulled.
 # Plain tar, not gzip: the files are already compressed video and images.
 backup_media() {
-  local ts="$1" out img v mounts=() names=()
+  local ts="$1" out img v d mounts=() names=() need free
   _backup_dir || return 1
   out="$MM_ROOT/backups/media-$ts.tar"
   img="$(sed -n 's/^POSTGRES_IMAGE=//p' "$MM_ROOT/versions.env" 2>/dev/null | head -1)"
   for v in $MM_MEDIA_VOLUMES; do
     mounts+=(-v "matrixmedia_$v:/backup/$v:ro"); names+=("$v")
   done
+  # Only folders that exist: docker would create a missing one, owned by root.
+  for d in $MM_MEDIA_DIRS; do
+    [ -d "$MM_ROOT/${d#*:}" ] || continue
+    mounts+=(-v "$MM_ROOT/${d#*:}:/backup/${d%%:*}:ro"); names+=("${d%%:*}")
+  done
+  # The databases share this disk, and a full disk stops them. 1 GB stays free. Only the
+  # total counts, not du's exit code: a file deleted while it runs is not an error here.
+  need="$(docker run --rm --entrypoint du "${mounts[@]}" "${img:-postgres:18-alpine}" \
+            -skc /backup 2>/dev/null | awk 'END{print $1}' || true)"
+  free="$(df -Pk "$MM_ROOT/backups" | awk 'NR==2{print $4}')"
+  case "$need" in ''|*[!0-9]*) warn "media backup FAILED: could not measure the media files"; return 1 ;; esac
+  if [ "$free" -lt $(( need + 1048576 )) ]; then
+    warn "media backup FAILED: not enough free disk. The media files take $(( need / 1024 )) MB, $(( free / 1024 )) MB are free, and 1024 MB must stay free. Nothing was written."
+    return 1
+  fi
   if ! ( set -o pipefail; umask 077
          docker run --rm --entrypoint tar "${mounts[@]}" "${img:-postgres:18-alpine}" \
            cf - -C /backup "${names[@]}" > "$out" ); then
     rm -f "$out"
-    warn "media backup FAILED (volumes: $MM_MEDIA_VOLUMES)"
+    warn "media backup FAILED (${names[*]})"
     return 1
   fi
   log "media backup: $out ($(du -h "$out" | cut -f1))"
@@ -175,14 +217,59 @@ backup_media() {
 
 # backup_keep_days -- how many days of backups to keep: MM_BACKUP_KEEP_DAYS from the
 # environment, else from $MM_ROOT/.env, else 14. 0 keeps every backup.
-backup_keep_days() {
-  local v="${MM_BACKUP_KEEP_DAYS:-}"
-  [ -n "$v" ] || v="$(_env_value MM_BACKUP_KEEP_DAYS)"
-  echo "${v:-14}"
+backup_keep_days() { _backup_setting MM_BACKUP_KEEP_DAYS 14; }
+
+# backup_keep_media -- how many media archives to keep: MM_BACKUP_KEEP_MEDIA, else 2.
+# 0 keeps every one, and so does MM_BACKUP_KEEP_DAYS=0 ("keep every backup").
+backup_keep_media() {
+  if [ "$(backup_keep_days)" = 0 ]; then _backup_setting MM_BACKUP_KEEP_MEDIA 0
+  else _backup_setting MM_BACKUP_KEEP_MEDIA 2; fi
+}
+
+# prune_media COUNT -- delete all but the newest COUNT media archives. The time stamp in the
+# name sorts by age. Run only after a new archive is complete.
+prune_media() {
+  local keep="$1" f n=0
+  case "$keep" in ''|*[!0-9]*)
+    warn "MM_BACKUP_KEEP_MEDIA=$keep is not a whole number; no media backup was deleted"
+    return 0 ;;
+  esac
+  [ "$keep" -gt 0 ] || return 0
+  while IFS= read -r f; do
+    rm -f "$f" && n=$(( n + 1 ))
+  done < <(find "$MM_ROOT/backups" -maxdepth 1 -type f -name 'media-*.tar' | sort -r | tail -n +$(( keep + 1 )))
+  if [ "$n" -gt 0 ]; then log "deleted $n older media backup(s), kept the newest $keep (MM_BACKUP_KEEP_MEDIA)"; fi
+}
+
+# copy_cmd_valid PATH -- 0 when PATH is the full path of a program. Nothing else is allowed:
+# .env is also read by the shell, where a value with spaces would run its second word.
+copy_cmd_valid() {
+  case "$1" in ''|[!/]*|*[!A-Za-z0-9._/+-]*) return 1 ;; esac
+  [ -f "$1" ] && [ -x "$1" ]
+}
+
+# backup_copy TS -- hand the files of backup TS to MM_BACKUP_COPY_CMD, if it is set.
+backup_copy() {
+  local cmd f files=()
+  cmd="$(_backup_setting MM_BACKUP_COPY_CMD '')"
+  [ -n "$cmd" ] || return 0
+  if ! copy_cmd_valid "$cmd"; then
+    warn "MM_BACKUP_COPY_CMD=$cmd is not the full path of a program: the backup was NOT copied to the second location"
+    return 1
+  fi
+  for f in "$MM_ROOT/backups"/*-"$1".*; do [ -f "$f" ] && files+=("$f"); done
+  # 9>&-: what it leaves running (an ssh master, say) must not hold the lock (lib/common.sh), nor
+  # say that it does to an mmctl it starts later.
+  if ! env -u MM_LOCK_HELD "$cmd" "${files[@]}" </dev/null 9>&-; then
+    warn "MM_BACKUP_COPY_CMD ($cmd) failed: the backup is in $MM_ROOT/backups, but NOT at the second location"
+    return 1
+  fi
+  log "backup copied by $cmd (${#files[@]} files)"
 }
 
 # prune_backups DAYS [KEEP_TS] -- delete backup files older than DAYS days (by mtime).
-# Only names backup() writes are considered, and never the files of KEEP_TS.
+# Only names backup() writes are considered, and never the files of KEEP_TS. Media archives
+# are not deleted by age: the nightly job takes none, so age would remove the only copy.
 # Anything but a whole number deletes nothing: retention must never guess.
 prune_backups() {
   local days="$1" keep="${2:-}" f p n=0 named=()
@@ -191,7 +278,9 @@ prune_backups() {
     return 0 ;;
   esac
   [ "$days" -gt 0 ] || return 0
-  for p in $MM_BACKUP_PATTERNS; do named+=(-o -name "$p"); done
+  for p in $MM_BACKUP_PATTERNS; do
+    case "$p" in media-*) ;; *) named+=(-o -name "$p") ;; esac
+  done
   while IFS= read -r f; do
     if [ -n "$keep" ]; then case "$f" in *"-$keep."*) continue ;; esac; fi
     rm -f "$f" && n=$(( n + 1 ))
@@ -199,9 +288,10 @@ prune_backups() {
   if [ "$n" -gt 0 ]; then log "deleted $n backup file(s) older than $days days (MM_BACKUP_KEEP_DAYS)"; fi
 }
 
-# backup [--media] -- config + both databases (+ the media volumes with --media), under ONE
+# backup [--media] -- config + both databases (+ the media files with --media), under ONE
 # timestamp. Non-zero if ANY part failed. Only a fully successful backup prunes old ones:
-# a failing backup must not also delete the last good ones.
+# a failing backup must not also delete the last good ones. Then MM_BACKUP_COPY_CMD gets the
+# new files; when only that fails, the exit code is $MM_BACKUP_COPY_FAILED.
 #
 # The timestamp is taken once and passed down. It used to be generated independently inside
 # backup_configs and backup_db, so a tar that happened to cross a second boundary — routine
@@ -217,15 +307,91 @@ backup() {
   for a in "$@"; do
     case "$a" in
       --media) media=1 ;;
-      *) die "unknown option $a (usage: mmctl backup [--media])" ;;
+      --nightly) shift; nightly_job "${1:-}"; return ;;
+      *) die "unknown option $a (usage: mmctl backup [--media] | --nightly on|off)" ;;
     esac
   done
+  if [ -e "$MM_ROOT/backups/$MM_RESTORE_MARK" ]; then
+    warn "a restore has not finished, so a database may be incomplete: no backup was taken. Run the restore again (mmctl restore). If the databases are good, delete $MM_ROOT/backups/$MM_RESTORE_MARK."
+    return 1
+  fi
   ts="$(date -u +%Y%m%d-%H%M%S)"
   backup_configs "$ts" || rc=1
   backup_db "$ts"      || rc=1
   if [ "$media" -eq 1 ]; then backup_media "$ts" || rc=1; fi
-  if [ "$rc" -eq 0 ]; then prune_backups "$(backup_keep_days)" "$ts"; fi
+  [ "$rc" -eq 0 ] || return "$rc"
+  prune_backups "$(backup_keep_days)" "$ts"
+  if [ "$media" -eq 1 ]; then prune_media "$(backup_keep_media)"; fi
+  backup_copy "$ts" || return "$MM_BACKUP_COPY_FAILED"
+}
+
+# backup_or_copy_failed -- backup, for a caller that needs a way back on THIS disk: a failed
+# copy to the second location is reported, but counts as success.
+backup_or_copy_failed() {
+  local rc=0
+  backup || rc=$?
+  if [ "$rc" -eq "$MM_BACKUP_COPY_FAILED" ]; then
+    warn "going on without the copy at the second location: the backup on this server is complete"
+    return 0
+  fi
   return "$rc"
+}
+
+# ── the nightly job ──────────────────────────────────────────────────────────
+
+: "${MM_CRON_DIR:=/etc/cron.d}"
+: "${MM_CRON_OTHER:=/etc/crontab /etc/cron.daily}"   # other places an operator may have put one
+MM_CRON_MARK="# Written by MatrixMedia. Switch it off with: mmctl backup --nightly off"
+
+# backup_job_present -- print where a job that runs `mmctl backup` is; non-zero when none is.
+backup_job_present() {
+  local f
+  # shellcheck disable=SC2086  # MM_CRON_OTHER is a list
+  f="$(grep -rlsE '^[^#]*mmctl["'\'']? backup' "$MM_CRON_DIR" $MM_CRON_OTHER | head -1 || true)"
+  if [ -z "$f" ] && grep -qE '^[^#]*mmctl["'\'']? backup' <<<"$(crontab -l 2>/dev/null)"; then f="root's crontab"; fi
+  [ -n "$f" ] && printf '%s\n' "$f"
+}
+
+# nightly_job on|off -- write or remove the job. `on` never adds a second one.
+nightly_job() {
+  local f="$MM_CRON_DIR/matrixmedia-backup" have
+  case "${1:-}" in
+    on)
+      if have="$(backup_job_present)"; then log "nightly backup: already set up in $have"; return 0; fi
+      [ -d "$MM_CRON_DIR" ] || { warn "nightly backup: $MM_CRON_DIR does not exist. Install cron, then run: mmctl backup --nightly on"; return 1; }
+      # cron gives a job almost no PATH; logger puts the output into the system log.
+      ( umask 022; cat > "$f" <<EOF
+$MM_CRON_MARK
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
+MM_ROOT=$MM_ROOT
+17 3 * * * root /usr/local/bin/mmctl backup 2>&1 | logger -t matrixmedia-backup
+EOF
+      ) || { warn "nightly backup: could not write $f"; return 1; }
+      command -v cron >/dev/null || command -v crond >/dev/null \
+        || warn "nightly backup: $f is written, but cron is not installed, so it does not run yet (Debian and Ubuntu: apt-get install cron)"
+      log "nightly backup: every night at 03:17 into $MM_ROOT/backups ($f). Media files are not in it: mmctl backup --media" ;;
+    off)
+      if [ ! -e "$f" ]; then log "nightly backup: MatrixMedia has no job to remove"; return 0; fi
+      grep -qxF "$MM_CRON_MARK" "$f" || { warn "$f was not written by MatrixMedia; remove it yourself"; return 1; }
+      rm -f "$f" && log "nightly backup: switched off" ;;
+    *) die "usage: mmctl backup --nightly on|off" ;;
+  esac
+}
+
+# nightly_job_hint -- for a server that already ran before this release: say how to switch
+# the job on. It is never switched on here: a sudden daily backup could fill a small disk.
+nightly_job_hint() {
+  [ "$(_backup_setting MM_BACKUP_NIGHTLY true)" != false ] || return 0
+  backup_job_present >/dev/null && return 0
+  log "no nightly backup is set up on this server. Switch it on with: mmctl backup --nightly on. The backups on this server take $(du -sh "$MM_ROOT/backups" 2>/dev/null | cut -f1 || true) now; it keeps one per night for MM_BACKUP_KEEP_DAYS days (14 unless set)."
+}
+
+# install_nightly_job -- install.sh's last step for backups: on for a first install unless
+# MM_BACKUP_NIGHTLY=false, a hint for a re-run. Needs FIRST_INSTALL.
+install_nightly_job() {
+  if [ "${FIRST_INSTALL:-0}" -ne 1 ]; then nightly_job_hint; return 0; fi
+  [ "$(_backup_setting MM_BACKUP_NIGHTLY true)" != false ] || return 0
+  nightly_job on || true      # a server without cron is still a finished install
 }
 
 # install_completed -- 0 when an earlier install.sh run on this host reached its end
@@ -250,5 +416,5 @@ preinstall_backup() {
     return 0
   fi
   log "re-run over an existing install: backing up first. A newer release migrates the database forward only, so this backup is the way back (mmctl restore)."
-  backup || die "BACKUP FAILED, so nothing was changed. The databases must be running to back up: start the stack (mmctl start) and re-run, or set MM_SKIP_BACKUP=1 to re-run without a backup."
+  backup_or_copy_failed || die "BACKUP FAILED, so nothing was changed. The databases must be running to back up: start the stack (mmctl start) and re-run, or set MM_SKIP_BACKUP=1 to re-run without a backup."
 }

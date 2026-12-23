@@ -104,6 +104,13 @@ compose_passes_credit_switches() {
     && grep -qE '^[[:space:]]*MM_LADDER_MODE:' "$MM_ROOT/docker-compose.yml" 2>/dev/null
 }
 
+# compose_gives_captions_own_role -- true when the rendered compose file lets mm-caption-worker
+# log in as mm_caption_worker (a non-comment line). Files rendered before that role existed
+# give it the database owner's login.
+compose_gives_captions_own_role() {
+  grep -qE '^[[:space:]]*MM_CAPTION_DATABASE_URL:.*//mm_caption_worker:' "$MM_ROOT/docker-compose.yml" 2>/dev/null
+}
+
 # compose_probe_sends_admin_token -- true when the rendered compose file still sends the
 # admin token in a probe (a non-comment line), as mm-core's healthcheck did before it moved
 # to /readyz. The token is then on curl's command line at every probe.
@@ -238,6 +245,8 @@ generate_secrets() {
   # Password of the mm_media_worker role (deploy/sql/mm_media_worker_role.sql) that the
   # mm-media-worker service logs in with. Only compose interpolation reads it.
   gen_secret  POSTGRES_MEDIA_WORKER_PASS 32 || return 1
+  # Password of the mm_caption_worker role; ensure_caption_role (up.sh) creates the role.
+  gen_secret  POSTGRES_CAPTION_WORKER_PASS 32 || return 1
   gen_secret  REDIS_PASSWORD 32 || return 1
   gen_literal TURN_USER "mm" || return 1
   gen_secret  TURN_PASS 32 || return 1

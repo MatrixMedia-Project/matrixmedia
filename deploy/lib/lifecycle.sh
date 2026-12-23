@@ -159,8 +159,11 @@ mm_check() {
   if [ -z "$cfg" ]; then
     warn "no backup has ever been taken — you have NO way back from a bad upgrade. Run: mmctl backup"
     fail=1
-  elif ! backup_is_fresh "$cfg" 604800; then
-    warn "newest backup is over a week old ($cfg) — that is your only rollback path"
+  elif ! backup_is_fresh "$cfg" 172800; then
+    warn "the newest backup is older than two days ($cfg) — that is your only rollback path. A nightly one: mmctl backup --nightly on"
+  fi
+  if [ -z "$(_backup_setting MM_BACKUP_COPY_CMD '')" ]; then
+    warn "backups are only on this server's own disk. Set MM_BACKUP_COPY_CMD in $MM_ROOT/.env to copy them to a second location (docs/disaster-recovery.md)"
   fi
 
   # shellcheck disable=SC1091
@@ -183,7 +186,7 @@ mm_check() {
 # command substitution, and the caller can clean up before it stops.
 backup_for_upgrade() {
   log "upgrade: taking a backup first — it is your only rollback (the DB rolls forward only)"
-  backup >&2 || die "BACKUP FAILED — refusing to upgrade. An upgrade with no backup has no way back."
+  backup_or_copy_failed >&2 || die "BACKUP FAILED — refusing to upgrade. An upgrade with no backup has no way back."
 
   # Verify the ROLLBACK, not just that a command exited 0.
   #
@@ -204,19 +207,70 @@ backup_for_upgrade() {
   printf '%s\n' "$cfg"
 }
 
-# mm_upgrade -- back up, pull, roll, smoke.
+# wait_and_smoke -- after an `up -d`: wait until the stack is healthy, then test it.
+#
+# `up -d` returns when the containers exist, and mm-core migrates the database before it
+# answers, so a test right after the start fails on a server that is only still starting.
+# The test decides, not the wait: a container nobody needs may stay unhealthy.
+wait_and_smoke() {
+  wait_healthy matrixmedia 300 \
+    || warn "not every container is healthy after 5 minutes (see the list above); testing the server anyway"
+  ensure_caption_role
+  # shellcheck disable=SC1091
+  source "$MM_ROOT/.env"; source "$MM_ROOT/.env.secrets"
+  # `|| true` covers the pipeline result: under pipefail, grep's no-match exit (1) fails the
+  # whole assignment even though cut succeeds — legacy .env files predating MM_TEMP_MODE would
+  # otherwise abort here via set -e, MID-UPGRADE, after the DB has already migrated forward.
+  # Empty value then defaults via ${MM_TEMP_MODE:-false} in self_smoke.
+  MM_TEMP_MODE="$(grep -s '^MM_TEMP_MODE=' "$MM_ROOT/.env" | cut -d= -f2 || true)"; export MM_TEMP_MODE
+  self_smoke "$MM_DOMAIN" "${MM_ADMIN_TOKEN:-}"
+}
+
+# _upgrade_die MESSAGE -- stop an upgrade that has not started the new images yet.
+_upgrade_die() { refresh_clean; die "$@"; }
+
+# _upgrade_interrupted -- Ctrl-C, or the connection is gone, before the new images started.
+_upgrade_interrupted() {
+  # Nothing may cut this short: no second Ctrl-C, and no message to a terminal that is gone.
+  trap '' INT TERM HUP PIPE; set +e
+  # When nobody can read the messages any more, do without. The echo empties bash's own buffer:
+  # bash 3.2 would put the unwritten message into the next $(...).
+  warn "interrupted: putting the configuration files from before back" || { exec >/dev/null 2>&1; echo; }
+  _refresh_undo restart
+  _upgrade_die "the upgrade was interrupted before it started the new images"
+}
+
+# mm_upgrade -- back up, renew the configuration files, pull, roll, smoke.
 #
 # The backup is not a courtesy. The DB rolls forward only (see the contract at the top of
 # this file), so restore-from-backup is the ONLY way out of a bad upgrade. An upgrade that
 # ran without one would have removed the operator's only exit while telling them nothing.
+#
+# The files are made and checked before anything is pulled, and put in place only after the
+# pull: whatever fails up to there has changed nothing (lib/refresh.sh).
 mm_upgrade() {
   fleet_runner_guard upgrade     # before the backup: a refused upgrade changes nothing
+  assert_env_readable
   local cfg; cfg="$(backup_for_upgrade)" || exit 1
 
   # Append-only: fills in secrets new in this release (e.g. MM_SETTINGS_ENCRYPTION_KEY).
   # Checked before anything is pulled or restarted: the new release may need them.
   generate_secrets \
     || die "could not generate the secrets this release adds to $MM_ROOT/.env.secrets (see the error above) — refusing to upgrade; nothing was pulled or restarted"
+  trap _upgrade_interrupted INT TERM HUP PIPE
+  refresh_plan \
+    || _upgrade_die "the configuration files cannot be renewed (see above) — refusing to upgrade; nothing was pulled or restarted"
+
+  # Again, now: the backup above can take minutes, and a server rented meanwhile is exactly
+  # what the first check could not have seen. Nothing has been pulled or restarted yet.
+  ( fleet_runner_guard upgrade ) || { refresh_clean; exit 1; }
+
+  "${REFRESH_DC[@]}" pull || _upgrade_die "pull failed — nothing was changed"
+  refresh_apply \
+    || _upgrade_die "the new configuration files could not be put in place (see above). No other service was touched."
+  refresh_clean
+  trap - INT TERM HUP PIPE
+
   if ! compose_passes_settings_key; then
     warn "docker-compose.yml predates dashboard settings: secret settings stay .env-managed" \
          "until it is refreshed from docker-compose.tmpl.yml (re-run install.sh). Nothing breaks meanwhile."
@@ -237,42 +291,42 @@ mm_upgrade() {
          "do not reach mm-core, so the credit rules stay off whatever .env says, until it is refreshed" \
          "from docker-compose.tmpl.yml (re-run install.sh). Nothing breaks meanwhile."
   fi
+  if ! compose_gives_captions_own_role; then
+    warn "docker-compose.yml predates the caption worker's own database role: mm-caption-worker still" \
+         "logs in as the database owner and can reach the internet, until it is refreshed from" \
+         "docker-compose.tmpl.yml (re-run install.sh). Captions keep working meanwhile."
+  fi
   if compose_probe_sends_admin_token; then
     warn "docker-compose.yml still sends MM_ADMIN_TOKEN in mm-core's healthcheck: the token is on curl's" \
          "command line at every probe (host process list, docker inspect) until it is refreshed from" \
          "docker-compose.tmpl.yml (re-run install.sh), which probes /readyz without a token."
   fi
 
-  # Again, now: the backup above can take minutes, and a server rented meanwhile is exactly
-  # what the first check could not have seen. Nothing has been pulled or restarted yet.
-  fleet_runner_guard upgrade
+  ensure_ad_folders
+  fix_recordings_owner
+  "${DC[@]}" up -d --remove-orphans || { refresh_summary "$cfg"; die "roll failed — restore with: mmctl restore $cfg"; }
+  use_new_configs matrixmedia
 
-  "${DC[@]}" pull || die "pull failed — nothing was changed"
-  "${DC[@]}" up -d --remove-orphans || die "roll failed — restore with: mmctl restore $cfg"
-
-  # shellcheck disable=SC1091
-  source "$MM_ROOT/.env"; source "$MM_ROOT/.env.secrets"
-  # `|| true` covers the pipeline result: under pipefail, grep's no-match exit (1) fails the
-  # whole assignment even though cut succeeds — legacy .env files predating MM_TEMP_MODE would
-  # otherwise abort here via set -e, MID-UPGRADE, after the DB has already migrated forward.
-  # Empty value then defaults via ${MM_TEMP_MODE:-false} below.
-  MM_TEMP_MODE="$(grep -s '^MM_TEMP_MODE=' "$MM_ROOT/.env" | cut -d= -f2 || true)"; export MM_TEMP_MODE
-  if ! self_smoke "$MM_DOMAIN" "${MM_ADMIN_TOKEN:-}"; then
+  # In a subshell: a failed test ends the program it runs in, and the way back comes after it.
+  if ! ( wait_and_smoke ); then
+    refresh_summary "$cfg"
     warn "upgrade rolled but SMOKE FAILED."
     warn "The database has already migrated forward and CANNOT be migrated back."
     warn "To roll back, restore the pre-upgrade state:  mmctl restore $cfg"
     die "upgrade smoke failed"
   fi
   log "upgrade OK (rollback point kept at $cfg)"
+  nightly_job_hint
+  refresh_summary "$cfg"
 }
 
 # ── upgrade --to <tag>: move to another release ──────────────────────────────
 #
-# Plain `mmctl upgrade` re-pulls the pins already in $MM_ROOT/versions.env: the INSTALLED
-# release. Only install.sh copies in a new versions.env, templates and compose file, so
-# moving to another release means running that release's installer. This is the safe way to
-# do it: download first (a wrong tag changes nothing), refuse a downgrade, back up and
-# verify, then run the new installer as a re-run of this install.
+# Plain `mmctl upgrade` re-pulls the pins already in $MM_ROOT/versions.env and renders the
+# templates beside it: the INSTALLED release. Only install.sh copies in a new versions.env,
+# templates and compose file, so moving to another release means running that release's
+# installer. This is the safe way to do it: download first (a wrong tag changes nothing), refuse
+# a downgrade, back up and verify, then run the new installer as a re-run of this install.
 
 # version_lt A B -- 0 when release version A is older than B ("v" prefix optional; numeric
 # dot-separated parts, anything after the digits of a part is ignored).
@@ -327,7 +381,7 @@ reinstall_args() {
 # mm_upgrade_to REF -- move this install to release REF.
 mm_upgrade_to() {
   local ref="$1" new="$MM_ROOT/src.new" cur want cfg
-  [ -n "$ref" ] || die "usage: mmctl upgrade --to <tag>   (a release tag such as v0.12.1, or main for the newest release; see https://github.com/MatrixMedia-Project/matrixmedia/releases)"
+  [ -n "$ref" ] || die "usage: mmctl upgrade --to <tag>   (a release tag such as v0.13.0, or main for the newest release; see https://github.com/MatrixMedia-Project/matrixmedia/releases)"
   [ -f "$MM_ROOT/.env" ] || die "no install in $MM_ROOT (no .env) — install first"
   fleet_runner_guard upgrade     # before anything: a refused upgrade changes nothing
 
@@ -405,18 +459,10 @@ mm_upgrade_to() {
 restore_one() {
   local container="$1" superuser="$2" db="$3" owner="$4" dump="$5" label="$6"
 
-  if [ ! -f "$dump" ]; then
-    warn "no $label database dump at $dump — NOT restored, left as-is"
-    return 1
-  fi
-
-  # Every other session must go, or DROP DATABASE cannot run.
-  docker exec "$container" psql -U "$superuser" -d postgres -q -c \
-    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
-      WHERE datname = '$db' AND pid <> pg_backend_pid()" >/dev/null 2>&1 || true
-
+  # WITH (FORCE) ends every session on the database as part of the DROP. Ending them in a
+  # statement of its own left a gap in which a client could reconnect and make the DROP fail.
   if ! docker exec "$container" psql -U "$superuser" -d postgres -v ON_ERROR_STOP=1 -q \
-        -c "DROP DATABASE IF EXISTS \"$db\"" \
+        -c "DROP DATABASE IF EXISTS \"$db\" WITH (FORCE)" \
         -c "CREATE DATABASE \"$db\" OWNER \"$owner\""; then
     warn "$label: could not recreate database '$db' — NOTHING was restored, the old database is intact"
     return 1
@@ -463,9 +509,94 @@ restore_signing_key() {
   return 1
 }
 
+# _backup_set_readable CFG APP_DUMP SYNAPSE_DUMP -- 0 when all three files exist and can be
+# read to their end. A cut-off dump otherwise shows itself only after the database is gone.
+_backup_set_readable() {
+  local f rc=0
+  for f in "$@"; do
+    if [ ! -f "$f" ]; then warn "missing: $f"; rc=1
+    elif ! gzip -t "$f" 2>/dev/null; then warn "damaged (gzip -t fails): $f"; rc=1
+    fi
+  done
+  return "$rc"
+}
+
+# _containers_to_stop -- the names of the project's running containers, one per line, without
+# the two databases. Non-zero when either database is not running: a restore needs both.
+#
+# Asked of docker, not of the compose file: it also finds the services of a profile that is
+# switched off now and those an older compose file started. Any of them may be writing.
+_containers_to_stop() {
+  local list name svc db have=""
+  list="$(docker ps --filter label=com.docker.compose.project=matrixmedia \
+            --format '{{.Names}} {{.Label "com.docker.compose.service"}}')" || return 1
+  while read -r name svc; do
+    case "$svc" in
+      postgres|mm-postgres) have="$have $svc " ;;
+      '') ;;
+      *) printf '%s\n' "$name" ;;
+    esac
+  done <<<"$list"
+  for db in postgres mm-postgres; do
+    case "$have" in *" $db "*) ;; *) warn "the database container $db is not running"; return 1 ;; esac
+  done
+}
+
+# dump_roles DUMP -- the mm_* roles an app dump gives rights or ownership to.
+dump_roles() {
+  gunzip -c "$1" | sed -nE 's/^(GRANT|REVOKE|ALTER) .* (TO|FROM) (mm_[a-z0-9_]+);$/\3/p' | sort -u
+}
+
+# _ensure_dump_roles DUMP -- create the roles in DUMP that this cluster does not have.
+#
+# Roles belong to the cluster, not to the database, so the dump names them without creating
+# them. A second server has no optional role yet (mm_media_worker, mm_fleet_runner), and one
+# GRANT to a missing role stops the replay. A new role gets nothing but what the dump grants.
+_ensure_dump_roles() {
+  local role
+  for role in $(dump_roles "$1"); do
+    docker exec "$MM_PG_APP_CONTAINER" psql -U "$MM_PG_APP_SUPERUSER" -d postgres -v ON_ERROR_STOP=1 -q -c \
+      "DO \$\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '$role') THEN CREATE ROLE $role LOGIN; END IF; END \$\$" \
+      || { warn "could not create the database role $role, which the backup needs"; return 1; }
+  done
+}
+
+# _sync_role_password CONTAINER SUPERUSER ROLE KEY -- give ROLE the password KEY has in the
+# restored .env.secrets. The value goes to psql on stdin, never on a command line.
+_sync_role_password() {
+  local pass; pass="$(sed -n "s/^$4=//p" "$MM_ROOT/.env.secrets" 2>/dev/null | head -1)"
+  [ -n "$pass" ] || return 0
+  printf "ALTER ROLE %s PASSWORD '%s';\n" "$3" "$pass" \
+    | docker exec -i "$1" psql -U "$2" -d postgres -v ON_ERROR_STOP=1 -q -f - \
+    || { warn "could not set the password of the database role $3"; return 1; }
+}
+
+# sync_db_passwords -- make the login roles match the restored secrets.
+#
+# No dump holds a role's password. After a rotation, or on a second server, the roles have
+# another password than the restored .env.secrets, and no service could log in.
+sync_db_passwords() {
+  local role key roles
+  _sync_role_password "$MM_PG_SYNAPSE_CONTAINER" "$MM_PG_SYNAPSE_SUPERUSER" synapse POSTGRES_SYNAPSE_PASS || return 1
+  _sync_role_password "$MM_PG_APP_CONTAINER" "$MM_PG_APP_SUPERUSER" mm_admin POSTGRES_APP_ADMIN_PASS || return 1
+  _sync_role_password "$MM_PG_APP_CONTAINER" "$MM_PG_APP_SUPERUSER" mm_app POSTGRES_APP_PASS || return 1
+  # Optional roles: only those that exist.
+  roles="$(docker exec "$MM_PG_APP_CONTAINER" psql -U "$MM_PG_APP_SUPERUSER" -d postgres -tA -c \
+    'SELECT rolname FROM pg_roles WHERE rolcanlogin')" || return 1
+  while read -r role key; do
+    if grep -qx "$role" <<<"$roles"; then
+      _sync_role_password "$MM_PG_APP_CONTAINER" "$MM_PG_APP_SUPERUSER" "$role" "$key" || return 1
+    fi
+  done <<'ROLES'
+mm_fleet_runner POSTGRES_FLEET_RUNNER_PASS
+mm_media_worker POSTGRES_MEDIA_WORKER_PASS
+ROLES
+}
+
 # mm_restore CONFIG_TARBALL -- restore config + the DB dumps taken alongside it.
 #
-# This is the documented rollback. It is destructive and it says so.
+# This is the documented rollback. It is destructive and it says so. Every check that can
+# refuse comes before the first change.
 mm_restore() {
   # restore_one terminates every session on the app database (the runner's leader lock
   # included) and recreates it, so rentals made after the backup vanish from the records
@@ -482,37 +613,74 @@ mm_restore() {
   local app="$MM_ROOT/backups/pg-app-$ts.sql.gz"
   local syn="$MM_ROOT/backups/pg-synapse-$ts.sql.gz"
 
+  _backup_set_readable "$cfg" "$app" "$syn" \
+    || die "the backup from $ts is not complete, so nothing was changed. Choose another one from $MM_ROOT/backups."
+
   warn "RESTORE will overwrite the current config AND both databases with the state from $ts."
   warn "Everything since then — messages, streams, accounts — is DISCARDED."
   confirm "Restore from $ts?" || die "aborted"
 
+  local stop=() name names
+  names="$(_containers_to_stop)" \
+    || die "a restore needs both databases running, so nothing was changed. Start them (mmctl start) and try again."
+  while read -r name; do [ -z "$name" ] || stop+=("$name"); done <<<"$names"
+
   restore_signing_key "$cfg" || true     # needs Synapse running: before the stop below
 
-  # Stop every WRITER before touching the databases. `--clean` in the dump issues
-  # DROP DATABASE, and Postgres refuses that while any session is connected
-  # ("database is being accessed by other users"). Silencing a failed stop and restoring
-  # underneath a live writer is how you get a half-restored database.
-  if ! "${DC[@]}" stop mm-core synapse mm-switch; then
-    die "could not stop the services writing to the databases — refusing to restore"
+  # Everything but the databases stops before either database is touched. A service that keeps
+  # running writes into a database that is being replaced, or reads a half-filled one. The
+  # list is what runs, not a list of names here: the caption worker was missing from that.
+  if [ "${#stop[@]}" -gt 0 ] && ! docker stop "${stop[@]}" >/dev/null; then
+    die "could not stop the services that use the databases — refusing to restore. mmctl start brings back what did stop."
   fi
 
+  local again="The other services stay stopped, so that they do not write into it. Fix the cause and run again: mmctl restore $cfg"
+
+  : > "$MM_ROOT/backups/$MM_RESTORE_MARK"      # until both databases are in place: no backup
+
+  # What mmctl noted about its files, and what a cut-off upgrade left to put back, is about the
+  # files that are replaced now. The backup brings its own notes, if it is not from before them.
+  rm -rf "${MM_ROOT:?}/.new-config" "$MM_ROOT/config/.rendered" "$MM_ROOT/config/.in-use"
+  # A template that only the newer release has must not stay among the restored ones: the next
+  # upgrade would make a file from it. (Not grep -q, see restore_signing_key.)
+  if tar tzf "$cfg" 2>/dev/null | grep '^templates/' >/dev/null; then rm -rf "${MM_ROOT:?}/templates"; fi
   # The signing key went back into Synapse's volume above; no loose copy in $MM_ROOT.
   tar xzf "$cfg" --exclude synapse.signing.key -C "$MM_ROOT" \
-    || die "config restore FAILED (tar) — nothing else was touched"
+    || die "config restore FAILED (tar) — the databases were not touched. $again"
+  # Compose reads these from files of their own, which the tarball does not hold.
+  if grep -qs '^POSTGRES_APP_PASS=.' "$MM_ROOT/.env.secrets"; then
+    write_secret_files || die "could not write the secret files. The databases were not touched. $again"
+  fi
   log "restored config from $cfg"
 
-  local rc=0
-  restore_one "$MM_PG_SYNAPSE_CONTAINER" "$MM_PG_SYNAPSE_SUPERUSER" \
-              "$MM_PG_SYNAPSE_DB" "$MM_PG_SYNAPSE_OWNER" "$syn" "synapse" || rc=1
-  restore_one "$MM_PG_APP_CONTAINER" "$MM_PG_APP_SUPERUSER" \
-              "$MM_PG_APP_DB" "$MM_PG_APP_OWNER" "$app" "app" || rc=1
-
-  "${DC[@]}" up -d
-
-  if [ "$rc" -ne 0 ]; then
-    die "RESTORE FAILED — the database is NOT the one you asked for. Do not treat this as a rollback."
+  # mm-postgres ran through all this, with the pg_hba.conf from before the restore. The replay
+  # needs its logins. Always, not only when a file changed: when a restore runs again after a
+  # failure, the files are the restored ones already.
+  if ! docker restart "$MM_PG_APP_CONTAINER" >/dev/null || ! _database_answers 0; then
+    die "mm-postgres takes no logins with the restored configuration (see mmctl logs mm-postgres). The databases were not touched. $again"
   fi
-  log "restore complete — verify with: mmctl check"
+
+  # One after the other, stopping at the first failure: the second database then still has
+  # its old state, and running the restore again brings both to the same point.
+  if ! { restore_one "$MM_PG_SYNAPSE_CONTAINER" "$MM_PG_SYNAPSE_SUPERUSER" \
+                     "$MM_PG_SYNAPSE_DB" "$MM_PG_SYNAPSE_OWNER" "$syn" "synapse" \
+         && _ensure_dump_roles "$app" \
+         && restore_one "$MM_PG_APP_CONTAINER" "$MM_PG_APP_SUPERUSER" \
+                        "$MM_PG_APP_DB" "$MM_PG_APP_OWNER" "$app" "app" \
+         && sync_db_passwords; }; then
+    die "RESTORE FAILED — a database is NOT the one you asked for. Do not treat this as a rollback. $again"
+  fi
+
+  rm -f "$MM_ROOT/backups/$MM_RESTORE_MARK"
+
+  # --remove-orphans, as in the upgrade: a service the restored compose file does not know
+  # would stay behind as a stopped container.
+  "${DC[@]}" up -d --remove-orphans \
+    || die "both databases are restored, but the services did not start. See: mmctl status"
+  if ! ( wait_and_smoke ); then     # a subshell, as in mm_upgrade
+    die "both databases and the config are restored, but the server does not pass its test (see above). Right after a move to a new server this is normal until DNS points to it; then run: mmctl check"
+  fi
+  log "restore complete"
 }
 
 # ── uninstall ────────────────────────────────────────────────────────────────

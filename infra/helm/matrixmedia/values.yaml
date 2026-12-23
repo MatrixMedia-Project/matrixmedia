@@ -3,7 +3,9 @@
 replicaCount: 1
 
 image:
-  repository: ghcr.io/matrixmedia/mm-core
+  # The project publishes under matrixmedia-project. An account named just "matrixmedia"
+  # also exists; its owner is not known to the project, so never use an image from there.
+  repository: ghcr.io/matrixmedia-project/matrixmedia-mm-core
   pullPolicy: IfNotPresent
   tag: ""  # Defaults to chart appVersion
 
@@ -30,7 +32,8 @@ config:
   database:
     # "sqlite" or "postgres"
     type: postgres
-    # PostgreSQL connection string (used when type=postgres)
+    # PostgreSQL connection string (used when type=postgres). It holds a password, so the
+    # chart writes it to the Secret, not to the ConfigMap. Replace this example value.
     url: "postgres://mm:password@postgresql:5432/matrixmedia"
     maxConnections: 20
     # SQLite path (used when type=sqlite, NOT recommended for k8s)
@@ -123,11 +126,24 @@ ingress:
   annotations: {}
     # cert-manager.io/cluster-issuer: letsencrypt-prod
     # nginx.ingress.kubernetes.io/proxy-body-size: "100m"
+  # The public paths, for every host below that has no `paths` of its own. Do not use `/`:
+  # mm-core serves internal routes (/_mm/internal, /_mm/appservice, /_matrix/app) and the
+  # health routes on the same port.
+  paths:
+    - /_mm/client                      # apps and web pages
+    - /_mm/fleet                       # viewer counts
+    - /mm/v1                           # sign-up, announcements
+    - /_mm/federation/v1               # other MatrixMedia servers
+    - /_mm/webhooks                    # Stripe, and rented servers that report their start
+    - /_mm/widget
+    - /_mm/admin                       # Operator Console; needs an administrator's login
+    - /.well-known/matrixmedia
+    - /.well-known/matrix/matrixmedia
   hosts:
     - host: mm.example.com
-      paths:
-        - path: /
-          pathType: Prefix
+      # paths:                    # instead of the list above
+      #   - path: /_mm/client
+      #     pathType: Prefix
   tls: []
     # - secretName: mm-tls
     #   hosts:
@@ -156,26 +172,29 @@ resources:
     memory: 512Mi
 
 # --- Probes ---
+# All on the client port: the admin API needs a login and would answer the kubelet 401.
+# Only readiness asks the database. A database outage takes the pod out of the Service;
+# restarting it would not help.
 livenessProbe:
   httpGet:
-    path: /_mm/admin/v1/health
-    port: admin
+    path: /.well-known/matrix/matrixmedia
+    port: client
   initialDelaySeconds: 10
   periodSeconds: 30
   timeoutSeconds: 5
 
 readinessProbe:
   httpGet:
-    path: /_mm/admin/v1/health
-    port: admin
+    path: /readyz
+    port: client
   initialDelaySeconds: 5
   periodSeconds: 10
   timeoutSeconds: 3
 
 startupProbe:
   httpGet:
-    path: /_mm/admin/v1/health
-    port: admin
+    path: /.well-known/matrix/matrixmedia
+    port: client
   failureThreshold: 30
   periodSeconds: 5
 

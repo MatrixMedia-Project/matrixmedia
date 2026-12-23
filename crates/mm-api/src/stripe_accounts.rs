@@ -241,7 +241,7 @@ pub async fn ensure_tier_price_for(
     currency: &str,
     account: Option<&str>,
 ) -> Result<String, MMError> {
-    let Some(pool) = state.pg_pool.as_ref() else {
+    let Some(pool) = state.payments_pool() else {
         return Ok(synthetic_price_id(tier_id));
     };
     let stored: Option<String> = sqlx::query_scalar(

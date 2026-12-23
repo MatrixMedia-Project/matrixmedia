@@ -15,6 +15,10 @@ type MediaSwitch struct {
 	// on what a replace has just moved. Taken before mu, never under it.
 	replaceMu sync.Mutex
 
+	// recordLocks makes record start, pause and finalise one at a time per source: each looks
+	// at the recorder and then acts on it. Taken before replaceMu and mu, never under them.
+	recordLocks sourceLocks
+
 	mu        sync.RWMutex
 	sources   map[string]Source        // sourceID -> Source
 	viewers   map[string]*Viewer       // viewerID -> Viewer
@@ -64,12 +68,14 @@ func (ms *MediaSwitch) RegisterRecorder(sourceID string, rec *WebMRecorder) {
 	ms.recorders[sourceID] = rec
 }
 
-// UnregisterRecorder drops the recorder from the registry. Does not
-// finalise — caller is responsible.
-func (ms *MediaSwitch) UnregisterRecorder(sourceID string) {
+// UnregisterRecorder drops rec from the registry, and only rec: the source may have a new
+// recorder by now. Does not finalise — caller is responsible.
+func (ms *MediaSwitch) UnregisterRecorder(sourceID string, rec *WebMRecorder) {
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
-	delete(ms.recorders, sourceID)
+	if ms.recorders[sourceID] == rec {
+		delete(ms.recorders, sourceID)
+	}
 }
 
 // FailRecorderBySubscriber flips the recorder whose fan-out subscriber
@@ -114,6 +120,7 @@ func (ms *MediaSwitch) AddSource(id string, src Source) {
 	ms.sources[id] = src
 	log.Printf("[switch] source added: %s (%s)", id, src.Type())
 	ms.mu.Unlock()
+	ms.attachWaitingViewers(id)
 	// Consent may have arrived before publish (launch-time opt-in): the
 	// tap could not attach without a source, so try now.
 	ms.attachCaptionIfOptedIn(id)
@@ -133,8 +140,29 @@ func (ms *MediaSwitch) AddSourceIfAbsent(id string, src Source) bool {
 	ms.sources[id] = src
 	log.Printf("[switch] source added: %s (%s)", id, src.Type())
 	ms.mu.Unlock()
+	ms.attachWaitingViewers(id)
 	ms.attachCaptionIfOptedIn(id)
 	return true
+}
+
+// attachWaitingViewers puts the viewers that wait for id (see SwitchViewerOrWait) on the
+// source now registered under it. The lookup and the switch share one read lock, so a
+// source removed meanwhile cannot get a viewer that then never hears of the removal.
+func (ms *MediaSwitch) attachWaitingViewers(id string) {
+	if !isProgrammeSourceID(id) {
+		return // nobody waits for an ad
+	}
+	ms.mu.RLock()
+	defer ms.mu.RUnlock()
+	src, ok := ms.sources[id]
+	if !ok {
+		return
+	}
+	for _, v := range ms.viewers {
+		if v.switchToIfWaiting(id, src) {
+			log.Printf("[switch] waiting viewer %s -> source %s", v.id, id)
+		}
+	}
 }
 
 // RemoveSource removes an input source and disconnects viewers using it.
@@ -185,6 +213,12 @@ func (ms *MediaSwitch) RemoveSourceIf(id string, want Source) {
 // next polls. Removing any other source (an ad, a file) only detaches its viewers; mm-core
 // moves them on.
 //
+// The recorder of the source is closed: its source was all it recorded. Nothing that goes on
+// comes through here, except when the app takes over at this very moment (see
+// finaliseWithoutSource). A re-publish keeps the id and moves the recorder (ReplaceProgramme),
+// moving the viewers away leaves the source (MoveProgramme), and a programme that only
+// leaves this node is a relay's copy, which is never recorded.
+//
 // leave finishes each dropped viewer of a programme: endViewer when the broadcast is
 // over, moveViewer when the programme only leaves this node.
 func (ms *MediaSwitch) removeSource(id string, want Source, leave func(v *Viewer, sourceID string)) {
@@ -199,8 +233,8 @@ func (ms *MediaSwitch) removeSource(id string, want Source, leave func(v *Viewer
 		ms.mu.Unlock()
 		return
 	}
-	src.Stop()
 	delete(ms.sources, id)
+	rec := ms.recorders[id]
 
 	programme := isProgrammeSourceID(id)
 	var ended []*Viewer
@@ -214,15 +248,42 @@ func (ms *MediaSwitch) removeSource(id string, want Source, leave func(v *Viewer
 		}
 	}
 	ms.mu.Unlock()
-	// A departing publisher takes its captions tap with it; finals already
-	// persisted stay on disk for finalise.
-	ms.StopCaptionTap(id)
-	log.Printf("[switch] source removed: %s", id)
 
-	// Outside ms.mu: telling the viewer waits for the message to go out and Close can block.
+	// All outside ms.mu, which every viewer and every request needs: telling the viewer
+	// waits for the message to go out, and closing a viewer or a source can block.
 	for _, v := range ended {
 		go leave(v, id)
 	}
+	// A departing publisher takes its captions tap with it; finals already
+	// persisted stay on disk for finalise. By id, so before the stop, which can take a
+	// while: the id may have a new source by then.
+	ms.StopCaptionTap(id)
+	if rec != nil {
+		// It stays registered, closed: when an encoder hangs up, mm-core hears of it only
+		// after this and then asks how the recording ended (handleFinaliseRecording). In
+		// the background, so that a disk that hangs cannot keep the publisher connected.
+		go ms.finaliseWithoutSource(id, rec)
+	}
+	src.Stop()
+	log.Printf("[switch] source removed: %s", id)
+}
+
+// finaliseWithoutSource closes rec, whose source was removed from id, unless a take-over
+// (ReplaceProgramme) came right after the removal: then the recording goes on with the new one.
+func (ms *MediaSwitch) finaliseWithoutSource(id string, rec *WebMRecorder) {
+	if src, live := ms.recordsLive(id, rec); !live {
+		rec.finaliseOn(src) // a take-over may still move it
+	}
+}
+
+// recordsLive returns the source that rec records, and whether that is the one registered
+// under id. Under replaceMu, because in the middle of a take-over the new source is there and
+// the recorder is still on its way to it.
+func (ms *MediaSwitch) recordsLive(id string, rec *WebMRecorder) (src *WebRTCSource, live bool) {
+	ms.replaceMu.Lock()
+	defer ms.replaceMu.Unlock()
+	src = rec.Source()
+	return src, ms.GetSource(id) == Source(src)
 }
 
 // endViewer finishes what removeSource started for a viewer of an ended programme: tell
@@ -306,6 +367,18 @@ func (ms *MediaSwitch) removeViewer(id string, want *Viewer) {
 // SwitchViewer routes a viewer to a different source.
 // This is the core operation: seamless source switching per viewer.
 func (ms *MediaSwitch) SwitchViewer(viewerID, sourceID string) error {
+	return ms.switchViewer(viewerID, sourceID, false)
+}
+
+// SwitchViewerOrWait is SwitchViewer for a viewer that joins: when the programme has no
+// source yet, the viewer waits and is attached as soon as there is one. A stream from OBS
+// is announced when its key is checked, a moment before its source exists. Nothing but a
+// programme is waited for.
+func (ms *MediaSwitch) SwitchViewerOrWait(viewerID, sourceID string) error {
+	return ms.switchViewer(viewerID, sourceID, true)
+}
+
+func (ms *MediaSwitch) switchViewer(viewerID, sourceID string, wait bool) error {
 	ms.mu.RLock()
 	v, ok := ms.viewers[viewerID]
 	if !ok {
@@ -315,6 +388,14 @@ func (ms *MediaSwitch) SwitchViewer(viewerID, sourceID string) error {
 
 	src, ok := ms.sources[sourceID]
 	if !ok {
+		if wait && isProgrammeSourceID(sourceID) {
+			// Still under ms.mu: a source is added under the same lock, so it either was
+			// found above or finds this viewer waiting.
+			v.waitFor(sourceID)
+			ms.mu.RUnlock()
+			log.Printf("[switch] viewer %s waits for source %s", viewerID, sourceID)
+			return nil
+		}
 		ms.mu.RUnlock()
 		return fmt.Errorf("source %s not found", sourceID)
 	}
@@ -334,9 +415,8 @@ func (ms *MediaSwitch) SwitchViewer(viewerID, sourceID string) error {
 // ListSources returns all registered source IDs.
 func (ms *MediaSwitch) ListSources() []SourceInfo {
 	ms.mu.RLock()
-	defer ms.mu.RUnlock()
-
 	var result []SourceInfo
+	var recs []*WebMRecorder // of result[i], or nil
 	for id, src := range ms.sources {
 		var held holdReason
 		if w, ok := src.(*WebRTCSource); ok {
@@ -349,7 +429,17 @@ func (ms *MediaSwitch) ListSources() []SourceInfo {
 			Active:      src.IsActive() && held == "",
 			Paused:      held != "",
 			PauseReason: string(held),
+			Recorder:    "none",
 		})
+		recs = append(recs, ms.recorders[id])
+	}
+	ms.mu.RUnlock()
+	// Outside ms.mu: State takes the recorder's lock.
+	for i, rec := range recs {
+		if rec != nil {
+			result[i].Recorder = string(rec.State())
+			result[i].RecordingID = rec.ID()
+		}
 	}
 	return result
 }
@@ -394,6 +484,11 @@ type SourceInfo struct {
 	// holdReason. Read by mm-core's switch reader.
 	Paused      bool   `json:"paused"`
 	PauseReason string `json:"pause_reason,omitempty"`
+	// Recorder is the state of the source's recorder (a RecordingState), "none" without
+	// one. Always present, so a reader can tell "none" from a build without the field.
+	Recorder string `json:"recorder"`
+	// RecordingID is the recording of that recorder; left out without one.
+	RecordingID string `json:"recording_id,omitempty"`
 }
 
 type ViewerInfo struct {
@@ -410,9 +505,14 @@ type ViewerInfo struct {
 // usually still playable — WebM tolerates streaming writes — but the control-plane
 // state was wrong and the recording never became a VOD).
 //
+// Only the files are closed. The process ends right after this, so the picture and the MP4
+// would only be cut off; mm-core asks for them after the restart (handleConvertToMP4).
+// All at once: closing one takes about a second, and longer on a slow disk, and the
+// process is killed soon after the signal.
+//
 // Returns the number of recorders finalised.
 func (ms *MediaSwitch) FinaliseAllRecorders() int {
-	// Snapshot under the lock; Finalise() takes recorder/source locks of its own,
+	// Snapshot under the lock; closeFile() takes recorder/source locks of its own,
 	// so calling it while holding ms.mu would risk a lock-order inversion.
 	ms.mu.RLock()
 	pending := make([]*WebMRecorder, 0, len(ms.recorders))
@@ -421,8 +521,10 @@ func (ms *MediaSwitch) FinaliseAllRecorders() int {
 	}
 	ms.mu.RUnlock()
 
+	var closing sync.WaitGroup
 	for _, r := range pending {
-		r.Finalise()
+		closing.Go(func() { r.closeFile(nil) })
 	}
+	closing.Wait()
 	return len(pending)
 }

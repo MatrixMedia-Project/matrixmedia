@@ -1,9 +1,13 @@
 //! LNURL-pay protocol types (LUD-06) and Lightning Address parsing (LUD-16).
 
+use std::num::NonZeroU16;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use url::Host;
 
-/// Errors raised by the LNURL-pay client.
+/// Errors raised by the LNURL-pay client. The text names hosts and quotes the
+/// wallet's answer: it is for the log, not for the person who pays.
 #[derive(Debug, Error)]
 pub enum LnurlError {
     #[error("invalid Lightning Address: {0}")]
@@ -27,6 +31,11 @@ pub enum LnurlError {
 
     #[error("network error: {0}")]
     Network(String),
+
+    /// The wallet, the callback it named, or where one of them redirects to is
+    /// not a public https address.
+    #[error("refusing to call the {0}")]
+    ForbiddenUrl(String),
 }
 
 /// LNURL-pay metadata document (LUD-06 §"GET LNURL-pay request").
@@ -120,6 +129,9 @@ impl LightningAddress {
     /// HTTP for local development and integration testing (mm-fakestripe in
     /// our case). Browsers treat them the same way, so we mirror that
     /// behaviour to keep the demo path runnable without TLS infrastructure.
+    /// Only [`LnurlPayClient::new_allowing_local`] calls such an address.
+    ///
+    /// [`LnurlPayClient::new_allowing_local`]: super::LnurlPayClient::new_allowing_local
     pub fn well_known_url(&self) -> String {
         let scheme = if self.is_local_domain() { "http" } else { "https" };
         format!(
@@ -128,15 +140,18 @@ impl LightningAddress {
         )
     }
 
-    fn is_local_domain(&self) -> bool {
-        let host = self.domain.split(':').next().unwrap_or(self.domain.as_str());
-        host == "localhost"
-            || host == "127.0.0.1"
-            || host == "::1"
-            || host.ends_with(".localhost")
-            || host.ends_with(".local")
-            || host.ends_with(".test")
+    pub(super) fn is_local_domain(&self) -> bool {
+        is_local_host(self.domain.split(':').next().unwrap_or(&self.domain))
     }
+}
+
+/// The hosts a wallet for development runs on (`host` without a port).
+pub(super) fn is_local_host(host: &str) -> bool {
+    host == "localhost"
+        || host == "127.0.0.1"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".test")
 }
 
 /// Parse a Lightning Address (LUD-16: `local_part@domain.tld`).
@@ -145,10 +160,11 @@ impl LightningAddress {
 /// - exactly one `@`
 /// - both halves non-empty
 /// - local part: `[a-z0-9._-]+` (lowercased to match LUD-16 §"Identifier validation")
-/// - domain: at least one dot, no spaces, no `@`
+/// - domain: a host name with at least one dot (or a local one) and an
+///   optional port, nothing that would end the host early in a URL
 ///
-/// We don't attempt full RFC 1035 — operators that publish weird
-/// addresses fail at resolution time, which is fine for the demo.
+/// Whether the address may be called is the client's decision, see
+/// [`LnurlPayClient`](super::LnurlPayClient).
 pub fn parse_lightning_address(input: &str) -> Result<LightningAddress, LnurlError> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -170,15 +186,13 @@ pub fn parse_lightning_address(input: &str) -> Result<LightningAddress, LnurlErr
         return Err(LnurlError::InvalidAddress("multiple '@'".into()));
     }
 
-    // Allow `host:port` for local dev (fakeln on `localhost:8787`).
-    let domain_host = domain.split(':').next().unwrap_or(domain);
-    let is_local_host = domain_host == "localhost"
-        || domain_host == "127.0.0.1"
-        || domain_host == "::1"
-        || domain_host.ends_with(".localhost")
-        || domain_host.ends_with(".local")
-        || domain_host.ends_with(".test");
-    if !is_local_host && !domain.contains('.') {
+    let domain = domain.to_ascii_lowercase();
+    // Allow `host:port`, also for local dev (fakeln on `localhost:8787`).
+    let (host, port) = match domain.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (domain.as_str(), None),
+    };
+    if !is_local_host(host) && !host.contains('.') {
         return Err(LnurlError::InvalidAddress("domain has no '.'".into()));
     }
 
@@ -186,6 +200,20 @@ pub fn parse_lightning_address(input: &str) -> Result<LightningAddress, LnurlErr
         || local.chars().any(|c| c.is_whitespace())
     {
         return Err(LnurlError::InvalidAddress("whitespace not allowed".into()));
+    }
+
+    // The URL parser's own rules for a host; it would decode a `%`.
+    if host.contains('%') || !matches!(Host::parse(host), Ok(Host::Domain(_) | Host::Ipv4(_))) {
+        return Err(LnurlError::InvalidAddress(
+            "domain is not a host name".into(),
+        ));
+    }
+    if port
+        .is_some_and(|p| !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<NonZeroU16>().is_err())
+    {
+        return Err(LnurlError::InvalidAddress(
+            "domain has an invalid port".into(),
+        ));
     }
 
     // LUD-16 lowercase normalisation.
@@ -201,7 +229,7 @@ pub fn parse_lightning_address(input: &str) -> Result<LightningAddress, LnurlErr
 
     Ok(LightningAddress {
         local_part: local_norm,
-        domain: domain.to_ascii_lowercase(),
+        domain,
     })
 }
 
@@ -283,6 +311,48 @@ mod tests {
         assert!(parse_lightning_address("alice@127.0.0.1:8787").is_ok());
         assert!(parse_lightning_address("alice@fakeln.test").is_ok());
         assert!(parse_lightning_address("alice@dev.local").is_ok());
+    }
+
+    #[test]
+    fn the_domain_is_a_host_name_and_an_optional_port() {
+        for domain in [
+            "example.com/x",
+            "example.com?x",
+            "example.com#x",
+            "example.com\\x",
+            "example.com%2fx",
+            "example.com:",
+            "example.com:0",
+            "example.com:65536",
+            "example.com:+80",
+            "example.com:80:80",
+            "example.com:80/x",
+            "[2606:4700::1111]",
+            "[::ffff:10.0.0.1]",
+            "localhost/x",
+            "localhost:8787/x?y=",
+        ] {
+            assert!(
+                matches!(
+                    parse_lightning_address(&format!("alice@{domain}")),
+                    Err(LnurlError::InvalidAddress(_))
+                ),
+                "{domain}"
+            );
+        }
+        for domain in [
+            "example.com",
+            "example.com:8443",
+            "xn--bcher-kva.example",
+            "bücher.example",
+        ] {
+            assert_eq!(
+                parse_lightning_address(&format!("alice@{domain}"))
+                    .unwrap()
+                    .domain,
+                domain
+            );
+        }
     }
 
     #[test]

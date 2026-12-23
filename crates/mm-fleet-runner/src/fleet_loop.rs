@@ -12,6 +12,8 @@
 //!    boot on the provider and zone it pinned, a broadcast transcoder or fan-out node through
 //!    placement, and only under `fleet.mode = on` (a role whose backend is Terraform is
 //!    Terraform's, and an edge role through the API is not built).
+//!    Relays that answer are adopted; one that never does, and one that stopped answering while
+//!    its provider still does ([`crate::relay_health`]), is sent down the ordered teardown.
 //! 6. Test boots advance: a report, ten minutes without one, or the deadline orders the teardown.
 //! 7. The teardowns ordered above are completed; finished test boots are confirmed gone, by the
 //!    node tag.
@@ -53,22 +55,24 @@
 
 use std::collections::HashSet;
 use std::fmt::Display;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use mm_core::config::FleetMode;
 use mm_core::fleet::billing::BillingIncrement;
 use mm_core::fleet::{NodeFlavor, NodeId, Ownership};
 use mm_fleet::adapters::{AdapterSource, ImageFor, RoutedProvider};
-use mm_fleet::desired::{DesiredStore, TeardownTarget};
+use mm_fleet::desired::{DesiredStore, StoreError, TeardownTarget};
 use mm_fleet::lease_db;
-use mm_fleet::nodes_db::{self, ApiNode, PendingDesired};
-use mm_fleet::placement::{self, CREATES_PER_TICK, Limits, PlacementRequest, PlacementStrategy};
+use mm_fleet::metrics::{RELAY_START_FAILURES, RELAYS_LOST, RELAYS_SILENT};
+use mm_fleet::nodes_db::{self, ApiNode, BootingRelay, PendingDesired, ServingRelay};
+use mm_fleet::placement::{self, BroadcastTranscoding, CREATES_PER_TICK, Limits, PlacementRequest, PlacementStrategy};
 use mm_fleet::placement_db;
 use mm_fleet::provider::BootProbe;
 use mm_fleet::providers_db as pdb;
 use mm_fleet::redact::provider_text;
+use mm_fleet::relay_starts;
 use mm_fleet::rent::{self, RentCtx, RentOutcome, RentRequest};
 use mm_fleet::requests_db::{self as rq, RequestRow};
 use mm_fleet::roles::{Backend, Purpose, Role};
@@ -81,6 +85,8 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 
 use crate::leader::LeaderCheck;
+use crate::relay_health::{Look, SilentRelays};
+use crate::relay_probe::{RelayAnswer, RelayProbe, switch_auth_secret};
 
 pub const FLEET_TICK_SECS: u64 = 10;
 /// Every 30 ticks (5 minutes) the orphan sweeper runs.
@@ -110,9 +116,16 @@ pub struct FleetCtx {
     pub store: DesiredStore,
     pub adapters: Arc<dyn AdapterSource>,
     pub strategy: Arc<dyn PlacementStrategy>,
+    pub broadcast_transcoding: BroadcastTranscoding,
     pub leader: Arc<dyn LeaderCheck>,
+    /// How rented relays are asked whether they answer.
+    pub relays: Arc<dyn RelayProbe>,
+    /// How long each relay in use has been silent.
+    pub silent: SilentRelays,
     pub tfvars: Option<TfvarsWriter>,
     pub backoff: Vec<Duration>,
+    /// [`RENT_WINDOW`].
+    pub rent_window: Duration,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -127,7 +140,11 @@ pub struct FleetReport {
     /// Manual lease nodes whose rolling deadline was pushed out this tick (`lease_db::should_extend`).
     pub leases_extended: Vec<String>,
     pub ordered: Vec<String>,
+    /// Relays whose teardown was ordered because they stopped answering.
+    pub lost: Vec<String>,
     pub destroyed: Vec<String>,
+    /// Machines whose destroy the provider accepted and has not finished; asked again next tick.
+    pub deleting: Vec<String>,
     pub destroy_failed: Vec<(String, String)>,
     pub finished: Vec<(String, bool)>,
     pub deadline_reaped: Vec<String>,
@@ -242,6 +259,7 @@ pub async fn fleet_tick(
     sweep_orphans_now: bool,
 ) -> Result<FleetReport, FleetError> {
     ensure_leader(ctx).await?;
+    let started = Instant::now();
     let mut report = FleetReport::default();
     let mut attempted = HashSet::new();
     // A step that fails ends the tick's work but not its backstops. Those need the node rows and
@@ -250,7 +268,7 @@ pub async fn fleet_tick(
     // Settings that cannot be read are taken at their safe values.
     let (snap, failed) = match runner_settings::read(&ctx.pool).await {
         Ok(snap) => {
-            let r = work(ctx, &snap, now, &mut attempted, &mut report).await;
+            let r = work(ctx, &snap, now, started, &mut attempted, &mut report).await;
             (snap, r.err())
         }
         Err(e) => (FleetSnapshot::safe(), Some(FleetError::from(e))),
@@ -284,6 +302,7 @@ async fn work(
     ctx: &FleetCtx,
     snap: &FleetSnapshot,
     now: DateTime<Utc>,
+    started: Instant,
     attempted: &mut HashSet<String>,
     report: &mut FleetReport,
 ) -> Result<(), FleetError> {
@@ -297,8 +316,9 @@ async fn work(
     resolve_may_exist(ctx, now, report).await?;
     if snap.mode != FleetMode::Off {
         claim_test_boot(ctx, report).await?;
-        rent_pending(ctx, snap, now, report).await?;
+        rent_pending(ctx, snap, now, started, report).await?;
         adopt_fanout(ctx, now, report).await?;
+        tear_down_lost_relays(ctx, now, report).await?;
         extend_leases(ctx, now, report).await?;
     }
     advance_test_boots(ctx, now, report).await?;
@@ -575,12 +595,20 @@ async fn rent_pending(
     ctx: &FleetCtx,
     snap: &FleetSnapshot,
     now: DateTime<Utc>,
+    started: Instant,
     report: &mut FleetReport,
 ) -> Result<(), FleetError> {
     ensure_leader(ctx).await?;
     let running = rq::running(&ctx.pool, "test_boot").await?;
     let mut budget = CREATES_PER_TICK;
     for d in nodes_db::pending_desired(&ctx.pool).await? {
+        if started.elapsed() >= ctx.rent_window {
+            report.skipped.push((
+                d.mm_node_id.clone(),
+                "this tick has run too long to start another rental".into(),
+            ));
+            continue;
+        }
         if budget == 0 {
             report.skipped.push((
                 d.mm_node_id.clone(),
@@ -823,17 +851,6 @@ async fn rent_test_boot(
     Ok(true)
 }
 
-/// The switch auth secret the runner boots API-rented fan-out nodes with.
-/// Read from the environment on every rent (not the settings store: secrets
-/// are unreadable there by design). `None` when absent or blank, and the
-/// fan-out rent path refuses to rent without it.
-fn switch_auth_secret() -> Option<String> {
-    std::env::var("MM_SWITCH_AUTH_SECRET")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
 /// How long after its billing start a booting fan-out node is left alone:
 /// cloud-init installs Docker and pulls the switch image first.
 const FANOUT_BOOT_GRACE_SECS: i64 = 180;
@@ -841,98 +858,237 @@ const FANOUT_BOOT_GRACE_SECS: i64 = 180;
 /// down (mirrors the test-boot BOOT_WAIT_SECS).
 const FANOUT_BOOT_WAIT_SECS: i64 = 1200;
 
-/// Plain-HTTP client for the fan-out adoption probe. The provider client is
-/// wrong here: it vets https provider endpoints, while a feeder is a bare
-/// literal IP over http. The URL carries no credentials and the host is our
-/// own recorded address, never operator input, so no proxy or DNS guard is
-/// needed — but proxies are still disabled so one cannot resolve it elsewhere.
-fn probe_http() -> &'static reqwest::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .no_proxy()
-            .build()
-            .expect("the fan-out probe client must build")
-    })
-}
+/// How many relays, or machines, are talked to at the same time ([`each_at_once`]).
+const CALLS_AT_ONCE: usize = 4;
+/// How long a tick may have run when it still starts a rental. Rentals go one after the other,
+/// because each counts against the caps the next one is held to; what they do not start is
+/// started by the next tick, after the teardowns that came due meanwhile.
+pub const RENT_WINDOW: Duration = Duration::from_secs(60);
+/// How long a provider may take to show that the network on this side works.
+const WITNESS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Adopts API-rented fan-out nodes once their switch answers. Without this
 /// nothing ever flips `booting` to `healthy` and the pool never serves them.
-/// Probes `GET /api/sources` with a server token minted from the runner's
-/// `MM_SWITCH_AUTH_SECRET`: a 200 proves the box runs our switch with our
-/// secret, not merely something on port 7890. (There is no fan-out
-/// boot-report endpoint; the runner adopts by probing instead of waiting
-/// to be called.) A node that never answers within the wait is torn down.
+/// (There is no fan-out boot-report endpoint; the runner adopts by probing
+/// instead of waiting to be called.)
+///
+/// A node that never answers within the wait is torn down, and that failed
+/// start is counted against its provider first: from the second in a row on,
+/// placement leaves the provider alone for a while
+/// ([`mm_fleet::relay_starts`]). A relay that answers ends the count.
 async fn adopt_fanout(
     ctx: &FleetCtx,
     now: DateTime<Utc>,
     report: &mut FleetReport,
 ) -> Result<(), FleetError> {
-    let nodes = nodes_db::booting_fanout_nodes(&ctx.pool).await?;
-    if nodes.is_empty() {
+    // Without the secret no relay can be judged. Renting already refuses without it; a
+    // leftover row ages out via its deadline.
+    if !ctx.relays.can_ask() {
         return Ok(());
     }
-    let Some(secret) = switch_auth_secret() else {
-        // Renting already refuses without it; a leftover row ages out via its deadline.
-        return Ok(());
-    };
-    let token = mm_core::switch_auth::generate_switch_token(&secret, "server", "mm-core", 300);
-    let http = probe_http();
-    for (id, ip, started) in nodes {
-        let age = started.map(|s| now - s).unwrap_or(chrono::Duration::zero());
+    let mut to_ask = Vec::new();
+    for n in nodes_db::booting_fanout_nodes(&ctx.pool).await? {
+        let age = now - n.waiting_since;
         if age < chrono::Duration::seconds(FANOUT_BOOT_GRACE_SECS) {
             continue;
         }
         if age > chrono::Duration::seconds(FANOUT_BOOT_WAIT_SECS) {
-            tracing::warn!(
-                node = %id,
-                age_secs = age.num_seconds(),
-                "fan-out node never answered; ordering its teardown"
-            );
-            order(
-                ctx,
-                report,
-                &TeardownTarget {
-                    mm_node_id: NodeId::new(&id),
-                    ownership: Ownership::Rented,
-                    flavor: NodeFlavor::Fanout,
-                    provider_id: None,
-                },
-            )
-            .await;
+            give_up_start(ctx, report, &n, age).await;
             continue;
         }
-        match http
-            .get(format!("http://{ip}:7890/api/sources"))
-            .bearer_auth(&token)
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => {
-                match nodes_db::mark_healthy(&ctx.pool, &id).await {
-                    Ok(true) => {
-                        tracing::info!(node = %id, "fan-out node adopted: its switch answered")
-                    }
-                    Ok(false) => {}
-                    Err(e) => skip(report, &id, "recording its adoption failed", e),
-                }
+        // Without an address there is nothing to ask; its wait runs out above.
+        if n.public_ip.is_some() {
+            to_ask.push(n);
+        }
+    }
+    let answers = each_at_once(to_ask, |n| async move {
+        let ip = n.public_ip.as_deref().unwrap_or_default();
+        let answer = ctx.relays.ask(ip).await;
+        (n, answer)
+    });
+    for (n, answer) in answers.await {
+        match answer {
+            RelayAnswer::Ready => adopt(ctx, report, &n).await,
+            RelayAnswer::Refused(401) => tracing::warn!(
+                node = %n.mm_node_id,
+                "fan-out probe rejected: the box runs a switch with a different secret"
+            ),
+            RelayAnswer::Refused(status) => {
+                tracing::debug!(node = %n.mm_node_id, status, "fan-out probe not yet healthy");
             }
-            Ok(resp) if resp.status() == reqwest::StatusCode::UNAUTHORIZED => {
-                tracing::warn!(
-                    node = %id,
-                    "fan-out probe rejected: the box runs a switch with a different secret"
-                );
-            }
-            Ok(resp) => {
-                tracing::debug!(node = %id, status = %resp.status(), "fan-out probe not yet healthy");
-            }
-            Err(e) => {
-                tracing::debug!(node = %id, error = %e, "fan-out probe not yet reachable");
+            RelayAnswer::Silent(error) => {
+                tracing::debug!(node = %n.mm_node_id, %error, "fan-out probe not yet reachable");
             }
         }
     }
     Ok(())
+}
+
+/// Runs `f` over `items`, at most [`CALLS_AT_ONCE`] at a time, so that one slow machine does
+/// not hold up the others. The results are in the order of the items.
+async fn each_at_once<T, R, Fut: Future<Output = R>>(
+    items: Vec<T>,
+    f: impl Fn(T) -> Fut,
+) -> Vec<R> {
+    let waiting = Mutex::new(items.into_iter().enumerate());
+    let worker = || async {
+        let mut done = Vec::new();
+        loop {
+            let next = waiting.lock().expect("waiting items").next();
+            let Some((n, item)) = next else { return done };
+            done.push((n, f(item).await));
+        }
+    };
+    let (a, b, c, d) = tokio::join!(worker(), worker(), worker(), worker());
+    let done: [Vec<(usize, R)>; CALLS_AT_ONCE] = [a, b, c, d];
+    let mut done: Vec<(usize, R)> = done.into_iter().flatten().collect();
+    done.sort_by_key(|(n, _)| *n);
+    done.into_iter().map(|(_, r)| r).collect()
+}
+
+/// Looks at every relay in use and orders the teardown of the ones that are lost
+/// ([`crate::relay_health`]). Their desired rows go with the order, so the pool stops counting
+/// them and orders a replacement; the machine is destroyed by [`complete_teardowns`], which
+/// tries until the provider confirms it.
+async fn tear_down_lost_relays(
+    ctx: &FleetCtx,
+    now: DateTime<Utc>,
+    report: &mut FleetReport,
+) -> Result<(), FleetError> {
+    if !ctx.relays.can_ask() {
+        return Ok(());
+    }
+    let relays = nodes_db::serving_relays(&ctx.pool).await?;
+    ctx.silent
+        .keep_only(&relays.iter().map(|r| r.mm_node_id.as_str()).collect());
+    if relays.is_empty() {
+        RELAYS_SILENT.set(0);
+        return Ok(());
+    }
+    ensure_leader(ctx).await?;
+    let looks = each_at_once(relays, |r| async move {
+        let look = look_at(ctx.relays.as_ref(), ctx.adapters.as_ref(), &r).await;
+        (r, look)
+    })
+    .await;
+    RELAYS_SILENT.set(looks.iter().filter(|(_, l)| *l == Look::Silent).count() as i64);
+    for (r, look) in looks {
+        if look == Look::CannotTell {
+            tracing::warn!(node = %r.mm_node_id, provider = %r.provider_ref,
+                "neither the relay nor its provider answers; it is not judged");
+        }
+        let Some(silent) = ctx.silent.note(&r.mm_node_id, look, now) else {
+            continue;
+        };
+        ensure_leader(ctx).await?;
+        let t = TeardownTarget {
+            mm_node_id: NodeId::new(&r.mm_node_id),
+            ownership: Ownership::Rented,
+            flavor: NodeFlavor::Fanout,
+            provider_id: None,
+        };
+        if !order(ctx, report, &t).await {
+            continue; // still lost next tick
+        }
+        RELAYS_LOST.with_label_values(&[&r.provider_ref]).inc();
+        tracing::error!(
+            node = %r.mm_node_id,
+            provider = %r.provider_ref,
+            silent_secs = silent.num_seconds(),
+            "a relay stopped answering; its machine is destroyed"
+        );
+        let entry = pdb::AuditEntry {
+            actor: RUNNER_ACTOR,
+            action: "relay_lost",
+            target: &r.provider_ref,
+            reason: Some("the relay stopped answering"),
+            detail: json!({"node_id": r.mm_node_id, "silent_secs": silent.num_seconds()}),
+        };
+        let written = pdb::append_audit(&ctx.pool, &entry).await;
+        or_skip(report, &r.mm_node_id, "writing its audit row failed", written);
+        report.lost.push(r.mm_node_id);
+    }
+    Ok(())
+}
+
+/// One look at a relay. Any HTTP answer is an answer: a relay that refuses us (a rotated
+/// secret, an error of its own) is there, and destroying it would not repair that. Whether the
+/// provider still lists the machine does not matter, only that it answered.
+async fn look_at(
+    probe: &dyn RelayProbe,
+    adapters: &dyn AdapterSource,
+    r: &ServingRelay,
+) -> Look {
+    if !matches!(probe.ask(&r.public_ip).await, RelayAnswer::Silent(_)) {
+        return Look::Answered;
+    }
+    let provider = async {
+        let a = adapters
+            .adapter(&r.provider_ref, &r.provider_zone, ImageFor::Teardown)
+            .await?;
+        a.find(&NodeId::new(&r.mm_node_id))
+            .await
+            .map_err(|e| e.to_string())
+    };
+    match tokio::time::timeout(WITNESS_TIMEOUT, provider).await {
+        Ok(Ok(_)) => Look::Silent,
+        Ok(Err(_)) | Err(_) => Look::CannotTell,
+    }
+}
+
+/// The count is ended before the node is marked healthy: a node that is healthy is not asked
+/// again here, so the other order could lose the answer.
+async fn adopt(ctx: &FleetCtx, report: &mut FleetReport, n: &BootingRelay) {
+    let id = &n.mm_node_id;
+    if let Some(provider) = n.provider_ref.as_deref() {
+        let ended = relay_starts::record_answered(&ctx.pool, provider, id).await;
+        if or_skip(report, id, "ending its provider's failed starts failed", ended).is_none() {
+            return;
+        }
+    }
+    let adopted = nodes_db::mark_healthy(&ctx.pool, id).await;
+    if or_skip(report, id, "recording its adoption failed", adopted) == Some(true) {
+        tracing::info!(node = %id, "fan-out node adopted: its switch answered");
+    }
+}
+
+/// Counts the failed start, then orders the teardown. A count that cannot be written leaves the
+/// node for the next tick, so a failure is never lost; a teardown that cannot be ordered comes
+/// back here, and the same machine is not counted twice.
+async fn give_up_start(
+    ctx: &FleetCtx,
+    report: &mut FleetReport,
+    n: &BootingRelay,
+    age: chrono::Duration,
+) {
+    let id = &n.mm_node_id;
+    if let Some(provider) = n.provider_ref.as_deref() {
+        let machine = n.machine.as_deref().unwrap_or(id);
+        let counted = relay_starts::record_failed(&ctx.pool, provider, id, machine, age).await;
+        match or_skip(report, id, "counting its failed start failed", counted) {
+            None => return,
+            Some(true) => {
+                RELAY_START_FAILURES.with_label_values(&[provider]).inc();
+                let shown = relay_starts::show_pause(&ctx.pool, provider).await;
+                or_skip(report, id, "showing its provider's pause failed", shown);
+            }
+            Some(false) => {}
+        }
+    }
+    tracing::warn!(
+        node = %id,
+        provider = n.provider_ref.as_deref().unwrap_or("unknown"),
+        age_secs = age.num_seconds(),
+        has_address = n.public_ip.is_some(),
+        "fan-out node never answered; ordering its teardown"
+    );
+    let t = TeardownTarget {
+        mm_node_id: NodeId::new(id),
+        ownership: Ownership::Rented,
+        flavor: NodeFlavor::Fanout,
+        provider_id: None,
+    };
+    order(ctx, report, &t).await;
 }
 
 /// Rents the machine of a broadcast row whose role's backend is `api` (spec §6.2), and only
@@ -962,7 +1118,15 @@ async fn rent_broadcast(
         return Ok(false);
     };
     if snap.backend_for(role) != Backend::Api {
-        return Ok(false); // Terraform's; rendered to tfvars below
+        // Terraform's; rendered to tfvars below. For a transcoder that is a choice that works.
+        // A relay ordered by the pool waits for a machine that Terraform does not make.
+        if role == Role::Fanout {
+            report.skipped.push((
+                d.mm_node_id.clone(),
+                "fleet.create_backend_fanout is not api, so the runner rents no relay".into(),
+            ));
+        }
+        return Ok(false);
     }
     let node = NodeId::new(&d.mm_node_id);
     // A fan-out node boots the provider's plain image with the mm-switch fan-out flavor; a
@@ -1023,7 +1187,13 @@ async fn rent_broadcast(
         max_gpu_nodes: snap.max_gpu_nodes,
         gpu_nodes_live: live,
     };
-    let placed = placement::place(ctx.strategy.as_ref(), &facts, &preq, &limits);
+    let placed = placement::place_when(
+        ctx.strategy.as_ref(),
+        &facts,
+        &preq,
+        &limits,
+        ctx.broadcast_transcoding,
+    );
     if placed.candidates.is_empty() {
         let why = placed
             .excluded
@@ -1323,13 +1493,40 @@ async fn complete_teardowns(
         .into_iter()
         .filter(|n| n.state == "destroying" && !attempted.contains(&n.mm_node_id))
         .collect();
-    for n in owed {
-        attempted.insert(n.mm_node_id.clone());
+    attempted.extend(owed.iter().map(|n| n.mm_node_id.clone()));
+    // Each has a report of its own, so what one did is reported even when another lost the lead.
+    let done = each_at_once(owed, |n| async move {
         let id = n.mm_node_id.clone();
-        let r = complete_one(ctx, now, n, report).await;
-        item(report, &id, r)?;
+        let mut own = FleetReport::default();
+        let r = complete_one(ctx, now, n, &mut own).await;
+        (id, own, r)
+    });
+    let mut result = Ok(());
+    for (id, own, r) in done.await {
+        report.destroyed.extend(own.destroyed);
+        report.deleting.extend(own.deleting);
+        report.destroy_failed.extend(own.destroy_failed);
+        report.skipped.extend(own.skipped);
+        result = result.and(item(report, &id, r));
     }
-    Ok(())
+    result
+}
+
+/// How completing one teardown ended.
+enum Teardown {
+    Done,
+    Deleting,
+    Failed(String),
+}
+
+impl From<Result<(), StoreError>> for Teardown {
+    fn from(r: Result<(), StoreError>) -> Self {
+        match r {
+            Ok(()) => Teardown::Done,
+            Err(StoreError::Provider { source, .. }) if source.is_deleting() => Teardown::Deleting,
+            Err(e) => Teardown::Failed(e.to_string()),
+        }
+    }
 }
 
 async fn complete_one(
@@ -1340,14 +1537,14 @@ async fn complete_one(
 ) -> Result<(), FleetError> {
     ensure_leader(ctx).await?;
     let t = target(&n.mm_node_id, n.provider_id.clone());
-    let done: Result<(), String> = match (n.provider_ref.as_deref(), n.provider_zone.as_deref()) {
+    let done: Teardown = match (n.provider_ref.as_deref(), n.provider_zone.as_deref()) {
         (Some(pref), Some(zone)) => {
             match ctx.adapters.adapter(pref, zone, ImageFor::Teardown).await {
                 Ok(a) if n.provider_id.is_some() => ctx
                     .store
                     .complete_teardown(a.as_ref(), &t)
                     .await
-                    .map_err(|e| e.to_string()),
+                    .into(),
                 Ok(a) => match a.find(&NodeId::new(&n.mm_node_id)).await {
                     Ok(Some(h)) => {
                         // Recording the handle is a convenience: complete_teardown destroys
@@ -1364,7 +1561,7 @@ async fn complete_one(
                                 &target(&n.mm_node_id, Some(h.provider_id)),
                             )
                             .await
-                            .map_err(|e| e.to_string())
+                            .into()
                     }
                     Ok(None) => {
                         // Nothing found proves nothing until the create has settled. A row
@@ -1385,13 +1582,13 @@ async fn complete_one(
                         ctx.store
                             .complete_teardown(a.as_ref(), &t)
                             .await
-                            .map_err(|e| e.to_string())
+                            .into()
                     }
-                    Err(e) => Err(format!(
+                    Err(e) => Teardown::Failed(format!(
                         "cannot tell whether its create made a machine: {e}"
                     )),
                 },
-                Err(why) => Err(why),
+                Err(why) => Teardown::Failed(why),
             }
         }
         // Never reached a provider: nothing to call.
@@ -1399,12 +1596,16 @@ async fn complete_one(
             .store
             .complete_teardown(&RoutedProvider::empty(), &t)
             .await
-            .map_err(|e| e.to_string()),
-        _ => Err("no provider is recorded for this machine".to_string()),
+            .into(),
+        _ => Teardown::Failed("no provider is recorded for this machine".to_string()),
     };
     match done {
-        Ok(()) => report.destroyed.push(n.mm_node_id),
-        Err(why) => {
+        Teardown::Done => report.destroyed.push(n.mm_node_id),
+        Teardown::Deleting => {
+            tracing::info!(node = %n.mm_node_id, "its provider is still deleting it; it stays destroying and is looked at again next tick");
+            report.deleting.push(n.mm_node_id);
+        }
+        Teardown::Failed(why) => {
             let why = provider_text(&why);
             tracing::error!(node = %n.mm_node_id, error = %why, "destroy failed; it stays destroying and is retried next tick");
             report.destroy_failed.push((n.mm_node_id, why));
@@ -1654,6 +1855,8 @@ async fn sweep(
             BillingIncrement::PerMinute
         }
     };
+    // Asked about a moment ago; asking again would only make the tick longer.
+    handle_less.extend(report.deleting.iter().map(NodeId::new));
     match sweep_deadlines_each(&ctx.store, &routed, now, &handle_less, &increment_for).await
     {
         Ok(r) => {
@@ -1749,11 +1952,18 @@ async fn render(ctx: &FleetCtx, snap: &FleetSnapshot) -> Result<(), FleetError> 
     Ok(())
 }
 
-/// One info line per tick that did anything; quiet ticks stay quiet.
+/// One info line per tick that did anything, with the first reasons why something was not
+/// done; quiet ticks stay quiet.
 pub fn log_report(r: &FleetReport) {
     if *r == FleetReport::default() {
         return;
     }
+    let why: Vec<String> = r
+        .skipped
+        .iter()
+        .take(3)
+        .map(|(node, why)| format!("{node}: {why}"))
+        .collect();
     tracing::info!(
         drained = r.drained.len(),
         cleaned = r.cleaned.len(),
@@ -1762,12 +1972,15 @@ pub fn log_report(r: &FleetReport) {
         created = r.created.len(),
         not_created = r.not_created.len(),
         ordered = r.ordered.len(),
+        lost = r.lost.len(),
         destroyed = r.destroyed.len(),
+        deleting = r.deleting.len(),
         destroy_failed = r.destroy_failed.len(),
         finished = r.finished.len(),
         deadline_reaped = r.deadline_reaped.len(),
         orphans = r.orphans.len(),
         skipped = r.skipped.len(),
+        why = %provider_text(&why.join("; ")),
         "fleet tick"
     );
 }

@@ -1,3 +1,4 @@
+mod access;
 pub mod account_notices;
 pub mod ad_affinity;
 pub mod admin;
@@ -29,6 +30,10 @@ pub mod fleet_boot_report;
 pub mod fleet_census;
 pub mod honeypot;
 pub mod internal;
+pub mod recording_files;
+pub mod recording_links;
+mod recording_restart;
+mod recording_start;
 pub mod reserved_names;
 pub mod legal;
 pub mod return_pages;
@@ -107,7 +112,7 @@ pub fn client_router(state: SharedState) -> Router {
         // cloud provider. One-time token, 4 KiB body, rate-limited (fleet_boot_report).
         .nest(
             "/_mm/webhooks",
-            fleet_boot_report::routes(state.signup_pool.clone()),
+            fleet_boot_report::routes(state.db_pool.clone()),
         )
         // Unauthenticated pages Stripe sends the browser back to (Checkout,
         // Connect onboarding).
@@ -185,22 +190,21 @@ pub fn admin_router(state: SharedState) -> Router {
         // Broadcast servers snapshot (admin port only)
         .nest("/_mm/admin/v1", admin_broadcast_servers::routes(state.broadcast_servers.clone()))
         // GPU provider profiles, sealed credentials, bench and requests (admin port only).
-        // `signup_pool`, not `pg_pool`: `pg_pool` is None whenever monetization is off, and the
-        // fleet does not depend on monetization.
+        // `db_pool`, not `payments_pool`: the fleet does not depend on monetization.
         .nest(
             "/_mm/admin/v1",
-            admin_fleet_providers::routes(state.signup_pool.clone(), state.config_handle.clone()),
+            admin_fleet_providers::routes(state.db_pool.clone(), state.config_handle.clone()),
         )
         // Manual relay leases (admin port only), same pool as the providers routes above.
         .nest(
             "/_mm/admin/v1",
-            admin_fleet_leases::routes(state.signup_pool.clone()),
+            admin_fleet_leases::routes(state.db_pool.clone()),
         )
         // Streamers' prepaid accounts (admin port only), same pool as the fleet routes above.
         .nest(
             "/_mm/admin/v1",
             admin_accounts::routes(
-                state.signup_pool.clone(),
+                state.db_pool.clone(),
                 state.config_handle.clone(),
                 Some(state.hs_client.clone()),
             ),

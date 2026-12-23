@@ -34,7 +34,7 @@ const SOURCE_ID_PREFIX: &str = "stream-";
 const PAUSED_LIST_LIMIT: u32 = 1000;
 
 /// What mm-switch lists about one WebRTC source.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SourceState {
     /// A publisher is feeding the source and its media is forwarded.
     pub active: bool,
@@ -44,6 +44,10 @@ pub struct SourceState {
     pub paused: bool,
     /// Why it is held (`host`, `publisher_gone`); absent when not held.
     pub pause_reason: Option<String>,
+    /// The state of its recorder and the recording it is of, as
+    /// [`SwitchSource`](mm_core::switch_client::SwitchSource) has them.
+    pub recorder: Option<String>,
+    pub recording_id: Option<String>,
 }
 
 /// The WebRTC sources mm-switch lists, as `source id -> state`.
@@ -70,6 +74,8 @@ pub async fn switch_source_states_within(
                             active: s.active,
                             paused: s.paused,
                             pause_reason: s.pause_reason,
+                            recorder: s.recorder,
+                            recording_id: s.recording_id,
                         },
                     )
                 })

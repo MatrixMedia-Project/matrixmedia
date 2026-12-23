@@ -4,7 +4,7 @@ use sqlx::PgPool;
 use std::sync::Arc;
 
 use crate::config::AdvertisingConfig;
-use crate::creative::{AdCreative, AdSlot, CreativeService};
+use crate::creative::{AdCreative, AdSlot, CreativeService, clean_click_through};
 use crate::enforcement::{self, ChallengeData};
 use crate::impression::ImpressionService;
 use crate::rules::{self, RuleContext, RuleService};
@@ -226,7 +226,11 @@ impl AdDecisionEngine {
                 title: ad.title.clone(),
                 media_url: media_url.to_string(),
                 duration_secs: ad.duration_secs,
-                click_through_url: ad.click_through_url.clone(),
+                click_through_url: ad
+                    .click_through_url
+                    .as_deref()
+                    .and_then(clean_click_through)
+                    .map(str::to_string),
                 owner_type: ad.owner_type.clone(),
             },
             impression_token,

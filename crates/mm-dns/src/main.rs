@@ -13,6 +13,10 @@
 //!   MM_DNS_CF_ZONE_ID       no default -- required once Cloudflare calls are made
 //!   MM_DNS_CF_TOKEN_FILE    no default -- required once Cloudflare calls are made
 //!   MM_DNS_PUBLIC_ENDPOINT  default "https://dns.matrixmedia.app"
+//!   MM_DNS_CLAIM_SECRET_FILE  no default -- without it POST /v1/claim is closed; with it the
+//!                           file must be usable, or the process exits(1) (see `claim_access`)
+//!   MM_DNS_OPEN_CLAIMS      "true" opens POST /v1/claim without a secret, for local tests
+//!   MM_DNS_CLAIMS_PER_DAY   default 50 for the service with a secret, 3 per address when open
 //!
 //! `GET /healthz` always returns `200`, but reports two degraded-startup
 //! conditions rather than hiding them behind an unconditional `{"ok":true}`:
@@ -24,14 +28,14 @@
 //! `resolve_store_path`.
 
 pub mod api;
+pub mod claim_access;
 pub mod cloudflare;
 mod config;
 pub mod names;
 pub mod store;
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use api::{AppState, HealthState};
 use axum::extract::State;
@@ -39,6 +43,7 @@ use axum::{
     Json, Router,
     routing::{delete, get, post},
 };
+use claim_access::ClaimAccess;
 use cloudflare::{Cloudflare, DnsBackend, DnsError, RecordId};
 use config::Config;
 use serde_json::{Value, json};
@@ -56,17 +61,29 @@ async fn main() {
 
     let config = Config::from_env();
 
+    let claim_access = ClaimAccess::load(&config).unwrap_or_else(|e| {
+        error!(error = %e, "the claim API is misconfigured; exiting rather than running it with weaker protection");
+        std::process::exit(1);
+    });
+    match claim_access.mode_name() {
+        "open" => {
+            warn!("MM_DNS_OPEN_CLAIMS is set: anybody who can reach this service can claim names")
+        }
+        "closed" => warn!("MM_DNS_CLAIM_SECRET_FILE is not set: POST /v1/claim is closed"),
+        _ => {}
+    }
+
     let (store, store_ephemeral) = open_store(&config).await;
     let (dns, dns_unconfigured) = build_dns_backend(&config);
     let state = AppState {
         store: Arc::new(store),
         dns,
         cfg: config.clone(),
+        claim_access,
         health: HealthState {
             store_ephemeral,
             dns_unconfigured,
         },
-        txt_records: Arc::new(Mutex::new(HashMap::new())),
     };
 
     let app = build_router(state);

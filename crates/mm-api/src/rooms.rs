@@ -12,6 +12,7 @@ use sqlx::Row;
 
 use mm_core::error::{ErrorCode, MMError};
 
+use crate::access::{require_room_control, require_room_id};
 use crate::error::ApiError;
 use crate::middleware::AuthUser;
 use crate::state::SharedState;
@@ -56,6 +57,7 @@ async fn get_permissions(
     State(state): State<SharedState>,
     Path(room_id): Path<String>,
 ) -> Result<Json<StreamPermissions>, ApiError> {
+    require_room_id(&room_id)?;
     Ok(Json(load_permissions(&state, &room_id).await?))
 }
 
@@ -67,20 +69,17 @@ async fn put_permissions(
 ) -> Result<Json<StreamPermissions>, ApiError> {
     let pool = pg(&state)?;
     let me = auth.user_id.0.as_str();
+    require_room_control(&state.config(), &state.hs_client, me, &room_id).await?;
 
-    let cur = load_permissions(&state, &room_id).await?;
-    let owner = cur
-        .owner_user_id
-        .as_deref()
-        .ok_or_else(|| {
-            MMError::api(
-                ErrorCode::Forbidden,
-                "room has no owner yet — call POST /rooms/{id}/stream-permissions/claim first",
-            )
-        })?;
-    if owner != me {
-        return Err(MMError::api(ErrorCode::Forbidden, "only the room owner can change permissions").into());
-    }
+    let owned = |cur: StreamPermissions| match cur.owner_user_id.as_deref() {
+        Some(owner) if owner == me => Ok(()),
+        Some(_) => Err(MMError::api(ErrorCode::Forbidden, "only the room owner can change permissions")),
+        None => Err(MMError::api(
+            ErrorCode::Forbidden,
+            "room has no owner yet — call POST /rooms/{id}/stream-permissions/claim first",
+        )),
+    };
+    owned(load_permissions(&state, &room_id).await?)?;
     if !["open", "restricted"].contains(&req.mode.as_str()) {
         return Err(MMError::api(ErrorCode::InvalidAmount, "mode must be 'open' or 'restricted'").into());
     }
@@ -93,22 +92,25 @@ async fn put_permissions(
     allowed.sort();
     allowed.dedup();
 
-    sqlx::query(
-        "INSERT INTO mm_room_stream_hosts
-            (matrix_room_id, mode, owner_user_id, allowed_user_ids, updated_at)
-         VALUES ($1, $2, $3, $4, now())
-         ON CONFLICT (matrix_room_id) DO UPDATE
-            SET mode = EXCLUDED.mode,
-                allowed_user_ids = EXCLUDED.allowed_user_ids,
-                updated_at = now()",
+    // An owner has a row: the claim made it. It is gone, or somebody else's, when an
+    // administrator removed the claim after it was read above.
+    let saved = sqlx::query(
+        "UPDATE mm_room_stream_hosts
+            SET mode = $3, allowed_user_ids = $4, updated_at = now()
+         WHERE matrix_room_id = $1 AND owner_user_id = $2",
     )
     .bind(&room_id)
-    .bind(&req.mode)
     .bind(me)
+    .bind(&req.mode)
     .bind(&allowed)
     .execute(pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
+    if saved.rows_affected() == 0 {
+        owned(load_permissions(&state, &room_id).await?)?;
+        // Claimed again by the same person in this very moment.
+        return Err(MMError::api(ErrorCode::Forbidden, "the claim was removed; try again").into());
+    }
 
     Ok(Json(StreamPermissions {
         mode: req.mode,
@@ -117,7 +119,9 @@ async fn put_permissions(
     }))
 }
 
-/// First-claim-wins ownership. Once owned, a different user cannot claim.
+/// First-claim-wins ownership, among the people who manage the room
+/// ([`require_room_control`]). Once owned, a different user cannot claim; an administrator
+/// can remove a claim (`admin::admin_reset_stream_permissions`).
 async fn claim_owner(
     auth: AuthUser,
     State(state): State<SharedState>,
@@ -125,36 +129,37 @@ async fn claim_owner(
 ) -> Result<Json<StreamPermissions>, ApiError> {
     let pool = pg(&state)?;
     let me = auth.user_id.0.as_str();
+    require_room_control(&state.config(), &state.hs_client, me, &room_id).await?;
 
-    let cur = load_permissions(&state, &room_id).await?;
-    if let Some(owner) = cur.owner_user_id.as_deref() {
-        if owner != me {
-            return Err(MMError::api(
-                ErrorCode::Forbidden,
-                format!("room is already owned by {owner}"),
-            )
-            .into());
-        }
-        return Ok(Json(cur));
+    let mut cur = load_permissions(&state, &room_id).await?;
+    if cur.owner_user_id.is_none() {
+        sqlx::query(
+            "INSERT INTO mm_room_stream_hosts
+                (matrix_room_id, mode, owner_user_id, allowed_user_ids, updated_at)
+             VALUES ($1, 'open', $2, ARRAY[$2], now())
+             ON CONFLICT (matrix_room_id) DO UPDATE
+                SET owner_user_id = EXCLUDED.owner_user_id,
+                    allowed_user_ids = EXCLUDED.allowed_user_ids,
+                    updated_at = now()
+             WHERE mm_room_stream_hosts.owner_user_id IS NULL",
+        )
+        .bind(&room_id)
+        .bind(me)
+        .execute(pool)
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?;
+        // Who owns the room now is not known from the INSERT: it changes nothing when
+        // someone else claimed the room after it was read above.
+        cur = load_permissions(&state, &room_id).await?;
     }
 
-    sqlx::query(
-        "INSERT INTO mm_room_stream_hosts
-            (matrix_room_id, mode, owner_user_id, allowed_user_ids, updated_at)
-         VALUES ($1, 'open', $2, ARRAY[$2], now())
-         ON CONFLICT (matrix_room_id) DO UPDATE
-            SET owner_user_id = EXCLUDED.owner_user_id,
-                allowed_user_ids = EXCLUDED.allowed_user_ids,
-                updated_at = now()
-         WHERE mm_room_stream_hosts.owner_user_id IS NULL",
-    )
-    .bind(&room_id)
-    .bind(me)
-    .execute(pool)
-    .await
-    .map_err(|e| MMError::Database(e.to_string()))?;
-
-    Ok(Json(load_permissions(&state, &room_id).await?))
+    let refusal = match cur.owner_user_id.as_deref() {
+        Some(owner) if owner == me => return Ok(Json(cur)),
+        Some(owner) => format!("room is already owned by {owner}"),
+        // Only when an administrator removes the claim in this very moment.
+        None => "the claim was removed; try again".to_owned(),
+    };
+    Err(MMError::api(ErrorCode::Forbidden, refusal).into())
 }
 
 /// Permission gate used by stream creation.
@@ -183,7 +188,7 @@ async fn load_permissions(
     state: &SharedState,
     matrix_room_id: &str,
 ) -> Result<StreamPermissions, ApiError> {
-    let pool = match state.pg_pool.as_ref() {
+    let pool = match state.payments_pool() {
         Some(p) => p,
         None => return Ok(StreamPermissions::default()),
     };
@@ -208,8 +213,7 @@ async fn load_permissions(
 
 fn pg(state: &SharedState) -> Result<&sqlx::PgPool, ApiError> {
     state
-        .pg_pool
-        .as_ref()
+        .payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::FeatureDisabled, "PostgreSQL not configured").into())
 }
 
@@ -512,6 +516,7 @@ async fn enable_mm(
     State(state): State<SharedState>,
     Path(room_id): Path<String>,
 ) -> Result<Json<EnableMMResponse>, ApiError> {
+    require_room_id(&room_id)?;
     let config = state.config();
     let cfg = &config.matrix;
     let bot_user_id = if cfg.server_name.is_empty() {
@@ -541,10 +546,9 @@ async fn enable_mm(
 //   * GET — public, no auth. Viewers need to read this to know whether to
 //     render MM features. Returning a value either way is harmless: the
 //     answer is just "is this room MM-enabled?".
-//   * PUT — auth required AND the caller must currently own this room's
-//     stream-host record (the same first-claim-wins owner used by stream
-//     permissions). This piggybacks on existing room-ownership semantics
-//     rather than adding a parallel admin model.
+//   * PUT — auth required AND the caller must manage the Matrix room
+//     (`require_room_control`). Where an owner is recorded for stream
+//     permissions, only that owner may write.
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct RoomMMConfig {
@@ -556,6 +560,7 @@ async fn get_mm_config(
     State(state): State<SharedState>,
     Path(room_id): Path<String>,
 ) -> Result<Json<RoomMMConfig>, ApiError> {
+    require_room_id(&room_id)?;
     Ok(Json(load_mm_config(&state, &room_id).await?))
 }
 
@@ -572,10 +577,10 @@ async fn put_mm_config(
 ) -> Result<Json<RoomMMConfig>, ApiError> {
     let pool = pg(&state)?;
     let me = auth.user_id.0.as_str();
+    require_room_control(&state.config(), &state.hs_client, me, &room_id).await?;
 
-    // Reuse stream-permissions ownership as the admin gate. If no owner
-    // is recorded yet, allow first-write (the writer becomes implicit
-    // admin via the row they create, mirroring claim_owner semantics).
+    // Where stream permissions have a recorded owner, only the owner writes. With
+    // none recorded, anyone who manages the room may.
     let perms = load_permissions(&state, &room_id).await?;
     if let Some(owner) = perms.owner_user_id.as_deref() {
         if owner != me {
@@ -619,7 +624,7 @@ pub(crate) async fn load_mm_config(
         matrix_room_id: matrix_room_id.to_owned(),
         mm_enabled: true,
     };
-    let pool = match state.pg_pool.as_ref() {
+    let pool = match state.payments_pool() {
         Some(p) => p,
         None => return Ok(default),
     };

@@ -18,7 +18,7 @@ info:
   license:
     name: Apache-2.0
     identifier: Apache-2.0
-  version: 0.12.1
+  version: 0.13.0
 servers:
 - url: http://localhost:6167
   description: Local development -- Client & Widget API
@@ -305,8 +305,9 @@ paths:
         again.
       description: |-
         Admin (operator) only: the demo role is refused, like every other
-        acting admin endpoint. A caller without a Postgres backend gets 501
-        (MM_FEATURE_DISABLED); an unknown recording id gets 404.
+        acting admin endpoint. An unknown or deleted recording id gets 404. A
+        recording that is not finished gets 409, and one that captions cannot be
+        made of (failed, stored elsewhere, or of an encrypted stream) 400.
       operationId: rerun_recording_captions
       parameters:
       - name: id
@@ -322,6 +323,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/RerunCaptionsResponse'
+        '400':
+          description: 'MM_INVALID_REQUEST: captions cannot be made of this recording; the message says why'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
           description: Missing/invalid admin credential or demo role
           content:
@@ -334,8 +341,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: 'MM_STREAM_ACTIVE: the recording is not finished'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '501':
-          description: No PostgreSQL backend
+          description: 'MM_FEATURE_DISABLED: only an older server, with payments off'
           content:
             application/json:
               schema:
@@ -348,7 +361,8 @@ paths:
       - recordings
       summary: |-
         GET /recordings/:recording_id -- Get recording details.
-        When advertising is enabled, includes `ad_policy` with pre-roll decision.
+        When advertising is enabled, includes `ad_policy` with pre-roll decision, unless the caller
+        is being shown an ad already or was given several in the last minute.
       description: |-
         Only the recording's host and members of its room see it. Anyone else gets
         the same 404 as for a recording that does not exist, as does a caller whose
@@ -421,6 +435,12 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '404':
           description: Recording not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: 'MM_STREAM_ACTIVE: the recording is still running; end the stream first'
           content:
             application/json:
               schema:
@@ -829,6 +849,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/RecordingsResponse'
+        '400':
+          description: 'MM_INVALID_REQUEST: room_id is not a Matrix room ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
           description: Missing/invalid MM JWT
           content:
@@ -868,6 +894,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/RoomStreamsResponse'
+        '400':
+          description: 'MM_INVALID_REQUEST: room_id is not a Matrix room ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
           description: Missing/invalid MM JWT
           content:
@@ -1017,10 +1049,10 @@ paths:
       summary: |-
         PATCH /streams/{id} -- Edit title/category/tags/language/rating and the
         unlist switch before, during or after a broadcast. Host, or a room manager
-        (power level >= 50 in the stream's room); listing an unlisted stream again
-        is the host's alone. An absent field is kept; `null` clears `category_id`
-        and `language`, `[]` clears `tags`. The title is trimmed and must be 1 to
-        140 characters; `"title": null` keeps it. A PATCH with no field to change
+        (in the stream's room, with power level >= 50 there); listing an unlisted
+        stream again is the host's alone. An absent field is kept; `null` clears
+        `category_id` and `language`, `[]` clears `tags`. The title is trimmed and
+        must be 1 to 140 characters; `"title": null` keeps it. A PATCH with no field to change
         answers the stream as stored and changes nothing. At most 10 edits per
         stream per minute (a burst; the quota refills over the minute). A live
         stream's marker is republished with a bumped generation, keeping every
@@ -1057,7 +1089,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '401':
-          description: 'Missing/invalid MM JWT; or MM_FORBIDDEN: the caller is neither the host nor a room manager, or a moderator forced the stream''s rating and the PATCH carries a different `content_rating` (resending the stored one is accepted), or a room manager sends `discoverable: true` for an unlisted stream (only the host lists it again; resending `true` for a listed stream is accepted). Nothing is stored'
+          description: 'Missing/invalid MM JWT; or MM_FORBIDDEN: the caller is neither the host nor a room manager, or whether they are in the room could not be checked, or a moderator forced the stream''s rating and the PATCH carries a different `content_rating` (resending the stored one is accepted), or a room manager sends `discoverable: true` for an unlisted stream (only the host lists it again; resending `true` for a listed stream is accepted). Nothing is stored'
           content:
             application/json:
               schema:
@@ -1109,7 +1141,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '501':
-          description: No PostgreSQL backend
+          description: 'MM_FEATURE_DISABLED: only an older server, with payments off'
           content:
             application/json:
               schema:
@@ -1165,7 +1197,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '501':
-          description: No PostgreSQL backend
+          description: 'MM_FEATURE_DISABLED: only an older server, with payments off'
           content:
             application/json:
               schema:
@@ -1780,6 +1812,12 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '404':
           description: Stream or active recording not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: 'MM_SFU_UNAVAILABLE: the media server did not confirm it, and the recording may still be running'
           content:
             application/json:
               schema:
@@ -2849,6 +2887,9 @@ components:
           type: string
         user_id:
           type: string
+          description: |-
+            Matrix user ID. A share-link guest has none and is shown as `guest-` and eight
+            characters, a different label for each guest.
     ParticipantsResponse:
       type: object
       description: Response for `GET /streams/{id}/participants`.
@@ -3116,9 +3157,10 @@ components:
           format: int32
           description: |-
             Per-content tier gate (V026). `None` = free; `Some(n)` = requires
-            an active subscription at level >= n. Inherited from the parent
-            stream's gate at recording-create time. Clients use this to show a
-            paywall before playback.
+            an active subscription at level >= n. Set when the recording starts,
+            to the strictest of the stream's tier, the stream's gate and the
+            creator's default for recordings; a gate on the recording itself
+            replaces it. Clients use this to show a paywall before playback.
         mp4_url:
           type:
           - string
@@ -3149,7 +3191,10 @@ components:
           - 'null'
           description: |-
             Preferred playback URL: signed CDN URL if available, otherwise
-            the raw MXC URL, otherwise `None`.
+            the raw MXC URL, otherwise the server's own file, otherwise `None`.
+            A link to the server's own file ends after 12 to 13 hours, as do
+            `mp4_url` and `caption_urls`: use it as it is, query part included,
+            and ask again for a new one instead of storing it.
         size_bytes:
           type:
           - integer
@@ -3186,7 +3231,8 @@ components:
             Poster frame URL extracted at finalise time (`-ss 3s` then a
             0.5s fallback). Only present for `local` storage with status
             `ready` and a `.webm` file (mm-switch path); LiveKit egress
-            MP4s don't get a thumbnail right now.
+            MP4s don't get a thumbnail right now. Unlike the playable URLs this
+            link does not end. Never derive it from `playback_url`.
         title:
           type:
           - string

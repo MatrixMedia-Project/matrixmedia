@@ -1,9 +1,11 @@
 name: deploy-lint
 on:
   # Cargo.toml: the release commit bumps the workspace version, and versions.bats
-  # fails until deploy/versions.env pins the same tag.
-  pull_request: { paths: ['deploy/**', 'Cargo.toml', '.github/workflows/deploy-lint.yml'] }
-  push: { branches: [main], paths: ['deploy/**', 'Cargo.toml'] }
+  # fails until deploy/versions.env pins the same tag. .github/workflows: ci_runners.bats
+  # checks where each job runs, so it must see every workflow change. infra/docker: the nginx
+  # tests run the all-in-one image's nginx.conf, and mm-web's in the nginx of its Dockerfile.
+  pull_request: { paths: ['deploy/**', 'Cargo.toml', '.github/workflows/**', 'infra/docker/allinone/nginx.conf', 'infra/docker/Dockerfile.web'] }
+  push: { branches: [main], paths: ['deploy/**', 'Cargo.toml', 'infra/docker/allinone/nginx.conf', 'infra/docker/Dockerfile.web'] }
 # A new push to a pull request cancels that PR's older, now-superseded run of
 # this workflow. The group carries the workflow name and the PR number, so other
 # PRs and other workflows are never touched. Every other event (pushes to main or
@@ -46,7 +48,7 @@ jobs:
           cat > "$MM_ROOT/.env" <<EOF
           MM_DOMAIN=ci.example.com
           MM_PUBLIC_IP=203.0.113.4
-          MM_REGISTRY=ghcr.io/matrixmedia
+          MM_REGISTRY=ghcr.io/matrixmedia-project
           MM_VERSION=0.8.1
           MM_SWITCH_VERSION=0.5.12
           MM_DEMO_MODE=false

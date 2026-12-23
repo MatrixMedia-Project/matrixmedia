@@ -99,6 +99,19 @@ fn check_signing_key(signing_key: &str) -> Result<(), MMError> {
     Ok(())
 }
 
+/// A 256-bit key for one purpose, derived from the main signing key: HMAC-SHA256 of a fixed
+/// `label`. Whatever it signs can neither be passed off as a session token nor reveal the
+/// main key. Fails like token issuance when the main key is missing or too short.
+pub fn derive_key(main_key: &str, label: &str) -> Result<[u8; 32], MMError> {
+    use hmac::{Hmac, Mac};
+
+    check_signing_key(main_key)?;
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(main_key.as_bytes())
+        .expect("HMAC accepts any key length");
+    mac.update(label.as_bytes());
+    Ok(mac.finalize().into_bytes().into())
+}
+
 fn session_validation() -> Validation {
     let mut v = Validation::new(Algorithm::HS256);
     v.set_issuer(&[MM_JWT_ISSUER]);
@@ -234,6 +247,22 @@ mod tests {
     use super::*;
 
     const TEST_KEY: &str = "test-signing-key-32bytes-minimum!!";
+
+    #[test]
+    fn derived_keys_differ_by_label_and_by_main_key() {
+        let key = derive_key(TEST_KEY, "mm/v1/a").unwrap();
+        assert_eq!(key, derive_key(TEST_KEY, "mm/v1/a").unwrap());
+        assert_ne!(key, derive_key(TEST_KEY, "mm/v1/b").unwrap());
+        assert_ne!(key, derive_key(&TEST_KEY.replace('t', "u"), "mm/v1/a").unwrap());
+        assert_ne!(&key[..], &TEST_KEY.as_bytes()[..32]);
+    }
+
+    #[test]
+    fn nothing_is_derived_from_a_missing_or_short_key() {
+        assert!(derive_key("", "mm/v1/a").is_err());
+        assert!(derive_key(&"k".repeat(MIN_SIGNING_KEY_BYTES - 1), "mm/v1/a").is_err());
+        assert!(derive_key(&"k".repeat(MIN_SIGNING_KEY_BYTES), "mm/v1/a").is_ok());
+    }
 
     #[test]
     fn test_issue_and_validate_session_token() {

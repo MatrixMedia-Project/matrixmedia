@@ -476,11 +476,12 @@ fn end_ctx<'a>(
         marker,
         sfu,
         switch,
-        pg_pool: pool,
-        catalogue_pool: None,
+        db_pool: pool,
+        payments_pool: pool,
         trending: None,
         public_url: "https://mm.example",
         switch_call_timeout: Duration::from_secs(5),
+        state: None,
     }
 }
 
@@ -1361,9 +1362,9 @@ async fn an_end_with_a_reason_runs_the_shared_path_and_carries_the_reason() {
     assert_eq!(db.get_stream(&StreamId(stream.id.clone())).await.unwrap().unwrap().status, "ended");
 }
 
-/// With monetization off mm-core has no `pg_pool`, so `start_recording` writes no row —
-/// but mm-switch still records. The end path must close the switch recorder anyway
-/// (`record/finalise` is idempotent: 404 when nothing records) and drop the source.
+/// mm-switch may record something that has no row. The end path must close the switch
+/// recorder anyway (`record/finalise` is idempotent: 404 when nothing records) and drop the
+/// source.
 #[tokio::test]
 async fn the_switch_recorder_is_finalised_even_without_a_recording_row() {
     let Some(pool) = try_pool().await else {
@@ -1790,8 +1791,7 @@ async fn a_host_end_catalogues_its_recordings_only_in_a_listed_channel() {
         }
         let open = seed_switch_recording(&pool, &stream).await;
         let ctx = MarkerContext { hs_client: &client, db: &db, matrix: &matrix_cfg, metrics: &metrics };
-        let mut end = end_ctx(ctx, &sfu, Some(&switch), Some(&pool));
-        end.catalogue_pool = Some(&pool);
+        let end = end_ctx(ctx, &sfu, Some(&switch), Some(&pool));
         end_and_finalise_stream(&end, &stream, RecordingRelease::Publish)
             .await
             .expect("the end succeeds");

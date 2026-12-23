@@ -2,14 +2,13 @@
 
 ## Docker Image
 
-Pre-built Docker image for mm-core:
+Every release of mm-core is published as an image (x86-64):
 
 ```bash
-# Load from file
-docker load < mm-core-0.1.0-docker.tar.gz
+docker pull ghcr.io/matrixmedia-project/matrixmedia-mm-core:0.13.0
 
 # Verify
-docker run --rm matrixmedia/mm-core:latest --help
+docker run --rm ghcr.io/matrixmedia-project/matrixmedia-mm-core:0.13.0 --help
 
 # Run
 docker run -d \
@@ -25,27 +24,25 @@ docker run -d \
   -e MM_SFU_LIVEKIT_URL=http://livekit:7880 \
   -e MM_SFU_LIVEKIT_API_KEY=devkey \
   -e MM_SFU_LIVEKIT_API_SECRET=devsecret \
-  matrixmedia/mm-core:0.1.0
+  -e MM_DATABASE_URL=postgresql://user:password@postgres:5432/matrixmedia \
+  ghcr.io/matrixmedia-project/matrixmedia-mm-core:0.13.0
 ```
 
 ## Image Details
 
-- **Size:** 39 MB compressed / 130 MB uncompressed
+- **Size:** about 220 MB uncompressed
 - **Base:** debian:bookworm-slim
 - **User:** matrixmedia (non-root)
 - **Ports:** 6167 (client API), 6168 (admin API), 9090 (Prometheus metrics)
 - **Entrypoint:** `matrixmedia serve`
 
-## Publishing to GHCR
+## Publishing your own copy to GHCR
 
 ```bash
-# Tag for GitHub Container Registry
-docker load < mm-core-0.1.0-docker.tar.gz
-docker tag matrixmedia/mm-core:0.1.0 ghcr.io/YOUR_ORG/mm-core:0.1.0
-docker tag matrixmedia/mm-core:0.1.0 ghcr.io/YOUR_ORG/mm-core:latest
+docker pull ghcr.io/matrixmedia-project/matrixmedia-mm-core:0.13.0
+docker tag ghcr.io/matrixmedia-project/matrixmedia-mm-core:0.13.0 ghcr.io/YOUR_ORG/mm-core:0.13.0
 
 # Login and push
 echo $GITHUB_TOKEN | docker login ghcr.io -u YOUR_USERNAME --password-stdin
-docker push ghcr.io/YOUR_ORG/mm-core:0.1.0
-docker push ghcr.io/YOUR_ORG/mm-core:latest
+docker push ghcr.io/YOUR_ORG/mm-core:0.13.0
 ```

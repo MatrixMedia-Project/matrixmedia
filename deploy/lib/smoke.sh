@@ -38,7 +38,7 @@ body_looks_like_spa() {
 
 # compose_masks_studio -- 0 when this install's docker-compose.yml still mounts
 # $MM_ROOT/web/studio over the Creator Studio baked into mm-web (templates before
-# 2026-12-11 did). Only re-running install.sh refreshes that file.
+# 2026-12-11 did). An upgrade keeps such a file when it was edited by hand.
 compose_masks_studio() {
   grep -qs '^ *- .*/web/studio:/usr/share/nginx/html/studio' "${MM_ROOT:-/opt/mm}/docker-compose.yml"
 }
@@ -138,6 +138,12 @@ self_smoke() {
   # Nor is Synapse's admin API (Traefik leaves it unrouted). server_version answers without
   # a token, so a 200 here means the route is open.
   probe_gated "https://matrix.$domain/_synapse/admin/v1/server_version" || fail=1
+
+  # Recordings are sent only with a link from mm-core. This file does not exist, on purpose:
+  # with the check in place the answer is 403, without it 404. So not probe_gated, which
+  # accepts both.
+  probe_http "https://matrix.$domain/_mm/recordings/mm-smoke-check.webm" 403 \
+    || { warn "smoke: recordings are not checked before they are sent: ${MM_ROOT:-/opt/mm}/config/nginx.conf is an old one. If there is an nginx.conf.mm-new beside it, take that over and run mmctl upgrade again; otherwise re-run install.sh"; fail=1; }
 
   # Advisory: never fails the install, but it is the only probe that answers "can the rest
   # of Matrix actually reach me?"

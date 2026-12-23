@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::error::ApiError;
 use crate::guards::{
-    db, entitlement_service, payment_registry, pg_pool, require_donations, require_monetization,
+    db, entitlement_service, payment_registry, payments_pool, require_donations, require_monetization,
     require_subscriptions,
 };
 use crate::middleware::{AuthUser, tier_gate};
@@ -23,9 +23,11 @@ use crate::state::SharedState;
 use crate::stripe_accounts;
 use mm_core::error::{ErrorCode, MMError};
 use mm_core::permissions::TierPermissions;
-use mm_core::types::StreamId;
+use mm_core::types::{StreamId, UserId};
+use mm_db::Database;
 use mm_db::models::{Donation, DonationStatus};
 use mm_payment::donations::{calculate_fees, tier_for_amount};
+use mm_payment::lnurl::LnurlError;
 use mm_payment::provider::{
     ChargeMode, CheckoutMode, CheckoutRequest, CheckoutResponse, ConnectAccountType,
     OnboardingRequest,
@@ -37,6 +39,32 @@ use mm_payment::subscriptions;
 /// to that address; there is no operator wallet to fall back to.
 pub const LIGHTNING_ADDRESS_REQUIRED: &str =
     "This creator can't receive Lightning payments yet: they haven't added a Lightning Address.";
+
+/// What a payer hears when the wallet behind a creator's Lightning Address gave no usable
+/// invoice (402, `PaymentFailed`). What this server saw at that address goes to the log only.
+pub(crate) fn lightning_wallet_failed(address: &str, detail: impl std::fmt::Display) -> MMError {
+    tracing::warn!(address, error = %detail, "a Lightning Address gave no usable invoice");
+    MMError::api(ErrorCode::PaymentFailed, "this Lightning Address did not answer correctly")
+}
+
+/// [`lightning_wallet_failed`] for a tip, with the reason where the donor can act on it: the
+/// amount, the message, or a creator to tell that their address is wrong.
+fn lightning_invoice_error(address: &str, error: LnurlError) -> MMError {
+    let reason = match &error {
+        LnurlError::AmountOutOfRange { min_msat, max_msat, .. } => format!(
+            "this Lightning Address takes between {} and {} sats",
+            min_msat.div_ceil(1_000),
+            max_msat / 1_000
+        ),
+        LnurlError::CommentTooLong { max_allowed, .. } => format!(
+            "the message is too long for this Lightning Address (at most {max_allowed} characters)"
+        ),
+        LnurlError::InvalidAddress(_) => "this Lightning Address is not valid".to_owned(),
+        _ => return lightning_wallet_failed(address, error),
+    };
+    tracing::warn!(address, error = %error, "no invoice from a Lightning Address");
+    MMError::api(ErrorCode::PaymentFailed, reason)
+}
 
 // ---------------------------------------------------------------------------
 // POST /creator/onboard
@@ -75,7 +103,7 @@ pub async fn creator_onboard(
 ) -> Result<Json<CreatorOnboardResponse>, ApiError> {
     require_monetization(&state)?;
     let db = db(&state);
-    let pool = pg_pool(&state)?;
+    let pool = payments_pool(&state)?;
     let registry = payment_registry(&state)?;
     let cfg = state.config();
 
@@ -312,7 +340,7 @@ pub async fn get_creator_profile(
         .ok_or_else(|| MMError::api(ErrorCode::NotFound, "Creator profile not found"))?;
 
     let mut resp = CreatorProfileResponse::from_db(profile);
-    let pool = pg_pool(&state)?;
+    let pool = payments_pool(&state)?;
     if let Some(account) =
         stripe_accounts::creator_payment_account(pool, auth.user_id.0.as_str()).await?
     {
@@ -510,7 +538,7 @@ pub async fn create_donation(
     require_donations(&state)?;
 
     // E3 moderation: suspended users may not create donations (guard the donor).
-    if mm_db::moderation_db::is_user_suspended(&state.signup_pool, &auth.user_id.0)
+    if mm_db::moderation_db::is_user_suspended(&state.db_pool, &auth.user_id.0)
         .await
         .unwrap_or(false)
     {
@@ -628,7 +656,7 @@ pub async fn create_donation(
     // setting). A direct creator's tip is a Checkout Session on their own
     // account; everything else, the sandbox included, is the destination form.
     let direct_account: Option<String> = if provider == "stripe" {
-        match crate::stripe_accounts::creator_payment_account(pg_pool(&state)?, &stream.host_user_id)
+        match crate::stripe_accounts::creator_payment_account(payments_pool(&state)?, &stream.host_user_id)
             .await?
         {
             Some(acct) if acct.mode == ChargeMode::Direct => acct.account_id,
@@ -698,15 +726,13 @@ pub async fn create_donation(
             .lnurl_client
             .request_invoice(addr, amount_msat, message.as_deref())
             .await
-            .map_err(|e| MMError::Lightning(format!("LNURL-pay {addr}: {e}")))?;
+            .map_err(|e| lightning_invoice_error(addr, e))?;
 
         // Parse payment_hash up-front; if the BOLT11 we got back is
         // malformed, we want to fail FAST with a clean error rather than
         // silently storing an invoice we can never verify.
         let payment_hash = mm_payment::bolt11::extract_payment_hash(&invoice.pr).map_err(|e| {
-            MMError::Lightning(format!(
-                "LNURL-pay {addr} returned an invoice we could not parse: {e}"
-            ))
+            lightning_wallet_failed(addr, format!("invoice we could not parse: {e}"))
         })?;
         bolt11_for_storage = Some(invoice.pr.clone());
         payment_hash_for_storage = Some(payment_hash);
@@ -995,6 +1021,8 @@ pub struct DonationFeedResponse {
 pub struct DonationDetailResponse {
     pub id: Uuid,
     pub stream_id: String,
+    /// For the host the donor's Matrix id: the apps add up a person's donations by it, and
+    /// two people can have the same name. For everybody else only its localpart.
     pub donor_display_name: String,
     pub amount_cents: i64,
     pub currency: String,
@@ -1006,13 +1034,18 @@ pub struct DonationDetailResponse {
     pub created_at: String,
 }
 
-/// Return recent successful donations for a stream (overlay feed).
+/// Return recent successful donations for a stream (overlay feed), to someone who may see
+/// the stream (else 404).
 pub async fn get_donation_feed(
+    auth: AuthUser,
     State(state): State<SharedState>,
     Path(stream_id): Path<String>,
     Query(query): Query<DonationFeedQuery>,
 ) -> Result<Json<DonationFeedResponse>, ApiError> {
     require_donations(&state)?;
+    // Every viewer polls this.
+    let stream = crate::client::watched_stream_or_404(&state, &stream_id, &auth.user_id).await?;
+    let is_host = stream.host_user_id == auth.user_id.0;
     let db = db(&state);
 
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
@@ -1031,7 +1064,11 @@ pub async fn get_donation_feed(
             DonationDetailResponse {
                 id: d.id,
                 stream_id: d.stream_id,
-                donor_display_name: d.donor_user_id, // Use user_id as display name for now
+                donor_display_name: if is_host {
+                    d.donor_user_id
+                } else {
+                    crate::catalogue::localpart(&d.donor_user_id).to_string()
+                },
                 amount_cents: d.amount_cents,
                 currency: d.currency,
                 message: d.message,
@@ -1185,7 +1222,7 @@ pub(crate) async fn process_verified_event(
     // Claim the event for the whole of processing. Only a processed event
     // (or one that failed for good) leaves a log row, so a delivery that
     // fails on an error that can pass is redelivered and run again.
-    let pool = pg_pool(&state)?;
+    let pool = payments_pool(&state)?;
     let claim = match claim_webhook_event(pool, event_id).await {
         Ok(WebhookClaim::Held(claim)) => claim,
         Ok(WebhookClaim::InFlight) => {
@@ -1653,7 +1690,7 @@ async fn handle_checkout_completed(
         .map(|pi| pi.id().as_str().to_owned());
 
     // The binding: the tip's row must be on the event's account.
-    let pool = pg_pool(state)?;
+    let pool = payments_pool(state)?;
     let tip = sqlx::query_as::<_, OwnedRow>(
         "SELECT id, stripe_account_id FROM mm_donations WHERE stripe_session_id = $1",
     )
@@ -1813,7 +1850,7 @@ async fn handle_subscription_checkout_completed(
     session: &stripe::CheckoutSession,
     session_id: &str,
 ) -> Result<(), MMError> {
-    let pool = match pg_pool(state) {
+    let pool = match payments_pool(state) {
         Ok(p) => p,
         Err(_) => return Ok(()),
     };
@@ -2037,7 +2074,7 @@ async fn handle_subscription_deleted(
     };
 
     let stripe_sub_id = sub.id.as_str();
-    let pool = match pg_pool(state) {
+    let pool = match payments_pool(state) {
         Ok(p) => p,
         Err(_) => return Ok(()),
     };
@@ -2096,7 +2133,7 @@ async fn handle_invoice_payment_failed(
     let Some(stripe_sub_id) = invoice_subscription_id(invoice) else {
         return Ok(());
     };
-    let pool = match pg_pool(state) {
+    let pool = match payments_pool(state) {
         Ok(p) => p,
         Err(_) => return Ok(()),
     };
@@ -2162,7 +2199,7 @@ async fn handle_invoice_paid(
     let Some(stripe_sub_id) = invoice_subscription_id(invoice) else {
         return Ok(());
     };
-    let pool = match pg_pool(state) {
+    let pool = match payments_pool(state) {
         Ok(p) => p,
         Err(_) => return Ok(()),
     };
@@ -2274,7 +2311,7 @@ async fn handle_subscription_updated(
             "Expected Subscription in customer.subscription.updated".into(),
         ));
     };
-    let pool = match pg_pool(state) {
+    let pool = match payments_pool(state) {
         Ok(p) => p,
         Err(_) => return Ok(()),
     };
@@ -2418,7 +2455,7 @@ async fn handle_charge_revoked(
         stripe::EventObject::Charge(c) => (c.invoice.as_ref().map(|i| i.id()), None),
         _ => (None, None),
     };
-    let pool = match pg_pool(state) {
+    let pool = match payments_pool(state) {
         Ok(p) => p,
         Err(_) => return Ok(()),
     };
@@ -2714,7 +2751,7 @@ pub(crate) async fn handle_account_updated(
         return Ok(());
     }
     let charges_enabled = account.charges_enabled.unwrap_or(false);
-    let pool = pg_pool(state)?;
+    let pool = payments_pool(state)?;
     let Some(creator) = stripe_accounts::creator_by_account(pool, account_id).await? else {
         if origin == WebhookOrigin::Connect {
             warn_not_owner(event_id, event_account, &account_id);
@@ -2813,7 +2850,7 @@ async fn handle_account_deauthorized(
         warn_not_owner(event_id, None, &"(no account)");
         return Ok(());
     };
-    let pool = pg_pool(state)?;
+    let pool = payments_pool(state)?;
     let creator = stripe_accounts::creator_by_account(pool, account_id).await?;
     match &creator {
         Some(c) if c.account_id.as_deref() == Some(account_id) => {
@@ -3223,7 +3260,7 @@ pub async fn create_tier(
     // fails, and the tier is withdrawn, when Stripe refuses it); in destination
     // mode on the platform account, falling back to a synthetic `price_<tier_id>`
     // when the Stripe client is unavailable or the call fails.
-    let direct_account = match pg_pool(&state) {
+    let direct_account = match payments_pool(&state) {
         Ok(pool) => match crate::stripe_accounts::creator_payment_account(pool, user_id).await? {
             Some(acct) if acct.mode == ChargeMode::Direct => acct.account_id,
             _ => None,
@@ -3236,7 +3273,7 @@ pub async fn create_tier(
         {
             Ok(id) => id,
             Err(e) => {
-                if let Ok(pool) = pg_pool(&state) {
+                if let Ok(pool) = payments_pool(&state) {
                     let _ = sqlx::query("DELETE FROM mm_subscription_tiers WHERE id = $1")
                         .bind(tier.id)
                         .execute(pool)
@@ -3260,7 +3297,7 @@ pub async fn create_tier(
     // the tier row already exists, so we surface the error rather than returning a
     // success that describes permissions the database does not actually hold.
     let permissions = req.permissions.unwrap_or_default();
-    if let Ok(pool) = pg_pool(&state) {
+    if let Ok(pool) = payments_pool(&state) {
         let perm_json = serde_json::to_value(&permissions).map_err(|e| {
             tracing::error!(tier_id = %tier.id, error = %e, "serializing tier permissions failed");
             MMError::api(ErrorCode::Internal, "failed to serialize tier permissions")
@@ -3330,7 +3367,7 @@ pub async fn update_tier(
     if let Some(u) = req.badge_url.as_deref() {
         validate_badge_url(u, state.config().server.public_url.as_deref())?;
     }
-    let pool = pg_pool(&state)?;
+    let pool = payments_pool(&state)?;
     let user_id = auth.user_id.0.as_str();
 
     // Fetch existing tier and verify ownership.
@@ -3426,7 +3463,7 @@ pub async fn delete_tier(
     Path(tier_id): Path<Uuid>,
 ) -> Result<axum::http::StatusCode, ApiError> {
     require_subscriptions(&state)?;
-    let pool = pg_pool(&state)?;
+    let pool = payments_pool(&state)?;
     let user_id = auth.user_id.0.as_str();
 
     // Verify ownership.
@@ -3476,7 +3513,7 @@ pub async fn list_creator_tiers(
     Path(creator_id): Path<String>,
 ) -> Result<Json<TierListResponse>, ApiError> {
     require_subscriptions(&state)?;
-    let pool = pg_pool(&state)?;
+    let pool = payments_pool(&state)?;
 
     // Show creator's own tiers first; for any tier_level the creator hasn't
     // overridden, fall back to the platform default (creator_user_id IS NULL).
@@ -3659,25 +3696,17 @@ async fn end_lapsed(
     Ok(ended.len())
 }
 
-/// Every 5 minutes, ends the lapsed pending cancels (see
-/// [`end_lapsed_cancellations`]). A failed pass is logged and the next one
-/// tries again.
-pub fn spawn_lapsed_cancellation_sweep(state: SharedState) {
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tick.tick().await;
-            let Some(pool) = state.pg_pool.as_ref() else {
-                continue;
-            };
-            match end_lapsed_cancellations(&state, pool, None).await {
-                Ok(0) => {}
-                Ok(n) => tracing::info!(ended = n, "ended lapsed pending cancellations"),
-                Err(e) => tracing::warn!(error = %e, "lapsed cancellation sweep failed"),
-            }
-        }
-    });
+/// Ends the lapsed pending cancels (see [`end_lapsed_cancellations`]); mm-server
+/// calls it every 5 minutes. A failed pass is logged and the next one tries again.
+pub async fn sweep_lapsed_cancellations(state: &SharedState) {
+    let Some(pool) = state.payments_pool() else {
+        return;
+    };
+    match end_lapsed_cancellations(state, pool, None).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(ended = n, "ended lapsed pending cancellations"),
+        Err(e) => tracing::warn!(error = %e, "lapsed cancellation sweep failed"),
+    }
 }
 
 /// Before `row` is reused, close the Checkout Session its last attempt left
@@ -3750,7 +3779,7 @@ pub async fn create_subscription(
     Json(req): Json<CreateSubscriptionRequest>,
 ) -> Result<Json<CreateSubscriptionResponse>, ApiError> {
     require_subscriptions(&state)?;
-    let pool = pg_pool(&state)?;
+    let pool = payments_pool(&state)?;
     let user_id = auth.user_id.0.as_str();
 
     // Fetch the tier.
@@ -4078,7 +4107,7 @@ pub async fn cancel_subscription(
     Path(subscription_id): Path<Uuid>,
 ) -> Result<axum::http::StatusCode, ApiError> {
     require_subscriptions(&state)?;
-    let pool = pg_pool(&state)?;
+    let pool = payments_pool(&state)?;
     let user_id = auth.user_id.0.as_str();
     let sub = load_owned_sub(&state, pool, subscription_id, user_id).await?;
 
@@ -4310,7 +4339,7 @@ pub async fn resume_subscription(
     Path(subscription_id): Path<Uuid>,
 ) -> Result<Json<ResumeSubscriptionResponse>, ApiError> {
     require_subscriptions(&state)?;
-    let pool = pg_pool(&state)?;
+    let pool = payments_pool(&state)?;
     let user_id = auth.user_id.0.as_str();
     let sub = load_owned_sub(&state, pool, subscription_id, user_id).await?;
 
@@ -4403,7 +4432,7 @@ pub async fn change_subscription_tier(
     Json(req): Json<ChangeTierRequest>,
 ) -> Result<Json<Value>, ApiError> {
     require_subscriptions(&state)?;
-    let pool = pg_pool(&state)?;
+    let pool = payments_pool(&state)?;
     let user_id = auth.user_id.0.as_str();
     let sub = load_owned_sub(&state, pool, subscription_id, user_id).await?;
     if !matches!(sub.status.as_str(), "active" | "past_due") {
@@ -4545,7 +4574,7 @@ pub async fn list_subscriptions(
     State(state): State<SharedState>,
 ) -> Result<Json<SubscriptionListResponse>, ApiError> {
     require_subscriptions(&state)?;
-    let pool = pg_pool(&state)?;
+    let pool = payments_pool(&state)?;
     let user_id = auth.user_id.0.as_str();
 
     // A pending cancel past its period end reads `cancelled`, not `active`.
@@ -4705,6 +4734,38 @@ pub struct GateResponse {
     pub preview_seconds: i32,
 }
 
+/// Refuse a caller who does not host the stream or recording a gate belongs to: 404
+/// when there is no such content (or no such content type), 403 when somebody else
+/// hosts it.
+///
+/// Compared with the content's own host, never with the gate's `creator_user_id`: a
+/// row can name the wrong creator, and the host must still be able to correct it.
+async fn require_content_host(
+    db: &dyn Database,
+    caller: &UserId,
+    content_type: &str,
+    content_id: &str,
+) -> Result<(), ApiError> {
+    let host = match content_type {
+        "stream" => db
+            .get_stream(&StreamId(content_id.to_string()))
+            .await?
+            .map(|s| s.host_user_id),
+        "recording" => db.get_recording(content_id).await?.map(|r| r.host_user_id),
+        _ => None,
+    };
+    match host {
+        None => Err(MMError::api(ErrorCode::NotFound, "content not found").into()),
+        Some(host) if host == caller.0 => Ok(()),
+        Some(_) => Err(MMError::api(
+            ErrorCode::PermissionDenied,
+            "only the host can change this gate",
+        )
+        .into()),
+    }
+}
+
+/// `POST /gates` -- create or replace the gate of a stream or recording. Host only.
 pub async fn create_gate(
     auth: AuthUser,
     State(state): State<SharedState>,
@@ -4717,6 +4778,8 @@ pub async fn create_gate(
     mm_core::validation::validate_tier_level(req.min_tier_level)?;
     mm_core::validation::validate_preview_seconds(req.preview_seconds.unwrap_or(120))?;
 
+    require_content_host(db, &auth.user_id, &req.content_type, &req.content_id).await?;
+
     let gate = db
         .create_content_gate(
             &req.content_type,
@@ -4726,6 +4789,7 @@ pub async fn create_gate(
             req.preview_seconds.unwrap_or(120),
         )
         .await?;
+    crate::catalogue::on_gate_changed(&state, &req.content_id).await;
 
     Ok(Json(GateResponse {
         id: gate.id,
@@ -4757,14 +4821,17 @@ pub async fn get_gate(
     }
 }
 
+/// `DELETE /gates/{content_type}/{content_id}` -- remove a gate. Host only.
 pub async fn delete_gate(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<SharedState>,
     Path((content_type, content_id)): Path<(String, String)>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_subscriptions(&state)?;
     let db = db(&state);
+    require_content_host(db, &auth.user_id, &content_type, &content_id).await?;
     db.delete_content_gate(&content_type, &content_id).await?;
+    crate::catalogue::on_gate_changed(&state, &content_id).await;
     Ok(Json(serde_json::json!({"ok": true})))
 }
 
@@ -4892,7 +4959,7 @@ async fn settle_mock_subscription(
     auth: &AuthUser,
     auto: bool,
 ) -> Result<String, MMError> {
-    let pool = pg_pool(state)?;
+    let pool = payments_pool(state)?;
     let row: Option<SubscriptionChangeRow> = sqlx::query_as(
         "SELECT id, subscriber_user_id, creator_user_id, room_id
          FROM mm_subscriptions WHERE id = $1",
@@ -5056,6 +5123,40 @@ pub fn webhook_routes(state: SharedState) -> axum::Router {
         .route("/stripe", post(stripe_webhook))
         .route("/stripe/connect", post(stripe_connect_webhook))
         .with_state(state)
+}
+
+#[cfg(test)]
+mod lightning_error_tests {
+    use super::*;
+
+    fn heard(error: LnurlError) -> String {
+        match lightning_invoice_error("sats@wallet.example", error) {
+            MMError::Api { code: ErrorCode::PaymentFailed, message, .. } => message,
+            other => panic!("not a failed payment: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_reason_the_donor_can_act_on_is_given() {
+        let amount = LnurlError::AmountOutOfRange { amount_msat: 7_500_000, min_msat: 10_000_001, max_msat: 50_000_999 };
+        assert_eq!(heard(amount), "this Lightning Address takes between 10001 and 50000 sats");
+        assert_eq!(
+            heard(LnurlError::CommentTooLong { len: 150, max_allowed: 40 }),
+            "the message is too long for this Lightning Address (at most 40 characters)"
+        );
+        assert_eq!(heard(LnurlError::InvalidAddress("detail-7f3a".into())), "this Lightning Address is not valid");
+    }
+
+    #[test]
+    fn what_the_server_saw_at_the_address_is_not() {
+        for error in [
+            LnurlError::Network("detail-7f3a".into()),
+            LnurlError::Remote("detail-7f3a".into()),
+            LnurlError::InvalidMetadata("detail-7f3a".into()),
+        ] {
+            assert_eq!(heard(error), "this Lightning Address did not answer correctly");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -104,10 +104,11 @@ impl std::fmt::Debug for HetznerProvider {
 
 impl HetznerProvider {
     pub const DEFAULT_BASE_URL: &'static str = "https://api.hetzner.cloud/v1";
-    /// 5 s × 60 = up to five minutes for a delete to settle. No published figure
-    /// exists; the bound matters more than the number.
+    /// One look 5 s after the delete, which is enough for most. One that takes longer is
+    /// [`ProviderError::Deleting`] and is looked at again on the caller's next round: waiting
+    /// for it here would hold up every other machine.
     pub const DEFAULT_SETTLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-    pub const DEFAULT_SETTLE_POLLS: u32 = 60;
+    pub const DEFAULT_SETTLE_POLLS: u32 = 1;
     /// The list endpoints page at 50 at most.
     const LIST_PER_PAGE: u32 = 50;
     /// The most list pages a read follows. The catalogue fits on one page today;
@@ -165,28 +166,22 @@ impl HetznerProvider {
         format!("{}{suffix}", self.base_url)
     }
 
-    /// A request that failed before any status came back. One that was sent and not answered
-    /// in time is `Timeout`: it may have taken effect, and for a create that is a machine
-    /// nobody holds a handle for, so the caller looks the machine up and never sends the
-    /// create again beside it. A connection that never opened (a connect timeout, a refusal,
-    /// a DNS failure) sent nothing, so it is `Transient` and safe to retry.
+    /// A request that failed before any status came back. A connection that never opened (a
+    /// refusal, a connect timeout, a DNS failure) sent nothing, so it is `Transient` and safe
+    /// to retry. Anything later is `Timeout`, whether the answer took too long or the
+    /// connection broke: the request may have taken effect, and for a create that is a machine
+    /// nobody holds a handle for, so the caller looks the machine up and never sends the create
+    /// again beside it.
     fn send_failed(e: &reqwest::Error, what: String) -> ProviderError {
-        if e.is_timeout() && !e.is_connect() {
-            ProviderError::Timeout(what)
-        } else {
+        if e.is_connect() {
             ProviderError::Transient(what)
+        } else {
+            ProviderError::Timeout(what)
         }
     }
 
-    /// Classify an HTTP failure into retry, try-elsewhere, or alert.
-    ///
-    /// By the body's `error.code` first: `resource_unavailable` is Capacity (a stock-out
-    /// in this location, which a retry here will not fix), `resource_limit_exceeded` is
-    /// Quota. Then by status: 404 on a delete is gone (handled by the caller, not here);
-    /// 408/429 and 5xx are transient; everything else is not. Getting this wrong in
-    /// either direction is how a paid machine outlives its deadline — retrying a
-    /// permanent failure forever, or giving up on a transient one.
-    fn classify(status: reqwest::StatusCode, body: &str) -> ProviderError {
+    /// The `error.code` of a failed answer, empty when there is none.
+    fn error_code(body: &str) -> String {
         #[derive(Deserialize)]
         struct ErrorBody {
             #[serde(default)]
@@ -202,11 +197,23 @@ impl HetznerProvider {
 
         // The one place a provider's response body becomes error text, so the one place it is
         // made safe to store, return and log: the body is read for its code and never quoted.
-        let code = serde_json::from_str::<ErrorBody>(body)
+        serde_json::from_str::<ErrorBody>(body)
             .ok()
             .and_then(|b| b.error)
             .map(|e| e.code)
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    /// Classify an HTTP failure into retry, try-elsewhere, or alert.
+    ///
+    /// By the body's `error.code` first: `resource_unavailable` is Capacity (a stock-out
+    /// in this location, which a retry here will not fix), `resource_limit_exceeded` is
+    /// Quota. Then by status: 404 on a delete is gone (handled by the caller, not here);
+    /// 408/429 and 5xx are transient; everything else is not. Getting this wrong in
+    /// either direction is how a paid machine outlives its deadline — retrying a
+    /// permanent failure forever, or giving up on a transient one.
+    fn classify(status: reqwest::StatusCode, body: &str) -> ProviderError {
+        let code = Self::error_code(body);
         let msg = provider_text(&format!("{status}: hetzner error {code}"));
         match code.as_str() {
             "resource_unavailable" => return ProviderError::Capacity(msg),
@@ -401,6 +408,9 @@ struct Server {
     /// When Hetzner created it. Absent → `None` → the sweeper spares it.
     #[serde(default)]
     created: Option<chrono::DateTime<chrono::Utc>>,
+    /// `running`, `deleting`, …
+    #[serde(default)]
+    status: String,
     #[serde(default)]
     public_net: ServerPublicNet,
     #[serde(default)]
@@ -584,6 +594,15 @@ impl Provider for HetznerProvider {
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
+            // Server names are unique in a project and this one is the node's id, so an earlier
+            // create for the same node made it, one whose answer was lost. Not a refusal: the
+            // caller looks the machine up, as after any create of unknown outcome.
+            if Self::error_code(&text) == "uniqueness_error" {
+                return Err(ProviderError::Timeout(format!(
+                    "a server named {} exists already",
+                    spec.mm_node_id
+                )));
+            }
             return Err(Self::classify(status, &text));
         }
         // A 201 means the server was made. An answer that cannot be read or parsed leaves
@@ -615,7 +634,8 @@ impl Provider for HetznerProvider {
     }
 
     /// Remove the instance. Hetzner's delete is queued: this returns Ok only once a
-    /// GET says 404, so a queued-but-failed delete is retried rather than forgotten.
+    /// GET says 404, and [`ProviderError::Deleting`] while it does not, so a queued-but-failed
+    /// delete is retried rather than forgotten.
     ///
     /// Idempotent as the trait requires: a server that is already gone is Ok.
     async fn destroy(&self, provider_id: &str) -> Result<(), ProviderError> {
@@ -633,7 +653,16 @@ impl Provider for HetznerProvider {
         }
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            return Err(Self::classify(status, &body));
+            let refused = Self::classify(status, &body);
+            // A server that an earlier delete is still working on refuses another one. The
+            // server itself says whether that is the reason.
+            return match self.get_server(id).await {
+                Ok(None) => Ok(()),
+                Ok(Some(s)) if s.status == "deleting" => {
+                    Err(ProviderError::Deleting(format!("server {id}")))
+                }
+                _ => Err(refused),
+            };
         }
         for poll in 0..=self.settle_polls {
             if poll > 0 {
@@ -644,9 +673,7 @@ impl Provider for HetznerProvider {
                 Some(_) => continue,
             }
         }
-        Err(ProviderError::Transient(format!(
-            "server {id} still exists after the delete settled"
-        )))
+        Err(ProviderError::Deleting(format!("server {id}")))
     }
 
     /// Every server carrying the fleet tag in this location. A server whose location

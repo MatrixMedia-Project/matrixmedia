@@ -538,6 +538,22 @@ tbody tr:last-child td {
   gap: var(--mm-space-sm);
 }
 
+/* ---- Recordings ---- */
+.rec-preview {
+  width: 100%;
+  max-height: 70vh;
+  background: #000;
+}
+
+.rec-note {
+  margin-right: 6px;
+  color: var(--mm-color-text-secondary);
+}
+
+.rec-action-error {
+  margin-bottom: var(--mm-space-lg);
+}
+
 /* ---- Shared Dialog / ConfirmDialog (src/ui): today's look; PR 3 restyles ---- */
 .dialog.mm-dialog {
   position: relative;

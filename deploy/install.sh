@@ -26,7 +26,7 @@ if [ ! -f "$HERE/lib/common.sh" ]; then
   exec bash "$MM_ROOT/src/deploy/install.sh" "$@" </dev/null
 fi
 
-for f in common preflight dns secrets render up smoke bootstrap backup build wizard landing; do
+for f in common preflight dns secrets render up smoke bootstrap backup refresh build wizard landing; do
   # shellcheck disable=SC1090
   source "$HERE/lib/$f.sh"
 done
@@ -65,6 +65,10 @@ if [ -n "${MM_SUPPORT_EMAIL:-}" ]; then
   landing_valid_email "$MM_SUPPORT_EMAIL" || die "--support-email '$MM_SUPPORT_EMAIL' is not an email address"
 fi
 
+if [ -n "${MM_BACKUP_COPY_CMD:-}" ]; then
+  copy_cmd_valid "$MM_BACKUP_COPY_CMD" || die "MM_BACKUP_COPY_CMD='$MM_BACKUP_COPY_CMD' must be the full path of a program, without arguments (put a longer command into a script)"
+fi
+
 if [ "$DRY" -eq 1 ]; then log "dry-run OK (libs sourced, args parsed: domain=$DOMAIN demo=$DEMO)"; exit 0; fi
 
 # Guided setup (lib/wizard.sh): a run with no --domain/--no-domain/--vendor-subdomain, by a
@@ -74,10 +78,13 @@ if [ "$DRY" -eq 1 ]; then log "dry-run OK (libs sourced, args parsed: domain=$DO
 if [ "$WIZARD" -eq 1 ] || wizard_wanted "$NONINT_FLAG" "$DOMAIN$SUBDOMAIN" "$NODOMAIN"; then
   run_wizard; exit $?
 fi
+# Read before this run writes admin.credentials, its last file.
+FIRST_INSTALL=1; if install_completed; then FIRST_INSTALL=0; fi
 MM_INSTALL_STEPS=1   # announce steps (lib/common.sh: mm_step); MM_PROGRESS_FILE gets them too
 
 [ "$(id -u)" -eq 0 ] || die "run as root"
 mkdir -p "$MM_ROOT"; chmod 700 "$MM_ROOT"     # host-side guard: rendered configs hold secrets
+start_run "install.sh"        # not beside an mmctl run that works on the same files (lib/refresh.sh)
 # Ad media (internal spec 2026-10-11 §5.10): private uploads/originals/work (0750), and the
 # public dir mm-web serves (0755: nginx reads it under its own uid). 100:101 is the image's
 # `matrixmedia` system user, which both mm-core and mm-media-worker run as.
@@ -94,8 +101,13 @@ preflight "$DOMAIN"
 # upgrade (main is the newest release), and the backup is its only way back.
 preinstall_backup
 mm_step config
+remember_rendered     # before the templates it needs are replaced
+# A copy that breaks off leaves a mix of two releases, which `mmctl upgrade` must not use.
+mkdir -p "$MM_ROOT/templates"; echo incomplete > "$MM_ROOT/templates/.release"
 cp -r "$HERE/templates" "$MM_ROOT/"; cp "$HERE/docker-compose.tmpl.yml" "$MM_ROOT/"
 cp "$HERE/versions.env" "$MM_ROOT/"   # the pinned image set; passed to compose ahead of .env
+# The release these templates are of: `mmctl upgrade` renders them only for its own images.
+sed -n 's/^MM_VERSION=//p' "$HERE/versions.env" | head -1 > "$MM_ROOT/templates/.release"
 MM_TEMP_MODE=false
 if [ "$NODOMAIN" -eq 1 ]; then
   DOMAIN="$(sslip_domain "$PUBLIC_IP")"; MM_TEMP_MODE=true
@@ -124,6 +136,7 @@ fi
 if [ -f "$MM_ROOT/.env" ]; then
   log "re-run: MM_STRIPE_SECRET_KEY, MM_STRIPE_WEBHOOK_SECRET, MM_STRIPE_CONNECT_WEBHOOK_SECRET and MM_DEMO_MODE are rewritten into .env as first-start seeds only; once mm-core has stored them, change them in Operator Console → System → Settings (see deploy/docs/settings.md)"
   for k in MM_STRIPE_SECRET_KEY MM_STRIPE_WEBHOOK_SECRET MM_STRIPE_CONNECT_WEBHOOK_SECRET MM_STRIPE_CONNECT_MODE MM_RETENTION_ENABLED MM_BACKUP_KEEP_DAYS \
+           MM_BACKUP_KEEP_MEDIA MM_BACKUP_COPY_CMD MM_BACKUP_NIGHTLY MM_LIVE_ENGINE_CPUS \
            MM_RETENTION_MIN_LIFETIME MM_RETENTION_MAX_LIFETIME \
            MM_REGISTRY MM_VERSION MM_SWITCH_VERSION MM_FLEET_RUNNER \
            MM_MEDIA_WORKER MM_MEDIA_WORKER_ORPHAN_DELETE MM_SUPPORT_EMAIL; do
@@ -165,10 +178,11 @@ MM_RETENTION_MAX_LIFETIME=${MM_RETENTION_MAX_LIFETIME:-90d}
 EOF
 # Image pins live in versions.env, which compose reads BEFORE .env. Do not restate them
 # here: .env wins, so writing a stale MM_VERSION into it silently overrides the pinned set
-# (which is exactly what happened — .env carried MM_REGISTRY=ghcr.io/matrixmedia, an org
-# that does not exist, and MM_VERSION=0.8.1). Only an operator's EXPLICIT override is
+# (which is exactly what happened — .env carried MM_REGISTRY=ghcr.io/matrixmedia,
+# which is not the project's account, and MM_VERSION=0.8.1). Only an operator's EXPLICIT override is
 # persisted.
 for v in MM_REGISTRY MM_VERSION MM_SWITCH_VERSION MM_FLEET_RUNNER \
+         MM_BACKUP_KEEP_MEDIA MM_BACKUP_COPY_CMD MM_BACKUP_NIGHTLY MM_LIVE_ENGINE_CPUS \
          MM_MEDIA_WORKER MM_MEDIA_WORKER_ORPHAN_DELETE MM_SUPPORT_EMAIL MM_BACKUP_KEEP_DAYS; do
   [ -n "${!v:-}" ] && echo "$v=${!v}" >> "$MM_ROOT/.env"
 done
@@ -218,8 +232,8 @@ render_templates
 compose_env_files
 docker compose "${MM_ENV_FILES[@]}" \
    -f "$MM_ROOT/docker-compose.yml" -p matrixmedia up -d mm-core
-# Traefik routes a container only once it reports healthy, so probing straight after the
-# recreate answered 404 on every mm-core path of a stack that was fine seconds later.
+# Traefik answers 502 for mm-core until it listens again, so probing straight after the
+# recreate failed on every mm-core path of a stack that was fine seconds later.
 wait_healthy matrixmedia 120 || die "mm-core did not become healthy after its restart; run: mmctl logs mm-core"
 # mm-core runs on its own token now: an owner session it replaced can be signed out.
 retire_old_admin_token "$DOMAIN"
@@ -249,6 +263,8 @@ if [ "$PAYMENTS" = false ] && [ -n "${MM_STRIPE_SECRET_KEY:-}" ] && [ -n "${MM_S
   warn "payments stay off: the Stripe keys are set but MM_STRIPE_CONNECT_WEBHOOK_SECRET is not. mm-core will not start with Stripe on and that secret missing. Create the Connect webhook endpoint (/_mm/webhooks/stripe/connect, api_version 2023-10-16), set MM_STRIPE_CONNECT_WEBHOOK_SECRET (at least 32 characters) in the environment and re-run the installer, or enter it in Operator Console → System → Settings → Monetization."
 elif [ "$PAYMENTS" = false ]; then log "payments are off (no Stripe keys given). To take payments: Operator Console → System → Settings → Monetization, enter the Stripe secret key and the two webhook secrets (own account and Connect), turn payments on, then Apply & restart."; fi
 [ "$MM_TEMP_MODE" = "true" ] && warn "TEMP install: expect a browser certificate warning; this server cannot federate and its identity is disposable."
+install_nightly_job
+[ -z "${MM_REPLACED_EDITS:-}" ] || warn "configuration files that were edited, or that mmctl has no record of, were replaced. Copy what you still need out of these, then delete them:$MM_REPLACED_EDITS"
 # The machine-readable summary (lib/common.sh: the progress protocol). No secret in it:
 # where the owner's password is kept, never the password.
 write_install_result "$MM_ROOT/install-result.json" "$DOMAIN" "$ADMIN_USER" "$MM_TEMP_MODE" "$DEMO" "$PAYMENTS"

@@ -16,7 +16,8 @@ interface RecordingListProps {
   collapsed?: boolean;
 }
 
-function formatDuration(ms: number): string {
+function formatDuration(ms: number | null | undefined): string {
+  if (!ms) return '--';
   const total = Math.floor(ms / 1000);
   const h = Math.floor(total / 3600);
   const m = Math.floor((total % 3600) / 60);
@@ -47,15 +48,12 @@ function shortHost(userId: string): string {
 }
 
 function playbackUrl(r: RecordingInfo): string | null {
-  if (r.cdn_url) return r.cdn_url;
-  if (r.mxc_url) {
-    // Translate mxc://server/id into the download endpoint, if possible.
-    const m = /^mxc:\/\/([^/]+)\/(.+)$/.exec(r.mxc_url);
-    if (m) {
-      return `/_matrix/client/v1/media/download/${m[1]}/${m[2]}`;
-    }
-  }
-  return null;
+  const url = r.mp4_url || r.playback_url || r.mxc_url;
+  if (!url) return null;
+  // Links are used exactly as sent: a signature in the query part covers
+  // them. Only mxc://server/id becomes the download endpoint.
+  const m = /^mxc:\/\/([^/]+)\/(.+)$/.exec(url);
+  return m ? `/_matrix/client/v1/media/download/${m[1]}/${m[2]}` : url;
 }
 
 /**
@@ -158,8 +156,8 @@ export function RecordingList(props: RecordingListProps) {
               <RecordingPlayer
                 recordingUrl={playbackUrl(openRecording()!)!}
                 mediaType={openRecording()!.media_type}
-                duration={openRecording()!.duration_ms}
-                title={openRecording()!.title}
+                duration={openRecording()!.duration_ms ?? undefined}
+                title={openRecording()!.title ?? undefined}
                 captionUrls={openRecording()!.caption_urls}
               />
             </Suspense>

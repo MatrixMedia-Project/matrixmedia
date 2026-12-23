@@ -18,7 +18,7 @@ use mm_db::test_support::require_or_try_pool as try_pool;
 use mm_fleet::adapters::{AdapterSource, ImageFor, SealedAdapters, StaticAdapters};
 use mm_fleet::desired::{DESIRED_WRITE_LOCK, DesiredStore, TeardownTarget};
 use mm_fleet::nodes_db;
-use mm_fleet::placement::PriorityOrder;
+use mm_fleet::placement::{BroadcastTranscoding, PriorityOrder};
 use mm_fleet::provider::{
     API_FLEET_TAG, BootProbe, DryRunProvider, InstanceHandle, InstanceSpec, Intent, Provider,
     ProviderError,
@@ -32,6 +32,7 @@ use mm_fleet_runner::fleet_loop::{
     FleetCtx, FleetError, FleetReport, SETTLE_SECS, fleet_tick, settle_window,
 };
 use mm_fleet_runner::leader::{AlwaysLeader, LeaderCheck};
+use mm_fleet_runner::relay_probe::{RelayAnswer, RelayProbe};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
@@ -109,6 +110,7 @@ const REMOVE_BREAKERS: &str = "
     ALTER TABLE IF EXISTS mm_fleet_zone_cooldown_hidden RENAME TO mm_fleet_zone_cooldown;
     DROP TRIGGER IF EXISTS mm_test_no_handles ON mm_fleet_nodes;
     DROP TRIGGER IF EXISTS mm_test_no_token_drops ON mm_fleet_boot_tokens;
+    DROP TRIGGER IF EXISTS mm_test_no_orders ON mm_fleet_desired;
     ALTER TABLE mm_fleet_ops_audit DROP CONSTRAINT IF EXISTS mm_test_no_runner_audit;
     DROP FUNCTION IF EXISTS mm_test_boom();";
 
@@ -256,9 +258,14 @@ fn ctx_with(
         store: DesiredStore::new(pool.clone()),
         adapters: Arc::new(src),
         strategy: Arc::new(PriorityOrder),
+        // The rental path of a transcoder is tested as it will work once there is one.
+        broadcast_transcoding: BroadcastTranscoding::Built,
         leader,
+        relays: Arc::new(FakeRelays::default()),
+        silent: Default::default(),
         tfvars: None,
         backoff: vec![StdDuration::ZERO; 3],
+        rent_window: mm_fleet_runner::fleet_loop::RENT_WINDOW,
     }
 }
 
@@ -4487,4 +4494,724 @@ async fn a_lead_lost_after_a_failed_read_stops_the_backstops_too() {
         }
     }
     restore_grants(&pool, runner).await;
+}
+
+/// The product as it is: a rented transcoder would do no work, so none is rented, whatever the
+/// provider and the desired row say. An operator's test boot still runs.
+#[tokio::test]
+async fn no_transcoder_is_rented_for_a_broadcast_while_there_is_no_work_for_it() {
+    let Some((pool, _g)) = setup().await else {
+        return;
+    };
+    let p = verified_provider(&pool, Some("transcoder:1")).await;
+    setting(&pool, "fleet.mode", "\"on\"").await;
+    broadcast_row(&pool, "bc-b1-transcode-0", "transcode").await;
+    let dry = Arc::new(DryRunProvider::new());
+    let mut ctx = ctx_with(&pool, one_zone(&p, dry.clone()), Arc::new(AlwaysLeader));
+    ctx.broadcast_transcoding = Default::default();
+    let t = tick(&ctx, db_now(&pool).await).await;
+    assert!(t.created.is_empty(), "{t:?}");
+    assert!(
+        t.skipped[0].1.contains("no_transcode_software"),
+        "and it is said why: {t:?}"
+    );
+    assert!(dry.live().is_empty());
+
+    let (rid, _) = queue_test_boot(&pool, &p).await;
+    tick(&ctx, db_now(&pool).await).await;
+    assert_eq!(request(&pool, &rid).await.state, "running");
+    assert_eq!(dry.live().len(), 1, "the test boot has its machine");
+}
+
+/// An ordered relay that nothing will ever make is reported, not passed over in silence.
+#[tokio::test]
+async fn an_ordered_relay_is_reported_while_the_runner_may_not_rent_it() {
+    let Some((pool, _g)) = setup().await else {
+        return;
+    };
+    let p = relay_provider(&pool, "relays").await;
+    setting(&pool, "fleet.create_backend_fanout", "\"terraform\"").await;
+    broadcast_row(&pool, "r-1", "fanout").await;
+    let dry = Arc::new(DryRunProvider::new());
+    let ctx = ctx_with(&pool, one_zone(&p, dry), Arc::new(AlwaysLeader));
+    let t = tick(&ctx, db_now(&pool).await).await;
+    assert!(t.created.is_empty());
+    assert_eq!(t.skipped.len(), 1, "{t:?}");
+    assert!(t.skipped[0].1.contains("fleet.create_backend_fanout"));
+
+    setting(&pool, "fleet.create_backend_fanout", "\"api\"").await;
+    let t = tick(&ctx, db_now(&pool).await).await;
+    assert_eq!(t.created, ["r-1"], "{t:?}");
+}
+
+// ---- relays that never answer ------------------------------------------------------------
+
+/// Relays by address. One that has no answer set is silent.
+#[derive(Default)]
+struct FakeRelays {
+    answers: StdMutex<HashMap<String, RelayAnswer>>,
+}
+
+impl FakeRelays {
+    fn set(&self, ip: &str, answer: RelayAnswer) {
+        self.answers.lock().unwrap().insert(ip.into(), answer);
+    }
+}
+
+#[async_trait]
+impl RelayProbe for FakeRelays {
+    fn can_ask(&self) -> bool {
+        true
+    }
+    async fn ask(&self, public_ip: &str) -> RelayAnswer {
+        self.answers
+            .lock()
+            .unwrap()
+            .get(public_ip)
+            .cloned()
+            .unwrap_or_else(|| RelayAnswer::Silent("connection refused".into()))
+    }
+}
+
+/// A verified relay provider with one zone `z-a`, and a fleet that rents relays through the API.
+async fn relay_provider(pool: &PgPool, label: &str) -> String {
+    static SECRET: OnceLock<()> = OnceLock::new();
+    SECRET.get_or_init(|| {
+        // SAFETY: set once, before any tick of this file that reads it; nothing here unsets it
+        // or depends on it being absent.
+        unsafe { std::env::set_var("MM_SWITCH_AUTH_SECRET", "test-switch-secret") }
+    });
+    setting(pool, "fleet.mode", "\"on\"").await;
+    setting(pool, "fleet.create_backend_fanout", "\"api\"").await;
+    setting(pool, "fleet.fanout_image", "\"registry.example/mm-switch:1\"").await;
+    setting(pool, "fleet.fanout_ssh_key", "\"mm-key\"").await;
+    let id = pdb::insert(
+        pool,
+        &ProviderInput {
+            label: label.into(),
+            kind: "hetzner".into(),
+            purpose: "relay".into(),
+            enabled: true,
+            endpoint_display: "https://api.hetzner.cloud/v1".into(),
+            account_display: None,
+            image: "i".into(),
+            gpu_image: String::new(),
+            transcode_image: None,
+            max_gpu_nodes: 0,
+            zones: vec![NewZone {
+                zone: "z-a".into(),
+                region: "eu".into(),
+                sizes: BTreeMap::from([("fanout".to_string(), "cx23".to_string())]),
+            }],
+        },
+    )
+    .await
+    .unwrap();
+    let blob = CredentialBlob {
+        key_id: "k".into(),
+        enc: vec![1; 32],
+        ciphertext: vec![2; 40],
+        aad_version: 1,
+    };
+    assert!(pdb::put_credential(pool, &id, &blob, "@argi:example").await.unwrap());
+    let verdict = StatusRow {
+        provider_id: id.clone(),
+        checked_at: db_now(pool).await + Duration::seconds(1),
+        state: "ok".into(),
+        key_scope: None,
+        quota: json!({}),
+        stock: json!({}),
+        prices: json!({}),
+        balance_minor: None,
+        last_error: None,
+        last_error_kind: None,
+        last_error_at: None,
+    };
+    assert!(pdb::upsert_status(pool, &verdict).await.unwrap());
+    id
+}
+
+/// Moves a machine's start into the past, so its wait has run out while every clock the
+/// placement rules read stays where it is.
+async fn waited(pool: &PgPool, node: &str, minutes: i32) {
+    sqlx::query(
+        "UPDATE mm_fleet_nodes SET billing_started_at = now() - make_interval(mins => $2)
+          WHERE mm_node_id = $1",
+    )
+    .bind(node)
+    .bind(minutes)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Moves every recorded failed start into the past.
+async fn failures_age(pool: &PgPool, minutes: i32) {
+    sqlx::query(
+        "UPDATE mm_fleet_ops_audit SET at = at - make_interval(mins => $1)
+          WHERE action = 'relay_start_failed'",
+    )
+    .bind(minutes)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn failures_recorded(pool: &PgPool, provider: &str) -> i64 {
+    count(
+        pool,
+        "SELECT count(*) FROM mm_fleet_ops_audit WHERE target = $1 AND action = 'relay_start_failed'",
+        provider,
+    )
+    .await
+}
+
+/// Orders relay `node`, lets it be rented, and lets its wait run out.
+async fn a_start_fails(pool: &PgPool, ctx: &FleetCtx, node: &str) -> FleetReport {
+    broadcast_row(pool, node, "fanout").await;
+    let t = tick(ctx, db_now(pool).await).await;
+    assert_eq!(t.created, [node], "{t:?}");
+    waited(pool, node, 21).await;
+    tick(ctx, db_now(pool).await).await
+}
+
+#[tokio::test]
+async fn after_two_failed_starts_no_third_relay_is_rented_until_the_pause_ends() {
+    let Some((pool, _g)) = setup().await else {
+        return;
+    };
+    let p = relay_provider(&pool, "relays").await;
+    let dry = Arc::new(DryRunProvider::new());
+    let ctx = ctx_with(&pool, one_zone(&p, dry.clone()), Arc::new(AlwaysLeader));
+
+    // One failure is not a pattern: the next relay is rented at once.
+    a_start_fails(&pool, &ctx, "r-1").await;
+    assert_eq!(failures_recorded(&pool, &p).await, 1);
+    let t = a_start_fails(&pool, &ctx, "r-2").await;
+    assert_eq!(failures_recorded(&pool, &p).await, 2);
+    assert!(t.created.is_empty());
+
+    broadcast_row(&pool, "r-3", "fanout").await;
+    let t = tick(&ctx, db_now(&pool).await).await;
+    assert!(t.created.is_empty(), "{t:?}");
+    assert!(
+        t.skipped
+            .iter()
+            .any(|(id, why)| id == "r-3" && why.contains("cooling_down")),
+        "{t:?}"
+    );
+    assert!(dry.live().is_empty(), "nothing bills during the pause");
+
+    // A restarted runner starts from the database, so it holds the same pause.
+    let restarted = ctx_with(&pool, one_zone(&p, dry.clone()), Arc::new(AlwaysLeader));
+    failures_age(&pool, 29).await;
+    let t = tick(&restarted, db_now(&pool).await).await;
+    assert!(t.created.is_empty(), "29 of 30 minutes: {t:?}");
+
+    failures_age(&pool, 2).await;
+    let t = tick(&restarted, db_now(&pool).await).await;
+    assert_eq!(t.created, ["r-3"], "the pause is over");
+
+    // It fails as well: the next pause is an hour.
+    waited(&pool, "r-3", 21).await;
+    tick(&restarted, db_now(&pool).await).await;
+    let holds = mm_fleet::placement_db::cooldowns(&pool).await.unwrap();
+    let left = holds[0].until - db_now(&pool).await;
+    assert_eq!(holds[0].reason, "failed_starts");
+    assert!(
+        left > Duration::minutes(59) && left <= Duration::minutes(60),
+        "{left}"
+    );
+}
+
+#[tokio::test]
+async fn a_relay_that_answers_sets_the_failed_starts_back_to_zero() {
+    let Some((pool, _g)) = setup().await else {
+        return;
+    };
+    let p = relay_provider(&pool, "relays").await;
+    let dry = Arc::new(DryRunProvider::new());
+    let relays = Arc::new(FakeRelays::default());
+    let mut ctx = ctx_with(&pool, one_zone(&p, dry.clone()), Arc::new(AlwaysLeader));
+    ctx.relays = relays.clone();
+
+    a_start_fails(&pool, &ctx, "r-1").await;
+    broadcast_row(&pool, "r-2", "fanout").await;
+    tick(&ctx, db_now(&pool).await).await;
+    sqlx::query("UPDATE mm_fleet_nodes SET public_ip = '203.0.113.2' WHERE mm_node_id = 'r-2'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    waited(&pool, "r-2", 5).await;
+    // A switch with another secret is not ours: it ends nothing.
+    relays.set("203.0.113.2", RelayAnswer::Refused(401));
+    tick(&ctx, db_now(&pool).await).await;
+    assert_eq!(mm_fleet::relay_starts::failed_starts(&pool).await.unwrap().len(), 1);
+
+    relays.set("203.0.113.2", RelayAnswer::Ready);
+    tick(&ctx, db_now(&pool).await).await;
+    assert_eq!(
+        nodes_db::api_node(&pool, "r-2").await.unwrap().unwrap().state,
+        "healthy"
+    );
+    assert!(mm_fleet::relay_starts::failed_starts(&pool).await.unwrap().is_empty());
+
+    // So one more failure is again the first in a row.
+    a_start_fails(&pool, &ctx, "r-3").await;
+    broadcast_row(&pool, "r-4", "fanout").await;
+    let t = tick(&ctx, db_now(&pool).await).await;
+    assert_eq!(t.created, ["r-4"], "{t:?}");
+}
+
+#[tokio::test]
+async fn a_pause_holds_one_provider_and_the_other_still_rents() {
+    let Some((pool, _g)) = setup().await else {
+        return;
+    };
+    let a = relay_provider(&pool, "first").await;
+    let (dry_a, dry_b) = (Arc::new(DryRunProvider::new()), Arc::new(DryRunProvider::new()));
+    let ctx = ctx_with(&pool, one_zone(&a, dry_a.clone()), Arc::new(AlwaysLeader));
+    a_start_fails(&pool, &ctx, "r-1").await;
+    a_start_fails(&pool, &ctx, "r-2").await;
+
+    let b = relay_provider(&pool, "second").await;
+    let ctx = ctx_with(
+        &pool,
+        two_zones(&a, dry_a.clone(), &b, dry_b.clone()),
+        Arc::new(AlwaysLeader),
+    );
+    broadcast_row(&pool, "r-3", "fanout").await;
+    let t = tick(&ctx, db_now(&pool).await).await;
+    assert_eq!(t.created, ["r-3"], "{t:?}");
+    assert_eq!((dry_a.live().len(), dry_b.live().len()), (0, 1));
+}
+
+#[tokio::test]
+async fn a_failed_start_is_counted_once_however_often_its_teardown_is_tried() {
+    let Some((pool, _g)) = setup().await else {
+        return;
+    };
+    let p = relay_provider(&pool, "relays").await;
+    let dry = Arc::new(DryRunProvider::new());
+    let ctx = ctx_with(&pool, one_zone(&p, dry.clone()), Arc::new(AlwaysLeader));
+    broadcast_row(&pool, "r-1", "fanout").await;
+    tick(&ctx, db_now(&pool).await).await;
+    waited(&pool, "r-1", 21).await;
+
+    // The teardown cannot be ordered.
+    sqlx::raw_sql(
+        "CREATE OR REPLACE FUNCTION mm_test_boom() RETURNS trigger AS $$
+           BEGIN RAISE EXCEPTION 'mm_test_boom'; END $$ LANGUAGE plpgsql;
+         CREATE TRIGGER mm_test_no_orders BEFORE DELETE ON mm_fleet_desired
+           FOR EACH ROW EXECUTE FUNCTION mm_test_boom();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let first = tick(&ctx, db_now(&pool).await).await;
+    tick(&ctx, db_now(&pool).await).await;
+    repair_writes(&pool).await;
+    assert!(
+        first.skipped.iter().any(|(id, why)| id == "r-1" && why.contains("ordering its teardown")),
+        "{first:?}"
+    );
+    assert_eq!(failures_recorded(&pool, &p).await, 1);
+    assert_eq!(dry.live().len(), 1, "nothing was destroyed without an order");
+
+    tick(&ctx, db_now(&pool).await).await;
+    assert!(dry.live().is_empty());
+    assert_eq!(failures_recorded(&pool, &p).await, 1);
+}
+
+/// A machine without an address cannot be asked, but it bills like any other: its wait must
+/// run out as well.
+#[tokio::test]
+async fn a_relay_that_never_got_an_address_is_given_up_like_one_that_never_answered() {
+    let Some((pool, _g)) = setup().await else {
+        return;
+    };
+    let p = relay_provider(&pool, "relays").await;
+    let dry = Arc::new(DryRunProvider::new());
+    let ctx = ctx_with(&pool, one_zone(&p, dry.clone()), Arc::new(AlwaysLeader));
+    broadcast_row(&pool, "r-1", "fanout").await;
+    tick(&ctx, db_now(&pool).await).await;
+    sqlx::query("UPDATE mm_fleet_nodes SET public_ip = NULL WHERE mm_node_id = 'r-1'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    waited(&pool, "r-1", 19).await;
+    tick(&ctx, db_now(&pool).await).await;
+    assert_eq!(dry.live().len(), 1, "still within its wait");
+    waited(&pool, "r-1", 21).await;
+    tick(&ctx, db_now(&pool).await).await;
+    assert!(dry.live().is_empty());
+    assert_eq!(failures_recorded(&pool, &p).await, 1);
+}
+
+/// The pause must be seen where an operator looks: the provider's status line, and the holds
+/// the runner reports.
+#[tokio::test]
+async fn a_pause_is_written_into_the_providers_status_line_and_leaves_its_verdict() {
+    let Some((pool, _g)) = setup().await else {
+        return;
+    };
+    let p = relay_provider(&pool, "relays").await;
+    let dry = Arc::new(DryRunProvider::new());
+    let ctx = ctx_with(&pool, one_zone(&p, dry), Arc::new(AlwaysLeader));
+    a_start_fails(&pool, &ctx, "r-1").await;
+    let status = pdb::get(&pool, &p).await.unwrap().unwrap().status.unwrap();
+    assert_eq!(status.last_error, None, "one failure pauses nothing");
+
+    let before = mm_fleet::metrics::RELAY_START_FAILURES
+        .with_label_values(&[&p])
+        .get();
+    a_start_fails(&pool, &ctx, "r-2").await;
+    let status = pdb::get(&pool, &p).await.unwrap().unwrap().status.unwrap();
+    assert_eq!(status.state, "ok", "the account itself is fine");
+    let line = status.last_error.expect("the pause is shown");
+    assert!(
+        line.contains("paused until") && line.contains("last 2 relays"),
+        "{line}"
+    );
+    assert_eq!(
+        mm_fleet::metrics::RELAY_START_FAILURES
+            .with_label_values(&[&p])
+            .get(),
+        before + 1
+    );
+}
+
+// ---- relays that stop answering ------------------------------------------------------------
+
+const RELAY_IP: &str = "203.0.113.1";
+
+/// A pool that wants one relay and may hold one.
+fn one_relay_wanted() -> mm_fleet::pool_autoscale::PoolInputs {
+    mm_fleet::pool_autoscale::PoolInputs {
+        mode: mm_core::config::FleetMode::On,
+        threshold: 50,
+        ceiling: 1,
+        capacity_per_node: Some(250),
+        region: "eu".into(),
+        stream_viewers: vec![100],
+    }
+}
+
+async fn node_state(pool: &PgPool, id: &str) -> String {
+    sqlx::query_scalar("SELECT state FROM mm_fleet_nodes WHERE mm_node_id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+struct Pooled {
+    relays: Arc<FakeRelays>,
+    dry: Arc<DryRunProvider>,
+    ctx: FleetCtx,
+    provider: String,
+    node: String,
+}
+
+/// The pool ordered one relay, it was rented, and it answers.
+async fn one_healthy_relay(pool: &PgPool) -> Pooled {
+    let provider = relay_provider(pool, "relays").await;
+    let relays = Arc::new(FakeRelays::default());
+    relays.set(RELAY_IP, RelayAnswer::Ready);
+    let dry = Arc::new(DryRunProvider::new());
+    let mut ctx = ctx_with(pool, one_zone(&provider, dry.clone()), Arc::new(AlwaysLeader));
+    ctx.relays = relays.clone();
+    let now = db_now(pool).await;
+    let ordered = mm_fleet::pool_autoscale::tick(pool, &one_relay_wanted(), now)
+        .await
+        .unwrap()
+        .created;
+    let node = ordered[0].as_str().to_string();
+    let t = tick(&ctx, now).await;
+    assert_eq!(t.created, [node.clone()], "{t:?}");
+    sqlx::query("UPDATE mm_fleet_nodes SET public_ip = $2::inet WHERE mm_node_id = $1")
+        .bind(&node)
+        .bind(RELAY_IP)
+        .execute(pool)
+        .await
+        .unwrap();
+    waited(pool, &node, 5).await;
+    tick(&ctx, now).await;
+    assert_eq!(node_state(pool, &node).await, "healthy");
+    Pooled {
+        relays,
+        dry,
+        ctx,
+        provider,
+        node,
+    }
+}
+
+/// Ticks every 20 seconds over `minutes`, from `from`; the relays given up, and the next time.
+async fn ticks_over(
+    ctx: &FleetCtx,
+    from: DateTime<Utc>,
+    minutes: i64,
+) -> (Vec<String>, DateTime<Utc>) {
+    let (mut lost, mut now) = (Vec::new(), from);
+    while now < from + Duration::minutes(minutes) {
+        lost.extend(tick(ctx, now).await.lost);
+        now += Duration::seconds(20);
+    }
+    (lost, now)
+}
+
+#[tokio::test]
+async fn a_relay_that_stops_answering_is_destroyed_and_replaced_once() {
+    let Some((pool, _g)) = setup().await else {
+        return;
+    };
+    let p = one_healthy_relay(&pool).await;
+    // People were watching through it: the count is from before it died and protects nothing.
+    sqlx::query("UPDATE mm_fleet_nodes SET viewers_current = 40")
+        .execute(&pool)
+        .await
+        .unwrap();
+    p.relays.set(RELAY_IP, RelayAnswer::Silent("timed out".into()));
+    let t0 = db_now(&pool).await;
+    let (lost, now) = ticks_over(&p.ctx, t0, 5).await;
+    assert!(lost.is_empty(), "not yet: {lost:?}");
+    assert_eq!(p.dry.live().len(), 1);
+
+    // The provider refuses the destroy: it is still owed, and still holds the only place.
+    p.dry
+        .fail_next_destroy(ProviderError::Transient("503".into()));
+    let t = tick(&p.ctx, now).await;
+    assert_eq!(t.lost, [p.node.clone()], "{t:?}");
+    assert_eq!(node_state(&pool, &p.node).await, "destroying");
+    let pooled = mm_fleet::pool_autoscale::tick(&pool, &one_relay_wanted(), now)
+        .await
+        .unwrap();
+    assert!(pooled.created.is_empty(), "never two machines: {pooled:?}");
+
+    let t = tick(&p.ctx, now + Duration::seconds(20)).await;
+    assert_eq!(t.destroyed, [p.node.clone()], "{t:?}");
+    assert!(p.dry.live().is_empty(), "it stopped costing money");
+    assert_eq!(node_state(&pool, &p.node).await, "gone");
+    let pooled = mm_fleet::pool_autoscale::tick(&pool, &one_relay_wanted(), now)
+        .await
+        .unwrap();
+    assert_eq!(pooled.created.len(), 1);
+    assert_ne!(pooled.created[0].as_str(), p.node);
+    let t = tick(&p.ctx, db_now(&pool).await).await;
+    assert_eq!(t.created, [pooled.created[0].as_str()], "{t:?}");
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM mm_fleet_ops_audit WHERE target = $1 AND action = 'relay_lost'",
+            &p.provider
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_short_silence_or_an_unfriendly_answer_replaces_nothing() {
+    let Some((pool, _g)) = setup().await else {
+        return;
+    };
+    let p = one_healthy_relay(&pool).await;
+    let mut now = db_now(&pool).await;
+    // Silent for nearly five minutes, then back, twice.
+    for _ in 0..2 {
+        p.relays.set(RELAY_IP, RelayAnswer::Silent("timed out".into()));
+        let (lost, next) = ticks_over(&p.ctx, now, 4).await;
+        assert!(lost.is_empty(), "{lost:?}");
+        p.relays.set(RELAY_IP, RelayAnswer::Ready);
+        tick(&p.ctx, next).await;
+        now = next + Duration::seconds(20);
+    }
+    // A changed secret, or a switch with a fault: the machine is there.
+    for status in [401, 500] {
+        p.relays.set(RELAY_IP, RelayAnswer::Refused(status));
+        let (lost, next) = ticks_over(&p.ctx, now, 8).await;
+        assert!(lost.is_empty(), "{status}: {lost:?}");
+        now = next;
+    }
+    assert_eq!(node_state(&pool, &p.node).await, "healthy");
+    assert_eq!(p.dry.live().len(), 1);
+}
+
+/// A provider whose lookups fail for as long as the test says: our own network is down.
+struct Unreachable {
+    inner: Arc<DryRunProvider>,
+    down: AtomicBool,
+}
+
+#[async_trait]
+impl Provider for Unreachable {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+    async fn create(&self, spec: &InstanceSpec) -> Result<InstanceHandle, ProviderError> {
+        self.inner.create(spec).await
+    }
+    async fn destroy(&self, provider_id: &str) -> Result<(), ProviderError> {
+        self.inner.destroy(provider_id).await
+    }
+    async fn list(&self) -> Result<Vec<InstanceHandle>, ProviderError> {
+        self.inner.list().await
+    }
+    async fn find(&self, id: &NodeId) -> Result<Option<InstanceHandle>, ProviderError> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(ProviderError::Transient("connect timeout".into()));
+        }
+        self.inner.find(id).await
+    }
+}
+
+#[tokio::test]
+async fn while_our_own_network_is_down_no_relay_is_judged() {
+    let Some((pool, _g)) = setup().await else {
+        return;
+    };
+    let mut p = one_healthy_relay(&pool).await;
+    let provider = Arc::new(Unreachable {
+        inner: p.dry.clone(),
+        down: AtomicBool::new(true),
+    });
+    p.ctx.adapters = Arc::new(one_zone(&p.provider, provider.clone()));
+    p.relays.set(RELAY_IP, RelayAnswer::Silent("no route".into()));
+    let (lost, now) = ticks_over(&p.ctx, db_now(&pool).await, 20).await;
+    assert!(lost.is_empty(), "{lost:?}");
+
+    // The provider can be reached again a moment before the relay: twenty minutes of an outage
+    // on this side are not held against it.
+    provider.down.store(false, Ordering::SeqCst);
+    let (lost, now) = ticks_over(&p.ctx, now, 1).await;
+    assert!(lost.is_empty(), "{lost:?}");
+    p.relays.set(RELAY_IP, RelayAnswer::Ready);
+    let (lost, _) = ticks_over(&p.ctx, now, 8).await;
+    assert!(lost.is_empty(), "{lost:?}");
+    assert_eq!(node_state(&pool, &p.node).await, "healthy");
+}
+
+#[tokio::test]
+async fn a_restarted_runner_waits_the_whole_time_again() {
+    let Some((pool, _g)) = setup().await else {
+        return;
+    };
+    let mut p = one_healthy_relay(&pool).await;
+    p.relays.set(RELAY_IP, RelayAnswer::Silent("timed out".into()));
+    let (_, now) = ticks_over(&p.ctx, db_now(&pool).await, 4).await;
+    p.ctx.silent = Default::default();
+    let (lost, now) = ticks_over(&p.ctx, now, 4).await;
+    assert!(lost.is_empty(), "{lost:?}");
+    let (lost, _) = ticks_over(&p.ctx, now, 2).await;
+    assert_eq!(lost, [p.node]);
+}
+
+// ---- one slow machine does not hold up the others -------------------------------------------
+
+/// A provider whose destroys only answer once `needed` of them are waiting at the same time.
+struct DestroysTogether {
+    inner: Arc<DryRunProvider>,
+    all_here: tokio::sync::Barrier,
+}
+
+#[async_trait]
+impl Provider for DestroysTogether {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+    async fn create(&self, spec: &InstanceSpec) -> Result<InstanceHandle, ProviderError> {
+        self.inner.create(spec).await
+    }
+    async fn destroy(&self, provider_id: &str) -> Result<(), ProviderError> {
+        tokio::time::timeout(StdDuration::from_secs(5), self.all_here.wait())
+            .await
+            .map_err(|_| ProviderError::Transient("the others never came".into()))?;
+        self.inner.destroy(provider_id).await
+    }
+    async fn list(&self) -> Result<Vec<InstanceHandle>, ProviderError> {
+        self.inner.list().await
+    }
+    async fn find(&self, id: &NodeId) -> Result<Option<InstanceHandle>, ProviderError> {
+        self.inner.find(id).await
+    }
+}
+
+/// Rents relays with these ids, then orders their teardown.
+async fn relays_owed(pool: &PgPool, ctx: &FleetCtx, ids: &[&str]) {
+    for id in ids {
+        broadcast_row(pool, id, "fanout").await;
+    }
+    let t = tick(ctx, db_now(pool).await).await;
+    assert_eq!(t.created.len(), ids.len(), "{t:?}");
+    for id in ids {
+        ctx.store
+            .order_teardown(&TeardownTarget {
+                mm_node_id: NodeId::new(*id),
+                ownership: mm_core::fleet::Ownership::Rented,
+                flavor: mm_core::fleet::NodeFlavor::Fanout,
+                provider_id: None,
+            })
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn owed_teardowns_run_at_the_same_time() {
+    let Some((pool, _g)) = setup().await else {
+        return;
+    };
+    let p = relay_provider(&pool, "relays").await;
+    let dry = Arc::new(DryRunProvider::new());
+    let together = Arc::new(DestroysTogether {
+        inner: dry.clone(),
+        all_here: tokio::sync::Barrier::new(3),
+    });
+    let ctx = ctx_with(&pool, one_zone(&p, together), Arc::new(AlwaysLeader));
+    relays_owed(&pool, &ctx, &["r-1", "r-2", "r-3"]).await;
+    let t = tick(&ctx, db_now(&pool).await).await;
+    assert_eq!(t.destroyed, ["r-1", "r-2", "r-3"], "{t:?}");
+    assert!(dry.live().is_empty());
+}
+
+#[tokio::test]
+async fn a_machine_that_is_still_being_deleted_is_neither_gone_nor_a_failure() {
+    let Some((pool, _g)) = setup().await else {
+        return;
+    };
+    let p = relay_provider(&pool, "relays").await;
+    let dry = Arc::new(DryRunProvider::new());
+    let ctx = ctx_with(&pool, one_zone(&p, dry.clone()), Arc::new(AlwaysLeader));
+    relays_owed(&pool, &ctx, &["r-1", "r-2"]).await;
+    dry.fail_next_destroy(ProviderError::Deleting("server 1".into()));
+    let t = tick(&ctx, db_now(&pool).await).await;
+    assert_eq!((t.deleting.len(), t.destroyed.len()), (1, 1), "{t:?}");
+    assert!(t.destroy_failed.is_empty(), "{t:?}");
+    assert_eq!(node_state(&pool, &t.deleting[0]).await, "destroying");
+
+    let next = tick(&ctx, db_now(&pool).await).await;
+    assert_eq!(next.destroyed, t.deleting, "{next:?}");
+    assert!(dry.live().is_empty());
+}
+
+#[tokio::test]
+async fn a_tick_that_ran_too_long_ends_bills_but_starts_none() {
+    let Some((pool, _g)) = setup().await else {
+        return;
+    };
+    let p = relay_provider(&pool, "relays").await;
+    let dry = Arc::new(DryRunProvider::new());
+    let mut ctx = ctx_with(&pool, one_zone(&p, dry.clone()), Arc::new(AlwaysLeader));
+    relays_owed(&pool, &ctx, &["r-1"]).await;
+    broadcast_row(&pool, "r-2", "fanout").await;
+    ctx.rent_window = StdDuration::ZERO;
+    let t = tick(&ctx, db_now(&pool).await).await;
+    assert_eq!(t.destroyed, ["r-1"], "{t:?}");
+    assert!(t.created.is_empty(), "{t:?}");
+    assert!(t.skipped.iter().any(|(id, why)| id == "r-2" && why.contains("too long")));
+
+    ctx.rent_window = mm_fleet_runner::fleet_loop::RENT_WINDOW;
+    let t = tick(&ctx, db_now(&pool).await).await;
+    assert_eq!(t.created, ["r-2"], "{t:?}");
 }

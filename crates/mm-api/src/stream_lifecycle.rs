@@ -48,7 +48,9 @@ use mm_matrix::client::HomeserverClient;
 use mm_matrix::events;
 use mm_sfu::SfuAdapter;
 
+use crate::recording_restart::Restarts;
 use crate::state::SharedState;
+use crate::stream_pause::SourceState;
 
 /// The slice of application state the marker lifecycle actually needs.
 #[derive(Clone, Copy)]
@@ -72,17 +74,17 @@ impl<'a> MarkerContext<'a> {
 }
 
 /// What the shared end path needs beyond the marker context: the media plane (SFU and
-/// mm-switch) and the Postgres pool the recording rows live in.
+/// mm-switch) and the Postgres pool.
 pub struct EndContext<'a> {
     pub marker: MarkerContext<'a>,
     pub sfu: &'a dyn SfuAdapter,
     /// `None` when no mm-switch is configured.
     pub switch: Option<&'a Arc<SwitchClient>>,
-    /// `None` when mm-core runs without the raw pool (monetization off): no recording rows.
-    pub pg_pool: Option<&'a sqlx::PgPool>,
-    /// The public catalogue's pool (`signup_pool`): present with payments off too.
+    /// For the recordings and the public catalogue.
     /// `None` only where a test builds the context by hand.
-    pub catalogue_pool: Option<&'a sqlx::PgPool>,
+    pub db_pool: Option<&'a sqlx::PgPool>,
+    /// `None` with payments off: the stream's TURN rows then stay until they expire.
+    pub payments_pool: Option<&'a sqlx::PgPool>,
     /// Trending's engine, whose cache the end drops with the live row. `None` with
     /// payments off (no engine) and where a test builds the context by hand.
     pub trending: Option<&'a mm_recommendations::trending::TrendingEngine>,
@@ -90,6 +92,9 @@ pub struct EndContext<'a> {
     pub public_url: &'a str,
     /// Time limit of each mm-switch call in the end path ([`END_SWITCH_CALL_TIMEOUT`]).
     pub switch_call_timeout: Duration,
+    /// For what goes on after the end: telling the followers about the recordings.
+    /// `None` only where a test builds the context by hand.
+    pub state: Option<&'a SharedState>,
 }
 
 /// Time limit of each mm-switch call in the end path. mm-switch bounds its own recorder
@@ -107,11 +112,12 @@ impl<'a> EndContext<'a> {
             // The end path finalises recordings and removes the source: both on the
             // origin, where the publisher publishes.
             switch: state.origin_switch_ref(),
-            pg_pool: state.pg_pool.as_ref(),
-            catalogue_pool: Some(crate::guards::catalogue_pool(state)),
+            db_pool: Some(&state.db_pool),
+            payments_pool: state.payments_pool(),
             trending: state.trending_engine.as_deref(),
             public_url: cfg.server.public_url.as_deref().unwrap_or(""),
             switch_call_timeout: END_SWITCH_CALL_TIMEOUT,
+            state: Some(state),
         }
     }
 }
@@ -126,8 +132,9 @@ pub enum RecordingRelease {
     Publish,
     /// Admin and moderation force-stop: the recordings are finalised but hidden
     /// (`mm_recordings.hidden`) and nothing is announced. Publishing a force-stopped
-    /// broadcast is an operator's call — the moderation `unhide_recording` action. Rows that
-    /// were already `ready` (public or not) are left as they are.
+    /// broadcast is an operator's call — the moderation `unhide_recording` action. That goes
+    /// for every part mm-switch made of the broadcast, also those closed while it was live.
+    /// Other rows that were already `ready` (public or not) are left as they are.
     Withhold,
 }
 
@@ -139,8 +146,8 @@ pub struct EndOutcome {
     pub ended_now: bool,
     /// The terminal `com.matrixmedia.stream` marker was written by this call.
     pub marker_written: bool,
-    /// With [`RecordingRelease::Withhold`]: the recordings this end finalised and hid
-    /// (for the moderation audit log and the admin response). Empty otherwise.
+    /// With [`RecordingRelease::Withhold`]: the recordings this end hid (for the moderation
+    /// audit log and the admin response). Empty otherwise.
     pub withheld_recordings: Vec<String>,
 }
 
@@ -155,9 +162,8 @@ pub struct EndOutcome {
 /// 1. LiveKit egress cleanup — only when an open recording row names a LiveKit egress
 ///    (`crate::client::cleanup_livekit_egresses`);
 /// 2. mm-switch `record/finalise` for `stream-{id}` — writes the WebM trailer and closes the
-///    file. Called whenever a switch is configured, row or not: with monetization off
-///    mm-core has no pool and keeps no recording row, but the switch still records. The
-///    call is idempotent (404 when nothing records);
+///    file. Called whenever a switch is configured, row or not: it may record something that
+///    mm-core has no row of. The call is idempotent (404 when nothing records);
 /// 3. open recording rows flip to `ready`;
 /// 4. MP4 rendition tracking for the mm-switch rows just finalised, plus
 ///    caption-job enqueue for every just-finalised local recording
@@ -177,7 +183,8 @@ pub struct EndOutcome {
 /// the sweep retries next tick — the row is still active — and every media step is
 /// idempotent), and it is returned only after steps 5-6, so the media is cut regardless.
 /// Only the call that actually ends the stream goes on to the metrics, the terminal
-/// marker, `feed.broadcast.ended`, and `feed.recording.available` per ready recording: a
+/// marker, `feed.broadcast.ended`, and `feed.recording.available` per ready recording (in the
+/// channel; the followers' rooms get theirs in the background, after everything else): a
 /// second end (the host tapping Stop after the sweep ended the broadcast, or the sweep
 /// acting on a row the host ended meanwhile) repeats the media cleanup only, steps 5-6
 /// included.
@@ -225,56 +232,9 @@ pub async fn end_and_finalise_stream_with_reason(
         }
     }
 
-    // 2. Close the switch recorder before the row says `ready`. A live
-    // captions VTT rendered from tap finals rides back here (None when the
-    // stream never opted in or stayed silent).
-    let mut live_vtt: Option<mm_core::switch_client::LiveVtt> = None;
-    if let Some(switch) = ctx.switch {
-        match switch_call_value(ctx.switch_call_timeout, switch.record_finalise(&source_id)).await {
-            Ok(v) => live_vtt = v,
-            Err(e) => tracing::warn!(stream_id = %stream.id, source = %source_id, error = %e,
-                "end: mm-switch record finalise failed"),
-        }
-    }
-
-    // 3-4. Recording rows.
-    let mut withheld_recordings = Vec::new();
-    if let Some(pool) = ctx.pg_pool {
-        let finalised = mark_recordings_ready(pool, &stream.id, release).await;
-        if release == RecordingRelease::Withhold {
-            withheld_recordings = finalised;
-        }
-        if let Some(switch) = ctx.switch {
-            track_switch_mp4s(pool, switch, &stream.id).await;
-        }
-        // Live captions VTT (P2): the switch rendered it from tap finals,
-        // so mark the row ready directly — the worker only polls `pending`
-        // and the enqueue below no-ops on the existing row. Must precede
-        // the enqueue: a pending row first would invite a redundant worker
-        // transcription over the same storage key.
-        if let Some(vtt) = live_vtt {
-            crate::caption_tracker::mark_live_vtt_ready(
-                pool,
-                &vtt.recording_id,
-                &vtt.storage_key,
-            )
-            .await;
-        }
-        // Caption consent (V057): only schedule STT work when the streamer
-        // opted in (per-broadcast override wins, else the creator default).
-        // Unknown/error reads fail closed — no STT without a clear yes.
-        match mm_db::captions_db::for_broadcast(pool, &stream.id).await {
-            Ok(Some(b)) if b.opt_in.opted_in() => {
-                crate::caption_tracker::enqueue_caption_jobs(pool, &stream.id).await;
-            }
-            Ok(_) => {
-                tracing::info!(stream_id = %stream.id, "captions not opted in; skipping caption jobs");
-            }
-            Err(e) => {
-                tracing::warn!(stream_id = %stream.id, error = %e,
-                    "caption consent unreadable; skipping caption jobs");
-            }
-        }
+    // 2-4. The recordings.
+    let mut withheld_recordings = close_recordings(ctx, stream, &source_id, release).await;
+    if let Some(pool) = ctx.payments_pool {
         // Dynamic TURN rows for this stream die here (fast path; the 60s
         // reaper is the backstop for crashed hosts and non-stream calls).
         // Best-effort like every media step: a missed revoke only costs one
@@ -290,6 +250,14 @@ pub async fn end_and_finalise_stream_with_reason(
     // until steps 5-6 have run: the media is cut whatever the database does — a
     // force-stopped broadcast must not keep reaching viewers until the sweep retries.
     let ended = mctx.db.end_stream_if_active(&stream_id).await;
+
+    // A record press that was on its way may have started another part since step 2. From
+    // here on none can: a row is written only for an active stream.
+    if let Some(pool) = ctx.db_pool
+        && !open_recordings(pool, &stream.id).await.is_empty()
+    {
+        withheld_recordings.extend(close_recordings(ctx, stream, &source_id, release).await);
+    }
 
     // 5. The switch source. After finalise: removing a source does not close its recorder.
     if let Some(switch) = ctx.switch
@@ -362,15 +330,16 @@ pub async fn end_and_finalise_stream_with_reason(
         );
     }
 
+    let mut announced = Vec::new();
     if release == RecordingRelease::Publish
-        && let Some(pool) = ctx.pg_pool
+        && let Some(pool) = ctx.db_pool
     {
-        announce_ready_recordings(ctx, pool, stream, &room.matrix_room_id, duration_ms).await;
+        announced = announce_ready_recordings(ctx, pool, stream, &room.matrix_room_id, duration_ms).await;
     }
 
     // Public catalogue (V070, C1): the live entry dies with the stream, and trending's
     // cached list with it.
-    if let Some(pool) = ctx.catalogue_pool
+    if let Some(pool) = ctx.db_pool
         && let Err(e) = mm_db::catalog_db::tombstone(
             pool,
             &mctx.matrix.server_name,
@@ -383,7 +352,99 @@ pub async fn end_and_finalise_stream_with_reason(
     }
     crate::catalogue::invalidate_trending(ctx.trending).await;
 
+    // New-video follow fan-out (V065): the same content into the followers' own rooms.
+    if let Some(state) = ctx.state {
+        crate::follow_rooms::spawn_notify_new_videos(state, &stream.host_user_id, announced);
+    }
+
     Ok(EndOutcome { ended_now: true, marker_written: terminal.is_some(), withheld_recordings })
+}
+
+/// Steps 2-4 of [`end_and_finalise_stream`]. Returns the recordings that were withheld.
+async fn close_recordings(
+    ctx: &EndContext<'_>,
+    stream: &Stream,
+    source_id: &str,
+    release: RecordingRelease,
+) -> Vec<String> {
+    // Before the recorder is closed. A part that starts after that has a recorder of its own,
+    // so it stays open for the second look.
+    let open = match ctx.db_pool {
+        Some(pool) => open_recordings(pool, &stream.id).await,
+        None => Vec::new(),
+    };
+    // 2. Close the switch recorder before the row says `ready`. A live
+    // captions VTT rendered from tap finals rides back here (None when the
+    // stream never opted in or stayed silent).
+    let mut live_vtt: Option<mm_core::switch_client::LiveVtt> = None;
+    if let Some(switch) = ctx.switch {
+        match switch_call_value(ctx.switch_call_timeout, switch.record_finalise(source_id, None)).await {
+            Ok(closed) => {
+                if let (Some(pool), Some(id)) = (ctx.db_pool, closed.failed_id()) {
+                    mark_recording_failed(pool, &stream.id, id).await;
+                }
+                live_vtt = closed.live_vtt;
+            }
+            Err(e) => tracing::warn!(stream_id = %stream.id, source = %source_id, error = %e,
+                "end: mm-switch record finalise failed"),
+        }
+    }
+
+    // 3-4. Recording rows.
+    let mut withheld_recordings = Vec::new();
+    if let Some(pool) = ctx.db_pool {
+        let finalised = mark_recordings_ready(pool, &stream.id, &open, release).await;
+        if release == RecordingRelease::Withhold {
+            withheld_recordings = finalised;
+            withheld_recordings.extend(hide_closed_parts(pool, &stream.id).await);
+        }
+        if let Some(switch) = ctx.switch {
+            track_switch_mp4s(pool, switch, &stream.id).await;
+        }
+        // Live captions VTT (P2): the switch rendered it from tap finals,
+        // so mark the row ready directly — the worker only polls `pending`
+        // and the enqueue below no-ops on the existing row. Must precede
+        // the enqueue: a pending row first would invite a redundant worker
+        // transcription over the same storage key.
+        if let Some(vtt) = live_vtt {
+            crate::caption_tracker::mark_live_vtt_ready(
+                pool,
+                &vtt.recording_id,
+                &vtt.storage_key,
+            )
+            .await;
+        }
+        // Caption consent (V057): only schedule STT work when the streamer
+        // opted in (per-broadcast override wins, else the creator default).
+        // Unknown/error reads fail closed — no STT without a clear yes.
+        match mm_db::captions_db::for_broadcast(pool, &stream.id).await {
+            Ok(Some(b)) if b.opt_in.opted_in() => {
+                crate::caption_tracker::enqueue_caption_jobs(pool, &stream.id).await;
+            }
+            Ok(_) => {
+                tracing::info!(stream_id = %stream.id, "captions not opted in; skipping caption jobs");
+            }
+            Err(e) => {
+                tracing::warn!(stream_id = %stream.id, error = %e,
+                    "caption consent unreadable; skipping caption jobs");
+            }
+        }
+    }
+    withheld_recordings
+}
+
+/// The recordings of this stream that are still open. None when that cannot be read.
+async fn open_recordings(pool: &sqlx::PgPool, stream_id: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT id FROM mm_recordings WHERE stream_id = $1 AND status IN ('recording', 'paused')",
+    )
+    .bind(stream_id)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!(stream_id = %stream_id, error = %e, "end: could not look for open recordings");
+        Vec::new()
+    })
 }
 
 /// Run one mm-switch call within `limit`; running out of time is an error like any other.
@@ -398,7 +459,7 @@ async fn switch_call(
 
 /// [`switch_call`] for calls that return a value (record finalise hands
 /// back the live VTT the switch rendered, if any).
-async fn switch_call_value<T>(
+pub(crate) async fn switch_call_value<T>(
     limit: Duration,
     call: impl std::future::Future<Output = Result<T, String>>,
 ) -> Result<T, String> {
@@ -407,23 +468,75 @@ async fn switch_call_value<T>(
         .unwrap_or_else(|_| Err(format!("no answer within {} ms", limit.as_millis())))
 }
 
-/// Flip the stream's open (`recording` / `paused`) recording rows to `ready` — and, with
-/// [`RecordingRelease::Withhold`], hide them in the same statement. Returns their ids.
+/// The recorder gave up on this recording, so it must not become `ready`. Runs before
+/// [`mark_recordings_ready`], which closes what is still open.
+async fn mark_recording_failed(pool: &sqlx::PgPool, stream_id: &str, recording_id: &str) {
+    if let Err(e) = fail_open_recording(pool, stream_id, recording_id).await {
+        tracing::warn!(stream_id = %stream_id, recording_id = %recording_id, error = %e,
+            "could not mark a recording as failed");
+    }
+}
+
+/// SQL to `SET` when an open recording is closed. `completed_at` of a recording that is still
+/// open says that its recorder gave up then ([`note_failed_recorder`]), so it is not complete.
+pub(crate) const CLOSED: &str = "status = CASE WHEN completed_at IS NULL THEN 'ready' ELSE 'failed' END, \
+     completed_at = COALESCE(completed_at, now())";
+
+/// mm-switch says that the recorder of this recording gave up, and the recording is to go on in
+/// a next part. It stays open until that starts, and is `failed` whoever closes it.
+pub(crate) async fn note_failed_recorder(pool: &sqlx::PgPool, recording_id: &str) -> sqlx::Result<()> {
+    let noted = sqlx::query(
+        "UPDATE mm_recordings SET completed_at = now() \
+         WHERE id = $1 AND status IN ('recording', 'paused') AND completed_at IS NULL",
+    )
+    .bind(recording_id)
+    .execute(pool)
+    .await?;
+    if noted.rows_affected() > 0 {
+        tracing::warn!(recording_id = %recording_id, "mm-switch could not finish this recording");
+    }
+    Ok(())
+}
+
+/// mm-switch says that the recorder of this recording gave up.
+pub(crate) async fn fail_open_recording(
+    pool: &sqlx::PgPool,
+    stream_id: &str,
+    recording_id: &str,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE mm_recordings SET status = 'failed', completed_at = now() \
+         WHERE id = $1 AND stream_id = $2 AND status IN ('recording', 'paused')",
+    )
+    .bind(recording_id)
+    .bind(stream_id)
+    .execute(pool)
+    .await?;
+    tracing::warn!(stream_id = %stream_id, recording_id = %recording_id,
+        "mm-switch could not finish this recording");
+    Ok(())
+}
+
+/// Flip those of `ids` that are open (`recording` / `paused`) to `ready` (`failed` when their
+/// recorder gave up) — and, with [`RecordingRelease::Withhold`], hide them in the same
+/// statement. Returns their ids.
 async fn mark_recordings_ready(
     pool: &sqlx::PgPool,
     stream_id: &str,
+    ids: &[String],
     release: RecordingRelease,
 ) -> Vec<String> {
     let withhold = release == RecordingRelease::Withhold;
-    let updated: Result<Vec<String>, _> = sqlx::query_scalar(
-        "UPDATE mm_recordings SET status = 'ready', completed_at = now(), \
+    let updated: Result<Vec<String>, _> = sqlx::query_scalar(&format!(
+        "UPDATE mm_recordings SET {CLOSED}, \
              hidden = (hidden OR $2), \
              hidden_at = CASE WHEN $2 AND NOT hidden THEN now() ELSE hidden_at END \
-         WHERE stream_id = $1 AND status IN ('recording', 'paused') \
+         WHERE stream_id = $1 AND id = ANY($3) AND status IN ('recording', 'paused') \
          RETURNING id",
-    )
+    ))
     .bind(stream_id)
     .bind(withhold)
+    .bind(ids)
     .fetch_all(pool)
     .await;
     match updated {
@@ -441,10 +554,31 @@ async fn mark_recordings_ready(
     }
 }
 
+/// A broadcast has several parts on mm-switch when its recorder was lost on the way. Hide those
+/// that were closed while the stream was live, which it still is here unless it had ended
+/// before. Returns the ones that were not hidden yet.
+async fn hide_closed_parts(pool: &sqlx::PgPool, stream_id: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "UPDATE mm_recordings r SET hidden = true, hidden_at = now() \
+           FROM mm_streams s \
+          WHERE r.stream_id = $1 AND r.egress_id LIKE 'mm-switch:%' \
+            AND r.status IN ('ready', 'failed') AND NOT r.hidden \
+            AND s.id = r.stream_id AND s.status = 'active' \
+         RETURNING r.id",
+    )
+    .bind(stream_id)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_else(|e| {
+        tracing::error!(stream_id = %stream_id, error = %e, "force-stop: could not hide the parts recorded before");
+        Vec::new()
+    })
+}
+
 /// Start MP4 rendition tracking for the stream's just-finalised mm-switch recordings (the
-/// transcode runs async in mm-switch; see `mp4_tracker`). Must run after
-/// [`mark_recordings_ready`]: it matches `status = 'ready'`.
-async fn track_switch_mp4s(pool: &sqlx::PgPool, switch: &Arc<SwitchClient>, stream_id: &str) {
+/// transcode runs async in mm-switch; see `mp4_tracker`). Must run after their rows are
+/// closed: it matches `status = 'ready'`.
+pub(crate) async fn track_switch_mp4s(pool: &sqlx::PgPool, switch: &Arc<SwitchClient>, stream_id: &str) {
     let rec_ids: Vec<String> = match sqlx::query_scalar(
         "UPDATE mm_recordings SET mp4_status = 'pending' \
          WHERE stream_id = $1 AND egress_id LIKE 'mm-switch:%' \
@@ -466,12 +600,13 @@ async fn track_switch_mp4s(pool: &sqlx::PgPool, switch: &Arc<SwitchClient>, stre
             pool.clone(),
             switch.clone(),
             rec_id,
+            crate::mp4_tracker::Pace::default(),
         ));
     }
 }
 
 /// Emit `feed.recording.available` for each of the stream's visible `ready` recordings
-/// (never one a moderator hid). Local
+/// (never one a moderator hid) into the channel, and return them for the followers. Local
 /// recordings get a thumbnail hint derived from `public_url` (Matrix-MXC thumbnails aren't
 /// generated for them). Best-effort: failures are logged.
 async fn announce_ready_recordings(
@@ -480,9 +615,9 @@ async fn announce_ready_recordings(
     stream: &Stream,
     matrix_room_id: &str,
     stream_duration_ms: i64,
-) {
-    let rows = match sqlx::query_as::<_, (String, Option<String>, Option<i64>, String, String)>(
-        "SELECT id, title, duration_ms, storage_key, storage_backend \
+) -> Vec<events::FeedRecordingAvailableContent> {
+    let rows = match sqlx::query_as::<_, (String, Option<String>, Option<i64>, String, String, Option<i32>)>(
+        "SELECT id, title, duration_ms, storage_key, storage_backend, min_tier_level \
          FROM mm_recordings \
          WHERE stream_id = $1 AND status = 'ready' AND hidden = false",
     )
@@ -494,16 +629,17 @@ async fn announce_ready_recordings(
         Err(e) => {
             tracing::warn!(stream_id = %stream.id, error = %e,
                 "Failed to query finalized recordings for feed.recording.available emission");
-            return;
+            return Vec::new();
         }
     };
     // Ready caption tracks for this stream's recordings (V057): the feed
-    // carries the source-language VTT hint + summary alongside the
-    // thumbnail hint. Best-effort like everything here — a captions table
-    // that predates V057 (or any query failure) just means no hints.
-    let captions: Vec<(String, String, String, Option<String>, Option<String>)> =
+    // carries the summary alongside the thumbnail hint, but no caption link:
+    // the event stays for good and links to captions end. Best-effort like
+    // everything here — a captions table that predates V057 (or any query
+    // failure) just means no summary.
+    let captions: Vec<(String, String, Option<String>)> =
         match sqlx::query_as(
-            "SELECT c.recording_id, c.lang, c.kind, c.storage_key, c.summary_text \
+            "SELECT c.recording_id, c.lang, c.summary_text \
              FROM mm_recording_captions c JOIN mm_recordings r ON r.id = c.recording_id \
              WHERE r.stream_id = $1 AND c.status = 'ready' AND c.storage_key IS NOT NULL \
              ORDER BY c.recording_id, c.lang, c.kind",
@@ -520,7 +656,8 @@ async fn announce_ready_recordings(
             }
         };
     let public_url = ctx.public_url.trim_end_matches('/');
-    for (rec_id, title, rec_duration_ms, storage_key, storage_backend) in rows {
+    let mut announced = Vec::with_capacity(rows.len());
+    for (rec_id, title, rec_duration_ms, storage_key, storage_backend, min_tier_level) in rows {
         let thumbnail_url_hint = if storage_backend == "local" && !public_url.is_empty() {
             storage_key.rsplit('/').next().map(|filename| {
                 let stem = filename
@@ -532,20 +669,11 @@ async fn announce_ready_recordings(
         } else {
             None
         };
-        // Prefer the English source track; fall back to the first ready
-        // track by (lang, kind). Same for the summary text.
-        let mut caption_url_hint: Option<String> = None;
+        // Prefer the English summary; fall back to the first by (lang, kind).
         let mut summary: Option<String> = None;
-        for (track_rec, lang, kind, key, track_summary) in &captions {
+        for (track_rec, lang, track_summary) in &captions {
             if *track_rec != rec_id {
                 continue;
-            }
-            if !public_url.is_empty()
-                && let Some(k) = key.as_deref()
-                && let Some(url) = crate::caption_tracker::vtt_url(public_url, k)
-                && (caption_url_hint.is_none() || (lang == "en" && kind == "source"))
-            {
-                caption_url_hint = Some(url);
             }
             if let Some(s) = track_summary.as_deref().filter(|s| !s.is_empty())
                 && (summary.is_none() || lang == "en")
@@ -560,7 +688,6 @@ async fn announce_ready_recordings(
             title.as_deref(),
             rec_duration_ms.unwrap_or(stream_duration_ms),
             thumbnail_url_hint,
-            caption_url_hint,
             summary,
         );
         if let Err(e) =
@@ -570,9 +697,6 @@ async fn announce_ready_recordings(
             tracing::warn!(stream_id = %stream.id, recording_id = %rec_id, error = %e,
                 "Failed to emit feed recording.available event");
         }
-        // New-video follow fan-out (V065): same content into qualifying
-        // followers' personal rooms. Best-effort like the emit above.
-        crate::follow_rooms::notify_new_video(&ctx.marker, stream, &content).await;
         // Public catalogue (V070, C1): VOD entry for this recording, only when the
         // stream's room is a listed channel (its `kind=room` row exists; a failed
         // lookup writes nothing) and the stream, as stored now, is discoverable and
@@ -586,7 +710,7 @@ async fn announce_ready_recordings(
                 None
             }
         };
-        if let Some(pool) = ctx.catalogue_pool
+        if let Some(pool) = ctx.db_pool
             && let Some(stream) = current.as_ref()
             && stream.discoverable
             && !stream.e2ee_enabled
@@ -609,16 +733,30 @@ async fn announce_ready_recordings(
                 stream,
                 &rec_id,
                 title.as_deref(),
+                min_tier_level,
                 matrix_room_id,
                 category_slug,
                 content.thumbnail_url_hint.clone(),
-            ) && let Err(e) = mm_db::catalog_db::upsert_entry(pool, &entry).await
-            {
-                tracing::warn!(stream_id = %stream.id, recording_id = %rec_id, error = %e,
-                    "catalogue vod upsert failed");
+            ) {
+                let written = match mm_db::catalog_db::upsert_entry(pool, &entry).await {
+                    // Its tier was read before the messages above: a gate may have come since.
+                    // (`false`: the gate of a recording is in its row.)
+                    Ok(()) => {
+                        mm_db::catalog_db::sync_tiers(pool, &entry.origin_server, &rec_id, false)
+                            .await
+                            .map(|_| ())
+                    }
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = written {
+                    tracing::warn!(stream_id = %stream.id, recording_id = %rec_id, error = %e,
+                        "catalogue vod upsert failed");
+                }
             }
         }
+        announced.push(content);
     }
+    announced
 }
 
 /// Is `matrix_room_id` a listed channel of `origin` (so its recordings may be
@@ -702,16 +840,13 @@ pub async fn finalise_open_recordings(
     stream_id: &str,
     stop_sfu_egress: bool,
 ) -> u64 {
-    let Some(pool) = state.pg_pool.as_ref() else {
-        return 0;
-    };
     let sfu: Option<&dyn mm_sfu::SfuAdapter> = if stop_sfu_egress && state.sfu.supports_egress() {
         Some(state.sfu.as_ref())
     } else {
         None
     };
     finalise_open_recordings_with(
-        pool,
+        &state.db_pool,
         state.origin_switch_ref().map(|c| c.as_ref()),
         sfu,
         stream_id,
@@ -736,8 +871,8 @@ pub async fn finalise_open_recordings_with(
 ) -> u64 {
     // Option<String>: egress_id is nullable (V007), and one NULL row must not fail the
     // whole fetch and leave every recording running.
-    let open: Vec<Option<String>> = sqlx::query_scalar(
-        "SELECT egress_id FROM mm_recordings \
+    let open: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT id, egress_id FROM mm_recordings \
          WHERE stream_id = $1 AND status IN ('recording', 'paused')",
     )
     .bind(stream_id)
@@ -745,14 +880,21 @@ pub async fn finalise_open_recordings_with(
     .await
     .unwrap_or_default();
 
+    let ids: Vec<String> = open.iter().map(|(id, _)| id.clone()).collect();
     let mut live_vtts: Vec<mm_core::switch_client::LiveVtt> = Vec::new();
-    for eid in open.into_iter().flatten() {
+    for (id, eid) in open {
+        let Some(eid) = eid else { continue };
         if let Some(source) = eid.strip_prefix("mm-switch:") {
             // Idempotent on 404, so finalising an already-finalised recording is a
             // no-op rather than an error — which is what lets the ladder retry.
             if let Some(switch) = switch {
-                match switch_call_value(END_SWITCH_CALL_TIMEOUT, switch.record_finalise(source)).await {
-                    Ok(v) => live_vtts.extend(v),
+                match switch_call_value(END_SWITCH_CALL_TIMEOUT, switch.record_finalise(source, Some(&id))).await {
+                    Ok(closed) => {
+                        if let Some(id) = closed.failed_id() {
+                            mark_recording_failed(pool, stream_id, id).await;
+                        }
+                        live_vtts.extend(closed.live_vtt);
+                    }
                     Err(e) => tracing::warn!(source = %source, error = %e,
                         "mm-switch record finalise failed"),
                 }
@@ -767,7 +909,7 @@ pub async fn finalise_open_recordings_with(
 
     // Publish: the ladder stops a recording to stop its cost; the VOD stays the
     // broadcaster's, exactly as when the host stops it.
-    let n = mark_recordings_ready(pool, stream_id, RecordingRelease::Publish).await.len() as u64;
+    let n = mark_recordings_ready(pool, stream_id, &ids, RecordingRelease::Publish).await.len() as u64;
     // Live tap finals rendered by the switch: mark ready directly (same
     // skip-the-worker reasoning as the host end path).
     for vtt in live_vtts {
@@ -1077,7 +1219,9 @@ pub fn sweep_considers_occupied(room: RoomLookup, switch_live: Option<bool>) -> 
 /// Time limit of the sweep's one mm-switch source listing per tick.
 pub const SWITCH_LIST_TIMEOUT_SECS: u64 = 5;
 
-/// The ids of the WebRTC publisher sources mm-switch lists as active, for one sweep tick.
+/// The ids of the WebRTC publisher sources that `states`, one tick's source list of mm-switch
+/// ([`switch_source_states_within`](crate::stream_pause::switch_source_states_within)), has as
+/// active.
 ///
 /// Only a source that is `active` AND of type `webrtc` counts. The switch clears a WebRTC
 /// publisher source's `active` when its PeerConnection fails or closes, so "active" there
@@ -1086,32 +1230,8 @@ pub const SWITCH_LIST_TIMEOUT_SECS: u64 = 5;
 /// clears it — counting it could keep a broadcast alive forever after a fatal LiveKit
 /// disconnect — so a broadcast on that path keeps the LiveKit rule (the switch's own bot is a
 /// participant in the LiveKit room). File sources are not publishers either.
-///
-/// `None` — and one `warn!` — when the list is unavailable (an error, a 401, or no answer within
-/// [`SWITCH_LIST_TIMEOUT_SECS`]), and `None` without any I/O when there is no switch client.
-/// "Unknown" is never an empty set: an empty set would say "the switch carries nothing".
-pub async fn switch_live_sources(switch: Option<&SwitchClient>) -> Option<HashSet<String>> {
-    switch_live_sources_within(switch, Duration::from_secs(SWITCH_LIST_TIMEOUT_SECS)).await
-}
-
-/// [`switch_live_sources`] with an explicit time limit (tests use a short one).
-pub async fn switch_live_sources_within(
-    switch: Option<&SwitchClient>,
-    limit: Duration,
-) -> Option<HashSet<String>> {
-    let states = crate::stream_pause::switch_source_states_within(
-        switch,
-        limit,
-        "the sweep judges unmarked streams by LiveKit alone and leaves paused streams as they are",
-    )
-    .await?;
-    Some(
-        states
-            .into_iter()
-            .filter(|(_, state)| state.active)
-            .map(|(id, _)| id)
-            .collect(),
-    )
+pub fn switch_live_sources(states: &HashMap<String, SourceState>) -> HashSet<String> {
+    states.iter().filter(|(_, state)| state.active).map(|(id, _)| id.clone()).collect()
 }
 
 /// Outcome of one liveness sweep tick.
@@ -1176,6 +1296,7 @@ pub const SWEEP_STREAM_LIMIT: u32 = 1000;
 #[derive(Default)]
 pub struct StreamSweeper {
     empty_since: HashMap<String, Instant>,
+    restarts: Restarts,
 }
 
 impl StreamSweeper {
@@ -1416,23 +1537,43 @@ pub async fn sweep_tick(
 
 /// One sweep tick over the shared handler state (called from the mm-server ticker).
 /// Reads both rules from the live config each tick, so a change applies without a restart.
-/// Lists mm-switch's active sources once per tick — and only while the liveness rule is
-/// on (the duration cap needs no liveness) — so a paused liveness sweep never calls the
-/// switch.
+/// Then recordings that lost their recorder go on ([`crate::recording_restart`]), whatever the
+/// rules.
+///
+/// Lists mm-switch's sources at most once per tick: while the liveness rule is on (the
+/// duration cap needs no liveness), or a recording is open. Otherwise a paused
+/// liveness sweep never calls the switch.
 pub async fn run_stream_sweep(state: &SharedState, sweeper: &mut StreamSweeper) -> SweepReport {
     let cfg = state.config();
-    let live_sources = if sweep_grace(&cfg).is_some() {
-        match state.origin_switch_ref() {
-            Some(switch) => switch_live_sources(Some(switch.as_ref())).await,
-            // No switch configured: nothing is live there, so a paused stream still ends at
-            // the limit. For an unmarked stream `None` and `Some(false)` judge the same.
-            None => Some(HashSet::new()),
-        }
+    let liveness = sweep_grace(&cfg).is_some();
+    // Before the list: a recording has its row after its recorder, so one that is read here
+    // and has no recorder in the list has lost it.
+    let recordings = crate::recording_restart::open(state).await;
+    let switch = state.origin_switch_ref();
+    let states = if liveness || !recordings.is_empty() {
+        crate::stream_pause::switch_source_states_within(
+            switch.map(|c| c.as_ref()),
+            Duration::from_secs(SWITCH_LIST_TIMEOUT_SECS),
+            "the sweep judges unmarked streams by LiveKit alone and leaves paused streams and recordings as they are",
+        )
+        .await
     } else {
         None
     };
+    // "Unknown" (`None`) is never an empty set: an empty set says "the switch carries nothing".
+    let live_sources = match (liveness, switch) {
+        (false, _) => None,
+        (true, Some(_)) => states.as_ref().map(switch_live_sources),
+        // No switch configured: nothing is live there, so a paused stream still ends at
+        // the limit. For an unmarked stream `None` and `Some(false)` judge the same.
+        (true, None) => Some(HashSet::new()),
+    };
     let ctx = EndContext::from_state(state, &cfg);
-    sweep_tick(&cfg, &ctx, live_sources.as_ref(), sweeper).await
+    let report = sweep_tick(&cfg, &ctx, live_sources.as_ref(), sweeper).await;
+    if let Some(states) = &states {
+        sweeper.restarts.run(state, recordings, states).await;
+    }
+    report
 }
 
 #[cfg(test)]

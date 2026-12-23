@@ -15,7 +15,7 @@ use std::sync::Arc;
 use mm_core::error::{ErrorCode, MMError};
 
 use crate::error::ApiError;
-use crate::guards::{catalogue_pool, pg_pool, require_monetization};
+use crate::guards::{catalogue_pool, payments_pool, require_monetization};
 use crate::middleware::AuthUser;
 use crate::state::SharedState;
 use mm_db::models::{ContentCategory, CreatorFollow, CreatorProfile};
@@ -66,7 +66,7 @@ pub async fn get_trending(
     Query(query): Query<TrendingQuery>,
 ) -> Result<Json<TrendingResponse>, ApiError> {
     require_monetization(&state)?;
-    let pool = pg_pool(&state)?;
+    let pool = payments_pool(&state)?;
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
 
     let engine = trending_engine(&state)?;
@@ -119,7 +119,7 @@ pub async fn get_for_you(
     Query(query): Query<ForYouQuery>,
 ) -> Result<Json<ForYouResponse>, ApiError> {
     require_monetization(&state)?;
-    let pool = pg_pool(&state)?;
+    let pool = payments_pool(&state)?;
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
 
     let engine = trending_engine(&state)?;
@@ -569,7 +569,7 @@ pub async fn get_skeleton(
     Query(query): Query<ForYouQuery>,
 ) -> Result<Json<SkeletonResponse>, ApiError> {
     require_monetization(&state)?;
-    let pool = pg_pool(&state)?;
+    let pool = payments_pool(&state)?;
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
     let engine = trending_engine(&state)?;
     let discovery = DiscoveryService::new(
@@ -618,7 +618,7 @@ pub async fn continue_watching(
     Query(query): Query<ForYouQuery>,
 ) -> Result<Json<ContinueWatchingResponse>, ApiError> {
     require_monetization(&state)?;
-    let pool = pg_pool(&state)?;
+    let pool = payments_pool(&state)?;
     let limit = query.limit.unwrap_or(20).clamp(1, 100) as i64;
 
     let rows: Vec<(String, String, String, Option<String>, Option<i32>, Option<i64>)> =
@@ -717,7 +717,7 @@ pub async fn get_related(
     Query(query): Query<RelatedQuery>,
 ) -> Result<Json<RelatedResponse>, ApiError> {
     require_monetization(&state)?;
-    let pool = pg_pool(&state)?;
+    let pool = payments_pool(&state)?;
     let limit = query.limit.unwrap_or(10).clamp(1, 50);
 
     let engine = trending_engine(&state)?;

@@ -1,11 +1,12 @@
 use mm_core::http::SendTimed;
+use mm_core::ssrf::{error_chain, read_capped};
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::debug;
 
-use crate::federation::{FederationResolver, MAX_BODY_BYTES, error_chain, read_capped};
+use crate::federation::{FederationResolver, MAX_BODY_BYTES};
 
 /// A Matrix homeserver HTTP client.
 ///
@@ -90,16 +91,36 @@ pub struct PowerLevelsContent {
     pub users_default: i64,
 }
 
-/// One numeric level: an integer or an integer string (rooms before v10);
-/// anything else (float, null, junk) gives `default`.
+/// A level as Synapse reads it: an integer, a number whose fraction is cut off
+/// (rooms before v6) or an integer string (rooms before v10).
+fn read_level(value: &serde_json::Value) -> Option<i64> {
+    value
+        .as_i64()
+        // `as` cuts towards zero, and gives the nearest end for a number out of range.
+        .or_else(|| value.as_f64().map(|f| f as i64))
+        .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
+}
+
+/// Whether power levels `content` hold a level that cannot be read among those that decide
+/// what `user_id` may do with the room's settings: the user's own, else `users_default`,
+/// and `state_default`. [`PowerLevelsContent`] has a default in its place, so a caller that
+/// must not guess asks here first. `null` is no level.
+pub fn has_unreadable_level(content: &serde_json::Value, user_id: &str) -> bool {
+    let users = &content["users"];
+    let own = match &users[user_id] {
+        serde_json::Value::Null => &content["users_default"],
+        listed => listed,
+    };
+    !(users.is_null() || users.is_object())
+        || [own, &content["state_default"]]
+            .into_iter()
+            .any(|level| !level.is_null() && read_level(level).is_none())
+}
+
+/// One numeric level; anything [`read_level`] does not know gives `default`.
 fn lenient_level<'de, D: serde::Deserializer<'de>>(d: D, default: i64) -> Result<i64, D::Error> {
     let value = Option::<serde_json::Value>::deserialize(d)?;
-    Ok(value
-        .and_then(|v| {
-            v.as_i64()
-                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
-        })
-        .unwrap_or(default))
+    Ok(value.as_ref().and_then(read_level).unwrap_or(default))
 }
 
 fn level_state_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
@@ -114,8 +135,8 @@ fn level_users_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D:
     lenient_level(d, 0)
 }
 
-/// A `users`/`events` map: integers, and integer strings as rooms before
-/// v10 allow; other entries are dropped.
+/// A `users`/`events` map of levels; entries [`read_level`] does not know are
+/// dropped.
 fn level_map<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<std::collections::HashMap<String, i64>, D::Error> {
@@ -125,12 +146,7 @@ fn level_map<'de, D: serde::Deserializer<'de>>(
     };
     Ok(map
         .into_iter()
-        .filter_map(|(k, v)| {
-            let level = v
-                .as_i64()
-                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))?;
-            Some((k, level))
-        })
+        .filter_map(|(k, v)| Some((k, read_level(&v)?)))
         .collect())
 }
 
@@ -258,9 +274,10 @@ pub fn privileged_creators(create: &serde_json::Value) -> Vec<String> {
 ///
 /// The policy lives in [`mm_core::ssrf::ip_is_forbidden`], shared with
 /// mm-fleet: loopback, private (RFC 1918), link-local (169.254.x -- includes
-/// the AWS metadata endpoint), broadcast, unspecified, CGN (100.64-127.x),
-/// IPv6 loopback/unspecified/unique-local/link-local, and IPv6 forms that
-/// carry one of those IPv4 addresses (mapped, compatible, NAT64, 6to4).
+/// the AWS metadata endpoint), 0.x, multicast, reserved (240.x and up), CGN
+/// (100.64-127.x), IPv6 loopback/unspecified/unique-local/link-local/
+/// site-local/multicast, and IPv6 forms that carry one of those IPv4 addresses
+/// (mapped, compatible, translated, NAT64, 6to4, ISATAP).
 pub fn is_private_or_reserved_ip(ip: IpAddr) -> bool {
     mm_core::ssrf::ip_is_forbidden(ip)
 }
@@ -301,6 +318,25 @@ impl HomeserverClient {
     /// Return the configured homeserver URL.
     pub fn homeserver_url(&self) -> &str {
         &self.homeserver_url
+    }
+
+    /// `{homeserver}/_matrix/client/v3/{part}/{part}...`. Room ids, event types and state keys
+    /// may hold any character, so every part is percent-encoded here, and nowhere else: the
+    /// homeserver decodes once. An empty last part (an empty state key) keeps its slash.
+    fn client_url(&self, parts: &[&str]) -> Result<String, mm_core::error::MMError> {
+        let mut url = format!("{}/_matrix/client/v3", self.homeserver_url);
+        for part in parts {
+            // The URL parser takes these two out of the path, encoded or not.
+            if matches!(*part, "." | "..") {
+                return Err(mm_core::error::MMError::api(
+                    mm_core::error::ErrorCode::InvalidRequest,
+                    format!("{part:?} cannot be a part of a Matrix address"),
+                ));
+            }
+            url.push('/');
+            url.push_str(&urlencoding::encode(part));
+        }
+        Ok(url)
     }
 
     // ---------------------------------------------------------------
@@ -353,14 +389,20 @@ impl HomeserverClient {
         token: &str,
     ) -> Result<OpenIdUserInfo, mm_core::error::MMError> {
         let url = format!(
-            "{}/_matrix/federation/v1/openid/userinfo?access_token={}",
-            self.homeserver_url, token
+            "{}/_matrix/federation/v1/openid/userinfo",
+            self.homeserver_url
         );
         debug!("GET {url} (openid validation)");
 
-        let resp = self.http.get(&url).send_timed(mm_core::http::DEP_SYNAPSE).await.map_err(|e| {
-            mm_core::error::MMError::Homeserver(format!("openid validation failed: {e}"))
-        })?;
+        let resp = self
+            .http
+            .get(&url)
+            .query(&[("access_token", token)])
+            .send_timed(mm_core::http::DEP_SYNAPSE)
+            .await
+            .map_err(|e| {
+                mm_core::error::MMError::Homeserver(format!("openid validation failed: {e}"))
+            })?;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -489,10 +531,7 @@ impl HomeserverClient {
         state_key: &str,
         content: &T,
     ) -> Result<String, mm_core::error::MMError> {
-        let url = format!(
-            "{}/_matrix/client/v3/rooms/{}/state/{}/{}",
-            self.homeserver_url, room_id, event_type, state_key
-        );
+        let url = self.client_url(&["rooms", room_id, "state", event_type, state_key])?;
         debug!("PUT {url}");
 
         let resp = self
@@ -539,10 +578,7 @@ impl HomeserverClient {
         body: &str,
     ) -> Result<String, mm_core::error::MMError> {
         let txn_id = uuid::Uuid::new_v4().to_string();
-        let url = format!(
-            "{}/_matrix/client/v3/rooms/{}/send/m.room.message/{}",
-            self.homeserver_url, room_id, txn_id
-        );
+        let url = self.client_url(&["rooms", room_id, "send", "m.room.message", &txn_id])?;
         debug!("PUT {url}");
 
         let msg = MessageRequest {
@@ -587,10 +623,7 @@ impl HomeserverClient {
         content: &serde_json::Value,
     ) -> Result<String, mm_core::error::MMError> {
         let txn_id = uuid::Uuid::new_v4().to_string();
-        let url = format!(
-            "{}/_matrix/client/v3/rooms/{}/send/m.room.message/{}",
-            self.homeserver_url, room_id, txn_id
-        );
+        let url = self.client_url(&["rooms", room_id, "send", "m.room.message", &txn_id])?;
         debug!("PUT {url}");
 
         let resp = self
@@ -638,10 +671,7 @@ impl HomeserverClient {
         content: &serde_json::Value,
     ) -> Result<String, mm_core::error::MMError> {
         let txn_id = uuid::Uuid::new_v4().to_string();
-        let url = format!(
-            "{}/_matrix/client/v3/rooms/{}/send/{}/{}",
-            self.homeserver_url, room_id, event_type, txn_id
-        );
+        let url = self.client_url(&["rooms", room_id, "send", event_type, &txn_id])?;
         debug!("PUT {url}");
 
         let resp = self
@@ -698,7 +728,7 @@ impl HomeserverClient {
     ///
     /// Uses appservice impersonation so the join is performed as the bot user.
     pub async fn join_room(&self, room_id: &str) -> Result<(), mm_core::error::MMError> {
-        let url = format!("{}/_matrix/client/v3/join/{}", self.homeserver_url, room_id);
+        let url = self.client_url(&["join", room_id])?;
         debug!("POST {url}");
 
         let resp = self
@@ -777,10 +807,7 @@ impl HomeserverClient {
         user_id: &str,
         reason: Option<&str>,
     ) -> Result<(), mm_core::error::MMError> {
-        let url = format!(
-            "{}/_matrix/client/v3/rooms/{}/{action}",
-            self.homeserver_url, room_id
-        );
+        let url = self.client_url(&["rooms", room_id, action])?;
         debug!("POST {url} ({action} {user_id})");
 
         let resp = self
@@ -861,10 +888,7 @@ impl HomeserverClient {
         &self,
         room_id: &str,
     ) -> Result<PowerLevelsContent, mm_core::error::MMError> {
-        let url = format!(
-            "{}/_matrix/client/v3/rooms/{}/state/m.room.power_levels/",
-            self.homeserver_url, room_id
-        );
+        let url = self.client_url(&["rooms", room_id, "state", "m.room.power_levels", ""])?;
         debug!("GET {url}");
 
         let resp = self
@@ -916,10 +940,7 @@ impl HomeserverClient {
         &self,
         room_id: &str,
     ) -> Result<serde_json::Value, mm_core::error::MMError> {
-        let url = format!(
-            "{}/_matrix/client/v3/rooms/{}/state/m.room.create/",
-            self.homeserver_url, room_id
-        );
+        let url = self.client_url(&["rooms", room_id, "state", "m.room.create", ""])?;
         debug!("GET {url}");
         let resp = self
             .http
@@ -964,10 +985,7 @@ impl HomeserverClient {
         room_id: &str,
         event_type: &str,
     ) -> Result<Option<crate::events::StreamEventContent>, mm_core::error::MMError> {
-        let url = format!(
-            "{}/_matrix/client/v3/rooms/{}/state/{}/",
-            self.homeserver_url, room_id, event_type
-        );
+        let url = self.client_url(&["rooms", room_id, "state", event_type, ""])?;
         debug!("GET {url}");
 
         let resp = self
@@ -1036,10 +1054,7 @@ impl HomeserverClient {
         event_type: &str,
         state_key: &str,
     ) -> Result<Option<serde_json::Value>, mm_core::error::MMError> {
-        let url = format!(
-            "{}/_matrix/client/v3/rooms/{}/state/{}/{}",
-            self.homeserver_url, room_id, event_type, state_key
-        );
+        let url = self.client_url(&["rooms", room_id, "state", event_type, state_key])?;
         debug!("GET {url}");
         let resp = self
             .http
@@ -1141,10 +1156,7 @@ impl HomeserverClient {
         &self,
         room_id: &str,
     ) -> Result<bool, mm_core::error::MMError> {
-        let url = format!(
-            "{}/_matrix/client/v3/rooms/{}/state/m.room.encryption/",
-            self.homeserver_url, room_id
-        );
+        let url = self.client_url(&["rooms", room_id, "state", "m.room.encryption", ""])?;
         debug!("GET {url}");
 
         let resp = self
@@ -1191,10 +1203,7 @@ impl HomeserverClient {
         &self,
         room_id: &str,
     ) -> Result<Vec<String>, mm_core::error::MMError> {
-        let url = format!(
-            "{}/_matrix/client/v3/rooms/{}/joined_members",
-            self.homeserver_url, room_id
-        );
+        let url = self.client_url(&["rooms", room_id, "joined_members"])?;
         debug!("GET {url}");
 
         let resp = self
@@ -1410,12 +1419,12 @@ mod tests {
 
     #[test]
     fn test_ipv6_private_ranges_blocked() {
-        for ip in ["fd00::1", "fc00::1", "fe80::1", "febf::1"] {
+        for ip in ["fd00::1", "fc00::1", "fe80::1", "febf::1", "fec0::1"] {
             let ip: IpAddr = ip.parse().unwrap();
             assert!(is_private_or_reserved_ip(ip), "{ip}");
         }
         // Neighbours of those ranges stay public.
-        for ip in ["fe00::1", "fec0::1", "2001:db8::1"] {
+        for ip in ["fe00::1", "2001:db8::1"] {
             let ip: IpAddr = ip.parse().unwrap();
             assert!(!is_private_or_reserved_ip(ip), "{ip}");
         }
@@ -1447,6 +1456,15 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const USERINFO: &str = "/_matrix/federation/v1/openid/userinfo";
+
+    /// A client of the homeserver `server`, with connections of its own. `MockServer` gives the
+    /// address of a finished test to the next one, and a kept connection of the process-wide
+    /// client ends together with the test that opened it, also in the middle of a request.
+    fn client_of(server: &MockServer) -> HomeserverClient {
+        let mut client = HomeserverClient::new(server.uri(), "tok".into(), "@bot:x".into());
+        client.http = reqwest::Client::new();
+        client
+    }
 
     /// A client whose discovery answers from `dns` / `well_known` and speaks
     /// plain HTTP, so it can reach a local mock server. `.test` names never
@@ -1488,7 +1506,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let client = HomeserverClient::new(server.uri(), "tok".into(), "@bot:x".into());
+        let client = client_of(&server);
         let page = client.public_rooms(Some("n1"), 100).await.unwrap();
         assert_eq!(page.chunk.len(), 2);
         assert_eq!(page.chunk[0].name.as_deref(), Some("A"));
@@ -1509,7 +1527,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
             .mount(&server)
             .await;
-        let client = HomeserverClient::new(server.uri(), "tok".into(), "@bot:x".into());
+        let client = client_of(&server);
         assert!(matches!(
             client.public_rooms(None, 100).await,
             Err(MMError::Homeserver(_))
@@ -1808,6 +1826,32 @@ mod tests {
         assert!(levels(json!({})).events.is_empty());
     }
 
+    /// Rooms before version 6 may hold numbers with a fraction. Synapse cuts it off.
+    #[test]
+    fn levels_with_a_fraction_are_read_as_whole_numbers() {
+        let power = RoomPower {
+            levels: levels(json!({
+                "users": {"@admin:x": 100.0, "@mod:x": 50, "@almost:x": 99.9, "@none:x": 0.0, "@low:x": -0.5},
+                "events": {"m.room.name": 75.0, "m.room.topic": 1e2},
+                "state_default": 100.0, "events_default": 1.5, "users_default": 50.9
+            })),
+            privileged_creators: vec![],
+        };
+        let level = |user| power.level_of(user);
+        assert_eq!((level("@admin:x"), level("@almost:x")), (100, 99));
+        assert_eq!((level("@none:x"), level("@low:x")), (0, 0));
+        assert_eq!(level("@fan:x"), 50, "users_default");
+        assert_eq!(power.levels.events_default, 1);
+        assert_eq!(power.creators(), ["@admin:x"]);
+        assert!(power.can_send_state("@admin:x", "dev.matrixmedia.room_config"));
+        assert!(!power.can_send_state("@mod:x", "dev.matrixmedia.room_config"));
+        assert!(!power.can_send_state("@mod:x", "m.room.name"));
+        assert!(!power.can_send_state("@almost:x", "m.room.topic"));
+        // A number too large for a level is still the highest or the lowest.
+        let far = levels(json!({"users": {"@a:x": 1e300, "@b:x": -1e300}}));
+        assert_eq!((far.users["@a:x"], far.users["@b:x"]), (i64::MAX, i64::MIN));
+    }
+
     #[test]
     fn default_levels_are_lenient_through_from_raw() {
         let power = RoomPower::from_raw(
@@ -1860,7 +1904,7 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path(
-                "/_matrix/client/v3/rooms/!r/state/m.room.power_levels/",
+                "/_matrix/client/v3/rooms/%21r/state/m.room.power_levels/",
             ))
             .and(header("authorization", "Bearer tok"))
             .and(query_param("user_id", "@bot:x"))
@@ -1872,7 +1916,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .and(path("/_matrix/client/v3/rooms/!r/state/m.room.create/"))
+            .and(path("/_matrix/client/v3/rooms/%21r/state/m.room.create/"))
             .and(header("authorization", "Bearer tok"))
             .and(query_param("user_id", "@bot:x"))
             .and(query_param("format", "event"))
@@ -1885,7 +1929,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let client = HomeserverClient::new(server.uri(), "tok".into(), "@bot:x".into());
+        let client = client_of(&server);
         let power = client.get_room_power("!r").await.unwrap();
         assert_eq!(power.privileged_creators, vec!["@owner:x"]);
         assert_eq!(power.level_of("@owner:x"), i64::MAX);
@@ -1909,7 +1953,7 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path(
-                "/_matrix/client/v3/rooms/!r/state/m.room.power_levels/",
+                "/_matrix/client/v3/rooms/%21r/state/m.room.power_levels/",
             ))
             .and(header("authorization", "Bearer tok"))
             .and(query_param("user_id", "@bot:x"))
@@ -1917,14 +1961,14 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .and(path("/_matrix/client/v3/rooms/!r/state/m.room.create/"))
+            .and(path("/_matrix/client/v3/rooms/%21r/state/m.room.create/"))
             .and(header("authorization", "Bearer tok"))
             .and(query_param("user_id", "@bot:x"))
             .and(query_param("format", "event"))
             .respond_with(ResponseTemplate::new(create_status).set_body_json(create))
             .mount(&server)
             .await;
-        let client = HomeserverClient::new(server.uri(), "tok".into(), "@bot:x".into());
+        let client = client_of(&server);
         (server, client)
     }
 
@@ -1974,5 +2018,178 @@ mod tests {
         .await;
         assert!(c.bot_has_state_power("!r").await.is_err());
         assert!(c.bot_can_send_state("!r", "m.room.topic").await.is_err());
+    }
+
+    // ---------------------------------------------------------------
+    // Request paths: every part is encoded, once
+    // ---------------------------------------------------------------
+
+    /// A "room id" with everything that has a meaning in an address.
+    const ODD_ROOM: &str = "!a:b/c?d=#e%2F";
+    const ODD_ROOM_SENT: &str = "%21a%3Ab%2Fc%3Fd%3D%23e%252F";
+
+    /// The one request `call` makes, as `path` or `path?query`, exactly as sent.
+    async fn sent<T>(call: impl AsyncFnOnce(&HomeserverClient) -> T) -> String {
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"event_id": "$e"})))
+            .mount(&server)
+            .await;
+        let client = client_of(&server);
+        call(&client).await;
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        let url = &requests[0].url;
+        url[url::Position::BeforePath..url::Position::AfterQuery].to_string()
+    }
+
+    const AS_BOT: &str = "?user_id=%40bot%3Ax";
+
+    fn in_odd_room(rest: &str) -> String {
+        format!("/_matrix/client/v3/rooms/{ODD_ROOM_SENT}/{rest}{AS_BOT}")
+    }
+
+    #[tokio::test]
+    async fn send_state_event_encodes_room_type_and_key() {
+        let sent = sent(async |c| {
+            c.send_state_event(ODD_ROOM, "m/t", "@u:h/?", &json!({}))
+                .await
+        })
+        .await;
+        assert_eq!(sent, in_odd_room("state/m%2Ft/%40u%3Ah%2F%3F"));
+    }
+
+    #[tokio::test]
+    async fn send_message_encodes_the_room() {
+        let sent = sent(async |c| c.send_message(ODD_ROOM, "m.text", "hi").await).await;
+        let start = format!("/_matrix/client/v3/rooms/{ODD_ROOM_SENT}/send/m.room.message/");
+        assert!(sent.starts_with(&start), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn send_message_raw_encodes_the_room() {
+        let sent = sent(async |c| c.send_message_raw(ODD_ROOM, &json!({})).await).await;
+        let start = format!("/_matrix/client/v3/rooms/{ODD_ROOM_SENT}/send/m.room.message/");
+        assert!(sent.starts_with(&start), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn send_custom_event_encodes_room_and_type() {
+        let sent = sent(async |c| c.send_custom_event(ODD_ROOM, "m/t?", &json!({})).await).await;
+        let start = format!("/_matrix/client/v3/rooms/{ODD_ROOM_SENT}/send/m%2Ft%3F/");
+        assert!(sent.starts_with(&start), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn join_room_encodes_the_room() {
+        let sent = sent(async |c| c.join_room(ODD_ROOM).await).await;
+        assert_eq!(
+            sent,
+            format!("/_matrix/client/v3/join/{ODD_ROOM_SENT}{AS_BOT}")
+        );
+    }
+
+    #[tokio::test]
+    async fn membership_changes_encode_the_room() {
+        let (room, user) = (ODD_ROOM, "@u:h");
+        assert_eq!(
+            sent(async |c| c.invite_user(room, user).await).await,
+            in_odd_room("invite")
+        );
+        assert_eq!(
+            sent(async |c| c.kick_user(room, user, None).await).await,
+            in_odd_room("kick")
+        );
+        assert_eq!(
+            sent(async |c| c.ban_user(room, user, None).await).await,
+            in_odd_room("ban")
+        );
+        assert_eq!(
+            sent(async |c| c.unban_user(room, user).await).await,
+            in_odd_room("unban")
+        );
+    }
+
+    #[tokio::test]
+    async fn get_power_levels_encodes_the_room() {
+        let sent = sent(async |c| c.get_power_levels(ODD_ROOM).await).await;
+        assert_eq!(sent, in_odd_room("state/m.room.power_levels/"));
+    }
+
+    #[tokio::test]
+    async fn get_create_event_encodes_the_room() {
+        let sent = sent(async |c| c.get_create_event(ODD_ROOM).await).await;
+        assert_eq!(sent, in_odd_room("state/m.room.create/") + "&format=event");
+    }
+
+    #[tokio::test]
+    async fn get_stream_state_of_encodes_room_and_type() {
+        let sent = sent(async |c| c.get_stream_state_of(ODD_ROOM, "m/t").await).await;
+        assert_eq!(sent, in_odd_room("state/m%2Ft/"));
+    }
+
+    #[tokio::test]
+    async fn get_state_raw_encodes_room_type_and_key() {
+        let sent = sent(async |c| c.get_state_raw(ODD_ROOM, "m/t", "k#?").await).await;
+        assert_eq!(sent, in_odd_room("state/m%2Ft/k%23%3F"));
+    }
+
+    #[tokio::test]
+    async fn check_room_encrypted_encodes_the_room() {
+        let sent = sent(async |c| c.check_room_encrypted(ODD_ROOM).await).await;
+        assert_eq!(sent, in_odd_room("state/m.room.encryption/"));
+    }
+
+    #[tokio::test]
+    async fn get_joined_members_encodes_the_room() {
+        let sent = sent(async |c| c.get_joined_members(ODD_ROOM).await).await;
+        assert_eq!(sent, in_odd_room("joined_members"));
+    }
+
+    #[tokio::test]
+    async fn validate_openid_encodes_the_token() {
+        let sent = sent(async |c| c.validate_openid("a&b=c#d").await).await;
+        assert_eq!(
+            sent,
+            "/_matrix/federation/v1/openid/userinfo?access_token=a%26b%3Dc%23d"
+        );
+    }
+
+    /// A normal room: the homeserver decodes the parts to what the caller gave, and the empty
+    /// state key keeps its slash.
+    #[tokio::test]
+    async fn an_ordinary_room_id_arrives_unchanged() {
+        let sent = sent(async |c| {
+            let answer = c
+                .send_state_event("!abc:server", "m.room.topic", "", &json!({}))
+                .await;
+            assert_eq!(answer.unwrap(), "$e");
+        })
+        .await;
+        assert_eq!(
+            sent,
+            format!("/_matrix/client/v3/rooms/%21abc%3Aserver/state/m.room.topic/{AS_BOT}")
+        );
+        assert_eq!(
+            urlencoding::decode(sent.split_once('?').unwrap().0).unwrap(),
+            "/_matrix/client/v3/rooms/!abc:server/state/m.room.topic/"
+        );
+    }
+
+    /// The URL parser removes "." and "..", so no homeserver could receive them.
+    #[tokio::test]
+    async fn a_part_that_is_only_dots_is_refused_without_a_request() {
+        let server = MockServer::start().await;
+        let c = client_of(&server);
+        for dots in [".", ".."] {
+            assert!(c.join_room(dots).await.is_err());
+            assert!(
+                c.send_state_event("!a:b", dots, "", &json!({}))
+                    .await
+                    .is_err()
+            );
+            assert!(c.get_state_raw("!a:b", "m.room.topic", dots).await.is_err());
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 }

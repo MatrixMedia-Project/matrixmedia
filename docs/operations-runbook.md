@@ -169,6 +169,31 @@ forced re-auth, and Postgres `ALTER ROLE` choreography) and
 Key rule: rotation restarts use `docker compose up -d --force-recreate` —
 plain `restart` does **not** re-read env files.
 
+### Recordings
+
+mm-switch writes a recording to one WebM file on the `recordings-data` volume and makes the MP4 after the
+stream. mm-core keeps the rows and asks mm-switch for the rest.
+
+- **A restart of mm-switch during a recording** ends that part. Within about a minute the recording goes on in
+  a new part (`..._rec2`, `..._rec3`). After five parts in an hour, or five starts that fail, mm-core gives up,
+  logs the error `a recording has stopped while its stream goes on` with the reason, and the host has to press
+  record again. `a recording and its recorder disagree; pausing both` means that an answer to a press or a pause
+  was lost.
+- **A full disk** ends the recordings that are written to it, and nothing else. Watch
+  `mm_switch_recorder_write_errors_total`.
+- **MP4 files** are made one after another with 2 encoder threads, about 2.7 cores in all.
+  `MM_TRANSCODE_THREADS` changes the number of threads. A conversion may take three times the length of the
+  recording, at least 60 minutes; `MM_TRANSCODE_TIMEOUT_MIN` sets one fixed limit in minutes instead. Both are
+  environment variables of mm-switch.
+- **Files of a deleted recording** are removed by a loop with the heartbeat `recording_file_deletions`. A request
+  that fails is repeated after 5 minutes, then later and later, up to every 6 hours. After two days mm-core logs
+  the error `the files of a deleted recording are still there`. The open requests:
+
+```sql
+SELECT recording_id, attempts, last_error, requested_at, last_attempt_at
+FROM mm_recording_file_deletions ORDER BY requested_at LIMIT 50;
+```
+
 ### Retention Cleanup
 
 ```bash
@@ -176,6 +201,58 @@ plain `restart` does **not** re-read env files.
 curl -X POST http://admin:6168/_mm/admin/v1/recordings/cleanup \
   -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
+
+### Streaming Owner of a Room
+
+The first person who claims a room decides who may stream there and whether MatrixMedia is
+on. Claiming, and every later change, needs a member of the Matrix room with a power level
+of at least 50 and at least the room's `state_default`. A server without
+`MM_SYNAPSE_ADMIN_TOKEN` cannot check this and refuses these changes. A recorded owner who
+no longer manages the room can change nothing, and nobody else can until the claim is
+removed.
+
+List the recorded owners, and compare them with the people who manage each room in Matrix:
+
+```sql
+SELECT h.matrix_room_id, h.owner_user_id, h.mode,
+       cardinality(h.allowed_user_ids) AS allowed, h.updated_at,
+       c.mm_enabled, c.updated_by
+FROM mm_room_stream_hosts h
+LEFT JOIN mm_room_config c ON c.matrix_room_id = h.matrix_room_id
+WHERE h.owner_user_id IS NOT NULL
+ORDER BY h.updated_at DESC;
+```
+
+Remove a claim (the room id URL-encoded). The room is then open to every member again, and
+a person who manages it can claim it:
+
+```bash
+curl -X DELETE \
+  "http://admin:6168/_mm/admin/v1/rooms/%21abc123%3Aexample.com/stream-permissions" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+The answer names the previous owner; `mm_security_audit` keeps who removed the claim, with
+the old mode and allowlist. The MatrixMedia switch (`mm_room_config`) stays as it is.
+
+### Links Removed from Ads
+
+An ad's link has to be an `https://` link. The upgrade that brought this rule (migration V085)
+removed every other link from existing ads, `http://` ones included. The ads keep playing,
+without a link. The removed links are kept:
+
+```sql
+SELECT r.creative_id, c.owner_type, c.owner_id, c.title, c.status,
+       r.click_through_url AS removed_link, r.removed_at
+FROM mm_ad_removed_links r
+JOIN mm_ad_creatives c ON c.id = r.creative_id
+WHERE c.status <> 'deleted' AND c.click_through_url IS NULL
+ORDER BY r.removed_at DESC;
+```
+
+Ask the owner for an `https://` link and set it on the dashboard's Ads page, or upgrade an
+`http://` one yourself when the same page answers over `https://`. Do not open a removed link
+that does not start with `http`.
 
 ## Monitoring
 

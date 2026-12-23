@@ -145,9 +145,10 @@ type captionTimedSegment struct {
 
 // captionTranscriber turns one WAV window into text. The production
 // implementation POSTs to the supervised whisper-server sidecar; tests use
-// a fake.
+// a fake. It gives up when ctx ends, or a stopped tap would live on until the
+// server answers.
 type captionTranscriber interface {
-	Transcribe(wav []byte, t0 float64) (captionChunk, error)
+	Transcribe(ctx context.Context, wav []byte, t0 float64) (captionChunk, error)
 }
 
 // engineTranscriber POSTs multipart WAV to whisper-server /inference and
@@ -178,7 +179,7 @@ type whisperVerboseJSON struct {
 }
 
 // transcribeWindow sends one window and stamps it with its stream offset.
-func (t *engineTranscriber) transcribeWindow(wav []byte, t0 float64) (captionChunk, error) {
+func (t *engineTranscriber) transcribeWindow(ctx context.Context, wav []byte, t0 float64) (captionChunk, error) {
 	var body bytes.Buffer
 	w := multipart.NewWriter(&body)
 	fw, err := w.CreateFormFile("file", "chunk.wav")
@@ -193,7 +194,7 @@ func (t *engineTranscriber) transcribeWindow(wav []byte, t0 float64) (captionChu
 	if err := w.Close(); err != nil {
 		return captionChunk{}, err
 	}
-	req, err := http.NewRequest("POST", t.url+"/inference", &body)
+	req, err := http.NewRequestWithContext(ctx, "POST", t.url+"/inference", &body)
 	if err != nil {
 		return captionChunk{}, err
 	}
@@ -271,8 +272,9 @@ func newCaptionEngine(cfg captionConfig) *captionEngine {
 }
 
 // ensure dials the engine; error means "skip this window, try the next".
-func (e *captionEngine) ensure() error {
-	c, err := net.DialTimeout("tcp", e.addr(), 2*time.Second)
+func (e *captionEngine) ensure(ctx context.Context) error {
+	dialer := net.Dialer{Timeout: 2 * time.Second}
+	c, err := dialer.DialContext(ctx, "tcp", e.addr())
 	if err != nil {
 		return fmt.Errorf("live-captions: engine %s unreachable: %w", e.addr(), err)
 	}
@@ -313,16 +315,15 @@ type captionTap struct {
 	cancel context.CancelFunc
 	unsub  func()
 
-	mu          sync.Mutex
-	enoughAudio bool // ffmpeg child up and first packets forwarded
-	finals      []captionFinal
-	finalSeq    int
-	pending     string  // current interim text (normalised)
-	pendingT0   float64 // == pendingT1 until the text repeats
-	pendingT1   float64
-	stable      int // consecutive windows reproducing pending
-	epoch       int // tap lifetime id; clocks restart per tap
-	clockSec    float64
+	mu        sync.Mutex
+	finals    []captionFinal
+	finalSeq  int
+	pending   string  // current interim text (normalised)
+	pendingT0 float64 // == pendingT1 until the text repeats
+	pendingT1 float64
+	stable    int // consecutive windows reproducing pending
+	epoch     int // tap lifetime id; clocks restart per tap
+	clockSec  float64
 	// Open recording window in tap-clock seconds; live overlay needs no
 	// window, so a live-only tap has winOpen == false.
 	winOpen    bool
@@ -330,68 +331,57 @@ type captionTap struct {
 	finalsFile *os.File
 	fileMu     sync.Mutex
 
-	ffmpeg     *exec.Cmd
-	ffmpegPort int
-	sdpPath    string
-	udpConn    *net.UDPConn
+	// packets carries the audio from the fan-out (onPacket) to decodeLoop, which the first
+	// packet starts.
+	packets      chan captionPacket
+	loopOnce     sync.Once
+	startDecoder func(ctx context.Context, payloadType uint8) (*captionDecoder, error)
+	retryAfter   time.Duration // pause after a decoder failed to start or ended by itself
 }
 
-// udpWrite forwards one RTP packet; UDP loopback never blocks.
-func (t *captionTap) udpWrite(raw []byte) {
-	t.mu.Lock()
-	udp := t.udpConn
-	t.mu.Unlock()
-	if udp == nil {
-		return
-	}
-	_, _ = udp.Write(raw)
-}
+// captionPacketQueue is about five seconds of Opus: enough for the start of the decoder.
+const captionPacketQueue = 256
+
+// captionDecoderRetry is retryAfter in production.
+const captionDecoderRetry = 5 * time.Second
 
 // ---------------------------------------------------------------------------
 // Window processing: PCM -> engine -> interim/final -> viewers + finals file
 // ---------------------------------------------------------------------------
 
-// pcmLoop reads decoder PCM and processes sliding windows sequentially.
-// Sequential POSTs are the backpressure: a slow engine delays windows
-// instead of queueing them.
-func (t *captionTap) pcmLoop(stdout io.Reader) {
-	defer t.stopFFmpeg()
-	var pcm []byte
-	processed := 0
+// pcmLoop reads one decoder's PCM until its end and processes sliding windows
+// sequentially. base is the tap clock at its first sample; the clock at its last one is
+// returned. Sequential POSTs are the backpressure: a slow engine delays windows instead of
+// queueing them.
+//
+// Only audio a later window still needs is kept: never more than one window plus one read.
+func (t *captionTap) pcmLoop(stdout io.Reader, base float64) float64 {
 	buf := make([]byte, 32000)
-	for {
-		select {
-		case <-t.ctx.Done():
-			t.flushPending()
-			return
-		default:
-		}
+	pcm := make([]byte, 0, t.window+len(buf))
+	dropped := 0 // bytes of this decoder's output that were before pcm[0]
+	clock := func(offset int) float64 { return base + float64(dropped+offset)/captionPCMBytesPerSec }
+	for t.ctx.Err() == nil {
 		n, err := stdout.Read(buf)
-		if n > 0 {
-			pcm = append(pcm, buf[:n]...)
-		}
-		for len(pcm)-processed >= t.window {
-			win := pcm[processed : processed+t.window]
-			t0 := float64(processed) / captionPCMBytesPerSec
-			processed += t.shift
-			t.processWindow(win, t0)
-		}
-		// Bound memory when the engine stalls: keep the last two windows.
-		if excess := len(pcm) - processed - 2*t.window; excess > 0 {
-			pcm = append([]byte(nil), pcm[len(pcm)-2*t.window:]...)
-			processed = 0
+		pcm = append(pcm, buf[:n]...)
+		for len(pcm) >= t.window {
+			t.processWindow(pcm[:t.window], clock(0))
+			pcm = pcm[:copy(pcm, pcm[t.shift:])]
+			dropped += t.shift
 		}
 		if err != nil {
-			// Decoder exited (stop or crash): file the tail, then end.
-			t.flushPending()
-			return
+			break // the decoder ended (stop or crash)
 		}
 	}
+	t.flushPending()
+	return clock(len(pcm))
 }
 
 // processWindow transcribes one window and folds it into interim/finals.
 func (t *captionTap) processWindow(pcm []byte, t0 float64) {
-	chunk, err := t.transcribe.Transcribe(encodeWAV(pcm), t0)
+	chunk, err := t.transcribe.Transcribe(t.ctx, encodeWAV(pcm), t0)
+	if t.ctx.Err() != nil {
+		return // stopped meanwhile: the captions are off, and what was pending is stored
+	}
 	if err != nil {
 		log.Printf("[live-captions:%s] window @%.0fs skipped: %v", t.sourceID, t0, err)
 		return
@@ -501,19 +491,56 @@ func (t *captionTap) appendFinal(f captionFinal) {
 // attachRecording binds the tap to a recording and opens a recording
 // window at the current tap clock. No-op for a live-only tap ("").
 // Idempotent: re-attaching the same recording (resume) only opens a
-// window when none is open, so pre-record speech is never saved.
+// window when none is open, so pre-record speech is never saved. A different
+// recording gets a file of its own: the window and the file of the one before
+// are closed first.
 func (t *captionTap) attachRecording(recordingID string) {
 	if recordingID == "" {
 		return
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.recording = recordingID
+	if t.ctx.Err() != nil {
+		return // stopped: nothing would close the file any more
+	}
+	if t.recording != recordingID {
+		t.endRecordingLocked()
+		t.recording = recordingID
+	}
 	t.openFinalsFile()
 	if !t.winOpen {
 		t.winOpen = true
 		t.winStart = t.clockSec
 	}
+}
+
+// detachRecording is the end of attachRecording for recordingID (see endRecordingLocked). A
+// no-op when the tap has another recording.
+func (t *captionTap) detachRecording(recordingID string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.recording == recordingID {
+		t.endRecordingLocked()
+	}
+}
+
+// endRecording is detachRecording for whichever recording the tap has.
+func (t *captionTap) endRecording() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.endRecordingLocked()
+}
+
+// endRecordingLocked stores what is still pending, closes the window and the file, and takes
+// the recording off the tap. For the viewers nothing changes: the text is still pending, and
+// becomes their final line when its time comes.
+func (t *captionTap) endRecordingLocked() {
+	if t.pending != "" {
+		t.appendFinal(captionFinal{T0: t.pendingT0, T1: t.pendingT1, Text: t.pending, Language: "en", Epoch: t.epoch})
+	}
+	t.closeWindowLocked(t.clockSec)
+	t.closeFinalsFile()
+	t.recording = ""
 }
 
 // pauseRecording closes the open recording window, if any. The tap keeps
@@ -578,6 +605,15 @@ func (t *captionTap) openFinalsFile() {
 		return
 	}
 	t.finalsFile = f
+}
+
+func (t *captionTap) closeFinalsFile() {
+	t.fileMu.Lock()
+	defer t.fileMu.Unlock()
+	if t.finalsFile != nil {
+		_ = t.finalsFile.Close()
+		t.finalsFile = nil
+	}
 }
 
 // liveFinalsDir defaults to the switch recording root so finals land next
@@ -717,8 +753,9 @@ func renderLiveVTT(recordingID string) (string, error) {
 	return writeLiveVTT(recordingID, mapFinalsToWindows(finals, windows))
 }
 
-// stop cancels the tap: subscription removed, ffmpeg killed, SDP removed,
-// finals file closed (content stays for finalise).
+// stop cancels the tap: subscription removed, finals file closed (content stays for
+// finalise). The cancelled context ends the decoder, also one that is just starting, and
+// the request to the speech server, and decodeLoop cleans up after them.
 func (t *captionTap) stop() {
 	t.cancel()
 	t.mu.Lock()
@@ -728,13 +765,7 @@ func (t *captionTap) stop() {
 	if unsub != nil {
 		unsub()
 	}
-	t.stopFFmpeg()
-	t.fileMu.Lock()
-	if t.finalsFile != nil {
-		_ = t.finalsFile.Close()
-		t.finalsFile = nil
-	}
-	t.fileMu.Unlock()
+	t.closeFinalsFile()
 }
 
 // ---------------------------------------------------------------------------
@@ -812,6 +843,33 @@ func (ms *MediaSwitch) AttachCaptionRecording(sourceID, recordingID string) {
 	tap.attachRecording(recordingID)
 }
 
+// attachCaptionsTo is AttachCaptionRecording for the source's recorder (nil: none). Only a
+// recording that is running gets the captions; otherwise they stay live only.
+func (ms *MediaSwitch) attachCaptionsTo(sourceID string, rec *WebMRecorder) {
+	recordingID := ""
+	if rec != nil {
+		// Held across the check: the files of a recording that has failed may be deleted at
+		// any time, and attaching must not create one anew.
+		release, ok := recordingsInUse.hold(rec.ID())
+		defer release()
+		if ok && rec.State() == RecordingActive {
+			recordingID = rec.ID()
+		}
+	}
+	ms.AttachCaptionRecording(sourceID, recordingID)
+	if recordingID == "" {
+		return
+	}
+	// Whoever paused or closed the recording since the check found no captions to stop.
+	switch rec.State() {
+	case RecordingActive:
+	case RecordingPaused:
+		ms.PauseCaptionRecording(sourceID)
+	default:
+		ms.EndCaptionRecording(sourceID, recordingID)
+	}
+}
+
 // nextCaptionEpochLocked hands out the next tap lifetime id for a source.
 // A toggle off/on restarts the tap clock, so each lifetime needs its own
 // epoch for the finalise path to map times.
@@ -829,6 +887,17 @@ func (ms *MediaSwitch) nextCaptionEpochLocked(sourceID string) int {
 // explicit recording binding.
 func (ms *MediaSwitch) MaybeStartCaptionTap(sourceID, recordingID string) {
 	ms.AttachCaptionRecording(sourceID, recordingID)
+}
+
+// EndCaptionRecording takes the finished recording off the source's tap. The live overlay
+// goes on, but nothing said from now on is stored.
+func (ms *MediaSwitch) EndCaptionRecording(sourceID, recordingID string) {
+	ms.mu.RLock()
+	tap := ms.captionTaps[sourceID]
+	ms.mu.RUnlock()
+	if tap != nil {
+		tap.detachRecording(recordingID)
+	}
 }
 
 // PauseCaptionRecording closes the tap's open recording window, if any.
@@ -856,40 +925,41 @@ func (ms *MediaSwitch) attachCaptionIfOptedIn(id string) {
 	src, hasSrc := ms.sources[id]
 	rec := ms.recorders[id]
 	ms.mu.RUnlock()
-	// Only an active recording opens a caption recording window: one the host paused
-	// stays paused across a re-publish. State() is read outside ms.mu (recorder lock).
-	var recordingID string
-	if rec != nil && rec.State() == RecordingActive {
-		recordingID = rec.ID()
-	}
 	wsrc, ok := src.(*WebRTCSource)
 	if !ok || !hasSrc {
 		return
 	}
 	if hasTap && tap != nil {
 		tap.resubscribe(wsrc)
-		tap.attachRecording(recordingID)
-		return
 	}
-	ms.AttachCaptionRecording(id, recordingID)
+	// Only an active recording opens a caption recording window: one the host paused
+	// stays paused across a re-publish.
+	ms.attachCaptionsTo(id, rec)
 }
 
 // StopCaptionTap detaches the pipeline; persisted finals and closed
 // windows stay for finalise. The tail is flushed synchronously inside the
 // still-open window so toggle-off keeps the recorded span to the toggle.
 func (ms *MediaSwitch) StopCaptionTap(sourceID string) {
+	ms.mu.RLock()
+	tap := ms.captionTaps[sourceID]
+	ms.mu.RUnlock()
+	if tap == nil {
+		return
+	}
+	tap.cancel() // first, so that no recording is attached to it any more
+	// While the tap can still be found: a finalise at the same moment waits for this in
+	// EndCaptionRecording, and reads the file only then.
+	tap.endRecording()
 	ms.mu.Lock()
-	tap, ok := ms.captionTaps[sourceID]
-	if ok {
+	if ms.captionTaps[sourceID] == tap {
 		delete(ms.captionTaps, sourceID)
 	}
 	ms.mu.Unlock()
-	if ok && tap != nil {
-		tap.flushPending()
-		tap.pauseRecording()
-		tap.stop()
-		log.Printf("[live-captions:%s] tap stopped", sourceID)
-	}
+	tap.flushPending() // for the viewers
+	tap.pauseRecording()
+	tap.stop()
+	log.Printf("[live-captions:%s] tap stopped", sourceID)
 }
 
 // emitCaptionBatch best-effort-sends a caption message to every viewer of
@@ -919,32 +989,14 @@ func (v *Viewer) sendControlText(what, msg string) {
 	}
 }
 
-func (t *captionTap) stopFFmpeg() {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.ffmpeg != nil && t.ffmpeg.Process != nil {
-		_ = t.ffmpeg.Process.Kill()
-		t.ffmpeg = nil
-	}
-	if t.udpConn != nil {
-		_ = t.udpConn.Close()
-		t.udpConn = nil
-	}
-	if t.sdpPath != "" {
-		_ = os.Remove(t.sdpPath)
-		t.sdpPath = ""
-	}
-	t.enoughAudio = false
-}
-
 //
 
 // captionTranscriber turns one WAV window into text.
-func (t *engineTranscriber) Transcribe(wav []byte, t0 float64) (captionChunk, error) {
-	if err := t.engine.ensure(); err != nil {
+func (t *engineTranscriber) Transcribe(ctx context.Context, wav []byte, t0 float64) (captionChunk, error) {
+	if err := t.engine.ensure(ctx); err != nil {
 		return captionChunk{}, err
 	}
-	return t.transcribeWindow(wav, t0)
+	return t.transcribeWindow(ctx, wav, t0)
 }
 
 // newCaptionTap wires a tap; it subscribes and spawns ffmpeg lazily.
@@ -960,43 +1012,111 @@ func newCaptionTap(ms *MediaSwitch, sourceID, recording string, tr captionTransc
 		shift:      int(cfg.ShiftSecs * captionPCMBytesPerSec),
 		ctx:        ctx,
 		cancel:     cancel,
+
+		packets:      make(chan captionPacket, captionPacketQueue),
+		startDecoder: startFFmpegDecoder,
+		retryAfter:   captionDecoderRetry,
 	}
 }
 
+// shortID is the beginning of a source id, for the segment ids that go to the apps.
 func shortID(id string) string {
-	if i := strings.Index(id, "-"); i > 0 {
-		return id[:8]
-	}
-	if len(id) > 8 {
-		return id[:8]
-	}
-	return id
+	return id[:min(len(id), 8)]
 }
 
-// onPacket fans audio RTP packets to the ffmpeg child over UDP loopback.
-// Video is ignored. The ffmpeg child starts on the first audio packet, when
-// the payload type is known.
+// captionPacket is one audio RTP packet, copied out of the source's buffer.
+type captionPacket struct {
+	raw         []byte
+	payloadType uint8
+}
+
+// captionDecoder is one running Opus -> 16 kHz mono PCM decoder.
+type captionDecoder struct {
+	pcm  io.Reader        // ends when the decoder does
+	send func(rtp []byte) // must not block for long; an error is a lost packet
+	stop func()           // ends the decoder and frees all it used; pcm is not read any more
+}
+
+// onPacket hands the source's audio to decodeLoop. It runs on the fan-out goroutine, so
+// every viewer waits for it: it never blocks, and a full queue drops the packet.
 func (t *captionTap) onPacket(kind string, pkt *rtp.Packet) {
 	if kind == "video" || t.ctx.Err() != nil {
 		return
-	}
-	t.mu.Lock()
-	ready := t.enoughAudio
-	t.mu.Unlock()
-	if !ready {
-		if err := t.startFFmpeg(pkt.PayloadType); err != nil {
-			log.Printf("[live-captions:%s] ffmpeg unavailable, tap idle: %v", t.sourceID, err)
-			return
-		}
-		t.mu.Lock()
-		t.enoughAudio = true
-		t.mu.Unlock()
 	}
 	raw, err := pkt.Marshal()
 	if err != nil {
 		return
 	}
-	t.udpWrite(raw)
+	t.loopOnce.Do(func() { go t.decodeLoop() })
+	select {
+	case t.packets <- captionPacket{raw: raw, payloadType: pkt.PayloadType}:
+	default:
+	}
+}
+
+// decodeLoop runs the tap's decoder, one at a time, until the tap is stopped. The first
+// packet starts it, because only a packet tells the payload type.
+func (t *captionTap) decodeLoop() {
+	var clock float64
+	for {
+		var first captionPacket
+		select {
+		case <-t.ctx.Done():
+			return
+		case first = <-t.packets:
+		}
+		dec, err := t.startDecoder(t.ctx, first.payloadType)
+		ended := time.Now()
+		if err == nil {
+			log.Printf("[live-captions:%s] decoder up (opus pt=%d)", t.sourceID, first.payloadType)
+			clock = t.decode(dec, first, clock)
+			ended = time.Now()
+		}
+		if t.ctx.Err() != nil {
+			return
+		}
+		log.Printf("[live-captions:%s] no decoder, next try in %s (start error: %v)", t.sourceID, t.retryAfter, err)
+		if !t.skipPackets(t.retryAfter) {
+			return
+		}
+		// The programme went on meanwhile, and so does the clock.
+		clock += time.Since(ended).Seconds()
+	}
+}
+
+// decode feeds one decoder until it ends, and returns the tap clock at its end.
+func (t *captionTap) decode(dec *captionDecoder, first captionPacket, clock float64) float64 {
+	done := make(chan struct{})
+	go func() {
+		dec.send(first.raw)
+		for {
+			select {
+			case <-done:
+				return
+			case p := <-t.packets:
+				dec.send(p.raw)
+			}
+		}
+	}()
+	clock = t.pcmLoop(dec.pcm, clock)
+	close(done)
+	dec.stop()
+	return clock
+}
+
+// skipPackets drops the audio of the next d. It returns false when the tap was stopped.
+func (t *captionTap) skipPackets(d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	for {
+		select {
+		case <-t.ctx.Done():
+			return false
+		case <-timer.C:
+			return true
+		case <-t.packets:
+		}
+	}
 }
 
 // buildCaptionSDP describes the loopback Opus stream for ffmpeg.
@@ -1021,62 +1141,67 @@ func pickLoopbackPort() (int, error) {
 	return pc.LocalAddr().(*net.UDPAddr).Port, nil
 }
 
-// startFFmpeg spawns the Opus->PCM decoder for this tap.
-func (t *captionTap) startFFmpeg(payloadType uint8) error {
+// startFFmpegDecoder starts ffmpeg as the decoder, listening on a loopback UDP port. It
+// takes a moment (see below), so it must not run on a fan-out goroutine. ctx ends it at any
+// time, also during the start.
+func startFFmpegDecoder(ctx context.Context, payloadType uint8) (*captionDecoder, error) {
 	port, err := pickLoopbackPort()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	sdp, err := os.CreateTemp("", "cap-*.sdp")
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if _, err := sdp.WriteString(buildCaptionSDP(port, payloadType)); err != nil {
-		_ = os.Remove(sdp.Name())
-		return err
+	removeSDP := func() { _ = os.Remove(sdp.Name()) }
+	_, err = sdp.WriteString(buildCaptionSDP(port, payloadType))
+	if cerr := sdp.Close(); err == nil {
+		err = cerr
 	}
-	_ = sdp.Close()
+	if err != nil {
+		removeSDP()
+		return nil, err
+	}
 	udp, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: port})
 	if err != nil {
-		_ = os.Remove(sdp.Name())
-		return err
+		removeSDP()
+		return nil, err
 	}
-	cmd := exec.CommandContext(t.ctx, "ffmpeg",
+	cmd := exec.CommandContext(ctx, "ffmpeg",
 		"-hide_banner", "-loglevel", "error",
 		"-protocol_whitelist", "file,rtp,udp",
 		"-f", "sdp", "-i", sdp.Name(),
 		"-ar", "16000", "-ac", "1", "-f", "s16le", "pipe:1")
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		udp.Close()
-		_ = os.Remove(sdp.Name())
-		return err
-	}
 	// The process's stderr file itself, as it always was in a running switch. Not
 	// log.Writer(): that is the share grant redactor now (log_redact.go), which is
-	// not a file, so os/exec would open a pipe for it, and nothing here calls Wait
-	// to close one. ffmpeg prints no viewer or source ids.
+	// not a file, so os/exec would open a pipe for it. ffmpeg prints no viewer or
+	// source ids.
 	cmd.Stderr = os.Stderr
-	if err := cmd.Start(); err != nil {
+	stdout, err := cmd.StdoutPipe()
+	if err == nil {
+		err = cmd.Start()
+	}
+	if err != nil {
 		udp.Close()
-		_ = os.Remove(sdp.Name())
-		return err
+		removeSDP()
+		return nil, err
 	}
-	t.mu.Lock()
-	t.ffmpeg = cmd
-	t.ffmpegPort = port
-	t.sdpPath = sdp.Name()
-	t.udpConn = udp
-	t.mu.Unlock()
-	// Give ffmpeg a beat to bind before packets arrive; loss here only
-	// trims the stream head, which the first window absorbs anyway.
-	time.Sleep(300 * time.Millisecond)
-	go t.pcmLoop(stdout)
-	if t.recording != "" {
-		t.openFinalsFile()
+	dec := &captionDecoder{
+		pcm:  stdout,
+		send: func(raw []byte) { _, _ = udp.Write(raw) },
+		stop: func() {
+			udp.Close()
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait() // or it stays a zombie process
+			removeSDP()
+		},
 	}
-	log.Printf("[live-captions:%s] tap up (opus pt=%d, ffmpeg -> 16k mono)", t.sourceID, payloadType)
-	return nil
+	// Give ffmpeg a beat to bind before packets arrive; the packets wait in the queue.
+	select {
+	case <-time.After(300 * time.Millisecond):
+		return dec, nil
+	case <-ctx.Done():
+		dec.stop()
+		return nil, ctx.Err()
+	}
 }
-
-//

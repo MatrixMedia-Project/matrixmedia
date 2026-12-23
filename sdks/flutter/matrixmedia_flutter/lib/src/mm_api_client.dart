@@ -48,6 +48,10 @@ class MMApiClient {
 
   MMEventNamespaceAnnouncement? _eventNamespaces;
 
+  /// How long a request may take, its answer included. After that it fails
+  /// with [MMException.network]. The server may still carry it out.
+  static const requestTimeout = Duration(seconds: 15);
+
   MMApiClient({
     required this.baseUrl,
     http.Client? httpClient,
@@ -110,38 +114,22 @@ class MMApiClient {
     await _waitForClientHeader();
     final headers = {..._headersFor(uri), ...?extraHeaders};
 
-    late http.Response res;
-    switch (method) {
-      case 'GET':
-        res = await _http.get(uri, headers: headers);
-        break;
-      case 'POST':
-        res = await _http.post(
-          uri,
-          headers: headers,
-          body: body != null ? jsonEncode(body) : null,
+    final encoded = body != null ? jsonEncode(body) : null;
+    final res =
+        await switch (method) {
+          'GET' => _http.get(uri, headers: headers),
+          'POST' => _http.post(uri, headers: headers, body: encoded),
+          'PUT' => _http.put(uri, headers: headers, body: encoded),
+          'PATCH' => _http.patch(uri, headers: headers, body: encoded),
+          'DELETE' => _http.delete(uri, headers: headers),
+          _ => throw MMException.network('Unknown method: $method'),
+        }.timeout(
+          requestTimeout,
+          // Not sent again: the server may have done it already.
+          onTimeout: () => throw MMException.network(
+            'No answer within ${requestTimeout.inSeconds} seconds',
+          ),
         );
-        break;
-      case 'PUT':
-        res = await _http.put(
-          uri,
-          headers: headers,
-          body: body != null ? jsonEncode(body) : null,
-        );
-        break;
-      case 'PATCH':
-        res = await _http.patch(
-          uri,
-          headers: headers,
-          body: body != null ? jsonEncode(body) : null,
-        );
-        break;
-      case 'DELETE':
-        res = await _http.delete(uri, headers: headers);
-        break;
-      default:
-        throw MMException.network('Unknown method: $method');
-    }
 
     final Map<String, dynamic> data;
     if (res.body.isEmpty) {

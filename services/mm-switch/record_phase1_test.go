@@ -64,7 +64,7 @@ func (s *stubBlockWriter) Close() error { return nil }
 
 func newTestRecorder(t *testing.T, src *WebRTCSource, id string) *WebMRecorder {
 	t.Helper()
-	rec, err := NewWebMRecorder(id, filepath.Join(t.TempDir(), id+".webm"), src)
+	rec, err := NewWebMRecorder(id, filepath.Join(t.TempDir(), id+".webm"), src, func() {})
 	if err != nil {
 		t.Fatalf("NewWebMRecorder: %v", err)
 	}
@@ -223,8 +223,9 @@ func TestBlockedWriterDropsInsteadOfStalling(t *testing.T) {
 }
 
 // Rollback flag: MM_SWITCH_RECORDER_ISOLATION=inline restores the
-// legacy synchronous path — writes on the calling goroutine, write
-// errors logged/counted but never failing the recording.
+// legacy synchronous path — writes on the calling goroutine, errors of a
+// track logged/counted but never failing the recording. (The muxer's tracks
+// report none; for the errors of the disk see record_disk_test.go.)
 func TestInlineModeRestoresLegacyBehavior(t *testing.T) {
 	t.Setenv(recorderIsolationEnv, recorderModeInline)
 

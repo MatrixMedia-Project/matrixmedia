@@ -1,6 +1,6 @@
 //! Search and categories answer on a server with payments off (SEARCH-4).
 //!
-//! `AppState.pg_pool` is `None` without monetization; the catalogue reads `signup_pool`.
+//! `AppState::payments_pool` is `None` then; the catalogue reads `db_pool`.
 //! Needs a real Postgres: skips without `MM_DATABASE_URL`, fails loudly with `MM_REQUIRE_DB`.
 
 use std::collections::HashMap;
@@ -127,7 +127,7 @@ async fn start_with(per_minute: u32, tweak: impl FnOnce(&mut Config)) -> Option<
 
     assert!(!config.monetization.enabled, "payments must be off for this test");
     let hs_client = HomeserverClient::new(hs_url, String::new(), "@bot:example.org".into());
-    let signup_pool = db.pool().clone();
+    let db_pool = db.pool().clone();
     // The shared engine the hooks invalidate: tests read trending through it.
     let trending = Arc::new(mm_recommendations::TrendingEngine::new(
         pool.clone(),
@@ -143,7 +143,7 @@ async fn start_with(per_minute: u32, tweak: impl FnOnce(&mut Config)) -> Option<
         settings,
         metrics: Metrics::new(),
         started_at: std::time::Instant::now(),
-        pg_pool: None,
+        payments_on: false,
         stripe_client: None,
         payment_registry: None,
         lnurl_client: mm_payment::lnurl::LnurlPayClient::new(),
@@ -159,7 +159,7 @@ async fn start_with(per_minute: u32, tweak: impl FnOnce(&mut Config)) -> Option<
             DEAD,
             String::new(),
         )),
-        signup_pool,
+        db_pool,
         announcement_cache: Arc::new(moka::future::Cache::builder().max_capacity(1).build()),
         feed_cache: Arc::new(moka::future::Cache::builder().max_capacity(10).build()),
         feed_limiter: mm_api::rate_limit::SignupRateLimiter::new(1800),
@@ -2863,6 +2863,12 @@ async fn room_manager_can_unlist_but_only_the_host_relists() {
         StatusCode::OK,
         serde_json::json!({ "users": { manager.clone(): 50 } }),
     );
+    // A manager is somebody who is in the room.
+    server.stub.answer_get(
+        &format!("/users/{manager}/joined_rooms"),
+        StatusCode::OK,
+        serde_json::json!({ "joined_rooms": [f.channel.clone()] }),
+    );
     // The manager check reads the create event too (room v12 creators); a v10 room has
     // no privileged creators, so only the power levels above count.
     server.stub.answer_get(
@@ -3938,9 +3944,7 @@ async fn stream_end_writes_no_vod_row_for_a_stream_unlisted_meanwhile() {
     let pool = &server.pool;
     let origin = Config::default().matrix.server_name.clone();
     let cfg = server.state.config();
-    let mut ctx = mm_api::stream_lifecycle::EndContext::from_state(&server.state, &cfg);
-    // Recording rows (and so vod rows at the end) need the raw pool.
-    ctx.pg_pool = Some(pool);
+    let ctx = mm_api::stream_lifecycle::EndContext::from_state(&server.state, &cfg);
     let (listed, unlisted) = (live_fixture(&server).await, live_fixture(&server).await);
     for f in [&listed, &unlisted] {
         let pk: i64 = sqlx::query_scalar("SELECT room_id FROM mm_streams WHERE id = $1")

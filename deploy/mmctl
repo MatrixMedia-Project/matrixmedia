@@ -4,7 +4,7 @@ MM_ROOT="${MM_ROOT:-/opt/mm}"
 HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 # shellcheck disable=SC1090
 # preflight: `check` uses its check_min.
-for f in common preflight secrets render up smoke backup bootstrap rotate lifecycle build fakestripe; do source "$HERE/lib/$f.sh"; done
+for f in common preflight secrets render up smoke backup bootstrap rotate lifecycle refresh build fakestripe; do source "$HERE/lib/$f.sh"; done
 compose_env_files
 DC=(docker compose "${MM_ENV_FILES[@]}" -f "$MM_ROOT/docker-compose.yml" -p matrixmedia)
 
@@ -13,15 +13,19 @@ usage() {
 usage: mmctl <command>
 
   run           status | start | stop | restart [svc] | logs [svc]
-  day-2         check | backup [--media] | upgrade [--to <tag>] | restore [archive] | secrets
+  day-2         check | backup [--media] | upgrade [--to <tag>] | upgrade --dry-run
+                restore [archive] | secrets
   maintenance   rotate <secret> [--dry-run] | renew-certs | init | version | fakestripe-seed
   cutover       build [src] — natively build first-party images (no registry)
   teardown      uninstall [--purge]
 
   check       health report; changes nothing
   backup      config, secrets, signing key + both databases. --media adds uploads + recordings.
-              Keeps MM_BACKUP_KEEP_DAYS days (default 14) of backups.
-  upgrade     BACKS UP FIRST, then re-pulls the installed release + rolls + smokes.
+              Keeps MM_BACKUP_KEEP_DAYS days (default 14) of backups and the newest
+              MM_BACKUP_KEEP_MEDIA (2) of media. --nightly on|off runs one every night.
+  upgrade     BACKS UP FIRST, then re-pulls the installed release + renews its configuration
+              files + rolls + smokes. A file you edited stays, with the new version beside it.
+              --dry-run says which configuration files would change, and changes nothing.
               --to <tag> moves to another release: downloads it, backs up, runs its installer.
               Aborts if the backup fails.
   restore     roll back to a backup. The DB rolls FORWARD ONLY — this is the only way back.
@@ -44,18 +48,29 @@ case "$cmd" in
   restart)  fleet_runner_guard restart "$@" && "${DC[@]}" restart "$@" ;;
   logs)     "${DC[@]}" logs --tail=200 "$@" ;;
   update)   fleet_runner_guard update && "${DC[@]}" pull && "${DC[@]}" up -d ;;
-  backup)   backup "$@" ;;
-  rotate)   rotate_cmd "$@" ;;
-  init)      mm_init ;;
+  # The verbs with start_run or lock_server make, replace or save files in $MM_ROOT: one at a time.
+  backup)
+    # --nightly on|off only writes or removes the cron job.
+    if [ "${1:-}" != --nightly ]; then start_run "mmctl backup"; fi
+    backup "$@" ;;
+  rotate)
+    case " $* " in *" --dry-run "*|*" --list "*) ;; *) start_run "mmctl rotate"; assert_env_readable ;; esac
+    rotate_cmd "$@" ;;
+  init)      start_run "mmctl init"; assert_env_readable; mm_init ;;
   check)     mm_check ;;
   upgrade)
+    # Nothing may be left over: `--to <tag> --dry-run` would otherwise be a real upgrade.
+    case "${1:-}:$#" in
+      :0|--to:[12]|--to=*:1|--dry-run:1) ;;
+      *) die "cannot do: upgrade $* (usage: mmctl upgrade [--to <tag>] | mmctl upgrade --dry-run, which shows what a plain upgrade does to the configuration files)" ;;
+    esac
     case "${1:-}" in
-      "")     mm_upgrade ;;
-      --to)   mm_upgrade_to "${2:-}" ;;
-      --to=*) mm_upgrade_to "${1#--to=}" ;;
-      *)      die "unknown option $1 (usage: mmctl upgrade [--to <tag>])" ;;
+      "")        start_run "mmctl upgrade"; mm_upgrade ;;
+      --to)      start_run "mmctl upgrade --to"; mm_upgrade_to "${2:-}" ;;
+      --to=*)    start_run "mmctl upgrade --to"; mm_upgrade_to "${1#--to=}" ;;
+      --dry-run) mm_upgrade_dry_run ;;
     esac ;;
-  restore)   mm_restore "$@" ;;
+  restore)   lock_server "mmctl restore"; mm_restore "$@" ;;
   uninstall) mm_uninstall "$@" ;;
   secrets)   mm_secrets ;;
   doctor)

@@ -173,10 +173,8 @@ pub async fn run(
     let media_storage = Arc::<dyn MediaStorage>::from(storage);
 
     // ---------------------------------------------------------------
-    // 6. Appservice handler — wired with the always-present signup pool
-    //    so the newsfeed indexer fan-out has a Postgres connection. The
-    //    `signup_pool` (cloned a few lines below) is the right pool here
-    //    because it exists regardless of monetization enablement.
+    // 6. Appservice handler — wired with the database pool, so the newsfeed
+    //    indexer fan-out has a Postgres connection.
     // ---------------------------------------------------------------
     //    ADR-0011: it reads the built-in namespaces plus the configured one and
     //    every namespace this server has written (read once here; both
@@ -242,9 +240,8 @@ pub async fn run(
     // Each Stripe webhook in flight holds two of its connections: size the
     // webhook slots for this pool, so a burst cannot starve API traffic.
     mm_api::monetization::init_webhook_slots(db.pool().options().get_max_connections());
-    let signup_pool = db.pool().clone();
-    let pg_pool_clone = db.pool().clone();
-    let (pg_pool, stripe_client, payment_registry, entitlement_service) =
+    let db_pool = db.pool().clone();
+    let (stripe_client, payment_registry, entitlement_service) =
         if config.monetization.enabled {
             // Last check before the keys are used, with the same rules and build policy
             // (release build, MM_ALLOW_MOCK) the settings overlay applied: a stored value
@@ -319,7 +316,7 @@ pub async fn run(
             let ent_service = if config.monetization.subscriptions_enabled {
                 info!("Entitlement service initialized (subscriptions enabled)");
                 Some(Arc::new(EntitlementService::new(
-                    pg_pool_clone.clone(),
+                    db_pool.clone(),
                     redis_cache.clone(),
                     Some(metrics.redis_fallback_total.clone()),
                 )))
@@ -328,15 +325,18 @@ pub async fn run(
             };
 
             (
-                Some(pg_pool_clone),
                 Some(stripe),
                 Some(Arc::new(registry)),
                 ent_service,
             )
         } else {
             info!("Monetization disabled -- skipping Stripe init");
-            (None, None, None, None)
+            (None, None, None)
         };
+    // What works only with payments goes by this, not by the setting: it is never on without
+    // the Stripe client and the registry that were made above.
+    let payments_on = stripe_client.is_some() && payment_registry.is_some();
+    let payments_pool = payments_on.then(|| db_pool.clone());
 
     // ---------------------------------------------------------------
     // 8. Build shared AppState
@@ -345,7 +345,7 @@ pub async fn run(
     // 8a. Advertising engine (Phase 9)
     // ---------------------------------------------------------------
     let ad_engine = if config.advertising.enabled {
-        if let Some(ref pool) = pg_pool {
+        if let Some(ref pool) = payments_pool {
             let public_url = config.server.public_url.clone().unwrap_or_default();
             let engine = mm_ads::AdDecisionEngine::new(
                 config.advertising.clone(),
@@ -426,7 +426,7 @@ pub async fn run(
     // Built once, here. The discovery handlers used to construct one per request, which
     // meant the engine's 5-minute cache started cold every single time — so the
     // unauthenticated trending endpoint ran a full recalculation on every hit.
-    let trending_engine = pg_pool.clone().map(|pool| {
+    let trending_engine = payments_pool.clone().map(|pool| {
         Arc::new(mm_recommendations::trending::TrendingEngine::new(
             pool,
             config.matrix.server_name.clone(),
@@ -435,7 +435,7 @@ pub async fn run(
 
     // The bot's DMs to subscribers (a creator's Stripe disconnect notice), sent
     // into the same account room the credit notices use.
-    let subscriber_notifier = pg_pool.clone().map(|pool| {
+    let subscriber_notifier = payments_pool.map(|pool| {
         mm_api::account_notices::SubscriberNotifier::new(Arc::new(
             mm_api::account_notices::BotNotifier::new(pool, hs_client.clone()),
         ))
@@ -451,10 +451,17 @@ pub async fn run(
         appservice_handler,
         metrics,
         started_at: std::time::Instant::now(),
-        pg_pool,
+        db_pool,
+        payments_on,
         stripe_client,
         payment_registry,
-        lnurl_client: mm_payment::lnurl::LnurlPayClient::new(),
+        // The demo wallet (mm-fakestripe) is a local one, over plain HTTP. Demo mode is
+        // refused together with a live Stripe key.
+        lnurl_client: if config.monetization.demo_mode {
+            mm_payment::lnurl::LnurlPayClient::new_allowing_local()
+        } else {
+            mm_payment::lnurl::LnurlPayClient::new()
+        },
         entitlement_service,
         redis: redis_cache,
         ad_engine,
@@ -469,7 +476,6 @@ pub async fn run(
             &config.matrix.homeserver_url,
             config.matrix.synapse_registration_secret.clone(),
         )),
-        signup_pool,
         media_storage,
         announcement_cache: Arc::new(
             moka::future::Cache::builder()
@@ -505,45 +511,65 @@ pub async fn run(
             .federation
             .allow_list
             .iter()
-            .filter(|p| !config.federation.deny_list.contains(p))
+            .filter(|p| !mm_core::federation::is_deny_listed(p, &config.federation.deny_list))
             .cloned()
             .collect();
         if config.federation.enabled && !peers.is_empty() {
-            tokio::spawn(async move {
-                let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
-                loop {
-                    tick.tick().await;
-                    for peer in &peers {
-                        match mm_api::federation_catalog::pull_peer(&state, peer).await {
-                            Ok(n) if n > 0 => {
-                                tracing::info!(peer, applied = n, "catalogue pull applied")
-                            }
-                            Ok(_) => {}
-                            Err(e) => {
-                                tracing::warn!(peer, error = %e, "catalogue pull failed")
-                            }
-                        }
-                    }
-                }
+            let peers = Arc::new(peers);
+            let pull_cancel = cancel.clone();
+            supervise("federated_catalogue_pull", cancel.clone(), move || {
+                let (state, peers) = (state.clone(), peers.clone());
+                let due = tokio::time::interval(Duration::from_secs(300));
+                paced("federated_catalogue_pull", due, pull_cancel.clone(), move || {
+                    let (state, peers) = (state.clone(), peers.clone());
+                    async move { mm_api::federation_catalog::pull_peers(&state, &peers).await }
+                })
             });
         }
     }
 
     // Subscription reconcile (TWITCH-72): daily Stripe-vs-DB comparison,
     // recorded for the operator report. Runs only make sense with a pool.
-    if shared_state.pg_pool.is_some() {
-        mm_api::subs_reconcile::spawn(shared_state.clone());
-        mm_api::monetization::spawn_lapsed_cancellation_sweep(shared_state.clone());
+    if shared_state.payments_on {
+        let (state, reconcile_cancel) = (shared_state.clone(), cancel.clone());
+        supervise("subscription_reconcile", cancel.clone(), move || {
+            let state = state.clone();
+            let due = mm_api::subs_reconcile::schedule();
+            paced("subscription_reconcile", due, reconcile_cancel.clone(), move || {
+                let state = state.clone();
+                async move { mm_api::subs_reconcile::scheduled_run(&state).await }
+            })
+        });
+        // Every 5 minutes: pending cancels whose period is over.
+        let (state, lapsed_cancel) = (shared_state.clone(), cancel.clone());
+        supervise("lapsed_cancellations", cancel.clone(), move || {
+            let state = state.clone();
+            let mut due = tokio::time::interval(Duration::from_secs(300));
+            due.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            paced("lapsed_cancellations", due, lapsed_cancel.clone(), move || {
+                let state = state.clone();
+                async move { mm_api::monetization::sweep_lapsed_cancellations(&state).await }
+            })
+        });
     }
 
     // Re-attach MP4 transcode pollers to rows orphaned by a restart
     // (one-shot sweep; see mm_api::mp4_tracker).
     // Recordings live on the origin, so the tracker polls the origin.
-    if let (Some(pool), Some(switch)) = (
-        shared_state.pg_pool.clone(),
-        shared_state.origin_switch(),
-    ) {
-        tokio::spawn(mm_api::mp4_tracker::resume_pending(pool, switch));
+    if let Some(switch) = shared_state.origin_switch() {
+        tokio::spawn(mm_api::mp4_tracker::resume_pending(
+            shared_state.db_pool.clone(),
+            switch,
+            mm_api::mp4_tracker::Pace::default(),
+        ));
+    }
+    // Files of deleted recordings that the media server still has.
+    if let Some(switch) = shared_state.origin_switch() {
+        let pool = shared_state.db_pool.clone();
+        let files_cancel = cancel.clone();
+        supervise("recording_file_deletions", cancel.clone(), move || {
+            mm_api::recording_files::run(pool.clone(), switch.clone(), files_cancel.clone())
+        });
     }
 
     // No caption boot sweep: mm-caption-worker polls `pending` rows itself,
@@ -772,7 +798,7 @@ pub async fn run(
                 tokio::select! {
                     _ = turn_reap_cancel.cancelled() => break,
                     _ = ticker.tick() => {
-                        match mm_db::turn_db::reap_expired_turn_users(&turn_reap_state.signup_pool).await {
+                        match mm_db::turn_db::reap_expired_turn_users(&turn_reap_state.db_pool).await {
                             Ok(n) if n > 0 => info!(removed = n, "turn reaper: expired TURN rows"),
                             Ok(_) => {}
                             Err(e) => tracing::warn!(error = %e, "turn reaper failed, retrying next tick"),
@@ -788,7 +814,7 @@ pub async fn run(
     // (V058; liveness is also enforced at read time, so this is hygiene)
     // and flip expired pending `mm_paywall_claims` to `expired` (V059;
     // succeeded claims never lapse). Unconditional: two cheap statements
-    // on the signup pool that no-op while the tables are empty.
+    // that no-op while the tables are empty.
     let share_sweep_state = shared_state.clone();
     let share_sweep_cancel = cancel.clone();
     supervise("share_sweep", cancel.clone(), move || {
@@ -801,12 +827,12 @@ pub async fn run(
                 tokio::select! {
                     _ = share_sweep_cancel.cancelled() => break,
                     _ = ticker.tick() => {
-                        match mm_db::share_grants_db::reap_expired_grants(&share_sweep_state.signup_pool).await {
+                        match mm_db::share_grants_db::reap_expired_grants(&share_sweep_state.db_pool).await {
                             Ok(n) if n > 0 => info!(removed = n, "share sweep: expired share grants"),
                             Ok(_) => {}
                             Err(e) => tracing::warn!(error = %e, "share sweep: grant reap failed, retrying next tick"),
                         }
-                        match mm_db::paywall_db::expire_pending_claims(&share_sweep_state.signup_pool).await {
+                        match mm_db::paywall_db::expire_pending_claims(&share_sweep_state.db_pool).await {
                             Ok(n) if n > 0 => info!(expired = n, "share sweep: expired paywall claims"),
                             Ok(_) => {}
                             Err(e) => tracing::warn!(error = %e, "share sweep: claim expiry failed, retrying next tick"),
@@ -830,6 +856,8 @@ pub async fn run(
     // `run_stream_sweep` reads both settings from the live config every tick,
     // so a change (including toggling either to/from 0, which turns that rule
     // off) applies without a restart.
+    // The same tick lets recordings go on that lost their recorder, for example
+    // in a restart of mm-switch (`mm_api::recording_restart`).
     info!(
         "Stream liveness sweep: tick 60s, grace from streaming.auto_end_grace_secs (currently {}s; 0 = off), cap from streaming.max_broadcast_secs (currently {}s; 0 = no limit)",
         config.streaming.auto_end_grace_secs,
@@ -984,7 +1012,7 @@ pub async fn run(
     match (
         meter_secs > 0,
         shared_state.switch_pool.as_ref(),
-        shared_state.pg_pool.as_ref(),
+        shared_state.payments_pool(),
     ) {
         (true, Some(pool), Some(pg)) => {
             let billing = config.fleet.billing_enabled;
@@ -1072,7 +1100,7 @@ pub async fn run(
     // stopped for balance reasons. The credit settings are read live every tick;
     // billing, the mode, the interval and the batch as read at start.
     let ladder_secs = config.fleet.ladder_interval_secs;
-    match (ladder_secs > 0, shared_state.pg_pool.as_ref()) {
+    match (ladder_secs > 0, shared_state.payments_pool()) {
         (true, Some(pg)) => {
             let mode = config.fleet.ladder_mode;
             let billing_enabled = config.fleet.billing_enabled;
@@ -1179,7 +1207,7 @@ pub async fn run(
     //
     // See `fleet_health_loop` for when it beats.
     {
-        let health_db = shared_state.signup_pool.clone();
+        let health_db = shared_state.db_pool.clone();
         let health_cancel = cancel.clone();
         supervise("fleet_health", cancel.clone(), move || {
             fleet_health_loop(health_db.clone(), health_cancel.clone())
@@ -1195,7 +1223,7 @@ pub async fn run(
     // (`PgTranscodeSupply`).
     match (
         shared_state.switch_pool.as_ref(),
-        shared_state.pg_pool.as_ref(),
+        shared_state.payments_pool(),
     ) {
         (Some(switch_pool), Some(pg)) => {
             let live_config = shared_state.config_handle.clone();
@@ -1383,7 +1411,7 @@ pub async fn run(
     // have anything to sync.
     match (
         shared_state.switch_pool.as_ref(),
-        shared_state.pg_pool.as_ref(),
+        shared_state.payments_pool(),
     ) {
         (Some(switch_pool), Some(pg)) => {
             let pool_sync_pool = switch_pool.clone();
@@ -1579,6 +1607,45 @@ where
             backoff = std::cmp::min(backoff * 2, MAX_BACKOFF);
         }
     })
+}
+
+/// A pass of a [`paced`] loop that takes longer than this counts as stuck.
+const LONGEST_PASS: Duration = Duration::from_secs(30 * 60);
+
+/// A loop for [`supervise`] whose passes come less often, or take longer, than
+/// `MMBackgroundTaskStalled` allows (5 minutes without a beat): it also beats every minute while
+/// it waits for the next one, and during a pass up to [`LONGEST_PASS`].
+/// `cancel` ends it between two passes; one that is under way is not cut off.
+async fn paced<P, Fut>(
+    name: &'static str,
+    mut due: tokio::time::Interval,
+    cancel: tokio_util::sync::CancellationToken,
+    mut pass: P,
+) where
+    P: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let mut beat = tokio::time::interval(Duration::from_secs(60));
+    beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = beat.tick() => {}
+            _ = due.tick() => {
+                let mut under_way = std::pin::pin!(pass());
+                let stuck = tokio::time::Instant::now() + LONGEST_PASS;
+                loop {
+                    tokio::select! {
+                        _ = &mut under_way => break,
+                        _ = beat.tick(), if tokio::time::Instant::now() < stuck => {
+                            mm_core::metrics_global::heartbeat(name);
+                        }
+                    }
+                }
+            }
+        }
+        mm_core::metrics_global::heartbeat(name);
+    }
 }
 
 /// Samples the fleet's health from the database every 15 s and publishes it (see
@@ -1788,10 +1855,83 @@ mod fleet_health_tests {
 
 #[cfg(test)]
 mod supervision_tests {
-    use super::supervise;
+    use super::{paced, supervise};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
     use tokio_util::sync::CancellationToken;
+
+    fn beat(task: &str) -> i64 {
+        mm_core::metrics_global::BACKGROUND_TASK_HEARTBEAT.with_label_values(&[task]).get()
+    }
+
+    /// The alert for a stalled loop looks at the beat only, so a loop with a pass a day has to
+    /// beat in between.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_loop_beats_while_it_waits() {
+        let passes = Arc::new(AtomicUsize::new(0));
+        let cancel = CancellationToken::new();
+        let p = passes.clone();
+        let day = Duration::from_secs(24 * 3600);
+        let due = tokio::time::interval_at(tokio::time::Instant::now() + day, day);
+        let running = tokio::spawn(paced("slow", due, cancel.clone(), move || {
+            p.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(())
+        }));
+
+        for _ in 0..3 {
+            mm_core::metrics_global::BACKGROUND_TASK_HEARTBEAT.with_label_values(&["slow"]).set(0);
+            tokio::time::sleep(Duration::from_secs(61)).await;
+            assert!(beat("slow") > 0, "a beat every minute");
+        }
+        assert_eq!(passes.load(Ordering::SeqCst), 0, "not due yet");
+        tokio::time::sleep(day * 2).await;
+        assert_eq!(passes.load(Ordering::SeqCst), 2);
+
+        cancel.cancel();
+        running.await.expect("ends with the server");
+    }
+
+    /// A pass that asks Stripe or other servers about many things, one after the other, takes
+    /// longer than the alert allows. One that never ends must still raise it.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_pass_beats_for_half_an_hour() {
+        let cancel = CancellationToken::new();
+        let due = tokio::time::interval(Duration::from_secs(24 * 3600));
+        let running = tokio::spawn(paced("long", due, cancel.clone(), std::future::pending::<()>));
+        let beats_within_two_minutes = async || {
+            mm_core::metrics_global::BACKGROUND_TASK_HEARTBEAT.with_label_values(&["long"]).set(0);
+            tokio::time::sleep(Duration::from_secs(120)).await;
+            beat("long") > 0
+        };
+        for minute in (0..28).step_by(2) {
+            assert!(beats_within_two_minutes().await, "after {minute} minutes");
+        }
+        tokio::time::sleep(Duration::from_secs(4 * 60)).await;
+        assert!(!beats_within_two_minutes().await, "a pass that hangs");
+        running.abort();
+    }
+
+    /// The sweep of lapsed cancellations first changes rows and then tells the rest of the
+    /// server about them.
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_that_is_under_way_is_finished() {
+        let finished = Arc::new(AtomicUsize::new(0));
+        let cancel = CancellationToken::new();
+        let f = finished.clone();
+        let due = tokio::time::interval(Duration::from_secs(300));
+        let running = tokio::spawn(paced("under_way", due, cancel.clone(), move || {
+            let f = f.clone();
+            async move {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                f.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        cancel.cancel();
+        running.await.expect("ends with the server");
+        assert_eq!(finished.load(Ordering::SeqCst), 1);
+    }
 
     /// A panicking loop must be restarted, not silently lost.
     ///

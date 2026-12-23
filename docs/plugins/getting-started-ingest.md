@@ -110,6 +110,9 @@ means the access token is not valid. See
 
 OBS 30 and newer speak WHIP natively.
 
+OBS sends H.264 video. Viewers can watch it, but the server cannot record it:
+recording needs VP8.
+
 1. **Settings → Stream:** Service **WHIP**, Server
    `https://matrix.example.org/_mm/switch/whip`, Bearer Token = your key.
 2. **Settings → Output**, Output Mode **Advanced**, **Streaming** tab: video

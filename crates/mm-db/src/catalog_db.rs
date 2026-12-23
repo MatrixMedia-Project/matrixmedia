@@ -13,13 +13,15 @@ use mm_core::error::MMError;
 use sqlx::PgPool;
 
 use crate::models::{CatalogueEntry, Stream};
+use crate::monetization_db::TIER_TO_WATCH;
 
 fn db_err(e: sqlx::Error) -> MMError {
     MMError::Internal(format!("catalogue db error: {e}"))
 }
 
 /// The catalogue entry for a local stream, or `None` when the stream
-/// must never be catalogued (unlisted, or E2EE enabled).
+/// must never be catalogued (unlisted, or E2EE enabled). Its tier is the stream's own; the
+/// caller adds the gate on it (`monetization_db::tier_to_watch`).
 pub fn live_entry_for_stream(
     origin_server: &str,
     stream: &Stream,
@@ -181,6 +183,35 @@ pub async fn upsert_entry_if_changed(
     Ok(true)
 }
 
+/// Bring the tier that search shows for the stream or recording `id` in line with what is
+/// stored now: a live stream shows what a viewer needs ([`TIER_TO_WATCH`]), a recording its own.
+/// For a stream its recordings are looked at too. Never adds or removes a row. Returns how
+/// many were changed.
+pub async fn sync_tiers(
+    pool: &PgPool,
+    origin: &str,
+    id: &str,
+    gates_count: bool,
+) -> Result<u64, MMError> {
+    sqlx::query(&format!(
+        "UPDATE mm_public_catalogue c SET min_tier_level = n.tier, updated_at = now()
+           FROM (SELECT 'live' AS kind, s.id, {TIER_TO_WATCH} AS tier
+                   FROM mm_streams s WHERE s.id = $3
+                 UNION ALL
+                 SELECT 'vod', r.id, r.min_tier_level
+                   FROM mm_recordings r WHERE r.id = $3 OR r.stream_id = $3) n
+          WHERE c.origin_server = $2 AND c.kind = n.kind AND c.resource_id = n.id
+            AND c.min_tier_level IS DISTINCT FROM n.tier"
+    ))
+    .bind(gates_count)
+    .bind(origin)
+    .bind(id)
+    .execute(pool)
+    .await
+    .map(|done| done.rows_affected())
+    .map_err(db_err)
+}
+
 /// The catalogue entry for a finished local recording (kind=vod), or
 /// `None` when the stream must never be catalogued (unlisted or E2EE).
 pub fn vod_entry(
@@ -188,6 +219,7 @@ pub fn vod_entry(
     stream: &Stream,
     recording_id: &str,
     title: Option<&str>,
+    min_tier_level: Option<i32>,
     room_id: &str,
     category_slug: Option<String>,
     thumbnail_hint: Option<String>,
@@ -206,7 +238,7 @@ pub fn vod_entry(
         tags: stream.tags.clone(),
         language: stream.language.clone(),
         content_rating: stream.content_rating.clone(),
-        min_tier_level: stream.min_tier_level,
+        min_tier_level,
         status: "available".to_string(),
         thumbnail_hint,
         viewer_count: 0,
@@ -277,6 +309,7 @@ pub enum RowFilter<'a> {
 pub struct EligibleRecording {
     pub recording_id: String,
     pub recording_title: Option<String>,
+    pub recording_min_tier_level: Option<i32>,
     pub matrix_room_id: String,
     pub stream: Stream,
 }
@@ -297,7 +330,8 @@ pub async fn eligible_recordings(
         RowFilter::Recording(r) => (None, Some(r)),
     };
     let rows = sqlx::query(
-        "SELECT s.*, r.id AS rec_id, r.title AS rec_title, m.matrix_room_id AS rec_matrix_room_id
+        "SELECT s.*, r.id AS rec_id, r.title AS rec_title, r.min_tier_level AS rec_min_tier_level,
+                m.matrix_room_id AS rec_matrix_room_id
          FROM mm_recordings r
          JOIN mm_streams s ON s.id = r.stream_id
          JOIN mm_rooms m ON m.id = s.room_id
@@ -323,6 +357,7 @@ pub async fn eligible_recordings(
             Ok(EligibleRecording {
                 recording_id: row.try_get("rec_id")?,
                 recording_title: row.try_get("rec_title")?,
+                recording_min_tier_level: row.try_get("rec_min_tier_level")?,
                 matrix_room_id: row.try_get("rec_matrix_room_id")?,
                 stream: Stream::from_pg_row(row)?,
             })
@@ -496,28 +531,30 @@ pub async fn tombstone(
     kind: &str,
     resource_id: &str,
 ) -> Result<(), MMError> {
-    let deleted = sqlx::query(
-        "DELETE FROM mm_public_catalogue
-         WHERE origin_server = $1 AND kind = $2 AND resource_id = $3",
-    )
-    .bind(origin_server)
-    .bind(kind)
-    .bind(resource_id)
-    .execute(pool)
-    .await
-    .map_err(db_err)?;
-    if deleted.rows_affected() == 0 {
-        return Ok(());
-    }
+    tombstone_all(pool, origin_server, kind, &[resource_id.to_owned()]).await
+}
+
+/// [`tombstone`] for many entries of one kind.
+pub async fn tombstone_all(
+    pool: &PgPool,
+    origin_server: &str,
+    kind: &str,
+    resource_ids: &[String],
+) -> Result<(), MMError> {
     sqlx::query(
-        "INSERT INTO mm_catalogue_tombstones (origin_server, kind, resource_id)
-         VALUES ($1, $2, $3)
+        "WITH gone AS (
+             DELETE FROM mm_public_catalogue
+              WHERE origin_server = $1 AND kind = $2 AND resource_id = ANY($3)
+          RETURNING resource_id
+         )
+         INSERT INTO mm_catalogue_tombstones (origin_server, kind, resource_id)
+         SELECT $1, $2, resource_id FROM gone
          ON CONFLICT (origin_server, kind, resource_id)
          DO UPDATE SET deleted_at = now()",
     )
     .bind(origin_server)
     .bind(kind)
-    .bind(resource_id)
+    .bind(resource_ids)
     .execute(pool)
     .await
     .map_err(db_err)?;

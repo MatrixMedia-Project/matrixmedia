@@ -246,17 +246,56 @@ pub async fn mark_healthy(pool: &PgPool, mm_node_id: &str) -> sqlx::Result<bool>
     Ok(n == 1)
 }
 
-/// Fan-out nodes still waiting to be adopted: `booting`, with a recorded
-/// address to probe and the billing start their give-up deadline runs from.
-pub async fn booting_fanout_nodes(
-    pool: &PgPool,
-) -> sqlx::Result<Vec<(String, String, Option<chrono::DateTime<chrono::Utc>>)>> {
+/// A fan-out node still waiting to be adopted.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct BootingRelay {
+    pub mm_node_id: String,
+    /// `None` when the provider gave no usable address: there is nothing to ask, but the
+    /// machine still bills, so its wait runs out like any other.
+    pub public_ip: Option<String>,
+    /// When its wait began: the billing start, or the last create when none was recorded.
+    pub waiting_since: DateTime<Utc>,
+    /// The provider profile it was rented from; `None` for a machine the runner did not make.
+    pub provider_ref: Option<String>,
+    /// The cloud's own id for the machine.
+    pub machine: Option<String>,
+}
+
+/// Every fan-out node in `booting`, by id.
+pub async fn booting_fanout_nodes(pool: &PgPool) -> sqlx::Result<Vec<BootingRelay>> {
     sqlx::query_as(
         // `host()` strips the netmask: a bare address stored in an inet column
         // reads back with an implicit /32, and that mask in a dial URL sends the
         // client to port 80 (`http://2.31.213.100/32:7890/...`).
-        "SELECT mm_node_id, host(public_ip)::text, billing_started_at FROM mm_fleet_nodes
-          WHERE flavor = 'fanout' AND state = 'booting' AND public_ip IS NOT NULL
+        "SELECT mm_node_id, host(public_ip)::text AS public_ip,
+                COALESCE(billing_started_at, requested_at) AS waiting_since,
+                provider_ref, provider_id AS machine
+           FROM mm_fleet_nodes
+          WHERE flavor = 'fanout' AND state = 'booting'
+          ORDER BY mm_node_id",
+    )
+    .fetch_all(pool)
+    .await
+}
+
+/// A rented relay in use, with what it takes to ask it and its provider about it.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct ServingRelay {
+    pub mm_node_id: String,
+    pub public_ip: String,
+    pub provider_ref: String,
+    pub provider_zone: String,
+}
+
+/// Every relay the runner made that was adopted and not yet sent down a teardown, by id. One
+/// without an address was never adopted.
+pub async fn serving_relays(pool: &PgPool) -> sqlx::Result<Vec<ServingRelay>> {
+    sqlx::query_as(
+        "SELECT mm_node_id, host(public_ip)::text AS public_ip, provider_ref, provider_zone
+           FROM mm_fleet_nodes
+          WHERE flavor = 'fanout' AND ownership = 'rented' AND created_backend = 'api'
+            AND state IN ('healthy', 'draining')
+            AND public_ip IS NOT NULL AND provider_ref IS NOT NULL AND provider_zone IS NOT NULL
           ORDER BY mm_node_id",
     )
     .fetch_all(pool)

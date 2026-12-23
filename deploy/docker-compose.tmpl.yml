@@ -25,20 +25,16 @@ services:
 
   # ── Traefik (own instance) ────────────────────────────────────────────────
   traefik:
-    image: ${TRAEFIK_IMAGE:-traefik:v3.5}
+    image: ${TRAEFIK_IMAGE:-traefik:v3.7}
     restart: unless-stopped
     logging: *default-logging
     ports:
       - "80:80"
       - "443:443"
     command:
-      - --providers.docker=true
-      # The network's real name: compose prefixes it with the project, and install.sh
-      # always brings the stack up as `-p matrixmedia`. A name that matches nothing makes
-      # Traefik pick a network per container at random, and services that are also on
-      # `internal` then answer 504.
-      - --providers.docker.network=matrixmedia_mm_network
-      - --providers.docker.exposedbydefault=false
+      # Every public route is in templates/traefik-dynamic.tmpl.yaml, and only there. Traefik
+      # does not read container labels: for that it needs the Docker socket, and with the
+      # socket whoever breaks into this public service controls the whole server.
       - --providers.file.filename=/etc/traefik/dynamic.yaml
       - --providers.file.watch=true
       - --entrypoints.web.address=:80
@@ -58,8 +54,12 @@ services:
       - --certificatesresolvers.production.acme.storage=/acme/acme.json
       - --log.level=INFO
       - --accesslog=true
+      # The link to a recording has its permission in the query string, so the log gets the path
+      # without it. Request headers stay out as well: a Referer can be such a link. The first
+      # option came with Traefik 3.7.3 (and 3.6.19). An older one does not start with it.
+      - --accesslog.fields.queryparameters.defaultmode=drop
+      - --accesslog.fields.headers.defaultmode=drop
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
       - ${MM_ROOT:-/opt/mm}/config/traefik-dynamic.yaml:/etc/traefik/dynamic.yaml:ro
       - acme-data:/acme
     networks:
@@ -117,7 +117,7 @@ services:
       MM_LNBITS_ADMIN_KEY: ${MM_LNBITS_ADMIN_KEY:-}
       MM_SWITCH_URL: http://mm-switch:7890
       MM_SWITCH_LEGACY_LK_SOURCE: 'false'
-      MM_SWITCH_AUTH_SECRET: ${MM_SWITCH_AUTH_SECRET}
+      MM_SWITCH_AUTH_SECRET: ${MM_SWITCH_AUTH_SECRET:?missing in .env.secrets}
       # Ephemeral TURN credentials — OFF by default (empty → GET /turn-credentials
       # 404s → clients connect with STUN only: no relay for viewers or hosts
       # behind networks that block direct media). Clients ship no TURN server of
@@ -128,10 +128,8 @@ services:
       # (see the coturn service). These two MUST flip together: once mm-core
       # returns creds the client uses them (not the fallback), so a coturn still
       # in lt-cred-mech-only mode would reject them.
-      # BEFORE ENABLING, verify (a) coturn accepts BOTH use-auth-secret and the
-      # static --user at once, and (b) mm-switch (which relays via the static
-      # MM_SWITCH_TURN_USER/PASS below) still authenticates — else the SFU relay
-      # breaks. See WorkingDirectory/docs/turn-ephemeral-creds-2026-07-15.md.
+      # BEFORE ENABLING, verify that coturn accepts BOTH use-auth-secret and the
+      # static --user at once: apps that still have the static login need it.
       MM_TURN_SHARED_SECRET: ${MM_TURN_SHARED_SECRET:-}
       MM_TURN_URLS: turn:${MM_DOMAIN}:3478,turn:${MM_DOMAIN}:3478?transport=tcp
       MM_TURN_TTL_SECS: ${MM_TURN_TTL_SECS:-86400}
@@ -192,20 +190,6 @@ services:
       - mm_network
       - internal
       - mm-db-net
-    labels:
-      - traefik.enable=true
-      - "traefik.http.routers.mm-client.rule=Host(`matrix.${MM_DOMAIN}`) && PathPrefix(`/_mm/client`)"
-      - traefik.http.routers.mm-client.entrypoints=websecure
-      - traefik.http.routers.mm-client.tls.certresolver=production
-      - traefik.http.services.mm-client.loadbalancer.server.port=6167
-      - "traefik.http.routers.mm-admin.rule=Host(`matrix.${MM_DOMAIN}`) && PathPrefix(`/_mm/admin`)"
-      - traefik.http.routers.mm-admin.entrypoints=websecure
-      - traefik.http.routers.mm-admin.tls.certresolver=production
-      - traefik.http.services.mm-admin.loadbalancer.server.port=6168
-      - "traefik.http.routers.mm-public.rule=Host(`matrix.${MM_DOMAIN}`) && PathPrefix(`/mm/v1`)"
-      - traefik.http.routers.mm-public.entrypoints=websecure
-      - traefik.http.routers.mm-public.tls.certresolver=production
-      - traefik.http.services.mm-public.loadbalancer.server.port=6167
     secrets:
       - source: synapse_registration_shared_secret
         target: synapse_registration_shared_secret
@@ -386,22 +370,24 @@ services:
     init: true
     stop_grace_period: 30s
     environment:
-      MM_CAPTION_DATABASE_URL: postgres://mm_admin:${POSTGRES_APP_ADMIN_PASS}@mm-postgres:5432/matrixmedia
+      # A role of its own (deploy/sql/mm_caption_worker_role.sql): this process opens video
+      # files from users. The installer and `mmctl upgrade` create the role once mm-core has
+      # migrated (ensure_caption_role in deploy/lib/up.sh); until then the worker waits.
+      MM_CAPTION_DATABASE_URL: postgres://mm_caption_worker:${POSTGRES_CAPTION_WORKER_PASS}@mm-postgres:5432/matrixmedia
       MM_CAPTION_MODEL: /models/ggml-small.bin
       MM_CAPTION_POLL_SECS: "5"
+      # The extracted sound: 115 MB for each hour of recording. On disk, because /tmp is
+      # memory, and not in the recordings folder, because nginx serves that one.
+      MM_CAPTION_WORK_DIR: /work
       RUST_LOG: info
     volumes:
-      - mm-data:/data
-      # Recording bytes live in the recordings-data volume (nested here so
-      # storage_key /data/recordings/* resolves); the .vtt sidecar lands
-      # beside the media, where nginx /_mm/recordings/ serves it.
+      # The .vtt file lands beside the recording, where nginx /_mm/recordings/ serves it.
       - recordings-data:/data/recordings
+      - caption-work:/work
     networks:
-      - mm_network
-      - internal
-      # mm-postgres listens on mm-db-net only (same as mm-core/mm-fleet-runner):
-      # without this the worker cannot resolve mm-postgres and crash-loops.
-      - mm-db-net
+      # Shared with mm-postgres only, and without a way to the internet.
+      - mm-captions-net
+    read_only: true
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
@@ -413,8 +399,12 @@ services:
     pids_limit: 64
     cpus: 2.0
     mem_limit: 2048m
+    # /data and /etc/matrixmedia are VOLUMEs of the image, which Docker would otherwise back
+    # with writable anonymous volumes (as for mm-media-worker above).
     tmpfs:
-      - /tmp:size=256m,noexec,nosuid,nodev
+      - /tmp:size=64m,noexec,nosuid,nodev
+      - /data:size=1m,noexec,nosuid,nodev
+      - /etc/matrixmedia:size=1m,noexec,nosuid,nodev
 
   # ── mm-live-engine (live captions, P2: whisper-server for the switch taps)
   # Always on (no profile): the switch dial-checks it per window and skips
@@ -426,10 +416,20 @@ services:
     logging: *default-logging
     networks:
       - internal
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    # Measured with 6-second windows: 110 MB idle, 210 MB with eight sent at once. The engine
+    # works on one window at a time, so more streams take more time, not more memory.
+    mem_limit: 1024m
+    # Many streams with live captions on a large server: raise MM_LIVE_ENGINE_CPUS in .env.
+    cpus: ${MM_LIVE_ENGINE_CPUS:-2.0}
+    # Counts threads. The web server in it starts one for each processor of the host.
+    pids_limit: 256
 
   # ── mm-fakestripe (active only when MM_DEMO_MODE=true) ───────────────────
   mm-fakestripe:
-    image: ${MM_FAKESTRIPE_IMAGE:-ghcr.io/matrixmedia-project/matrixmedia-mm-fakestripe:0.12.1}
+    image: ${MM_FAKESTRIPE_IMAGE:-ghcr.io/matrixmedia-project/matrixmedia-mm-fakestripe:0.13.0}
     restart: unless-stopped
     profiles: ["demo"]
     logging: *default-logging
@@ -488,15 +488,6 @@ services:
     networks:
       - mm_network
       - internal
-    # Same rule as the matrix-synapse router in templates/traefik-dynamic.tmpl.yaml (Traefik
-    # runs both providers, so a path only one of them excludes is still public). It leaves
-    # /_synapse/admin unrouted: the admin API is for the internal network only.
-    labels:
-      - traefik.enable=true
-      - "traefik.http.routers.matrix-synapse.rule=Host(`matrix.${MM_DOMAIN}`) && !PathPrefix(`/_mm`) && !PathPrefix(`/mm/v1`) && !PathPrefix(`/livekit`) && !PathPrefix(`/lk-jwt`) && !PathPrefix(`/_synapse/admin`)"
-      - traefik.http.routers.matrix-synapse.entrypoints=websecure
-      - traefik.http.routers.matrix-synapse.tls.certresolver=production
-      - traefik.http.services.matrix-synapse.loadbalancer.server.port=8008
 
   # ── PostgreSQL (Synapse) ──────────────────────────────────────────────────
   postgres:
@@ -554,14 +545,6 @@ services:
     networks:
       - mm_network
       - internal
-    labels:
-      - traefik.enable=true
-      - "traefik.http.routers.livekit.rule=Host(`matrix.${MM_DOMAIN}`) && PathPrefix(`/livekit`)"
-      - traefik.http.routers.livekit.entrypoints=websecure
-      - traefik.http.routers.livekit.tls.certresolver=production
-      - traefik.http.routers.livekit.middlewares=livekit-strip
-      - traefik.http.middlewares.livekit-strip.stripprefix.prefixes=/livekit
-      - traefik.http.services.livekit.loadbalancer.server.port=7880
 
   # ── LiveKit Redis ─────────────────────────────────────────────────────────
   lk-redis:
@@ -631,25 +614,21 @@ services:
       MM_SWITCH_PUBLIC_IP: ${MM_PUBLIC_IP}
       MM_SWITCH_UDP_START: '50100'
       MM_SWITCH_UDP_END: '50300'
-      MM_SWITCH_TURN: "turn:${MM_DOMAIN}:3478"
-      MM_SWITCH_TURN_USER: ${TURN_USER}
-      MM_SWITCH_TURN_PASS: ${TURN_PASS}
-      MM_SWITCH_AUTH_SECRET: ${MM_SWITCH_AUTH_SECRET}
+      MM_SWITCH_AUTH_SECRET: ${MM_SWITCH_AUTH_SECRET:?missing in .env.secrets}
       # Live captions (P2): tap programme audio when the streamer opts in
       # and POST windows to the mm-live-engine companion. Off keeps the
       # switch exactly as before (no taps, no engine traffic).
       MM_LIVE_CAPTIONS: "1"
       MM_CAPTION_ENGINE_URL: http://mm-live-engine:8179
       # This is the fleet's ORIGIN. Fleet nodes (fanout/edge/transcode) are
-      # provisioned with MM_SWITCH_NODE_FLAVOR set to their own flavor and REFUSE
-      # to start without MM_SWITCH_AUTH_SECRET (FR-348); the origin may still run
-      # unsecured for single-host OSS installs, which is why it is named here.
+      # provisioned with MM_SWITCH_NODE_FLAVOR set to their own flavor. No flavor may
+      # run without MM_SWITCH_AUTH_SECRET: mm-switch would let every request through.
       MM_SWITCH_NODE_FLAVOR: origin
       # FR-349b, owner decision 2026-09-24: GET /api/viewers returns every viewer
       # id on the node, and viewer ids are derived from Matrix user ids
       # (viewer-{stream}-{@user-hs}) — so an open endpoint tells anyone who can
-      # reach it which Matrix users are watching which stream. The Traefik router
-      # below publishes /_mm/switch/**, so this WAS reachable from the internet.
+      # reach it which Matrix users are watching which stream. The mm-switch route
+      # in templates/traefik-dynamic.tmpl.yaml publishes /_mm/switch/**, so this WAS reachable from the internet.
       # Cost of closing it: the Flutter demo client's live viewer count stops
       # updating (it polls unauthenticated and ignores non-200), nothing else.
       MM_SWITCH_PRIVATE_VIEWER_LIST: ${MM_SWITCH_PRIVATE_VIEWER_LIST:-true}
@@ -668,22 +647,6 @@ services:
     networks:
       - mm_network
       - internal
-    labels:
-      - traefik.enable=true
-      # /metrics + /health excluded (unauthenticated) — keep in lockstep with the
-      # mm-switch router rule in deploy/templates/traefik-dynamic.tmpl.yaml.
-      # /api/viewers was public for the viewer-count UI. DECIDED 2026-09-24
-      # (FR-349b): it is now authenticated at the application layer via
-      # MM_SWITCH_PRIVATE_VIEWER_LIST above, because viewer ids embed Matrix user
-      # ids. Left on this router deliberately — mm-core calls it WITH a server
-      # token, so removing the route would break the operator console, whereas the
-      # app-layer gate rejects everyone else with a 401.
-      - "traefik.http.routers.mm-switch.rule=Host(`matrix.${MM_DOMAIN}`) && PathPrefix(`/_mm/switch`) && !Path(`/_mm/switch/metrics`) && !Path(`/_mm/switch/health`)"
-      - traefik.http.routers.mm-switch.entrypoints=websecure
-      - traefik.http.routers.mm-switch.tls.certresolver=production
-      - traefik.http.routers.mm-switch.middlewares=mm-switch-strip
-      - traefik.http.middlewares.mm-switch-strip.stripprefix.prefixes=/_mm/switch
-      - traefik.http.services.mm-switch.loadbalancer.server.port=7890
 
   # ── LNbits ────────────────────────────────────────────────────────────────
   lnbits:
@@ -721,14 +684,6 @@ services:
     networks:
       - mm_network
       - internal
-    labels:
-      - traefik.enable=true
-      - "traefik.http.routers.lnbits.rule=Host(`matrix.${MM_DOMAIN}`) && PathPrefix(`/_mm/lnbits`)"
-      - traefik.http.routers.lnbits.entrypoints=websecure
-      - traefik.http.routers.lnbits.tls.certresolver=production
-      - traefik.http.routers.lnbits.middlewares=lnbits-strip
-      - traefik.http.middlewares.lnbits-strip.stripprefix.prefixes=/_mm/lnbits
-      - traefik.http.services.lnbits.loadbalancer.server.port=5000
 
   # ── coturn (TURN/STUN) ────────────────────────────────────────────────────
   coturn:
@@ -746,8 +701,7 @@ services:
     # and set MM_TURN_SHARED_SECRET on mm-core to the same value.
     # NOT enabled by default: it is UNVERIFIED that coturn 4.7.0 honors both
     # use-auth-secret AND the static --user in one realm — if it does not, the
-    # static --user (used by mm-switch's own relay, MM_SWITCH_TURN_* above) stops
-    # authenticating and the SFU relay path breaks. Verify with
+    # static --user stops authenticating, for the apps that still use it. Verify with
     # `turnutils_uclient -u ${TURN_USER} -w <pass>` against a coturn started with
     # both flags before enabling. Then, after all clients ship the ephemeral
     # path, drop --user/--lt-cred-mech and rotate TURN_PASS.
@@ -758,9 +712,16 @@ services:
     # a user database, so enable the userdb line below first and remove the
     # static --user only after all clients fetch per-call creds. To enable,
     # replace the --user line above with:
-    #     --psql-userdb="host=mm-postgres user=mm_admin password=${POSTGRES_APP_ADMIN_PASS} dbname=matrixmedia"
-    # (same database mm-core writes; keep the secret out of logs — this line
-    # only lands in the RENDERED compose, never in git).
+    #     --psql-userdb="host=mm-postgres user=<role> password=<password> dbname=matrixmedia"
+    # Use a role of its own that may only read what coturn looks up (GRANT SELECT ON
+    # turn_users), never mm_admin: people on the internet talk to this service. It also needs a
+    # network shared with mm-postgres only and a line in mm-postgres-pg_hba.tmpl.conf, as
+    # mm-caption-worker has. Keep the password out of logs.
+    #
+    # Denied addresses: coturn sends data to any address its user names, so it must not reach
+    # what is private: this server's other services, the hosting provider's network, a cloud's
+    # metadata address. The one exception is coturn's own address in turn-net: coturn turns
+    # MM_PUBLIC_IP into it, and two people who both use the relay meet there.
     command: >-
       -n --log-file=stdout
       --realm=${MM_DOMAIN}
@@ -768,8 +729,25 @@ services:
       --min-port=50021 --max-port=50040
       --user=${TURN_USER}:${TURN_PASS}
       --lt-cred-mech --fingerprint --no-cli
+      --no-multicast-peers
+      --allowed-peer-ip=10.213.48.2
+      --denied-peer-ip=0.0.0.0-0.255.255.255
+      --denied-peer-ip=10.0.0.0-10.255.255.255
+      --denied-peer-ip=100.64.0.0-100.127.255.255
+      --denied-peer-ip=127.0.0.0-127.255.255.255
+      --denied-peer-ip=169.254.0.0-169.254.255.255
+      --denied-peer-ip=172.16.0.0-172.31.255.255
+      --denied-peer-ip=192.0.0.0-192.0.0.255
+      --denied-peer-ip=192.168.0.0-192.168.255.255
+      --denied-peer-ip=198.18.0.0-198.19.255.255
+      --denied-peer-ip=240.0.0.0-255.255.255.255
+      --denied-peer-ip=::1
+      --denied-peer-ip=64:ff9b::-64:ff9b::ffff:ffff
+      --denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+      --denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
     networks:
-      - internal
+      turn-net:
+        ipv4_address: 10.213.48.2
 
   # (MinIO was removed 2026-09-26. Nothing in this stack used it — mm-core stores
   #  media on the local `mm-data` volume and LiveKit Egress writes recordings to local
@@ -902,6 +880,8 @@ services:
       - mm-db-net
       # The sandboxed ad-conversion worker reaches Postgres here and nowhere else.
       - mm-ads-net
+      # The same for the caption worker.
+      - mm-captions-net
 
   # ── Element Call ──────────────────────────────────────────────────────────
   element-call:
@@ -917,10 +897,7 @@ services:
     networks:
       - mm_network
       - internal
-    # Routed by the FILE provider (config/traefik-dynamic.yaml, `element-call`
-    # router), not by docker labels: the call path then routes identically
-    # whatever Docker version the host runs. enable=false guards against the
-    # docker provider ever picking this service up alongside the file router.
+    # enable=false is for a Traefik of the operator's own on this server that reads labels.
     labels:
       - traefik.enable=false
     depends_on:
@@ -945,9 +922,7 @@ services:
     networks:
       - mm_network
       - internal
-    # Routed by the FILE provider (config/traefik-dynamic.yaml, `lk-jwt` router
-    # with the same priority-200 strip rule), not by docker labels — same
-    # Docker-version independence as element-call above.
+    # As for element-call above.
     labels:
       - traefik.enable=false
 
@@ -957,6 +932,7 @@ volumes:
   postgres-data:
   mm-postgres-data:
   recordings-data:
+  caption-work:
   lnbits-data:
   acme-data:
   fakestripe-data:
@@ -969,6 +945,13 @@ networks:
     driver: bridge
   internal:
     driver: bridge
+  # coturn only. A fixed address, because coturn's options name it; outside the ranges Docker
+  # gives to networks by itself, as for mm-captions-net.
+  turn-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 10.213.48.0/24
   mm-db-net:
     driver: bridge
     ipam:
@@ -990,6 +973,18 @@ networks:
     ipam:
       config:
         - subnet: 172.29.0.0/24
+  # Postgres and mm-caption-worker only; what is said about mm-ads-net holds here too, with the
+  # bridge name mm-captions0. The address is fixed because pg_hba names it. It is outside the
+  # ranges Docker gives to networks by itself (172.17-172.31, 192.168): there another project
+  # on the server may already have it, and an upgrade would fail with "Pool overlaps".
+  mm-captions-net:
+    driver: bridge
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.name: mm-captions0
+    ipam:
+      config:
+        - subnet: 10.213.47.0/24
 
 secrets:
   mm_db_app_password:

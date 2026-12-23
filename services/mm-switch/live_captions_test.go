@@ -5,6 +5,7 @@ package main
 // the transcriber is scripted and emission has no viewers.
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -20,7 +21,7 @@ type scriptTranscriber struct {
 	i     int
 }
 
-func (s *scriptTranscriber) Transcribe(_ []byte, t0 float64) (captionChunk, error) {
+func (s *scriptTranscriber) Transcribe(_ context.Context, _ []byte, t0 float64) (captionChunk, error) {
 	if s.i >= len(s.texts) {
 		return captionChunk{T0: t0}, nil
 	}
@@ -138,7 +139,7 @@ func TestEngineTranscriberParsesVerboseJSON(t *testing.T) {
 	}))
 	defer srv.Close()
 	tr := newEngineTranscriber(newCaptionEngine(captionConfig{}), srv.URL)
-	chunk, err := tr.transcribeWindow(make([]byte, 32000), 10)
+	chunk, err := tr.transcribeWindow(t.Context(), make([]byte, 32000), 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -433,4 +434,30 @@ func TestCaptionGating(t *testing.T) {
 		t.Fatal("unset consent must read false")
 	}
 	ms.StopCaptionTap("missing") // no-op, must not panic
+}
+
+// Captions can be turned on for every source id, also a short one with a hyphen.
+func TestCaptionsWorkForEverySourceID(t *testing.T) {
+	useRecordingsDir(t)
+	for id, want := range map[string]string{
+		"a-b":               "a-b",
+		"s-1":               "s-1",
+		"":                  "",
+		"short":             "short",
+		"stream-abcdef01":   "stream-a",
+		"0192f0c1-aaaa":     "0192f0c1",
+		"longwithouthyphen": "longwith",
+	} {
+		if got := shortID(id); got != want {
+			t.Errorf("shortID(%q) = %q, want %q", id, got, want)
+		}
+	}
+
+	setSwitch(NewMediaSwitch())
+	mediaSwitch.captionCfg.Enabled = true
+	mediaSwitch.AddSource("s-1", newTestWebRTCSource("s-1"))
+	if code, body := call(t, roleServer, "POST", "/api/sources/s-1/captions", `{"on":true}`); code != http.StatusOK {
+		t.Fatalf("captions on: %d %v", code, body)
+	}
+	mediaSwitch.StopCaptionTap("s-1")
 }

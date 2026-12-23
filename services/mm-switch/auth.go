@@ -115,17 +115,14 @@ func validateToken(secret, tokenStr string, allowedRoles []string) (role, subjec
 // and attaches the authenticated identity to the request context, so handlers
 // can bind what the body claims to who the token says the caller is (FR-347).
 //
-// If secret is empty the middleware is a no-op and NO identity is attached.
-// That path exists for single-host OSS installs where mm-core and mm-switch
-// share a host and nothing else can reach the port. A fleet node must never
-// run this way — see requireAuthSecretOnFleetNode (FR-348).
+// If secret is empty the middleware is a no-op and NO identity is attached. A
+// process only gets that far when its operator asked for it: see
+// requireAuthSecret.
 func authMiddleware(secret string, allowedRoles ...string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			// No secret configured: pass through, leaving the request
-			// WITHOUT an identity in its context. Only legitimate on a
-			// single-host origin (FR-102); requireAuthSecretOnFleetNode
-			// refuses to start a fleet node in this state (FR-348).
+			// WITHOUT an identity in its context.
 			if secret == "" {
 				next.ServeHTTP(w, r)
 				return
@@ -240,7 +237,8 @@ func bindSubject(id switchIdentity, requested string) (resolved string, err erro
 
 const nodeFlavorEnv = "MM_SWITCH_NODE_FLAVOR"
 
-// The flavors a switch process can run as. Only `origin` may run unsecured.
+// The flavors a switch process can run as. Only `origin` may run unsecured, and only
+// when told to (requireAuthSecret).
 const (
 	nodeFlavorOrigin    = "origin"
 	nodeFlavorFanout    = "fanout"
@@ -272,17 +270,33 @@ func resolveNodeFlavor(raw string) (string, error) {
 		nodeFlavorEnv, raw, strings.Join(knownNodeFlavors, ", "))
 }
 
-// requireAuthSecretOnFleetNode returns an error when a non-origin node has no
-// auth secret (FR-348). A fleet node is reachable from the public internet and
-// is reached only by mm-core, so there is no install in which running it
-// unauthenticated is correct.
-func requireAuthSecretOnFleetNode(flavor, secret string) error {
-	if flavor != nodeFlavorOrigin && secret == "" {
-		return fmt.Errorf(
-			"node flavor %q requires MM_SWITCH_AUTH_SECRET: a fleet node is publicly reachable "+
-				"and is only ever called by mm-core, so passing every request through unauthenticated "+
-				"would expose source management, switching and recording to anyone who finds the port",
-			flavor)
+// allowUnsignedEnv lets an origin start without MM_SWITCH_AUTH_SECRET.
+const allowUnsignedEnv = "MM_ALLOW_UNSIGNED_SWITCH"
+
+// unsignedAllowed reads allowUnsignedEnv. Only "true" switches it on.
+func unsignedAllowed() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv(allowUnsignedEnv)), "true")
+}
+
+// requireAuthSecret returns an error when this node may not start with the given secret.
+// Without one, every request passes unauthenticated: source management, switching and
+// recording belong to anyone who can reach the port.
+//
+// A fleet node is publicly reachable and only ever called by mm-core, so it always needs a
+// secret (FR-348). An origin needs one too, unless its operator sets
+// MM_ALLOW_UNSIGNED_SWITCH=true: for development, or where nothing but mm-core reaches the
+// port. A secret of only spaces counts as none.
+func requireAuthSecret(flavor, secret string, allowUnsigned bool) error {
+	if strings.TrimSpace(secret) != "" {
+		return nil
+	}
+	if flavor != nodeFlavorOrigin {
+		return fmt.Errorf("node flavor %q requires MM_SWITCH_AUTH_SECRET (%s does not apply to it)",
+			flavor, allowUnsignedEnv)
+	}
+	if !allowUnsigned {
+		return fmt.Errorf("MM_SWITCH_AUTH_SECRET is not set. Set it to the same value as in "+
+			"mm-core, or set %s=true to run without authentication", allowUnsignedEnv)
 	}
 	return nil
 }
@@ -343,10 +357,11 @@ func pinViewerSource(id switchIdentity, sourceID string) error {
 // broadcast from this origin (see CascadeSource in source_cascade.go).
 const cascadeTokenClaimPrefix = "cascade:"
 
-// validateCascadeToken checks a cascade capability token against the broadcast id AND the
-// relay node id the caller claims. Unlike validateToken's tokens — opaque subjects the
+// parseCascadeToken checks the signature and expiry of a cascade capability token and
+// returns what it was minted for; cascadeClaim.matches then compares that with the broadcast
+// id AND the relay node id the caller claims. Unlike validateToken's tokens — opaque subjects the
 // issuer vouches for — a cascade token's claim is SELF-DESCRIBING: both are signed into the
-// token itself, so this function can refuse a token minted for broadcast A (or relay X)
+// token itself, so matches can refuse a token minted for broadcast A (or relay X)
 // being replayed against broadcast B (or relay Y) with no external lookup, just a string
 // compare.
 //
@@ -368,88 +383,81 @@ const cascadeTokenClaimPrefix = "cascade:"
 // previous one's PeerConnection (`AddViewer`'s displace-by-id semantics), flapping forever.
 // The fix is per-relay viewer ids — "cascade-{broadcast_id}-{relay_node_id}" — which makes
 // relay_node_id part of the identity a token must prove, not an inert bystander field. It is
-// now enforced here against the relay_node_id the offer declares (see handleViewerOffer).
-func validateCascadeToken(secret, token, broadcastID, relayNodeID string) (rejReason string, err error) {
+// now enforced (cascadeClaim.matches) against the relay_node_id the offer declares (see handleViewerOffer).
+func parseCascadeToken(secret, token string) (claim cascadeClaim, rejReason string, err error) {
 	idx := strings.LastIndex(token, ".")
 	if idx < 0 {
-		return rejReasonMalformed, fmt.Errorf("malformed cascade token: no signature separator")
+		return cascadeClaim{}, rejReasonMalformed, fmt.Errorf("malformed cascade token: no signature separator")
 	}
-	claim := token[:idx]
+	signed := token[:idx]
 	providedSig := token[idx+1:]
 
 	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write([]byte(claim))
+	mac.Write([]byte(signed))
 	expectedSig := hex.EncodeToString(mac.Sum(nil))
 
 	// Constant-time compare: the signature is the only line of defense against a forged
 	// claim, and a timing side-channel on this compare would leak it byte by byte.
 	if !hmac.Equal([]byte(providedSig), []byte(expectedSig)) {
-		return rejReasonInvalidSig, fmt.Errorf("invalid cascade token signature")
+		return cascadeClaim{}, rejReasonInvalidSig, fmt.Errorf("invalid cascade token signature")
 	}
 
-	if !strings.HasPrefix(claim, cascadeTokenClaimPrefix) {
-		return rejReasonMalformed, fmt.Errorf("not a cascade token claim")
+	if !strings.HasPrefix(signed, cascadeTokenClaimPrefix) {
+		return cascadeClaim{}, rejReasonMalformed, fmt.Errorf("not a cascade token claim")
 	}
-	fields := strings.Split(strings.TrimPrefix(claim, cascadeTokenClaimPrefix), ":")
+	fields := strings.Split(strings.TrimPrefix(signed, cascadeTokenClaimPrefix), ":")
 	if len(fields) != 3 {
-		return rejReasonMalformed, fmt.Errorf("malformed cascade claim: expected 3 fields, got %d", len(fields))
+		return cascadeClaim{}, rejReasonMalformed, fmt.Errorf("malformed cascade claim: expected 3 fields, got %d", len(fields))
 	}
-	claimBroadcastID, claimRelayNodeID, expStr := fields[0], fields[1], fields[2]
-
-	exp, perr := strconv.ParseInt(expStr, 10, 64)
+	exp, perr := strconv.ParseInt(fields[2], 10, 64)
 	if perr != nil {
-		return rejReasonMalformed, fmt.Errorf("malformed cascade exp: %w", perr)
+		return cascadeClaim{}, rejReasonMalformed, fmt.Errorf("malformed cascade exp: %w", perr)
 	}
 	if time.Now().Unix() > exp {
-		return rejReasonExpired, fmt.Errorf("cascade token expired")
+		return cascadeClaim{}, rejReasonExpired, fmt.Errorf("cascade token expired")
 	}
 
-	if claimBroadcastID != broadcastID {
-		return rejReasonSubjectMismatch, fmt.Errorf("cascade token is for a different broadcast")
+	return cascadeClaim{broadcastID: fields[0], relayNodeID: fields[1]}, "", nil
+}
+
+// cascadeClaim is what a valid cascade token was minted for: one relay, one broadcast.
+type cascadeClaim struct {
+	broadcastID string
+	relayNodeID string
+}
+
+// matches refuses a token presented for another broadcast, or (M1) another relay's slot on
+// the same broadcast.
+func (c cascadeClaim) matches(broadcastID, relayNodeID string) error {
+	if c.broadcastID != broadcastID {
+		return fmt.Errorf("cascade token is for a different broadcast")
 	}
-	// Enforced (M1): a token minted for relay X can no longer be presented as relay Y's
-	// slot for the same broadcast — each relay's slot is its own.
-	if claimRelayNodeID != relayNodeID {
-		return rejReasonSubjectMismatch, fmt.Errorf("cascade token is for a different relay node")
+	if c.relayNodeID != relayNodeID {
+		return fmt.Errorf("cascade token is for a different relay node")
 	}
-	return "", nil
+	return nil
 }
 
-// cascadeCandidate carries a Bearer token that failed ordinary validateToken validation
-// through to the handler, which is the only place that knows the broadcast id the caller
-// claims (from the request body) that a cascade token must match. Stashing it here keeps
-// wrapViewerOfferAuth from having to parse the body itself.
-type cascadeCandidate struct {
-	secret string
-	token  string
-	// rejReason is why the ordinary validateToken path refused this token. If the cascade
-	// check also fails AND the token was never cascade-shaped, the handler records THIS
-	// reason in authRejectionsTotal — preserving per-cause observability (expired,
-	// invalid_signature, ...) for plain-old-bad viewer tokens on the offer path.
-	rejReason string
+type cascadeClaimCtxKey struct{}
+
+func withCascadeClaim(r *http.Request, c cascadeClaim) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), cascadeClaimCtxKey{}, c))
 }
 
-type cascadeCandidateCtxKey struct{}
-
-func withCascadeCandidate(r *http.Request, c cascadeCandidate) *http.Request {
-	return r.WithContext(context.WithValue(r.Context(), cascadeCandidateCtxKey{}, c))
-}
-
-func cascadeCandidateOf(r *http.Request) (cascadeCandidate, bool) {
-	c, ok := r.Context().Value(cascadeCandidateCtxKey{}).(cascadeCandidate)
+func cascadeClaimOf(r *http.Request) (cascadeClaim, bool) {
+	c, ok := r.Context().Value(cascadeClaimCtxKey{}).(cascadeClaim)
 	return c, ok
 }
 
 // wrapViewerOfferAuth is authMiddleware's sibling for POST /api/viewers/offer only: the one
 // route a cascade token (R2) must also be accepted on. An ordinary Bearer token is
-// validated exactly as authMiddleware would. When that fails, the request is NOT rejected
-// outright here — it might be a cascade token, which has a different wire shape entirely
-// (two dot-separated parts, not three) so validateToken's failure says nothing about
-// whether it's a *valid* credential. The raw token is stashed on the request for
-// handleViewerOffer to resolve via validateCascadeToken once it has decoded the body's
-// claimed broadcast id. Any route whose shape doesn't end up matching a cascade claim is
-// still rejected — by the handler, with the same rejection reason it would have gotten
-// here, so garbage tokens are never silently waved through.
+// validated exactly as authMiddleware would. A cascade token has a different wire shape (two
+// dot-separated parts, not three): its signature and expiry are checked here too, so no
+// unauthenticated body is ever read, and its claim is put on the request for
+// handleViewerOffer to compare with the broadcast and relay the body names.
+//
+// A refused request counts once in authRejectionsTotal, with the reason of the kind of token
+// it was.
 func wrapViewerOfferAuth(secret string, allowedRoles []string, handler http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if secret == "" {
@@ -473,18 +481,23 @@ func wrapViewerOfferAuth(secret string, allowedRoles []string, handler http.Hand
 
 		tokenStr := strings.TrimPrefix(authHeader, prefix)
 
-		// On failure the metric is NOT incremented here: the handler is the one place that
-		// knows whether this was a failed cascade token or a plain bad viewer token, and it
-		// records exactly one authRejectionsTotal per rejected request — the ordinary
-		// path's rejReason (carried in the candidate) for non-cascade-shaped tokens, or
-		// the cascade-specific cause otherwise. No log either: an expired viewer token
-		// retrying is routine, and the handler logs the final verdict.
 		role, sub, rejReason, err := validateToken(secret, tokenStr, allowedRoles)
 		if err == nil {
 			handler(w, withIdentity(r, switchIdentity{Role: role, Subject: sub, Authenticated: true}))
 			return
 		}
 
-		handler(w, withCascadeCandidate(r, cascadeCandidate{secret: secret, token: tokenStr, rejReason: rejReason}))
+		reply := "invalid or expired auth token"
+		if strings.HasPrefix(tokenStr, cascadeTokenClaimPrefix) {
+			var claim cascadeClaim
+			if claim, rejReason, err = parseCascadeToken(secret, tokenStr); err == nil {
+				handler(w, withCascadeClaim(r, claim))
+				return
+			}
+			reply = err.Error()
+		}
+		authRejectionsTotal.WithLabelValues(rejReason).Inc()
+		log.Printf("[auth] rejected %s %s: %v", r.Method, r.URL.Path, err)
+		http.Error(w, fmt.Sprintf(`{"error":"%s"}`, reply), http.StatusUnauthorized)
 	})
 }

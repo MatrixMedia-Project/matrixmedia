@@ -30,7 +30,14 @@ spec:
           # expansion at exec time so it never lives in the ConfigMap.
           command: ["/bin/sh", "-c"]
           args:
-            - exec turnserver -c /etc/coturn/turnserver.conf --static-auth-secret="$TURN_STATIC_SECRET"
+            # Its own address is the one private target it may reach: coturn turns the public
+            # address into it, and two people who both use the relay meet there.
+            - exec turnserver -c /etc/coturn/turnserver.conf --static-auth-secret="$TURN_STATIC_SECRET" --allowed-peer-ip="$POD_IP"
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
           envFrom:
             - secretRef:
                 name: {{ .Values.secretRef.name }}

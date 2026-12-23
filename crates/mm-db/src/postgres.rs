@@ -12,7 +12,7 @@ use crate::Database;
 use crate::models::{
     CaptionTrack, ContentCategory, ContentGate, CreatorBlock, CreatorFollow, CreatorProfile,
     Donation, DonationStatus, FollowRoom, InteractionSummary, MockUser, Participant, Recording,
-    RecordingStatus, Room,
+    Room,
     ServerConfigEntry, Stream, StreamSwitches, SubscriptionTier, TrendingEntry, UserInteraction,
 };
 use crate::models::{Subscription, SubscriptionStatus};
@@ -1002,20 +1002,6 @@ impl Database for PgDatabase {
             .map_err(db_err)
     }
 
-    async fn update_recording_status(
-        &self,
-        recording_id: &str,
-        status: RecordingStatus,
-    ) -> Result<(), MMError> {
-        sqlx::query("UPDATE mm_recordings SET status = $1 WHERE id = $2")
-            .bind(status.as_str())
-            .bind(recording_id)
-            .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
-        Ok(())
-    }
-
     async fn update_recording_completed(
         &self,
         recording_id: &str,
@@ -1174,29 +1160,6 @@ impl Database for PgDatabase {
             .await
             .map_err(db_err)?,
         };
-
-        rows.iter()
-            .map(|r| Recording::from_pg_row(r).map_err(db_err))
-            .collect()
-    }
-
-    async fn recordings_older_than(
-        &self,
-        older_than_rfc3339: &str,
-    ) -> Result<Vec<Recording>, MMError> {
-        // Parse the RFC 3339 string into a proper TIMESTAMPTZ for PG comparison.
-        let cutoff: DateTime<Utc> = older_than_rfc3339.parse().unwrap_or(DateTime::UNIX_EPOCH);
-
-        let rows = sqlx::query(
-            "SELECT * FROM mm_recordings
-               WHERE created_at < $1 AND status != 'deleted'
-               ORDER BY created_at ASC
-               LIMIT 1000",
-        )
-        .bind(cutoff)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
 
         rows.iter()
             .map(|r| Recording::from_pg_row(r).map_err(db_err))
@@ -1813,14 +1776,7 @@ impl Database for PgDatabase {
         preview_seconds: i32,
     ) -> Result<ContentGate, MMError> {
         sqlx::query_as::<_, ContentGate>(
-            "INSERT INTO mm_content_gates
-                (content_type, content_id, creator_user_id, min_tier_level, preview_seconds)
-             VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT (content_type, content_id) DO UPDATE
-                SET min_tier_level = EXCLUDED.min_tier_level,
-                    preview_seconds = EXCLUDED.preview_seconds
-             RETURNING id, content_type, content_id, creator_user_id, min_tier_level,
-                       preview_seconds, created_at",
+            crate::monetization_db::UPSERT_CONTENT_GATE,
         )
         .bind(content_type)
         .bind(content_id)
@@ -1856,8 +1812,7 @@ impl Database for PgDatabase {
         content_id: &str,
     ) -> Result<(), MMError> {
         sqlx::query(
-            "DELETE FROM mm_content_gates
-             WHERE content_type = $1 AND content_id = $2",
+            crate::monetization_db::DELETE_CONTENT_GATE,
         )
         .bind(content_type)
         .bind(content_id)

@@ -38,10 +38,13 @@ pub struct AppState {
     pub metrics: Metrics,
     /// Time the server started (for uptime reporting).
     pub started_at: std::time::Instant,
-    /// PostgreSQL connection pool for direct PG queries by services
-    /// that need raw pool access (e.g. EntitlementService, TrendingEngine).
-    /// Populated from PgDatabase when monetization is enabled.
-    pub pg_pool: Option<PgPool>,
+    /// The PostgreSQL pool, for queries that do not go through [`AppState::db`]. It is always
+    /// there, whatever features are on: a payment feature asks
+    /// [`AppState::payments_pool`] instead.
+    pub db_pool: PgPool,
+    /// Whether payments run: `monetization.enabled` as it was when the server started, when
+    /// the Stripe client and the payment registry were made. Never set it without them.
+    pub payments_on: bool,
     /// Stripe API client.
     /// `None` when `monetization.enabled = false`.
     pub stripe_client: Option<stripe::Client>,
@@ -87,9 +90,6 @@ pub struct AppState {
     pub signup_avail_limiter: crate::rate_limit::SignupRateLimiter,
     /// Synapse admin shared-secret client for user provisioning.
     pub synapse_admin: std::sync::Arc<mm_core::synapse_admin::SynapseAdminClient>,
-    /// PostgreSQL pool always available for signup audit writes (independent of
-    /// `monetization.enabled`; mirrors `pg_pool` but is never `None`).
-    pub signup_pool: sqlx::PgPool,
     /// Media storage (`storage.backend`, optionally behind the CDN). Today only tier badge
     /// images use it.
     pub media_storage: Arc<dyn MediaStorage>,
@@ -133,12 +133,12 @@ pub struct AppState {
     /// full recalculation plus the cache-table rewrite. Shared here, a recalculation
     /// happens at most once per 5 minutes no matter the request rate.
     ///
-    /// `None` when `monetization.enabled = false` — the engine needs the PG pool, and the
-    /// handlers that use it already return early in that case.
+    /// `None` when `monetization.enabled = false`: the handlers that use it already return
+    /// early in that case.
     pub trending_engine: Option<Arc<mm_recommendations::trending::TrendingEngine>>,
     /// The bot's direct messages to subscribers, such as the notice that a
     /// creator disconnected their Stripe account. Startup sets
-    /// [`crate::account_notices::BotNotifier`]; `None` without Postgres. With
+    /// [`crate::account_notices::BotNotifier`]; `None` with payments off. With
     /// `None` a notice is skipped with a WARN.
     pub subscriber_notifier: Option<crate::account_notices::SubscriberNotifier>,
 }
@@ -148,6 +148,12 @@ impl AppState {
     /// request (or per background-loop tick) and read everything from it.
     pub fn config(&self) -> std::sync::Arc<mm_core::config::Config> {
         self.config_handle.load()
+    }
+
+    /// The database for what only works with payments; `None` while they are off
+    /// ([`AppState::payments_on`]). Everything else uses [`AppState::db_pool`].
+    pub fn payments_pool(&self) -> Option<&PgPool> {
+        self.payments_on.then_some(&self.db_pool)
     }
 
     /// The origin switch: ingest, recording and source registration.

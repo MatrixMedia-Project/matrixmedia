@@ -1,6 +1,6 @@
 //! Raw-PgPool data access for content moderation (E3).
 //!
-//! Backed by `signup_pool` (the always-present `PgPool` on `AppState`),
+//! Backed by `db_pool` (the always-present `PgPool` on `AppState`),
 //! matching the modern feature-module pattern (signups/feed_db/announcements).
 //! Postgres-only; the moderation tables are never created in SQLite.
 

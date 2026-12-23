@@ -84,12 +84,12 @@ Create `docker-compose.yml`:
 services:
   # ---------- mm-core (API server) ----------
   mm-core:
-    image: argiad/mm-core:0.6.0
+    image: ghcr.io/matrixmedia-project/matrixmedia-mm-core:0.13.0
     ports:
       - "6167:6167"
     environment:
       # --- Database ---
-      MM_DATABASE_URL: "sqlite://data/matrixmedia.db?mode=rwc"
+      MM_DATABASE_URL: "postgresql://matrixmedia:${POSTGRES_PASSWORD}@postgres:5432/matrixmedia"
       MM_POSTGRES_URL: "postgresql://matrixmedia:${POSTGRES_PASSWORD}@postgres:5432/matrixmedia"
 
       # --- Matrix homeserver ---
@@ -104,7 +104,7 @@ services:
 
       # --- mm-switch ---
       MM_SWITCH_URL: "http://mm-switch:7890"
-      MM_SWITCH_AUTH_SECRET: "${MM_SWITCH_SECRET}"
+      MM_SWITCH_AUTH_SECRET: "${MM_SWITCH_SECRET:?set MM_SWITCH_SECRET in .env}"
 
       # --- Features (POC: enable what you need) ---
       # First-start seeds only: after mm-core's first start, turn features on in
@@ -126,7 +126,7 @@ services:
 
   # ---------- mm-switch (WebRTC media router) ----------
   mm-switch:
-    image: argiad/mm-switch:0.5.4
+    image: ghcr.io/matrixmedia-project/matrixmedia-mm-switch:0.13.0
     ports:
       - "7890:7890"
       - "50100-50300:50100-50300/udp"
@@ -136,7 +136,8 @@ services:
       MM_SWITCH_UDP_START: "50100"
       MM_SWITCH_UDP_END: "50300"
       MM_SWITCH_STUN: "stun:stun.l.google.com:19302"
-      MM_SWITCH_AUTH_SECRET: "${MM_SWITCH_SECRET}"  # must match mm-core
+      MM_SWITCH_AUTH_SECRET: "${MM_SWITCH_SECRET:?set MM_SWITCH_SECRET in .env}"  # must match mm-core
+      MM_SWITCH_PRIVATE_VIEWER_LIST: "true"        # the list of viewers needs a login
     restart: unless-stopped
 
   # ---------- PostgreSQL ----------
@@ -201,7 +202,7 @@ curl -H "Authorization: Bearer $MM_ADMIN_TOKEN" \
   http://localhost:6167/_mm/admin/v1/health
 
 # Check mm-switch
-curl http://localhost:7890/api/sources
+curl http://localhost:7890/health
 
 # Check system health (mm-core + mm-switch + DB)
 curl -H "Authorization: Bearer $MM_ADMIN_TOKEN" \
@@ -278,10 +279,13 @@ final stream = await client.joinStream(roomId: '!abc:your-domain.com');
 
 For production, put mm-core and mm-switch behind a reverse proxy with TLS.
 
+Publish the paths below and not the whole port. mm-core also serves internal routes on it
+(`/_mm/internal`, `/_mm/appservice`, `/_matrix/app`), which only your own services may reach.
+
 **Nginx** example:
 ```nginx
-# mm-core API
-location /_mm/ {
+# mm-core API: the public paths, one by one
+location ~ ^/(_mm/client|_mm/fleet|mm/v1|_mm/federation/v1|_mm/webhooks|_mm/widget|_mm/admin|\.well-known/matrixmedia|\.well-known/matrix/matrixmedia)(/|$) {
     proxy_pass http://127.0.0.1:6167;
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -301,7 +305,7 @@ location /switch/ {
 http:
   routers:
     mm-core:
-      rule: "PathPrefix(`/_mm`)"
+      rule: "PathPrefix(`/_mm/client`) || PathPrefix(`/_mm/fleet`) || PathPrefix(`/mm/v1`) || PathPrefix(`/_mm/federation/v1`) || PathPrefix(`/_mm/webhooks`) || PathPrefix(`/_mm/widget`) || PathPrefix(`/_mm/admin`) || PathPrefix(`/.well-known/matrixmedia`) || PathPrefix(`/.well-known/matrix/matrixmedia`)"
       service: mm-core
       tls:
         certResolver: letsencrypt
@@ -324,8 +328,9 @@ http:
 ## Firewall Rules
 
 ```bash
-# mm-core API (behind reverse proxy in production)
-ufw allow 6167/tcp
+# mm-core's port 6167 gets no rule: the reverse proxy reaches it on this machine. A port that
+# Docker publishes is open whatever ufw says, so in production publish it to this machine
+# only, in the compose file: "127.0.0.1:6167:6167"
 
 # mm-switch signaling (behind reverse proxy in production)
 ufw allow 7890/tcp
@@ -423,7 +428,7 @@ spec:
     spec:
       containers:
         - name: mm-core
-          image: argiad/mm-core:0.6.0
+          image: ghcr.io/matrixmedia-project/matrixmedia-mm-core:0.13.0
           ports:
             - containerPort: 6167
           envFrom:
@@ -431,7 +436,7 @@ spec:
                 name: mm-core-secrets
           readinessProbe:
             httpGet:
-              path: /_mm/admin/v1/health
+              path: /readyz        # answers without a login, once the database does
               port: 6167
 ---
 # mm-core Service: ClusterIP behind Ingress
@@ -457,12 +462,19 @@ spec:
       hostNetwork: true  # required for UDP media
       containers:
         - name: mm-switch
-          image: argiad/mm-switch:0.5.4
+          image: ghcr.io/matrixmedia-project/matrixmedia-mm-switch:0.13.0
           env:
             - name: MM_SWITCH_PUBLIC_IP
               valueFrom:
                 fieldRef:
                   fieldPath: status.hostIP
+            - name: MM_SWITCH_AUTH_SECRET     # the same key that mm-core reads from this Secret
+              valueFrom:
+                secretKeyRef:
+                  name: mm-core-secrets
+                  key: MM_SWITCH_AUTH_SECRET
+            - name: MM_SWITCH_PRIVATE_VIEWER_LIST   # the list of viewers needs a login
+              value: "true"
             - name: MM_SWITCH_UDP_START
               value: "50100"
             - name: MM_SWITCH_UDP_END
@@ -474,6 +486,7 @@ spec:
 ```
 
 Key points for Kubernetes:
+- Put `MM_SWITCH_AUTH_SECRET` (`openssl rand -hex 32`) into the Secret `mm-core-secrets`. Both services need the same value: mm-switch is reachable on the node's network and must know which requests come from mm-core
 - mm-switch uses `hostNetwork: true` — the pod binds directly to the node's network
 - Schedule mm-switch on a node with a known public IP (use `nodeSelector` or `nodeAffinity`)
 - mm-core goes behind a standard Ingress / Gateway

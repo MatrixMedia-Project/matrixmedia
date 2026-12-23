@@ -296,8 +296,12 @@ export interface paths {
         /**
          * Delete a recording (host only)
          * @description Soft-deletes the recording. Only the host of the original stream may
-         *     call this endpoint. The server attempts to remove the underlying
-         *     storage object and then marks the recording status as `deleted`.
+         *     call this endpoint. The recording status becomes `deleted` at once, and
+         *     its files are removed as soon as the media server is done with them.
+         *
+         *     A recording that is still being made (`recording` or `paused`, and its
+         *     stream is active) is refused with 409 `MM_STREAM_ACTIVE`: end the
+         *     stream first.
          */
         delete: operations["deleteRecording"];
         options?: never;
@@ -341,16 +345,16 @@ export interface paths {
          * @description Returns the authenticated user's default captions opt-in for their
          *     broadcasts. Lives on its own endpoint rather than on the tier
          *     defaults: `PUT` on the defaults replaces the whole row, so folding
-         *     the field in there would let an older client reset it. A server
-         *     without a Postgres backend answers 501 (MM_FEATURE_DISABLED).
+         *     the field in there would let an older client reset it. Older
+         *     servers answer 501 (MM_FEATURE_DISABLED) with payments off.
          *     English source tracks only.
          */
         get: operations["getCaptionsDefault"];
         /**
          * Set the broadcaster's captions default
          * @description Replaces the authenticated user's default captions opt-in for their
-         *     broadcasts. A server without a Postgres backend answers 501
-         *     (MM_FEATURE_DISABLED).
+         *     broadcasts. Older servers answer 501 (MM_FEATURE_DISABLED) with
+         *     payments off.
          */
         put: operations["putCaptionsDefault"];
         post?: never;
@@ -852,15 +856,15 @@ export interface paths {
          * Get a broadcast's captions setting (host only)
          * @description Returns the broadcast's captions setting and what it resolves to
          *     against the host's default. Only the host may read it: a non-host
-         *     gets 401 (MM_FORBIDDEN), an unknown stream 404. A server without a
-         *     Postgres backend answers 501 (MM_FEATURE_DISABLED).
+         *     gets 401 (MM_FORBIDDEN), an unknown stream 404. Older servers
+         *     answer 501 (MM_FEATURE_DISABLED) with payments off.
          */
         get: operations["getStreamCaptions"];
         /**
          * Set a broadcast's captions setting (host only)
          * @description Sets the broadcast's captions setting. Only the host may set it,
-         *     and only while the broadcast is live (410 once it ended). A server
-         *     without a Postgres backend answers 501 (MM_FEATURE_DISABLED).
+         *     and only while the broadcast is live (410 once it ended). Older
+         *     servers answer 501 (MM_FEATURE_DISABLED) with payments off.
          */
         put: operations["putStreamCaptions"];
         post?: never;
@@ -884,9 +888,12 @@ export interface paths {
          * @description Resets the recording's English source caption row to `pending` (with
          *     a clear error) so mm-caption-worker transcribes it again; a recording
          *     that never got a row gains a fresh pending one. Admin (operator)
-         *     only: the demo role is refused. An unknown recording id gets 404. A
-         *     server without a Postgres backend answers 501
-         *     (MM_FEATURE_DISABLED).
+         *     only: the demo role is refused. An unknown or deleted recording id
+         *     gets 404. Captions are made of finished recordings only: another one
+         *     is refused with 409 `MM_STREAM_ACTIVE`. One that failed, is stored
+         *     elsewhere or is of an encrypted stream gets 400
+         *     `MM_INVALID_REQUEST`, and the message says why. Older servers
+         *     answer 501 (MM_FEATURE_DISABLED) with payments off.
          */
         post: operations["rerunRecordingCaptions"];
         delete?: never;
@@ -1160,6 +1167,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/_mm/admin/v1/rooms/{room_id}/stream-permissions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Forget a room's streaming owner, mode and allowlist (admin)
+         * @description For a room whose recorded owner is the wrong person or no longer manages the
+         *     room. Afterwards anyone may stream there again, and a person who manages the
+         *     room can claim it. The previous owner is kept in the admin event log.
+         */
+        delete: operations["adminResetStreamPermissions"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/_matrix/app/v1/transactions/{txn_id}": {
         parameters: {
             query?: never;
@@ -1312,7 +1341,8 @@ export interface paths {
         /**
          * Get donation feed for a stream
          * @description Returns recent successful donations for the specified stream, ordered newest
-         *     first. Used by the widget to render donation overlays.
+         *     first. Used by the widget to render donation overlays. A stream the caller may
+         *     not see answers 404.
          */
         get: operations["getDonationFeed"];
         put?: never;
@@ -2177,8 +2207,11 @@ export interface components {
             /**
              * @description Preferred playback URL. Returns the signed CDN URL when available,
              *     otherwise the raw MXC URL, otherwise a local `/_mm/recordings/...`
-             *     URL, otherwise `null`. Withheld (`null`) on the list endpoint when
-             *     the viewer does not meet `min_tier_level`.
+             *     URL, otherwise `null`. A local URL ends after 12 to 13 hours, as do
+             *     `mp4_url` and `caption_urls`: use it as it is, query part included,
+             *     and ask again for a new one instead of storing it. Withheld
+             *     (`null`) on the list endpoint when the viewer does not meet
+             *     `min_tier_level`.
              */
             playback_url?: string | null;
             /** @description MXC URL after upload to the Matrix content repository. */
@@ -2196,9 +2229,10 @@ export interface components {
             created_at: string;
             /**
              * Format: int32
-             * @description Per-content tier gate (V026), inherited from the parent stream's
-             *     gate at recording-create time. `null` = free. Clients use this to
-             *     show a paywall before playback.
+             * @description Per-content tier gate (V026). `null` = free. Set when the recording
+             *     starts, to the strictest of the stream's tier, the stream's gate and
+             *     the creator's default for recordings; a gate on the recording itself
+             *     replaces it. Clients use this to show a paywall before playback.
              */
             min_tier_level?: number | null;
             /**
@@ -2450,6 +2484,10 @@ export interface components {
             id: string;
             /** Format: uuid */
             stream_id: string;
+            /**
+             * @description The donor's Matrix user ID when the caller hosts the stream; for everybody
+             *     else only the part between `@` and `:`.
+             */
             donor_display_name: string;
             /** Format: int64 */
             amount_cents: number;
@@ -2665,7 +2703,10 @@ export interface components {
         ParticipantEntry: {
             /** @description Participant row id. */
             id: string;
-            /** @description Matrix user ID of the participant. */
+            /**
+             * @description Matrix user ID of the participant. A share-link guest has none and is
+             *     shown as `guest-` and eight characters, a different label for each guest.
+             */
             user_id: string;
             /** @description Participant role (e.g. host, viewer). */
             role: string;
@@ -3155,7 +3196,10 @@ export interface components {
     parameters: {
         /** @description Unique stream identifier (server-assigned UUID). */
         stream_id: string;
-        /** @description Matrix room ID (URL-encoded, e.g. `!abc123%3Aexample.com`). */
+        /**
+         * @description Matrix room ID (URL-encoded, e.g. `!abc123%3Aexample.com`). Rooms of version 12
+         *     and later have no server part.
+         */
         room_id: string;
         /** @description Transaction ID assigned by the homeserver. */
         txn_id: string;
@@ -3543,7 +3587,10 @@ export interface operations {
             };
             header?: never;
             path: {
-                /** @description Matrix room ID (URL-encoded, e.g. `!abc123%3Aexample.com`). */
+                /**
+                 * @description Matrix room ID (URL-encoded, e.g. `!abc123%3Aexample.com`). Rooms of version 12
+                 *     and later have no server part.
+                 */
                 room_id: components["parameters"]["room_id"];
             };
             cookie?: never;
@@ -3557,6 +3604,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RecordingList"];
+                };
+            };
+            /** @description `MM_INVALID_REQUEST`: `room_id` is not a Matrix room ID. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
             401: components["responses"]["Unauthorized"];
@@ -3612,6 +3668,15 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            /** @description The recording is still being made (`MM_STREAM_ACTIVE`). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     listRoomStreams: {
@@ -3619,7 +3684,10 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Matrix room ID (URL-encoded, e.g. `!abc123%3Aexample.com`). */
+                /**
+                 * @description Matrix room ID (URL-encoded, e.g. `!abc123%3Aexample.com`). Rooms of version 12
+                 *     and later have no server part.
+                 */
                 room_id: components["parameters"]["room_id"];
             };
             cookie?: never;
@@ -3633,6 +3701,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["StreamList"];
+                };
+            };
+            /** @description `MM_INVALID_REQUEST`: `room_id` is not a Matrix room ID. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
             401: components["responses"]["Unauthorized"];
@@ -4340,8 +4417,26 @@ export interface operations {
                     "application/json": components["schemas"]["OkResponse"];
                 };
             };
+            /** @description Captions cannot be made of this recording (`MM_INVALID_REQUEST`). */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["NotFound"];
+            /** @description The recording is not finished (`MM_STREAM_ACTIVE`). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             501: components["responses"]["FeatureDisabled"];
         };
     };
@@ -4739,6 +4834,35 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
+        };
+    };
+    adminResetStreamPermissions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The room id as it is recorded, percent-encoded. */
+                room_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Nothing is recorded for the room any more. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ok: boolean;
+                        /** @description Matrix user ID of the owner that was recorded, if any. */
+                        previous_owner_user_id: string | null;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
         };
     };
     appserviceTransaction: {
@@ -5596,6 +5720,7 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["StreamNotFound"];
+            503: components["responses"]["SfuUnavailable"];
         };
     };
     rotateStreamKey: {

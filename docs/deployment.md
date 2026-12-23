@@ -58,7 +58,7 @@ Production deployment guide for MatrixMedia, covering Docker Compose, monetizati
 ### Step 1: Clone the repository
 
 ```bash
-git clone https://github.com/matrixmedia/matrixmedia.git
+git clone https://github.com/MatrixMedia-Project/matrixmedia.git
 cd matrixmedia
 ```
 
@@ -89,7 +89,7 @@ MM_MATRIX_HS_TOKEN=$(openssl rand -base64 32)
 Edit `infra/docker/docker-compose.yml` and uncomment the `mm-core` service block (lines 12-37). Alternatively, build the image first:
 
 ```bash
-docker build -f infra/docker/Dockerfile -t matrixmedia/mm-core:0.2.0 .
+docker build -f infra/docker/Dockerfile -t matrixmedia-mm-core:local .
 ```
 
 ### Step 5: Start the stack
@@ -598,7 +598,7 @@ For production Kubernetes deployments, MatrixMedia ships a Helm chart at `infra/
 ### Prerequisites
 
 - Kubernetes 1.26+
-- Helm 3.12+
+- Helm 3.14+
 - External PostgreSQL (for monetization, or use a PostgreSQL operator)
 - External LiveKit deployment
 - Ingress controller (nginx-ingress, Traefik, etc.)
@@ -607,6 +607,7 @@ For production Kubernetes deployments, MatrixMedia ships a Helm chart at `infra/
 
 ```bash
 helm install matrixmedia ./infra/helm/matrixmedia \
+  --set config.database.url="$MM_DATABASE_URL" \
   --set config.matrix.homeserverUrl=http://synapse:8008 \
   --set config.matrix.serverName=example.org \
   --set config.sfu.livekit.url=wss://livekit.example.com \
@@ -619,6 +620,13 @@ helm install matrixmedia ./infra/helm/matrixmedia \
   --set ingress.enabled=true \
   --set ingress.hosts[0].host=mm.example.com
 ```
+
+`MM_DATABASE_URL` holds your own PostgreSQL address, for example
+`postgres://mm:<password>@postgresql:5432/matrixmedia`. The default in the chart is only
+an example. The chart stores this value in a Kubernetes Secret.
+
+Use only images from `ghcr.io/matrixmedia-project`. An account named `matrixmedia` also
+exists; it is not run by this project and its owner is not known.
 
 ### Enable monetization in Helm
 
@@ -672,6 +680,7 @@ See `infra/helm/matrixmedia/values.yaml` for the full reference. Notable setting
 | `config.database.type` | `postgres` | `postgres` recommended for Kubernetes |
 | `config.monetization.enabled` | `false` | Seed for `monetization.enabled` (first start only; then Settings → Monetization) |
 | `ingress.enabled` | `false` | Create Ingress resource |
+| `ingress.paths` | the public routes | Paths for each host without `paths` of its own |
 | `autoscaling.enabled` | `false` | HPA autoscaling |
 | `resources.requests.cpu` | `100m` | CPU request |
 | `resources.requests.memory` | `128Mi` | Memory request |
@@ -691,20 +700,26 @@ ingress:
     nginx.ingress.kubernetes.io/proxy-body-size: "100m"
   hosts:
     - host: mm.example.com
-      paths:
-        - path: /
-          pathType: Prefix
   tls:
     - secretName: mm-tls
       hosts:
         - mm.example.com
 ```
 
+The Ingress publishes the paths in `ingress.paths` and no others, because mm-core also serves
+internal routes on the same port. If your own values file still sets `path: /` for a host,
+remove its `paths`, and the host gets the list.
+
 ### Upgrade
 
 ```bash
-helm upgrade matrixmedia ./infra/helm/matrixmedia --reuse-values
+helm upgrade matrixmedia ./infra/helm/matrixmedia --reset-then-reuse-values
 ```
+
+`--reset-then-reuse-values` (Helm 3.14 or later) takes the new chart's defaults and keeps
+the values you set yourself. Do not use `--reuse-values`: it also keeps the old chart's
+defaults, so an install from chart 0.1.0 would keep its wrong image name and health
+checks. With an older Helm, pass your own values file with `-f` instead.
 
 ---
 

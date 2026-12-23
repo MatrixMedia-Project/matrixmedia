@@ -55,17 +55,20 @@ var (
 
 func main() {
 	listenAddr := envOr("MM_SWITCH_LISTEN", ":7890")
-	stunServer := envOr("MM_SWITCH_STUN", "stun:stun.l.google.com:19302")
+	stunServer := stunServerFromEnv()
 	authSecret := envOr("MM_SWITCH_AUTH_SECRET", "")
 
-	// FR-348: fleet nodes fail closed. Resolve the flavor BEFORE anything is
-	// served, and refuse to start rather than come up permissive.
+	// Fail closed. Resolve the flavor BEFORE anything is served, and refuse to
+	// start rather than come up permissive.
 	nodeFlavor, err := resolveNodeFlavor(os.Getenv(nodeFlavorEnv))
 	if err != nil {
 		log.Fatalf("[mm-switch] %v", err)
 	}
-	if err := requireAuthSecretOnFleetNode(nodeFlavor, authSecret); err != nil {
+	if err := requireAuthSecret(nodeFlavor, authSecret, unsignedAllowed()); err != nil {
 		log.Fatalf("[mm-switch] refusing to start: %v", err)
+	}
+	if strings.TrimSpace(authSecret) == "" {
+		authSecret = ""
 	}
 
 	apiConfig = webrtc.Configuration{}
@@ -83,8 +86,72 @@ func main() {
 	}
 
 	setSwitch(NewMediaSwitch())
+	removeUnfinishedFiles(recordingsDir)
 
-	// HTTP API
+	log.Printf("[mm-switch] listening on %s", listenAddr)
+	if stunServer == "" {
+		log.Printf("[mm-switch] STUN: off")
+	} else {
+		log.Printf("[mm-switch] STUN: %s", stunServer)
+	}
+	log.Printf("[mm-switch] recorder isolation: %s (%s)",
+		recorderIsolationMode(), recorderIsolationEnv)
+	log.Printf("[mm-switch] node flavor: %s", nodeFlavor)
+	log.Printf("[mm-switch] resend limit: %d per packet, %d%% of programme (MM_SWITCH_RESEND_BUDGET_PERCENT)",
+		resendMaxPerPacket, int(resendShare*100))
+	if authSecret != "" {
+		log.Printf("[mm-switch] HMAC auth: enabled")
+	} else {
+		log.Printf("[mm-switch] WARNING: HMAC auth is OFF (%s=true and no MM_SWITCH_AUTH_SECRET): "+
+			"anyone who can reach %s controls this switch", allowUnsignedEnv, listenAddr)
+	}
+	log.Printf("[mm-switch] GET /api/viewers: %s",
+		map[bool]string{true: "authenticated (server role)", false: "open"}[viewerListNeedsAuth(nodeFlavor)])
+	// Explicit timeouts. The previous http.ListenAndServe used a zero-value
+	// http.Server: no Read/Write/Idle/ReadHeader deadlines at all, which left the
+	// service slowloris-exposed and able to accumulate stuck connections forever.
+	//
+	// These are safe here because every route is a short JSON request/response —
+	// media rides WebRTC/UDP, not HTTP — so no long-lived HTTP body is cut short.
+	srv := newHTTPServer(listenAddr, newHandler(authSecret, nodeFlavor))
+
+	// Graceful shutdown. mm-switch had no signal handling whatsoever: `docker stop`
+	// (SIGTERM) killed it outright, so WebMRecorder.Finalise() never ran — buffered
+	// frames were lost and the mm_recordings row stayed stuck non-finalised, meaning
+	// the recording never became a VOD.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("[mm-switch] listen failed: %v", err)
+		}
+	}()
+	log.Printf("[mm-switch] listening on %s", listenAddr)
+
+	<-ctx.Done()
+	log.Printf("[mm-switch] shutdown signal received; draining")
+
+	// Stop accepting new work first, then flush recordings. The deadline must stay
+	// comfortably inside the container's kill grace period (Docker's default is 10s,
+	// so keep this well under it) or the process is SIGKILLed mid-flush and we are
+	// back where we started.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
+	defer cancel()
+
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Printf("[mm-switch] http shutdown: %v", err)
+	}
+
+	if n := mediaSwitch.FinaliseAllRecorders(); n > 0 {
+		log.Printf("[mm-switch] finalised %d in-progress recording(s)", n)
+	}
+	log.Printf("[mm-switch] shutdown complete")
+}
+
+// newRouter registers every route mm-switch serves. It is separate from main() so tests
+// drive the routes, roles and limits production uses, not a copy of them.
+func newRouter(authSecret, nodeFlavor string) *http.ServeMux {
 	mux := http.NewServeMux()
 
 	// Auth role sets
@@ -171,67 +238,63 @@ func main() {
 	// Server only: mm-core decides when a node drains or has failed.
 	mux.Handle("POST /api/sources/{id}/move", wrapAuth(authSecret, serverOnly, handleMoveSource))
 	mux.Handle("GET /api/recordings/{id}/mp4", wrapAuth(authSecret, serverOnly, handleMP4Status))
+	mux.Handle("POST /api/recordings/{id}/mp4", wrapAuth(authSecret, serverOnly, handleConvertToMP4))
+	mux.Handle("DELETE /api/recordings/{id}", wrapAuth(authSecret, serverOnly, handleDeleteRecording))
 
 	// Relay management — auth: server only
 	mux.Handle("POST /api/relay/create", wrapAuth(authSecret, serverOnly, handleCreateRelay))
 	mux.Handle("POST /api/relay/switch", wrapAuth(authSecret, serverOnly, handleRelaySwitch))
 	mux.Handle("DELETE /api/relay/{id}", wrapAuth(authSecret, serverOnly, handleDeleteRelay))
 	mux.Handle("GET /api/relays", wrapAuth(authSecret, serverOnly, handleListRelays))
+	return mux
+}
 
-	log.Printf("[mm-switch] listening on %s", listenAddr)
-	log.Printf("[mm-switch] STUN: %s", stunServer)
-	log.Printf("[mm-switch] recorder isolation: %s (%s)",
-		recorderIsolationMode(), recorderIsolationEnv)
-	log.Printf("[mm-switch] node flavor: %s", nodeFlavor)
-	log.Printf("[mm-switch] resend limit: %d per packet, %d%% of programme (MM_SWITCH_RESEND_BUDGET_PERCENT)",
-		resendMaxPerPacket, int(resendShare*100))
-	if authSecret != "" {
-		log.Printf("[mm-switch] HMAC auth: enabled")
-	} else {
-		log.Printf("[mm-switch] HMAC auth: disabled (no MM_SWITCH_AUTH_SECRET)")
+// newHandler is the complete HTTP handler: the routes, the body limit and the CORS headers.
+func newHandler(authSecret, nodeFlavor string) http.Handler {
+	return corsMiddleware(limitBody(newRouter(authSecret, nodeFlavor)))
+}
+
+// maxBodyBytes is the largest request body any route reads. Every body here is a short JSON
+// object or one SDP offer (a few KB, tens of KB with many codecs and candidates). WHIP has
+// a smaller limit of its own.
+const maxBodyBytes = 256 << 10
+
+// limitBody stops reading a request body after maxBodyBytes and closes the connection.
+// Handlers see *http.MaxBytesError; decodeBody and decodeOptionalBody answer 413 for it.
+func limitBody(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+		next.ServeHTTP(w, r)
+	})
+}
+
+// decodeBody reads the JSON body into dst. On failure it answers (413 too large, 400
+// anything else) and returns false.
+func decodeBody(w http.ResponseWriter, r *http.Request, dst any) bool {
+	err := json.NewDecoder(r.Body).Decode(dst)
+	if err == nil {
+		return true
 	}
-	log.Printf("[mm-switch] GET /api/viewers: %s",
-		map[bool]string{true: "authenticated (server role)", false: "open"}[viewerListNeedsAuth(nodeFlavor)])
-	// Explicit timeouts. The previous http.ListenAndServe used a zero-value
-	// http.Server: no Read/Write/Idle/ReadHeader deadlines at all, which left the
-	// service slowloris-exposed and able to accumulate stuck connections forever.
-	//
-	// These are safe here because every route is a short JSON request/response —
-	// media rides WebRTC/UDP, not HTTP — so no long-lived HTTP body is cut short.
-	srv := newHTTPServer(listenAddr, corsMiddleware(mux))
-
-	// Graceful shutdown. mm-switch had no signal handling whatsoever: `docker stop`
-	// (SIGTERM) killed it outright, so WebMRecorder.Finalise() never ran — buffered
-	// frames were lost and the mm_recordings row stayed stuck non-finalised, meaning
-	// the recording never became a VOD.
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer stop()
-
-	go func() {
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Fatalf("[mm-switch] listen failed: %v", err)
-		}
-	}()
-	log.Printf("[mm-switch] listening on %s", listenAddr)
-
-	<-ctx.Done()
-	log.Printf("[mm-switch] shutdown signal received; draining")
-
-	// Stop accepting new work first, then flush recordings. The deadline must stay
-	// comfortably inside the container's kill grace period (Docker's default is 10s,
-	// so keep this well under it) or the process is SIGKILLed mid-flush and we are
-	// back where we started.
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
-	defer cancel()
-
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		log.Printf("[mm-switch] http shutdown: %v", err)
+	if !refuseTooLarge(w, err) {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 	}
+	return false
+}
 
-	if n := mediaSwitch.FinaliseAllRecorders(); n > 0 {
-		log.Printf("[mm-switch] finalised %d in-progress recording(s)", n)
+// decodeOptionalBody is decodeBody for routes whose body may be absent: anything that is
+// not JSON leaves dst at its defaults. A body over the limit is still refused, because the
+// caller did send something and would otherwise get the defaults without being told.
+func decodeOptionalBody(w http.ResponseWriter, r *http.Request, dst any) bool {
+	return !refuseTooLarge(w, json.NewDecoder(r.Body).Decode(dst))
+}
+
+func refuseTooLarge(w http.ResponseWriter, err error) bool {
+	var tooLarge *http.MaxBytesError
+	if !errors.As(err, &tooLarge) {
+		return false
 	}
-	log.Printf("[mm-switch] shutdown complete")
+	http.Error(w, `{"error":"request body too large"}`, http.StatusRequestEntityTooLarge)
+	return true
 }
 
 // ---------------------------------------------------------------------------
@@ -255,8 +318,7 @@ func handleAddFileSource(w http.ResponseWriter, r *http.Request) {
 		SHA256 string `json:"sha256"`
 		Bytes  int64  `json:"bytes"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, err.Error(), 400)
+	if !decodeBody(w, r, &req) {
 		return
 	}
 	if req.ID == "" || req.Path == "" {
@@ -311,8 +373,7 @@ func handleAddLiveKitSource(w http.ResponseWriter, r *http.Request) {
 		RoomName  string `json:"room_name"`
 		Identity  string `json:"identity"` // identity for mm-switch in the room
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, err.Error(), 400)
+	if !decodeBody(w, r, &req) {
 		return
 	}
 	if req.ID == "" || req.URL == "" || req.RoomName == "" {
@@ -345,8 +406,7 @@ func handleAddCascadeSource(w http.ResponseWriter, r *http.Request) {
 		Token       string `json:"token"`
 		RelayNodeID string `json:"relay_node_id"` // M1: folded into the viewer id this source presents to the origin
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, err.Error(), 400)
+	if !decodeBody(w, r, &req) {
 		return
 	}
 	if req.ID == "" || req.OriginURL == "" || req.Token == "" || req.RelayNodeID == "" {
@@ -397,8 +457,7 @@ func handleUpdateCascadeToken(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Token string `json:"token"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, err.Error(), 400)
+	if !decodeBody(w, r, &req) {
 		return
 	}
 	if req.Token == "" {
@@ -469,8 +528,7 @@ func handlePublishOffer(w http.ResponseWriter, r *http.Request) {
 		ID    string                    `json:"id"`
 		Offer webrtc.SessionDescription `json:"offer"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, err.Error(), 400)
+	if !decodeBody(w, r, &req) {
 		return
 	}
 
@@ -547,7 +605,7 @@ func handlePublishOffer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	<-gatherComplete
+	waitForCandidates(gatherComplete)
 
 	// Negotiation succeeded — only now does this source become visible to viewers. A
 	// programme re-published under the same id replaces the old one, taking over its
@@ -574,8 +632,7 @@ func handleViewerOffer(w http.ResponseWriter, r *http.Request) {
 		SourceID    string                    `json:"source_id"`     // optional: connect to this source immediately
 		RelayNodeID string                    `json:"relay_node_id"` // cascade only (R2/M1): see below
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, err.Error(), 400)
+	if !decodeBody(w, r, &req) {
 		return
 	}
 
@@ -584,24 +641,11 @@ func handleViewerOffer(w http.ResponseWriter, r *http.Request) {
 	var cascadeSourceID string
 
 	// R2: a cascade relay's offer carries a cascade capability token, not an ordinary
-	// viewer token, so wrapViewerOfferAuth couldn't authenticate it up front — it stashed
-	// the raw Bearer token instead. This is the first point that knows the claimed
-	// broadcast id and relay id (CascadeSource always sends
-	// id = "cascade-{switch_source_id}-{relay_node_id}" plus relay_node_id in the body —
-	// M1: a per-relay id, not one shared slot per broadcast), so it is the only place that
-	// can finish the check.
-	if cand, ok := cascadeCandidateOf(r); ok {
-		// Exactly ONE authRejectionsTotal increment per rejected request, with the most
-		// telling cause: a token that was never cascade-shaped keeps the ordinary path's
-		// reason (expired, invalid_signature, ...); a cascade-shaped one gets the
-		// cascade-specific reason from validateCascadeToken.
-		cascadeShaped := strings.HasPrefix(cand.token, cascadeTokenClaimPrefix)
-		if !cascadeShaped {
-			authRejectionsTotal.WithLabelValues(cand.rejReason).Inc()
-			log.Printf("[auth] rejected %s %s: not a valid viewer token (%s) and not cascade-shaped", r.Method, r.URL.Path, cand.rejReason)
-			http.Error(w, `{"error":"invalid or expired auth token"}`, http.StatusUnauthorized)
-			return
-		}
+	// viewer token. wrapViewerOfferAuth has checked its signature and expiry; what is left
+	// needs the body: whether the broadcast and the relay the token names are the ones this
+	// offer claims (CascadeSource always sends id = "cascade-{switch_source_id}-{relay_node_id}"
+	// plus relay_node_id — M1: a per-relay id, not one shared slot per broadcast).
+	if claim, ok := cascadeClaimOf(r); ok {
 		// req.ID must be exactly "cascade-{sourceID}-{relay_node_id}" where relay_node_id
 		// is the body's own declared field — never parsed out of the opaque id string,
 		// which would be ambiguous (both the source id and relay ids may contain '-').
@@ -616,8 +660,8 @@ func handleViewerOffer(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, `{"error":"a cascade token requires a cascade-{source_id}-{relay_node_id} viewer id matching relay_node_id"}`, http.StatusUnauthorized)
 			return
 		}
-		if rejReason, err := validateCascadeToken(cand.secret, cand.token, sourceID, req.RelayNodeID); err != nil {
-			authRejectionsTotal.WithLabelValues(rejReason).Inc()
+		if err := claim.matches(sourceID, req.RelayNodeID); err != nil {
+			authRejectionsTotal.WithLabelValues(rejReasonSubjectMismatch).Inc()
 			log.Printf("[auth] rejected cascade token on %s %s: %v", r.Method, r.URL.Path, err)
 			http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusUnauthorized)
 			return
@@ -700,7 +744,7 @@ func handleViewerOffer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	<-gatherComplete
+	waitForCandidates(gatherComplete)
 
 	mediaSwitch.AddViewer(req.ID, viewer)
 	registered = true
@@ -712,7 +756,7 @@ func handleViewerOffer(w http.ResponseWriter, r *http.Request) {
 	// shouldn't need to know, mm-core's source-id convention) but DOES need attaching to
 	// the broadcast's programme source, or the relay's PeerConnection completes and
 	// registers with nothing subscribed to it: OnTrack never fires and every viewer the
-	// relay serves gets zero RTP. cascadeSourceID is set above once validateCascadeToken
+	// relay serves gets zero RTP. cascadeSourceID is set above once the cascade claim
 	// has authenticated this exact relay for this exact broadcast.
 	// A cascade offer authenticates via the claim-derived cascadeSourceID, which is
 	// authoritative: any body source_id is ignored, so a valid token for broadcast A
@@ -726,7 +770,10 @@ func handleViewerOffer(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else if req.SourceID != "" {
-		mediaSwitch.SwitchViewer(req.ID, req.SourceID)
+		// 200 also without the source: a viewer of a programme waits for it.
+		if err := mediaSwitch.SwitchViewerOrWait(req.ID, req.SourceID); err != nil {
+			log.Printf("[switch] viewer joined without a source: %v", err)
+		}
 	}
 
 	negotiated = true
@@ -763,8 +810,7 @@ func handleSwitch(w http.ResponseWriter, r *http.Request) {
 		ViewerID string `json:"viewer_id"`
 		SourceID string `json:"source_id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, err.Error(), 400)
+	if !decodeBody(w, r, &req) {
 		return
 	}
 
@@ -784,37 +830,34 @@ func handleSwitch(w http.ResponseWriter, r *http.Request) {
 // .webm files. Matches the LiveKit egress mount in docker-compose
 // so existing playback URL resolution (`/_mm/recordings/{file}`) keeps
 // working.
-const recordingsDir = "/data/recordings"
+//
+// A variable so tests can use a folder of their own.
+var recordingsDir = "/data/recordings"
 
-// POST /api/sources/{id}/record — start a new recording for a
-// source, OR resume an existing paused one.
+// POST /api/sources/{id}/record — start a new recording for a source, or continue the one
+// that is running or paused. Which one is the caller's to say, and it is checked.
 //
-// Body: { "recording_id": "<uuid>" }    // ignored if resuming
+// Body: { "recording_id": "<id>", "captions": bool }
 //
-// Response: { "id": "...", "state": "recording", "path": "..." }
+// 200 {"id", "recording_id", "state": "recording", "path"}: it is being recorded now.
+// Without a recording_id a recording that is there is continued, whichever it is (callers
+// from before the id was always sent); without a recording that is a 400.
+//
+// 409 {"error":"recording_id_mismatch","recording_id"}: another recording is running or
+// paused, the one named here. Nothing is changed.
+// 409 {"error":"recording_failed","recording_id"}: the recorder of this id gave up, and has now
+// been dropped. Use another id.
+// 409 {"error":"recording_exists"}: this id has a file already, and nothing more goes into it:
+// the recording was closed when its source was removed (which may be back by now), or the
+// switch was restarted. Use another id.
+// 409 {"error":"recording_in_use"}: the files of this id are being deleted.
+// 422 {"error":"unsupported_codec"}: the stream's video is not VP8 (OBS sends H.264).
 func handleStartOrResumeRecording(w http.ResponseWriter, r *http.Request) {
 	sourceID := r.PathValue("id")
 	if sourceID == "" {
 		http.Error(w, "source id required", 400)
 		return
 	}
-
-	// Resume path — recorder already exists.
-	if rec := mediaSwitch.GetRecorder(sourceID); rec != nil {
-		rec.Resume()
-		// A resume never clears consent, but a tap may be missing (e.g. it
-		// started before the flag arrived): re-attach when opted in, and
-		// open a new recording window so paused speech stays out of the VTT.
-		mediaSwitch.AttachCaptionRecording(sourceID, rec.ID())
-		jsonReply(w, map[string]string{
-			"id":    sourceID,
-			"state": string(rec.State()),
-			"path":  rec.Path(),
-		})
-		return
-	}
-
-	// Start path — need a recording ID for the file name.
 	var req struct {
 		RecordingID string `json:"recording_id"`
 		// Captions carries the streamer's effective opt-in, computed by
@@ -822,13 +865,67 @@ func handleStartOrResumeRecording(w http.ResponseWriter, r *http.Request) {
 		// (old core) means off: taps never start without explicit consent.
 		Captions bool `json:"captions"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req) // optional body
+	if !decodeOptionalBody(w, r, &req) {
+		return
+	}
+	if req.RecordingID != "" && !validRecordingID(req.RecordingID) {
+		http.Error(w, "bad recording_id", 400)
+		return
+	}
+
+	ms := switchRef()
+	// One at a time per source, so that a second press finds the recorder of the first.
+	unlock, ok := ms.recordLocks.lock(r.Context(), sourceID)
+	if !ok {
+		return // the caller has left
+	}
+	defer unlock()
+
+	started := func(rec *WebMRecorder) {
+		jsonReply(w, map[string]string{
+			"id":           sourceID,
+			"recording_id": rec.ID(),
+			"state":        string(RecordingActive),
+			"path":         rec.Path(),
+		})
+	}
+	if rec := ms.GetRecorder(sourceID); rec != nil {
+		another := req.RecordingID != "" && req.RecordingID != rec.ID()
+		switch {
+		case another && rec.Open():
+			refuseRecording(w, "recording_id_mismatch", rec.ID())
+			return
+		case !another && rec.Resume():
+			if _, live := ms.recordsLive(sourceID, rec); !live {
+				// Its source is being removed, and the recording closed with it (removeSource).
+				http.Error(w, "source not found", 404)
+				return
+			}
+			// A resume never clears consent, but a tap may be missing (e.g. it
+			// started before the flag arrived): re-attach when opted in, and
+			// open a new recording window so paused speech stays out of the VTT.
+			ms.attachCaptionsTo(sourceID, rec)
+			started(rec)
+			return
+		}
+		// It failed or was closed. Its files are free as soon as nothing writes them.
+		ms.UnregisterRecorder(sourceID, rec)
+		if req.RecordingID == rec.ID() {
+			if rec.endedWell() {
+				http.Error(w, `{"error":"recording_exists"}`, http.StatusConflict)
+			} else {
+				refuseRecording(w, "recording_failed", rec.ID())
+			}
+			return
+		}
+	}
+
+	// Start path — need a recording ID for the file name.
 	if req.RecordingID == "" {
 		http.Error(w, "recording_id required for new recording", 400)
 		return
 	}
-
-	src := mediaSwitch.GetSource(sourceID)
+	src := ms.GetSource(sourceID)
 	if src == nil {
 		http.Error(w, "source not found", 404)
 		return
@@ -839,26 +936,60 @@ func handleStartOrResumeRecording(w http.ResponseWriter, r *http.Request) {
 			"supported for direct-publish sources", 400)
 		return
 	}
-
+	// Held until the recorder has closed its file.
+	release, ok := recordingsInUse.hold(req.RecordingID)
+	if !ok {
+		http.Error(w, `{"error":"recording_in_use"}`, http.StatusConflict)
+		return
+	}
+	if !wsrc.recordable() {
+		release()
+		http.Error(w, `{"error":"unsupported_codec"}`, http.StatusUnprocessableEntity)
+		return
+	}
 	path := filepath.Join(recordingsDir, req.RecordingID+".webm")
-	rec, err := NewWebMRecorder(req.RecordingID, path, wsrc)
+	rec, err := NewWebMRecorder(req.RecordingID, path, wsrc, func() {
+		// The captions first: their file is one of the recording's.
+		ms.EndCaptionRecording(sourceID, req.RecordingID)
+		release()
+	})
 	if err != nil {
-		http.Error(w, err.Error(), 500)
+		release()
+		if errors.Is(err, errRecordingExists) {
+			http.Error(w, `{"error":"recording_exists"}`, http.StatusConflict)
+			return
+		}
+		recorderWriteErrorsTotal.Inc()
+		// The answer names no id or path: mm-core searches the text for "404".
+		log.Printf("[recorder:%s] could not start: %v", req.RecordingID, err)
+		http.Error(w, `{"error":"could not create the recording"}`, 500)
 		return
 	}
 	// Moves the recorder on if a re-publish replaced wsrc since GetSource above.
-	mediaSwitch.registerRecorderOn(sourceID, rec, wsrc)
+	if !ms.registerRecorderOn(sourceID, rec, wsrc) {
+		rec.discard("its source was removed")
+		http.Error(w, "source not found", 404)
+		return
+	}
 	// Consent rides the record-start call so the tap decision needs no
 	// extra round trip (see SetCaptionFlag). Binding an already-running
 	// live tap opens the recording window at the current tap clock, so
 	// pre-record speech stays live-only.
-	mediaSwitch.SetCaptionFlag(sourceID, req.Captions)
-	mediaSwitch.AttachCaptionRecording(sourceID, req.RecordingID)
-	jsonReply(w, map[string]string{
-		"id":    sourceID,
-		"state": string(rec.State()),
-		"path":  rec.Path(),
-	})
+	ms.SetCaptionFlag(sourceID, req.Captions)
+	ms.attachCaptionsTo(sourceID, rec)
+	if !rec.Open() {
+		// The first packets already ended it, with a video that is not VP8 for example.
+		ms.UnregisterRecorder(sourceID, rec)
+		rec.discard("it ended while it was starting")
+		refuseRecording(w, "recording_failed", rec.ID())
+		return
+	}
+	started(rec)
+}
+
+// refuseRecording answers 409 with the recording the refusal is about.
+func refuseRecording(w http.ResponseWriter, reason, recordingID string) {
+	http.Error(w, fmt.Sprintf(`{"error":%q,"recording_id":%q}`, reason, recordingID), http.StatusConflict)
 }
 
 // POST /api/sources/{id}/captions — set the live-captions consent for a
@@ -878,14 +1009,12 @@ func handleSourceCaptions(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		On bool `json:"on"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req) // optional body, default off
-	mediaSwitch.SetCaptionFlag(sourceID, req.On)
-	recordingID := ""
-	if rec := mediaSwitch.GetRecorder(sourceID); rec != nil {
-		recordingID = rec.ID()
+	if !decodeOptionalBody(w, r, &req) {
+		return
 	}
+	mediaSwitch.SetCaptionFlag(sourceID, req.On)
 	if req.On {
-		mediaSwitch.AttachCaptionRecording(sourceID, recordingID)
+		mediaSwitch.attachCaptionsTo(sourceID, mediaSwitch.GetRecorder(sourceID))
 	} else {
 		mediaSwitch.StopCaptionTap(sourceID)
 	}
@@ -899,7 +1028,15 @@ func handleSourceCaptions(w http.ResponseWriter, r *http.Request) {
 // Idempotent.
 func handlePauseRecording(w http.ResponseWriter, r *http.Request) {
 	sourceID := r.PathValue("id")
-	rec := mediaSwitch.GetRecorder(sourceID)
+	ms := switchRef()
+	// Not while a recording is closed and the next one starts: the captions below are found
+	// by the source, and would be those of the next one.
+	unlock, ok := ms.recordLocks.lock(r.Context(), sourceID)
+	if !ok {
+		return // the caller has left
+	}
+	defer unlock()
+	rec := ms.GetRecorder(sourceID)
 	if rec == nil {
 		http.Error(w, "no active recording", 404)
 		return
@@ -907,7 +1044,7 @@ func handlePauseRecording(w http.ResponseWriter, r *http.Request) {
 	rec.Pause()
 	// The tap keeps running for the live overlay; only the recording
 	// window closes so paused speech stays out of the VTT.
-	mediaSwitch.PauseCaptionRecording(sourceID)
+	ms.PauseCaptionRecording(sourceID)
 	jsonReply(w, map[string]string{
 		"id":    sourceID,
 		"state": string(rec.State()),
@@ -944,8 +1081,8 @@ func handleMoveSource(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Reason string `json:"reason"`
 	}
-	if r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&body)
+	if !decodeOptionalBody(w, r, &body) {
+		return
 	}
 	moved, err := switchRef().MoveProgramme(id, body.Reason)
 	switch {
@@ -965,24 +1102,58 @@ func handleMoveSource(w http.ResponseWriter, r *http.Request) {
 // POST /api/sources/{id}/record/finalise — close the recording and
 // drop it from the registry. Called by mm-core on stream end.
 //
+// Optional body: { "recording_id": "<id>" }. With it only that recording is closed: 409
+// {"error":"recording_id_mismatch","recording_id"} names the one that is running instead,
+// and nothing is changed. Without it, whichever is there.
+//
 // Returns the recorder's actual state: "finished" on a clean close,
 // "failed" if the recording previously died (panic / write errors) —
 // Finalise preserves the failed state so the control plane can stop
 // flipping such rows to 'ready'.
 func handleFinaliseRecording(w http.ResponseWriter, r *http.Request) {
 	sourceID := r.PathValue("id")
-	rec := mediaSwitch.GetRecorder(sourceID)
+	var req struct {
+		RecordingID string `json:"recording_id"`
+	}
+	if !decodeOptionalBody(w, r, &req) {
+		return
+	}
+	ms := switchRef()
+	unlock, ok := ms.recordLocks.lock(r.Context(), sourceID)
+	if !ok {
+		return // the caller has left
+	}
+	defer unlock()
+	rec := ms.GetRecorder(sourceID)
+	if rec != nil && req.RecordingID != "" && req.RecordingID != rec.ID() {
+		if rec.Open() {
+			refuseRecording(w, "recording_id_mismatch", rec.ID())
+			return
+		}
+		rec = nil // one that is over already; it stays, for whoever asks about it
+	}
 	if rec == nil {
 		http.Error(w, "no active recording", 404)
 		return
 	}
+	// The captions file is written after Finalise, so the files stay held until the end. The
+	// recorder's own hold is gone once it has closed its file.
+	release, ok := recordingsInUse.hold(rec.ID())
+	if !ok {
+		// It was closed before, and the files are already being deleted.
+		ms.UnregisterRecorder(sourceID, rec)
+		http.Error(w, "no active recording", 404)
+		return
+	}
+	defer release()
 	path := rec.Path()
 	rec.Finalise()
-	mediaSwitch.UnregisterRecorder(sourceID)
+	ms.UnregisterRecorder(sourceID, rec)
 	resp := map[string]any{
-		"id":    sourceID,
-		"state": string(rec.State()),
-		"path":  path,
+		"id":           sourceID,
+		"recording_id": rec.ID(),
+		"state":        string(rec.State()),
+		"path":         path,
 	}
 	// Live finals collected by the captions tap are rendered to a VTT
 	// sidecar here (next to the .webm, where nginx serves it) so mm-core
@@ -991,7 +1162,7 @@ func handleFinaliseRecording(w http.ResponseWriter, r *http.Request) {
 	// speech stays live-only) and times shift to record-start origin.
 	// Absent when the stream never opted into live captions or nothing
 	// was recorded while opted in (VOD worker path unchanged).
-	mediaSwitch.PauseCaptionRecording(sourceID) // close any open window
+	ms.EndCaptionRecording(sourceID, rec.ID()) // closes any open window
 	if key, err := renderLiveVTT(rec.ID()); err != nil {
 		log.Printf("[live-captions:%s] VTT sidecar failed: %v", sourceID, err)
 	} else if key != "" {
@@ -1009,15 +1180,18 @@ func handleFinaliseRecording(w http.ResponseWriter, r *http.Request) {
 // registry with a disk fallback (survives restarts).
 func handleMP4Status(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if id == "" || strings.ContainsAny(id, "/\\.") {
+	if !validRecordingID(id) {
 		http.Error(w, "bad recording id", 400)
 		return
 	}
-	resp := map[string]any{"id": id, "status": transcodeState(id)}
+	status, meta := mp4StatusOf(id)
+	resp := map[string]any{"id": id, "status": status}
 	// Hand mm-core the finalised file size + playback duration so it can
 	// persist size_bytes / duration_ms (NULL otherwise — see recMetaEntry).
-	if meta, ok := recordingMetaFor(id); ok {
+	if meta.sizeBytes >= 0 {
 		resp["size_bytes"] = meta.sizeBytes
+	}
+	if meta.durationMs >= 0 {
 		resp["duration_ms"] = meta.durationMs
 	}
 	jsonReply(w, resp)
@@ -1038,8 +1212,7 @@ func handleCreateRelay(w http.ResponseWriter, r *http.Request) {
 		RoomName  string `json:"room_name"` // relay room (viewers connect here)
 		Identity  string `json:"identity"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, err.Error(), 400)
+	if !decodeBody(w, r, &req) {
 		return
 	}
 	if req.ID == "" || req.URL == "" || req.RoomName == "" {
@@ -1078,8 +1251,7 @@ func handleRelaySwitch(w http.ResponseWriter, r *http.Request) {
 		RelayID  string `json:"relay_id"`
 		SourceID string `json:"source_id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, err.Error(), 400)
+	if !decodeBody(w, r, &req) {
 		return
 	}
 
@@ -1143,10 +1315,21 @@ func newInterceptorRegistry(m *webrtc.MediaEngine) (*interceptor.Registry, error
 	}
 	i.Add(intervalPliFactory)
 
-	// Before the defaults, which include pion's NACK responder: see resend_limit.go.
+	// Before pion's NACK responder: see resend_limit.go.
 	i.Add(resendLimitFactory{share: resendShare})
 
-	if err := webrtc.RegisterDefaultInterceptors(m, i); err != nil {
+	// What webrtc.RegisterDefaultInterceptors does, in its order, without its statistics:
+	// those cost time for every packet to every viewer, and nothing here reads them.
+	if err := webrtc.ConfigureNack(m, i); err != nil {
+		return nil, err
+	}
+	if err := webrtc.ConfigureRTCPReports(i); err != nil {
+		return nil, err
+	}
+	if err := webrtc.ConfigureSimulcastExtensionHeaders(m); err != nil {
+		return nil, err
+	}
+	if err := webrtc.ConfigureTWCCSender(m, i); err != nil {
 		return nil, err
 	}
 	return i, nil
@@ -1211,6 +1394,29 @@ func corsMiddleware(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// stunServerFromEnv is the STUN server that tells this server its public address. An empty
+// MM_SWITCH_STUN means none; without the variable it is the default.
+func stunServerFromEnv() string {
+	if v, set := os.LookupEnv("MM_SWITCH_STUN"); set {
+		return strings.TrimSpace(v)
+	}
+	return "stun:stun.l.google.com:19302"
+}
+
+// gatherLimit bounds the wait for this server's own addresses. A variable for the tests.
+var gatherLimit = 5 * time.Second
+
+// waitForCandidates waits until the peer connection has found its addresses, for at most
+// gatherLimit. After that the caller goes on with those found so far, which its
+// LocalDescription holds.
+func waitForCandidates(gatherComplete <-chan struct{}) {
+	select {
+	case <-gatherComplete:
+	case <-time.After(gatherLimit):
+		log.Printf("[ice] not every address was found within %s, using those found so far", gatherLimit)
+	}
 }
 
 func envOr(key, fallback string) string {

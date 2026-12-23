@@ -753,6 +753,7 @@ export interface AdCreative {
   title: string;
   mediaUrl: string;
   durationSecs: number;
+  /** Where a click on the ad leads: an `https` link, or null. */
   clickThroughUrl: string | null;
   ownerType: string;
 }
@@ -797,6 +798,19 @@ type AdDecisionWire =
     }
   | { type: "no_ad"; reason: string };
 
+/**
+ * An ad's link when it is an absolute `https` link, else null. The advertiser
+ * types it in, and some other schemes can run code in the page.
+ */
+function httpsLink(link: string | null | undefined): string | null {
+  if (!link) return null;
+  try {
+    return new URL(link).protocol === "https:" ? link : null;
+  } catch {
+    return null;
+  }
+}
+
 export function mapAdDecision(w: AdDecisionWire): AdDecision {
   if (w.type === "no_ad") {
     return { type: "no_ad", reason: w.reason };
@@ -808,7 +822,7 @@ export function mapAdDecision(w: AdDecisionWire): AdDecision {
       title: w.ad.title,
       mediaUrl: w.ad.media_url,
       durationSecs: w.ad.duration_secs,
-      clickThroughUrl: w.ad.click_through_url ?? null,
+      clickThroughUrl: httpsLink(w.ad.click_through_url),
       ownerType: w.ad.owner_type,
     },
     impressionToken: w.impression_token,

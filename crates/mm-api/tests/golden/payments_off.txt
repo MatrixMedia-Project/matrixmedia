@@ -1,0 +1,144 @@
+> GET /creator/me
+501 MM_MONETIZATION_DISABLED Monetization not enabled
+> GET /creator/me?room_id={room}
+501 MM_MONETIZATION_DISABLED Monetization not enabled
+> GET /creator/me/defaults
+501 MM_MONETIZATION_DISABLED Monetization not enabled
+> PUT /creator/me/defaults {"default_stream_min_tier":1,"default_recording_min_tier":1,"ads_enabled":true}
+501 MM_MONETIZATION_DISABLED Monetization not enabled
+> GET /creator/me/transcode
+501 MM_FEATURE_DISABLED transcode opt-in requires the PostgreSQL backend
+> PUT /creator/me/transcode {"default_opt_in":true}
+501 MM_FEATURE_DISABLED transcode opt-in requires the PostgreSQL backend
+> GET /creator/me/tiers
+501 MM_MONETIZATION_DISABLED Monetization not enabled
+> GET /creator/me/tiers?room_id={room}
+501 MM_MONETIZATION_DISABLED Monetization not enabled
+> POST /creator/me/tiers/adopt/{uuid} {}
+501 MM_MONETIZATION_DISABLED Monetization not enabled
+> GET /creator/me/earnings
+501 MM_MONETIZATION_DISABLED Monetization not enabled
+> GET /creator/me/subscribers
+501 MM_MONETIZATION_DISABLED Monetization not enabled
+> GET /creator/me/analytics/rooms
+501 MM_MONETIZATION_DISABLED Monetization not enabled
+> GET /creator/me/analytics/rooms/{room}/summary
+501 MM_MONETIZATION_DISABLED Monetization not enabled
+> GET /creator/me/analytics/rooms/{room}/timeseries?metric=donations
+501 MM_MONETIZATION_DISABLED Monetization not enabled
+> GET /creator/me/analytics/rooms/{room}/top-donors
+501 MM_MONETIZATION_DISABLED Monetization not enabled
+> POST /creator/onboard {"display_name":"Host"}
+501 MM_MONETIZATION_DISABLED Monetization is not enabled
+> GET /creator/profile
+501 MM_MONETIZATION_DISABLED Monetization is not enabled
+> PUT /creator/profile {"lightning_address":""}
+501 MM_MONETIZATION_DISABLED Monetization is not enabled
+> POST /donations {"stream_id":"{stream}","amount_cents":500}
+501 MM_MONETIZATION_DISABLED Monetization is not enabled
+> POST /donations {"stream_id":"{stream}","amount_cents":500,"payment_provider":"lightning"}
+501 MM_MONETIZATION_DISABLED Monetization is not enabled
+> POST /donations/{uuid}/lightning-proof {"preimage":"00"}
+501 MM_MONETIZATION_DISABLED Monetization is not enabled
+> GET /streams/{stream}/donations
+501 MM_MONETIZATION_DISABLED Monetization is not enabled
+> POST /creator/tiers {"name":"Gold","tier_level":2,"price_cents":500}
+501 MM_MONETIZATION_DISABLED Monetization is not enabled
+> PUT /creator/tiers/{uuid} {"name":"Gold"}
+501 MM_MONETIZATION_DISABLED Monetization is not enabled
+> DELETE /creator/tiers/{uuid}
+501 MM_MONETIZATION_DISABLED Monetization is not enabled
+> GET /creators/{host}/tiers
+501 MM_MONETIZATION_DISABLED Monetization is not enabled
+> GET /creators/{host}/profile
+501 MM_MONETIZATION_DISABLED Monetization is not enabled
+> POST /subscriptions {"tier_id":"{uuid}"}
+501 MM_MONETIZATION_DISABLED Monetization is not enabled
+> GET /subscriptions
+501 MM_MONETIZATION_DISABLED Monetization is not enabled
+> GET /subscriptions/check?creator_user_id={host}
+501 MM_MONETIZATION_DISABLED Monetization is not enabled
+> DELETE /subscriptions/{uuid}
+501 MM_MONETIZATION_DISABLED Monetization is not enabled
+> POST /subscriptions/{uuid}/resume
+501 MM_MONETIZATION_DISABLED Monetization is not enabled
+> POST /subscriptions/{uuid}/change-tier {"tier_id":"{uuid}"}
+501 MM_MONETIZATION_DISABLED Monetization is not enabled
+> POST /gates {"content_type":"stream","content_id":"{stream}","min_tier_level":2}
+501 MM_MONETIZATION_DISABLED Monetization is not enabled
+> GET /gates/stream/{stream}
+501 MM_MONETIZATION_DISABLED Monetization is not enabled
+> DELETE /gates/stream/{stream}
+501 MM_MONETIZATION_DISABLED Monetization is not enabled
+> POST /mock/settle {"subscription_id":"{uuid}"}
+500 MM_INTERNAL Internal server error
+> PUT /streams/{stream}/paywall {"paywall_price_sats":100}
+501 MM_MONETIZATION_DISABLED Monetization is not enabled
+> GET /credits
+200 {"enforced":false}
+> GET /discover/trending
+501 MM_MONETIZATION_DISABLED Monetization is not enabled
+> GET /discover/for-you
+501 MM_MONETIZATION_DISABLED Monetization is not enabled
+> GET /discover/skeleton
+501 MM_MONETIZATION_DISABLED Monetization is not enabled
+> GET /discover/continue-watching
+501 MM_MONETIZATION_DISABLED Monetization is not enabled
+> GET /streams/{stream}/related
+501 MM_MONETIZATION_DISABLED Monetization is not enabled
+> GET /streams/{stream}/transcode
+501 MM_FEATURE_DISABLED transcode opt-in requires the PostgreSQL backend
+> PUT /streams/{stream}/transcode {"opt_in":"on"}
+501 MM_FEATURE_DISABLED transcode opt-in requires the PostgreSQL backend
+> GET /streams/{stream}/ad-decision?slot=pre_roll
+501 MM_FEATURE_DISABLED ad engine not initialized
+> POST /streams/{stream}/ad-break
+501 MM_FEATURE_DISABLED ad engine not initialized
+> GET /ads
+501 MM_FEATURE_DISABLED ad engine not initialized
+> GET /rooms/{room}/stream-permissions
+200 {"allowed_user_ids":[],"mode":"open","owner_user_id":null}
+> PUT /rooms/{room}/stream-permissions {"mode":"open","allowed_user_ids":[]}
+501 MM_FEATURE_DISABLED PostgreSQL not configured
+> POST /rooms/{room}/stream-permissions/claim
+501 MM_FEATURE_DISABLED PostgreSQL not configured
+> GET /rooms/{room}/mm-config
+200 {"matrix_room_id":"{room}","mm_enabled":true}
+> PUT /rooms/{room}/mm-config {"enabled":true}
+501 MM_FEATURE_DISABLED PostgreSQL not configured
+> GET admin/donations
+501 MM_MONETIZATION_DISABLED Monetization not enabled
+> PUT admin/donations/{uuid}/status {"status":"refunded"}
+501 MM_MONETIZATION_DISABLED Monetization not enabled
+> GET admin/lightning-stats
+501 MM_MONETIZATION_DISABLED Monetization not enabled
+> GET admin/subscriptions
+501 MM_MONETIZATION_DISABLED Monetization not enabled
+> GET admin/subscription-reconcile
+500 MM_INTERNAL Internal server error
+> POST admin/subscription-reconcile
+500 MM_INTERNAL Internal server error
+> GET admin/content-gates
+501 MM_MONETIZATION_DISABLED Monetization not enabled
+> DELETE admin/content-gates/{uuid}
+501 MM_MONETIZATION_DISABLED Monetization not enabled
+> GET admin/creators
+501 MM_MONETIZATION_DISABLED Monetization not enabled
+> PUT admin/creators/{host}/onboarding {"onboarding_complete":true}
+501 MM_MONETIZATION_DISABLED Monetization not enabled
+> GET admin/platform/metrics-summary
+200 {"active_participants":0,"active_streams":0,"donations_enabled":false,"donations_total_cents":0,"monetization_enabled":false,"subscriptions_active":0,"subscriptions_enabled":true}
+> GET admin/platform/revenue
+200 {"by_day":[],"enabled":false,"reason":"monetization disabled","totals":{"fee_cents":0,"gross_cents":0,"net_cents":0}}
+> GET admin/platform/federation
+200 {"allow_list":[],"deny_list":[],"federated_joins_total":0,"local_server":"","remote_servers":[]}
+> GET admin/ads
+501 MM_FEATURE_DISABLED advertising disabled
+> GET admin/ads/{uuid}/stats
+501 MM_FEATURE_DISABLED no database
+> GET admin/ads/analytics
+501 MM_FEATURE_DISABLED no database
+> POST /_mm/webhooks/stripe
+501 MM_MONETIZATION_DISABLED Monetization is not enabled
+> POST /_mm/webhooks/stripe/connect
+501 MM_MONETIZATION_DISABLED Monetization is not enabled

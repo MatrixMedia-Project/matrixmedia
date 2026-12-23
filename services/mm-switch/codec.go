@@ -14,7 +14,16 @@ const (
 // per codec below. Sources that predate codec awareness do not implement
 // it; neither do most test fakes.
 type VideoCoded interface {
+	// VideoCodec is "" while no video track has arrived. Packet handlers call it under the
+	// source's own lock, so it must not take that lock.
 	VideoCodec() string
+}
+
+// videoCodecKnown reports whether SourceVideoCodec(src) is final. It is not while the
+// source still waits for its video track.
+func videoCodecKnown(src Source) bool {
+	vc, ok := src.(VideoCoded)
+	return !ok || vc.VideoCodec() != ""
 }
 
 // SourceVideoCodec reports the codec a source's video packets carry.
@@ -43,6 +52,15 @@ func CodecMimeSubtype(mime string) string {
 	default:
 		return ""
 	}
+}
+
+// isKeyframe reports whether an RTP payload of src starts a key picture, by the codec its
+// video has. Safe to call from a packet handler (see VideoCoded).
+func isKeyframe(src Source, payload []byte) bool {
+	if SourceVideoCodec(src) == VideoCodecH264 {
+		return IsH264Keyframe(payload)
+	}
+	return IsVP8Keyframe(payload)
 }
 
 // ── H264 NAL inspection ───────────────────────────────────────────────

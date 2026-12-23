@@ -73,7 +73,7 @@ impl LadderActuator for StateLadderActuator {
     /// check runs, as before. It never destroys anything either way (§17.4 invariant 1),
     /// and never removes the stream's source on the core.
     async fn drain_to_origin(&self, broadcast_id: &str) -> Result<(), String> {
-        if let Some(pg) = self.state.pg_pool.as_ref() {
+        if let Some(pg) = self.state.payments_pool() {
             drain_relays(pg, broadcast_id, chrono::Utc::now()).await?;
         }
         let Some(pool) = self.state.switch_pool.as_ref() else {
@@ -94,7 +94,7 @@ impl LadderActuator for StateLadderActuator {
     /// Clear the marker [`Self::drain_to_origin`] set: the stream may use relays again, in
     /// the state it started in. With no Postgres pool there is nothing to clear.
     async fn resume_relays(&self, broadcast_id: &str) -> Result<(), String> {
-        match self.state.pg_pool.as_ref() {
+        match self.state.payments_pool() {
             Some(pg) => resume_relays_of(pg, broadcast_id).await,
             None => Ok(()),
         }

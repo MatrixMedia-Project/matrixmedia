@@ -45,6 +45,10 @@ struct Seen {
     gets_before_gone: usize,
     /// A delete that never settles: GET keeps finding the server.
     delete_never_settles: bool,
+    /// Refuse a delete with 423 `locked`.
+    delete_locked: bool,
+    /// The state a GET reports; empty is `running`.
+    status: String,
     /// Servers the fake holds: (id, location, labels).
     servers: Vec<(u64, String, Value)>,
     next_id: u64,
@@ -107,7 +111,11 @@ async fn get_server(State(s): State<Shared>, Path(id): Path<u64>) -> axum::respo
     }
     match seen.servers.iter().find(|(i, _, _)| *i == id) {
         Some((_, location, labels)) => {
-            axum::Json(json!({"server": server_json(id, location, labels)})).into_response()
+            let mut server = server_json(id, location, labels);
+            if !seen.status.is_empty() {
+                server["status"] = json!(seen.status);
+            }
+            axum::Json(json!({"server": server})).into_response()
         }
         None => (
             StatusCode::NOT_FOUND,
@@ -120,6 +128,13 @@ async fn get_server(State(s): State<Shared>, Path(id): Path<u64>) -> axum::respo
 async fn delete_server(State(s): State<Shared>, Path(id): Path<u64>) -> axum::response::Response {
     let mut seen = s.lock().unwrap();
     seen.deletes.push(id.to_string());
+    if seen.delete_locked {
+        return (
+            StatusCode::LOCKED,
+            json!({"error": {"code": "locked", "message": "server is locked"}}).to_string(),
+        )
+            .into_response();
+    }
     if seen.servers.iter().any(|(i, _, _)| *i == id) {
         seen.deleted.push(id);
         (StatusCode::OK, json!({"action": {"id": 2}}).to_string()).into_response()
@@ -301,6 +316,68 @@ async fn a_201_with_an_unreadable_body_is_transient_so_the_lookup_runs() {
     assert!(err.is_transient(), "{err:?}");
 }
 
+/// Reads each request and hangs up without an answer. Counts them.
+async fn hangs_up() -> (String, Arc<Mutex<usize>>) {
+    use tokio::io::AsyncReadExt;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(0));
+    let count = requests.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            if socket.read(&mut [0; 8192]).await.unwrap_or(0) > 0 {
+                *count.lock().unwrap() += 1;
+            }
+        }
+    });
+    (base, requests)
+}
+
+/// The machine may exist: only `Timeout` makes the caller look it up and never send it again.
+#[tokio::test]
+async fn a_connection_cut_after_the_create_was_sent_is_an_unknown_outcome() {
+    let seen: Shared = Arc::default();
+    let (base, requests) = hangs_up().await;
+    let err = provider(&seen, &base)
+        .create(&spec("bc-b1-fanout-0"))
+        .await
+        .expect_err("no answer");
+    assert!(err.is_timeout(), "{err:?}");
+    assert_eq!(*requests.lock().unwrap(), 1, "sent once");
+}
+
+/// Nothing was sent, so sending it again is safe.
+#[tokio::test]
+async fn a_connection_that_never_opened_is_safe_to_retry() {
+    let seen: Shared = Arc::default();
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let err = provider(&seen, &base)
+        .create(&spec("bc-b1-fanout-0"))
+        .await
+        .expect_err("refused");
+    assert!(err.is_transient() && !err.is_timeout(), "{err:?}");
+}
+
+/// The name is the node's id, so the server that has it came from an earlier create. The
+/// provider is not at fault and must not be flagged for a human.
+#[tokio::test]
+async fn a_name_that_is_taken_is_an_earlier_create_not_a_refusal() {
+    let seen: Shared = Arc::default();
+    let base = fake_with(seen.clone()).await;
+    seen.lock().unwrap().create_failure = Some((
+        409,
+        json!({"error": {"code": "uniqueness_error", "message": "server name is already used"}}),
+    ));
+    let err = provider(&seen, &base)
+        .create(&spec("bc-b1-fanout-0"))
+        .await
+        .expect_err("taken");
+    assert!(err.is_timeout() && !err.needs_human(), "{err:?}");
+}
+
 #[tokio::test]
 async fn destroy_deletes_and_returns_ok_once_a_get_says_gone() {
     let seen: Shared = Arc::default();
@@ -337,16 +414,52 @@ async fn destroy_waits_out_a_settling_delete_and_gives_up_loudly() {
     p.destroy(&h.provider_id).await.unwrap();
     assert!(seen.lock().unwrap().gets.len() >= 3, "polled until gone");
 
-    // A delete that never settles is a Transient — retried, and never a silent Ok that
-    // would mark the node gone behind a live machine.
+    // A delete that never settles is retried, and never a silent Ok that would mark the node
+    // gone behind a live machine.
     let seen: Shared = Arc::default();
     let base = fake_with(seen.clone()).await;
     let p = provider(&seen, &base).with_settle(std::time::Duration::from_millis(1), 3);
     let h = p.create(&spec("bc-b1-fanout-0")).await.unwrap();
     seen.lock().unwrap().delete_never_settles = true;
     let err = p.destroy(&h.provider_id).await.expect_err("must fail");
+    assert!(err.is_deleting(), "{err:?}");
     assert!(err.is_transient(), "{err:?}");
     assert!(err.to_string().contains('1'), "{err}");
+}
+
+/// As the runner builds it: one destroy may hold up the others for a few seconds, not minutes.
+#[tokio::test]
+async fn by_default_a_destroy_looks_twice_and_leaves_the_rest_to_the_next_round() {
+    assert_eq!(HetznerProvider::DEFAULT_SETTLE_POLLS, 1);
+    let seen: Shared = Arc::default();
+    let base = fake_with(seen.clone()).await;
+    let p = provider(&seen, &base).with_settle(
+        std::time::Duration::from_millis(1),
+        HetznerProvider::DEFAULT_SETTLE_POLLS,
+    );
+    let h = p.create(&spec("bc-b1-fanout-0")).await.unwrap();
+    seen.lock().unwrap().gets_before_gone = 3;
+    let err = p.destroy(&h.provider_id).await.expect_err("not gone yet");
+    assert!(err.is_deleting(), "{err:?}");
+    assert_eq!(seen.lock().unwrap().gets.len(), 2);
+    p.destroy(&h.provider_id)
+        .await
+        .expect("gone by the next round");
+}
+
+/// Hetzner locks a server while something works on it, and refuses a second delete.
+#[tokio::test]
+async fn a_refused_delete_is_only_still_deleting_when_the_server_says_so() {
+    let seen: Shared = Arc::default();
+    let base = fake_with(seen.clone()).await;
+    let p = provider(&seen, &base);
+    let h = p.create(&spec("bc-b1-fanout-0")).await.unwrap();
+    seen.lock().unwrap().delete_locked = true;
+    for (status, deleting) in [("deleting", true), ("running", false)] {
+        seen.lock().unwrap().status = status.into();
+        let err = p.destroy(&h.provider_id).await.expect_err("it exists");
+        assert_eq!(err.is_deleting(), deleting, "{status}: {err:?}");
+    }
 }
 
 #[tokio::test]

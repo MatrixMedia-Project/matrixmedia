@@ -42,7 +42,10 @@ env:
 jobs:
   build:
     name: ${{ matrix.image }}
-    runs-on: mm-runners
+    # Pull requests can come from anyone, so they build on GitHub's own machines and never
+    # publish. Pushes to main, v* tags and manual runs use the project's runners.
+    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-latest' || 'mm-runners' }}
+    timeout-minutes: 90
     permissions:
       contents: read
       packages: write
@@ -146,5 +149,5 @@ jobs:
           build-args: |
             MM_BUILD_COMMIT=${{ github.sha }}
           platforms: linux/amd64
-          # No GHA cache layers — remote BuildKit's PVC-backed cache
-          # handles layer reuse cluster-wide automatically.
+          # No GHA cache layers: seven images of this size would push everything else
+          # out of the repository's cache. A pull request builds from nothing.

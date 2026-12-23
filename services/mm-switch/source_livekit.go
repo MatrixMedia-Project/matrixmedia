@@ -3,11 +3,17 @@ package main
 import (
 	"log"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	lksdk "github.com/livekit/server-sdk-go/v2"
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 )
+
+// liveKitJoinTimeout bounds joining a LiveKit room. The SDK default is 5 s; mm-core asks for a
+// source only once per stream, so a slow join must not be given up that early.
+const liveKitJoinTimeout = 15 * time.Second
 
 // LiveKitSource subscribes to a LiveKit room and forwards original RTP packets.
 type LiveKitSource struct {
@@ -19,7 +25,7 @@ type LiveKitSource struct {
 	subscribers map[string]PacketHandler
 	stopCh      chan struct{}
 	// The room video codec ("VP8"/"H264"), from the subscribed remote track.
-	videoCodec string
+	videoCodec atomic.Value // string; read without mu (see VideoCoded)
 
 	// For PLI: hold the participant's video pub so we can call SetTrackSubscriptionPermissions
 	// LiveKit SDK has its own internal PLI mechanism via the receiver interceptor.
@@ -43,7 +49,7 @@ func NewLiveKitSource(id, lkURL, apiKey, apiSecret, roomName, identity string) (
 				src.mu.Lock()
 				src.active = true
 				if kind == "video" {
-					src.videoCodec = CodecMimeSubtype(track.Codec().MimeType)
+					src.videoCodec.Store(CodecMimeSubtype(track.Codec().MimeType))
 				}
 				src.mu.Unlock()
 				go src.readTrack(track, kind)
@@ -56,7 +62,7 @@ func NewLiveKitSource(id, lkURL, apiKey, apiSecret, roomName, identity string) (
 		APISecret:           apiSecret,
 		RoomName:            roomName,
 		ParticipantIdentity: identity,
-	}, roomCB, lksdk.WithAutoSubscribe(true))
+	}, roomCB, lksdk.WithAutoSubscribe(true), lksdk.WithConnectTimeout(liveKitJoinTimeout))
 	if err != nil {
 		return nil, err
 	}
@@ -114,9 +120,8 @@ func (s *LiveKitSource) Type() string { return "livekit" }
 
 // VideoCodec reports the room's video codec for per-codec viewer routing.
 func (s *LiveKitSource) VideoCodec() string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.videoCodec
+	codec, _ := s.videoCodec.Load().(string)
+	return codec
 }
 func (s *LiveKitSource) IsActive() bool { s.mu.RLock(); defer s.mu.RUnlock(); return s.active }
 func (s *LiveKitSource) Subscribe(id string, handler PacketHandler) func() {

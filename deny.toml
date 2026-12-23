@@ -27,7 +27,13 @@ allow-wildcard-paths = true
 
 [advisories]
 version = 2
-ignore = []
+# Also report memory errors ("unsound") in indirect dependencies. The default is only the
+# crates this workspace names itself.
+unsound = "all"
+# Accepted findings. Each needs a reason, and what has to happen before the entry can go.
+ignore = [
+    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 (timing of RSA private keys). Only jsonwebtoken 10 brings it, for LiveKit tokens. Those are HS256 with a shared secret, so no RSA key is ever used. Remove when livekit-api uses a jsonwebtoken with rsa 0.10." },
+]
 
 [sources]
 unknown-registry = "warn"

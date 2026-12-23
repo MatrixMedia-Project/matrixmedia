@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -14,9 +16,11 @@ use mm_core::error::{ErrorCode, MMError};
 use mm_core::types::StreamId;
 use mm_db::models::RecordingStatus;
 
-use crate::client::{RecordingResponse, delete_recording_storage};
+use crate::client::RecordingResponse;
 use crate::error::ApiError;
 use crate::middleware::{AdminAuth, AdminRole};
+use crate::recording_files::Deletion;
+use crate::recording_links::RecordingLinks;
 use crate::state::SharedState;
 
 /// Build admin API routes.
@@ -40,6 +44,10 @@ pub fn routes(state: SharedState) -> Router {
         .route("/streams/{id}", get(get_stream).delete(force_stop_stream))
         .route("/recordings", get(admin_list_recordings))
         .route("/recordings/{id}", delete(admin_delete_recording))
+        .route(
+            "/recordings/{id}/captions/rerun",
+            post(crate::client::rerun_recording_captions),
+        )
         .route("/recordings/cleanup", post(admin_cleanup_recordings))
         // Payment admin
         .route("/donations", get(admin_list_donations))
@@ -52,6 +60,8 @@ pub fn routes(state: SharedState) -> Router {
         )
         .route("/content-gates", get(admin_list_content_gates))
         .route("/content-gates/{id}", delete(admin_remove_content_gate))
+        // Forget who controls streaming in a room (its recorded owner and allowlist).
+        .route("/rooms/{room_id}/stream-permissions", delete(admin_reset_stream_permissions))
         .route("/creators", get(admin_list_creators))
         // V047 per-user payments sandbox allowlist (dashboard "fake payment
         // allow"). Admin-only; the demo role is rejected by require_admin.
@@ -337,7 +347,8 @@ async fn get_stream(
 ///
 /// Runs the shared end path with the recordings withheld
 /// ([`crate::stream_lifecycle::RecordingRelease::Withhold`]): the stream's open recordings
-/// are closed on the switch and finalised but hidden, never announced; the switch source
+/// are closed on the switch and finalised but hidden, never announced, and so are the parts
+/// of the broadcast that were closed before; the switch source
 /// and the SFU room are removed. Answers `{"ok": true, "withheld_recordings": [ids]}` —
 /// publish one with the moderation `unhide_recording` action. Ending an already-ended
 /// stream repeats only the media cleanup.
@@ -380,7 +391,21 @@ struct AdminRecordingListParams {
 
 #[derive(Debug, Serialize)]
 struct AdminRecordingListResponse {
-    recordings: Vec<RecordingResponse>,
+    recordings: Vec<AdminRecording>,
+}
+
+/// A recording as the Operator Console shows it.
+#[derive(Debug, Serialize)]
+struct AdminRecording {
+    #[serde(flatten)]
+    recording: RecordingResponse,
+    /// The stream was end-to-end encrypted, so its files show nothing without the viewers' key.
+    encrypted: bool,
+    /// `none`, `processing`, `ready` or `failed`.
+    caption_status: &'static str,
+    /// Why the captions failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    caption_error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -407,12 +432,55 @@ async fn admin_list_recordings(
     let status_filter = params.status.as_deref().filter(|s| !s.is_empty());
 
     let rows = state.db.list_all_recordings(limit, status_filter).await?;
-    let recordings = rows.into_iter().map(RecordingResponse::from).collect();
+    let links = RecordingLinks::from_config(&state.config());
+    let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+    let tracks = state.db.get_ready_caption_tracks(&ids).await?;
+    let (mut jobs, encrypted) = tokio::try_join!(
+        crate::caption_tracker::source_jobs(&state.db_pool, &ids),
+        encrypted_recordings(&state.db_pool, &ids),
+    )
+    .map_err(|e| MMError::Database(e.to_string()))?;
+    let recordings = rows
+        .into_iter()
+        .map(|r| {
+            let (caption_status, caption_error) = match jobs.remove(&r.id) {
+                None => ("none", None),
+                Some(job) => match job.status.as_str() {
+                    "ready" => ("ready", None),
+                    "failed" => ("failed", job.error),
+                    _ => ("processing", None),
+                },
+            };
+            AdminRecording {
+                encrypted: encrypted.contains(&r.id),
+                caption_status,
+                caption_error,
+                recording: RecordingResponse::from_recording(r.clone(), &links)
+                    .with_captions(&r, &links, &tracks),
+            }
+        })
+        .collect();
 
     Ok(Json(AdminRecordingListResponse { recordings }))
 }
 
-/// DELETE /_mm/admin/v1/recordings/:id -- Force-delete a recording (admin).
+/// Which of these recordings are of end-to-end encrypted streams.
+async fn encrypted_recordings(
+    pool: &sqlx::PgPool,
+    recording_ids: &[String],
+) -> Result<HashSet<String>, sqlx::Error> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT r.id FROM mm_recordings r JOIN mm_streams s ON s.id = r.stream_id
+          WHERE r.id = ANY($1) AND s.e2ee_enabled",
+    )
+    .bind(recording_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.into_iter().collect())
+}
+
+/// DELETE /_mm/admin/v1/recordings/:id -- Force-delete a recording (admin). 409 while it is
+/// still being made.
 async fn admin_delete_recording(
     admin: AdminAuth,
     State(state): State<SharedState>,
@@ -429,21 +497,15 @@ async fn admin_delete_recording(
         return Err(MMError::api(ErrorCode::NotFound, "recording not found").into());
     }
 
-    delete_recording_storage(&state, &recording).await;
-
-    state
-        .db
-        .update_recording_status(&recording.id, RecordingStatus::Deleted)
-        .await?;
-    // Out of search too (best-effort).
-    crate::catalogue::on_recording_deleted(&state, &recording.id).await;
+    crate::recording_files::delete_recording(&state, &recording, Deletion::Finished).await?;
 
     Ok(Json(json!({ "ok": true })))
 }
 
 /// POST /_mm/admin/v1/recordings/cleanup -- Trigger retention cleanup.
 ///
-/// Deletes all recordings older than `recording.retention_days`. When
+/// Deletes all recordings older than `recording.retention_days`, except those that are still
+/// being made, and answers how many. Their files are deleted afterwards. When
 /// `retention_days = 0`, retention is disabled and the endpoint returns
 /// `deleted: 0` without touching any rows.
 async fn admin_cleanup_recordings(
@@ -460,30 +522,11 @@ async fn admin_cleanup_recordings(
     }
 
     let cutoff = chrono::Utc::now() - chrono::Duration::days(retention_days as i64);
-    let cutoff_str = cutoff.to_rfc3339();
+    let deleted = crate::recording_files::delete_older_than(&state, cutoff).await?;
 
-    let rows = state.db.recordings_older_than(&cutoff_str).await?;
-    let mut deleted = 0usize;
-
-    for recording in rows {
-        delete_recording_storage(&state, &recording).await;
-        match state
-            .db
-            .update_recording_status(&recording.id, RecordingStatus::Deleted)
-            .await
-        {
-            Ok(()) => {
-                deleted += 1;
-                // Out of search too (best-effort).
-                crate::catalogue::on_recording_deleted(&state, &recording.id).await;
-            }
-            Err(e) => {
-                tracing::warn!(
-                    recording_id = %recording.id,
-                    "Failed to mark recording as deleted: {e}"
-                );
-            }
-        }
+    if let Some(switch) = state.origin_switch() {
+        let pool = state.db_pool.clone();
+        tokio::spawn(async move { crate::recording_files::delete_pending(&pool, &switch).await });
     }
 
     Ok(Json(CleanupResponse {
@@ -509,8 +552,7 @@ async fn admin_list_donations(
 ) -> Result<Json<Value>, ApiError> {
     auth.require_admin()?;
     let pool = state
-        .pg_pool
-        .as_ref()
+        .payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::MonetizationDisabled, "Monetization not enabled"))?;
 
     let limit = q.limit.unwrap_or(50).min(200);
@@ -571,8 +613,7 @@ async fn admin_update_donation_status(
 ) -> Result<Json<Value>, ApiError> {
     admin.require_admin()?;
     let pool = state
-        .pg_pool
-        .as_ref()
+        .payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::MonetizationDisabled, "Monetization not enabled"))?;
 
     let valid = ["pending", "succeeded", "failed", "refunded"];
@@ -629,8 +670,7 @@ async fn admin_lightning_stats(
 ) -> Result<Json<Value>, ApiError> {
     auth.require_admin()?;
     let pool = state
-        .pg_pool
-        .as_ref()
+        .payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::MonetizationDisabled, "Monetization not enabled"))?;
 
     // Pull all relevant rows once, aggregate in-memory. The donations table
@@ -796,8 +836,7 @@ async fn admin_list_subscriptions(
 ) -> Result<Json<Value>, ApiError> {
     auth.require_admin()?;
     let pool = state
-        .pg_pool
-        .as_ref()
+        .payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::MonetizationDisabled, "Monetization not enabled"))?;
 
     let limit = q.limit.unwrap_or(200).clamp(1, 1000);
@@ -855,8 +894,7 @@ async fn admin_list_content_gates(
 ) -> Result<Json<Value>, ApiError> {
     auth.require_admin()?;
     let pool = state
-        .pg_pool
-        .as_ref()
+        .payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::MonetizationDisabled, "Monetization not enabled"))?;
 
     // Left-join the creator's tier at min_tier_level so we can return tier_name.
@@ -903,19 +941,32 @@ async fn admin_remove_content_gate(
 ) -> Result<Json<Value>, ApiError> {
     admin.require_admin()?;
     let pool = state
-        .pg_pool
-        .as_ref()
+        .payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::MonetizationDisabled, "Monetization not enabled"))?;
 
-    let result = sqlx::query("DELETE FROM mm_content_gates WHERE id = $1::uuid")
-        .bind(&id)
-        .execute(pool)
-        .await
-        .map_err(|e| MMError::Database(e.to_string()))?;
+    // A recording opens with its host's gate, as in `delete_gate`. A row written by anyone else
+    // never set the recording's tier, so removing it leaves that tier alone.
+    let content_id: Option<String> = sqlx::query_scalar(
+        "WITH gate AS (
+             DELETE FROM mm_content_gates WHERE id = $1::uuid
+             RETURNING content_type, content_id, creator_user_id
+         ), recordings AS (
+             UPDATE mm_recordings r SET min_tier_level = NULL
+               FROM gate
+              WHERE gate.content_type = 'recording' AND r.id = gate.content_id
+                AND r.host_user_id = gate.creator_user_id
+         )
+         SELECT content_id FROM gate",
+    )
+    .bind(&id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
 
-    if result.rows_affected() == 0 {
+    let Some(content_id) = content_id else {
         return Err(MMError::api(ErrorCode::NotFound, "content gate not found").into());
-    }
+    };
+    crate::catalogue::on_gate_changed(&state, &content_id).await;
     Ok(Json(json!({ "ok": true, "id": id })))
 }
 
@@ -932,8 +983,7 @@ async fn admin_set_onboarding(
 ) -> Result<Json<Value>, ApiError> {
     admin.require_admin()?;
     let pool = state
-        .pg_pool
-        .as_ref()
+        .payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::MonetizationDisabled, "Monetization not enabled"))?;
 
     sqlx::query("UPDATE mm_creator_profiles SET onboarding_complete = $1, updated_at = now() WHERE user_id = $2")
@@ -955,8 +1005,7 @@ async fn admin_list_creators(
 ) -> Result<Json<Value>, ApiError> {
     auth.require_admin()?;
     let pool = state
-        .pg_pool
-        .as_ref()
+        .payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::MonetizationDisabled, "Monetization not enabled"))?;
 
     let rows = sqlx::query_as::<_, mm_db::models::CreatorProfile>(
@@ -1028,7 +1077,7 @@ async fn platform_metrics_summary(
     // Stream + participant counts via direct SQL on the PG pool. If
     // monetization is off there's no PG pool, so report zeros.
     let (active_streams, active_participants, donations_total_cents, subscriptions_active) =
-        if let Some(pool) = state.pg_pool.as_ref() {
+        if let Some(pool) = state.payments_pool() {
             let streams: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*)::BIGINT FROM mm_streams WHERE status = 'active'",
             )
@@ -1076,7 +1125,7 @@ async fn platform_revenue(
     State(state): State<SharedState>,
 ) -> Result<Json<Value>, ApiError> {
     auth.require_admin()?;
-    let Some(pool) = state.pg_pool.as_ref() else {
+    let Some(pool) = state.payments_pool() else {
         return Ok(Json(json!({
             "enabled": false,
             "reason": "monetization disabled",
@@ -1152,8 +1201,9 @@ async fn platform_federation(
     // Count federated joins from the metrics registry.
     let federated_joins = state.metrics.federated_joins_total.get();
 
-    // Remote server breakdown (best-effort from mm_participants).
-    let remote_servers: Vec<Value> = if let Some(pool) = state.pg_pool.as_ref() {
+    // Remote server breakdown (best-effort from mm_participants). A share-link guest has no
+    // server.
+    let remote_servers: Vec<Value> = if let Some(pool) = state.payments_pool() {
         #[derive(sqlx::FromRow)]
         struct ServerRow {
             server: String,
@@ -1164,6 +1214,7 @@ async fn platform_federation(
                     COUNT(*)::BIGINT AS viewers
              FROM mm_participants
              WHERE left_at IS NULL
+               AND user_id LIKE '@%'
                AND split_part(user_id, ':', 2) != $1
              GROUP BY server
              ORDER BY viewers DESC
@@ -1374,7 +1425,7 @@ async fn synapse_deactivate_user(
     // out for good, then take its rows out of the catalogue.
     let op = crate::moderation::operator_id(&admin, &state);
     mm_db::moderation_db::set_user_suspended(
-        &state.signup_pool,
+        &state.db_pool,
         &user_id,
         true,
         &op,
@@ -1452,6 +1503,8 @@ async fn admin_upload_ad(
     if AdSlot::from_str(placement).is_none() {
         return Err(bad_placement().into());
     }
+    let link = req["click_through_url"].as_str();
+    crate::ads::check_click_through(link)?;
     let id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now();
     let creative = mm_ads::AdCreative {
@@ -1467,7 +1520,7 @@ async fn admin_upload_ad(
         cdn_url: None,
         mime_type: "video/webm".to_string(),
         file_size_bytes: 0,
-        click_through_url: req["click_through_url"].as_str().map(String::from),
+        click_through_url: link.filter(|link| !link.is_empty()).map(String::from),
         categories: req.get("categories").cloned().unwrap_or(serde_json::json!([])),
         status: AdStatus::Draft.as_str().to_string(),
         created_at: now,
@@ -1521,6 +1574,9 @@ async fn admin_update_ad(
         None => None,
         Some(p) => Some(AdSlot::from_str(p).ok_or_else(bad_placement)?),
     };
+    // Absent keeps the link, an empty text removes it.
+    let link = req["click_through_url"].as_str();
+    crate::ads::check_click_through(link)?;
     // Some(true) = pause, Some(false) = resume.
     let pause = match req["status"].as_str() {
         None => None,
@@ -1582,7 +1638,7 @@ async fn admin_update_ad(
         req["title"].as_str(),
         placement.map(|slot| slot.as_str()),
         None, // status moves only through the lifecycle above
-        req["click_through_url"].as_str(),
+        link,
         req.get("categories"),
         None, None, None, None, // duration, cdn_url, size and mime come from conversion
     ).await.map_err(|e| MMError::Database(e.to_string()))?;
@@ -1607,7 +1663,7 @@ async fn admin_get_ad_stats(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     admin.require_admin()?;
-    let pool = state.pg_pool.as_ref()
+    let pool = state.payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::FeatureDisabled, "no database"))?;
 
     // An impression is a billable switch, not a decision (MD1); same counts as the creator's.
@@ -1635,7 +1691,7 @@ async fn admin_ad_analytics(
     State(state): State<SharedState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     admin.require_admin()?;
-    let pool = state.pg_pool.as_ref()
+    let pool = state.payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::FeatureDisabled, "no database"))?;
 
     // An impression is a billable switch, not a decision (MD1); same counts as per ad.
@@ -1900,7 +1956,7 @@ async fn system_health(
     };
 
     // PG pool statistics (if configured).
-    let pg_pool_stats = state.pg_pool.as_ref().map(|p| {
+    let pg_pool_stats = state.payments_pool().map(|p| {
         json!({
             "size": p.size(),
             "idle": p.num_idle(),
@@ -1944,7 +2000,7 @@ async fn system_health(
 // All three honour the existing `AdminAuth` extractor and reject `AdminRole::Demo`
 // (the banner text is operator data, and the demo dashboard never fetches it).
 //
-// `signup_pool` (always-present) is used — announcements MUST work on
+// `db_pool` (always-present) is used — announcements MUST work on
 // instances with monetization disabled.
 //
 // Create + delete invalidate the moka cache immediately so the next client
@@ -2076,7 +2132,7 @@ async fn admin_create_announcement(
         created_by: admin.user_id.as_deref(),
     };
 
-    let id = mm_db::announcements::create(&state.signup_pool, &create)
+    let id = mm_db::announcements::create(&state.db_pool, &create)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?;
 
@@ -2092,7 +2148,7 @@ async fn admin_list_announcements(
     State(state): State<SharedState>,
 ) -> Result<Json<Value>, ApiError> {
     admin.require_admin()?;
-    let rows = mm_db::announcements::list_all(&state.signup_pool, 100)
+    let rows = mm_db::announcements::list_all(&state.db_pool, 100)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?;
     let count = rows.len();
@@ -2121,7 +2177,7 @@ async fn admin_expire_announcement(
     Path(id): Path<i64>,
 ) -> Result<Json<Value>, ApiError> {
     admin.require_admin()?;
-    let ok = mm_db::announcements::expire_now(&state.signup_pool, id)
+    let ok = mm_db::announcements::expire_now(&state.db_pool, id)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?;
     if !ok {
@@ -2140,7 +2196,7 @@ async fn admin_expire_announcement(
 //   - GET    /server-requests           — ADMIN role only
 //   - PUT    /server-requests/{id}/status — ADMIN role only
 //
-// All three use `signup_pool` so the feature works when monetization is
+// All three use `db_pool` so the feature works when monetization is
 // disabled (same approach as announcements). A fire-and-forget webhook
 // notification is sent after a successful insert when
 // `MM_SERVER_REQUEST_WEBHOOK_URL` is set.
@@ -2206,7 +2262,7 @@ async fn admin_create_server_request(
         );
     }
 
-    let pool = &state.signup_pool;
+    let pool = &state.db_pool;
 
     let row: ServerRequestRow = sqlx::query_as::<_, ServerRequestRow>(
         "INSERT INTO mm_server_requests \
@@ -2270,7 +2326,7 @@ async fn admin_list_server_requests(
 ) -> Result<Json<Value>, ApiError> {
     admin.require_admin()?;
 
-    let pool = &state.signup_pool;
+    let pool = &state.db_pool;
 
     let rows: Vec<ServerRequestRow> = sqlx::query_as::<_, ServerRequestRow>(
         "SELECT id, org_name, contact_email, region, instance_size, \
@@ -2327,7 +2383,7 @@ async fn admin_update_server_request_status(
         .into());
     }
 
-    let pool = &state.signup_pool;
+    let pool = &state.db_pool;
 
     let row: Option<ServerRequestRow> = sqlx::query_as::<_, ServerRequestRow>(
         "UPDATE mm_server_requests \
@@ -2664,6 +2720,46 @@ async fn admin_disable_mock_user(
         )
         .await?;
     Ok(Json(json!({ "user": row })))
+}
+
+/// DELETE /rooms/{room_id}/stream-permissions -- forget the room's recorded streaming owner,
+/// mode and allowlist, so anyone may stream there again and a person who manages the room can
+/// claim it. The way out when the recorded owner is the wrong person or no longer manages the
+/// room. 404 when nothing is recorded.
+///
+/// The id is taken as it is, whatever it looks like: a row with an odd key must be removable
+/// too. The row and the record of its removal change in one statement, because the record is
+/// the only trace of the owner that is left. Works with payments off as well.
+async fn admin_reset_stream_permissions(
+    admin: AdminAuth,
+    State(state): State<SharedState>,
+    Path(room_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    admin.require_admin()?;
+    let actor = admin.user_id.as_deref().unwrap_or("admin");
+    let previous_owner: Option<Option<String>> = sqlx::query_scalar(
+        "WITH removed AS (
+             DELETE FROM mm_room_stream_hosts WHERE matrix_room_id = $1
+             RETURNING matrix_room_id, mode, owner_user_id, allowed_user_ids
+         )
+         INSERT INTO mm_security_audit (event_type, user_id, details)
+         SELECT 'room_stream_permissions.reset', owner_user_id,
+                jsonb_build_object('room_id', matrix_room_id, 'mode', mode,
+                                   'allowed_user_ids', to_jsonb(allowed_user_ids),
+                                   'actor', $2::text)
+           FROM removed
+         RETURNING user_id",
+    )
+    .bind(&room_id)
+    .bind(actor)
+    .fetch_optional(&state.db_pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
+    let Some(previous_owner) = previous_owner else {
+        return Err(MMError::api(ErrorCode::NotFound, "no stream permissions are recorded for this room").into());
+    };
+    tracing::info!(room_id = %room_id, actor, previous_owner = previous_owner.as_deref(), "stream permissions of a room reset");
+    Ok(Json(json!({ "ok": true, "previous_owner_user_id": previous_owner })))
 }
 
 // ---------------------------------------------------------------------------

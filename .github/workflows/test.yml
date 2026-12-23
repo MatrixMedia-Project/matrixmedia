@@ -28,21 +28,23 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Every job here runs on GitHub's own machines. This workflow runs for pull requests, which
+# can come from anyone, and the project's runners are on the stage server.
 jobs:
   cargo-test:
-    runs-on: mm-runners
-    timeout-minutes: 25
+    runs-on: ubuntu-latest
+    # A run without a cache compiles the whole workspace on a small machine.
+    timeout-minutes: 60
     env:
+      # Shorter debug information: backtraces keep file and line, and the build uses much
+      # less of the machine's small disk.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
       # The mm-api / mm-db integration tests run against this database; they
       # self-apply the schema via mm_db::run_pg_migrations(). Without it they
       # skip (return early), which left the runtime sqlx query_as / FromRow
       # layer untested in CI — the exact class of bug behind the /creators 500
       # (a struct field with no matching SELECT column only fails at runtime).
-      #
-      # One database per run attempt, not a shared "mm_test": the mm-runners jobs share
-      # one host Postgres, so with a fixed name one job's dropdb hit another job's live
-      # tests — either refused ("being accessed by other users") or dropped the database
-      # under them (test_support panics "connecting to Postgres failed").
+      # One database per run attempt, so nothing depends on what else uses the server.
       MM_TEST_DB: mm_test_${{ github.run_id }}_${{ github.run_attempt }}
       MM_DATABASE_URL: postgres://postgres:citest@localhost:5432/mm_test_${{ github.run_id }}_${{ github.run_attempt }}
       # Fail-loud guard: with this set, mm_db::test_support panics instead
@@ -51,22 +53,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # ARC ephemeral runner pods ship the minimal actions/actions-runner
-      # image — no C toolchain, so cargo's build scripts (proc-macro2,
-      # libc, openssl-sys, etc.) fail with "linker cc not found".
-      # pkg-config + libssl-dev are pulled in for native-tls / openssl-sys.
-      # Postgres is installed via apt (not a `services:` container) because the
-      # ARC runners have no Docker-in-Docker (platform handoff
-      # 2026-05-08-custom-runner-image-and-dind).
-      #
-      # Both mm-runners are on one host and share /var/lib/apt, and cargo-test and spec-gen
-      # reach this step in the same second. `-o DPkg::Lock::Timeout` does not cover that: apt
-      # waits that long only for the dpkg locks (apt-get install). `apt-get update` takes
-      # /var/lib/apt/lists/lock without waiting, so the second job failed at once with "E:
-      # Could not get lock /var/lib/apt/lists/lock", exit code 100, and ran no test (pull
-      # request #212, 2026-11-28). scripts/ci-apt-get.sh runs the same apt-get and, while
-      # another process holds an apt lock, tries again for up to 3 minutes before it fails the
-      # step. Any other apt error still fails at once. The reasons are in the script.
+      # pkg-config + libssl-dev are for native-tls / openssl-sys. Postgres comes from apt, not
+      # from a `services:` container. scripts/ci-apt-get.sh waits while another process holds
+      # an apt lock (unattended upgrades on a fresh machine) instead of failing at once.
       - name: install build toolchain + postgres
         run: |
           bash scripts/ci-apt-get.sh update -qq
@@ -77,9 +66,6 @@ jobs:
           sudo service postgresql start \
             || sudo pg_ctlcluster "$(pg_lsclusters -h | awk 'NR==1{print $1}')" main start
           sudo -u postgres psql -c "ALTER USER postgres PASSWORD 'citest';"
-          # Persistent (non-ephemeral) runners keep the host Postgres cluster
-          # across runs; this run's database is its own (MM_TEST_DB), so resetting
-          # it never touches another job's.
           sudo -u postgres dropdb --if-exists "$MM_TEST_DB"
           sudo -u postgres createdb "$MM_TEST_DB"
           ok=0
@@ -89,33 +75,9 @@ jobs:
           done
           [ "$ok" -eq 1 ] || { echo "::error::Postgres never became ready after 30s"; exit 1; }
 
-      # Both mm-runners run as the same host user, so the default CARGO_HOME (~/.cargo) is
-      # shared. That breaks rust-cache's post step, which prunes CARGO_HOME: it deletes
-      # bin/rustup (the target of the cargo and rustc symlinks) and any registry sources
-      # this job didn't use. On 2026-11-08 spec-gen's cleanup on new-mm-2 did that while
-      # this job was running on new-mm-1, and the next `cargo` was "command not found".
-      # So each runner gets its own CARGO_HOME (a runner runs one job at a time), and
-      # rust-cache leaves bin/ alone. rustup is installed here with --no-modify-path, so
-      # dtolnay/rust-toolchain finds it and skips its own installer, which would add a
-      # line for every new CARGO_HOME to the host's ~/.profile and ~/.bashrc.
-      - name: per-runner CARGO_HOME
-        run: |
-          set -o pipefail
-          home="$HOME/.cargo-$RUNNER_NAME"
-          if [ ! -x "$home/bin/rustup" ]; then
-            curl --proto '=https' --tlsv1.2 --retry 10 --retry-connrefused --location \
-              --silent --show-error --fail https://sh.rustup.rs \
-              | CARGO_HOME="$home" sh -s -- --default-toolchain none --no-modify-path -y
-          fi
-          [ -x "$home/bin/rustup" ] || { echo "::error::rustup did not install into $home"; exit 1; }
-          echo "CARGO_HOME=$home" >> "$GITHUB_ENV"
-          echo "$home/bin" >> "$GITHUB_PATH"
-
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
-        with:
-          cache-bin: false
 
       - name: cargo test --workspace
         run: |
@@ -141,11 +103,6 @@ jobs:
           fi
           echo "## cargo-test: 0 skipped (DB-gated suite ran)" >> "$GITHUB_STEP_SUMMARY"
 
-      # The host cluster outlives the job: drop this run's database, cancelled runs too.
-      - name: drop this run's test database
-        if: always()
-        run: sudo -u postgres dropdb --if-exists --force "$MM_TEST_DB" || true
-
   # OpenAPI spec-from-code parity gate (incremental; see
   # WorkingDirectory/docs/improvements/02-api-contract-typegen.md).
   # Regenerates contracts/api/generated/mm_api_gen.yaml from the utoipa
@@ -153,39 +110,21 @@ jobs:
   # stale — i.e. a route/DTO changed without re-running the emitter:
   #   cargo run -p mm-api --bin mm-openapi
   spec-gen:
-    runs-on: mm-runners
-    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
-      # Same minimal toolchain bootstrap as cargo-test (ARC runner image
-      # has no C compiler); no postgres needed — the emitter only builds.
+      # Same packages as cargo-test; no postgres needed — the emitter only builds.
       - name: install build toolchain
         run: |
-          # Waits while another job on the host holds an apt lock: see cargo-test.
           bash scripts/ci-apt-get.sh update -qq
           bash scripts/ci-apt-get.sh install -y -qq --no-install-recommends \
             build-essential pkg-config libssl-dev
 
-      # Own CARGO_HOME per runner, and rust-cache leaves bin/ alone: see cargo-test.
-      - name: per-runner CARGO_HOME
-        run: |
-          set -o pipefail
-          home="$HOME/.cargo-$RUNNER_NAME"
-          if [ ! -x "$home/bin/rustup" ]; then
-            curl --proto '=https' --tlsv1.2 --retry 10 --retry-connrefused --location \
-              --silent --show-error --fail https://sh.rustup.rs \
-              | CARGO_HOME="$home" sh -s -- --default-toolchain none --no-modify-path -y
-          fi
-          [ -x "$home/bin/rustup" ] || { echo "::error::rustup did not install into $home"; exit 1; }
-          echo "CARGO_HOME=$home" >> "$GITHUB_ENV"
-          echo "$home/bin" >> "$GITHUB_PATH"
-
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
-        with:
-          cache-bin: false
 
       - name: regenerate OpenAPI spec
         run: cargo run -p mm-api --bin mm-openapi
@@ -194,8 +133,7 @@ jobs:
         run: git diff --exit-code -- contracts/api/generated/
 
   # mm-switch is goroutine-heavy (relay/viewer/source fan-out) — run with the
-  # race detector. ubuntu-latest: free for a public repo, has cgo+gcc out of
-  # the box, and keeps load off the ARC pool. The in-tree ebml fork is a
+  # race detector; ubuntu-latest has cgo+gcc out of the box. The in-tree ebml fork is a
   # separate Go module (own go.mod + `replace` directive), so `go test ./...`
   # from the service root does not reach it — second invocation required.
   go-test:
@@ -207,6 +145,13 @@ jobs:
         with:
           go-version-file: services/mm-switch/go.mod
           cache-dependency-path: services/mm-switch/go.sum
+      # The MP4 and preview picture tests skip themselves without ffmpeg.
+      - name: install ffmpeg
+        run: |
+          bash scripts/ci-apt-get.sh update -qq
+          bash scripts/ci-apt-get.sh install -y -qq --no-install-recommends ffmpeg
+          ffmpeg -version | head -1
+          ffprobe -version | head -1
       - name: go vet + test (mm-switch)
         working-directory: services/mm-switch
         run: |

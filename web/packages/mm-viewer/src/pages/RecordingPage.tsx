@@ -4,6 +4,7 @@ import { useRecording } from '../hooks/useRecording';
 import { RecordingPlayer } from '../components/RecordingPlayer';
 import { PaywallSheet } from '../components/PaywallSheet';
 import { getPaywallToken } from '../api/paywallToken';
+import type { RecordingInfo } from '../types';
 
 function formatDuration(ms: number): string {
   const total = Math.floor(ms / 1000);
@@ -28,15 +29,16 @@ function shortHost(userId: string): string {
   return m?.[1] ?? userId;
 }
 
-function resolveUrl(cdnUrl?: string, mxcUrl?: string): string | null {
-  if (cdnUrl) return cdnUrl;
-  if (mxcUrl) {
-    const m = /^mxc:\/\/([^/]+)\/(.+)$/.exec(mxcUrl);
-    if (m) {
-      return `/_matrix/client/v1/media/download/${m[1]}/${m[2]}`;
-    }
-  }
-  return null;
+/**
+ * The link to play: the MP4 copy when there is one, else `playback_url`.
+ * Links are used exactly as sent, because a signature in the query part covers
+ * them. Only an `mxc://` address, which no browser can open, is rewritten.
+ */
+function playableUrl(recording: RecordingInfo): string | null {
+  const url = recording.mp4_url || recording.playback_url || recording.mxc_url;
+  if (!url) return null;
+  const mxc = /^mxc:\/\/([^/]+)\/(.+)$/.exec(url);
+  return mxc ? `/_matrix/client/v1/media/download/${mxc[1]}/${mxc[2]}` : url;
 }
 
 /**
@@ -51,15 +53,19 @@ export function RecordingPage() {
       ? getPaywallToken('recording', recordingId, grant)
       : null,
   );
-  const { recording, loading, error, notFound } = useRecording(
-    recordingId,
-    grant,
-    paywallToken,
-  );
+  const {
+    recording,
+    loading,
+    error,
+    notFound,
+    subscribersOnly,
+    reload,
+    renewLinks,
+  } = useRecording(recordingId, grant, paywallToken);
   const [copied, setCopied] = useState(false);
 
   const playbackUrl = useMemo(
-    () => (recording ? resolveUrl(recording.cdn_url, recording.mxc_url) : null),
+    () => (recording ? playableUrl(recording) : null),
     [recording],
   );
 
@@ -118,6 +124,16 @@ export function RecordingPage() {
     );
   }
 
+  if (subscribersOnly) {
+    return (
+      <div className="mm-watch">
+        <div className="mm-rec-page__unavailable">
+          <p>This recording is for subscribers.</p>
+        </div>
+      </div>
+    );
+  }
+
   if (error) {
     return (
       <div className="mm-watch">
@@ -132,15 +148,13 @@ export function RecordingPage() {
 
   const isReady = recording.status === 'ready';
   const priceSats = recording.paywall_price_sats ?? null;
-  // Priced + unpaid: the server withheld the playable URLs, so a ready
-  // recording with no playback URL under a grant means "pay first".
-  const needsPaywall =
-    !!grant &&
-    !!recordingId &&
-    isReady &&
-    !playbackUrl &&
-    priceSats !== null &&
-    priceSats > 0;
+  // A priced recording comes without playable links until it is paid. The
+  // access token is the proof of payment and does not run out, so whoever
+  // holds one is never asked again: links missing even so are the server's
+  // problem, not a reason to charge twice.
+  const pricedWithoutLink =
+    !!grant && isReady && !playbackUrl && priceSats !== null && priceSats > 0;
+  const needsPaywall = pricedWithoutLink && !paywallToken;
 
   return (
     <div className="mm-watch">
@@ -152,8 +166,12 @@ export function RecordingPage() {
           <span>Hosted by {shortHost(recording.host_user_id)}</span>
           <span>·</span>
           <span>{formatDate(recording.created_at)}</span>
-          <span>·</span>
-          <span>{formatDuration(recording.duration_ms)}</span>
+          {!!recording.duration_ms && (
+            <>
+              <span>·</span>
+              <span>{formatDuration(recording.duration_ms)}</span>
+            </>
+          )}
         </div>
       </header>
 
@@ -166,7 +184,11 @@ export function RecordingPage() {
           onPaid={setPaywallToken}
         />
       ) : isReady && playbackUrl ? (
-        <RecordingPlayer recording={recording} recordingUrl={playbackUrl} />
+        <RecordingPlayer
+          recording={recording}
+          recordingUrl={playbackUrl}
+          renewLinks={renewLinks}
+        />
       ) : (
         <div className="mm-rec-page__unavailable">
           {recording.status === 'processing' && (
@@ -178,8 +200,28 @@ export function RecordingPage() {
           {recording.status === 'failed' && (
             <p>This recording failed to process.</p>
           )}
-          {isReady && !playbackUrl && (
-            <p>No playback URL is available for this recording.</p>
+          {pricedWithoutLink && (
+            <>
+              <p>
+                You have already paid for this recording, but the server did
+                not send a playable file. If this does not change, contact the
+                host.
+              </p>
+              <button
+                type="button"
+                className="mm-btn mm-btn--secondary"
+                onClick={reload}
+              >
+                Check again
+              </button>
+            </>
+          )}
+          {isReady && !playbackUrl && !pricedWithoutLink && (
+            <p>
+              {recording.min_tier_level
+                ? 'This recording is for subscribers.'
+                : 'No playback URL is available for this recording.'}
+            </p>
           )}
         </div>
       )}

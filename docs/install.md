@@ -232,7 +232,7 @@ The installer adds the `mmctl` command. Run it as root.
 | `mmctl check` | Health report: containers, disk, self-test, and how old your newest backup is. Changes nothing. It reports a failure until you've taken your first backup. |
 | `mmctl logs <service>` | Recent logs, for example `mmctl logs synapse` or `mmctl logs mm-core` |
 | `mmctl backup` | Saves the configuration, secrets and both databases to `/opt/mm/backups/`. `--media` adds uploads and recordings. See [Backups](#backups). |
-| `mmctl upgrade` | Takes a backup, then re-pulls the images of the **installed** release, restarts and self-tests. |
+| `mmctl upgrade` | Takes a backup, then re-pulls the images of the **installed** release, brings its configuration files up to date, restarts and self-tests. `--dry-run` only says which files would change. See [Configuration files you edited](#configuration-files-you-edited). |
 | `mmctl upgrade --to <tag>` | Moves to another release. See [Upgrading to a new release](#upgrading-to-a-new-release). |
 | `mmctl restore [archive]` | Rolls back to a backup (replaces current data; asks first) |
 | `mmctl secrets` | Lists which secrets exist (never prints a value) |
@@ -243,20 +243,12 @@ Don't use `mmctl update`: it pulls and restarts without taking a backup first.
 ### Backups
 
 - **What's in one:** `mmctl backup` saves the configuration, every secret, the server's signing key (its identity to other Matrix servers), and both databases (accounts, rooms, messages, MatrixMedia data).
-- **What's not, unless you ask:** uploaded media files and stream recordings. They can be large, so only `mmctl backup --media` adds them, as `media-<time>.tar`. `mmctl restore` doesn't put them back. To restore one by hand, with the stack stopped (`mmctl stop`):
+- **What's not, unless you ask:** uploaded files, recordings, pictures of support tiers and advertising files. They can be large, so only `mmctl backup --media` adds them, as `media-<time>.tar`. `mmctl restore` doesn't put them back: see [Restore media files](disaster-recovery.md#restore-media-files).
+- **A new installation takes a backup every night** at 03:17. To install without it, set `MM_BACKUP_NIGHTLY=false` in the installer's environment. A server from before this feature gets no job by itself. Look at your free disk space, then switch it on with `mmctl backup --nightly on` (`off` removes it).
+- **Copy backups off the server.** They are on the same disk as the server itself. `MM_BACKUP_COPY_CMD` in `/opt/mm/.env` runs a program of yours after every backup: see [Keep a copy somewhere else](disaster-recovery.md#keep-a-copy-somewhere-else). The files contain every secret, so the second location must be encrypted.
+- **Backups older than 14 days are deleted** each time a backup succeeds. To keep them longer, add `MM_BACKUP_KEEP_DAYS=<days>` to `/opt/mm/.env` (`0` keeps every backup). Of the media archives, the newest two are kept (`MM_BACKUP_KEEP_MEDIA`). A failed backup deletes nothing.
 
-  ```bash
-  docker run --rm -v /opt/mm/backups:/in:ro -v matrixmedia_synapse-data:/backup/synapse-data -v matrixmedia_recordings-data:/backup/recordings-data --entrypoint tar postgres:18-alpine xf /in/media-<time>.tar -C /backup
-  ```
-
-- **Copy backups off the server.** Only root can read them on the server, but treat the copies like passwords, because they contain every secret.
-- **Backups older than 14 days are deleted** each time a backup succeeds. To keep them longer, add `MM_BACKUP_KEEP_DAYS=<days>` to `/opt/mm/.env` (`0` keeps every backup). A failed backup deletes nothing.
-
-A nightly backup:
-
-```bash
-echo '0 3 * * * root /usr/local/bin/mmctl backup' > /etc/cron.d/matrixmedia-backup
-```
+[Disaster recovery](disaster-recovery.md) shows how to restore, also on a new server.
 
 ### Upgrading to a new release
 
@@ -280,10 +272,22 @@ The database only moves forward: a newer version can change it in ways an older 
 
 `mmctl upgrade --to` pulls the release's published images. If you installed with `--build`, re-run the installer with `--build` instead (see [Running the installer again](#running-the-installer-again)).
 
+### Configuration files you edited
+
+`/opt/mm/docker-compose.yml` and the files in `/opt/mm/config/` are made from the release's templates and your `/opt/mm/.env`. Where you can, change `.env` instead of these files: `mmctl upgrade` then carries the change into all of them. Put a value with a space or a special character in quotes, like `NAME='My Server'`.
+
+If you did edit one:
+
+- **`mmctl upgrade` leaves it alone.** When there is a newer version of it, that goes beside it as `<file>.mm-new`, and the last lines of the upgrade name the file. Compare the two (they can contain passwords), copy over what is missing, or take the new one whole with `cp <file>.mm-new <file>`. Then delete the `.mm-new` file and run `mmctl upgrade` again. Until then your server works with an old file.
+- **`mmctl upgrade --to <tag>` and the installer replace it**, because it has to fit the new release. Yours is kept as `<file>.mm-yours-<time>`, and the run names it at its end.
+
+A server installed before mmctl kept a record of its own files can't tell an edited file from an old one. `mmctl upgrade` treats every file there that differs as edited.
+
 ### Running the installer again
 
-Running the installer again (to repair or reconfigure) keeps your secrets and your data, and leaves the owner account and its password alone. Two things to know:
+Running the installer again (to repair or reconfigure) keeps your secrets and your data, and leaves the owner account and its password alone. Three things to know:
 
+- **It replaces configuration files you edited** and keeps yours beside them: see [above](#configuration-files-you-edited).
 - **Without `MM_DEPLOY_REF`, it also moves you to the newest release.** To stay on yours, pin `MM_DEPLOY_REF` to the release you have (`mmctl version` shows it).
 - **If an install already finished here, it takes a backup first** and stops if that fails, before changing anything. The databases have to be running for that: start the stack with `mmctl start` and run it again. `MM_SKIP_BACKUP=1` skips the backup, which leaves you no way back if the release changed.
 

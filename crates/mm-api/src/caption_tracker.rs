@@ -10,14 +10,21 @@
 //! feed announcement read only `ready` rows, so they need no changes as
 //! engines land.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use mm_db::models::CaptionTrack;
 use sqlx::PgPool;
 
+use crate::recording_links::RecordingLinks;
+
 /// Source language transcribed first. Translations (E2) add rows per target
 /// language; serving and the feed prefer this one.
 pub const SOURCE_LANG: &str = "en";
+
+/// SQL: can captions be made of the recording `r`? The worker reads the finished file on this
+/// server's disk, and it cannot read what an encrypted stream recorded.
+const CAPTIONABLE: &str = "(r.status = 'ready' AND r.storage_backend = 'local'
+     AND NOT EXISTS (SELECT 1 FROM mm_streams s WHERE s.id = r.stream_id AND s.e2ee_enabled))";
 
 /// Storage key of the `.vtt` sibling for a recording file + language:
 /// `/data/recordings/{id}.webm` → `/data/recordings/{id}.en.vtt`
@@ -30,20 +37,11 @@ pub fn vtt_storage_key(recording_storage_key: &str, lang: &str) -> String {
     format!("{stem}.{lang}.vtt")
 }
 
-/// Public URL for a caption track's storage key on the existing nginx
-/// `/_mm/recordings/` static route (the file's basename — never the raw
-/// storage path). `None` when the key has no basename, so callers can skip
-/// the track instead of handing out a broken URL.
-pub fn vtt_url(public_url: &str, storage_key: &str) -> Option<String> {
-    let filename = storage_key.rsplit('/').next().filter(|s| !s.is_empty())?;
-    Some(format!("{public_url}/_mm/recordings/{filename}"))
-}
-
-/// Build the `caption_urls` map (language tag → WebVTT URL) for one
+/// Build the `caption_urls` map (language tag → signed WebVTT URL) for one
 /// recording from its ready tracks. Tracks without a storage key are
 /// skipped: the map must never contain a URL that 404s.
 pub fn caption_urls_for(
-    public_url: &str,
+    links: &RecordingLinks,
     recording_id: &str,
     tracks: &[CaptionTrack],
 ) -> BTreeMap<String, String> {
@@ -52,22 +50,22 @@ pub fn caption_urls_for(
         .filter(|t| t.recording_id == recording_id)
         .filter_map(|t| {
             let key = t.storage_key.as_deref()?;
-            Some((t.lang.clone(), vtt_url(public_url, key)?))
+            Some((t.lang.clone(), links.signed(key)?))
         })
         .collect()
 }
 
-/// Enqueue caption jobs for the stream's just-finalised local recordings.
+/// Enqueue caption jobs for the stream's just-finalised local recordings (none for an
+/// encrypted stream, see [`CAPTIONABLE`]).
 ///
 /// Runs in the end path after `mark_recordings_ready`, next to MP4 tracking.
 /// One idempotent `(recording, en, source)` row per recording; re-runs (a
 /// retried end, a restarted server) keep the existing row and only re-drive
 /// it while it is still `pending`.
 pub async fn enqueue_caption_jobs(pool: &PgPool, stream_id: &str) {
-    let rows: Vec<(String, String)> = match sqlx::query_as(
-        "SELECT id, storage_key FROM mm_recordings \
-         WHERE stream_id = $1 AND status = 'ready' AND storage_backend = 'local'",
-    )
+    let rows: Vec<(String, String)> = match sqlx::query_as(&format!(
+        "SELECT r.id, r.storage_key FROM mm_recordings r WHERE r.stream_id = $1 AND {CAPTIONABLE}"
+    ))
     .bind(stream_id)
     .fetch_all(pool)
     .await
@@ -81,33 +79,43 @@ pub async fn enqueue_caption_jobs(pool: &PgPool, stream_id: &str) {
     };
     for (rec_id, storage_key) in rows {
         let key = vtt_storage_key(&storage_key, SOURCE_LANG);
-        let inserted = sqlx::query(
-            "INSERT INTO mm_recording_captions (recording_id, lang, kind, status, storage_key) \
-             VALUES ($1, $2, 'source', 'pending', $3) \
-             ON CONFLICT (recording_id, lang, kind) DO NOTHING",
-        )
-        .bind(&rec_id)
-        .bind(SOURCE_LANG)
-        .bind(&key)
-        .execute(pool)
-        .await;
-        match inserted {
-            Ok(r) => {
-                // Fresh row, or a re-run over an existing one. The row is
-                // the whole handoff: mm-caption-worker polls `pending` rows
-                // and resolves them (ready + sidecar, or failed + error).
-                // Nothing is spawned here — the worker owns the lifecycle,
-                // so a duplicate resolve can never race it.
-                if r.rows_affected() > 0 {
-                    tracing::info!(recording_id = %rec_id, "caption job enqueued");
-                }
-            }
+        match queue_source(pool, &rec_id, &key, "DO NOTHING").await {
+            // The row is the whole handoff: mm-caption-worker polls `pending` rows
+            // and resolves them (ready + sidecar, or failed + error).
+            // Nothing is spawned here — the worker owns the lifecycle,
+            // so a duplicate resolve can never race it.
+            Ok(true) => tracing::info!(recording_id = %rec_id, "caption job enqueued"),
+            // A re-run over an existing row, or the recording was deleted meanwhile.
+            Ok(false) => {}
             Err(e) => {
                 tracing::warn!(recording_id = %rec_id, error = %e,
                     "end: failed to enqueue caption job");
             }
         }
     }
+}
+
+/// Write the pending source row of a recording that captions can be made of; `on_conflict` is
+/// for one that has a row. False when nothing was written. The recording is locked meanwhile: a
+/// deletion comes before this, and then there is no job, or after it, and then it ends the job.
+async fn queue_source(
+    pool: &PgPool,
+    recording_id: &str,
+    vtt_key: &str,
+    on_conflict: &str,
+) -> sqlx::Result<bool> {
+    sqlx::query(&format!(
+        "INSERT INTO mm_recording_captions (recording_id, lang, kind, status, storage_key) \
+         SELECT r.id, $2, 'source', 'pending', $3 FROM mm_recordings r \
+          WHERE r.id = $1 AND {CAPTIONABLE} FOR SHARE OF r \
+         ON CONFLICT (recording_id, lang, kind) {on_conflict}"
+    ))
+    .bind(recording_id)
+    .bind(SOURCE_LANG)
+    .bind(vtt_key)
+    .execute(pool)
+    .await
+    .map(|done| done.rows_affected() > 0)
 }
 
 /// Mark a live-captions VTT ready without worker STT (P2).
@@ -141,11 +149,40 @@ pub async fn mark_live_vtt_ready(pool: &PgPool, recording_id: &str, storage_key:
 /// recovery is inherent — a dead worker leaves rows `pending` for the next
 /// poll — so there is no in-process resolver and no boot sweep here.
 
+/// How the caption job of a recording is doing.
+#[derive(Debug, Clone)]
+pub struct SourceJob {
+    /// `pending`, `ready` or `failed`.
+    pub status: String,
+    pub error: Option<String>,
+}
+
+/// The source language's caption jobs of these recordings, by recording id. One without a job
+/// is left out.
+pub async fn source_jobs(
+    pool: &PgPool,
+    recording_ids: &[String],
+) -> Result<HashMap<String, SourceJob>, sqlx::Error> {
+    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT recording_id, status, error FROM mm_recording_captions \
+         WHERE recording_id = ANY($1) AND lang = $2 AND kind = 'source'",
+    )
+    .bind(recording_ids)
+    .bind(SOURCE_LANG)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|(id, status, error)| (id, SourceJob { status, error })).collect())
+}
+
 /// Outcome of [`rerun_source_captions`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RerunOutcome {
-    /// No `mm_recordings` row with that id — the caller answers 404.
+    /// No recording with that id, or a deleted one — the caller answers 404.
     NoRecording,
+    /// It is still being made.
+    NotFinished,
+    /// Captions cannot be made of it; the text says why.
+    NotPossible(&'static str),
     /// The `(recording, en, source)` row is `pending` again (or was just
     /// inserted that way): mm-caption-worker picks it up on its next poll.
     ResetToPending,
@@ -157,31 +194,45 @@ pub enum RerunOutcome {
 /// so mm-caption-worker transcribes it again; a recording that never got a
 /// row (it ended while captions were off) gets a fresh pending row with the
 /// same precomputed storage key [`enqueue_caption_jobs`] would have written.
+/// Only of a recording the worker can transcribe; every other one is left as it is.
 /// English source only — translations and summaries are a later engine step.
 pub async fn rerun_source_captions(
     pool: &PgPool,
     recording_id: &str,
 ) -> Result<RerunOutcome, sqlx::Error> {
-    let storage_key: Option<String> =
-        sqlx::query_scalar("SELECT storage_key FROM mm_recordings WHERE id = $1")
-            .bind(recording_id)
-            .fetch_optional(pool)
-            .await?;
-    let Some(storage_key) = storage_key else {
-        return Ok(RerunOutcome::NoRecording);
-    };
-    let key = vtt_storage_key(&storage_key, SOURCE_LANG);
-    sqlx::query(
-        "INSERT INTO mm_recording_captions (recording_id, lang, kind, status, storage_key, error) \
-         VALUES ($1, $2, 'source', 'pending', $3, NULL) \
-         ON CONFLICT (recording_id, lang, kind) DO UPDATE \
-            SET status = 'pending', error = NULL, updated_at = now()",
+    let row: Option<(String, String, String, bool)> = sqlx::query_as(
+        "SELECT r.storage_key, r.status, r.storage_backend,
+                EXISTS (SELECT 1 FROM mm_streams s WHERE s.id = r.stream_id AND s.e2ee_enabled)
+           FROM mm_recordings r WHERE r.id = $1 AND r.status <> 'deleted'",
     )
     .bind(recording_id)
-    .bind(SOURCE_LANG)
-    .bind(&key)
-    .execute(pool)
+    .fetch_optional(pool)
     .await?;
+    let Some((storage_key, status, storage_backend, encrypted)) = row else {
+        return Ok(RerunOutcome::NoRecording);
+    };
+    match status.as_str() {
+        "ready" => {}
+        "failed" => {
+            return Ok(RerunOutcome::NotPossible("This recording failed, so no captions can be made of it."));
+        }
+        _ => return Ok(RerunOutcome::NotFinished),
+    }
+    if storage_backend != "local" {
+        return Ok(RerunOutcome::NotPossible(
+            "Captions can only be made of recordings that are stored on this server.",
+        ));
+    }
+    if encrypted {
+        return Ok(RerunOutcome::NotPossible(
+            "This recording is of an end-to-end encrypted stream, so no captions can be made of it.",
+        ));
+    }
+    let key = vtt_storage_key(&storage_key, SOURCE_LANG);
+    let again = "DO UPDATE SET status = 'pending', error = NULL, updated_at = now()";
+    if !queue_source(pool, recording_id, &key, again).await? {
+        return Ok(RerunOutcome::NoRecording);
+    }
     Ok(RerunOutcome::ResetToPending)
 }
 
@@ -217,22 +268,15 @@ mod tests {
         assert_eq!(vtt_storage_key("abc", "en"), "abc.en.vtt");
     }
 
-    #[test]
-    fn vtt_url_uses_basename_on_static_route() {
-        assert_eq!(
-            vtt_url("https://m.example.org", "/data/recordings/abc.en.vtt"),
-            Some("https://m.example.org/_mm/recordings/abc.en.vtt".to_string())
-        );
-        assert_eq!(
-            vtt_url("", "/data/recordings/abc.en.vtt"),
-            Some("/_mm/recordings/abc.en.vtt".to_string())
-        );
+    fn links() -> RecordingLinks {
+        let mut config = mm_core::config::Config::default();
+        config.jwt_signing_key = "k".repeat(32);
+        RecordingLinks::from_config(&config)
     }
 
-    #[test]
-    fn vtt_url_rejects_empty_basename() {
-        assert_eq!(vtt_url("https://m.example.org", ""), None);
-        assert_eq!(vtt_url("https://m.example.org", "/data/recordings/"), None);
+    /// The link without its query part.
+    fn path(link: &str) -> &str {
+        link.split_once("?exp=").expect("a signed link").0
     }
 
     #[test]
@@ -242,16 +286,16 @@ mod tests {
             track("rec_a", "de", Some("/data/recordings/rec_a.de.vtt")),
             track("rec_b", "en", Some("/data/recordings/rec_b.en.vtt")),
         ];
-        let urls = caption_urls_for("", "rec_a", &tracks);
+        let urls = caption_urls_for(&links(), "rec_a", &tracks);
         assert_eq!(urls.len(), 2);
-        assert_eq!(urls["en"], "/_mm/recordings/rec_a.en.vtt");
-        assert_eq!(urls["de"], "/_mm/recordings/rec_a.de.vtt");
-        assert!(caption_urls_for("", "rec_missing", &tracks).is_empty());
+        assert_eq!(path(&urls["en"]), "/_mm/recordings/rec_a.en.vtt");
+        assert_eq!(path(&urls["de"]), "/_mm/recordings/rec_a.de.vtt");
+        assert!(caption_urls_for(&links(), "rec_missing", &tracks).is_empty());
     }
 
     #[test]
     fn caption_map_skips_tracks_without_a_key() {
         let tracks = vec![track("rec_a", "en", None)];
-        assert!(caption_urls_for("", "rec_a", &tracks).is_empty());
+        assert!(caption_urls_for(&links(), "rec_a", &tracks).is_empty());
     }
 }

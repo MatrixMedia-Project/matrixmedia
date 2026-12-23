@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
-import 'package:http/http.dart' as http;
 import 'package:livekit_client/livekit_client.dart';
 import 'mm_types.dart';
 import 'live_captions.dart';
@@ -22,14 +21,14 @@ class MMStream extends ChangeNotifier {
   final bool isHost;
 
   Room? _room;
-  final PlatformWebRTC _webrtc = PlatformWebRTC();
+  final PlatformWebRTC _webrtc;
   // mm-switch viewer-count polling (when using direct publish, LK room is
   // empty so the LK-based count is wrong; poll mm-switch instead).
-  String? _switchBaseUrl;
-  String? _switchSourceId;
   Timer? _viewerCountTimer;
   bool _connected = false;
-  bool _connecting = false;
+
+  /// The attempt to connect that is under way, if any. Leaving ends it.
+  Object? _connecting;
   bool _disposed = false;
   bool preRollAdRequested = false;
   int _viewerCount = 0;
@@ -45,8 +44,10 @@ class MMStream extends ChangeNotifier {
     required MMApiClient api,
     required MMStreamInfo info,
     required this.isHost,
+    @visibleForTesting PlatformWebRTC? webrtc,
   }) : _api = api,
-       _info = info {
+       _info = info,
+       _webrtc = webrtc ?? PlatformWebRTC() {
     _webrtc.onStateChanged = _onWebrtcStateChanged;
     _webrtc.iceServers = _resolveIceServers;
   }
@@ -134,8 +135,8 @@ class MMStream extends ChangeNotifier {
 
   /// Connect to the LiveKit SFU.
   Future<void> connect(String sfuUrl, String sfuToken) async {
-    if (_connected || _connecting) return;
-    _connecting = true;
+    if (_connected || _connecting != null) return;
+    final attempt = _connecting = Object();
     try {
       final wsUrl = sfuUrl
           .replaceFirst('http:', 'ws:')
@@ -146,7 +147,7 @@ class MMStream extends ChangeNotifier {
       _connected = true;
       _notify();
     } finally {
-      _connecting = false;
+      if (identical(_connecting, attempt)) _connecting = null;
     }
   }
 
@@ -160,8 +161,8 @@ class MMStream extends ChangeNotifier {
     String? viewerId,
     String? authToken,
   }) async {
-    if (_connected || _connecting) return;
-    _connecting = true;
+    if (_connected || _connecting != null) return;
+    final attempt = _connecting = Object();
     try {
       await _webrtc.connectViaSwitch(
         switchUrl,
@@ -170,12 +171,10 @@ class MMStream extends ChangeNotifier {
         authToken: authToken,
       );
       _connected = _webrtc.connected;
-      _switchBaseUrl = switchUrl;
-      _switchSourceId = sourceId;
       _startViewerCountPolling();
       _notify();
     } finally {
-      _connecting = false;
+      if (identical(_connecting, attempt)) _connecting = null;
     }
   }
 
@@ -185,8 +184,10 @@ class MMStream extends ChangeNotifier {
   /// which requires the switch server role and would otherwise return 401.
   void _startViewerCountPolling() {
     _viewerCountTimer?.cancel();
+    var asking = false;
     Future<void> tick() async {
-      if (_disposed) return;
+      if (_disposed || asking) return;
+      asking = true;
       try {
         final count = await _api.getStreamViewerCount(streamId);
         if (count != _viewerCount) {
@@ -195,12 +196,14 @@ class MMStream extends ChangeNotifier {
         }
       } catch (_) {
         /* ignore transient errors */
+      } finally {
+        asking = false;
       }
     }
 
     tick();
     _viewerCountTimer = Timer.periodic(
-      const Duration(seconds: 3),
+      const Duration(seconds: 15),
       (_) => tick(),
     );
   }
@@ -220,12 +223,25 @@ class MMStream extends ChangeNotifier {
     String sourceId, {
     String? authToken,
   }) async {
-    await _webrtc.publishToSwitch(switchUrl, sourceId, authToken: authToken);
+    final wasPublishing = _webrtc.publisherStream != null;
+    try {
+      await _webrtc.publishToSwitch(switchUrl, sourceId, authToken: authToken);
+    } catch (_) {
+      // An earlier publisher makes room for this one, so nothing goes out any
+      // more. It runs on only when the camera was refused.
+      if (wasPublishing && _webrtc.publisherStream == null) {
+        _connected = false;
+        _cameraEnabled = false;
+        _micEnabled = false;
+        _cancelViewerCountPolling();
+      }
+      // Camera and microphone are off again: the preview has to go.
+      _notify();
+      rethrow;
+    }
     _cameraEnabled = _webrtc.cameraEnabled;
     _micEnabled = _webrtc.micEnabled;
     _connected = _webrtc.connected;
-    _switchBaseUrl = switchUrl;
-    _switchSourceId = sourceId;
     _startViewerCountPolling();
     _notify();
   }
@@ -242,27 +258,36 @@ class MMStream extends ChangeNotifier {
     final room = _room;
     if (room == null) return;
 
-    room.addListener(_onRoomEvent);
+    // A room that was left still closes, and says so. By then the stream may
+    // have been joined again.
+    room.addListener(() {
+      if (identical(room, _room)) _onRoomEvent();
+    });
 
     // Listen for track events
     room.createListener()
       ..on<TrackSubscribedEvent>((event) {
+        if (!identical(room, _room)) return;
         _remoteTracks.add(event.publication);
         _notify();
       })
       ..on<TrackUnsubscribedEvent>((event) {
+        if (!identical(room, _room)) return;
         _remoteTracks.remove(event.publication);
         _notify();
       })
       ..on<ParticipantConnectedEvent>((event) {
+        if (!identical(room, _room)) return;
         _viewerCount = room.remoteParticipants.length + 1;
         _notify();
       })
       ..on<ParticipantDisconnectedEvent>((event) {
+        if (!identical(room, _room)) return;
         _viewerCount = room.remoteParticipants.length + 1;
         _notify();
       })
       ..on<RoomDisconnectedEvent>((event) {
+        if (!identical(room, _room)) return;
         _connected = false;
         _notify();
       });
@@ -327,46 +352,71 @@ class MMStream extends ChangeNotifier {
   // Stream lifecycle
   // -----------------------------------------------------------------------
 
+  /// How long [leave] and [end] wait for the server, and for each step of
+  /// closing a connection.
+  static const _timeLimit = Duration(seconds: 5);
+
   /// Leave the stream (viewer).
+  ///
+  /// The connection is closed first, then the server is told. An error of the
+  /// server, or a [TimeoutException], is passed on; the stream is left here
+  /// all the same.
   Future<void> leave() async {
-    await _api.leaveStream(streamId);
     await _disconnect();
+    await _api.leaveStream(streamId).timeout(_timeLimit);
   }
 
   /// End the stream (host only).
+  ///
+  /// Camera and microphone are switched off first, whatever the server does
+  /// after that. An error of the server, or a [TimeoutException], is passed
+  /// on: nothing is sent any more, but the server did not confirm the end.
+  /// It then ends the stream by itself, because the host is gone.
   Future<void> end() async {
-    await _api.endStream(streamId);
     await _disconnect();
+    await _api.endStream(streamId).timeout(_timeLimit);
   }
 
   Future<void> _disconnect() async {
     _cancelViewerCountPolling();
-    // LiveKit
-    await _room?.disconnect();
-    _room?.dispose();
+    final room = _room;
     _room = null;
-    // mm-switch (platform-specific WebRTC)
-    await _webrtc.disconnect(isHost: isHost);
-    // Also remove the source from mm-switch so it doesn't linger
-    if (_switchBaseUrl != null && _switchSourceId != null && isHost) {
-      try {
-        await http.delete(
-          Uri.parse('$_switchBaseUrl/api/sources/$_switchSourceId'),
-          headers: {'Content-Type': 'application/json'},
-        );
-      } catch (_) {}
-    }
-    _switchBaseUrl = null;
-    _switchSourceId = null;
-    // State
+    // Left from here on: the stream can be joined again while the old
+    // connection still closes.
     _connected = false;
-    _connecting = false;
+    _connecting = null;
     preRollAdRequested = false;
     _cameraEnabled = false;
     _micEnabled = false;
+    _screenShareEnabled = false;
     _remoteTracks.clear();
     _localTracks.clear();
+    // Camera and microphone first, on both transports.
+    await _attempt(() => _webrtc.disconnect(isHost: isHost));
+    if (room != null) {
+      await _attempt(() async {
+        for (final publication
+            in room.localParticipant?.trackPublications.values.toList() ??
+                const <LocalTrackPublication>[]) {
+          await publication.track?.stop();
+        }
+      });
+    }
     _notify();
+    if (room != null) {
+      await _attempt(room.disconnect);
+      await _attempt(room.dispose);
+    }
+  }
+
+  /// Run one step of closing down. A step that fails or hangs must not keep
+  /// the next ones from running.
+  Future<void> _attempt(Future<void> Function() step) async {
+    try {
+      await step().timeout(_timeLimit);
+    } catch (e) {
+      debugPrint('[MMStream] closing down: $e');
+    }
   }
 
   void _notify() {

@@ -56,6 +56,10 @@ const CASCADE_TOKEN_TTL: StdDuration = StdDuration::from_secs(120);
 /// retried next tick — seeding is idempotent (409 = already there).
 const SEED_BUDGET_PER_RELAY: StdDuration = StdDuration::from_secs(8);
 
+/// How long one tick waits for the nodes it takes out of the pool to tell their viewers to
+/// move. Under the 10 s tick, and far more than a switch needs that tells them all at once.
+const MOVE_BUDGET: StdDuration = StdDuration::from_secs(5);
+
 /// M2: how long a cascade source may sit registered-but-inactive (no track has arrived,
 /// or arrived once and the origin connection then died — `source_cascade.go`'s "exhausted
 /// retries are intentionally terminal") before this loop deletes it and re-seeds from
@@ -1040,6 +1044,51 @@ impl PoolSyncContext {
     }
 }
 
+/// Takes `leaving` out of the pool and tells every viewer they carry to move (TWITCH-68):
+/// clients that understand the mm-control "move" rejoin at once on a healthy node, the rest
+/// rejoin through their poll when the node goes away.
+///
+/// The nodes leave the pool first: a viewer that rejoins the moment it is told must not be sent
+/// back to the node it is leaving. The calls run at the same time, one per stream and node, and
+/// no longer than [`MOVE_BUDGET`] in all, so neither a long list nor a node that hangs holds up
+/// the tick. Best effort: an unreachable node (the usual reason to leave) fails its calls, a
+/// relay on an older image refuses them, and a call cut short may still have moved its viewers;
+/// whoever was not told falls back to the hangup when the node dies.
+async fn move_viewers_off(pool: &SwitchPool, leaving: &[NodeId]) {
+    let mut moves = tokio::task::JoinSet::new();
+    for id in leaving {
+        let client = pool.client_for_node(Some(id)).await;
+        let streams = pool.carried_by(id).await;
+        pool.evict(id).await;
+        tracing::info!(node = %id, "pool sync: evicted");
+        let Some(client) = client else { continue };
+        for stream in streams {
+            let (client, id) = (client.clone(), id.clone());
+            moves.spawn(async move {
+                let source = switch_source_id(&stream);
+                match client.move_source(&source, "drain").await {
+                    Ok(0) => {}
+                    Ok(n) => {
+                        tracing::info!(node = %id, source = %source, moved = n, "pool sync: viewers moved off evicted node")
+                    }
+                    Err(e) => {
+                        tracing::warn!(node = %id, source = %source, error = %e, "pool sync: viewer move failed (node likely unreachable)")
+                    }
+                }
+            });
+        }
+    }
+    let all = async { while moves.join_next().await.is_some() {} };
+    if tokio::time::timeout(MOVE_BUDGET, all).await.is_err() {
+        // Dropping the set ends the calls that are left.
+        tracing::warn!(
+            unanswered = moves.len(),
+            budget_secs = MOVE_BUDGET.as_secs(),
+            "pool sync: not every evicted node confirmed that its viewers were told to move"
+        );
+    }
+}
+
 /// One pass: diff and apply to the pool, take the census, then bring the relay tree
 /// in line with it.
 pub async fn sync_once(pool: &Arc<SwitchPool>, db: &PgPool, ctx: &PoolSyncContext) {
@@ -1055,30 +1104,7 @@ pub async fn sync_once(pool: &Arc<SwitchPool>, db: &PgPool, ctx: &PoolSyncContex
 
     let actions = sync_actions(&db_nodes, &pool_node_ids);
 
-    for id in &actions.evictions {
-        // TWITCH-68: before the node leaves the pool, tell every viewer it
-        // carries to move — clients that understand the mm-control "move"
-        // rejoin at once on a healthy node; the rest rejoin via their poll
-        // when the node goes away. Best-effort: an unreachable node (the
-        // usual eviction reason) simply fails the call, and its viewers
-        // fall back to the hangup path when it dies.
-        if let Some(client) = pool.client_for_node(Some(id)).await {
-            for stream in pool.carried_by(id).await {
-                let source = switch_source_id(&stream);
-                match client.move_source(&source, "drain").await {
-                    Ok(0) => {}
-                    Ok(n) => {
-                        tracing::info!(node = %id, source = %source, moved = n, "pool sync: viewers moved off evicting node")
-                    }
-                    Err(e) => {
-                        tracing::warn!(node = %id, source = %source, error = %e, "pool sync: viewer move failed (node likely unreachable)")
-                    }
-                }
-            }
-        }
-        pool.evict(id).await;
-        tracing::info!(node = %id, "pool sync: evicted");
-    }
+    move_viewers_off(pool, &actions.evictions).await;
 
     // The relays upserted this tick, with their switch URL and place.
     let mut upserted: Vec<(&FanoutRow, String)> = Vec::new();
@@ -1623,17 +1649,34 @@ pub async fn run_pool_sync(
 ) {
     // The turn counts ticks of THIS interval.
     let ctx = PoolSyncContext { tick: interval, ..ctx };
+    let mut warned = false;
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
             _ = ticker.tick() => {
+                // Once, at the start or when the settings come to say it, not on every tick.
+                let missing = relays_have_no_maker(&ctx.live.load().fleet);
+                if missing && !warned {
+                    tracing::warn!(
+                        "fleet.media_path asks for relays, but fleet.create_backend_fanout is not api: \
+                         no relay will ever be made, and every viewer stays on this server"
+                    );
+                }
+                warned = missing;
                 sync_once(&pool, &db, &ctx).await;
                 mm_core::metrics_global::heartbeat("pool_sync");
             }
         }
     }
+}
+
+/// Do the running settings ask for relays while nothing makes one? The dashboard refuses the
+/// pair, but both values can also come from the environment, or have been saved before it did.
+/// Saved values are never changed for the operator: renting costs money.
+fn relays_have_no_maker(fleet: &mm_core::config::FleetConfig) -> bool {
+    fleet.media_path == MediaPath::RelayAfterThreshold && fleet.create_backend_fanout != "api"
 }
 
 /// The origin URL a fan-out relay dials for cascade subscription: the public
@@ -1675,6 +1718,16 @@ mod tests {
     /// broadcast field. Minting for the raw id (the bug this review found) makes that
     /// compare fail on every production-shaped id — this test fails the moment that
     /// regresses, without needing a live HTTP round trip.
+    #[test]
+    fn relays_without_a_maker_are_noticed() {
+        let mut fleet = mm_core::config::FleetConfig::default();
+        assert!(!relays_have_no_maker(&fleet), "no relays asked for");
+        fleet.media_path = MediaPath::RelayAfterThreshold;
+        assert!(relays_have_no_maker(&fleet), "the default backend makes none");
+        fleet.create_backend_fanout = "api".into();
+        assert!(!relays_have_no_maker(&fleet));
+    }
+
     #[test]
     fn seed_mints_the_token_for_switch_source_id_not_the_raw_broadcast_id() {
         let broadcast_id = "3f2a1c9e-0000-4000-8000-00000000000a";

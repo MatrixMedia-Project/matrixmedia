@@ -157,14 +157,27 @@ var tellHoldLookedUp func()
 // recorder to move, so this moves it to the source now under id. Under replaceMu, so a
 // replace either finished before (and the move happens here) or starts after (and moves
 // the registered recorder itself), never both.
-func (ms *MediaSwitch) registerRecorderOn(id string, rec *WebMRecorder, wsrc *WebRTCSource) {
+//
+// It returns false, and registers nothing, when wsrc was removed meanwhile. Look-up and
+// registration are one step under ms.mu, as in removeSource, which closes the recorder it
+// finds: a recorder is never left behind without a source.
+func (ms *MediaSwitch) registerRecorderOn(id string, rec *WebMRecorder, wsrc *WebRTCSource) bool {
 	ms.replaceMu.Lock()
 	defer ms.replaceMu.Unlock()
-	ms.RegisterRecorder(id, rec)
+	ms.mu.Lock()
+	cur, ok := ms.sources[id].(*WebRTCSource)
+	if ok {
+		ms.recorders[id] = rec
+	}
+	ms.mu.Unlock()
+	if !ok {
+		return false
+	}
 	// Outside ms.mu: moveTo takes the recorder and source locks.
-	if cur, ok := ms.GetSource(id).(*WebRTCSource); ok && cur != wsrc {
+	if cur != wsrc {
 		rec.moveTo(cur)
 	}
+	return true
 }
 
 // ReplaceProgramme registers src as the programme under id, replacing whatever source
@@ -209,6 +222,7 @@ func (ms *MediaSwitch) ReplaceProgramme(id string, src *WebRTCSource) (old Sourc
 		// The ad-return path: the subscription's keyframe burst starts the picture.
 		v.switchToIfOn(id, src)
 	}
+	ms.attachWaitingViewers(id)
 	if rec != nil {
 		rec.moveTo(src)
 		rec.resumeAfterHold()

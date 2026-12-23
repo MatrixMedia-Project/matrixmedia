@@ -248,13 +248,48 @@ async fn patch_settings(
         let relay_capable = mm_fleet::placement_db::relay_capable(svc.pool())
             .await
             .map_err(internal)?;
-        let blockers = media_path_blockers(path, mode, has_secret, max_relay_nodes, relay_capable);
+        let backend = body
+            .changes
+            .get("fleet.create_backend_fanout")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&cfg.fleet.create_backend_fanout);
+        let blockers = media_path_blockers(
+            path,
+            mode,
+            has_secret,
+            max_relay_nodes,
+            relay_capable,
+            backend == "api",
+        );
         if !blockers.is_empty() {
             return Err(SettingsApiError::BadRequest(format!(
                 "fleet.media_path = {} needs: {}",
                 path.as_str(),
                 blockers.join("; ")
             )));
+        }
+    }
+
+    // The other way round: nothing but the runner's provider API makes a relay that works, so
+    // the backend stays `api` while the path the request leaves behind counts on relays. Only a
+    // request that sets the backend is refused. A pair saved before this check existed blocks no
+    // other change, and either half of it can be corrected alone.
+    if body
+        .changes
+        .get("fleet.create_backend_fanout")
+        .and_then(|v| v.as_str())
+        == Some("terraform")
+    {
+        let path = match body.changes.get("fleet.media_path") {
+            Some(new) => new.as_str().and_then(MediaPath::parse),
+            None => Some(svc.handle().load().fleet.media_path),
+        };
+        if path.is_some_and(|p| p != MediaPath::Core) {
+            return Err(SettingsApiError::BadRequest(
+                "fleet.create_backend_fanout = terraform makes no relays, and fleet.media_path \
+                 counts on them; set fleet.media_path to core first, or in the same change"
+                    .into(),
+            ));
         }
     }
 
@@ -288,6 +323,7 @@ fn media_path_blockers(
     has_secret: bool,
     max_relay_nodes: u32,
     relay_capable: bool,
+    api_makes_relays: bool,
 ) -> Vec<&'static str> {
     match value {
         MediaPath::Core => Vec::new(),
@@ -305,6 +341,10 @@ fn media_path_blockers(
             (
                 !relay_capable,
                 "an enabled VPS provider whose relays can serve viewers is required (Hetzner today)",
+            ),
+            (
+                !api_makes_relays,
+                "fleet.create_backend_fanout must be api",
             ),
         ]
         .into_iter()
@@ -408,7 +448,9 @@ mod tests {
 
     #[test]
     fn core_is_never_blocked() {
-        assert!(media_path_blockers(MediaPath::Core, FleetMode::Off, false, 0, false).is_empty());
+        assert!(
+            media_path_blockers(MediaPath::Core, FleetMode::Off, false, 0, false, false).is_empty()
+        );
     }
 
     #[test]
@@ -419,13 +461,15 @@ mod tests {
                 FleetMode::Frozen,
                 false,
                 0,
+                false,
                 false
             ),
             vec![
                 "fleet.mode must be on",
                 "a switch auth secret must be set (MM_SWITCH_AUTH_SECRET)",
                 "fleet.max_relay_nodes must be at least 1",
-                "an enabled VPS provider whose relays can serve viewers is required (Hetzner today)"
+                "an enabled VPS provider whose relays can serve viewers is required (Hetzner today)",
+                "fleet.create_backend_fanout must be api"
             ]
         );
     }
@@ -433,7 +477,7 @@ mod tests {
     #[test]
     fn relay_entry_is_refused_in_this_version() {
         assert_eq!(
-            media_path_blockers(MediaPath::RelayEntry, FleetMode::On, true, 2, true),
+            media_path_blockers(MediaPath::RelayEntry, FleetMode::On, true, 2, true, true),
             vec!["relay_entry is not available in this version"]
         );
     }

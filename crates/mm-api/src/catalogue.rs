@@ -22,7 +22,7 @@ pub async fn category_slug(state: &SharedState, category_id: uuid::Uuid) -> Opti
 }
 
 /// The MXID localpart (`@ana:x` -> `ana`).
-fn localpart(user_id: &str) -> &str {
+pub(crate) fn localpart(user_id: &str) -> &str {
     let rest = user_id.strip_prefix('@').unwrap_or(user_id);
     rest.split(':').next().unwrap_or(rest)
 }
@@ -149,12 +149,21 @@ pub async fn on_stream_started(
         Some(cid) => category_slug(state, cid).await,
         None => None,
     };
-    if let Some(entry) =
+    if let Some(mut entry) =
         mm_db::catalog_db::live_entry_for_stream(&origin, stream, matrix_room_id, category_slug)
     {
+        entry.min_tier_level = match crate::client::tier_to_watch(state, &stream.id).await {
+            Ok(tier) => tier,
+            Err(e) => {
+                tracing::warn!(stream_id = %stream.id, error = %e, "catalogue: tier lookup failed, no live row");
+                return;
+            }
+        };
         if let Err(e) = mm_db::catalog_db::upsert_entry(pool, &entry).await {
             tracing::warn!(stream_id = %stream.id, error = %e, "catalogue live upsert failed");
         }
+        // A gate saved after the tier was read found no row to change.
+        on_gate_changed(state, &stream.id).await;
         // Same condition as the live row: unlisted and E2EE streams
         // never create a creator row. The room and host gates ran above.
         upsert_creator(state, &stream.host_user_id).await;
@@ -164,7 +173,7 @@ pub async fn on_stream_started(
 /// The live row `stream_id` should have now, read from the stream as stored (not a
 /// caller's copy, which an edit or end that landed since may have outdated): `None`
 /// when the stream is gone, ended, unlisted, E2EE, outside a listed channel, or its
-/// host is suspended. A failed stream lookup counts as `None` (fail closed).
+/// host is suspended. A failed stream or tier lookup counts as `None` (fail closed).
 async fn current_live_entry(
     state: &SharedState,
     pool: &sqlx::PgPool,
@@ -193,7 +202,16 @@ async fn current_live_entry(
         Some(cid) => category_slug(state, cid).await,
         None => None,
     };
-    mm_db::catalog_db::live_entry_for_stream(origin, &stream, matrix_room_id, category_slug)
+    let mut entry =
+        mm_db::catalog_db::live_entry_for_stream(origin, &stream, matrix_room_id, category_slug)?;
+    entry.min_tier_level = match crate::client::tier_to_watch(state, stream_id).await {
+        Ok(tier) => tier,
+        Err(e) => {
+            tracing::warn!(stream_id, error = %e, "catalogue: tier lookup failed, live row removed");
+            return None;
+        }
+    };
+    Some(entry)
 }
 
 /// Drop trending's cached list (5 minutes), so its next read sees the catalogue as
@@ -245,6 +263,8 @@ pub async fn on_stream_changed(
             if let Err(e) = mm_db::catalog_db::upsert_entry_if_changed(pool, &entry).await {
                 tracing::warn!(stream_id = %stream.id, error = %e, "catalogue: live row update failed");
             }
+            // A gate may have been saved after the tier was read.
+            on_gate_changed(state, &stream.id).await;
             let still_listed = match state
                 .db
                 .get_stream(&mm_core::types::StreamId(stream.id.clone()))
@@ -745,7 +765,7 @@ async fn deactivation_candidates(
     let mut users = std::collections::BTreeSet::new();
     match scope {
         ReconcileScope::User(u) => {
-            let suspended = mm_db::moderation_db::is_user_suspended(&state.signup_pool, u)
+            let suspended = mm_db::moderation_db::is_user_suspended(&state.db_pool, u)
                 .await
                 .map_err(|e| {
                     mm_core::error::MMError::Internal(format!("suspension lookup: {e}"))
@@ -880,7 +900,7 @@ async fn suspend_deactivated(
             continue;
         }
         if let Err(e) = mm_db::moderation_db::set_user_suspended(
-            &state.signup_pool,
+            &state.db_pool,
             &user_id,
             true,
             "system",
@@ -945,6 +965,7 @@ async fn reconcile_recordings(
             &rec.stream,
             &rec.recording_id,
             rec.recording_title.as_deref(),
+            rec.recording_min_tier_level,
             &rec.matrix_room_id,
             slug,
             None,
@@ -955,6 +976,14 @@ async fn reconcile_recordings(
         counts.eligible += 1;
         if !dry_run {
             let res = catalog_db::upsert_entry_if_changed(pool, &entry).await;
+            // Its tier was read before the first of these writes: a gate may have been saved since.
+            // (`false`: the gate of a recording is in its row.)
+            if let Ok(true) = res
+                && let Err(e) =
+                    catalog_db::sync_tiers(pool, origin, &rec.recording_id, false).await
+            {
+                tracing::warn!(id = %rec.recording_id, error = %e, "catalogue: vod tier update failed");
+            }
             count_upsert(&mut counts, res, "vod", &rec.recording_id);
         }
     }
@@ -1115,14 +1144,27 @@ fn yes() -> bool {
     true
 }
 
-/// A recording was deleted (the host's own delete, an admin delete, retention
-/// cleanup): its `vod` row leaves search. Best-effort: a failure is logged and
-/// swallowed, so the delete never fails because of search.
-pub async fn on_recording_deleted(state: &SharedState, recording_id: &str) {
+/// The gate on the stream or recording `content_id` was saved or removed: search shows the tier
+/// it needs now. Best-effort: a failure is logged and swallowed.
+pub async fn on_gate_changed(state: &SharedState, content_id: &str) {
     let pool = crate::guards::catalogue_pool(state);
     let origin = state.config().matrix.server_name.clone();
-    if let Err(e) = mm_db::catalog_db::tombstone(pool, &origin, "vod", recording_id).await {
-        tracing::warn!(recording_id, error = %e, "catalogue: deleted recording tombstone failed");
+    let gates_count = crate::client::gates_count(state);
+    if let Err(e) =
+        mm_db::catalog_db::sync_tiers(pool, &origin, content_id, gates_count).await
+    {
+        tracing::warn!(content_id, error = %e, "catalogue: tier update after a gate change failed");
+    }
+}
+
+/// Recordings were deleted (the host's own delete, an admin delete, retention
+/// cleanup): their `vod` rows leave search. Best-effort: a failure is logged and
+/// swallowed, so the delete never fails because of search.
+pub async fn on_recordings_deleted(state: &SharedState, recording_ids: &[String]) {
+    let pool = crate::guards::catalogue_pool(state);
+    let origin = state.config().matrix.server_name.clone();
+    if let Err(e) = mm_db::catalog_db::tombstone_all(pool, &origin, "vod", recording_ids).await {
+        tracing::warn!(?recording_ids, error = %e, "catalogue: deleted recording tombstone failed");
     }
 }
 

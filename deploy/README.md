@@ -111,12 +111,18 @@ already completed (`/opt/mm/admin.credentials` exists), it first runs
 `mmctl backup` and stops if that fails, because the one-liner fetches `main` and a
 newer release migrates the database forward. `MM_SKIP_BACKUP=1` skips that backup.
 
+It makes every configuration file anew. A file you edited is replaced too, because it has to
+fit the new release, but it is kept beside the new one as `<file>.mm-yours-<time>`; the run
+names it when it does so and once more at its end. Copy over what you still need.
+
 ## Day-2 operations
 
 ```
 mmctl check                 health report; changes nothing
 mmctl backup [--media]      config + signing key + both databases → $MM_ROOT/backups/
-mmctl upgrade               backs up FIRST, then re-pulls the installed pins + rolls + smokes
+mmctl upgrade               backs up FIRST, then re-pulls the installed pins, renews the
+                            configuration files, rolls + smokes
+mmctl upgrade --dry-run     says which configuration files would change; changes nothing
 mmctl upgrade --to <tag>    moves to another release (downloads it, backs up, runs its installer)
 mmctl restore [archive]     roll back to a backup (destructive; asks first)
 mmctl secrets               which secrets exist (never prints a value)
@@ -142,20 +148,73 @@ reason `mmctl upgrade --to` refuses a release older than the installed one.
 `mmctl upgrade --to <tag>` downloads the tag into `$MM_ROOT/src.new` first (a wrong tag
 changes nothing), takes and verifies the backup, then replaces `$MM_ROOT/src` and runs
 that release's `install.sh` with this install's domain, email and mode (read from
-`.env`). The backup's config tarball carries `versions.env` and `docker-compose.yml`, so
-`mmctl restore` brings back the old release's image pins along with its databases. It
-re-runs without `--build`: a natively built install re-runs `install.sh --build` instead.
+`.env`). The backup's config tarball carries `versions.env`, `docker-compose.yml` and the
+templates, so `mmctl restore` brings back the old release's image pins and configuration
+along with its databases. It re-runs without `--build`: a natively built install re-runs
+`install.sh --build` instead.
+
+### Configuration files
+
+The installer copies `templates/`, `docker-compose.tmpl.yml` and `versions.env` into
+`$MM_ROOT` and makes `docker-compose.yml` and everything in `config/` from them.
+`mmctl upgrade` does that again, from the same templates and today's `.env`, so a setting you
+changed in `.env` reaches the files that use it with the next upgrade. The templates change
+only with a release: `mmctl upgrade --to <tag>`, or a run of the installer. When the images
+are newer than the templates (a pin in `.env`, a checkout that moved on), the upgrade says so.
+
+What happens to a file depends on who wrote it. mmctl keeps the checksum of everything it
+writes in `config/.rendered`.
+
+| The file | `mmctl upgrade` | `install.sh`, `mmctl upgrade --to`, `mmctl init`, `mmctl rotate` |
+|---|---|---|
+| is what mmctl wrote | makes it anew; the backup has the one before | make it anew |
+| was edited since | leaves it, writes the new version beside it as `<file>.mm-new` | make it anew, keep yours as `<file>.mm-yours-<time>` |
+| has no record (a server, or a restored backup, from before the record) and differs from its template | as edited | as edited |
+
+After an upgrade that names a `.mm-new` file: compare the two (`diff` shows passwords), copy
+over what is missing or take the new one whole with `cp <file>.mm-new <file>` (`cp`, not `mv`:
+the file keeps its owner and mode), delete the `.mm-new` file and run `mmctl upgrade` again.
+You can merge inside the `.mm-new` file: an upgrade leaves one that you changed alone.
+
+A value in `.env` with a space or a special character needs quotes: `NAME='My Server'`. mmctl
+stops before it changes anything when it finds a line that bash and docker compose would read
+differently, and names the file and the line.
+
+Safeguards:
+
+- All files are made first. `docker compose config` checks a new `docker-compose.yml` before
+  anything is pulled, and the files are put in place only after the pull. If something is
+  wrong up to there, nothing has changed.
+- A container does not notice new content in a mounted file, and neither does `up -d`, so
+  the containers that use a changed file are restarted.
+- `mm-postgres-pg_hba.conf` and `mm-postgres-postgresql.conf` go first, on their own: Postgres
+  reads the new rules before they are in force, then mm-core's login is tried. If either
+  fails, the old files are put back and the upgrade stops.
+- Ctrl-C or a lost connection while the files are being replaced puts the old ones back. After
+  a power failure or a `kill -9` the next `mmctl upgrade`, `mmctl backup` (the nightly one too) or
+  run of the installer does that before it takes its backup.
+- `mmctl upgrade`, `backup`, `init`, `rotate`, `restore` and the installer never run beside each
+  other: the second one stops at once, with an error, and names the first.
+- A file may be a link. It stays one through an upgrade. The backup has its content, so after a
+  restore it is a file of its own.
+- Templates of another release than the images are not used. That is the case after a restore
+  of a backup from before backups held the templates.
 
 ### Backups
 
 `mmctl backup` writes one timestamped set to `$MM_ROOT/backups/`, every file 0600:
 `config-<ts>.tar.gz` (config, `.env`, `.env.secrets`, `versions.env`,
-`docker-compose.yml` and Synapse's signing key) and a `pg_dump` of each database.
-`--media` adds `media-<ts>.tar` with the `synapse-data` and `recordings-data` volumes
-(uploads, recordings); `mmctl restore` does not restore it (see
-[docs/install.md](../docs/install.md#backups) for the command). After a fully successful
-backup, sets older than `MM_BACKUP_KEEP_DAYS` days (default 14, `0` keeps all; set it in
-`.env`) are deleted.
+`docker-compose.yml`, the templates and Synapse's signing key) and a `pg_dump` of each database.
+`--media` adds `media-<ts>.tar` with the `synapse-data`, `recordings-data` and `mm-data`
+volumes and the ad folders; `mmctl restore` does not restore it (see
+[docs/disaster-recovery.md](../docs/disaster-recovery.md#restore-media-files) for the
+command). After a fully successful backup, sets older than `MM_BACKUP_KEEP_DAYS` days
+(default 14, `0` keeps all; set it in `.env`) are deleted; of the media archives the newest
+`MM_BACKUP_KEEP_MEDIA` (2) stay. Then `MM_BACKUP_COPY_CMD`, if set, gets the new files.
+
+A first install writes `/etc/cron.d/matrixmedia-backup`, which runs `mmctl backup` every
+night (`MM_BACKUP_NIGHTLY=false` in the environment: no job). An existing server only gets a
+hint; `mmctl backup --nightly on` switches it on.
 
 ## Topology
 
@@ -209,8 +268,10 @@ Installed to `/usr/local/bin/mmctl` (a link into the installer's copy of `deploy
 | `mmctl logs [svc]` | tail logs |
 | `mmctl doctor` | re-run the self-smoke probes |
 | `mmctl check` | health report: containers, disk, backup age; changes nothing |
-| `mmctl backup [--media]` | tar config, env files, pins and the signing key, and `pg_dump` each database; `--media` adds the media volumes. Prunes sets older than `MM_BACKUP_KEEP_DAYS` (14) |
-| `mmctl upgrade` | backup FIRST, then re-pull the **installed** release's pins + roll + smoke |
+| `mmctl backup [--media]` | tar config, env files, pins and the signing key, and `pg_dump` each database; `--media` adds the media files. Prunes sets older than `MM_BACKUP_KEEP_DAYS` (14) |
+| `mmctl backup --nightly on` / `off` | write / remove the nightly backup job |
+| `mmctl upgrade` | backup FIRST, then re-pull the **installed** release's pins, renew its [configuration files](#configuration-files), roll + smoke |
+| `mmctl upgrade --dry-run` | which configuration files an upgrade would change, and which it would leave because you edited them; changes nothing |
 | `mmctl upgrade --to <tag>` | move to another release: download it, refuse a downgrade, backup FIRST, run its installer ([docs/install.md](../docs/install.md#upgrading-to-a-new-release)) |
 | `mmctl update` | pull + re-up **without** a backup; prefer `mmctl upgrade` |
 | `mmctl restore [archive]` | roll back to a backup (destructive; asks first) |
@@ -273,14 +334,14 @@ check trusts the peer address, so **set the token wherever something NATs traffi
 mm-core's port**: a published `-p 6167` over IPv6 (Docker's userland proxy makes the
 client appear as the bridge gateway), rootless Docker, or a Kubernetes NodePort /
 LoadBalancer Service with `externalTrafficPolicy: Cluster`. On Kubernetes, set it in any
-case: the Helm ingress publishes all of mm-core.
+case: an Ingress with a path of its own, such as `/`, publishes this route too.
 
 mm-core also reads `MM_ALERT_WEBHOOK_TOKEN_FROM_FILE` (a file under `/run/secrets/`) if you
 mount the token as a Docker secret yourself; the compose template does not.
 
-**Installs from before this change:** `mmctl upgrade` does not rewrite
-`docker-compose.yml` or `config/traefik-dynamic.yaml`, so until they are refreshed from
-the templates (re-run `install.sh`), mm-core does not receive `MM_ALERT_WEBHOOK_TOKEN`,
+**Installs from before this change:** until `docker-compose.yml` and
+`config/traefik-dynamic.yaml` are those of a release that has it (`mmctl upgrade --to <tag>`,
+or re-run `install.sh`), mm-core does not receive `MM_ALERT_WEBHOOK_TOKEN`,
 and the old `mm-internal` router (the four `traefik.*.mm-internal.*` labels on mm-core, and
 the `mm-internal` router in `config/traefik-dynamic.yaml`) still publishes the path.
 mm-core refuses every alert post that comes through Traefik anyway; refresh the files
@@ -314,7 +375,7 @@ deploy/
   install.sh                one-shot installer (preflight→dns→gen→render→up→bootstrap→smoke)
   mmctl                     day-2 operations
   docker-compose.tmpl.yml   full stack, ${VAR}-templated
-  templates/*.tmpl.*        rendered to /opt/mm/config/ at install time
+  templates/*.tmpl.*        rendered to /opt/mm/config/ at install time and by every upgrade
   lib/*.sh                  installer library (sourced by install.sh + mmctl)
   docs/                     secrets inventory + rotation runbooks
   .env.example              documented non-secret configuration

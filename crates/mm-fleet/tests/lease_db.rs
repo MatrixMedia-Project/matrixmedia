@@ -978,8 +978,8 @@ async fn concurrent_top_ups_create_the_shortfall_once() {
     };
     let now = db_now();
     let (a, b) = tokio::join!(
-        lease_db::top_up_autoscale(&pool, "eu", 2, Duration::hours(1), now),
-        lease_db::top_up_autoscale(&pool, "eu", 2, Duration::hours(1), now),
+        lease_db::top_up_autoscale(&pool, "eu", 2, 2, Duration::hours(1), now),
+        lease_db::top_up_autoscale(&pool, "eu", 2, 2, Duration::hours(1), now),
     );
     let mut created: Vec<String> = a
         .expect("first top-up")
@@ -999,7 +999,7 @@ async fn concurrent_top_ups_create_the_shortfall_once() {
         "together the calls name exactly the rows that exist"
     );
 
-    let again = lease_db::top_up_autoscale(&pool, "eu", 2, Duration::hours(1), now)
+    let again = lease_db::top_up_autoscale(&pool, "eu", 2, 2, Duration::hours(1), now)
         .await
         .expect("third top-up");
     assert!(again.is_empty(), "a full pool creates nothing: {again:?}");
@@ -1018,7 +1018,7 @@ async fn a_top_up_creates_only_the_shortfall_and_ignores_gone_leases() {
     lease_db::create_autoscale(&pool, "eu", 1, Duration::hours(1), now)
         .await
         .expect("one live lease");
-    let created = lease_db::top_up_autoscale(&pool, "eu", 3, Duration::hours(1), now)
+    let created = lease_db::top_up_autoscale(&pool, "eu", 3, 3, Duration::hours(1), now)
         .await
         .expect("top up to 3");
     assert_eq!(created.len(), 2);
@@ -1039,7 +1039,7 @@ async fn a_top_up_creates_only_the_shortfall_and_ignores_gone_leases() {
             .is_empty(),
         "a lease whose node is gone is not live"
     );
-    let created = lease_db::top_up_autoscale(&pool, "eu", 1, Duration::hours(1), now)
+    let created = lease_db::top_up_autoscale(&pool, "eu", 1, 1, Duration::hours(1), now)
         .await
         .expect("top up to 1");
     assert_eq!(created.len(), 1, "the gone lease is not counted");
@@ -1053,7 +1053,7 @@ async fn a_top_up_writes_at_most_a_hundred_rows_per_call() {
         );
         return;
     };
-    let created = lease_db::top_up_autoscale(&pool, "eu", 250, Duration::hours(1), db_now())
+    let created = lease_db::top_up_autoscale(&pool, "eu", 250, 250, Duration::hours(1), db_now())
         .await
         .expect("top up to 250");
     assert_eq!(created.len(), 100);

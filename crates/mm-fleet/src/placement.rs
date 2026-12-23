@@ -84,6 +84,18 @@ pub struct Limits {
     pub gpu_nodes_live: i64,
 }
 
+/// Can a rented transcoder do any work for a broadcast? Not yet: its start script only names
+/// the machine, and nothing sends it video, so it would bill until the broadcast ends for
+/// nothing. Test boots are unaffected: they run a probe, not a broadcast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BroadcastTranscoding {
+    /// The product today.
+    #[default]
+    NotBuilt,
+    /// Tests of the rental path, which is kept for the day it is built.
+    Built,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Candidate {
     pub provider_id: String,
@@ -100,6 +112,8 @@ pub enum Skip {
     BenchGate,
     NoAdapter,
     NoTerraformModule,
+    /// The provider names no software for a broadcast transcoder, or this version has none
+    /// ([`BroadcastTranscoding::NotBuilt`]).
     NoTranscodeSoftware,
     ProviderCap,
     GlobalCap,
@@ -181,7 +195,12 @@ fn gpu_room(p: &ProviderFacts, limits: &Limits) -> Option<Skip> {
     None
 }
 
-fn provider_skip(p: &ProviderFacts, req: &PlacementRequest, limits: &Limits) -> Option<Skip> {
+fn provider_skip(
+    p: &ProviderFacts,
+    req: &PlacementRequest,
+    limits: &Limits,
+    transcoding: BroadcastTranscoding,
+) -> Option<Skip> {
     if let Some(pin) = req.pinned_provider_id.as_deref()
         && p.id != pin
     {
@@ -219,9 +238,10 @@ fn provider_skip(p: &ProviderFacts, req: &PlacementRequest, limits: &Limits) -> 
     }
     if req.role == Role::Transcode
         && req.purpose == Purpose::Broadcast
-        && p.transcode_image
-            .as_deref()
-            .is_none_or(|s| s.trim().is_empty())
+        && (transcoding == BroadcastTranscoding::NotBuilt
+            || p.transcode_image
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty()))
     {
         return Some(Skip::NoTranscodeSoftware);
     }
@@ -258,9 +278,19 @@ fn zone_skip(z: &ZoneFacts, req: &PlacementRequest) -> Option<Skip> {
 
 /// Every candidate the rules allow, in configured order, with the reason for every exclusion.
 pub fn eligible(providers: &[ProviderFacts], req: &PlacementRequest, limits: &Limits) -> Placement {
+    eligible_when(providers, req, limits, BroadcastTranscoding::default())
+}
+
+/// [`eligible`], told whether broadcast transcoding exists.
+pub fn eligible_when(
+    providers: &[ProviderFacts],
+    req: &PlacementRequest,
+    limits: &Limits,
+    transcoding: BroadcastTranscoding,
+) -> Placement {
     let mut out = Placement::default();
     for p in providers {
-        if let Some(reason) = provider_skip(p, req, limits) {
+        if let Some(reason) = provider_skip(p, req, limits, transcoding) {
             out.excluded.push(Exclusion {
                 provider_id: p.id.clone(),
                 zone: None,
@@ -452,7 +482,18 @@ pub fn place(
     req: &PlacementRequest,
     limits: &Limits,
 ) -> Placement {
-    let base = eligible(providers, req, limits);
+    place_when(strategy, providers, req, limits, BroadcastTranscoding::default())
+}
+
+/// [`place`], told whether broadcast transcoding exists.
+pub fn place_when(
+    strategy: &dyn PlacementStrategy,
+    providers: &[ProviderFacts],
+    req: &PlacementRequest,
+    limits: &Limits,
+    transcoding: BroadcastTranscoding,
+) -> Placement {
+    let base = eligible_when(providers, req, limits, transcoding);
     let allowed: HashSet<&Candidate> = base.candidates.iter().collect();
     let mut seen: HashSet<Candidate> = HashSet::new();
     let candidates: Vec<Candidate> = strategy

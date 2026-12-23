@@ -73,6 +73,37 @@ pub static REQUESTS_EXPIRED: LazyLock<IntCounter> = LazyLock::new(|| {
     .expect("mm_fleet_requests_expired_total")
 });
 
+/// Counted per provider, not per node: a node id is unbounded.
+pub static RELAY_START_FAILURES: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "mm_fleet_relay_start_failures_total",
+            "Rented relays that never answered and were given up, by provider",
+        ),
+        &["provider"],
+    )
+    .expect("mm_fleet_relay_start_failures_total")
+});
+
+pub static RELAYS_SILENT: LazyLock<IntGauge> = LazyLock::new(|| {
+    IntGauge::new(
+        "mm_fleet_relays_silent",
+        "Rented relays in use that do not answer now, while their provider does",
+    )
+    .expect("mm_fleet_relays_silent")
+});
+
+pub static RELAYS_LOST: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "mm_fleet_relays_lost_total",
+            "Rented relays destroyed because they stopped answering, by provider",
+        ),
+        &["provider"],
+    )
+    .expect("mm_fleet_relays_lost_total")
+});
+
 pub fn register_runner(r: &Registry) -> prometheus::Result<()> {
     r.register(Box::new(RUNNER_HEARTBEAT_TIMESTAMP.clone()))?;
     r.register(Box::new(PROVIDER_STATE.clone()))?;
@@ -81,6 +112,9 @@ pub fn register_runner(r: &Registry) -> prometheus::Result<()> {
     r.register(Box::new(GPU_NODES_RUNNING.clone()))?;
     r.register(Box::new(ORPHANS_FOUND.clone()))?;
     r.register(Box::new(REQUESTS_EXPIRED.clone()))?;
+    r.register(Box::new(RELAY_START_FAILURES.clone()))?;
+    r.register(Box::new(RELAYS_SILENT.clone()))?;
+    r.register(Box::new(RELAYS_LOST.clone()))?;
     Ok(())
 }
 

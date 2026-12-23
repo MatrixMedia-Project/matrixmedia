@@ -39,9 +39,10 @@ type WebRTCSource struct {
 	// For PLI requests
 	videoTrack    *webrtc.TrackRemote
 	videoReceiver *webrtc.RTPReceiver
-	// The publisher video codec ("VP8"/"H264"), from the arrived remote
-	// track. Read by viewers to pick the negotiated track that can carry it.
-	videoCodec string
+	// The mime type of the publisher's video ("video/VP8"), from the arrived remote
+	// track; nil before that. Read by viewers to pick the negotiated track that can carry
+	// it, and by the recorder. Atomic because packet handlers read it: they run under mu.
+	videoMime atomic.Pointer[string]
 
 	// Keyframe-request throttle: when the last PLI went out. Its own lock, not mu:
 	// RequestKeyframe is reached from paths that already hold mu for reading (see the
@@ -141,7 +142,8 @@ func (s *WebRTCSource) trackArrived(kind string, track *webrtc.TrackRemote, rece
 		// Tests drive activation with a nil track; a real track always
 		// carries its negotiated codec.
 		if track != nil {
-			s.videoCodec = CodecMimeSubtype(track.Codec().MimeType)
+			mime := track.Codec().MimeType
+			s.videoMime.Store(&mime)
 		}
 	}
 	return true
@@ -151,9 +153,17 @@ func (s *WebRTCSource) trackArrived(kind string, track *webrtc.TrackRemote, rece
 // routing. Empty while no video track has arrived (or for a codec the
 // viewer path cannot carry): SourceVideoCodec then falls back to VP8.
 func (s *WebRTCSource) VideoCodec() string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.videoCodec
+	if mime := s.videoMime.Load(); mime != nil {
+		return CodecMimeSubtype(*mime)
+	}
+	return ""
+}
+
+// recordable reports whether the recorder can write this source's video: VP8, or none yet.
+// Safe to call from a packet handler.
+func (s *WebRTCSource) recordable() bool {
+	mime := s.videoMime.Load()
+	return mime == nil || CodecMimeSubtype(*mime) == VideoCodecVP8
 }
 
 // connectionStateChanged is the publisher PeerConnection's state handler: Failed or
@@ -231,7 +241,7 @@ func (s *WebRTCSource) ingest(win *seqWindow, kind string, pkt *rtp.Packet) bool
 	}
 	// Counted BEFORE the fan-out: a burst that sees the count move then knows the
 	// keyframe was fanned out after its subscriber was registered (see Subscribe).
-	if kind == "video" && IsVP8Keyframe(pkt.Payload) {
+	if kind == "video" && isKeyframe(s, pkt.Payload) {
 		s.keyframes.Add(1)
 	}
 	s.fanout(kind, pkt)

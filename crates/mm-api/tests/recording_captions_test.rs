@@ -8,8 +8,10 @@
 //! registry is re-executed in full).
 
 use mm_api::caption_tracker::{caption_urls_for, enqueue_caption_jobs, mark_live_vtt_ready};
+use mm_api::recording_links::RecordingLinks;
 use mm_db::models::{CaptionTrack, Recording};
 use mm_db::{Database, PgDatabase};
+use serde_json::json;
 
 fn sample_recording() -> Recording {
     Recording {
@@ -50,11 +52,24 @@ fn ready_track(recording_id: &str, lang: &str, key: Option<&str>) -> CaptionTrac
     }
 }
 
+/// Links without a public address, so they come back as bare paths
+/// ("/_mm/recordings/...") plus the signature.
+fn links() -> RecordingLinks {
+    let mut config = mm_core::config::Config::default();
+    config.jwt_signing_key = "k".repeat(32);
+    RecordingLinks::from_config(&config)
+}
+
 fn to_response_json(rec: Recording) -> serde_json::Value {
-    // The `From<Recording>` impl uses an empty public_url, so URLs come
-    // back as bare paths ("/_mm/recordings/...").
-    let resp = mm_api::client::RecordingResponse::from(rec);
+    let resp = mm_api::client::RecordingResponse::from_recording(rec, &links());
     serde_json::to_value(&resp).expect("serialize RecordingResponse")
+}
+
+/// A signed link without its query part.
+#[track_caller]
+fn path(link: &serde_json::Value) -> &str {
+    let link = link.as_str().expect("a link");
+    link.split_once("?exp=").expect("a signed link").0
 }
 
 /// No captions produced yet: the key is omitted (`skip_serializing_if`, same
@@ -66,7 +81,7 @@ async fn caption_urls_empty_without_tracks() {
         v.get("caption_urls").is_none(),
         "caption_urls must omit when nothing is ready, got {v}"
     );
-    assert_eq!(v["playback_url"], "/_mm/recordings/rec_cap.webm");
+    assert_eq!(path(&v["playback_url"]), "/_mm/recordings/rec_cap.webm");
 }
 
 /// The map only ever names ready tracks with a storage key: one entry per
@@ -79,10 +94,10 @@ async fn caption_map_names_ready_tracks_only() {
         ready_track("rec_cap", "fr", None),
         ready_track("rec_other", "en", Some("/data/recordings/rec_other.en.vtt")),
     ];
-    let urls = caption_urls_for("", "rec_cap", &tracks);
+    let urls = caption_urls_for(&links(), "rec_cap", &tracks);
     assert_eq!(urls.len(), 2);
-    assert_eq!(urls["en"], "/_mm/recordings/rec_cap.en.vtt");
-    assert_eq!(urls["de"], "/_mm/recordings/rec_cap.de.vtt");
+    assert_eq!(path(&json!(urls["en"])), "/_mm/recordings/rec_cap.en.vtt");
+    assert_eq!(path(&json!(urls["de"])), "/_mm/recordings/rec_cap.de.vtt");
 }
 
 use mm_db::test_support::require_or_try_pool as try_pool;
@@ -200,9 +215,9 @@ async fn caption_stub_outcome_roundtrip_pg() {
         Some("/data/recordings/rec_capt.en.vtt")
     );
 
-    let urls = caption_urls_for("", "rec_capt", &tracks);
+    let urls = caption_urls_for(&links(), "rec_capt", &tracks);
     assert_eq!(urls.len(), 1);
-    assert_eq!(urls["en"], "/_mm/recordings/rec_capt.en.vtt");
+    assert_eq!(path(&json!(urls["en"])), "/_mm/recordings/rec_capt.en.vtt");
 
     // Cleanup (matching the convention in recording_mp4_test.rs).
     sqlx::query("DELETE FROM mm_recording_captions WHERE recording_id = 'rec_capt'")
@@ -241,14 +256,14 @@ fn with_captions_attaches_urls_and_summaries() {
         },
     ];
     let resp =
-        RecordingResponse::from(rec.clone()).with_captions(&rec, "https://mm.example", &tracks);
+        RecordingResponse::from_recording(rec.clone(), &links()).with_captions(&rec, &links(), &tracks);
     assert_eq!(
-        resp.caption_urls.get("en").map(String::as_str),
-        Some("https://mm.example/_mm/recordings/rec_cap.en.vtt")
+        path(&json!(resp.caption_urls["en"])),
+        "/_mm/recordings/rec_cap.en.vtt"
     );
     assert_eq!(
-        resp.caption_urls.get("de").map(String::as_str),
-        Some("https://mm.example/_mm/recordings/rec_cap.de.vtt")
+        path(&json!(resp.caption_urls["de"])),
+        "/_mm/recordings/rec_cap.de.vtt"
     );
     assert_eq!(resp.summaries.get("en").map(String::as_str), Some("A summary."));
     assert!(!resp.summaries.contains_key("de"));
@@ -259,8 +274,8 @@ fn with_captions_attaches_urls_and_summaries() {
             let mut r = sample_recording();
             r.storage_backend = backend.to_string();
             r.status = status.to_string();
-            let resp = RecordingResponse::from(r.clone())
-                .with_captions(&r, "https://mm.example", &tracks);
+            let resp = RecordingResponse::from_recording(r.clone(), &links())
+                .with_captions(&r, &links(), &tracks);
             let expect_urls = backend == "local" && status == "ready";
             assert_eq!(
                 !resp.caption_urls.is_empty(),
@@ -507,4 +522,69 @@ async fn live_vtt_marks_ready_and_enqueue_noops() {
         .execute(&pool)
         .await
         .expect("cleanup");
+}
+
+/// A recording may be deleted while its captions are queued. Whichever comes first, no job is
+/// left waiting for a recording that is gone.
+#[tokio::test]
+async fn a_recording_deleted_at_the_same_moment_gets_no_caption_job() {
+    use mm_api::caption_tracker::{RerunOutcome, rerun_source_captions};
+
+    let Some(pool) = try_pool().await else {
+        eprintln!("MM_DATABASE_URL unset — skipping pg round-trip test");
+        return;
+    };
+    mm_db::run_pg_migrations(&pool).await.expect("migrations");
+    let stream = format!("s_{}", uuid::Uuid::new_v4().simple());
+    for (part, key) in [("a", "/data/recordings/a.webm"), ("b", "/data/recordings/b.mp4"), ("c", "c")] {
+        sqlx::query(
+            "INSERT INTO mm_recordings \
+             (id, stream_id, room_id, host_user_id, status, media_type, storage_key) \
+             VALUES ($1 || '_' || $2, $1, 1, '@h:x', 'ready', 'video', $3)",
+        )
+        .bind(&stream)
+        .bind(part)
+        .bind(key)
+        .execute(&pool)
+        .await
+        .expect("insert recording");
+    }
+    let (a, b) = (format!("{stream}_a"), format!("{stream}_b"));
+
+    // A deletion that has begun: the row is changed, but not yet for the others.
+    let mut deletion = pool.begin().await.unwrap();
+    sqlx::query("UPDATE mm_recordings SET status = 'deleted' WHERE id = ANY($1)")
+        .bind([&a, &b].map(String::as_str))
+        .execute(&mut *deletion)
+        .await
+        .unwrap();
+    let queue = tokio::spawn({
+        let (pool, stream) = (pool.clone(), stream.clone());
+        async move { enqueue_caption_jobs(&pool, &stream).await }
+    });
+    let rerun = tokio::spawn({
+        let (pool, b) = (pool.clone(), b.clone());
+        async move { rerun_source_captions(&pool, &b).await.expect("rerun query") }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    deletion.commit().await.unwrap();
+    queue.await.unwrap();
+    assert_eq!(rerun.await.unwrap(), RerunOutcome::NoRecording);
+
+    let jobs: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT recording_id, status, storage_key FROM mm_recording_captions \
+         WHERE recording_id LIKE $1 || '%'",
+    )
+    .bind(&stream)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    for table in ["mm_recording_captions WHERE recording_id", "mm_recordings WHERE id"] {
+        sqlx::query(&format!("DELETE FROM {table} LIKE $1 || '%'"))
+            .bind(&stream)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    assert_eq!(jobs, [(format!("{stream}_c"), "pending".to_string(), "c.en.vtt".to_string())]);
 }

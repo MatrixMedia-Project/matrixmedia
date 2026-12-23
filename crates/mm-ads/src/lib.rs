@@ -20,7 +20,7 @@ pub mod stats;
 pub mod viewability;
 
 pub use config::AdvertisingConfig;
-pub use creative::{AdCreative, AdSlot, AdStatus, CreativeService, OwnerType};
+pub use creative::{AdCreative, AdSlot, AdStatus, CreativeService, OwnerType, clean_click_through};
 pub use decision::{AdDecision, AdDecisionEngine, StreamAdContext};
 pub use enforcement::{AdCompletionProof, ChallengeData};
 pub use impression::{AdEvent, AdImpression, DeliveryStats, ImpressionService};

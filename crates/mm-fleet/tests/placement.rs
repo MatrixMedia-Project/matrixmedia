@@ -4,6 +4,20 @@ use chrono::{DateTime, Duration, Utc};
 use mm_fleet::placement::*;
 use mm_fleet::roles::{Backend, Purpose, Role};
 
+// The rules for a transcoder are tested as they will apply once broadcast transcoding exists;
+// `a_broadcast_gets_no_transcoder_while_there_is_no_work_for_it` is about today.
+fn eligible(p: &[ProviderFacts], r: &PlacementRequest, l: &Limits) -> Placement {
+    eligible_when(p, r, l, BroadcastTranscoding::Built)
+}
+fn place(
+    s: &dyn PlacementStrategy,
+    p: &[ProviderFacts],
+    r: &PlacementRequest,
+    l: &Limits,
+) -> Placement {
+    place_when(s, p, r, l, BroadcastTranscoding::Built)
+}
+
 fn now() -> DateTime<Utc> {
     DateTime::parse_from_rfc3339("2026-10-07T12:00:00Z")
         .unwrap()
@@ -533,4 +547,25 @@ fn pinned_is_the_test_boot_path_only() {
         Err(Skip::NotATestBoot)
     );
     assert_eq!(Skip::NotATestBoot.as_str(), "not_a_test_boot");
+}
+
+#[test]
+fn a_broadcast_gets_no_transcoder_while_there_is_no_work_for_it() {
+    use mm_fleet::placement;
+    let ready = [facts("first", "scaleway")];
+    for backend in [Backend::Api, Backend::Terraform] {
+        let r = req(Purpose::Broadcast, backend);
+        let refused = placement::eligible(&ready, &r, &ROOMY);
+        assert_eq!(only_reason(&refused), Skip::NoTranscodeSoftware);
+        let refused = placement::place(&PriorityOrder, &ready, &r, &ROOMY);
+        assert_eq!(only_reason(&refused), Skip::NoTranscodeSoftware);
+    }
+    // An operator's test boot has work: its probe.
+    assert!(pinned(&ready, "first", "first-1", &test_boot(), &ROOMY).is_ok());
+    // A relay is no transcoder.
+    let mut relay = facts("relay", "hetzner");
+    relay.zones[0].sizes = BTreeMap::from([("fanout".to_string(), "cx23".to_string())]);
+    let mut r = broadcast();
+    r.role = Role::Fanout;
+    assert_eq!(placement::eligible(&[relay], &r, &ROOMY).candidates.len(), 1);
 }

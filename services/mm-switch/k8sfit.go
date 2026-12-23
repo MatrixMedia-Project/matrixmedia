@@ -11,6 +11,10 @@ package main
 // range. The mux is process-global: SettingEngine is rebuilt per peer
 // connection (see newPeerConnection), but the underlying socket must be
 // bound exactly once.
+//
+// Set MM_SWITCH_PUBLIC_IP with mux mode on a host with several addresses. Otherwise every
+// address becomes a candidate, all of them read from the one socket, and pion/ice 4.2.6 and
+// later can hand packets over out of order (pion/ice#1078).
 
 import (
 	"fmt"
@@ -149,6 +153,9 @@ func setupICETransport() error {
 			}
 			globalUDPMux = mux
 			log.Printf("ICE transport: single-port UDP mux on :%d", mux.LocalAddr().(*net.UDPAddr).Port)
+			if os.Getenv("MM_SWITCH_PUBLIC_IP") == "" {
+				log.Printf("ICE transport: set MM_SWITCH_PUBLIC_IP if this host has several addresses; in single-port mode packets can otherwise arrive out of order")
+			}
 		} else {
 			log.Printf("ICE transport: UDP port range %d-%d", cfg.udpStart, cfg.udpEnd)
 		}

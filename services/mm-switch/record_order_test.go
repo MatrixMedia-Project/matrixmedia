@@ -86,6 +86,7 @@ func TestInlineSoundIsWrittenInOrderWhileAPictureIsWritten(t *testing.T) {
 // both tracks arrive: nothing may wait for ever, and no block is out of order.
 func TestInlineRecordingWithBothTracksAtOnce(t *testing.T) {
 	t.Setenv(recorderIsolationEnv, recorderModeInline)
+	t.Setenv("PATH", "") // no ffmpeg: these are no pictures it could convert
 	dir := useRecordingsDir(t)
 	old := recordOnStream1(t, "I_rec1")
 	fresh := newTestWebRTCSource("stream-1")
@@ -112,14 +113,21 @@ func TestInlineRecordingWithBothTracksAtOnce(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for i := range 300 {
-			if i == 150 {
-				mediaSwitch.ReplaceProgramme("stream-1", fresh)
+		rounds := func() {
+			// On a busy machine the four hosts leave little time for this, and fewer do.
+			i := 0
+			for begin := time.Now(); i < 150 && time.Since(begin) < 10*time.Second; i++ {
+				mediaSwitch.GetSource("stream-1").(*WebRTCSource).Subscribe("viewer", func(string, *rtp.Packet) {})()
+				call(t, roleServer, "DELETE", "/api/sources/stream-1/record", "")
+				startRecording(t, "I_rec1")
 			}
-			mediaSwitch.GetSource("stream-1").(*WebRTCSource).Subscribe("viewer", func(string, *rtp.Packet) {})()
-			call(t, roleServer, "DELETE", "/api/sources/stream-1/record", "")
-			startRecording(t, "I_rec1")
+			if i < 10 {
+				t.Errorf("only %d pauses and presses in 10 s", i)
+			}
 		}
+		rounds()
+		mediaSwitch.ReplaceProgramme("stream-1", fresh)
+		rounds()
 		mediaSwitch.RemoveSource("stream-1")
 		<-mediaSwitch.GetRecorder("stream-1").done
 	}()

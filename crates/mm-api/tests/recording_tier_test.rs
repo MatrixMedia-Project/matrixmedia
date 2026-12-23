@@ -9,7 +9,8 @@ mod api_server;
 mod stub_homeserver;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use api_server::{ApiServer, user};
 use axum::http::StatusCode;
@@ -23,15 +24,20 @@ use mm_sfu::{
     ParticipantPermissions, RoomStats, SfuAdapter, SfuError, SfuRoom, SfuToken,
 };
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::{ConnectOptions, PgPool};
 
-/// Counts the recordings started on either media server.
+/// Counts the recordings started on either media server, and the milliseconds a start takes.
 #[derive(Clone, Default)]
-struct Starts(Arc<AtomicUsize>);
+struct Starts(Arc<AtomicUsize>, Arc<AtomicU64>);
 
 impl Starts {
     fn count(&self) -> usize {
         self.0.load(Ordering::SeqCst)
+    }
+
+    async fn start(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(self.1.load(Ordering::SeqCst))).await;
     }
 }
 
@@ -78,7 +84,7 @@ impl SfuAdapter for RecordingSfu {
         &self,
         req: LocalRecordingRequest,
     ) -> Result<EgressInfo, SfuError> {
-        self.0.0.fetch_add(1, Ordering::SeqCst);
+        self.0.start().await;
         Ok(EgressInfo {
             egress_id: format!("EG_{}", uuid::Uuid::new_v4().simple()),
             status: EgressStatus::Active,
@@ -102,7 +108,7 @@ async fn server(path: Path, pool: Option<PgPool>) -> Option<(ApiServer, Starts)>
         Path::Switch => {
             let started = starts.clone();
             let record = move || async move {
-                started.0.fetch_add(1, Ordering::SeqCst);
+                started.start().await;
                 StatusCode::OK
             };
             let app = axum::Router::new()
@@ -286,6 +292,67 @@ async fn nothing_is_recorded_while_the_tier_cannot_be_read() {
         assert!(status.is_server_error(), "{path:?}: {status} {body}");
         assert_eq!((starts.count(), rows), (0, 0), "{path:?}");
     }
+}
+
+/// The host puts a gate on the stream while its recording starts. Whenever that comes, the
+/// recording has the tier.
+#[tokio::test]
+async fn a_gate_that_comes_while_the_recording_starts_counts() {
+    for path in [Path::Switch, Path::LiveKit] {
+        let (s, starts) = server_or_skip!(path);
+        let host = user("host");
+        let (_, room) = s.room().await;
+
+        // While the media server starts it.
+        let stream = s.stream(room, &host, None).await;
+        starts.1.store(300, Ordering::SeqCst);
+        let (recording, ()) = tokio::join!(started(&s, &stream), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            gate(&s, "stream", &stream.id, &host, 2).await;
+        });
+        starts.1.store(0, Ordering::SeqCst);
+        assert_eq!(tier(&s, &recording).await, Some(2), "{path:?}");
+
+        // It is being saved while the row is written.
+        let stream = s.stream(room, &host, None).await;
+        let mut other = s.pool.connect_options().connect().await.expect("connection");
+        let gate = format!(
+            "BEGIN; INSERT INTO mm_content_gates (content_type, content_id, creator_user_id, min_tier_level)
+                    VALUES ('stream', '{}', '{host}', 3)",
+            stream.id
+        );
+        sqlx::raw_sql(&gate).execute(&mut other).await.expect("gate");
+        let (recording, ()) = tokio::join!(started(&s, &stream), async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            sqlx::raw_sql("COMMIT").execute(&mut other).await.expect("commit");
+        });
+        assert_eq!(tier(&s, &recording).await, Some(3), "{path:?}");
+    }
+}
+
+/// The other way round: the row is being written while the gate is saved.
+#[tokio::test]
+async fn a_gate_that_comes_while_the_row_is_written_counts() {
+    let (s, _) = server_or_skip!(Path::Switch);
+    let host = user("host");
+    let (_, room) = s.room().await;
+    let stream = s.stream(room, &host, None).await;
+    // The new row waits for whoever has the row of the stream.
+    let mut other = s.pool.connect_options().connect().await.expect("connection");
+    let lock = format!("BEGIN; SELECT 1 FROM mm_streams WHERE id = '{}' FOR UPDATE", stream.id);
+    sqlx::raw_sql(&lock).execute(&mut other).await.expect("lock");
+    let (recording, (), ()) = tokio::join!(
+        started(&s, &stream),
+        async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            gate(&s, "stream", &stream.id, &host, 2).await;
+        },
+        async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            sqlx::raw_sql("ROLLBACK").execute(&mut other).await.expect("rollback");
+        }
+    );
+    assert_eq!(tier(&s, &recording).await, Some(2));
 }
 
 /// While a stream is being recorded, a gate on the stream covers the recording too. After the

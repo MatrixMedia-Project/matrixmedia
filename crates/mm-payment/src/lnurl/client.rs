@@ -577,6 +577,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_callback_name_that_resolves_to_a_private_address_is_refused() {
+        let target =
+            LocalServer::answering(json_answer(&serde_json::json!({ "pr": "lnbc1" }))).await;
+        let mut m = meta(1_000, 100_000_000, 0);
+        m.callback = format!("https://callback.example:{}/cb", target.port);
+        // The whole way, with a wallet that may be local: its callback may not be.
+        let wallet =
+            LocalServer::answering(json_answer(&serde_json::to_value(&m).unwrap())).await;
+        let local = LnurlPayClient::build(true, Arc::new(ToLocalhost))
+            .request_invoice(&format!("alice@127.0.0.1:{}", wallet.port), 5_000, None)
+            .await;
+        let public = LnurlPayClient::build(false, Arc::new(ToLocalhost))
+            .request_invoice_with_metadata(&public_wallet(), &m, 5_000, None)
+            .await;
+
+        for answer in [local, public] {
+            let err = answer.unwrap_err();
+            assert!(
+                matches!(&err, LnurlError::Network(e) if e.contains("no public address")),
+                "{err}"
+            );
+        }
+        assert_eq!(wallet.seen(), ["GET /.well-known/lnurlp/alice HTTP/1.1"]);
+        assert_eq!(target.seen(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
     async fn a_client_for_local_wallets_allows_only_the_local_forms() {
         for domain in ["10.0.0.1", "192.168.1.1:8787", "169.254.169.254"] {
             let err = LnurlPayClient::new_allowing_local()

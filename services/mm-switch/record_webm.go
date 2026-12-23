@@ -825,6 +825,15 @@ func (r *WebMRecorder) State() RecordingState {
 	return r.state
 }
 
+// endedWell reports whether a recording that is not Open has a complete file. While that is
+// still being closed its state says so already, but the last blocks can fail, so it waits.
+func (r *WebMRecorder) endedWell() bool {
+	if r.State() == RecordingFinished {
+		r.waitClosed()
+	}
+	return r.State() == RecordingFinished
+}
+
 // Path is the output file path on disk.
 func (r *WebMRecorder) Path() string { return r.path }
 

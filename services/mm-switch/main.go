@@ -845,10 +845,11 @@ var recordingsDir = "/data/recordings"
 //
 // 409 {"error":"recording_id_mismatch","recording_id"}: another recording is running or
 // paused, the one named here. Nothing is changed.
-// 409 {"error":"recording_failed","recording_id"}: the recorder of this id gave up or was
-// closed, and has now been dropped. Use another id.
-// 409 {"error":"recording_exists"}: this id has a file already (the switch was restarted
-// during the recording, for example). Nothing is changed; use another id.
+// 409 {"error":"recording_failed","recording_id"}: the recorder of this id gave up, and has now
+// been dropped. Use another id.
+// 409 {"error":"recording_exists"}: this id has a file already, and nothing more goes into it:
+// the recording was closed when its source was removed (which may be back by now), or the
+// switch was restarted. Use another id.
 // 409 {"error":"recording_in_use"}: the files of this id are being deleted.
 // 422 {"error":"unsupported_codec"}: the stream's video is not VP8 (OBS sends H.264).
 func handleStartOrResumeRecording(w http.ResponseWriter, r *http.Request) {
@@ -910,7 +911,11 @@ func handleStartOrResumeRecording(w http.ResponseWriter, r *http.Request) {
 		// It failed or was closed. Its files are free as soon as nothing writes them.
 		ms.UnregisterRecorder(sourceID, rec)
 		if req.RecordingID == rec.ID() {
-			refuseRecording(w, "recording_failed", rec.ID())
+			if rec.endedWell() {
+				http.Error(w, `{"error":"recording_exists"}`, http.StatusConflict)
+			} else {
+				refuseRecording(w, "recording_failed", rec.ID())
+			}
 			return
 		}
 	}

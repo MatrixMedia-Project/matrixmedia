@@ -158,7 +158,7 @@ func TestAPressAfterTheSourceWasRemoved(t *testing.T) {
 		mediaSwitch.RemoveSource("stream-1")
 		waitForState(t, rec, RecordingFinished)
 		code, body := startRecording(t, id)
-		if code != want || (want == 409 && body["error"] != "recording_failed") {
+		if code != want || (want == 409 && body["error"] != "recording_exists") {
 			t.Errorf("%s: %d %v, want %d", id, code, body, want)
 		}
 		waitDeleted(t, dir, "S_rec1")
@@ -166,6 +166,29 @@ func TestAPressAfterTheSourceWasRemoved(t *testing.T) {
 			t.Errorf("%s: left %v", id, left)
 		}
 	}
+}
+
+// The encoder hung up and published again while the broadcast went on. The recording until then
+// is complete, so it is not reported as failed: mm-core keeps it and goes on with the next one.
+func TestAPressAfterTheEncoderPublishedAgain(t *testing.T) {
+	t.Setenv("PATH", "") // nothing is converted
+	dir := useRecordingsDir(t)
+	old := recordOnStream1(t, "S_rec1")
+	rec := mediaSwitch.GetRecorder("stream-1")
+	mediaSwitch.RemoveSourceIf("stream-1", old)
+	mediaSwitch.AddSourceIfAbsent("stream-1", newTestWebRTCSource("stream-1"))
+	waitForState(t, rec, RecordingFinished)
+	for _, press := range []string{"first", "second"} {
+		if code, body := startRecording(t, "S_rec1"); code != 409 || body["error"] != "recording_exists" {
+			t.Errorf("%s press for the same id: %d %v, want 409 recording_exists", press, code, body)
+		}
+	}
+	if code, body := startRecording(t, "S_rec2"); code != 200 || body["recording_id"] != "S_rec2" {
+		t.Errorf("a press for the next id: %d %v, want 200", code, body)
+	}
+	mediaSwitch.RemoveSource("stream-1")
+	waitDeleted(t, dir, "S_rec1")
+	waitDeleted(t, dir, "S_rec2")
 }
 
 // The same while the source is still being removed: its recording is closed last.

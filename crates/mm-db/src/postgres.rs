@@ -12,7 +12,7 @@ use crate::Database;
 use crate::models::{
     CaptionTrack, ContentCategory, ContentGate, CreatorBlock, CreatorFollow, CreatorProfile,
     Donation, DonationStatus, FollowRoom, InteractionSummary, MockUser, Participant, Recording,
-    RecordingStatus, Room,
+    Room,
     ServerConfigEntry, Stream, StreamSwitches, SubscriptionTier, TrendingEntry, UserInteraction,
 };
 use crate::models::{Subscription, SubscriptionStatus};
@@ -1000,20 +1000,6 @@ impl Database for PgDatabase {
             })
             .collect::<Result<Vec<_>, sqlx::Error>>()
             .map_err(db_err)
-    }
-
-    async fn update_recording_status(
-        &self,
-        recording_id: &str,
-        status: RecordingStatus,
-    ) -> Result<(), MMError> {
-        sqlx::query("UPDATE mm_recordings SET status = $1 WHERE id = $2")
-            .bind(status.as_str())
-            .bind(recording_id)
-            .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
-        Ok(())
     }
 
     async fn update_recording_completed(

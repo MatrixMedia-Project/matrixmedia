@@ -19,6 +19,7 @@ use mm_db::models::RecordingStatus;
 use crate::client::RecordingResponse;
 use crate::error::ApiError;
 use crate::middleware::{AdminAuth, AdminRole};
+use crate::recording_files::Deletion;
 use crate::recording_links::RecordingLinks;
 use crate::state::SharedState;
 
@@ -480,7 +481,8 @@ async fn encrypted_recordings(
     Ok(ids.into_iter().collect())
 }
 
-/// DELETE /_mm/admin/v1/recordings/:id -- Force-delete a recording (admin).
+/// DELETE /_mm/admin/v1/recordings/:id -- Force-delete a recording (admin). 409 while it is
+/// still being made.
 async fn admin_delete_recording(
     admin: AdminAuth,
     State(state): State<SharedState>,
@@ -497,7 +499,7 @@ async fn admin_delete_recording(
         return Err(MMError::api(ErrorCode::NotFound, "recording not found").into());
     }
 
-    crate::recording_files::delete_recording(&state, &recording).await?;
+    crate::recording_files::delete_recording(&state, &recording, Deletion::Finished).await?;
 
     Ok(Json(json!({ "ok": true })))
 }
@@ -527,7 +529,7 @@ async fn admin_cleanup_recordings(
     let mut deleted = 0usize;
 
     for recording in rows {
-        match crate::recording_files::mark_deleted(&state, &recording).await {
+        match crate::recording_files::mark_deleted(&state, &recording, Deletion::Finished).await {
             Ok(()) => deleted += 1,
             Err(e) => {
                 tracing::warn!(

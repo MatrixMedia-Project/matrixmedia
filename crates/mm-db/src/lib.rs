@@ -35,7 +35,7 @@ use mm_core::types::{
 use models::{
     CaptionTrack, ContentCategory, ContentGate, CreatorBlock, CreatorFollow, CreatorProfile,
     Donation, DonationStatus, FollowRoom, InteractionSummary, MockUser, Participant, Recording,
-    RecordingStatus, Room, ServerConfigEntry, Stream, StreamSwitches, Subscription,
+    Room, ServerConfigEntry, Stream, StreamSwitches, Subscription,
     SubscriptionStatus, SubscriptionTier, TrendingEntry, UserInteraction,
 };
 
@@ -1014,13 +1014,6 @@ pub trait Database: Send + Sync + 'static {
         &self,
         recording_ids: &[String],
     ) -> Result<Vec<CaptionTrack>, MMError>;
-
-    /// Update a recording's status.
-    async fn update_recording_status(
-        &self,
-        recording_id: &str,
-        status: RecordingStatus,
-    ) -> Result<(), MMError>;
 
     /// Update a recording after processing completes.
     async fn update_recording_completed(

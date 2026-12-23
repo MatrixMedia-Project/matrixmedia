@@ -2657,8 +2657,12 @@ paths:
       summary: Delete a recording (host only)
       description: |
         Soft-deletes the recording. Only the host of the original stream may
-        call this endpoint. The server attempts to remove the underlying
-        storage object and then marks the recording status as `deleted`.
+        call this endpoint. The recording status becomes `deleted` at once, and
+        its files are removed as soon as the media server is done with them.
+
+        A recording that is still being made (`recording` or `paused`, and its
+        stream is active) is refused with 409 `MM_STREAM_ACTIVE`: end the
+        stream first.
       security:
         - mm_jwt: []
       parameters:
@@ -2681,6 +2685,12 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          description: The recording is still being made (`MM_STREAM_ACTIVE`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /_mm/client/v1/rooms/{room_id}/streams:
     get:

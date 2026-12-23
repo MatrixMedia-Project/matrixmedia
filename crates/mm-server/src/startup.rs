@@ -511,7 +511,7 @@ pub async fn run(
             .federation
             .allow_list
             .iter()
-            .filter(|p| !config.federation.deny_list.contains(p))
+            .filter(|p| !mm_core::federation::is_deny_listed(p, &config.federation.deny_list))
             .cloned()
             .collect();
         if config.federation.enabled && !peers.is_empty() {

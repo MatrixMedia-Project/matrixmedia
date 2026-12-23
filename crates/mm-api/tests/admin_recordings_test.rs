@@ -120,3 +120,71 @@ async fn an_administrator_runs_captions_again() {
     let (status, body) = s.admin_post(&path, json!({})).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 }
+
+/// Ask for the captions of `r` again on both ports: the answers.
+async fn rerun(s: &ApiServer, r: &Recording) -> [(StatusCode, Value); 2] {
+    let admin = s.admin_post(&format!("/recordings/{}/captions/rerun", r.id), json!({})).await;
+    let url = format!("{}/_mm/client/v1/recordings/{}/captions/rerun", s.root, r.id);
+    let answer = reqwest::Client::new()
+        .post(url)
+        .bearer_auth(api_server::ADMIN_TOKEN)
+        .send()
+        .await
+        .expect("request");
+    let status = answer.status();
+    [admin, (status, answer.json().await.expect("JSON"))]
+}
+
+/// The caption job of `r`: its status and error.
+async fn job(s: &ApiServer, r: &Recording) -> Option<(String, Option<String>)> {
+    sqlx::query_as("SELECT status, error FROM mm_recording_captions WHERE recording_id = $1")
+        .bind(&r.id)
+        .fetch_optional(&s.pool)
+        .await
+        .unwrap()
+}
+
+/// The worker reads the finished file on this server's disk, and what an encrypted stream
+/// recorded cannot be read by it.
+#[tokio::test]
+async fn captions_are_made_of_finished_readable_recordings_only() {
+    let s = server_or_skip!();
+    for (what, change, status, code, says) in [
+        ("running", "status = 'recording'", 409, "MM_STREAM_ACTIVE", "not finished"),
+        ("paused", "status = 'paused'", 409, "MM_STREAM_ACTIVE", "not finished"),
+        ("failed", "status = 'failed'", 400, "MM_INVALID_REQUEST", "failed"),
+        ("remote", "storage_backend = 's3'", 400, "MM_INVALID_REQUEST", "stored on this server"),
+        ("encrypted", "title = 'x'", 400, "MM_INVALID_REQUEST", "encrypted"),
+    ] {
+        let r = recording(&s).await;
+        captions(&s, &r, "failed", Some("as it was")).await;
+        sqlx::query(&format!("UPDATE mm_recordings SET {change} WHERE id = $1"))
+            .bind(&r.id)
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        if what == "encrypted" {
+            s.db.set_stream_e2ee_key(&r.stream_id, "k1", 0, "a2V5", "AES-GCM-256").await.unwrap();
+        }
+        for (got, body) in rerun(&s, &r).await {
+            assert_eq!((got.as_u16(), body["error"].as_str()), (status, Some(code)), "{what}: {body}");
+            assert!(body["message"].as_str().unwrap().contains(says), "{what}: {body}");
+        }
+        assert_eq!(job(&s, &r).await, Some(("failed".into(), Some("as it was".into()))), "{what}");
+    }
+}
+
+/// The end of a stream queues the captions of the recordings they can be made of.
+#[tokio::test]
+async fn the_end_of_an_encrypted_stream_queues_no_captions() {
+    let s = server_or_skip!();
+    let (plain, encrypted) = (recording(&s).await, recording(&s).await);
+    s.db.set_stream_e2ee_key(&encrypted.stream_id, "k1", 0, "a2V5", "AES-GCM-256").await.unwrap();
+    for r in [&plain, &encrypted] {
+        mm_api::caption_tracker::enqueue_caption_jobs(&s.pool, &r.stream_id).await;
+    }
+    let jobs = (job(&s, &plain).await, job(&s, &encrypted).await);
+    remove_captions(&s, &plain).await;
+    remove_captions(&s, &encrypted).await;
+    assert_eq!(jobs, (Some(("pending".into(), None)), None));
+}

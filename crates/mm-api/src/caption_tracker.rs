@@ -21,6 +21,11 @@ use crate::recording_links::RecordingLinks;
 /// language; serving and the feed prefer this one.
 pub const SOURCE_LANG: &str = "en";
 
+/// SQL: can captions be made of the recording `r`? The worker reads the finished file on this
+/// server's disk, and it cannot read what an encrypted stream recorded.
+const CAPTIONABLE: &str = "(r.status = 'ready' AND r.storage_backend = 'local'
+     AND NOT EXISTS (SELECT 1 FROM mm_streams s WHERE s.id = r.stream_id AND s.e2ee_enabled))";
+
 /// Storage key of the `.vtt` sibling for a recording file + language:
 /// `/data/recordings/{id}.webm` → `/data/recordings/{id}.en.vtt`
 /// (same stem-swap trick as the MP4 rendition key in `mp4_tracker`).
@@ -50,17 +55,17 @@ pub fn caption_urls_for(
         .collect()
 }
 
-/// Enqueue caption jobs for the stream's just-finalised local recordings.
+/// Enqueue caption jobs for the stream's just-finalised local recordings (none for an
+/// encrypted stream, see [`CAPTIONABLE`]).
 ///
 /// Runs in the end path after `mark_recordings_ready`, next to MP4 tracking.
 /// One idempotent `(recording, en, source)` row per recording; re-runs (a
 /// retried end, a restarted server) keep the existing row and only re-drive
 /// it while it is still `pending`.
 pub async fn enqueue_caption_jobs(pool: &PgPool, stream_id: &str) {
-    let rows: Vec<(String, String)> = match sqlx::query_as(
-        "SELECT id, storage_key FROM mm_recordings \
-         WHERE stream_id = $1 AND status = 'ready' AND storage_backend = 'local'",
-    )
+    let rows: Vec<(String, String)> = match sqlx::query_as(&format!(
+        "SELECT r.id, r.storage_key FROM mm_recordings r WHERE r.stream_id = $1 AND {CAPTIONABLE}"
+    ))
     .bind(stream_id)
     .fetch_all(pool)
     .await
@@ -164,6 +169,10 @@ pub async fn source_jobs(
 pub enum RerunOutcome {
     /// No recording with that id, or a deleted one — the caller answers 404.
     NoRecording,
+    /// It is still being made.
+    NotFinished,
+    /// Captions cannot be made of it; the text says why.
+    NotPossible(&'static str),
     /// The `(recording, en, source)` row is `pending` again (or was just
     /// inserted that way): mm-caption-worker picks it up on its next poll.
     ResetToPending,
@@ -175,33 +184,58 @@ pub enum RerunOutcome {
 /// so mm-caption-worker transcribes it again; a recording that never got a
 /// row (it ended while captions were off) gets a fresh pending row with the
 /// same precomputed storage key [`enqueue_caption_jobs`] would have written.
+/// Only of a recording the worker can transcribe; every other one is left as it is.
 /// English source only — translations and summaries are a later engine step.
 pub async fn rerun_source_captions(
     pool: &PgPool,
     recording_id: &str,
 ) -> Result<RerunOutcome, sqlx::Error> {
-    let storage_key: Option<String> =
-        sqlx::query_scalar(
-            "SELECT storage_key FROM mm_recordings WHERE id = $1 AND status <> 'deleted'",
-        )
-        .bind(recording_id)
-        .fetch_optional(pool)
-        .await?;
-    let Some(storage_key) = storage_key else {
+    let row: Option<(String, String, String, bool)> = sqlx::query_as(
+        "SELECT r.storage_key, r.status, r.storage_backend,
+                EXISTS (SELECT 1 FROM mm_streams s WHERE s.id = r.stream_id AND s.e2ee_enabled)
+           FROM mm_recordings r WHERE r.id = $1 AND r.status <> 'deleted'",
+    )
+    .bind(recording_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some((storage_key, status, storage_backend, encrypted)) = row else {
         return Ok(RerunOutcome::NoRecording);
     };
+    match status.as_str() {
+        "ready" => {}
+        "failed" => {
+            return Ok(RerunOutcome::NotPossible("This recording failed, so no captions can be made of it."));
+        }
+        _ => return Ok(RerunOutcome::NotFinished),
+    }
+    if storage_backend != "local" {
+        return Ok(RerunOutcome::NotPossible(
+            "Captions can only be made of recordings that are stored on this server.",
+        ));
+    }
+    if encrypted {
+        return Ok(RerunOutcome::NotPossible(
+            "This recording is of an end-to-end encrypted stream, so no captions can be made of it.",
+        ));
+    }
     let key = vtt_storage_key(&storage_key, SOURCE_LANG);
-    sqlx::query(
+    // The conditions again, with the row locked: a deletion comes before this, or after it and
+    // then ends the job.
+    let queued = sqlx::query(&format!(
         "INSERT INTO mm_recording_captions (recording_id, lang, kind, status, storage_key, error) \
-         VALUES ($1, $2, 'source', 'pending', $3, NULL) \
+         SELECT r.id, $2, 'source', 'pending', $3, NULL FROM mm_recordings r \
+          WHERE r.id = $1 AND {CAPTIONABLE} FOR SHARE OF r \
          ON CONFLICT (recording_id, lang, kind) DO UPDATE \
-            SET status = 'pending', error = NULL, updated_at = now()",
-    )
+            SET status = 'pending', error = NULL, updated_at = now()"
+    ))
     .bind(recording_id)
     .bind(SOURCE_LANG)
     .bind(&key)
     .execute(pool)
     .await?;
+    if queued.rows_affected() == 0 {
+        return Ok(RerunOutcome::NoRecording);
+    }
     Ok(RerunOutcome::ResetToPending)
 }
 

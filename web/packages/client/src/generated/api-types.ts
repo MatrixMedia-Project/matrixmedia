@@ -888,9 +888,12 @@ export interface paths {
          * @description Resets the recording's English source caption row to `pending` (with
          *     a clear error) so mm-caption-worker transcribes it again; a recording
          *     that never got a row gains a fresh pending one. Admin (operator)
-         *     only: the demo role is refused. An unknown recording id gets 404. A
-         *     server without a Postgres backend answers 501
-         *     (MM_FEATURE_DISABLED).
+         *     only: the demo role is refused. An unknown or deleted recording id
+         *     gets 404. Captions are made of finished recordings only: another one
+         *     is refused with 409 `MM_STREAM_ACTIVE`. One that failed, is stored
+         *     elsewhere or is of an encrypted stream gets 400
+         *     `MM_INVALID_REQUEST`, and the message says why. A server without a
+         *     Postgres backend answers 501 (MM_FEATURE_DISABLED).
          */
         post: operations["rerunRecordingCaptions"];
         delete?: never;
@@ -4414,8 +4417,26 @@ export interface operations {
                     "application/json": components["schemas"]["OkResponse"];
                 };
             };
+            /** @description Captions cannot be made of this recording (`MM_INVALID_REQUEST`). */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["NotFound"];
+            /** @description The recording is not finished (`MM_STREAM_ACTIVE`). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             501: components["responses"]["FeatureDisabled"];
         };
     };

@@ -306,7 +306,9 @@ paths:
       description: |-
         Admin (operator) only: the demo role is refused, like every other
         acting admin endpoint. A caller without a Postgres backend gets 501
-        (MM_FEATURE_DISABLED); an unknown recording id gets 404.
+        (MM_FEATURE_DISABLED); an unknown or deleted recording id gets 404. A
+        recording that is not finished gets 409, and one that captions cannot be
+        made of (failed, stored elsewhere, or of an encrypted stream) 400.
       operationId: rerun_recording_captions
       parameters:
       - name: id
@@ -322,6 +324,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/RerunCaptionsResponse'
+        '400':
+          description: 'MM_INVALID_REQUEST: captions cannot be made of this recording; the message says why'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
           description: Missing/invalid admin credential or demo role
           content:
@@ -330,6 +338,12 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '404':
           description: Recording not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: 'MM_STREAM_ACTIVE: the recording is not finished'
           content:
             application/json:
               schema:

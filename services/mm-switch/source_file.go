@@ -53,6 +53,10 @@ func parseIVFHeader(r io.Reader) (*ivfHeader, error) {
 	}, nil
 }
 
+// maxIVFFrame is far more than any VP8 picture takes. A damaged file can claim up to 4 GB, and
+// the process ends when it asks for more memory than there is.
+const maxIVFFrame = 64 << 20
+
 // readIVFFrame returns (frame bytes, raw PTS in timebase ticks, error).
 func readIVFFrame(r io.Reader) ([]byte, uint64, error) {
 	var hdr [12]byte
@@ -61,6 +65,9 @@ func readIVFFrame(r io.Reader) ([]byte, uint64, error) {
 	}
 	size := binary.LittleEndian.Uint32(hdr[0:4])
 	pts := binary.LittleEndian.Uint64(hdr[4:12])
+	if size > maxIVFFrame {
+		return nil, 0, fmt.Errorf("ivf: a frame of %d bytes", size)
+	}
 	frame := make([]byte, size)
 	if _, err := io.ReadFull(r, frame); err != nil {
 		return nil, 0, err

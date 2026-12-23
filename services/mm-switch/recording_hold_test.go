@@ -75,22 +75,18 @@ func TestAFailedRecordingIsInUseUntilItsWriterIsGone(t *testing.T) {
 	dir := useRecordingsDir(t)
 	src := recordOnStream1(t, "F_rec2")
 	rec := mediaSwitch.GetRecorder("stream-1")
-	stub := &stubBlockWriter{blockCh: make(chan struct{})}
+	stuck := &orderWriter{entered: make(chan struct{}, 1), gate: make(chan struct{})}
 	rec.mu.Lock()
-	rec.audioTrack = stub
+	rec.audioTrack = stuck
 	rec.mu.Unlock()
 	src.ingest(&seqWindow{}, "audio", makeOpusPkt(1, 0))
-	waitFor(t, "the writer to take the packet", func() bool {
-		rec.mu.Lock()
-		defer rec.mu.Unlock()
-		return rec.audio.section != 0
-	})
+	<-stuck.entered // not only taken by the writer: it hangs in the write
 
 	rec.markFailed("test", false)
 	if code := deleteRecording(t, "F_rec2"); code != http.StatusConflict {
 		t.Fatalf("delete while the writer hangs answered %d, want 409", code)
 	}
-	close(stub.blockCh)
+	close(stuck.gate)
 	waitDeleted(t, dir, "F_rec2")
 }
 

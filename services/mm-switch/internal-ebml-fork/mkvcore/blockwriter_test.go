@@ -398,6 +398,72 @@ func TestBlockWriter_ErrorHandling(t *testing.T) {
 	}
 }
 
+// closeErrorWriter is an errorWriter that also fails to close.
+type closeErrorWriter struct {
+	errorWriter
+}
+
+func (w *closeErrorWriter) Close() error {
+	return io.ErrClosedPipe
+}
+
+// MatrixMedia FORK NOTE (2026-12-22): after a fatal error neither Write nor Close may block,
+// whichever track is written, and an error of closing the output is reported.
+func TestBlockWriter_GoesOnAfterFatal(t *testing.T) {
+	for name, opts := range map[string][]BlockWriterOption{
+		"WithoutInterceptor": nil,
+		"WithSorter": {WithBlockInterceptor(MustBlockInterceptor(
+			NewMultiTrackBlockSorter(WithMaxDelayedPackets(4), WithSortRule(BlockSorterWriteOutdated)),
+		))},
+	} {
+		for when, blocksBefore := range map[string]int{"AtTheFirstBlock": 0, "Later": 3} {
+			opts, blocksBefore := opts, blocksBefore
+			t.Run(name+when, func(t *testing.T) {
+				w := &closeErrorWriter{errorWriter{wrote: make(chan struct{}, 1)}}
+				var mu sync.Mutex
+				var fatal []error
+				ws, err := NewSimpleBlockWriter(w, []TrackDescription{{TrackNumber: 1}, {TrackNumber: 2}},
+					append(opts, WithOnFatalHandler(func(err error) {
+						mu.Lock()
+						defer mu.Unlock()
+						fatal = append(fatal, err)
+					}))...)
+				if err != nil {
+					t.Fatalf("Failed to create BlockWriter: '%v'", err)
+				}
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					for i := 0; i < 50; i++ {
+						if i == blocksBefore {
+							w.setError(bytes.ErrTooLarge)
+						}
+						for _, track := range ws {
+							if _, err := track.Write(true, int64(i), []byte{0x01, 0x02}); err != nil {
+								t.Errorf("Failed to Write: '%v'", err)
+							}
+						}
+					}
+					for _, track := range ws {
+						track.Close()
+					}
+				}()
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+					t.Fatal("Write or Close blocks after a fatal error")
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				// One for the block, one for the last cluster and one for closing.
+				if len(fatal) != 3 || !errs.Is(fatal[0], bytes.ErrTooLarge) || !errs.Is(fatal[2], io.ErrClosedPipe) {
+					t.Errorf("Unexpected fatal errors: %v", fatal)
+				}
+			})
+		}
+	}
+}
+
 func TestBlockWriter_WithMaxKeyframeInterval(t *testing.T) {
 	buf := buffercloser.New()
 

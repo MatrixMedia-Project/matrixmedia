@@ -6,7 +6,8 @@ go 1.25.0
 // CodecPrivate before TrackType in EBML, which trips ExoPlayer's
 // MatroskaExtractor with "Missing CodecPrivate for codec A_OPUS".
 // We replace upstream with an in-tree fork that reorders the struct
-// fields. See internal-ebml-fork/webm/webm.go for the change.
+// fields. See internal-ebml-fork/webm/webm.go for the change, and
+// internal-ebml-fork/README.md for all of them.
 replace github.com/at-wat/ebml-go => ./internal-ebml-fork
 
 require (

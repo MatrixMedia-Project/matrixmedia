@@ -29,6 +29,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -51,8 +52,8 @@ const (
 	RecordingActive   RecordingState = "recording"
 	RecordingPaused   RecordingState = "paused"
 	RecordingFinished RecordingState = "finished"
-	// RecordingFailed: the recorder hit a panic or a persistent write
-	// error and gave up. The partial .webm is kept on disk for salvage.
+	// RecordingFailed: the recorder hit a panic or an error of the disk
+	// and gave up. The partial .webm is kept on disk for salvage.
 	// The string deliberately matches the 'failed' value mm-core's
 	// mm_recordings_status_check constraint already permits (V016), so
 	// the control plane can adopt it without a schema change.
@@ -63,10 +64,11 @@ const (
 // (ADR-04 Phase 1 rollback flag):
 //   - "async" (default): packets are handed to a per-recorder writer
 //     goroutine through a bounded queue; disk I/O never runs on the
-//     fan-out goroutine, write-error streaks fail the recording.
+//     fan-out goroutine.
 //   - "inline": legacy pre-Phase-1 behavior — assembly + disk writes
-//     happen synchronously on the fan-out goroutine, write errors are
-//     logged only.
+//     happen synchronously on the fan-out goroutine.
+//
+// In both, an error of the disk fails the recording (see fileFailed).
 const (
 	recorderIsolationEnv = "MM_SWITCH_RECORDER_ISOLATION"
 	recorderModeAsync    = "async"
@@ -186,6 +188,9 @@ type WebMRecorder struct {
 	// inlineMu held may wait for the source's lock: not unsubscribing, not RequestKeyframe.
 	inlineMu sync.Mutex
 
+	// fileErr is the first error of the disk, or of closing the file. Guarded by mu.
+	fileErr error
+
 	// Consecutive block-write failures (guarded by mu). Reset on any
 	// successful write; reaching recorderWriteErrorThreshold in async
 	// mode flips the recording to RecordingFailed.
@@ -245,6 +250,10 @@ func createRecordingFile(path string) (*os.File, error) {
 	}
 	return f, nil
 }
+
+// recordingOutput is what the muxer writes a recording to: its file. A variable so that tests
+// can make the disk fail.
+var recordingOutput = func(f *os.File) io.WriteCloser { return f }
 
 // NewWebMRecorder creates the output file (errRecordingExists if there is one), writes the WebM header (EBML
 // + Tracks), starts subscribed in active state, and returns the
@@ -317,7 +326,15 @@ func NewWebMRecorder(id, path string, src *WebRTCSource, whenClosed func()) (*We
 			},
 		},
 	}
-	ws, err := webm.NewSimpleBlockWriter(f, tracks, mkvcore.WithBlockInterceptor(
+	var r *WebMRecorder // set before the first block; it stays nil when the recording does not begin
+	ws, err := webm.NewSimpleBlockWriter(recordingOutput(f), tracks, mkvcore.WithOnFatalHandler(
+		// Without a handler the muxer panics, and every live stream goes down with the process.
+		func(err error) {
+			if r != nil {
+				r.fileFailed(err)
+			}
+		},
+	), mkvcore.WithBlockInterceptor(
 		// A block that is late all the same is written where it belongs. Dropping one
 		// inter-frame would spoil the picture up to the next keyframe.
 		mkvcore.MustBlockInterceptor(mkvcore.NewMultiTrackBlockSorter(
@@ -339,7 +356,7 @@ func NewWebMRecorder(id, path string, src *WebRTCSource, whenClosed func()) (*We
 		return nil, fmt.Errorf("webm: expected 2 tracks, got %d", len(ws))
 	}
 	mode := recorderIsolationMode()
-	r := &WebMRecorder{
+	r = &WebMRecorder{
 		id:         id,
 		path:       path,
 		source:     src,
@@ -529,6 +546,7 @@ func (r *WebMRecorder) markFailed(reason string, fromWriter bool) {
 			}
 		}
 	}
+	r.waitInline()
 	if vt != nil {
 		vt.Close()
 	}
@@ -537,6 +555,34 @@ func (r *WebMRecorder) markFailed(reason string, fromWriter bool) {
 	}
 	r.fileClosed()
 	log.Printf("[recorder:%s] FAILED (%s) — partial file kept at %s", r.id, reason, r.path)
+}
+
+// waitInline waits, in inline mode, until no packet is on its way to the tracks any more. The
+// recording is marked closed by then, so none follows. Unsubscribing waits for them too, but
+// there is no subscription to end while the recorder is just subscribing.
+func (r *WebMRecorder) waitInline() {
+	if !r.async {
+		r.inlineMu.Lock()
+		defer r.inlineMu.Unlock()
+	}
+}
+
+// fileFailed ends the recording because its file cannot be written: the disk is full, broken
+// or gone. One error is enough, since it can leave half a block behind. The muxer calls it, for
+// every error, on the goroutine that closing the tracks waits for, so markFailed needs one of
+// its own.
+func (r *WebMRecorder) fileFailed(err error) {
+	r.mu.Lock()
+	first := r.fileErr == nil
+	if first {
+		r.fileErr = err
+	}
+	r.mu.Unlock()
+	if !first {
+		return
+	}
+	recorderWriteErrorsTotal.Inc()
+	go r.markFailed(fmt.Sprintf("the file cannot be written: %v", err), false)
 }
 
 // fileClosed ends the recording for everybody else, once the tracks are closed: whenClosed
@@ -699,6 +745,7 @@ func (r *WebMRecorder) closeFile() bool {
 				r.id, recorderDrainTimeout)
 		}
 	}
+	r.waitInline()
 
 	// Write out the frames still waiting in the sample builder (it holds
 	// each frame until the next packet confirms it complete).
@@ -733,6 +780,20 @@ func (r *WebMRecorder) closeFile() bool {
 	}
 	if at != nil {
 		at.Close()
+	}
+	r.mu.Lock()
+	fileErr := r.fileErr
+	if fileErr != nil {
+		// The last blocks are written only now, and markFailed comes too late for them.
+		r.state = RecordingFailed
+	}
+	r.mu.Unlock()
+	if fileErr != nil {
+		r.fileClosed()
+		r.waitClosed()
+		log.Printf("[recorder:%s] FAILED (the file could not be completed: %v) — partial file kept at %s",
+			r.id, fileErr, r.path)
+		return false
 	}
 	// Record the finalised file size + playback duration so the status
 	// endpoint can hand them to mm-core (size_bytes / duration_ms).
@@ -1041,8 +1102,10 @@ func (r *WebMRecorder) admitVP8Locked(smp *media.Sample) (keyframe bool, tsMs in
 	return keyframe, tsMs, true, askKey
 }
 
-// noteWriteResult tracks block-write outcomes. Any error increments the
-// write-error counter; in async mode a streak of
+// noteWriteResult tracks what the tracks say about a block. The muxer's own never say
+// anything: they take a block and write it later, so the disk's errors come out in fileFailed.
+//
+// Any error increments the write-error counter; in async mode a streak of
 // recorderWriteErrorThreshold consecutive failures flips the recording
 // to RecordingFailed instead of logging forever (the pre-Phase-1
 // behavior let a disk-full recording die silently and still be marked

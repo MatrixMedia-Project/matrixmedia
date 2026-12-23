@@ -206,6 +206,11 @@ func NewSimpleBlockWriter(w0 io.WriteCloser, tracks []TrackDescription, opts ...
 		runningPos := posAfterHeader
 		var cuePoints []cuePoint
 
+		// MatrixMedia FORK NOTE (2026-12-22): after a fatal error the blocks are still
+		// taken, and dropped, until the tracks are closed. Upstream stops taking them,
+		// and then the next Write blocks for ever.
+		failed := false
+
 		defer func() {
 			// Finalize WebM
 			if tc0 == invalidTimestamp {
@@ -256,7 +261,12 @@ func NewSimpleBlockWriter(w0 io.WriteCloser, tracks []TrackDescription, opts ...
 				}
 			}
 
-			w.Close()
+			// MatrixMedia FORK NOTE (2026-12-22): upstream ignores this error.
+			if err := w.Close(); err != nil {
+				if options.onFatal != nil {
+					options.onFatal(err)
+				}
+			}
 			<-fin // read one data to release blocked Close()
 		}()
 
@@ -266,6 +276,9 @@ func NewSimpleBlockWriter(w0 io.WriteCloser, tracks []TrackDescription, opts ...
 			case <-closed:
 				break L_WRITE
 			case f := <-ch:
+				if failed {
+					continue
+				}
 				if tc0 == invalidTimestamp {
 					tc0 = f.timestamp
 				}
@@ -301,7 +314,8 @@ func NewSimpleBlockWriter(w0 io.WriteCloser, tracks []TrackDescription, opts ...
 						if options.onFatal != nil {
 							options.onFatal(err)
 						}
-						return
+						failed = true
+						continue
 					}
 				}
 				if tc <= -0x7FFF {
@@ -327,7 +341,7 @@ func NewSimpleBlockWriter(w0 io.WriteCloser, tracks []TrackDescription, opts ...
 					if options.onFatal != nil {
 						options.onFatal(err)
 					}
-					return
+					failed = true
 				}
 			}
 		}

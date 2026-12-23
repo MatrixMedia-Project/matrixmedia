@@ -66,13 +66,12 @@ var recorderPanicsTotal = promauto.NewCounter(
 	},
 )
 
-// WebM block-write failures (e.g. ENOSPC, stalled volume). In async
-// mode a streak of these flips the recording to the failed state; in
-// legacy inline mode they are logged only (pre-Phase-1 behavior).
+// Recordings that could not be created or written (e.g. ENOSPC, a volume
+// that is gone). The first error ends the recording, so each counts once.
 var recorderWriteErrorsTotal = promauto.NewCounter(
 	prometheus.CounterOpts{
 		Name: "mm_switch_recorder_write_errors_total",
-		Help: "WebM block write failures across all recorders.",
+		Help: "Recordings that could not be created or written because of a disk error.",
 	},
 )
 

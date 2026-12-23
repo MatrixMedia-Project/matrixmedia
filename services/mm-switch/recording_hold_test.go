@@ -200,6 +200,83 @@ func TestCaptionsTurnedOnDuringAPauseWaitForTheRecording(t *testing.T) {
 	waitDeleted(t, dir, "F_rec4")
 }
 
+// Captions are turned on while the recording is paused or closed. Whoever does that finds no
+// captions to stop, because they are only just beginning.
+func TestCaptionsThatBeginWhileTheRecordingStops(t *testing.T) {
+	for name, stop := range map[string]func(rec *WebMRecorder){
+		"paused": func(rec *WebMRecorder) {
+			rec.pauseForHold()
+			mediaSwitch.PauseCaptionRecording("stream-1")
+		},
+		"closed": (*WebMRecorder).Finalise,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("PATH", "") // nothing is converted
+			dir := useRecordingsDir(t)
+			src := recordOnStream1(t, "F_rec6")
+			rec := mediaSwitch.GetRecorder("stream-1")
+			rec.mu.Lock()
+			unsub := rec.unsubFn
+			rec.unsubFn = nil // closing must not wait for the source, which is locked below
+			rec.mu.Unlock()
+			defer unsub()
+
+			src.mu.RLock() // the captions are attached, but cannot listen to the source yet
+			var tap *captionTap
+			begun := make(chan struct{})
+			go func() { defer close(begun); tap = captionsOn(t) }()
+			waitFor(t, "the captions to begin", func() bool {
+				mediaSwitch.mu.RLock()
+				defer mediaSwitch.mu.RUnlock()
+				return mediaSwitch.captionTaps["stream-1"] != nil
+			})
+			stop(rec)
+			src.mu.RUnlock()
+			<-begun
+			defer mediaSwitch.StopCaptionTap("stream-1")
+			tap.mu.Lock()
+			stored := tap.winOpen
+			tap.mu.Unlock()
+			if stored {
+				t.Errorf("the captions are stored though the recording is %s", rec.State())
+			}
+			rec.Finalise()
+			waitDeleted(t, dir, "F_rec6")
+		})
+	}
+}
+
+// The recording failed a while ago, and mm-core asks now how it ended. Its captions file is
+// written for that answer, so until then the files cannot be deleted.
+func TestAFinaliseOfAClosedRecordingHoldsItsFiles(t *testing.T) {
+	dir := useRecordingsDir(t)
+	recordOnStream1(t, "F_rec7")
+	rec := mediaSwitch.GetRecorder("stream-1")
+	tap := captionsOn(t)
+	defer mediaSwitch.StopCaptionTap("stream-1")
+	tap.mu.Lock()
+	tap.clockSec, tap.pending, tap.pendingT0, tap.pendingT1 = 10, "spoken", 1, 2
+	tap.mu.Unlock()
+	rec.markFailed("test", false)
+	<-rec.done
+
+	tap.mu.Lock() // the finalise waits here for the captions
+	var code int
+	var body map[string]any
+	answered := make(chan struct{})
+	go func() { defer close(answered); code, body = finaliseStream1(t, "") }()
+	waitFor(t, "the finalise", func() bool { return recorderState(t, "stream-1") == "none" })
+	if code := deleteRecording(t, "F_rec7"); code != http.StatusConflict {
+		t.Errorf("delete before the captions file is written: %d, want 409", code)
+	}
+	tap.mu.Unlock()
+	<-answered
+	if code != http.StatusOK || body["state"] != "failed" || body["live_vtt"] == nil {
+		t.Errorf("%d %v, want 200 failed with the captions file", code, body)
+	}
+	waitDeleted(t, dir, "F_rec7")
+}
+
 // Without its source a recording gets nothing more: it is closed. mm-core may ask only
 // afterwards how it ended, because an encoder that hangs up removes its source itself.
 func TestRemovingASourceClosesItsRecording(t *testing.T) {

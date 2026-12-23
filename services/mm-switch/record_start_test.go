@@ -393,6 +393,31 @@ func TestARecordingThatFailsWhileItStartsIsNotAnnounced(t *testing.T) {
 	})
 }
 
+// The first packets can end a recorder before it knows how to leave the source, and also while
+// it moves to another one.
+func TestARecorderThatGaveUpDoesNotStayOnTheSource(t *testing.T) {
+	src := newTestWebRTCSource("stream-1")
+	rec := newTestRecorder(t, src, "S_rec1")
+	rec.markFailed("test", false)
+	if rec.subscribeTo(src) || subscribed(src, "recorder-S_rec1") {
+		t.Error("a recorder that has failed still gets the packets of the source")
+	}
+}
+
+func TestUnregisteringARecorderKeepsItsSuccessor(t *testing.T) {
+	ms := NewMediaSwitch()
+	first, second := &WebMRecorder{id: "S_rec1"}, &WebMRecorder{id: "S_rec2"}
+	ms.RegisterRecorder("stream-1", second)
+	ms.UnregisterRecorder("stream-1", first)
+	if ms.GetRecorder("stream-1") != second {
+		t.Error("the recorder of the next recording is gone")
+	}
+	ms.UnregisterRecorder("stream-1", second)
+	if ms.GetRecorder("stream-1") != nil {
+		t.Error("its own recorder is still there")
+	}
+}
+
 func finaliseStream1(t *testing.T, body string) (int, map[string]any) {
 	t.Helper()
 	return call(t, roleServer, "POST", "/api/sources/stream-1/record/finalise", body)

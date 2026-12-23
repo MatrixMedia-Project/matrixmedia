@@ -6461,6 +6461,7 @@ async fn get_recording(
         (status = 401, description = "Missing/invalid MM JWT", body = ErrorResponse),
         (status = 403, description = "Caller is not the recording host", body = ErrorResponse),
         (status = 404, description = "Recording not found", body = ErrorResponse),
+        (status = 409, description = "MM_STREAM_ACTIVE: the recording is still running; end the stream first", body = ErrorResponse),
     ),
     security(("mm_jwt" = [])),
 )]
@@ -6488,7 +6489,12 @@ async fn delete_recording(
         .into());
     }
 
-    crate::recording_files::delete_recording(&state, &recording).await?;
+    crate::recording_files::delete_recording(
+        &state,
+        &recording,
+        crate::recording_files::Deletion::Finished,
+    )
+    .await?;
 
     Ok(Json(OkResponse { ok: true }))
 }

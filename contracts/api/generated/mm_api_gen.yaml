@@ -425,6 +425,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: 'MM_STREAM_ACTIVE: the recording is still running; end the stream first'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
       security:
       - mm_jwt: []
   /_mm/client/v1/recordings/{recording_id}/paywall:

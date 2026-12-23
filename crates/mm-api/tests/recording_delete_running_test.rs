@@ -387,6 +387,35 @@ async fn a_takedown_outlives_one_failure_of_the_database() {
     }
 }
 
+/// A moderator's connection breaks while the action is under way: it is carried out and noted
+/// all the same. Half-way the recorder is stopped and the row does not say so.
+#[tokio::test]
+async fn a_takedown_is_carried_out_when_the_moderator_hangs_up() {
+    let rig = rig_or_skip!(false);
+    rig.row("rec1", "recording").await;
+    rig.set_recorder("rec1", "recording");
+    let mut busy = rig.s.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM mm_recordings WHERE id = $1 FOR UPDATE")
+        .bind(rig.id("rec1"))
+        .execute(&mut *busy)
+        .await
+        .unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(300), rig.takedown("rec1")).await.is_err());
+    busy.rollback().await.unwrap();
+
+    let noted = "SELECT count(*) FROM mm_moderation_actions WHERE target_id = $1";
+    for _ in 0..100 {
+        let noted: i64 =
+            sqlx::query_scalar(noted).bind(rig.id("rec1")).fetch_one(&rig.s.pool).await.unwrap();
+        if noted == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(rig.rows().await, ["rec1 deleted"]);
+    assert!(rig.recorder().is_none_or(|r| r.state != "recording"));
+}
+
 /// The host goes on with a paused recording while it is being taken down.
 #[tokio::test]
 async fn a_takedown_and_a_press_at_once_leave_the_recording_deleted() {

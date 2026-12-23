@@ -226,9 +226,9 @@ pub(crate) fn operator_id(admin: &AdminAuth, state: &SharedState) -> String {
 // ===========================================================================
 
 /// Force-stop a live stream through the shared end path, like `admin::force_stop_stream`:
-/// the open recordings are finalised but withheld (hidden, never announced) — the
-/// moderator publishes one with `unhide_recording`. Returns the withheld recording ids
-/// for the audit log.
+/// its recordings, every part of the broadcast, are finalised but withheld (hidden, never
+/// announced) — the moderator publishes one with `unhide_recording`. Returns the withheld
+/// recording ids for the audit log.
 async fn actuate_force_stop_stream(
     state: &SharedState,
     stream_id: &str,
@@ -471,11 +471,22 @@ struct ApplyActionRequest {
 }
 
 /// `POST /moderation/actions` — apply a takedown/moderation action, then record
-/// it in the append-only audit log.
+/// it in the append-only audit log. An action that has begun is carried out and
+/// recorded also when the moderator's connection breaks.
 async fn apply_action(
     admin: AdminAuth,
     State(state): State<SharedState>,
     Json(req): Json<ApplyActionRequest>,
+) -> Result<Json<Value>, ApiError> {
+    tokio::spawn(carry_out(admin, state, req))
+        .await
+        .map_err(|e| MMError::Internal(format!("moderation action: {e}")))?
+}
+
+async fn carry_out(
+    admin: AdminAuth,
+    state: SharedState,
+    req: ApplyActionRequest,
 ) -> Result<Json<Value>, ApiError> {
     require_operator(&admin)?;
 

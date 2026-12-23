@@ -347,7 +347,8 @@ async fn get_stream(
 ///
 /// Runs the shared end path with the recordings withheld
 /// ([`crate::stream_lifecycle::RecordingRelease::Withhold`]): the stream's open recordings
-/// are closed on the switch and finalised but hidden, never announced; the switch source
+/// are closed on the switch and finalised but hidden, never announced, and so are the parts
+/// of the broadcast that were closed before; the switch source
 /// and the SFU room are removed. Answers `{"ok": true, "withheld_recordings": [ids]}` —
 /// publish one with the moderation `unhide_recording` action. Ending an already-ended
 /// stream repeats only the media cleanup.

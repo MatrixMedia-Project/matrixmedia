@@ -53,7 +53,7 @@ func NewRelay(id, lkURL, apiKey, apiSecret, roomName, identity string) (*Relay, 
 		APISecret:           apiSecret,
 		RoomName:            roomName,
 		ParticipantIdentity: identity,
-	}, &lksdk.RoomCallback{})
+	}, &lksdk.RoomCallback{}, lksdk.WithConnectTimeout(liveKitJoinTimeout))
 	if err != nil {
 		return nil, err
 	}

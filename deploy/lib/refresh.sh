@@ -20,7 +20,7 @@
 
 MM_DEPLOY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MM_DB_CONFIGS="config/mm-postgres-pg_hba.conf config/mm-postgres-postgresql.conf"
-MM_DB_WAIT=60      # seconds mm-postgres gets to take logins again after its restart
+: "${MM_DB_WAIT:=60}"      # seconds mm-postgres gets to take logins again after its restart
 
 # _in WORD LIST -- 0 when WORD is one of the space-separated words of LIST.
 _in() { case " $2 " in *" $1 "*) return 0 ;; esac; return 1; }
@@ -121,33 +121,86 @@ refresh_plan() {
   "${REFRESH_DC[@]}" config -q || { warn "docker compose does not accept the new docker-compose.yml (see above)"; return 1; }
 }
 
-# refresh_clean -- remove the files refresh_plan made: they hold secrets.
-refresh_clean() { local d; d="$(_stage_dir)"; rm -rf "${d:?}"; }
+# ── taking it back ───────────────────────────────────────────────────────────
+#
+# Before the first live file changes, _stage_dir gets a copy of each under old/ and a list of
+# them, `undo`: "old <path>", or "none <path>" for a file that did not exist. While the list is
+# there, the live files may be partly new and partly old. It goes when all of them are new, or
+# all are old again. A run that was killed leaves it to the next one (refresh_recover).
 
-# _refresh_undo FILES -- put back what refresh_apply replaced, with the record as it was.
-_refresh_undo() {
-  local f old; old="$(_stage_dir)/old"
-  for f in $1; do
-    if [ -e "$old/$f" ]; then put_rendered "$f" "$old/$f" || warn "$MM_ROOT/$f could not be put back; it is in the backup"
-    else rm -f "${MM_ROOT:?}/${f:?}"; fi
-  done
+# refresh_clean -- remove the files refresh_plan made: they hold secrets. While a file from
+# before still has to be put back, they stay.
+refresh_clean() { local d; d="$(_stage_dir)"; [ -e "$d/undo" ] || rm -rf "${d:?}"; }
+
+_refresh_note_old() {
+  local dir f; dir="$(_stage_dir)"
+  for f in $REFRESH_PUT; do
+    if [ -e "$MM_ROOT/$f" ]; then
+      mkdir -p "$dir/old/$(dirname "$f")" || return 1
+      cp -p "$MM_ROOT/$f" "$dir/old/$f" || return 1
+      echo "old $f" || return 1
+    else echo "none $f" || return 1; fi
+  done > "$dir/undo.part" || return 1
+  sync       # on the disk before a live file is touched, should the power fail
+  mv "$dir/undo.part" "$dir/undo"
 }
+
+# _begins FILE WHOLE -- 0 when FILE is missing, or is WHOLE or the first part of it: a write
+# that broke off.
+_begins() { [ ! -s "$1" ] || head -c "$(( $(wc -c < "$1") ))" "$2" 2>/dev/null | cmp -s - "$1"; }
+
+# _refresh_undo [restart] -- put back what refresh_apply has replaced, with the record as it
+# was. With `restart`, mm-postgres may run with its new files already: start it again. Non-zero
+# when a file could not be put back; the list stays then.
+_refresh_undo() {
+  local dir how f live db=0 rc=0
+  dir="$(_stage_dir)"
+  [ -e "$dir/undo" ] || return 0
+  while read -r how f; do
+    live="$MM_ROOT/$f"
+    if _in "$f" "$MM_DB_CONFIGS"; then db=1; fi
+    if [ "$how" = old ] && cmp -s "$dir/old/$f" "$live"; then
+      _note_sum .rendered "$f" "$(_sha256 "$live")" || true
+    elif ! _begins "$live" "$dir/new/$f" && ! _begins "$live" "$dir/old/$f"; then
+      warn "$live was changed after that run, so it stays as it is"
+    elif [ "$how" = none ]; then rm -f "$live"
+    elif ! put_rendered "$f" "$dir/old/$f"; then
+      warn "$live could not be put back. The one from before is $dir/old/$f; the next mmctl upgrade puts it back before it does anything else"
+      rc=1
+    fi
+  done < "$dir/undo"
+  if [ "$db" = 1 ] && [ "${1:-}" = restart ]; then docker restart "$MM_PG_APP_CONTAINER" >/dev/null || true; fi
+  [ "$rc" -ne 0 ] || rm -f "$dir/undo"
+  return "$rc"
+}
+
+# refresh_recover -- when the last run was killed while it replaced files: put the ones from
+# before back. A new run comes here first, before its backup: that would otherwise hold the half-
+# done state, and a pg_hba.conf nobody has checked would count as the right one.
+refresh_recover() {
+  if [ -e "$(_stage_dir)/undo" ]; then
+    warn "the last run was cut off while it replaced configuration files. The ones from before it come back first."
+    _refresh_undo restart || die "not every file could be put back (see above). Is the disk full? Nothing else was done."
+    _database_answers 0 || warn "mm-postgres does not take logins: see mmctl logs mm-postgres"
+  fi
+  refresh_clean
+}
+
+# start_run WHAT -- how every run begins that makes files from the templates.
+start_run() { lock_server "$1"; refresh_recover; }
 
 # refresh_apply -- carry out refresh_plan. mm-postgres's files come first, on their own. Non-zero
 # when a file could not be put in place; the old ones are back then.
 refresh_apply() {
-  local dir f sum put=""
+  local dir f sum
   dir="$(_stage_dir)"
-  for f in $REFRESH_PUT; do
-    mkdir -p "$dir/old/$(dirname "$f")" || return 1
-    if [ -e "$MM_ROOT/$f" ]; then cp -p "$MM_ROOT/$f" "$dir/old/$f" || return 1; fi
-  done
+  if [ -n "$REFRESH_PUT" ]; then _refresh_note_old || return 1; fi
   _refresh_database || return 1
   for f in $REFRESH_PUT; do
     if _in "$f" "$MM_DB_CONFIGS"; then continue; fi
-    put="$put $f"
-    if ! put_rendered "$f" "$dir/new/$f"; then _refresh_undo "$put"; return 1; fi
+    if ! put_rendered "$f" "$dir/new/$f"; then _refresh_undo restart || true; return 1; fi
   done
+  rm -f "$dir/undo"
   for f in $REFRESH_SAME; do _note_sum .rendered "$f" "$(_sha256 "$dir/new/$f")" || true; done
   for f in $REFRESH_SAME $REFRESH_PUT; do rm -f "${MM_ROOT:?}/${f:?}.mm-new"; done
 
@@ -221,22 +274,25 @@ _refresh_database() {
   # not fail here for it.
   if _core_can_log_in; then core=1; fi
   for f in $put; do
-    if ! put_rendered "$f" "$(_stage_dir)/new/$f"; then _refresh_undo "$put"; return 1; fi
+    if ! put_rendered "$f" "$(_stage_dir)/new/$f"; then _refresh_undo || true; return 1; fi
   done
   if [ -n "$put" ]; then back=" The files from before are back."; fi
 
   if ! bad="$(_app_psql "SELECT 'line ' || line_number || ': ' || error FROM pg_hba_file_rules WHERE error IS NOT NULL")" || [ -n "$bad" ]; then
-    _refresh_undo "$put"
+    _refresh_undo || back=""
     warn "Postgres cannot use $MM_ROOT/config/mm-postgres-pg_hba.conf: ${bad:-it could not be asked}.$back"
     return 1
   fi
-  if restart_config_users matrixmedia "$MM_PG_APP_CONTAINER" && _database_answers "$core"; then return 0; fi
+  log "mm-postgres starts with its changed files now. Checking that it takes logins: up to $MM_DB_WAIT seconds."
+  # Always, not only when the times say so (restart_config_users): a server that still runs with
+  # the old rules would pass this check, whatever is in the new ones.
+  if docker restart "$MM_PG_APP_CONTAINER" >/dev/null && _database_answers "$core"; then return 0; fi
   if [ -z "$put" ]; then
+    _refresh_undo || true
     warn "mm-postgres does not take logins with its files in $MM_ROOT/config, which mmctl did not write: see mmctl logs mm-postgres"
     return 1
   fi
-  _refresh_undo "$put"
-  docker restart "$MM_PG_APP_CONTAINER" >/dev/null || true
+  _refresh_undo restart || back=""
   if _database_answers "$core"; then warn "mm-postgres did not take logins with its new files (${put# }).$back It runs again."
   else warn "mm-postgres did not take logins with its new files (${put# }).$back It still does not answer: see mmctl logs mm-postgres"; fi
   return 1
@@ -266,6 +322,9 @@ refresh_summary() {
 mm_upgrade_dry_run() {
   [ -f "$MM_ROOT/.env" ] || die "no install in $MM_ROOT (no .env)"
   assert_unlocked
+  if [ -e "$(_stage_dir)/undo" ]; then
+    warn "the last run was cut off while it replaced configuration files. The next upgrade first puts the ones from before it back, so it may do more than this says."
+  fi
   local copy f rc=0 added
   find "$MM_ROOT" -maxdepth 1 -type d -name '.dry-run.*' -mmin +60 -exec rm -rf {} + || true   # of one that was killed
   MM_STAGE_DIR="$(mktemp -d "$MM_ROOT/.dry-run.XXXXXX")" || die "could not create a folder in $MM_ROOT"

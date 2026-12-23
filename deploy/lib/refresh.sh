@@ -197,8 +197,18 @@ refresh_recover() {
   refresh_clean
 }
 
+# _clear_dry_runs -- remove the folders of dry runs that were killed: they hold copies of the
+# secrets. A dry run has no lock, but its process number is in the name.
+_clear_dry_runs() {
+  local d pid
+  for d in "$MM_ROOT"/.dry-run.*; do
+    pid="${d##*/.dry-run.}"
+    if [ -d "$d" ] && ! kill -0 "${pid%%.*}" 2>/dev/null; then rm -rf "$d" || true; fi
+  done
+}
+
 # start_run WHAT -- how every run begins that makes files from the templates, or saves them.
-start_run() { lock_server "$1"; refresh_recover; }
+start_run() { lock_server "$1"; _clear_dry_runs; refresh_recover; }
 
 # refresh_apply -- carry out refresh_plan. mm-postgres's files come first, on their own. Non-zero
 # when a file could not be put in place; the old ones are back then.
@@ -341,8 +351,8 @@ mm_upgrade_dry_run() {
     warn "the last run was cut off while it replaced configuration files. The next upgrade first puts the ones from before it back, so it may do more than this says."
   fi
   local copy f rc=0 added
-  find "$MM_ROOT" -maxdepth 1 -type d -name '.dry-run.*' -mmin +60 -exec rm -rf {} + || true   # of one that was killed
-  MM_STAGE_DIR="$(mktemp -d "$MM_ROOT/.dry-run.XXXXXX")" || die "could not create a folder in $MM_ROOT"
+  _clear_dry_runs
+  MM_STAGE_DIR="$(mktemp -d "$MM_ROOT/.dry-run.$$.XXXXXX")" || die "could not create a folder in $MM_ROOT"
   trap refresh_clean EXIT
   copy="$(_stage_dir)/env"
   # The secrets this release adds do not exist yet, and a dry run must not add them: it does so

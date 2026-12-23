@@ -17,6 +17,7 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use mm_db::test_support::require_or_try_pool;
 use serde_json::{Value, json};
+use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use api_server::{ApiServer, start, start_custom, start_with, user};
@@ -390,6 +391,31 @@ async fn the_recorded_owner_must_still_manage_the_room() {
     assert_refused(&s, &owner, &room).await;
 }
 
+/// Commits `tx` as soon as another connection waits for one of its locks.
+async fn commit_when_waited_for(pool: &PgPool, mut tx: Transaction<'_, Postgres>) {
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("the connection's id");
+    let waits = async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks
+                            WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid)))",
+        )
+        .bind(pid)
+        .fetch_one(pool)
+        .await
+        .expect("read the locks")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), waits)
+        .await
+        .expect("somebody waits for the transaction");
+    tx.commit().await.expect("commit");
+}
+
 /// Two claims of an unowned room at the same moment: the one that comes second is answered
 /// like a claim of a room that already has this owner.
 #[tokio::test]
@@ -416,10 +442,6 @@ async fn of_two_claims_at_the_same_moment_the_first_counts() {
         // The first claim is written but not committed: the other one still reads a room
         // without an owner, and its own write has to wait.
         let mut tx = pool.begin().await.expect("begin");
-        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut *tx)
-            .await
-            .expect("the connection's id");
         sqlx::query(
             "INSERT INTO mm_room_stream_hosts (matrix_room_id, mode, owner_user_id, allowed_user_ids)
              VALUES ($1, 'open', $2, ARRAY[$2])",
@@ -429,27 +451,8 @@ async fn of_two_claims_at_the_same_moment_the_first_counts() {
         .execute(&mut *tx)
         .await
         .expect("the first claim");
-        let commit_when_it_waits = async {
-            let waits = async {
-                while !sqlx::query_scalar::<_, bool>(
-                    "SELECT EXISTS (SELECT 1 FROM pg_locks
-                                    WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid)))",
-                )
-                .bind(pid)
-                .fetch_one(&pool)
-                .await
-                .expect("read the locks")
-                {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            };
-            tokio::time::timeout(Duration::from_secs(60), waits)
-                .await
-                .expect("the second claim waits for the first");
-            tx.commit().await.expect("commit");
-        };
         let (answer, ()) =
-            tokio::join!(s.call("POST", &claim, Some(who), None), commit_when_it_waits);
+            tokio::join!(s.call("POST", &claim, Some(who), None), commit_when_waited_for(&pool, tx));
 
         assert_eq!(answer.0, want, "{}", answer.1);
         assert_eq!(
@@ -465,6 +468,76 @@ async fn of_two_claims_at_the_same_moment_the_first_counts() {
         .await
         .expect("the claim");
         assert_eq!(owner.as_ref(), Some(&first));
+    }
+}
+
+/// The owner saves while an administrator removes their claim: the save is refused and
+/// changes nothing, whether or not somebody else has claimed the room by then.
+#[tokio::test]
+async fn a_save_does_not_outlive_the_claim_it_was_made_under() {
+    let Some(s) = start().await else { return };
+    let pool = require_or_try_pool().await.expect("the database");
+    let (owner, next) = (user("owner"), user("next"));
+    for (claimed_again, message) in [
+        (false, "room has no owner yet"),
+        (true, "only the room owner can change permissions"),
+    ] {
+        let room = room_id();
+        for who in [&owner, &next] {
+            s.joins(who, &[room.as_str()]);
+        }
+        bot_reads(
+            &s,
+            &room,
+            &json!({ "users": { &owner: 50, &next: 50 } }),
+            &create_event("10", "@c:hs"),
+        );
+        let path = format!("/rooms/{}/stream-permissions", urlencoding::encode(&room));
+        let (status, body) = s.call("POST", &format!("{path}/claim"), Some(&owner), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // The first save after a claim is stored.
+        let save = |mode: &str| json!({ "mode": mode, "allowed_user_ids": ["@friend:hs"] });
+        let (status, body) = s.call("PUT", &path, Some(&owner), Some(save("open"))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["allowed_user_ids"], json!(["@friend:hs", owner]), "{body}");
+        assert!(rows(&s, &room).await[0].contains("@friend:hs"));
+
+        // Removed but not committed: the save still reads its own claim, then has to wait.
+        let mut tx = pool.begin().await.expect("begin");
+        sqlx::query("DELETE FROM mm_room_stream_hosts WHERE matrix_room_id = $1")
+            .bind(&room)
+            .execute(&mut *tx)
+            .await
+            .expect("remove the claim");
+        if claimed_again {
+            sqlx::query(
+                "INSERT INTO mm_room_stream_hosts (matrix_room_id, mode, owner_user_id, allowed_user_ids)
+                 VALUES ($1, 'open', $2, ARRAY[$2])",
+            )
+            .bind(&room)
+            .bind(&next)
+            .execute(&mut *tx)
+            .await
+            .expect("the next claim");
+        }
+        let ((status, body), ()) = tokio::join!(
+            s.call("PUT", &path, Some(&owner), Some(save("restricted"))),
+            commit_when_waited_for(&pool, tx)
+        );
+
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_eq!(body["error"], "MM_FORBIDDEN", "{body}");
+        assert!(body["message"].as_str().unwrap_or_default().contains(message), "{body}");
+        let stored: Option<(Option<String>, String, Vec<String>)> = sqlx::query_as(
+            "SELECT owner_user_id, mode, allowed_user_ids FROM mm_room_stream_hosts
+             WHERE matrix_room_id = $1",
+        )
+        .bind(&room)
+        .fetch_optional(&pool)
+        .await
+        .expect("the claim");
+        let want = claimed_again.then(|| (Some(next.clone()), "open".into(), vec![next.clone()]));
+        assert_eq!(stored, want);
     }
 }
 

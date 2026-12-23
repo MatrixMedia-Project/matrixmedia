@@ -2459,10 +2459,10 @@ mod writable_discoverable_tests {
 
 /// PATCH /streams/{id} -- Edit title/category/tags/language/rating and the
 /// unlist switch before, during or after a broadcast. Host, or a room manager
-/// (power level >= 50 in the stream's room); listing an unlisted stream again
-/// is the host's alone. An absent field is kept; `null` clears `category_id`
-/// and `language`, `[]` clears `tags`. The title is trimmed and must be 1 to
-/// 140 characters; `"title": null` keeps it. A PATCH with no field to change
+/// (in the stream's room, with power level >= 50 there); listing an unlisted
+/// stream again is the host's alone. An absent field is kept; `null` clears
+/// `category_id` and `language`, `[]` clears `tags`. The title is trimmed and
+/// must be 1 to 140 characters; `"title": null` keeps it. A PATCH with no field to change
 /// answers the stream as stored and changes nothing. At most 10 edits per
 /// stream per minute (a burst; the quota refills over the minute). A live
 /// stream's marker is republished with a bumped generation, keeping every
@@ -2480,7 +2480,7 @@ mod writable_discoverable_tests {
     responses(
         (status = 200, description = "Updated stream info", body = StreamResponse),
         (status = 400, description = "MM_INVALID_REQUEST: the trimmed title is empty or longer than 140 characters (`title must be 1 to 140 characters`), or `content_rating` is neither `general` nor `mature`. Nothing is stored", body = ErrorResponse),
-        (status = 401, description = "Missing/invalid MM JWT; or MM_FORBIDDEN: the caller is neither the host nor a room manager, or a moderator forced the stream's rating and the PATCH carries a different `content_rating` (resending the stored one is accepted), or a room manager sends `discoverable: true` for an unlisted stream (only the host lists it again; resending `true` for a listed stream is accepted). Nothing is stored", body = ErrorResponse),
+        (status = 401, description = "Missing/invalid MM JWT; or MM_FORBIDDEN: the caller is neither the host nor a room manager, or whether they are in the room could not be checked, or a moderator forced the stream's rating and the PATCH carries a different `content_rating` (resending the stored one is accepted), or a room manager sends `discoverable: true` for an unlisted stream (only the host lists it again; resending `true` for a listed stream is accepted). Nothing is stored", body = ErrorResponse),
         (status = 404, description = "Stream not found", body = ErrorResponse),
         (status = 429, description = "MM_RATE_LIMITED: more than 10 edits to this stream within a minute (`too many changes to this stream; try again in a minute`, with `retry_after_ms`). Counted per stream after every MM_FORBIDDEN refusal, so a refused caller spends none of the host's edits; a PATCH with no field to change spends none either. Nothing is stored", body = ErrorResponse),
     ),
@@ -2519,6 +2519,12 @@ async fn update_stream_info(
             "only the stream host or a room manager can edit stream info",
         )
         .into());
+    }
+    // The level of someone who left the room is still listed there.
+    if stream.host_user_id != auth.user_id.0
+        && let Some(room_id) = &matrix_room_id
+    {
+        crate::access::require_in_room(&cfg, auth.user_id.0.as_str(), room_id).await?;
     }
     // No field to change: no edit. Nothing is written or republished, and no edit is spent.
     if body.title.is_none()

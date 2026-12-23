@@ -176,6 +176,21 @@ fn user(tag: &str) -> String {
     format!("@edit_{tag}_{}:s", Uuid::new_v4().simple())
 }
 
+/// A server that can ask Synapse who is in a room. The one of [`start`] cannot: what the
+/// host does there works without that question.
+async fn start_with_membership() -> Option<Server> {
+    start_with(|c| c.matrix.synapse_admin_token = "synapse-admin".into()).await
+}
+
+/// Synapse answers that `who` has joined exactly `rooms`.
+fn joins(server: &Server, who: &str, rooms: &[&str]) {
+    server.stub.answer_get(
+        &format!("/users/{who}/joined_rooms"),
+        StatusCode::OK,
+        json!({ "joined_rooms": rooms, "total": rooms.len() }),
+    );
+}
+
 /// `PATCH /streams/{id}` with `body` as `who`.
 async fn patch(server: &Server, stream: &str, who: &str, body: Value) -> (StatusCode, Value) {
     let resp = reqwest::Client::new()
@@ -722,15 +737,19 @@ async fn eleventh_edit_in_a_burst_is_429() {
 /// `MM_FORBIDDEN`, which this API answers with 401 (error.rs), as the other stream routes do.
 #[tokio::test]
 async fn room_manager_may_edit_others_may_not() {
-    let Some(server) = start().await else { return };
+    let Some(server) = start_with_membership().await else { return };
     let host = user("host");
     let live = go_live(&server, &host, None).await;
     let manager = user("manager");
     let member = user("member");
+    joins(&server, &manager, &[&live.matrix_room]);
+    joins(&server, &member, &[&live.matrix_room]);
+    // 50 is enough here, also where the room asks for more for its own settings.
     server.stub.answer_get(
         "/state/m.room.power_levels/",
         StatusCode::OK,
-        json!({ "users": { host.clone(): 100, manager.clone(): 50, member.clone(): 0 } }),
+        json!({ "users": { host.clone(): 100, manager.clone(): 50, member.clone(): 0 },
+                "state_default": 100 }),
     );
 
     let (status, body) = patch(
@@ -756,6 +775,62 @@ async fn room_manager_may_edit_others_may_not() {
         stored_info(&server.pool, &live.stream).await.0.as_deref(),
         Some("By manager")
     );
+}
+
+/// The room's power levels keep the entries of people who left. A manager edits only while
+/// they are in the room; the host edits their own stream from anywhere.
+#[tokio::test]
+async fn a_manager_who_is_not_in_the_room_may_not_edit() {
+    let Some(server) = start_with_membership().await else { return };
+    let host = user("host");
+    let live = go_live(&server, &host, None).await;
+    let (left, unknown, failing) = (user("left"), user("unknown"), user("failing"));
+    server.stub.answer_get(
+        "/state/m.room.power_levels/",
+        StatusCode::OK,
+        json!({ "users": { left.clone(): 50, unknown.clone(): 100, failing.clone(): 100 } }),
+    );
+    joins(&server, &left, &["!another:s"]);
+    // Synapse knows nothing about `unknown` and has an error for `failing`.
+    server.stub.answer_get(
+        &format!("/users/{failing}/joined_rooms"),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        json!({ "error": "synapse-detail-7f3a" }),
+    );
+    let before = stored_info(&server.pool, &live.stream).await;
+
+    let unchecked = "room rights could not be checked right now; try again shortly";
+    for (who, message) in [
+        (&left, "join the room before changing its streaming settings"),
+        (&unknown, unchecked),
+        (&failing, unchecked),
+    ] {
+        // More refused edits than the stream has edits.
+        for _ in 0..11 {
+            let edit = json!({ "title": "Mine", "tags": ["x"], "discoverable": false });
+            let (status, body) = patch(&server, &live.stream, who, edit).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{who}: {body}");
+            assert_eq!(body["error"], "MM_FORBIDDEN", "{who}: {body}");
+            assert_eq!(body["message"], message, "{who}: {body}");
+        }
+    }
+    assert_eq!(stored_info(&server.pool, &live.stream).await, before);
+
+    joins(&server, &host, &[]);
+    let (status, body) = patch(&server, &live.stream, &host, json!({ "title": "Host" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let asked = |who: &str| {
+        let calls = server.stub.recorded();
+        calls.iter().filter(|r| r.path.contains(who)).count()
+    };
+    assert_eq!(asked(&host), 0, "nobody is asked about the host");
+    assert_ne!(asked(&left), 0);
+
+    // Back in the room, the same person edits again.
+    joins(&server, &left, &[&live.matrix_room]);
+    let (status, body) = patch(&server, &live.stream, &left, json!({ "title": "Back" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["title"], "Back", "{body}");
 }
 
 /// A PATCH that carries no editable field is no edit: it answers the stored stream and
@@ -833,11 +908,12 @@ async fn title_null_keeps_the_title() {
 /// and a refused change of a moderator-forced rating spend none of the stream's edits.
 #[tokio::test]
 async fn refused_relists_and_forced_ratings_spend_no_edits() {
-    let Some(server) = start().await else { return };
+    let Some(server) = start_with_membership().await else { return };
     let host = user("host");
     let manager = user("manager");
     let unlisted = go_live(&server, &host, None).await;
     let forced = go_live(&server, &host, None).await;
+    joins(&server, &manager, &[&unlisted.matrix_room]);
     server.stub.answer_get(
         "/state/m.room.power_levels/",
         StatusCode::OK,
@@ -866,6 +942,8 @@ async fn refused_relists_and_forced_ratings_spend_no_edits() {
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
         assert_eq!(body["error"], "MM_FORBIDDEN", "{body}");
+        let message = body["message"].as_str().unwrap_or_default();
+        assert!(message.contains("only the stream host can"), "{body}");
         let (status, body) = patch(
             &server,
             &forced.stream,

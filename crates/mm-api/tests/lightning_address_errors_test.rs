@@ -8,6 +8,7 @@ mod api_server;
 mod stub_homeserver;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use api_server::{ApiServer, start_custom, user};
 use axum::http::StatusCode;
@@ -32,6 +33,8 @@ async fn server() -> Option<ApiServer> {
             let mut payments = PaymentProviderRegistry::new();
             payments.register(Arc::new(MockProvider::new()));
             state.payment_registry = Some(Arc::new(payments));
+            // The wallets of these tests are on this computer.
+            state.lnurl_client = mm_payment::lnurl::LnurlPayClient::new_allowing_local();
         },
     )
     .await
@@ -119,9 +122,14 @@ async fn a_share_link_viewer_is_not_told_about_the_hosts_price() {
         "callback": "https://wallet.example/cb", "tag": "payRequest", "metadata": "[]",
         "minSendable": 1_000_000, "maxSendable": 10_000_000, "commentAllowed": 200,
     });
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
     let wallet = axum::Router::new().route(
         "/.well-known/lnurlp/{name}",
-        axum::routing::get(async move || axum::Json(metadata)),
+        axum::routing::get(async move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            axum::Json(metadata)
+        }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("sats@{}", listener.local_addr().unwrap());
@@ -136,5 +144,6 @@ async fn a_share_link_viewer_is_not_told_about_the_hosts_price() {
         (status, answer),
         (StatusCode::PAYMENT_REQUIRED, no_answer())
     );
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "the wallet named its limits");
     assert_eq!(stored(&s, &stream).await, 0);
 }

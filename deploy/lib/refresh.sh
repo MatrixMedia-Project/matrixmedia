@@ -46,9 +46,13 @@ templates_usable() {
     warn "$MM_ROOT has no templates, so the configuration files stay as they are. A release brings its templates along: mmctl upgrade --to <tag>"
     return 1
   fi
+  own="$(head -1 "$MM_ROOT/templates/.release" 2>/dev/null || true)"
+  if [ "$own" = incomplete ]; then      # install.sh writes that before it copies the first one
+    warn "an installer stopped while it copied its templates to $MM_ROOT/templates, so the configuration files stay as they are. Run it again, or: mmctl upgrade --to <tag>"
+    return 1
+  fi
   pins="$(_release_of "$MM_ROOT/versions.env")"
   [ -n "$pins" ] || return 0        # nothing to compare with
-  own="$(head -1 "$MM_ROOT/templates/.release" 2>/dev/null || true)"
   # After `mmctl restore` with a backup from before it held the templates: old images, new
   # templates. Or somebody changed versions.env by hand.
   if [ -n "$own" ] && [ "$own" != "$pins" ]; then

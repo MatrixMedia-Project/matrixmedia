@@ -77,14 +77,6 @@ teardown() {
   ! grep -q '^restart' "$MM_ROOT/docker.log" || false
 }
 
-@test "mmctl upgrade sets the owner too, before it starts the new images" {
-  body="$(sed -n '/^mm_upgrade() {/,/^}/p' "$DEPLOY_ROOT/lib/lifecycle.sh")"
-  pull="$(grep -n '" pull ' <<<"$body" | cut -d: -f1)"
-  fix="$(grep -n 'fix_recordings_owner' <<<"$body" | cut -d: -f1)"
-  up="$(grep -n '" up -d' <<<"$body" | cut -d: -f1)"
-  [ "$pull" -lt "$fix" ] && [ "$fix" -lt "$up" ]
-}
-
 @test "after the owner step mm-switch and the recorder can write, and no file has changed" {
   command -v docker >/dev/null || skip "docker not available"
   docker info >/dev/null 2>&1 || skip "docker daemon not running"

@@ -94,31 +94,27 @@ pub(crate) async fn require_joined_room(
     }
 }
 
-/// Refuses unless `caller` may control streaming in `matrix_room_id`: decide who may
-/// stream there, and switch MatrixMedia on or off. In this order:
-///
-/// 1. A Matrix room id, else 400.
-/// 2. The caller has joined the room, per Synapse's admin `joined_rooms`. Power levels
-///    alone do not say so: they keep the entries of people who left.
-/// 3. The caller's power level reaches [`ROOM_CONTROL_LEVEL`] and the room's
-///    `state_default`, the level the room asks for its own settings. A creator of a
-///    version 12 room outranks every level.
-///
-/// Everything else is `MM_FORBIDDEN`, also when Synapse cannot be asked. Call it before
-/// the first write.
-pub(crate) async fn require_room_control(
+/// Room rights that could not be checked are a refusal.
+fn unchecked() -> ApiError {
+    MMError::api(
+        ErrorCode::Forbidden,
+        "room rights could not be checked right now; try again shortly",
+    )
+    .into()
+}
+
+/// Refuses unless `caller` is in `matrix_room_id` now, per Synapse's admin `joined_rooms`.
+/// Asked of everyone who changes something by their power level: the levels alone do not
+/// say so, they keep the entries of people who left. `MM_FORBIDDEN` also when Synapse
+/// cannot be asked.
+pub(crate) async fn require_in_room(
     cfg: &Config,
-    hs: &HomeserverClient,
     caller: &str,
     matrix_room_id: &str,
 ) -> Result<(), ApiError> {
-    require_room_id(matrix_room_id)?;
-    let refused = |message: &str| MMError::api(ErrorCode::Forbidden, message);
-    let unchecked = || refused("room rights could not be checked right now; try again shortly");
-
     if cfg.matrix.synapse_admin_token.is_empty() {
         tracing::warn!(caller, room_id = matrix_room_id, "room control refused: room membership cannot be checked (MM_SYNAPSE_ADMIN_TOKEN is not set)");
-        return Err(unchecked().into());
+        return Err(unchecked());
     }
     let joined = crate::membership::synapse_joined_rooms(
         mm_core::http::shared(),
@@ -132,15 +128,45 @@ pub(crate) async fn require_room_control(
         unchecked()
     })?;
     if !joined.iter().any(|r| r == matrix_room_id) {
-        return Err(refused("join the room before changing its streaming settings").into());
+        return Err(MMError::api(
+            ErrorCode::Forbidden,
+            "join the room before changing its streaming settings",
+        )
+        .into());
     }
+    Ok(())
+}
+
+/// Refuses unless `caller` may control streaming in `matrix_room_id`: decide who may
+/// stream there, and switch MatrixMedia on or off. In this order:
+///
+/// 1. A Matrix room id, else 400.
+/// 2. The caller has joined the room ([`require_in_room`]).
+/// 3. The caller's power level reaches [`ROOM_CONTROL_LEVEL`] and the room's
+///    `state_default`, the level the room asks for its own settings. A creator of a
+///    version 12 room outranks every level.
+///
+/// Everything else is `MM_FORBIDDEN`, also when Synapse cannot be asked. Call it before
+/// the first write.
+pub(crate) async fn require_room_control(
+    cfg: &Config,
+    hs: &HomeserverClient,
+    caller: &str,
+    matrix_room_id: &str,
+) -> Result<(), ApiError> {
+    require_room_id(matrix_room_id)?;
+    require_in_room(cfg, caller, matrix_room_id).await?;
 
     let power = room_power(cfg, hs, matrix_room_id).await.map_err(|e| {
         tracing::warn!(caller, room_id = matrix_room_id, error = %e, "room control refused: the power levels could not be read");
         unchecked()
     })?;
     if power.level_of(caller) < power.levels.state_default.max(ROOM_CONTROL_LEVEL) {
-        return Err(refused("only a moderator of the room can change its streaming settings").into());
+        return Err(MMError::api(
+            ErrorCode::Forbidden,
+            "only a moderator of the room can change its streaming settings",
+        )
+        .into());
     }
     Ok(())
 }

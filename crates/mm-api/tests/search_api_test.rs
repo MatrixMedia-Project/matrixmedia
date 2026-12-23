@@ -2863,6 +2863,12 @@ async fn room_manager_can_unlist_but_only_the_host_relists() {
         StatusCode::OK,
         serde_json::json!({ "users": { manager.clone(): 50 } }),
     );
+    // A manager is somebody who is in the room.
+    server.stub.answer_get(
+        &format!("/users/{manager}/joined_rooms"),
+        StatusCode::OK,
+        serde_json::json!({ "joined_rooms": [f.channel.clone()] }),
+    );
     // The manager check reads the create event too (room v12 creators); a v10 room has
     // no privileged creators, so only the power levels above count.
     server.stub.answer_get(

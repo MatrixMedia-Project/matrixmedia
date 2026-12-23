@@ -834,13 +834,19 @@ func handleSwitch(w http.ResponseWriter, r *http.Request) {
 // A variable so tests can use a folder of their own.
 var recordingsDir = "/data/recordings"
 
-// POST /api/sources/{id}/record — start a new recording for a
-// source, OR resume an existing paused one.
+// POST /api/sources/{id}/record — start a new recording for a source, or continue the one
+// that is running or paused. Which one is the caller's to say, and it is checked.
 //
-// Body: { "recording_id": "<uuid>" }    // ignored if resuming
+// Body: { "recording_id": "<id>", "captions": bool }
 //
-// Response: { "id": "...", "state": "recording", "path": "..." }
+// 200 {"id", "recording_id", "state": "recording", "path"}: it is being recorded now.
+// Without a recording_id a recording that is there is continued, whichever it is (callers
+// from before the id was always sent); without a recording that is a 400.
 //
+// 409 {"error":"recording_id_mismatch","recording_id"}: another recording is running or
+// paused, the one named here. Nothing is changed.
+// 409 {"error":"recording_failed","recording_id"}: the recorder of this id gave up or was
+// closed, and has now been dropped. Use another id.
 // 409 {"error":"recording_exists"}: this id has a file already (the switch was restarted
 // during the recording, for example). Nothing is changed; use another id.
 // 409 {"error":"recording_in_use"}: the files of this id are being deleted.
@@ -851,23 +857,6 @@ func handleStartOrResumeRecording(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "source id required", 400)
 		return
 	}
-
-	// Resume path — recorder already exists.
-	if rec := mediaSwitch.GetRecorder(sourceID); rec != nil {
-		rec.Resume()
-		// A resume never clears consent, but a tap may be missing (e.g. it
-		// started before the flag arrived): re-attach when opted in, and
-		// open a new recording window so paused speech stays out of the VTT.
-		mediaSwitch.attachCaptionsTo(sourceID, rec)
-		jsonReply(w, map[string]string{
-			"id":    sourceID,
-			"state": string(rec.State()),
-			"path":  rec.Path(),
-		})
-		return
-	}
-
-	// Start path — need a recording ID for the file name.
 	var req struct {
 		RecordingID string `json:"recording_id"`
 		// Captions carries the streamer's effective opt-in, computed by
@@ -878,12 +867,55 @@ func handleStartOrResumeRecording(w http.ResponseWriter, r *http.Request) {
 	if !decodeOptionalBody(w, r, &req) {
 		return
 	}
+	if req.RecordingID != "" && !validRecordingID(req.RecordingID) {
+		http.Error(w, "bad recording_id", 400)
+		return
+	}
+
+	ms := switchRef()
+	// One at a time per source, so that a second press finds the recorder of the first.
+	unlock, ok := ms.recordLocks.lock(r.Context(), sourceID)
+	if !ok {
+		return // the caller has left
+	}
+	defer unlock()
+
+	started := func(rec *WebMRecorder) {
+		jsonReply(w, map[string]string{
+			"id":           sourceID,
+			"recording_id": rec.ID(),
+			"state":        string(RecordingActive),
+			"path":         rec.Path(),
+		})
+	}
+	if rec := ms.GetRecorder(sourceID); rec != nil {
+		another := req.RecordingID != "" && req.RecordingID != rec.ID()
+		switch {
+		case another && rec.Open():
+			refuseRecording(w, "recording_id_mismatch", rec.ID())
+			return
+		case !another && rec.Resume():
+			// A resume never clears consent, but a tap may be missing (e.g. it
+			// started before the flag arrived): re-attach when opted in, and
+			// open a new recording window so paused speech stays out of the VTT.
+			ms.attachCaptionsTo(sourceID, rec)
+			started(rec)
+			return
+		}
+		// It failed or was closed. Its files are free as soon as nothing writes them.
+		ms.UnregisterRecorder(sourceID, rec)
+		if req.RecordingID == rec.ID() {
+			refuseRecording(w, "recording_failed", rec.ID())
+			return
+		}
+	}
+
+	// Start path — need a recording ID for the file name.
 	if req.RecordingID == "" {
 		http.Error(w, "recording_id required for new recording", 400)
 		return
 	}
-
-	src := mediaSwitch.GetSource(sourceID)
+	src := ms.GetSource(sourceID)
 	if src == nil {
 		http.Error(w, "source not found", 404)
 		return
@@ -894,23 +926,18 @@ func handleStartOrResumeRecording(w http.ResponseWriter, r *http.Request) {
 			"supported for direct-publish sources", 400)
 		return
 	}
-
-	if !validRecordingID(req.RecordingID) {
-		http.Error(w, "bad recording_id", 400)
-		return
-	}
-	if !wsrc.recordable() {
-		http.Error(w, `{"error":"unsupported_codec"}`, http.StatusUnprocessableEntity)
-		return
-	}
 	// Held until the recorder has closed its file.
 	release, ok := recordingsInUse.hold(req.RecordingID)
 	if !ok {
 		http.Error(w, `{"error":"recording_in_use"}`, http.StatusConflict)
 		return
 	}
+	if !wsrc.recordable() {
+		release()
+		http.Error(w, `{"error":"unsupported_codec"}`, http.StatusUnprocessableEntity)
+		return
+	}
 	path := filepath.Join(recordingsDir, req.RecordingID+".webm")
-	ms := mediaSwitch
 	rec, err := NewWebMRecorder(req.RecordingID, path, wsrc, func() {
 		// The captions first: their file is one of the recording's.
 		ms.EndCaptionRecording(sourceID, req.RecordingID)
@@ -928,7 +955,7 @@ func handleStartOrResumeRecording(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Moves the recorder on if a re-publish replaced wsrc since GetSource above.
-	if !mediaSwitch.registerRecorderOn(sourceID, rec, wsrc) {
+	if !ms.registerRecorderOn(sourceID, rec, wsrc) {
 		rec.discard("its source was removed")
 		http.Error(w, "source not found", 404)
 		return
@@ -937,13 +964,21 @@ func handleStartOrResumeRecording(w http.ResponseWriter, r *http.Request) {
 	// extra round trip (see SetCaptionFlag). Binding an already-running
 	// live tap opens the recording window at the current tap clock, so
 	// pre-record speech stays live-only.
-	mediaSwitch.SetCaptionFlag(sourceID, req.Captions)
-	mediaSwitch.attachCaptionsTo(sourceID, rec)
-	jsonReply(w, map[string]string{
-		"id":    sourceID,
-		"state": string(rec.State()),
-		"path":  rec.Path(),
-	})
+	ms.SetCaptionFlag(sourceID, req.Captions)
+	ms.attachCaptionsTo(sourceID, rec)
+	if !rec.Open() {
+		// The first packets already ended it, with a video that is not VP8 for example.
+		ms.UnregisterRecorder(sourceID, rec)
+		rec.discard("it ended while it was starting")
+		refuseRecording(w, "recording_failed", rec.ID())
+		return
+	}
+	started(rec)
+}
+
+// refuseRecording answers 409 with the recording the refusal is about.
+func refuseRecording(w http.ResponseWriter, reason, recordingID string) {
+	http.Error(w, fmt.Sprintf(`{"error":%q,"recording_id":%q}`, reason, recordingID), http.StatusConflict)
 }
 
 // POST /api/sources/{id}/captions — set the live-captions consent for a
@@ -1048,13 +1083,36 @@ func handleMoveSource(w http.ResponseWriter, r *http.Request) {
 // POST /api/sources/{id}/record/finalise — close the recording and
 // drop it from the registry. Called by mm-core on stream end.
 //
+// Optional body: { "recording_id": "<id>" }. With it only that recording is closed: 409
+// {"error":"recording_id_mismatch","recording_id"} names the one that is running instead,
+// and nothing is changed. Without it, whichever is there.
+//
 // Returns the recorder's actual state: "finished" on a clean close,
 // "failed" if the recording previously died (panic / write errors) —
 // Finalise preserves the failed state so the control plane can stop
 // flipping such rows to 'ready'.
 func handleFinaliseRecording(w http.ResponseWriter, r *http.Request) {
 	sourceID := r.PathValue("id")
-	rec := mediaSwitch.GetRecorder(sourceID)
+	var req struct {
+		RecordingID string `json:"recording_id"`
+	}
+	if !decodeOptionalBody(w, r, &req) {
+		return
+	}
+	ms := switchRef()
+	unlock, ok := ms.recordLocks.lock(r.Context(), sourceID)
+	if !ok {
+		return // the caller has left
+	}
+	defer unlock()
+	rec := ms.GetRecorder(sourceID)
+	if rec != nil && req.RecordingID != "" && req.RecordingID != rec.ID() {
+		if rec.Open() {
+			refuseRecording(w, "recording_id_mismatch", rec.ID())
+			return
+		}
+		rec = nil // one that is over already; it stays, for whoever asks about it
+	}
 	if rec == nil {
 		http.Error(w, "no active recording", 404)
 		return
@@ -1064,17 +1122,19 @@ func handleFinaliseRecording(w http.ResponseWriter, r *http.Request) {
 	release, ok := recordingsInUse.hold(rec.ID())
 	if !ok {
 		// It was closed before, and the files are already being deleted.
+		ms.UnregisterRecorder(sourceID, rec)
 		http.Error(w, "no active recording", 404)
 		return
 	}
 	defer release()
 	path := rec.Path()
 	rec.Finalise()
-	mediaSwitch.UnregisterRecorder(sourceID)
+	ms.UnregisterRecorder(sourceID, rec)
 	resp := map[string]any{
-		"id":    sourceID,
-		"state": string(rec.State()),
-		"path":  path,
+		"id":           sourceID,
+		"recording_id": rec.ID(),
+		"state":        string(rec.State()),
+		"path":         path,
 	}
 	// Live finals collected by the captions tap are rendered to a VTT
 	// sidecar here (next to the .webm, where nginx serves it) so mm-core
@@ -1083,7 +1143,7 @@ func handleFinaliseRecording(w http.ResponseWriter, r *http.Request) {
 	// speech stays live-only) and times shift to record-start origin.
 	// Absent when the stream never opted into live captions or nothing
 	// was recorded while opted in (VOD worker path unchanged).
-	mediaSwitch.EndCaptionRecording(sourceID, rec.ID()) // closes any open window
+	ms.EndCaptionRecording(sourceID, rec.ID()) // closes any open window
 	if key, err := renderLiveVTT(rec.ID()); err != nil {
 		log.Printf("[live-captions:%s] VTT sidecar failed: %v", sourceID, err)
 	} else if key != "" {

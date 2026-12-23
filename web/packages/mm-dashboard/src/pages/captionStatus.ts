@@ -43,12 +43,16 @@ export function captionBadgeOf(r: Pick<Recording, 'status' | 'caption_urls' | 'c
  * /recordings/{id}/captions/rerun`). A 404 means the endpoint (or the
  * recording) is unknown to this server — the caption job cannot run there —
  * so it reads as unavailable-for-this-recording rather than leaking the raw
- * `HTTP 404`. Any server message (e.g. 409 while a job is already running)
- * passes through; anything else falls back to the generic failure line.
+ * `HTTP 404`. A 409 is a refusal: the captions of such a recording can't be
+ * made. Any server message passes through; anything else falls back to the
+ * generic failure line.
  */
 export function rerunCaptionsErrorMessage(err: unknown): string {
   if (err instanceof AdminApiError && err.status === 404) {
     return "Caption re-run isn't available for this recording.";
+  }
+  if (err instanceof AdminApiError && err.status === 409 && !err.body?.message) {
+    return "Captions can't be re-run for this recording: it has to be ready, not encrypted, and stored on this server.";
   }
   if (err instanceof Error && err.message) return err.message;
   return 'Caption re-run failed';

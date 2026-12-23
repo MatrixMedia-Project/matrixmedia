@@ -86,12 +86,21 @@ function deleteErrorMessage(err: unknown): string {
 }
 
 /**
+ * Links are used exactly as sent, because a signature in the query part covers them. Only an
+ * `mxc://` address, which no browser can open, becomes the homeserver's download link.
+ */
+function mediaUrl(url: string): string {
+  const mxc = /^mxc:\/\/([^/]+)\/(.+)$/.exec(url);
+  return mxc ? `/_matrix/client/v1/media/download/${mxc[1]}/${mxc[2]}` : url;
+}
+
+/**
  * Plays the MP4, which every browser can, or else the original. The browser goes to the next
  * source by itself; an error on the last one means that there is nothing it can play.
  */
 function PreviewVideo({ recording }: { recording: Recording }) {
   const [failed, setFailed] = useState(false);
-  const sources = [recording.mp4_url, recording.playback_url].filter((url) => !!url) as string[];
+  const sources = [recording.mp4_url, recording.playback_url].filter((url) => !!url).map((url) => mediaUrl(url!));
   if (failed) {
     return (
       <div className="banner banner-danger" role="alert">
@@ -112,8 +121,8 @@ export function Recordings() {
   const [recordings, setRecordings] = useState<Recording[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  // Apart from `error`, which the next refresh clears.
-  const [actionError, setActionError] = useState('');
+  // Apart from `error`, which the next refresh clears. `failed`: one line per recording.
+  const [actionError, setActionError] = useState<{ text: string; failed?: string[] } | null>(null);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('active');
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [confirmDelete, setConfirmDelete] = useState<Recording | null>(null);
@@ -184,7 +193,14 @@ export function Recordings() {
     });
   };
 
+  /** What the last action said goes away when the next one starts. */
+  const startAction = () => {
+    setMessage('');
+    setActionError(null);
+  };
+
   const handleDeleteOne = async ({ id }: Recording) => {
+    startAction();
     setBusy(true);
     setDeleteError(null);
     try {
@@ -200,47 +216,49 @@ export function Recordings() {
   };
 
   const handleBulkDelete = async () => {
+    startAction();
     setBusy(true);
-    const ids = Array.from(selected);
-    let successes = 0;
-    let failures = 0;
-    for (const id of ids) {
+    const chosen = recordings.filter((r) => selected.has(r.id));
+    const failed: { id: string; line: string }[] = [];
+    for (const r of chosen) {
       try {
-        await deleteRecording(id);
-        successes += 1;
-      } catch {
-        failures += 1;
+        await deleteRecording(r.id);
+      } catch (err) {
+        failed.push({ id: r.id, line: `${describe(r)}: ${deleteErrorMessage(err)}` });
       }
     }
     setConfirmBulkDelete(false);
-    setSelected(new Set());
-    setMessage(
-      failures > 0
-        ? `Deleted ${successes} recording(s); ${failures} failed`
-        : `Deleted ${successes} recording(s)`,
-    );
+    // The failed ones stay selected, to try them again.
+    setSelected(new Set(failed.map((f) => f.id)));
+    const deleted = chosen.length - failed.length;
+    if (deleted > 0) setMessage(`Deleted ${deleted} recording(s)`);
+    if (failed.length > 0) {
+      setActionError({
+        text: `${failed.length} of ${chosen.length} recordings could not be deleted:`,
+        failed: failed.map((f) => f.line),
+      });
+    }
     await fetchRecordings();
     setBusy(false);
   };
 
   const handleRerunCaptions = async (id: string) => {
+    startAction();
     setRerunId(id);
-    setMessage('');
-    setActionError('');
     try {
       await rerunRecordingCaptions(id);
       setMessage(`Caption job re-run for recording ${truncateId(id)}`);
       await fetchRecordings();
     } catch (err) {
-      setActionError(rerunCaptionsErrorMessage(err));
+      setActionError({ text: rerunCaptionsErrorMessage(err) });
     } finally {
       setRerunId(null);
     }
   };
 
   const handleCleanup = async () => {
+    startAction();
     setBusy(true);
-    setActionError('');
     try {
       const resp = await cleanupRecordings();
       setConfirmCleanup(false);
@@ -254,7 +272,7 @@ export function Recordings() {
       await fetchRecordings();
     } catch (err) {
       setConfirmCleanup(false);
-      setActionError(err instanceof Error ? err.message : 'Cleanup failed');
+      setActionError({ text: err instanceof Error ? err.message : 'Cleanup failed' });
     } finally {
       setBusy(false);
     }
@@ -321,7 +339,14 @@ export function Recordings() {
 
       {actionError && (
         <div className="banner banner-danger rec-action-error" role="alert">
-          {actionError}
+          {actionError.text}
+          {actionError.failed && (
+            <ul>
+              {actionError.failed.map((line, i) => (
+                <li key={i}>{line}</li>
+              ))}
+            </ul>
+          )}
         </div>
       )}
 
@@ -481,7 +506,7 @@ export function Recordings() {
             <div className="dialog-actions">
               <a
                 className="btn btn-sm"
-                href={previewRecording.mp4_url ?? previewRecording.playback_url ?? '#'}
+                href={mediaUrl(previewRecording.mp4_url || previewRecording.playback_url || '#')}
                 target="_blank"
                 rel="noopener noreferrer"
               >

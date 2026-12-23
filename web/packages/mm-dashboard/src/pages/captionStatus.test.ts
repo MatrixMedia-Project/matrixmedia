@@ -66,6 +66,12 @@ describe('rerunCaptionsErrorMessage', () => {
     );
   });
 
+  it('names the conditions when a refusal (409) comes without a message', () => {
+    expect(rerunCaptionsErrorMessage(new AdminApiError(409, null))).toMatch(
+      /ready, not encrypted, and stored on this server/,
+    );
+  });
+
   it('passes server messages through and falls back otherwise', () => {
     expect(
       rerunCaptionsErrorMessage(

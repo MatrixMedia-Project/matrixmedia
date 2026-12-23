@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../api/AdminApiClient', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../api/AdminApiClient')>();
-  return { ...actual, listRecordings: vi.fn(), deleteRecording: vi.fn(), rerunRecordingCaptions: vi.fn() };
+  return { ...actual, listRecordings: vi.fn(), deleteRecording: vi.fn(), rerunRecordingCaptions: vi.fn(), cleanupRecordings: vi.fn() };
 });
 
 import * as api from '../api/AdminApiClient';
@@ -60,6 +60,14 @@ describe('Recordings: preview', () => {
     expect(screen.queryByRole('alert')).toBeNull();
     fireEvent.error(document.querySelector('video source:last-child')!);
     expect(screen.getByRole('alert').textContent).toMatch(/empty or can’t be played/);
+  });
+
+  it('turns an mxc address, which no browser can open, into a download link', async () => {
+    await open(recording({ mp4_url: null, playback_url: 'mxc://example.org/abc' }));
+    fireEvent.click(button('Preview')!);
+    const link = '/_matrix/client/v1/media/download/example.org/abc';
+    expect(document.querySelector('video source')?.getAttribute('src')).toBe(link);
+    expect(screen.getByRole('link', { name: 'Open in new tab' }).getAttribute('href')).toBe(link);
   });
 
   it('is not offered for an encrypted recording, which can still be deleted', async () => {
@@ -150,12 +158,103 @@ describe('Recordings: delete', () => {
   });
 });
 
+describe('Recordings: delete many', () => {
+  const three = [
+    recording({ id: 'rec-1', title: 'One' }),
+    recording({ id: 'rec-2', title: null }),
+    recording({ id: 'rec-3', title: 'Three' }),
+  ];
+
+  it('says which ones failed and why, and keeps those selected', async () => {
+    m.deleteRecording.mockImplementation(async (id) => {
+      if (id === 'rec-1') return { ok: true };
+      if (id === 'rec-2') throw new api.AdminApiError(409, null);
+      throw new Error('the media server is down');
+    });
+    await open(...three);
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select all' }));
+    fireEvent.click(button('Delete 3 selected')!);
+    m.listRecordings.mockResolvedValue(three.slice(1));
+    fireEvent.click(button('Delete 3')!);
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('2 of 3 recordings could not be deleted');
+    expect(within(alert).getAllByRole('listitem').map((li) => li.textContent)).toEqual([
+      'recording rec-2 by @alice:example.org: This recording is still running. End the stream first, then delete it.',
+      '“Three” by @alice:example.org: the media server is down',
+    ]);
+    expect(screen.getByText('Deleted 1 recording(s)')).toBeDefined();
+    expect(await screen.findByRole('button', { name: 'Delete 2 selected' })).toBeDefined();
+  });
+
+  it('claims no success when none was deleted', async () => {
+    m.deleteRecording.mockRejectedValue(new Error('the media server is down'));
+    await open(recording());
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select all' }));
+    fireEvent.click(button('Delete 1 selected')!);
+    fireEvent.click(button('Delete 1')!);
+    expect((await screen.findByRole('alert')).textContent).toContain('1 of 1 recordings could not be deleted');
+    expect(screen.queryByText(/^Deleted/)).toBeNull();
+  });
+});
+
+describe('Recordings: the message of an action', () => {
+  /** A failed re-run of the captions has left its error on the page. */
+  async function openWithOldError() {
+    m.rerunRecordingCaptions.mockRejectedValueOnce(new Error('captions are off'));
+    await open(recording());
+    fireEvent.click(button('Re-run captions')!);
+    await screen.findByText('captions are off');
+  }
+
+  it('goes when a recording is deleted', async () => {
+    await openWithOldError();
+    m.deleteRecording.mockResolvedValue({ ok: true });
+    fireEvent.click(button('Delete')!);
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
+    expect(await screen.findByText(/^Deleted recording/)).toBeDefined();
+    expect(screen.queryByText('captions are off')).toBeNull();
+  });
+
+  it('goes as soon as many are being deleted', async () => {
+    await openWithOldError();
+    m.deleteRecording.mockReturnValue(new Promise(() => {}));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select all' }));
+    fireEvent.click(button('Delete 1 selected')!);
+    fireEvent.click(button('Delete 1')!);
+    await waitFor(() => expect(m.deleteRecording).toHaveBeenCalled());
+    expect(screen.queryByText('captions are off')).toBeNull();
+  });
+
+  it('does not stay beside the error of the next action', async () => {
+    m.deleteRecording.mockResolvedValue({ ok: true });
+    m.rerunRecordingCaptions.mockRejectedValue(new Error('captions are off'));
+    await open(recording());
+    fireEvent.click(button('Delete')!);
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
+    await screen.findByText(/^Deleted recording/);
+    m.cleanupRecordings.mockRejectedValue(new Error('no retention'));
+    await waitFor(() => expect((button('Cleanup old recordings') as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(button('Cleanup old recordings')!);
+    fireEvent.click(button('Run Cleanup')!);
+    await screen.findByText('no retention');
+    expect(screen.queryByText(/^Deleted recording/)).toBeNull();
+  });
+});
+
 describe('Recordings: captions', () => {
   it('shows a failed caption job and why', async () => {
     await open(recording({ caption_status: 'failed', caption_error: 'no usable audio' }));
     expect(screen.getByText('failed', { selector: '.mm-pill' }).closest('[title]')?.getAttribute('title')).toBe(
       'no usable audio',
     );
+  });
+
+  it('says why the server refuses to re-run them', async () => {
+    m.rerunRecordingCaptions.mockRejectedValue(new api.AdminApiError(409, null));
+    await open(recording());
+    fireEvent.click(button('Re-run captions')!);
+    expect((await screen.findByRole('alert')).textContent).toMatch(/ready, not encrypted, and stored on this server/);
   });
 
   it('keeps the reason of a failed re-run on screen when the list refreshes', async () => {

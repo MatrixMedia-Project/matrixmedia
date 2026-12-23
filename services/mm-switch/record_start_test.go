@@ -168,6 +168,27 @@ func TestAPressAfterTheSourceWasRemoved(t *testing.T) {
 	}
 }
 
+// The same while the source is still being removed: its recording is closed last.
+func TestAPressWhileTheSourceIsRemoved(t *testing.T) {
+	dir := useRecordingsDir(t)
+	recordOnStream1(t, "S_rec1")
+	tap := captionsOn(t)
+	reached, goOn := make(chan struct{}), make(chan struct{})
+	tap.mu.Lock()
+	unsub := tap.unsub
+	tap.unsub = func() { close(reached); <-goOn; unsub() }
+	tap.mu.Unlock()
+	removed := make(chan struct{})
+	go func() { defer close(removed); mediaSwitch.RemoveSource("stream-1") }()
+	<-reached
+	if code, body := startRecording(t, "S_rec1"); code != http.StatusNotFound {
+		t.Errorf("answered %d %v, want 404", code, body)
+	}
+	close(goOn)
+	<-removed
+	waitDeleted(t, dir, "S_rec1")
+}
+
 func TestARecordingThatIsBeingDeletedIsReportedBeforeItsCodec(t *testing.T) {
 	useRecordingsDir(t)
 	setSwitch(NewMediaSwitch())

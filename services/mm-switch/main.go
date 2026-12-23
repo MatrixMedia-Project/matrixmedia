@@ -895,6 +895,11 @@ func handleStartOrResumeRecording(w http.ResponseWriter, r *http.Request) {
 			refuseRecording(w, "recording_id_mismatch", rec.ID())
 			return
 		case !another && rec.Resume():
+			if ms.GetSource(sourceID) == nil {
+				// It is being removed, and the recording closed with it (removeSource).
+				http.Error(w, "source not found", 404)
+				return
+			}
 			// A resume never clears consent, but a tap may be missing (e.g. it
 			// started before the flag arrived): re-attach when opted in, and
 			// open a new recording window so paused speech stays out of the VTT.

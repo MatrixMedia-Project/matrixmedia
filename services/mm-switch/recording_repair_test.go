@@ -260,6 +260,35 @@ func TestAnMP4WithoutItsRecordingGetsAPicture(t *testing.T) {
 	expectMeasured(t, mp4Status(t, "Q_rec3"), filepath.Join(dir, "Q_rec3.mp4"), 1000)
 }
 
+// A delete that comes while the size and duration are read must wait. Otherwise they would be
+// remembered for a recording that is gone.
+func TestARecordingThatIsBeingMeasuredCannotBeDeleted(t *testing.T) {
+	dir, bin := useRecordingsDir(t), t.TempDir()
+	probe := "#!/bin/sh\n: > " + bin + "/asked\nwhile [ ! -e " + bin + "/go ]; do /bin/sleep 0.02; done\necho 2.5\n"
+	if err := os.WriteFile(filepath.Join(bin, "ffprobe"), []byte(probe), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	writeFiles(t, dir, "Q_rec10.webm", "Q_rec10.mp4")
+	restartSwitch(t, dir, "Q_rec10")
+	var body map[string]any
+	answered := make(chan struct{})
+	go func() { defer close(answered); _, body = call(t, roleServer, "GET", "/api/recordings/Q_rec10/mp4", "") }()
+	waitFor(t, "the question for the duration", func() bool { _, err := os.Stat(bin + "/asked"); return err == nil })
+	if code := deleteRecording(t, "Q_rec10"); code != http.StatusConflict {
+		t.Errorf("delete while it is measured: %d, want 409", code)
+	}
+	writeFiles(t, bin, "go")
+	<-answered
+	if body["status"] != "ready" || body["duration_ms"] != float64(2500) {
+		t.Errorf("%v, want ready with 2500 ms", body)
+	}
+	waitDeleted(t, dir, "Q_rec10")
+	if body := mp4Status(t, "Q_rec10"); body["status"] != "unknown" || len(body) != 2 {
+		t.Errorf("after the delete: %v", body)
+	}
+}
+
 // The conversion fails, but the recording itself can be played: its size and duration are
 // there with the first "failed", found from its last picture or sound.
 func TestAFailedConversionStillTellsSizeAndDuration(t *testing.T) {

@@ -896,8 +896,8 @@ func handleStartOrResumeRecording(w http.ResponseWriter, r *http.Request) {
 			refuseRecording(w, "recording_id_mismatch", rec.ID())
 			return
 		case !another && rec.Resume():
-			if ms.GetSource(sourceID) == nil {
-				// It is being removed, and the recording closed with it (removeSource).
+			if _, live := ms.recordsLive(sourceID, rec); !live {
+				// Its source is being removed, and the recording closed with it (removeSource).
 				http.Error(w, "source not found", 404)
 				return
 			}

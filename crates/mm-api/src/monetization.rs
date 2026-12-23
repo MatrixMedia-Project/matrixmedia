@@ -3695,25 +3695,17 @@ async fn end_lapsed(
     Ok(ended.len())
 }
 
-/// Every 5 minutes, ends the lapsed pending cancels (see
-/// [`end_lapsed_cancellations`]). A failed pass is logged and the next one
-/// tries again.
-pub fn spawn_lapsed_cancellation_sweep(state: SharedState) {
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tick.tick().await;
-            let Some(pool) = state.pg_pool.as_ref() else {
-                continue;
-            };
-            match end_lapsed_cancellations(&state, pool, None).await {
-                Ok(0) => {}
-                Ok(n) => tracing::info!(ended = n, "ended lapsed pending cancellations"),
-                Err(e) => tracing::warn!(error = %e, "lapsed cancellation sweep failed"),
-            }
-        }
-    });
+/// Ends the lapsed pending cancels (see [`end_lapsed_cancellations`]); mm-server
+/// calls it every 5 minutes. A failed pass is logged and the next one tries again.
+pub async fn sweep_lapsed_cancellations(state: &SharedState) {
+    let Some(pool) = state.pg_pool.as_ref() else {
+        return;
+    };
+    match end_lapsed_cancellations(state, pool, None).await {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(ended = n, "ended lapsed pending cancellations"),
+        Err(e) => tracing::warn!(error = %e, "lapsed cancellation sweep failed"),
+    }
 }
 
 /// Before `row` is reused, close the Checkout Session its last attempt left

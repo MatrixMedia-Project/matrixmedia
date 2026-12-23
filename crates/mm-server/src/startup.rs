@@ -515,22 +515,15 @@ pub async fn run(
             .cloned()
             .collect();
         if config.federation.enabled && !peers.is_empty() {
-            tokio::spawn(async move {
-                let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
-                loop {
-                    tick.tick().await;
-                    for peer in &peers {
-                        match mm_api::federation_catalog::pull_peer(&state, peer).await {
-                            Ok(n) if n > 0 => {
-                                tracing::info!(peer, applied = n, "catalogue pull applied")
-                            }
-                            Ok(_) => {}
-                            Err(e) => {
-                                tracing::warn!(peer, error = %e, "catalogue pull failed")
-                            }
-                        }
-                    }
-                }
+            let peers = Arc::new(peers);
+            let pull_cancel = cancel.clone();
+            supervise("federated_catalogue_pull", cancel.clone(), move || {
+                let (state, peers) = (state.clone(), peers.clone());
+                let due = tokio::time::interval(Duration::from_secs(300));
+                paced("federated_catalogue_pull", due, pull_cancel.clone(), move || {
+                    let (state, peers) = (state.clone(), peers.clone());
+                    async move { mm_api::federation_catalog::pull_peers(&state, &peers).await }
+                })
             });
         }
     }
@@ -538,8 +531,26 @@ pub async fn run(
     // Subscription reconcile (TWITCH-72): daily Stripe-vs-DB comparison,
     // recorded for the operator report. Runs only make sense with a pool.
     if shared_state.pg_pool.is_some() {
-        mm_api::subs_reconcile::spawn(shared_state.clone());
-        mm_api::monetization::spawn_lapsed_cancellation_sweep(shared_state.clone());
+        let (state, reconcile_cancel) = (shared_state.clone(), cancel.clone());
+        supervise("subscription_reconcile", cancel.clone(), move || {
+            let state = state.clone();
+            let due = mm_api::subs_reconcile::schedule();
+            paced("subscription_reconcile", due, reconcile_cancel.clone(), move || {
+                let state = state.clone();
+                async move { mm_api::subs_reconcile::scheduled_run(&state).await }
+            })
+        });
+        // Every 5 minutes: pending cancels whose period is over.
+        let (state, lapsed_cancel) = (shared_state.clone(), cancel.clone());
+        supervise("lapsed_cancellations", cancel.clone(), move || {
+            let state = state.clone();
+            let mut due = tokio::time::interval(Duration::from_secs(300));
+            due.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            paced("lapsed_cancellations", due, lapsed_cancel.clone(), move || {
+                let state = state.clone();
+                async move { mm_api::monetization::sweep_lapsed_cancellations(&state).await }
+            })
+        });
     }
 
     // Re-attach MP4 transcode pollers to rows orphaned by a restart
@@ -1601,6 +1612,30 @@ where
     })
 }
 
+/// A loop for [`supervise`] whose passes come less often than `MMBackgroundTaskStalled` allows
+/// (5 minutes without a beat): it also beats every minute while it waits for the next one.
+/// `cancel` ends it between two passes; one that is under way is not cut off.
+async fn paced<P, Fut>(
+    name: &'static str,
+    mut due: tokio::time::Interval,
+    cancel: tokio_util::sync::CancellationToken,
+    mut pass: P,
+) where
+    P: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let mut beat = tokio::time::interval(Duration::from_secs(60));
+    beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = beat.tick() => {}
+            _ = due.tick() => pass().await,
+        }
+        mm_core::metrics_global::heartbeat(name);
+    }
+}
+
 /// Samples the fleet's health from the database every 15 s and publishes it (see
 /// `mm_fleet::health`). Beats `fleet_health` in two places, and both matter:
 ///
@@ -1808,10 +1843,63 @@ mod fleet_health_tests {
 
 #[cfg(test)]
 mod supervision_tests {
-    use super::supervise;
+    use super::{paced, supervise};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
     use tokio_util::sync::CancellationToken;
+
+    fn beat(task: &str) -> i64 {
+        mm_core::metrics_global::BACKGROUND_TASK_HEARTBEAT.with_label_values(&[task]).get()
+    }
+
+    /// The alert for a stalled loop looks at the beat only, so a loop with a pass a day has to
+    /// beat in between.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_loop_beats_while_it_waits() {
+        let passes = Arc::new(AtomicUsize::new(0));
+        let cancel = CancellationToken::new();
+        let p = passes.clone();
+        let day = Duration::from_secs(24 * 3600);
+        let due = tokio::time::interval_at(tokio::time::Instant::now() + day, day);
+        let running = tokio::spawn(paced("slow", due, cancel.clone(), move || {
+            p.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(())
+        }));
+
+        for _ in 0..3 {
+            mm_core::metrics_global::BACKGROUND_TASK_HEARTBEAT.with_label_values(&["slow"]).set(0);
+            tokio::time::sleep(Duration::from_secs(61)).await;
+            assert!(beat("slow") > 0, "a beat every minute");
+        }
+        assert_eq!(passes.load(Ordering::SeqCst), 0, "not due yet");
+        tokio::time::sleep(day * 2).await;
+        assert_eq!(passes.load(Ordering::SeqCst), 2);
+
+        cancel.cancel();
+        running.await.expect("ends with the server");
+    }
+
+    /// The sweep of lapsed cancellations first changes rows and then tells the rest of the
+    /// server about them.
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_that_is_under_way_is_finished() {
+        let finished = Arc::new(AtomicUsize::new(0));
+        let cancel = CancellationToken::new();
+        let f = finished.clone();
+        let due = tokio::time::interval(Duration::from_secs(300));
+        let running = tokio::spawn(paced("under_way", due, cancel.clone(), move || {
+            let f = f.clone();
+            async move {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                f.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        cancel.cancel();
+        running.await.expect("ends with the server");
+        assert_eq!(finished.load(Ordering::SeqCst), 1);
+    }
 
     /// A panicking loop must be restarted, not silently lost.
     ///

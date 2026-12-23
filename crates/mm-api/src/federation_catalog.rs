@@ -8,7 +8,7 @@
 //! list the endpoint is closed. Peer base URLs are discovered via the
 //! peer's own well-known (see `pull_peer`).
 //!
-//! The puller (`pull_peer`) is invoked on a timer from mm-server
+//! The puller (`pull_peers`) is invoked on a timer from mm-server
 //! startup for every allow-listed, non-denied peer.
 
 use axum::{
@@ -121,6 +121,17 @@ async fn get_catalog(
         tombstones,
         next_since: next_since.to_rfc3339(),
     }))
+}
+
+/// [`pull_peer`] for each of `peers`. A failure is logged, and the next peer comes.
+pub async fn pull_peers(state: &SharedState, peers: &[String]) {
+    for peer in peers {
+        match pull_peer(state, peer).await {
+            Ok(n) if n > 0 => tracing::info!(peer, applied = n, "catalogue pull applied"),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(peer, error = %e, "catalogue pull failed"),
+        }
+    }
 }
 
 /// Pull one peer's delta into our catalogue. Entries are written with

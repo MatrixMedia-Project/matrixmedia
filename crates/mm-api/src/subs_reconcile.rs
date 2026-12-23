@@ -321,25 +321,20 @@ async fn check_rows(
 
 const FIRST_PASS_DELAY: Duration = Duration::from_secs(60);
 
-fn schedule() -> tokio::time::Interval {
+/// First pass 60 s after startup (so a roll that restarts mm-core and the fake together does not race the fake's startup), then every 24 h.
+pub fn schedule() -> tokio::time::Interval {
     tokio::time::interval_at(
         tokio::time::Instant::now() + FIRST_PASS_DELAY,
         Duration::from_secs(24 * 3600),
     )
 }
 
-/// First pass 60 s after startup (so a roll that restarts mm-core and the fake together does not race the fake's startup), then every 24 h.
-pub fn spawn(state: SharedState) {
-    tokio::spawn(async move {
-        let mut tick = schedule();
-        loop {
-            tick.tick().await;
-            match run_once(&state).await {
-                Ok(run) => tracing::info!(run = %run, "subscription reconcile finished"),
-                Err(e) => tracing::warn!(error = %e.0, "subscription reconcile failed"),
-            }
-        }
-    });
+/// One pass of the daily job ([`schedule`]).
+pub async fn scheduled_run(state: &SharedState) {
+    match run_once(state).await {
+        Ok(run) => tracing::info!(run = %run, "subscription reconcile finished"),
+        Err(e) => tracing::warn!(error = %e.0, "subscription reconcile failed"),
+    }
 }
 
 #[cfg(test)]

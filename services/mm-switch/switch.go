@@ -214,7 +214,8 @@ func (ms *MediaSwitch) RemoveSourceIf(id string, want Source) {
 // moves them on.
 //
 // The recorder of the source is closed: its source was all it recorded. Nothing that goes on
-// comes through here. A re-publish keeps the id and moves the recorder (ReplaceProgramme),
+// comes through here, except when the app takes over at this very moment (see
+// finaliseWithoutSource). A re-publish keeps the id and moves the recorder (ReplaceProgramme),
 // moving the viewers away leaves the source (MoveProgramme), and a programme that only
 // leaves this node is a relay's copy, which is never recorded.
 //
@@ -261,10 +262,28 @@ func (ms *MediaSwitch) removeSource(id string, want Source, leave func(v *Viewer
 		// It stays registered, closed: when an encoder hangs up, mm-core hears of it only
 		// after this and then asks how the recording ended (handleFinaliseRecording). In
 		// the background, so that a disk that hangs cannot keep the publisher connected.
-		go rec.Finalise()
+		go ms.finaliseWithoutSource(id, rec)
 	}
 	src.Stop()
 	log.Printf("[switch] source removed: %s", id)
+}
+
+// finaliseWithoutSource closes rec, whose source was removed from id, unless a take-over
+// (ReplaceProgramme) came right after the removal: then the recording goes on with the new one.
+func (ms *MediaSwitch) finaliseWithoutSource(id string, rec *WebMRecorder) {
+	if src, live := ms.recordsLive(id, rec); !live {
+		rec.finaliseOn(src) // a take-over may still move it
+	}
+}
+
+// recordsLive returns the source that rec records, and whether that is the one registered
+// under id. Under replaceMu, because in the middle of a take-over the new source is there and
+// the recorder is still on its way to it.
+func (ms *MediaSwitch) recordsLive(id string, rec *WebMRecorder) (src *WebRTCSource, live bool) {
+	ms.replaceMu.Lock()
+	defer ms.replaceMu.Unlock()
+	src = rec.Source()
+	return src, ms.GetSource(id) == Source(src)
 }
 
 // endViewer finishes what removeSource started for a viewer of an ended programme: tell
@@ -504,7 +523,7 @@ func (ms *MediaSwitch) FinaliseAllRecorders() int {
 
 	var closing sync.WaitGroup
 	for _, r := range pending {
-		closing.Go(func() { r.closeFile() })
+		closing.Go(func() { r.closeFile(nil) })
 	}
 	closing.Wait()
 	return len(pending)

@@ -232,6 +232,56 @@ func TestARecordingThatMovedToANewSourceIsNotClosed(t *testing.T) {
 	waitDeleted(t, dir, "R_rec2")
 }
 
+// The app takes over at the moment the encoder hangs up: the source is gone, its recording is
+// not closed yet, and the broadcast goes on with a new source. So does the recording.
+func TestATakeOverDuringTheRemovalKeepsTheRecording(t *testing.T) {
+	dir := useRecordingsDir(t)
+	old := recordOnStream1(t, "R_rec4")
+	rec := mediaSwitch.GetRecorder("stream-1")
+	tap := captionsOn(t)
+	reached, goOn := make(chan struct{}), make(chan struct{})
+	tap.mu.Lock()
+	unsub := tap.unsub
+	tap.unsub = func() { close(reached); <-goOn; unsub() }
+	tap.mu.Unlock()
+	removed := make(chan struct{})
+	go func() { defer close(removed); mediaSwitch.RemoveSourceIf("stream-1", old) }()
+	<-reached
+	fresh := newTestWebRTCSource("stream-1")
+	mediaSwitch.ReplaceProgramme("stream-1", fresh)
+	close(goOn)
+	<-removed
+	time.Sleep(50 * time.Millisecond) // a close would happen in the background
+	if st := rec.State(); st != RecordingActive || !subscribed(fresh, "recorder-R_rec4") {
+		t.Errorf("the recording is %q, want it to go on with the new source", st)
+	}
+	if code, body := startRecording(t, "R_rec4"); code != http.StatusOK {
+		t.Errorf("a press for it: %d %v, want 200", code, body)
+	}
+	mediaSwitch.RemoveSource("stream-1")
+	waitForState(t, rec, RecordingFinished)
+	waitDeleted(t, dir, "R_rec4")
+}
+
+// The other way round: the broadcast ends while the app takes over, before the recording has
+// moved to the new source. Without a source it must not go on.
+func TestARemovalDuringATakeOverClosesTheRecording(t *testing.T) {
+	dir := useRecordingsDir(t)
+	old := recordOnStream1(t, "R_rec5")
+	rec := mediaSwitch.GetRecorder("stream-1")
+	fresh := newTestWebRTCSource("stream-1")
+	old.mu.RLock() // the recorder cannot leave the old source yet
+	replaced := make(chan struct{})
+	go func() { defer close(replaced); mediaSwitch.ReplaceProgramme("stream-1", fresh) }()
+	waitFor(t, "the new source", func() bool { return mediaSwitch.GetSource("stream-1") == Source(fresh) })
+	mediaSwitch.RemoveSource("stream-1")
+	time.Sleep(50 * time.Millisecond) // the close happens in the background
+	old.mu.RUnlock()
+	<-replaced
+	waitForState(t, rec, RecordingFinished)
+	waitDeleted(t, dir, "R_rec5")
+}
+
 // Record start and the removal of the source at the same moment: whoever is first, no
 // recorder goes on without a source, and no file stays in use.
 func TestARecordStartDuringTheRemovalLeavesNothingInUse(t *testing.T) {

@@ -1,0 +1,219 @@
+/// The web side of `switch_offer_test.dart`, in a real browser:
+/// `flutter test --platform chrome test/switch_offer_web_test.dart`.
+@TestOn('browser')
+@Timeout(Duration(minutes: 3))
+library;
+
+import 'dart:async';
+import 'dart:convert';
+import 'dart:js_interop';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:matrixmedia_flutter/src/webrtc_platform.dart';
+
+@JS('eval')
+external JSAny? _eval(JSString code);
+
+/// A camera and a microphone without a device or a question, a list of the
+/// peer connections made, and the other end of one, which answers an offer.
+const _page = '''
+window.mmTest = { tracks: [], connections: [], permission: null };
+(() => {
+  // This runs before each test, and wraps the browser's own only.
+  const Real = (window.mmReal ??= window.RTCPeerConnection);
+  const Listed = function (config) {
+    const pc = new Real(config);
+    // Chrome gives a plain object, on which `dart:html` waits for ever in a
+    // debug build, and tests are one.
+    pc.createOffer = async (options) =>
+      new RTCSessionDescription(await Real.prototype.createOffer.call(pc, options ?? {}));
+    mmTest.connections.push(pc);
+    return pc;
+  };
+  Listed.prototype = Real.prototype;
+  window.RTCPeerConnection = window.webkitRTCPeerConnection = Listed;
+  navigator.mediaDevices.getUserMedia = async () => {
+    await mmTest.permission;
+    const canvas = document.createElement('canvas');
+    canvas.getContext('2d').fillRect(0, 0, 10, 10);
+    const audio = new AudioContext().createMediaStreamDestination().stream;
+    const stream = new MediaStream([
+      ...canvas.captureStream(5).getTracks(), ...audio.getTracks(),
+    ]);
+    mmTest.tracks.push(...stream.getTracks());
+    return stream;
+  };
+  mmTest.answer = async (sdp) => {
+    const pc = new Real();
+    await pc.setRemoteDescription({ type: 'offer', sdp });
+    await pc.setLocalDescription();
+    return pc.localDescription.sdp;
+  };
+})();
+''';
+
+int _count(String js) => (_eval(js.toJS)! as JSNumber).toDartInt;
+int get _live =>
+    _count("mmTest.tracks.filter((t) => t.readyState === 'live').length");
+int get _open => _count(
+  "mmTest.connections.filter((c) => c.signalingState !== 'closed').length",
+);
+int get _made => _count('mmTest.connections.length');
+
+Future<http.Response> _accept(http.Request request) async {
+  final offer = (jsonDecode(request.body) as Map)['offer'] as Map;
+  final answer = _eval('mmTest.answer(${jsonEncode(offer['sdp'])})'.toJS)!;
+  final sdp = await (answer as JSPromise<JSString>).toDart;
+  return http.Response(
+    jsonEncode({
+      'answer': {'type': 'answer', 'sdp': sdp.toDart},
+    }),
+    200,
+  );
+}
+
+void main() {
+  const url = 'https://switch.example';
+  late PlatformWebRTC webrtc;
+  late int asked;
+
+  setUp(() {
+    _eval(_page.toJS);
+    webrtc = PlatformWebRTC()..iceServers = () async => [];
+    asked = 0;
+  });
+  tearDown(() => webrtc.dispose());
+
+  Future<void> withSwitch(
+    Future<http.Response> Function(http.Request) answer,
+    Future<void> Function() call,
+  ) => http.runWithClient(
+    call,
+    () => MockClient((request) {
+      asked++;
+      return answer(request);
+    }),
+  );
+  Future<void> publish(Future<http.Response> Function(http.Request) answer) =>
+      withSwitch(answer, () => webrtc.publishToSwitch(url, 'stream-s1'));
+
+  Future<void> until(bool Function() isSo) async {
+    while (!isSo()) {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+  }
+
+  void expectAllOff() {
+    expect(_live, 0);
+    expect(_open, 0);
+    expect(webrtc.publisherStream, isNull);
+    expect(webrtc.connected, isFalse);
+    expect(webrtc.cameraEnabled, isFalse);
+  }
+
+  test('publishes with camera and microphone', () async {
+    await publish(_accept);
+    expect(webrtc.connected, isTrue);
+    expect(webrtc.cameraEnabled, isTrue);
+    expect(_live, 2);
+    webrtc.stopPublishing();
+    expect(_live, 0);
+    expect(_open, 0);
+  });
+
+  test('no answer in 15 seconds: camera and microphone go off, and a late '
+      'answer changes nothing', () async {
+    final late = Completer<http.Response>();
+    late http.Request request;
+    await expectLater(
+      publish((r) {
+        request = r;
+        return late.future;
+      }),
+      throwsA(predicate((e) => '$e'.contains('15 seconds'))),
+    );
+    expectAllOff();
+    late.complete(await _accept(request));
+    await Future<void>.delayed(const Duration(seconds: 4));
+    expectAllOff();
+  });
+
+  test('a refusal switches camera and microphone off', () async {
+    await expectLater(
+      publish((_) async => http.Response('full', 503)),
+      throwsA(predicate((e) => '$e'.contains('503'))),
+    );
+    expectAllOff();
+  });
+
+  test('stopped before the answer came: stays off', () async {
+    final answered = expectLater(
+      publish((r) async {
+        final answer = await _accept(r);
+        webrtc.stopPublishing();
+        return answer;
+      }),
+      throwsA(anything),
+    );
+    await answered;
+    expectAllOff();
+  });
+
+  test('left while the browser asked for the camera: does not start', () async {
+    _eval('mmTest.permission = new Promise((r) => { mmTest.allow = r; })'.toJS);
+    final failed = expectLater(publish(_accept), throwsA(anything));
+    await webrtc.disconnect(isHost: true);
+    _eval('mmTest.allow()'.toJS);
+    await failed;
+    expect(asked, 0);
+    expectAllOff();
+  });
+
+  test('a stalled connection is replaced three times, then given up, also '
+      'when mm-switch refuses', () async {
+    await publish(
+      (r) => asked == 1 ? _accept(r) : Future.value(http.Response('full', 503)),
+    );
+    // Nothing goes out any more.
+    _eval(
+      'mmTest.connections[0].getSenders().forEach((s) => s.replaceTrack(null))'
+          .toJS,
+    );
+    await until(() => webrtc.publisherFailed);
+    expect(asked, 4);
+    expect(_made, 4);
+    expect(_open, 0);
+    expect(_live, 2);
+  });
+
+  test('watching: no answer in 15 seconds closes the connection, and it can '
+      'be tried again', () async {
+    await expectLater(
+      withSwitch(
+        (_) => Completer<http.Response>().future,
+        () => webrtc.connectViaSwitch(url, 'stream-s1'),
+      ),
+      throwsA(predicate((e) => '$e'.contains('15 seconds'))),
+    );
+    expect(_open, 0);
+    expect(webrtc.usesSwitch, isFalse);
+    await withSwitch(_accept, () => webrtc.connectViaSwitch(url, 'stream-s1'));
+    expect(webrtc.connected, isTrue);
+    expect(_open, 1);
+  });
+
+  test('watching: left before the answer came, it does not begin', () async {
+    await expectLater(
+      withSwitch((r) async {
+        final answer = await _accept(r);
+        await webrtc.disconnect();
+        return answer;
+      }, () => webrtc.connectViaSwitch(url, 'stream-s1')),
+      throwsA(anything),
+    );
+    expect(webrtc.connected, isFalse);
+    expect(_open, 0);
+  });
+}

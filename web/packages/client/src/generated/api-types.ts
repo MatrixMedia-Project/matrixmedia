@@ -1160,6 +1160,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/_mm/admin/v1/rooms/{room_id}/stream-permissions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Forget a room's streaming owner, mode and allowlist (admin)
+         * @description For a room whose recorded owner is the wrong person or no longer manages the
+         *     room. Afterwards anyone may stream there again, and a person who manages the
+         *     room can claim it. The previous owner is kept in the admin event log.
+         */
+        delete: operations["adminResetStreamPermissions"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/_matrix/app/v1/transactions/{txn_id}": {
         parameters: {
             query?: never;
@@ -3159,7 +3181,10 @@ export interface components {
     parameters: {
         /** @description Unique stream identifier (server-assigned UUID). */
         stream_id: string;
-        /** @description Matrix room ID (URL-encoded, e.g. `!abc123%3Aexample.com`). */
+        /**
+         * @description Matrix room ID (URL-encoded, e.g. `!abc123%3Aexample.com`). Rooms of version 12
+         *     and later have no server part.
+         */
         room_id: string;
         /** @description Transaction ID assigned by the homeserver. */
         txn_id: string;
@@ -3547,7 +3572,10 @@ export interface operations {
             };
             header?: never;
             path: {
-                /** @description Matrix room ID (URL-encoded, e.g. `!abc123%3Aexample.com`). */
+                /**
+                 * @description Matrix room ID (URL-encoded, e.g. `!abc123%3Aexample.com`). Rooms of version 12
+                 *     and later have no server part.
+                 */
                 room_id: components["parameters"]["room_id"];
             };
             cookie?: never;
@@ -3561,6 +3589,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RecordingList"];
+                };
+            };
+            /** @description `MM_INVALID_REQUEST`: `room_id` is not a Matrix room ID. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
             401: components["responses"]["Unauthorized"];
@@ -3623,7 +3660,10 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Matrix room ID (URL-encoded, e.g. `!abc123%3Aexample.com`). */
+                /**
+                 * @description Matrix room ID (URL-encoded, e.g. `!abc123%3Aexample.com`). Rooms of version 12
+                 *     and later have no server part.
+                 */
                 room_id: components["parameters"]["room_id"];
             };
             cookie?: never;
@@ -3637,6 +3677,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["StreamList"];
+                };
+            };
+            /** @description `MM_INVALID_REQUEST`: `room_id` is not a Matrix room ID. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
             401: components["responses"]["Unauthorized"];
@@ -4743,6 +4792,35 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
+        };
+    };
+    adminResetStreamPermissions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The room id as it is recorded, percent-encoded. */
+                room_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Nothing is recorded for the room any more. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ok: boolean;
+                        /** @description Matrix user ID of the owner that was recorded, if any. */
+                        previous_owner_user_id: string | null;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
         };
     };
     appserviceTransaction: {

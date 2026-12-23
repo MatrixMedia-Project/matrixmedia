@@ -829,6 +829,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/RecordingsResponse'
+        '400':
+          description: 'MM_INVALID_REQUEST: room_id is not a Matrix room ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
           description: Missing/invalid MM JWT
           content:
@@ -868,6 +874,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/RoomStreamsResponse'
+        '400':
+          description: 'MM_INVALID_REQUEST: room_id is not a Matrix room ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
           description: Missing/invalid MM JWT
           content:

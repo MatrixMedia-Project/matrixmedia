@@ -12,6 +12,7 @@ use sqlx::Row;
 
 use mm_core::error::{ErrorCode, MMError};
 
+use crate::access::{require_room_control, require_room_id};
 use crate::error::ApiError;
 use crate::middleware::AuthUser;
 use crate::state::SharedState;
@@ -56,6 +57,7 @@ async fn get_permissions(
     State(state): State<SharedState>,
     Path(room_id): Path<String>,
 ) -> Result<Json<StreamPermissions>, ApiError> {
+    require_room_id(&room_id)?;
     Ok(Json(load_permissions(&state, &room_id).await?))
 }
 
@@ -67,6 +69,7 @@ async fn put_permissions(
 ) -> Result<Json<StreamPermissions>, ApiError> {
     let pool = pg(&state)?;
     let me = auth.user_id.0.as_str();
+    require_room_control(&state.config(), &state.hs_client, me, &room_id).await?;
 
     let cur = load_permissions(&state, &room_id).await?;
     let owner = cur
@@ -117,7 +120,9 @@ async fn put_permissions(
     }))
 }
 
-/// First-claim-wins ownership. Once owned, a different user cannot claim.
+/// First-claim-wins ownership, among the people who manage the room
+/// ([`require_room_control`]). Once owned, a different user cannot claim; an administrator
+/// can remove a claim (`admin::admin_reset_stream_permissions`).
 async fn claim_owner(
     auth: AuthUser,
     State(state): State<SharedState>,
@@ -125,6 +130,7 @@ async fn claim_owner(
 ) -> Result<Json<StreamPermissions>, ApiError> {
     let pool = pg(&state)?;
     let me = auth.user_id.0.as_str();
+    require_room_control(&state.config(), &state.hs_client, me, &room_id).await?;
 
     let cur = load_permissions(&state, &room_id).await?;
     if let Some(owner) = cur.owner_user_id.as_deref() {
@@ -512,6 +518,7 @@ async fn enable_mm(
     State(state): State<SharedState>,
     Path(room_id): Path<String>,
 ) -> Result<Json<EnableMMResponse>, ApiError> {
+    require_room_id(&room_id)?;
     let config = state.config();
     let cfg = &config.matrix;
     let bot_user_id = if cfg.server_name.is_empty() {
@@ -541,10 +548,9 @@ async fn enable_mm(
 //   * GET — public, no auth. Viewers need to read this to know whether to
 //     render MM features. Returning a value either way is harmless: the
 //     answer is just "is this room MM-enabled?".
-//   * PUT — auth required AND the caller must currently own this room's
-//     stream-host record (the same first-claim-wins owner used by stream
-//     permissions). This piggybacks on existing room-ownership semantics
-//     rather than adding a parallel admin model.
+//   * PUT — auth required AND the caller must manage the Matrix room
+//     (`require_room_control`). Where an owner is recorded for stream
+//     permissions, only that owner may write.
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct RoomMMConfig {
@@ -556,6 +562,7 @@ async fn get_mm_config(
     State(state): State<SharedState>,
     Path(room_id): Path<String>,
 ) -> Result<Json<RoomMMConfig>, ApiError> {
+    require_room_id(&room_id)?;
     Ok(Json(load_mm_config(&state, &room_id).await?))
 }
 
@@ -572,10 +579,10 @@ async fn put_mm_config(
 ) -> Result<Json<RoomMMConfig>, ApiError> {
     let pool = pg(&state)?;
     let me = auth.user_id.0.as_str();
+    require_room_control(&state.config(), &state.hs_client, me, &room_id).await?;
 
-    // Reuse stream-permissions ownership as the admin gate. If no owner
-    // is recorded yet, allow first-write (the writer becomes implicit
-    // admin via the row they create, mirroring claim_owner semantics).
+    // Where stream permissions have a recorded owner, only the owner writes. With
+    // none recorded, anyone who manages the room may.
     let perms = load_permissions(&state, &room_id).await?;
     if let Some(owner) = perms.owner_user_id.as_deref() {
         if owner != me {

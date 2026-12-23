@@ -177,6 +177,39 @@ curl -X POST http://admin:6168/_mm/admin/v1/recordings/cleanup \
   -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
 
+### Streaming Owner of a Room
+
+The first person who claims a room decides who may stream there and whether MatrixMedia is
+on. Claiming, and every later change, needs a member of the Matrix room with a power level
+of at least 50 and at least the room's `state_default`. A server without
+`MM_SYNAPSE_ADMIN_TOKEN` cannot check this and refuses these changes. A recorded owner who
+no longer manages the room can change nothing, and nobody else can until the claim is
+removed.
+
+List the recorded owners, and compare them with the people who manage each room in Matrix:
+
+```sql
+SELECT h.matrix_room_id, h.owner_user_id, h.mode,
+       cardinality(h.allowed_user_ids) AS allowed, h.updated_at,
+       c.mm_enabled, c.updated_by
+FROM mm_room_stream_hosts h
+LEFT JOIN mm_room_config c ON c.matrix_room_id = h.matrix_room_id
+WHERE h.owner_user_id IS NOT NULL
+ORDER BY h.updated_at DESC;
+```
+
+Remove a claim (the room id URL-encoded). The room is then open to every member again, and
+a person who manages it can claim it:
+
+```bash
+curl -X DELETE \
+  "http://admin:6168/_mm/admin/v1/rooms/%21abc123%3Aexample.com/stream-permissions" \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+The answer names the previous owner; `mm_security_audit` keeps who removed the claim, with
+the old mode and allowlist. The MatrixMedia switch (`mm_room_config`) stays as it is.
+
 ## Monitoring
 
 ### Key Metrics to Watch

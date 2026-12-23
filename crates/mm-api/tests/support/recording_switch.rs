@@ -59,6 +59,8 @@ pub struct Switch {
     pub after_finalise: Option<Recorder>,
     /// A finalise finds no recorder, whatever the source list says.
     pub finalise_finds_nothing: bool,
+    /// The next finalise is done, and its answer is lost.
+    pub lose_finalise: bool,
     /// No request gets a usable answer.
     pub down: bool,
     /// How long a start takes, after the recorder is there.
@@ -227,7 +229,10 @@ async fn finalise(State(shared): State<Shared>, Path(source): Path<String>, body
     let wait = shared.lock().unwrap().slow_finalise;
     let answer = finalise_now(&shared, source, body);
     tokio::time::sleep(wait).await;
-    answer
+    match std::mem::take(&mut shared.lock().unwrap().lose_finalise) {
+        true => down(),
+        false => answer,
+    }
 }
 
 fn finalise_now(shared: &Shared, source: String, body: String) -> Response {

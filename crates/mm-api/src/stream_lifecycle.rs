@@ -471,6 +471,27 @@ async fn mark_recording_failed(pool: &sqlx::PgPool, stream_id: &str, recording_i
     }
 }
 
+/// SQL to `SET` when an open recording is closed. `completed_at` of a recording that is still
+/// open says that its recorder gave up then ([`note_failed_recorder`]), so it is not complete.
+pub(crate) const CLOSED: &str = "status = CASE WHEN completed_at IS NULL THEN 'ready' ELSE 'failed' END, \
+     completed_at = COALESCE(completed_at, now())";
+
+/// mm-switch says that the recorder of this recording gave up, and the recording is to go on in
+/// a next part. It stays open until that starts, and is `failed` whoever closes it.
+pub(crate) async fn note_failed_recorder(pool: &sqlx::PgPool, recording_id: &str) -> sqlx::Result<()> {
+    let noted = sqlx::query(
+        "UPDATE mm_recordings SET completed_at = now() \
+         WHERE id = $1 AND status IN ('recording', 'paused') AND completed_at IS NULL",
+    )
+    .bind(recording_id)
+    .execute(pool)
+    .await?;
+    if noted.rows_affected() > 0 {
+        tracing::warn!(recording_id = %recording_id, "mm-switch could not finish this recording");
+    }
+    Ok(())
+}
+
 /// mm-switch says that the recorder of this recording gave up.
 pub(crate) async fn fail_open_recording(
     pool: &sqlx::PgPool,
@@ -490,21 +511,22 @@ pub(crate) async fn fail_open_recording(
     Ok(())
 }
 
-/// Flip the stream's open (`recording` / `paused`) recording rows to `ready` — and, with
-/// [`RecordingRelease::Withhold`], hide them in the same statement. Returns their ids.
+/// Flip the stream's open (`recording` / `paused`) recording rows to `ready` (`failed` when
+/// their recorder gave up) — and, with [`RecordingRelease::Withhold`], hide them in the same
+/// statement. Returns their ids.
 async fn mark_recordings_ready(
     pool: &sqlx::PgPool,
     stream_id: &str,
     release: RecordingRelease,
 ) -> Vec<String> {
     let withhold = release == RecordingRelease::Withhold;
-    let updated: Result<Vec<String>, _> = sqlx::query_scalar(
-        "UPDATE mm_recordings SET status = 'ready', completed_at = now(), \
+    let updated: Result<Vec<String>, _> = sqlx::query_scalar(&format!(
+        "UPDATE mm_recordings SET {CLOSED}, \
              hidden = (hidden OR $2), \
              hidden_at = CASE WHEN $2 AND NOT hidden THEN now() ELSE hidden_at END \
          WHERE stream_id = $1 AND status IN ('recording', 'paused') \
          RETURNING id",
-    )
+    ))
     .bind(stream_id)
     .bind(withhold)
     .fetch_all(pool)

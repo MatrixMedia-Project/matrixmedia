@@ -361,13 +361,127 @@ async fn a_failed_recording_that_is_paused_meanwhile_does_not_go_on() {
         assert_eq!(rig.rows().await, ["rec1 failed"], "today = {today}");
         assert_eq!(rig.recorder(), None);
 
-        // And one whose next part does not start is not taken for complete.
-        let mut rig = { drop(rig); rig_or_skip!(today) };
+    }
+}
+
+/// The recorder gave up, and so does the next start: a full disk does both. It is tried again
+/// like after a restart, and the part stays a failed one, whatever happens until then.
+#[tokio::test]
+async fn a_failed_recording_whose_next_part_does_not_start_at_once_is_not_given_up() {
+    for today in BOTH {
+        for (then, rows) in [
+            ("sweep", ["rec1 failed", "rec2 recording"].as_slice()),
+            ("press", ["rec1 failed", "rec2 recording"].as_slice()),
+            ("pause and press", ["rec1 failed", "rec2 recording"].as_slice()),
+            ("end", ["rec1 failed"].as_slice()),
+        ] {
+            let mut rig = rig_or_skip!(today);
+            rig.call("POST", "record").await;
+            rig.set_recorder("rec1", "failed");
+            rig.switch.lock().unwrap().disk_full = true;
+            rig.sweep().await;
+            assert_eq!(rig.rows().await, ["rec1 recording"], "it is to go on, today = {today}");
+            rig.switch.lock().unwrap().disk_full = false;
+            match then {
+                "sweep" => rig.sweep().await,
+                "end" => rig.call("POST", "end").await,
+                _ => {
+                    if then == "pause and press" {
+                        rig.call("DELETE", "record").await;
+                    }
+                    rig.call("POST", "record").await;
+                }
+            }
+            assert_eq!(rig.rows().await, rows, "{then}, today = {today}");
+        }
+    }
+}
+
+/// mm-switch forgets a recorder that it closes, so what its answer would have said is lost
+/// with the answer. The source list had said it before.
+#[tokio::test]
+async fn a_failed_part_stays_failed_when_the_answer_about_it_is_lost() {
+    for today in BOTH {
+        let mut rig = rig_or_skip!(today);
         rig.call("POST", "record").await;
         rig.set_recorder("rec1", "failed");
-        rig.switch.lock().unwrap().disk_full = true;
+        rig.switch.lock().unwrap().lose_finalise = true;
         rig.sweep().await;
-        assert_eq!(rig.rows().await, ["rec1 failed"], "today = {today}");
+        assert_eq!(rig.recorder(), None);
+        rig.sweep().await;
+        assert_eq!(rig.rows().await, ["rec1 failed", "rec2 recording"], "today = {today}");
+    }
+}
+
+/// What the operator's log says as an error while `work` goes on.
+async fn errors_during(work: impl Future<Output = ()>) -> Vec<String> {
+    #[derive(Clone, Default)]
+    struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::ERROR)
+        .with_writer(move || writer.clone())
+        .finish();
+    // Of this thread, which runs all of the test.
+    let guard = tracing::subscriber::set_default(subscriber);
+    work.await;
+    drop(guard);
+    let log = log.0.lock().unwrap();
+    String::from_utf8_lossy(&log).lines().map(str::to_owned).collect()
+}
+
+/// A recording that nobody goes on with while the stream does: the operator reads it once.
+#[tokio::test]
+async fn a_recording_that_stops_for_good_is_an_error_in_the_log() {
+    for (why, last) in [
+        ("failed, and a full disk", "rec1 failed"),
+        ("cut off, and a full disk", "rec1 ready"),
+        ("fails every time", "rec5 failed"),
+        ("codec", "rec1 ready"),
+    ] {
+        let mut rig = rig_or_skip!(false);
+        rig.call("POST", "record").await;
+        {
+            let source = rig.source.clone();
+            let mut switch = rig.switch.lock().unwrap();
+            match why {
+                "failed, and a full disk" => {
+                    switch.disk_full = true;
+                    switch.recorders.get_mut(&source).unwrap().state = "failed";
+                }
+                "fails every time" => {
+                    switch.gives_up = true;
+                    switch.recorders.get_mut(&source).unwrap().state = "failed";
+                }
+                "codec" => {
+                    switch.restart();
+                    switch.h264.insert(source);
+                }
+                _ => {
+                    switch.disk_full = true;
+                    switch.restart();
+                }
+            }
+        }
+        let errors = errors_during(async {
+            for _ in 0..20 {
+                rig.sweep().await;
+            }
+        })
+        .await;
+        assert_eq!(rig.rows().await.last().unwrap(), last, "{why}");
+        let said = "a recording has stopped while its stream goes on";
+        assert!(errors.len() == 1 && errors[0].contains(said), "{why}: {errors:?}");
+        assert!(errors[0].contains(&rig.stream.id), "{errors:?}");
     }
 }
 

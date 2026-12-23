@@ -28,7 +28,9 @@ use crate::error::ApiError;
 use crate::middleware::{AdminAuth, AuthUser};
 use crate::rate_limit::{AD_REQUESTS_PER_MINUTE, SignupRateLimiter};
 use crate::recording_links::RecordingLinks;
-use crate::recording_start::{RecordingStart, StartFailure, recording_min_tier, recording_part};
+use crate::recording_start::{
+    RecordingStart, StartFailure, TIER_NOW, begin_row, recording_min_tier, recording_part,
+};
 use crate::state::SharedState;
 
 // ---------------------------------------------------------------------------
@@ -5483,10 +5485,13 @@ async fn start_recording(
     };
 
     if let Some(pool) = state.pg_pool.as_ref() {
-        sqlx::query(
+        let db = |e: sqlx::Error| MMError::Database(e.to_string());
+        let mut tx = begin_row(pool).await.map_err(db)?;
+        sqlx::query(&format!(
             "INSERT INTO mm_recordings (id, stream_id, room_id, host_user_id, status, media_type, storage_key, storage_backend, mime_type, title, egress_id, created_at, min_tier_level)
-             VALUES ($1, $2, $3, $4, 'recording', $5, $6, 'local', $7, $8, $9, now(), $10)",
-        )
+             SELECT $1, s.id, $3, $4, 'recording', $5, $6, 'local', $7, $8, $9, now(), NULLIF(GREATEST($10, {TIER_NOW}), 0)
+               FROM mm_streams s WHERE s.id = $2",
+        ))
         .bind(&recording_id)
         .bind(&stream.id)
         .bind(room_id)
@@ -5497,9 +5502,10 @@ async fn start_recording(
         .bind(&title)
         .bind(&egress_info.egress_id)
         .bind(min_tier_level)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
-        .map_err(|e| MMError::Database(e.to_string()))?;
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
     }
 
     tracing::info!(

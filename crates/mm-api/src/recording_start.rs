@@ -408,7 +408,7 @@ impl RecordingStart {
     ) -> sqlx::Result<bool> {
         let stream = &self.stream;
         let is_audio = stream.media_type == "audio";
-        let mut tx = pool.begin().await?;
+        let mut tx = begin_row(pool).await?;
         if let Some(Previous { id: part, must_run: true }) = &previous {
             let status: Option<String> =
                 sqlx::query_scalar("SELECT status FROM mm_recordings WHERE id = $1 FOR UPDATE")
@@ -425,14 +425,14 @@ impl RecordingStart {
         close_parts(&mut *tx, &stream.id, Some(id)).await?;
         // The lock on the stream's row makes this and the end of the stream take turns, so the
         // end finds every recording that is written here.
-        let written = sqlx::query(
+        let written = sqlx::query(&format!(
             "INSERT INTO mm_recordings (id, stream_id, room_id, host_user_id, status, media_type, storage_key, storage_backend, mime_type, title, egress_id, created_at, min_tier_level, hidden, hidden_at) \
-             SELECT $1, s.id, s.room_id, s.host_user_id, 'recording', $3, $4, 'local', $5, $6, $7, now(), $8, h.hidden, CASE WHEN h.hidden THEN now() END \
+             SELECT $1, s.id, s.room_id, s.host_user_id, 'recording', $3, $4, 'local', $5, $6, $7, now(), NULLIF(GREATEST($8, {TIER_NOW}), 0), h.hidden, CASE WHEN h.hidden THEN now() END \
                FROM mm_streams s, \
                     (SELECT EXISTS (SELECT 1 FROM mm_recordings WHERE id = $9 AND hidden) AS hidden) h \
               WHERE s.id = $2 AND s.status = 'active' FOR SHARE OF s \
              ON CONFLICT (id) DO NOTHING",
-        )
+        ))
         .bind(id)
         .bind(&stream.id)
         .bind(if is_audio { "audio" } else { "video" })
@@ -570,28 +570,38 @@ async fn close_parts(
     .map(|_| ())
 }
 
-/// The tier a new recording of `stream` is stored with: the strictest of the stream's own
-/// tier, the gate its host put on it, and the host's default for recordings. `None` is free.
-/// A gate row that is not the host's does not count.
+/// SQL: the tier that a new recording of the stream `s` needs now: the strictest of the
+/// stream's own tier, the gate its host put on it, and the host's default for recordings. NULL
+/// and 0 are free. A gate row that is not the host's does not count.
+pub(crate) const TIER_NOW: &str = "GREATEST(s.min_tier_level,
+    (SELECT g.min_tier_level FROM mm_content_gates g
+      WHERE g.content_type = 'stream' AND g.content_id = s.id AND g.creator_user_id = s.host_user_id),
+    (SELECT d.default_recording_min_tier FROM mm_creator_defaults d
+      WHERE d.creator_user_id = s.host_user_id))";
+
+/// Begin the transaction that writes the row of a new recording with [`TIER_NOW`]. Saving a
+/// gate raises the tier of the recordings there are, so it must come before this row reads the
+/// gate or after the row is there: no gate is saved during this transaction. Nothing else is
+/// locked before, so the two cannot wait for each other.
+pub(crate) async fn begin_row(
+    pool: &PgPool,
+) -> sqlx::Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("LOCK TABLE mm_content_gates IN SHARE MODE").execute(&mut *tx).await?;
+    Ok(tx)
+}
+
+/// The tier of a new recording of `stream`, `None` when it is free. For a look before anything
+/// starts: the row gets [`TIER_NOW`] as well, because a gate can come while it starts.
 pub(crate) async fn recording_min_tier(
     pool: &PgPool,
     stream: &Stream,
 ) -> Result<Option<i32>, MMError> {
-    sqlx::query_scalar(
-        "SELECT NULLIF(GREATEST(
-             0,
-             (SELECT min_tier_level FROM mm_streams WHERE id = $1),
-             (SELECT min_tier_level FROM mm_content_gates
-               WHERE content_type = 'stream' AND content_id = $1 AND creator_user_id = $2),
-             (SELECT default_recording_min_tier FROM mm_creator_defaults
-               WHERE creator_user_id = $2)
-         ), 0)",
-    )
-    .bind(&stream.id)
-    .bind(&stream.host_user_id)
-    .fetch_one(pool)
-    .await
-    .map_err(|e| MMError::Database(e.to_string()))
+    sqlx::query_scalar(&format!("SELECT NULLIF({TIER_NOW}, 0) FROM mm_streams s WHERE s.id = $1"))
+        .bind(&stream.id)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))
 }
 
 /// The part number in an mm-switch recording id (`{stream}_rec{N}`).

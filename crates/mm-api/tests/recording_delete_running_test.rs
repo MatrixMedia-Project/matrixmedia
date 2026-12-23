@@ -17,6 +17,10 @@ use axum::http::StatusCode;
 use mm_api::switch_pool::SwitchPool;
 use mm_core::switch_client::switch_source_id;
 use mm_db::models::Stream;
+use mm_sfu::{
+    CreateRoomRequest, EgressInfo, EgressStatus, ParticipantInfo, ParticipantPermissions, RoomStats,
+    SfuAdapter, SfuError, SfuRoom, SfuToken,
+};
 use recording_switch::{Recorder, Shared};
 use serde_json::{Value, json};
 
@@ -26,12 +30,74 @@ struct Rig {
     stream: Stream,
 }
 
+/// A LiveKit that refuses to stop an egress, with what it lists: `None` is no answer.
+struct Refuses(Option<Vec<EgressStatus>>);
+
+#[async_trait::async_trait]
+impl SfuAdapter for Refuses {
+    fn name(&self) -> &str {
+        "refuses"
+    }
+    async fn health_check(&self) -> Result<(), SfuError> {
+        Ok(())
+    }
+    async fn create_room(&self, req: CreateRoomRequest) -> Result<SfuRoom, SfuError> {
+        Ok(SfuRoom { sfu_room_id: req.name.clone(), name: req.name, num_participants: 0 })
+    }
+    async fn delete_room(&self, _: &str) -> Result<(), SfuError> {
+        Ok(())
+    }
+    async fn generate_token(
+        &self,
+        _: &SfuRoom,
+        _: &ParticipantInfo,
+        _: ParticipantPermissions,
+    ) -> Result<SfuToken, SfuError> {
+        Err(SfuError::Internal("not here".into()))
+    }
+    async fn remove_participant(&self, _: &str, _: &str) -> Result<(), SfuError> {
+        Ok(())
+    }
+    async fn list_participants(&self, _: &str) -> Result<Vec<ParticipantInfo>, SfuError> {
+        Ok(vec![])
+    }
+    async fn room_stats(&self, _: &str) -> Result<RoomStats, SfuError> {
+        Err(SfuError::Internal("not here".into()))
+    }
+    async fn stop_egress(&self, _: &str) -> Result<(), SfuError> {
+        // What the LiveKit client makes of a refusal and of a broken connection alike.
+        Err(SfuError::ConnectionFailed("cannot be stopped".into()))
+    }
+    async fn list_egresses(&self, room_name: &str) -> Result<Vec<EgressInfo>, SfuError> {
+        let statuses = self.0.clone().ok_or(SfuError::Timeout(5))?;
+        Ok(statuses
+            .into_iter()
+            .map(|status| EgressInfo {
+                egress_id: "EG_x".into(),
+                status,
+                room_name: room_name.into(),
+                started_at: None,
+                output_url: None,
+            })
+            .collect())
+    }
+}
+
 async fn rig(today: bool) -> Option<Rig> {
+    rig_with(today, None).await
+}
+
+async fn rig_with(today: bool, livekit: Option<Refuses>) -> Option<Rig> {
     let (switch, client) = recording_switch::spawn(today).await;
     let pool = Arc::new(SwitchPool::new(client));
     let s = api_server::start_custom(
         |config| config.recording.retention_days = 1,
-        |state| state.switch_pool = Some(pool),
+        |state| {
+            state.switch_pool = Some(pool);
+            if let Some(livekit) = livekit {
+                state.sfu = Box::new(livekit);
+            }
+        },
     )
     .await?;
     let (_, room) = s.room().await;
@@ -253,6 +319,34 @@ async fn a_takedown_needs_the_answer_that_the_recording_has_stopped() {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(rig.rows().await, ["rec1 deleted"]);
         assert_eq!(rig.files_to_delete().await, 1, "deleted when mm-switch is back");
+    }
+}
+
+/// The same for what LiveKit records: that it is over already is an answer, silence is not.
+#[tokio::test]
+async fn a_takedown_needs_to_know_that_livekit_has_stopped() {
+    for (listed, deleted) in [
+        (None, false),
+        (Some(vec![EgressStatus::Active]), false),
+        (Some(vec![EgressStatus::Complete]), true),
+        (Some(vec![EgressStatus::Failed("aborted".into())]), true),
+        (Some(vec![]), true),
+    ] {
+        let case = format!("{listed:?}");
+        let Some(rig) = rig_with(false, Some(Refuses(listed))).await else {
+            eprintln!("MM_DATABASE_URL not set, skipping");
+            return;
+        };
+        rig.row("seg1", "recording").await;
+        rig.sql("UPDATE mm_recordings SET egress_id = 'EG_x' WHERE stream_id = '{stream}'").await;
+        let (status, body) = rig.takedown("seg1").await;
+        if deleted {
+            assert_eq!(status, StatusCode::OK, "{case}: {body}");
+            assert_eq!(rig.rows().await, ["seg1 deleted"], "{case}");
+        } else {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{case}: {body}");
+            assert_eq!(rig.rows().await, ["seg1 recording"], "{case}");
+        }
     }
 }
 

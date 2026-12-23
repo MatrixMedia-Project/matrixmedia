@@ -22,9 +22,11 @@ use super::types::{
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Maximum response body we'll buffer from a Lightning Address endpoint.
-/// LUD-06 documents are tiny (~500B); 16 KiB is generous.
-const MAX_BODY_BYTES: usize = 16 * 1024;
+/// The largest metadata document we read. Most are under 1 KB, but LUD-06
+/// allows a picture of up to 136,536 characters in it.
+const MAX_METADATA_BYTES: usize = 256 * 1024;
+/// The largest answer of a callback we read: an invoice and little else.
+const MAX_INVOICE_BYTES: usize = 16 * 1024;
 
 /// How many redirects one request follows. Some wallets answer from another
 /// host than the one in the address, one or two steps away.
@@ -115,7 +117,9 @@ impl LnurlPayClient {
     ) -> Result<LnurlPayMetadata, LnurlError> {
         let url = Url::parse(&address.well_known_url())
             .map_err(|e| LnurlError::InvalidAddress(format!("{}: {e}", address.domain)))?;
-        let bytes = self.get(address, url, "metadata").await?;
+        let bytes = self
+            .get(address, url, "metadata", MAX_METADATA_BYTES)
+            .await?;
 
         let metadata: LnurlPayMetadata = serde_json::from_slice(&bytes)
             .map_err(|e| LnurlError::InvalidMetadata(e.to_string()))?;
@@ -171,7 +175,9 @@ impl LnurlPayClient {
             }
         }
 
-        let bytes = self.get(address, url, "callback").await?;
+        let bytes = self
+            .get(address, url, "callback", MAX_INVOICE_BYTES)
+            .await?;
 
         if let Ok(err) = serde_json::from_slice::<LnurlErrorPayload>(&bytes) {
             if err.status.eq_ignore_ascii_case("ERROR") {
@@ -193,12 +199,13 @@ impl LnurlPayClient {
     }
 
     /// The one place that sends a request: `url` is where `address` lives, or what its wallet
-    /// named as callback.
+    /// named as callback. An answer of more than `max_bytes` is an error.
     async fn get(
         &self,
         address: &LightningAddress,
         url: Url,
         what: &str,
+        max_bytes: usize,
     ) -> Result<Vec<u8>, LnurlError> {
         // Only a wallet that is local itself may name a local callback.
         let local_ok = self.allow_local && address.is_local_domain();
@@ -229,7 +236,7 @@ impl LnurlPayClient {
                 resp.status()
             )));
         }
-        read_capped(resp, MAX_BODY_BYTES)
+        read_capped(resp, max_bytes)
             .await
             .map_err(|e| LnurlError::Remote(format!("{what} GET: {e}")))
     }
@@ -873,11 +880,34 @@ mod tests {
         let mut answer = b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n".to_vec();
         answer.resize(64 * 1024 * 1024, b' ');
         let wallet = LocalServer::answering(answer).await;
-        let address = parse_lightning_address(&format!("alice@127.0.0.1:{}", wallet.port)).unwrap();
-        let err = LnurlPayClient::new_allowing_local()
-            .fetch_metadata(&address)
+        let address = local_wallet(&wallet);
+        let client = LnurlPayClient::new_allowing_local();
+        let err = client.fetch_metadata(&address).await.unwrap_err();
+        assert!(err.to_string().contains("exceeds 262144 bytes"), "{err}");
+
+        let mut m = meta(1_000, 100_000_000, 0);
+        m.callback = format!("http://127.0.0.1:{}/cb", wallet.port);
+        let err = client
+            .request_invoice_with_metadata(&address, &m, 5_000, None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("exceeds 16384 bytes"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn metadata_may_hold_the_largest_picture_of_the_standard() {
+        let picture = "A".repeat(136_536);
+        let mut m = meta(1_000, 100_000_000, 0);
+        m.metadata = serde_json::json!([
+            ["text/plain", "Sats for alice"],
+            ["image/png;base64", picture],
+        ])
+        .to_string();
+        let wallet = LocalServer::answering(json_answer(&serde_json::to_value(&m).unwrap())).await;
+        let got = LnurlPayClient::new_allowing_local()
+            .fetch_metadata(&local_wallet(&wallet))
+            .await
+            .expect("the picture fits");
+        assert_eq!(got.metadata, m.metadata);
     }
 }

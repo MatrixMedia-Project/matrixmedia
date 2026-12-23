@@ -221,6 +221,24 @@ _mk_backup() {   # _mk_backup TS [AGE_SECS]
   [[ "$output" == *"mmctl restore"* ]]
 }
 
+# self_smoke ends the whole program when a test fails (lib/smoke.sh). The lines about the way
+# back come after it, so an operator with a broken upgrade never saw them.
+@test "the way back is printed when the real test ends with an error, after an upgrade and a restore" {
+  self_smoke() { die "self-smoke failed (see warnings above); run: mmctl logs"; }
+  printf 'MM_DOMAIN=example.com\n' > "$MM_ROOT/.env"
+  printf 'MM_ADMIN_TOKEN=t\n'      > "$MM_ROOT/.env.secrets"
+  backup() { _mk_backup 20260714-131000 0; }
+  run mm_upgrade
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"mmctl restore $MM_ROOT/backups/config-20260714-131000.tar.gz"* ]] || { echo "$output"; false; }
+
+  _fake_project
+  self_smoke() { die "self-smoke failed (see warnings above); run: mmctl logs"; }
+  run mm_restore "$MM_ROOT/backups/config-20260714-131000.tar.gz"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"both databases and the config are restored"* ]] || { echo "$output"; false; }
+}
+
 # ── consent on destructive verbs ─────────────────────────────────────────────
 
 @test "uninstall WITHOUT --purge keeps the data volumes" {

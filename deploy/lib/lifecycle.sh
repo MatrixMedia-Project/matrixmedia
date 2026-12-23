@@ -293,7 +293,8 @@ mm_upgrade() {
   "${DC[@]}" up -d --remove-orphans || { refresh_summary "$cfg"; die "roll failed — restore with: mmctl restore $cfg"; }
   use_new_configs matrixmedia
 
-  if ! wait_and_smoke; then
+  # In a subshell: a failed test ends the program it runs in, and the way back comes after it.
+  if ! ( wait_and_smoke ); then
     refresh_summary "$cfg"
     warn "upgrade rolled but SMOKE FAILED."
     warn "The database has already migrated forward and CANNOT be migrated back."
@@ -658,7 +659,7 @@ mm_restore() {
   # would stay behind as a stopped container.
   "${DC[@]}" up -d --remove-orphans \
     || die "both databases are restored, but the services did not start. See: mmctl status"
-  if ! wait_and_smoke; then
+  if ! ( wait_and_smoke ); then     # a subshell, as in mm_upgrade
     die "both databases and the config are restored, but the server does not pass its test (see above). Right after a move to a new server this is normal until DNS points to it; then run: mmctl check"
   fi
   log "restore complete"

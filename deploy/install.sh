@@ -262,7 +262,7 @@ if [ "$PAYMENTS" = false ] && [ -n "${MM_STRIPE_SECRET_KEY:-}" ] && [ -n "${MM_S
 elif [ "$PAYMENTS" = false ]; then log "payments are off (no Stripe keys given). To take payments: Operator Console → System → Settings → Monetization, enter the Stripe secret key and the two webhook secrets (own account and Connect), turn payments on, then Apply & restart."; fi
 [ "$MM_TEMP_MODE" = "true" ] && warn "TEMP install: expect a browser certificate warning; this server cannot federate and its identity is disposable."
 install_nightly_job
-[ -z "${MM_REPLACED_EDITS:-}" ] || warn "configuration files that mmctl had not written were replaced. Copy what you still need out of these, then delete them:$MM_REPLACED_EDITS"
+[ -z "${MM_REPLACED_EDITS:-}" ] || warn "configuration files that were edited, or that mmctl has no record of, were replaced. Copy what you still need out of these, then delete them:$MM_REPLACED_EDITS"
 # The machine-readable summary (lib/common.sh: the progress protocol). No secret in it:
 # where the owner's password is kept, never the password.
 write_install_result "$MM_ROOT/install-result.json" "$DOMAIN" "$ADMIN_USER" "$MM_TEMP_MODE" "$DEMO" "$PAYMENTS"

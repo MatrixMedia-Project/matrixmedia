@@ -375,21 +375,53 @@ _line() { grep -n -m 1 -e "$1" "$MM_ROOT/calls.log" | cut -d: -f1; }
 }
 
 # mm-postgres runs through a restore. Without a restart it goes on with the pg_hba.conf of the
-# upgrade that is being taken back.
-@test "restore restarts mm-postgres when its own files changed, before the services start" {
+# upgrade that is being taken back, and that may even keep the replay out. A restore that failed
+# has the old file on the disk already when it runs again, so comparing the two says nothing.
+@test "restore restarts mm-postgres on the restored files before the replay, also when it runs again" {
   _fake_project; _mk_backup 20260714-154500 0
   mkdir -p "$MM_ROOT/config"; echo old > "$MM_ROOT/config/mm-postgres-pg_hba.conf"
   tar czf "$MM_ROOT/backups/config-20260714-154500.tar.gz" -C "$MM_ROOT" .env .env.secrets config
-  echo new > "$MM_ROOT/config/mm-postgres-pg_hba.conf"
-  run mm_restore "$MM_ROOT/backups/config-20260714-154500.tar.gz"
+  echo new > "$MM_ROOT/config/mm-postgres-pg_hba.conf"; echo new > "$MM_ROOT/in-use"
+  eval "$(declare -f docker | sed '1s/docker/fake_docker/')"
+  docker() { case "$*" in "restart "*mm-postgres*) cp "$MM_ROOT/config/mm-postgres-pg_hba.conf" "$MM_ROOT/in-use" ;; esac; fake_docker "$@"; }
+  local fail
+  for fail in '-d synapse -v' ''; do          # the first run stops in the replay
+    : > "$MM_ROOT/calls.log"; echo new > "$MM_ROOT/in-use"
+    MM_FAIL_ON="$fail"
+    run mm_restore "$MM_ROOT/backups/config-20260714-154500.tar.gz"
+    [ "$(cat "$MM_ROOT/in-use")" = old ] || { echo "$output"; cat "$MM_ROOT/calls.log"; false; }
+    [ "$(_line '^docker restart matrixmedia-mm-postgres-1')" -lt "$(_line 'DROP DATABASE')" ]
+  done
   [ "$status" -eq 0 ] || { echo "$output"; false; }
   [ "$(cat "$MM_ROOT/config/mm-postgres-pg_hba.conf")" = old ]
-  [ "$(_line 'ALTER\|psql -U postgres -d matrixmedia')" -lt "$(_line '^docker restart matrixmedia-mm-postgres-1')" ]
-  [ "$(_line '^docker restart matrixmedia-mm-postgres-1')" -lt "$(_line '^compose up')" ]
-  : > "$MM_ROOT/calls.log"
-  run mm_restore "$MM_ROOT/backups/config-20260714-154500.tar.gz"
-  [ "$status" -eq 0 ]
-  ! grep -q '^docker restart' "$MM_ROOT/calls.log" || false
+  [ "$(grep -c '^docker restart' "$MM_ROOT/calls.log")" -eq 1 ]
+}
+
+@test "restore stops before it touches a database when mm-postgres takes no logins with the restored files" {
+  _fake_project; _mk_backup 20260714-154600 0
+  MM_FAIL_ON='SELECT 1'; MM_DB_WAIT=0
+  run mm_restore "$MM_ROOT/backups/config-20260714-154600.tar.gz"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"databases were not touched"* ]] || { echo "$output"; false; }
+  ! grep -q 'DROP DATABASE' "$MM_ROOT/calls.log" || false
+}
+
+# What mmctl knows about its files is about those of the newer release then, and so is what a
+# cut-off upgrade left to put back.
+@test "restore of a backup from before the record leaves none of the newer release's notes" {
+  _fake_project; _mk_backup 20260714-154700 0
+  mkdir -p "$MM_ROOT/config" "$MM_ROOT/.new-config/old/config"
+  echo old > "$MM_ROOT/config/nginx.conf"
+  tar czf "$MM_ROOT/backups/config-20260714-154700.tar.gz" -C "$MM_ROOT" .env .env.secrets config
+  echo new > "$MM_ROOT/config/nginx.conf"
+  _note_sum .rendered config/nginx.conf "$(_sha256 "$MM_ROOT/config/nginx.conf")"; note_config_in_use
+  cp "$MM_ROOT/config/nginx.conf" "$MM_ROOT/.new-config/old/config/"; echo "old config/nginx.conf" > "$MM_ROOT/.new-config/undo"
+  run mm_restore "$MM_ROOT/backups/config-20260714-154700.tar.gz"
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [ "$(cat "$MM_ROOT/config/nginx.conf")" = old ]
+  [ ! -e "$MM_ROOT/config/.rendered" ]
+  [ ! -e "$MM_ROOT/config/.in-use" ]
+  [ ! -e "$MM_ROOT/.new-config" ]
 }
 
 @test "a failed replay leaves the services stopped and does not touch the second database" {

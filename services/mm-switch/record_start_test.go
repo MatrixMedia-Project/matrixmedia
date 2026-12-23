@@ -257,44 +257,86 @@ func TestConcurrentPressesMakeOneRecording(t *testing.T) {
 // Whatever happens to a recording while it starts, a 200 means that it runs, and any other
 // answer leaves neither a recorder nor a file.
 func TestARecordingThatFailsWhileItStartsIsNotAnnounced(t *testing.T) {
-	dir := useRecordingsDir(t)
-	announced, refused := 0, 0
-	for i := range 60 {
+	expectRefused := func(t *testing.T, dir string, code int, body map[string]any) {
+		t.Helper()
+		failed := code == http.StatusConflict && body["error"] == "recording_failed" && body["recording_id"] == "S_rec1"
+		if !failed && code != http.StatusUnprocessableEntity { // 422: the codec was known before the press
+			t.Fatalf("answered %d %v, want 409 recording_failed", code, body)
+		}
+		if st, left := recorderState(t, "stream-1"), filesIn(t, dir); st != "none" || len(left) != 0 {
+			t.Fatalf("after %d %v: recorder %s, files %v", code, body, st, left)
+		}
+	}
+	notVP8 := func(src *WebRTCSource) {
+		setCodec(src, "video/H264")
+		src.fanout("video", makeVP8Pkt(true, 1, 0))
+	}
+	const subscriber = "recorder-S_rec1"
+
+	t.Run("before the answer", func(t *testing.T) {
+		dir := useRecordingsDir(t)
 		setSwitch(NewMediaSwitch())
 		src := newTestWebRTCSource("stream-1")
 		mediaSwitch.AddSource("stream-1", src)
-		stop := make(chan struct{})
-		var host sync.WaitGroup
-		host.Go(func() {
-			time.Sleep(time.Duration(i) * 10 * time.Microsecond)
-			setCodec(src, "video/H264")
-			for seq := uint16(1); ; seq++ {
-				select {
-				case <-stop:
-					return
-				default:
-					src.fanout("video", makeVP8Pkt(true, seq, 0))
-				}
-			}
-		})
-		code, body := startRecording(t, "S_rec1")
-		if code == 200 {
-			announced++
-			if body["state"] != "recording" {
-				t.Fatalf("200 with state %v", body["state"])
-			}
-			waitForState(t, mediaSwitch.GetRecorder("stream-1"), RecordingFailed)
-		} else {
-			refused++
-			if st, left := recorderState(t, "stream-1"), filesIn(t, dir); st != "none" || len(left) != 0 {
-				t.Fatalf("after %d %v: recorder %s, files %v", code, body, st, left)
-			}
+		var code int
+		var body map[string]any
+		answered := make(chan struct{})
+		mediaSwitch.replaceMu.Lock() // the press waits here, between creating the recorder and registering it
+		go func() { defer close(answered); code, body = startRecording(t, "S_rec1") }()
+		waitFor(t, "the recorder to listen", func() bool { return subscribed(src, subscriber) })
+		notVP8(src)
+		waitFor(t, "the recorder to give up", func() bool { return !subscribed(src, subscriber) })
+		mediaSwitch.replaceMu.Unlock()
+		<-answered
+		if code != http.StatusConflict {
+			t.Errorf("answered %d, want 409", code)
 		}
-		close(stop)
-		host.Wait()
+		expectRefused(t, dir, code, body)
 		waitDeleted(t, dir, "S_rec1")
-	}
-	t.Logf("%d announced, %d refused", announced, refused)
+	})
+	t.Run("after the answer", func(t *testing.T) {
+		dir := useRecordingsDir(t)
+		src := recordOnStream1(t, "S_rec1")
+		if st := recorderState(t, "stream-1"); st != "recording" {
+			t.Fatalf("answered 200, and the recorder is %s", st)
+		}
+		notVP8(src)
+		waitForState(t, mediaSwitch.GetRecorder("stream-1"), RecordingFailed)
+		waitDeleted(t, dir, "S_rec1")
+	})
+	t.Run("at any moment", func(t *testing.T) {
+		dir := useRecordingsDir(t)
+		for i := range 60 {
+			setSwitch(NewMediaSwitch())
+			src := newTestWebRTCSource("stream-1")
+			mediaSwitch.AddSource("stream-1", src)
+			stop := make(chan struct{})
+			var host sync.WaitGroup
+			host.Go(func() {
+				time.Sleep(time.Duration(i) * 10 * time.Microsecond)
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+						notVP8(src)
+					}
+				}
+			})
+			code, body := startRecording(t, "S_rec1")
+			if code == http.StatusOK {
+				if body["state"] != "recording" {
+					t.Fatalf("200 with state %v", body["state"])
+				}
+				waitForState(t, mediaSwitch.GetRecorder("stream-1"), RecordingFailed)
+			} else {
+				expectRefused(t, dir, code, body)
+			}
+			close(stop)
+			host.Wait()
+			waitDeleted(t, dir, "S_rec1")
+		}
+	})
 }
 
 func finaliseStream1(t *testing.T, body string) (int, map[string]any) {

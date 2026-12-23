@@ -207,6 +207,11 @@ func TestAPressWhileTheSourceIsRemoved(t *testing.T) {
 	if code, body := startRecording(t, "S_rec1"); code != http.StatusNotFound {
 		t.Errorf("answered %d %v, want 404", code, body)
 	}
+	// Nor does it go on with the next source, when the encoder is back already.
+	mediaSwitch.AddSourceIfAbsent("stream-1", newTestWebRTCSource("stream-1"))
+	if code, body := startRecording(t, "S_rec1"); code != http.StatusNotFound {
+		t.Errorf("with a new source: %d %v, want 404", code, body)
+	}
 	close(goOn)
 	<-removed
 	waitDeleted(t, dir, "S_rec1")

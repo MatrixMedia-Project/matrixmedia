@@ -111,6 +111,15 @@ impl Rig {
         room
     }
 
+    /// Followers without a subscription, in the order in which they are told.
+    async fn many_followers(&self, count: usize) -> Vec<String> {
+        let mut rooms = Vec::new();
+        for _ in 0..count {
+            rooms.push(self.follower(0).await);
+        }
+        rooms
+    }
+
     async fn stream(&self, tier: Option<i32>) -> Stream {
         self.s.stream(self.channel_row, &self.host, tier).await
     }
@@ -152,6 +161,15 @@ impl Rig {
             .execute(&self.s.pool)
             .await
             .expect("hide");
+    }
+
+    async fn set_tier(&self, recording_id: &str, level: i32) {
+        sqlx::query("UPDATE mm_recordings SET min_tier_level = $2 WHERE id = $1")
+            .bind(recording_id)
+            .bind(level)
+            .execute(&self.s.pool)
+            .await
+            .expect("set the tier");
     }
 
     async fn is_live_in_search(&self, stream: &Stream) -> bool {
@@ -247,11 +265,7 @@ async fn two_ends_of_one_creator_are_announced_one_after_the_other() {
     a_moment().await;
     assert_eq!(rig.videos(&follower).len(), 1, "the others wait");
     rig.hide(&later[0].id).await;
-    sqlx::query("UPDATE mm_recordings SET min_tier_level = 1 WHERE id = $1")
-        .bind(&later[1].id)
-        .execute(&rig.s.pool)
-        .await
-        .unwrap();
+    rig.set_tier(&later[1].id, 1).await;
 
     release.send(true).unwrap();
     let expected = [first_recording.id.clone(), later[2].id.clone()];
@@ -367,4 +381,75 @@ async fn ten_seconds_later() {
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(10)).await;
     tokio::time::resume();
+}
+
+/// Telling many followers takes minutes, and what they are told of can end, be withheld or get
+/// a price meanwhile. It is looked at again after every 25 followers. The last one here has a
+/// subscription.
+#[tokio::test]
+async fn the_rest_is_told_what_is_true_of_a_recording_by_then() {
+    for (subscriptions, tier, change, told) in [
+        (true, None, "", 27),
+        (true, None, "deleted", 25),
+        (true, None, "hidden", 25),
+        (true, None, "a paid recording", 26),
+        // The tier means nothing here, so it has not changed either.
+        (false, Some(2), "", 27),
+    ] {
+        let rig = rig_or_skip!(subscriptions);
+        let mut rooms = rig.many_followers(26).await;
+        rooms.push(rig.follower(1).await);
+        let stream = rig.stream(None).await;
+        let recording = rig.s.recording(&stream, tier).await;
+        let release = rig.s.homeserver.hold(&format!("{}/send", rooms[0]));
+        rig.end(&stream).await;
+        assert!(until(|| rig.videos(&rooms[0]).len() == 1).await, "the first one is told");
+        match change {
+            "deleted" => {
+                let path = format!("/recordings/{}", recording.id);
+                let (status, body) = rig.s.admin_delete(&path).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            }
+            "hidden" => rig.hide(&recording.id).await,
+            "a paid recording" => rig.set_tier(&recording.id, 1).await,
+            _ => {}
+        }
+        release.send(true).unwrap();
+        let count = || rooms.iter().filter(|room| rig.videos(room).len() == 1).count();
+        assert!(until(|| count() >= told).await, "{change}: only {} were told", count());
+        a_moment().await;
+        assert_eq!(count(), told, "{change}");
+    }
+}
+
+#[tokio::test]
+async fn the_rest_is_told_what_is_true_of_a_stream_by_then() {
+    for (change, told) in [("", 27), ("ends", 25), ("gets a price", 26)] {
+        let rig = rig_or_skip!();
+        let mut rooms = rig.many_followers(26).await;
+        rooms.push(rig.follower(1).await);
+        let release = rig.s.homeserver.hold(&format!("{}/send", rooms[0]));
+        let request = json!({ "room_id": rig.channel, "media_type": "video", "title": "x" });
+        let (status, answer) =
+            rig.s.call("POST", "/streams", Some(&rig.host), Some(request)).await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+        assert!(until(|| rig.starts(&rooms[0]).len() == 1).await, "the first one is told");
+        let id = answer["stream_id"].as_str().unwrap();
+        match change {
+            "ends" => {
+                let path = format!("/streams/{id}/end");
+                let (status, body) = rig.s.call("POST", &path, Some(&rig.host), None).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            }
+            "gets a price" => {
+                rig.s.db.create_content_gate("stream", id, &rig.host, 1, 120).await.expect("a gate");
+            }
+            _ => {}
+        }
+        release.send(true).unwrap();
+        let count = || rooms.iter().filter(|room| rig.starts(room).len() == 1).count();
+        assert!(until(|| count() >= told).await, "{change}: only {} were told", count());
+        a_moment().await;
+        assert_eq!(count(), told, "{change}");
+    }
 }

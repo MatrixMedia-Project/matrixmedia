@@ -221,7 +221,13 @@ class MMStream extends ChangeNotifier {
     String sourceId, {
     String? authToken,
   }) async {
-    await _webrtc.publishToSwitch(switchUrl, sourceId, authToken: authToken);
+    try {
+      await _webrtc.publishToSwitch(switchUrl, sourceId, authToken: authToken);
+    } catch (_) {
+      // Camera and microphone are off again: the preview has to go.
+      _notify();
+      rethrow;
+    }
     _cameraEnabled = _webrtc.cameraEnabled;
     _micEnabled = _webrtc.micEnabled;
     _connected = _webrtc.connected;

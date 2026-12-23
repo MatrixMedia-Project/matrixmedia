@@ -23,6 +23,13 @@ class _FakeMedia extends PlatformWebRTC {
   }) async => connected = true;
 
   @override
+  Future<void> publishToSwitch(
+    String switchUrl,
+    String sourceId, {
+    String? authToken,
+  }) async => throw StateError('no answer');
+
+  @override
   Future<void> disconnect({bool isHost = false}) async {
     log.add('media off');
     if (fails) throw StateError('close failed');
@@ -116,6 +123,18 @@ void main() {
       });
     });
   }
+
+  test('a failed publish tells the screen, which drops the preview', () async {
+    final stream = _stream([], _ok, isHost: true);
+    var told = 0;
+    stream.addListener(() => told++);
+    await expectLater(
+      stream.publishToSwitch('https://switch.example', 'stream-s1'),
+      throwsStateError,
+    );
+    expect(told, 1);
+    expect(stream.connected, isFalse);
+  });
 
   test('sends nothing to mm-switch itself', () async {
     final log = <String>[];

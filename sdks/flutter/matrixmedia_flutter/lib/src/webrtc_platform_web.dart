@@ -4,10 +4,10 @@ import 'dart:html' as html;
 import 'dart:js_interop';
 
 import 'package:flutter/foundation.dart';
-import 'package:http/http.dart' as http;
 import 'live_captions.dart';
 import 'publish_log.dart';
 import 'publish_watchdog.dart';
+import 'switch_offer.dart';
 import 'turn_config.dart';
 
 /// `dart:html` exposes no `addTransceiver` binding, so just that method is
@@ -78,9 +78,16 @@ class PlatformWebRTC {
   bool _watchdogTickRunning = false;
   final PublishWatchdog _watchdog = PublishWatchdog();
 
+  /// Goes up whenever publishing starts or is stopped. A step that finds
+  /// another number than its own comes too late and must not go on air.
+  int _publishRun = 0;
+
   /// Callback invoked when connection or track state changes.
   void Function()? onStateChanged;
   bool _viewerConnecting = false;
+
+  /// The stream was left while the viewer still connected.
+  bool _viewerLeft = false;
   bool connected = false;
   bool cameraEnabled = false;
   bool micEnabled = false;
@@ -124,6 +131,8 @@ class PlatformWebRTC {
   }) async {
     if (connected || _viewerConnecting) return;
     _viewerConnecting = true;
+    _viewerLeft = false;
+    var watching = false;
     try {
       await _connectViaSwitchImpl(
         switchUrl,
@@ -131,9 +140,16 @@ class PlatformWebRTC {
         viewerId: viewerId,
         authToken: authToken,
       );
+      watching = true;
     } finally {
       _viewerConnecting = false;
+      // Don't leave a half-negotiated PC behind for the next attempt.
+      if (!watching) _closeViewerPc();
     }
+  }
+
+  void _checkNotLeft() {
+    if (_viewerLeft) throw StateError('the stream was left');
   }
 
   Future<void> _connectViaSwitchImpl(
@@ -153,7 +169,9 @@ class PlatformWebRTC {
       '[PlatformWebRTC] connecting to mm-switch: $switchUrl source=$sourceId viewer=$id',
     );
 
-    final pc = html.RtcPeerConnection({'iceServers': await iceServers()});
+    final servers = await iceServers();
+    _checkNotLeft();
+    final pc = html.RtcPeerConnection({'iceServers': servers});
     _switchPc = pc;
 
     // Single MediaStream accumulates all incoming tracks.
@@ -240,7 +258,8 @@ class PlatformWebRTC {
     if (authToken != null && authToken.isNotEmpty) {
       viewerHeaders['Authorization'] = 'Bearer $authToken';
     }
-    final resp = await http.post(
+    _checkNotLeft();
+    final resp = await postSwitchOffer(
       Uri.parse('$switchUrl/api/viewers/offer'),
       headers: viewerHeaders,
       body: jsonEncode({
@@ -253,10 +272,9 @@ class PlatformWebRTC {
       debugPrint(
         '[PlatformWebRTC] offer rejected ${resp.statusCode}: ${resp.body}',
       );
-      // Don't leave a half-negotiated PC behind for the next attempt.
-      _closeViewerPc();
       throw Exception('mm-switch offer: ${resp.statusCode} ${resp.body}');
     }
+    _checkNotLeft();
 
     final result = jsonDecode(resp.body) as Map<String, dynamic>;
     final answer = result['answer'] as Map<String, dynamic>;
@@ -269,6 +287,7 @@ class PlatformWebRTC {
       'type': answer['type'],
       'sdp': answer['sdp'],
     });
+    _checkNotLeft();
     connected = true;
     debugPrint('[PlatformWebRTC] connected to mm-switch');
     onStateChanged?.call();
@@ -283,14 +302,32 @@ class PlatformWebRTC {
     debugPrint(
       '[PlatformWebRTC] publishing to mm-switch: $switchUrl as $sourceId',
     );
+    final run = ++_publishRun;
     final stream = await html.window.navigator.mediaDevices!.getUserMedia({
       'video': true,
       'audio': true,
     });
-    _publisherMediaStream = stream;
-    publisherFailed = false;
-
-    await _connectPublisherPc(switchUrl, sourceId, authToken: authToken);
+    if (run == _publishRun) {
+      // An earlier publisher would keep the camera on with nobody to stop it.
+      _closePublisher();
+      _publisherMediaStream = stream;
+    }
+    var published = false;
+    try {
+      _checkPublishing(run);
+      await _connectPublisherPc(switchUrl, sourceId, run, authToken: authToken);
+      published = true;
+    } finally {
+      // Nobody publishes: camera and microphone must not stay on.
+      if (!published) {
+        if (identical(_publisherMediaStream, stream)) {
+          _closePublisher();
+          connected = false;
+        } else {
+          stream.getTracks().forEach((t) => t.stop());
+        }
+      }
+    }
 
     cameraEnabled = stream.getVideoTracks().isNotEmpty;
     micEnabled = stream.getAudioTracks().isNotEmpty;
@@ -300,22 +337,58 @@ class PlatformWebRTC {
     onStateChanged?.call();
   }
 
+  void _checkPublishing(int run) {
+    if (run != _publishRun) throw StateError('publishing was stopped');
+  }
+
   /// Creates a fresh publisher peer connection over the already-captured
   /// [_publisherMediaStream] tracks and negotiates it with mm-switch as
   /// `sourceId`. Reuses the captured tracks so no new permission prompt
   /// appears on watchdog restarts and the preview element keeps its stream.
+  ///
+  /// When that fails the connection is closed. The tracks stay on, because the
+  /// watchdog tries again with them; [publishToSwitch] stops them itself.
   Future<void> _connectPublisherPc(
     String switchUrl,
-    String sourceId, {
+    String sourceId,
+    int run, {
     String? authToken,
   }) async {
     final stream = _publisherMediaStream;
     if (stream == null) {
       throw StateError('publish requested with no captured media stream');
     }
-    final pc = html.RtcPeerConnection({'iceServers': await iceServers()});
+    final servers = await iceServers();
+    _checkPublishing(run);
+    final pc = html.RtcPeerConnection({'iceServers': servers});
     _publisherPc = pc;
+    var published = false;
+    try {
+      await _negotiatePublisher(
+        pc,
+        stream,
+        switchUrl,
+        sourceId,
+        run,
+        authToken: authToken,
+      );
+      published = true;
+    } finally {
+      if (!published) {
+        pc.close();
+        if (identical(_publisherPc, pc)) _publisherPc = null;
+      }
+    }
+  }
 
+  Future<void> _negotiatePublisher(
+    html.RtcPeerConnection pc,
+    html.MediaStream stream,
+    String switchUrl,
+    String sourceId,
+    int run, {
+    String? authToken,
+  }) async {
     for (final t in stream.getTracks()) {
       pc.addTrack(t, stream);
     }
@@ -336,7 +409,8 @@ class PlatformWebRTC {
     if (authToken != null && authToken.isNotEmpty) {
       pubHeaders['Authorization'] = 'Bearer $authToken';
     }
-    final resp = await http.post(
+    _checkPublishing(run);
+    final resp = await postSwitchOffer(
       Uri.parse('$switchUrl/api/publish/offer'),
       headers: pubHeaders,
       body: jsonEncode({
@@ -347,12 +421,14 @@ class PlatformWebRTC {
     if (resp.statusCode != 200) {
       throw Exception('mm-switch publish: ${resp.statusCode} ${resp.body}');
     }
+    _checkPublishing(run);
     final result = jsonDecode(resp.body) as Map<String, dynamic>;
     final answer = result['answer'] as Map<String, dynamic>;
     await pc.setRemoteDescription({
       'type': answer['type'],
       'sdp': answer['sdp'],
     });
+    _checkPublishing(run);
   }
 
   /// Starts the dead-uplink watchdog: every 2.5s the publisher's
@@ -382,14 +458,16 @@ class PlatformWebRTC {
     String sourceId,
     String? authToken,
   ) async {
+    if (_publisherMediaStream == null || _watchdogTickRunning) return;
+    final run = _publishRun;
+    // Null after a restart that failed: nothing goes out, so it counts as a
+    // stall and the next restart (or giving up) comes in its turn.
     final pc = _publisherPc;
-    if (pc == null || _watchdogTickRunning) return;
     _watchdogTickRunning = true;
     try {
-      final report = await pc.getStats();
-      final bytes = sumOutboundBytesSent(
-        report.values.whereType<Map>().toList(),
-      );
+      final report = await pc?.getStats();
+      if (run != _publishRun) return;
+      final bytes = sumOutboundBytesSent([...?report?.values.whereType<Map>()]);
       switch (_watchdog.sample(bytes)) {
         case WatchdogAction.ok:
           break;
@@ -405,6 +483,7 @@ class PlatformWebRTC {
             await _connectPublisherPc(
               switchUrl,
               sourceId,
+              run,
               authToken: authToken,
             );
             connected = true;
@@ -433,6 +512,13 @@ class PlatformWebRTC {
 
   /// Host-side: stop the mm-switch publisher.
   void stopPublishing() {
+    _publishRun++;
+    _closePublisher();
+    onStateChanged?.call();
+  }
+
+  /// Switches camera and microphone off and closes the publisher connection.
+  void _closePublisher() {
     _cancelPublisherWatchdog();
     _watchdog.reset();
     publisherFailed = false;
@@ -442,7 +528,6 @@ class PlatformWebRTC {
     _publisherMediaStream = null;
     cameraEnabled = false;
     micEnabled = false;
-    onStateChanged?.call();
   }
 
   /// Enable/disable microphone on the publisher MediaStream.
@@ -503,6 +588,8 @@ class PlatformWebRTC {
 
   /// Disconnect and clean up all WebRTC resources.
   Future<void> disconnect({bool isHost = false}) async {
+    _viewerLeft = true;
+    _publishRun++;
     // Publisher (host camera+mic)
     _cancelPublisherWatchdog();
     _watchdog.reset();
@@ -520,6 +607,8 @@ class PlatformWebRTC {
   }
 
   void dispose() {
+    _viewerLeft = true;
+    _publishRun++;
     _cancelPublisherWatchdog();
     // Previously the viewer MediaStream and `connected` survived
     // dispose(), so a renderer reading them after teardown could

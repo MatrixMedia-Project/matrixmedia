@@ -19,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   included, and keeps them in `mm_ad_removed_links`. The runbook has the query.
 - **Lightning wallets must be reachable at a public `https://` address.** Wallets on `localhost`, `*.local`
   or `*.test` work in demo mode only.
+- **Servers without payments** (`MM_MONETIZATION_ENABLED=false`, the default) now keep and show their
+  recordings: in the app, in the room, for followers, and in search for listed rooms. Captions run for creators
+  who chose them. Recordings made before the upgrade have no entry; their files stay on the volume.
+- **`MM_SYNAPSE_ADMIN_TOKEN`** is needed for everybody but the host to change a room's streaming settings or
+  edit a stream. Without it such changes are refused.
 - **Federation deny list:** an entry blocks the whole host, whatever port or spelling is used.
 
 ### Added
@@ -37,6 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     three times as long, and may take three times the length of the recording (at least an hour).
   - Captions are run again only for a finished recording that is stored on this server and not encrypted.
   - Followers hear about a new recording in the background, and only those who may watch it.
+- **Editing a live stream** (`PATCH /streams/{id}`): a moderator has to be a member of the room, too.
 - **Rooms:** claiming a room, changing who may stream there and switching MatrixMedia on or off need a
   member of the room who may change its settings (power level 50 or more, and at least the room's
   `state_default`).
@@ -47,6 +53,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The proxy's access log holds paths without query strings.
 
 ### Fixed
+- Recordings and captions work on servers without payments; before, a recording there had no entry and the stop
+  button did not reach the media server.
+- Recordings: a pause that the media server did not confirm is an error and no longer looks done; a force-stop
+  hides every part of the recording.
 - Recordings: a restart of mm-switch no longer costs a recording its MP4, picture, size and duration; the
   record button follows what is really recorded; a full disk or a damaged ad file ends only that recording
   or ad and not every live stream; a failed recording can be deleted; files of deleted recordings are

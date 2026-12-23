@@ -370,6 +370,66 @@ void main() {
     });
   });
 
+  group('published again while a stalled connection is being replaced:', () {
+    for (final late in [true, false]) {
+      testWidgets('only the new camera goes on air, when the replacement goes '
+          'on ${late ? 'after' : 'before'} it', (tester) async {
+        publish(() async => _accepted());
+        await sent(tester);
+
+        // The phone asks for the camera again, and the first publisher stalls
+        // meanwhile. Its replacement waits for the TURN credentials.
+        native.permission = Completer();
+        final second = publish(() async => _accepted());
+        final credentials = Completer<List<Map<String, dynamic>>>();
+        var waiting = false;
+        webrtc.iceServers = () {
+          waiting = true;
+          return credentials.future;
+        };
+        for (var i = 0; i < 20 && !waiting; i++) {
+          await tester.pump(const Duration(seconds: 1));
+        }
+        expect(waiting, isTrue);
+        expect(native.closed, 1);
+
+        webrtc.iceServers = () async => [];
+        native.permission!.complete();
+        await tester.pump();
+        if (!late) credentials.complete([]);
+        await tester.pump(const Duration(milliseconds: 500));
+        await tester.pump();
+        expect(second.done, isTrue);
+        if (late) credentials.complete([]);
+        await tester.pump(const Duration(seconds: 1));
+
+        expect(asked, hasLength(2));
+        expect(native.opened - native.closed, 1);
+        expect(webrtc.connected, isTrue);
+        webrtc.stopPublishing();
+        await tester.pump();
+        expect(native.closed, native.opened);
+      });
+    }
+
+    testWidgets('it is replaced all the same while the phone still asks for '
+        'the camera', (tester) async {
+      publish(() async => _accepted());
+      await sent(tester);
+      native.permission = Completer();
+      publish(() async => _accepted());
+      for (var i = 0; i < 20 && asked.length < 2; i++) {
+        await tester.pump(const Duration(seconds: 1));
+      }
+      expect(asked, hasLength(2));
+      await tester.pump();
+      expect(native.opened - native.closed, 1);
+      webrtc.dispose();
+      native.permission!.complete();
+      await tester.pump();
+    });
+  });
+
   group('a failed publish tells the screen', () {
     late MMStream stream;
     late List<String> api;

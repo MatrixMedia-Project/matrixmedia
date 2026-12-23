@@ -323,7 +323,7 @@ class PlatformWebRTC {
     }
     var published = false;
     try {
-      _checkPublishing(run);
+      _checkPublishing(run, stream);
       await _connectPublisherPc(switchUrl, sourceId, run, authToken: authToken);
       published = true;
     } finally {
@@ -346,8 +346,13 @@ class PlatformWebRTC {
     onStateChanged?.call();
   }
 
-  void _checkPublishing(int run) {
-    if (run != _publishRun) throw StateError('publishing was stopped');
+  /// The stream counts, too: while a new publish waits for the camera, the
+  /// watchdog may still replace the connection of the one before, and that has
+  /// to end once the new camera is there.
+  void _checkPublishing(int run, html.MediaStream stream) {
+    if (run != _publishRun || !identical(stream, _publisherMediaStream)) {
+      throw StateError('publishing was stopped');
+    }
   }
 
   /// Creates a fresh publisher peer connection over the already-captured
@@ -368,7 +373,7 @@ class PlatformWebRTC {
       throw StateError('publish requested with no captured media stream');
     }
     final servers = await iceServers();
-    _checkPublishing(run);
+    _checkPublishing(run, stream);
     final pc = html.RtcPeerConnection({'iceServers': servers});
     _publisherPc = pc;
     var published = false;
@@ -418,7 +423,7 @@ class PlatformWebRTC {
     if (authToken != null && authToken.isNotEmpty) {
       pubHeaders['Authorization'] = 'Bearer $authToken';
     }
-    _checkPublishing(run);
+    _checkPublishing(run, stream);
     final resp = await postSwitchOffer(
       Uri.parse('$switchUrl/api/publish/offer'),
       headers: pubHeaders,
@@ -430,14 +435,14 @@ class PlatformWebRTC {
     if (resp.statusCode != 200) {
       throw Exception('mm-switch publish: ${resp.statusCode} ${resp.body}');
     }
-    _checkPublishing(run);
+    _checkPublishing(run, stream);
     final result = jsonDecode(resp.body) as Map<String, dynamic>;
     final answer = result['answer'] as Map<String, dynamic>;
     await pc.setRemoteDescription({
       'type': answer['type'],
       'sdp': answer['sdp'],
     });
-    _checkPublishing(run);
+    _checkPublishing(run, stream);
   }
 
   /// Starts the dead-uplink watchdog: every 2.5s the publisher's

@@ -6,11 +6,13 @@ setup() {
   source "$DEPLOY_ROOT/lib/secrets.sh"
   source "$DEPLOY_ROOT/lib/backup.sh"
   source "$DEPLOY_ROOT/lib/lifecycle.sh"
+  source "$DEPLOY_ROOT/lib/render.sh"; source "$DEPLOY_ROOT/lib/up.sh"; source "$DEPLOY_ROOT/lib/refresh.sh"
   mkdir -p "$MM_ROOT/backups"
   DC=(true)   # stub: no docker in unit tests
-  # The real one (lib/up.sh) asks the host's docker, which must not decide a unit test.
+  # The real ones (lib/up.sh) ask the host's docker, which must not decide a unit test.
   wait_healthy() { return 0; }
   fix_recordings_owner() { return 0; }
+  ensure_caption_role() { return 0; }
 }
 teardown() { teardown_tmp; }
 
@@ -352,6 +354,24 @@ _line() { grep -n -m 1 -e "$1" "$MM_ROOT/calls.log" | cut -d: -f1; }
   [ "$status" -eq 0 ]
   [ "$(_line '^compose up')" -lt "$(_line '^wait_healthy matrixmedia')" ]
   [ "$(_line '^wait_healthy')" -lt "$(_line '^self_smoke example.com')" ]
+}
+
+# mm-postgres runs through a restore. Without a restart it goes on with the pg_hba.conf of the
+# upgrade that is being taken back.
+@test "restore restarts mm-postgres when its own files changed, before the services start" {
+  _fake_project; _mk_backup 20260714-154500 0
+  mkdir -p "$MM_ROOT/config"; echo old > "$MM_ROOT/config/mm-postgres-pg_hba.conf"
+  tar czf "$MM_ROOT/backups/config-20260714-154500.tar.gz" -C "$MM_ROOT" .env .env.secrets config
+  echo new > "$MM_ROOT/config/mm-postgres-pg_hba.conf"
+  run mm_restore "$MM_ROOT/backups/config-20260714-154500.tar.gz"
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [ "$(cat "$MM_ROOT/config/mm-postgres-pg_hba.conf")" = old ]
+  [ "$(_line 'ALTER\|psql -U postgres -d matrixmedia')" -lt "$(_line '^docker restart matrixmedia-mm-postgres-1')" ]
+  [ "$(_line '^docker restart matrixmedia-mm-postgres-1')" -lt "$(_line '^compose up')" ]
+  : > "$MM_ROOT/calls.log"
+  run mm_restore "$MM_ROOT/backups/config-20260714-154500.tar.gz"
+  [ "$status" -eq 0 ]
+  ! grep -q '^docker restart' "$MM_ROOT/calls.log" || false
 }
 
 @test "a failed replay leaves the services stopped and does not touch the second database" {

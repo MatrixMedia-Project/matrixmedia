@@ -59,6 +59,8 @@ compose_env_files() {
 #
 #   .rendered   what the last render made of each file. A file that still has this checksum is
 #               mmctl's own and may be replaced; any other was edited by somebody.
+#   .in-use     what each config file held when the containers that mount it were last known to
+#               run with it (lib/up.sh: restart_config_users).
 
 # _sha256 FILE -- print FILE's checksum; nothing when it cannot be read.
 _sha256() { { sha256sum "$1" 2>/dev/null || shasum -a 256 "$1" 2>/dev/null; } | cut -d' ' -f1; }

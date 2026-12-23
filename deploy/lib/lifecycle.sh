@@ -226,11 +226,17 @@ wait_and_smoke() {
   self_smoke "$MM_DOMAIN" "${MM_ADMIN_TOKEN:-}"
 }
 
-# mm_upgrade -- back up, pull, roll, smoke.
+# _upgrade_die MESSAGE -- stop an upgrade that has not started the new images yet.
+_upgrade_die() { refresh_clean; die "$@"; }
+
+# mm_upgrade -- back up, renew the configuration files, pull, roll, smoke.
 #
 # The backup is not a courtesy. The DB rolls forward only (see the contract at the top of
 # this file), so restore-from-backup is the ONLY way out of a bad upgrade. An upgrade that
 # ran without one would have removed the operator's only exit while telling them nothing.
+#
+# The files are made and checked before anything is pulled, and put in place only after the
+# pull: whatever fails up to there has changed nothing (lib/refresh.sh).
 mm_upgrade() {
   fleet_runner_guard upgrade     # before the backup: a refused upgrade changes nothing
   local cfg; cfg="$(backup_for_upgrade)" || exit 1
@@ -239,6 +245,18 @@ mm_upgrade() {
   # Checked before anything is pulled or restarted: the new release may need them.
   generate_secrets \
     || die "could not generate the secrets this release adds to $MM_ROOT/.env.secrets (see the error above) — refusing to upgrade; nothing was pulled or restarted"
+  refresh_plan \
+    || _upgrade_die "the configuration files cannot be renewed (see above) — refusing to upgrade; nothing was pulled or restarted"
+
+  # Again, now: the backup above can take minutes, and a server rented meanwhile is exactly
+  # what the first check could not have seen. Nothing has been pulled or restarted yet.
+  ( fleet_runner_guard upgrade ) || { refresh_clean; exit 1; }
+
+  "${REFRESH_DC[@]}" pull || _upgrade_die "pull failed — nothing was changed"
+  refresh_apply \
+    || _upgrade_die "the new configuration files could not be put in place (see above). No other service was touched."
+  refresh_clean
+
   if ! compose_passes_settings_key; then
     warn "docker-compose.yml predates dashboard settings: secret settings stay .env-managed" \
          "until it is refreshed from docker-compose.tmpl.yml (re-run install.sh). Nothing breaks meanwhile."
@@ -270,15 +288,13 @@ mm_upgrade() {
          "docker-compose.tmpl.yml (re-run install.sh), which probes /readyz without a token."
   fi
 
-  # Again, now: the backup above can take minutes, and a server rented meanwhile is exactly
-  # what the first check could not have seen. Nothing has been pulled or restarted yet.
-  fleet_runner_guard upgrade
-
-  "${DC[@]}" pull || die "pull failed — nothing was changed"
+  ensure_ad_folders
   fix_recordings_owner
-  "${DC[@]}" up -d --remove-orphans || die "roll failed — restore with: mmctl restore $cfg"
+  "${DC[@]}" up -d --remove-orphans || { refresh_summary "$cfg"; die "roll failed — restore with: mmctl restore $cfg"; }
+  use_new_configs matrixmedia
 
   if ! wait_and_smoke; then
+    refresh_summary "$cfg"
     warn "upgrade rolled but SMOKE FAILED."
     warn "The database has already migrated forward and CANNOT be migrated back."
     warn "To roll back, restore the pre-upgrade state:  mmctl restore $cfg"
@@ -286,15 +302,16 @@ mm_upgrade() {
   fi
   log "upgrade OK (rollback point kept at $cfg)"
   nightly_job_hint
+  refresh_summary "$cfg"
 }
 
 # ── upgrade --to <tag>: move to another release ──────────────────────────────
 #
-# Plain `mmctl upgrade` re-pulls the pins already in $MM_ROOT/versions.env: the INSTALLED
-# release. Only install.sh copies in a new versions.env, templates and compose file, so
-# moving to another release means running that release's installer. This is the safe way to
-# do it: download first (a wrong tag changes nothing), refuse a downgrade, back up and
-# verify, then run the new installer as a re-run of this install.
+# Plain `mmctl upgrade` re-pulls the pins already in $MM_ROOT/versions.env and renders the
+# templates beside it: the INSTALLED release. Only install.sh copies in a new versions.env,
+# templates and compose file, so moving to another release means running that release's
+# installer. This is the safe way to do it: download first (a wrong tag changes nothing), refuse
+# a downgrade, back up and verify, then run the new installer as a re-run of this install.
 
 # version_lt A B -- 0 when release version A is older than B ("v" prefix optional; numeric
 # dot-separated parts, anything after the digits of a part is ignored).
@@ -605,6 +622,7 @@ mm_restore() {
   local again="The other services stay stopped, so that they do not write into it. Fix the cause and run again: mmctl restore $cfg"
 
   : > "$MM_ROOT/backups/$MM_RESTORE_MARK"      # until both databases are in place: no backup
+  local db_files; db_files="$(_db_config_sum)"
 
   # A template that only the newer release has must not stay among the restored ones: the next
   # upgrade would make a file from it. (Not grep -q, see restore_signing_key.)
@@ -630,6 +648,11 @@ mm_restore() {
   fi
 
   rm -f "$MM_ROOT/backups/$MM_RESTORE_MARK"
+
+  # mm-postgres ran through all this, with the pg_hba.conf from before the restore.
+  if [ "$db_files" != "$(_db_config_sum)" ] && ! docker restart "$MM_PG_APP_CONTAINER" >/dev/null; then
+    warn "could not restart mm-postgres, so it still runs with the configuration from before the restore: mmctl restart mm-postgres"
+  fi
 
   # --remove-orphans, as in the upgrade: a service the restored compose file does not know
   # would stay behind as a stopped container.

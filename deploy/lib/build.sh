@@ -17,8 +17,8 @@
 firstparty_build_list() {
   local src="$1"
   local reg="${MM_REGISTRY:-ghcr.io/matrixmedia-project}"
-  local ver="${MM_VERSION:-0.12.1}" sw="${MM_SWITCH_VERSION:-0.12.1}"
-  local fake="${MM_FAKESTRIPE_IMAGE:-$reg/matrixmedia-mm-fakestripe:0.12.1}"
+  local ver="${MM_VERSION:-0.13.0}" sw="${MM_SWITCH_VERSION:-0.13.0}"
+  local fake="${MM_FAKESTRIPE_IMAGE:-$reg/matrixmedia-mm-fakestripe:0.13.0}"
   printf '%s|%s|%s|%s\n' \
     "$reg/matrixmedia-mm-core:$ver"         "$src/infra/docker/Dockerfile"           "$src"                 "mm-core" \
     "$reg/matrixmedia-mm-caption-worker:$ver" "$src/infra/docker/Dockerfile"         "$src"                 "caption-worker" \

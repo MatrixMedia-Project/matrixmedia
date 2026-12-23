@@ -3,7 +3,7 @@
 // the header never needs a CORS allow-list entry.
 
 /** Dashboard version, as in package.json. */
-export const DASHBOARD_VERSION = '0.12.1';
+export const DASHBOARD_VERSION = '0.13.0';
 
 /** `{ "X-MM-Client": "matrixmedia-web/<version> (dashboard; build 0)" }`. */
 export function dashboardClientHeaders(): Record<string, string> {

@@ -549,7 +549,11 @@ pub async fn run(
         shared_state.pg_pool.clone(),
         shared_state.origin_switch(),
     ) {
-        tokio::spawn(mm_api::mp4_tracker::resume_pending(pool, switch));
+        tokio::spawn(mm_api::mp4_tracker::resume_pending(
+            pool,
+            switch,
+            mm_api::mp4_tracker::Pace::default(),
+        ));
     }
     if let Some(switch) = shared_state.origin_switch() {
         mm_api::recording_files::spawn(shared_state.signup_pool.clone(), switch);

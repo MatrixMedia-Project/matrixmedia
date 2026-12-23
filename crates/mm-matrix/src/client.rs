@@ -1441,6 +1441,15 @@ mod tests {
 
     const USERINFO: &str = "/_matrix/federation/v1/openid/userinfo";
 
+    /// A client of the homeserver `server`, with connections of its own. `MockServer` gives the
+    /// address of a finished test to the next one, and a kept connection of the process-wide
+    /// client ends together with the test that opened it, also in the middle of a request.
+    fn client_of(server: &MockServer) -> HomeserverClient {
+        let mut client = HomeserverClient::new(server.uri(), "tok".into(), "@bot:x".into());
+        client.http = reqwest::Client::new();
+        client
+    }
+
     /// A client whose discovery answers from `dns` / `well_known` and speaks
     /// plain HTTP, so it can reach a local mock server. `.test` names never
     /// resolve for real: a request only arrives through the pinned address.
@@ -1481,7 +1490,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let client = HomeserverClient::new(server.uri(), "tok".into(), "@bot:x".into());
+        let client = client_of(&server);
         let page = client.public_rooms(Some("n1"), 100).await.unwrap();
         assert_eq!(page.chunk.len(), 2);
         assert_eq!(page.chunk[0].name.as_deref(), Some("A"));
@@ -1502,7 +1511,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
             .mount(&server)
             .await;
-        let client = HomeserverClient::new(server.uri(), "tok".into(), "@bot:x".into());
+        let client = client_of(&server);
         assert!(matches!(
             client.public_rooms(None, 100).await,
             Err(MMError::Homeserver(_))
@@ -1904,7 +1913,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let client = HomeserverClient::new(server.uri(), "tok".into(), "@bot:x".into());
+        let client = client_of(&server);
         let power = client.get_room_power("!r").await.unwrap();
         assert_eq!(power.privileged_creators, vec!["@owner:x"]);
         assert_eq!(power.level_of("@owner:x"), i64::MAX);
@@ -1943,7 +1952,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(create_status).set_body_json(create))
             .mount(&server)
             .await;
-        let client = HomeserverClient::new(server.uri(), "tok".into(), "@bot:x".into());
+        let client = client_of(&server);
         (server, client)
     }
 
@@ -2010,7 +2019,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"event_id": "$e"})))
             .mount(&server)
             .await;
-        let client = HomeserverClient::new(server.uri(), "tok".into(), "@bot:x".into());
+        let client = client_of(&server);
         call(&client).await;
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 1, "{requests:?}");
@@ -2155,7 +2164,7 @@ mod tests {
     #[tokio::test]
     async fn a_part_that_is_only_dots_is_refused_without_a_request() {
         let server = MockServer::start().await;
-        let c = HomeserverClient::new(server.uri(), "tok".into(), "@bot:x".into());
+        let c = client_of(&server);
         for dots in [".", ".."] {
             assert!(c.join_room(dots).await.is_err());
             assert!(

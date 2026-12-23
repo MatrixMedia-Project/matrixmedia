@@ -32,8 +32,11 @@ import (
 // also relays live media; never fork N x264 encoders concurrently.
 var transcodeSem = make(chan struct{}, 1)
 
-// One preview picture at a time, for the same reason: after a restart mm-core may ask for
-// many recordings at once. Not transcodeSem, because the picture is wanted right away.
+// One preview picture at a time, for the same reason: several streams may end together, and
+// after a restart mm-core may ask for many recordings at once. Not transcodeSem, because the
+// picture is wanted right away and a conversion can take an hour. It is one thread for at
+// most 30 seconds, so at any time all recordings together get one conversion
+// (transcodeThreads) and that.
 var thumbnailSem = make(chan struct{}, 1)
 
 var (
@@ -194,6 +197,25 @@ func transcodeTimeout() time.Duration {
 	return 60 * time.Minute
 }
 
+// transcodeThreads is how many threads the MP4 encoder gets: 2, or MM_TRANSCODE_THREADS.
+// Left alone, x264 takes one and a half for every core, and the live streams on this machine
+// have to wait for them. A little comes on top: x264 looks ahead in a thread of its own, and
+// the other end of ffmpeg decodes. With 2, all of it together was measured at 2.7 cores.
+func transcodeThreads() int {
+	const byDefault = 2
+	v := os.Getenv("MM_TRANSCODE_THREADS")
+	if v == "" {
+		return byDefault
+	}
+	// Not 0 either: to ffmpeg that means "as many as there are cores".
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 {
+		log.Printf("[transcode] MM_TRANSCODE_THREADS=%q is not a number of threads; using %d", v, byDefault)
+		return byDefault
+	}
+	return n
+}
+
 // pictureSize is a width and height in pixels; the zero value means "not known".
 type pictureSize struct{ w, h int }
 
@@ -293,8 +315,11 @@ func makeThumbnail(id, videoPath string) {
 			"ffmpeg",
 			"-loglevel", "error",
 			"-y",
+			// Once for the decoder, for the scaling and for the encoder.
+			"-threads", "1", "-filter_threads", "1",
 			"-ss", offset,
 			"-i", videoPath,
+			"-threads", "1",
 			"-frames:v", "1",
 			"-vf", "scale='min(640,iw)':-1",
 			"-q:v", "5",
@@ -342,7 +367,12 @@ func convertToMP4(id, webmPath string) error {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "ffmpeg",
 		"-loglevel", "error", "-y",
+		// "-threads" before "-i" is for the decoder, after it for the encoder. Each of them, and
+		// the scaling, would otherwise take a thread per core. The encoder does nearly all of
+		// the work, so one thread is enough for the others.
+		"-threads", "1", "-filter_threads", "1",
 		"-i", webmPath,
+		"-threads", strconv.Itoa(transcodeThreads()),
 		"-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
 		"-pix_fmt", "yuv420p",
 		"-vf", mp4PictureFilter(probeLargestPicture(ctx, webmPath)),

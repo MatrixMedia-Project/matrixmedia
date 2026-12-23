@@ -686,10 +686,21 @@ async fn announce_ready_recordings(
                 matrix_room_id,
                 category_slug,
                 content.thumbnail_url_hint.clone(),
-            ) && let Err(e) = mm_db::catalog_db::upsert_entry(pool, &entry).await
-            {
-                tracing::warn!(stream_id = %stream.id, recording_id = %rec_id, error = %e,
-                    "catalogue vod upsert failed");
+            ) {
+                let written = match mm_db::catalog_db::upsert_entry(pool, &entry).await {
+                    // Its tier was read before the messages above: a gate may have come since.
+                    // (`false`: the gate of a recording is in its row.)
+                    Ok(()) => {
+                        mm_db::catalog_db::sync_tiers(pool, &entry.origin_server, &rec_id, false)
+                            .await
+                            .map(|_| ())
+                    }
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = written {
+                    tracing::warn!(stream_id = %stream.id, recording_id = %rec_id, error = %e,
+                        "catalogue vod upsert failed");
+                }
             }
         }
         announced.push(content);

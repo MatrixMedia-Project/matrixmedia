@@ -7,6 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+- **Order:** start the new mm-core first, then the new mm-switch. To go back, mm-switch first, then
+  mm-core. Every combination in between works.
+- **Traefik 3.7.3 or newer** is needed for the new access log option. The compose file pins such a
+  version. The mm-web image needs nginx 1.27.3 or newer and stops its build otherwise.
+- **`mmctl upgrade` renews the configuration files.** A file that you edited stays, and the new version
+  goes beside it as `<file>.mm-new`; `mmctl upgrade --dry-run` says what would happen. A value in `.env`
+  with a space or a special character needs quotes, otherwise the upgrade stops and names the line.
+- **Ad links must be `https://`.** Migration V085 removes other links from existing ads, `http://`
+  included, and keeps them in `mm_ad_removed_links`. The runbook has the query.
+- **Lightning wallets must be reachable at a public `https://` address.** Wallets on `localhost`, `*.local`
+  or `*.test` work in demo mode only.
+- **Federation deny list:** an entry blocks the whole host, whatever port or spelling is used.
+
+### Added
+- A recording goes on by itself, in a new part, after mm-switch was restarted or an encoder came back.
+- `MM_TRANSCODE_THREADS` (mm-switch, default 2): threads of the MP4 encoder.
+- `mmctl upgrade --dry-run`.
+- `DELETE /_mm/admin/v1/rooms/{room_id}/stream-permissions` removes the recorded streaming owner of a room.
+- Heartbeats for four more background loops: `recording_file_deletions`, `federated_catalogue_pull`,
+  `subscription_reconcile`, `lapsed_cancellations`; counter `mm_switch_recorder_write_errors_total`.
+
+### Changed
+- **Recordings**
+  - Deleting a recording that is still running answers 409 `MM_STREAM_ACTIVE`; end the stream first. A
+    moderator's takedown stops the recording and then deletes it.
+  - The MP4 encoder uses 2 threads, so that live streams keep the processor. A conversion takes two to
+    three times as long, and may take three times the length of the recording (at least an hour).
+  - Captions are run again only for a finished recording that is stored on this server and not encrypted.
+  - Followers hear about a new recording in the background, and only those who may watch it.
+- **Rooms:** claiming a room, changing who may stream there and switching MatrixMedia on or off need a
+  member of the room who may change its settings (power level 50 or more, and at least the room's
+  `state_default`).
+- **Ads:** an ad is given to someone who is watching, one at a time and at most six a minute.
+- **Donations of a stream** are listed for people who may see the stream. Only the host sees full Matrix ids.
+- Share-link guests are shown to others as `guest-` and a short code.
+- A failed Lightning payment says whether the amount, the message or the wallet is the reason.
+- The proxy's access log holds paths without query strings.
+
+### Fixed
+- Recordings: a restart of mm-switch no longer costs a recording its MP4, picture, size and duration; the
+  record button follows what is really recorded; a full disk or a damaged ad file ends only that recording
+  or ad and not every live stream; a failed recording can be deleted; files of deleted recordings are
+  removed in small steps that are repeated until they succeed; the last words are in the captions.
+- Playback: nginx asks mm-core about a recording link once a minute instead of for every part; recordings
+  play when the disk is full and as soon as mm-core is back; the viewer loads a recording again after a
+  network problem, at the same place, and keeps its captions.
+- Dashboard: the recordings page names what failed and why, and plays recordings kept in the homeserver.
+- Flutter SDK: a failed publish switches camera and microphone off; a stream left while it connects can be
+  joined again; events of an earlier connection no longer change the one in use.
+- `mmctl`: one run at a time; an upgrade that is cut off is taken back; a restore restarts Postgres before it
+  replays the data.
+- Lightning wallets that answer with a redirect or send a picture in their metadata can be paid.
+- Search shows the tier that a stream or recording needs now.
+- Matrix ids with special characters are encoded in every request to the homeserver; power levels written
+  with a fraction count.
+
 ## [0.12.1] - 2026-12-16
 
 ### Security

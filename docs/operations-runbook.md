@@ -169,6 +169,29 @@ forced re-auth, and Postgres `ALTER ROLE` choreography) and
 Key rule: rotation restarts use `docker compose up -d --force-recreate` —
 plain `restart` does **not** re-read env files.
 
+### Recordings
+
+mm-switch writes a recording to one WebM file on the `recordings-data` volume and makes the MP4 after the
+stream. mm-core keeps the rows and asks mm-switch for the rest.
+
+- **A restart of mm-switch during a recording** ends that part. Within about a minute the recording goes on in
+  a new part (`..._rec2`, `..._rec3`). After five parts in an hour, or five starts that fail, mm-core gives up,
+  logs the error `a recording has stopped while its stream goes on`, and the host has to press record again.
+- **A full disk** ends the recordings that are written to it, and nothing else. Watch
+  `mm_switch_recorder_write_errors_total`.
+- **MP4 files** are made one after another with 2 encoder threads, about 2.7 cores in all.
+  `MM_TRANSCODE_THREADS` changes the number of threads. A conversion may take three times the length of the
+  recording, at least 60 minutes; `MM_TRANSCODE_TIMEOUT_MIN` sets one fixed limit in minutes instead. Both are
+  environment variables of mm-switch.
+- **Files of a deleted recording** are removed by a loop with the heartbeat `recording_file_deletions`. A request
+  that fails is repeated after 5 minutes, then later and later, up to every 6 hours. After two days mm-core logs
+  the error `the files of a deleted recording are still there`. The open requests:
+
+```sql
+SELECT recording_id, attempts, last_error, requested_at, last_attempt_at
+FROM mm_recording_file_deletions ORDER BY requested_at LIMIT 50;
+```
+
 ### Retention Cleanup
 
 ```bash

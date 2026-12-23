@@ -954,6 +954,7 @@ func handleStartOrResumeRecording(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, `{"error":"recording_exists"}`, http.StatusConflict)
 			return
 		}
+		recorderWriteErrorsTotal.Inc()
 		// The answer names no id or path: mm-core searches the text for "404".
 		log.Printf("[recorder:%s] could not start: %v", req.RecordingID, err)
 		http.Error(w, `{"error":"could not create the recording"}`, 500)

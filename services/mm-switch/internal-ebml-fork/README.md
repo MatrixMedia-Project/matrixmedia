@@ -19,6 +19,15 @@ API is documented using [GoDoc](http://godoc.org/github.com/at-wat/ebml-go).
 EBML can be `Marshal`-ed and `Unmarshal`-ed between tagged struct and binary stream through `io.Reader` and `io.Writer`.
 
 
+## Changes in this copy
+
+This is a copy of ebml-go inside MatrixMedia. Each change is marked `MatrixMedia FORK NOTE` in the code.
+
+- `webm/webm.go`: `TrackEntry` writes `TrackType` before `CodecID` and `CodecPrivate`. ExoPlayer refuses the file otherwise.
+- `mkvcore/blockwriter.go`: after a fatal error, `NewSimpleBlockWriter` still takes the blocks of its tracks and drops them, until the tracks are closed. Before, the next `Write` blocked for ever.
+- `mkvcore/blockwriter.go`: an error of closing the output goes to the fatal handler. Before, it was ignored.
+
+
 ## References
 
 - [Matroska Container Specifications](https://matroska.org/technical/specs/index.html)

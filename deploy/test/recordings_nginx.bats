@@ -127,8 +127,8 @@ in_log() {
   echo "$1: the request $3 with status $2 is not in the log:"; docker logs "$ID-$1" 2>&1 | tail -20; return 1
 }
 
-# asked SIG -- how many times mm-core was asked about links with this signature
-asked() { docker logs "$ID-core" 2>&1 | grep -c "^SEEN .* $1\$" || true; }
+# asked SIG [CONTAINER] -- how many times mm-core was asked about links with this signature
+asked() { docker logs "$ID-${2:-core}" 2>&1 | grep -c "^SEEN .* $1\$" || true; }
 
 # until_sent BASE NAME -- wait until nginx has found mm-core, with a new link for each try
 until_sent() {
@@ -210,6 +210,7 @@ expect() {
 @test "the check cannot be called from outside" {
   [ "$(code "${WEB%/_mm/recordings}/_mm_recording_check")" = 404 ]
   [ "$(code "${AIO%/_mm/recordings}/_mm_recording_check")" = 404 ]
+  [ "$(code "${WEB%/_mm/recordings}/_mm_recording_check/by_name")" = 404 ]
 }
 
 @test "files keep their type and can be loaded from other origins" {
@@ -262,13 +263,17 @@ expect() {
   n=0
   for base in "$WEB" "$AIO"; do
     for sig in good-conn wrong-conn; do
-      n=$((n + 1)); urls=()
-      for i in 1 2 3 4 5; do urls+=("$base/abc_rec1.webm?exp=99&sig=$sig$n-$i"); done
-      # One curl is one connection, so all five are checked by the same nginx worker.
-      curl -s "${urls[@]}" >/dev/null
-      sleep 1
-      # the fifth check was at least the fifth request on its connection
-      nth="$(docker logs "$ID-core" 2>&1 | sed -n "s/^SEEN .* \([0-9]*\) $sig$n-5\$/\1/p")"
+      # mm-web started without mm-core. Until it looks again, every question has its own connection.
+      for try in $(seq 1 30); do
+        n=$((n + 1)); urls=()
+        for i in 1 2 3 4 5; do urls+=("$base/abc_rec1.webm?exp=99&sig=$sig$n-$i"); done
+        # One curl is one connection, so all five are checked by the same nginx worker.
+        curl -s "${urls[@]}" >/dev/null
+        sleep 1
+        # the fifth check was at least the fifth request on its connection
+        nth="$(docker logs "$ID-core" 2>&1 | sed -n "s/^SEEN .* \([0-9]*\) $sig$n-5\$/\1/p")"
+        [ "$nth" -lt 5 ] || break
+      done
       [ "$nth" -ge 5 ] || { echo "$base $sig: request $nth on its connection"; return 1; }
     done
   done
@@ -313,7 +318,7 @@ expect() {
   done
 }
 
-@test "mm-web finds an mm-core that was created again with another address" {
+@test "mm-web finds mm-core again after a restart, and at another address" {
   _core2() {
     docker run -d --name "$ID-core2" --network "$NET-2" --network-alias mm-core \
       -v "$T/core.conf:/etc/nginx/conf.d/default.conf:ro" "$IMAGE" >/dev/null
@@ -325,6 +330,28 @@ expect() {
     -v "$T/web.conf:/etc/nginx/conf.d/default.conf:ro" -v "$T/rec:/recordings:ro" "$IMAGE" >/dev/null
   base="http://$(docker port "$ID-web2" 80/tcp | head -1)/_mm/recordings"
   until_sent "$base" first
+
+  # The worst moment for a restart: nginx looks for mm-core while it is gone. From then on nginx
+  # has no address for it, and looks again only ten seconds later.
+  docker stop -t 0 "$ID-core2" >/dev/null
+  for i in $(seq 1 60); do
+    docker logs "$ID-web2" 2>&1 | grep -q 'mm-core could not be resolved' && break
+    sleep .5
+  done
+  [ "$i" -lt 60 ]
+  docker start "$ID-core2" >/dev/null
+  for i in $(seq 1 60); do
+    docker exec "$ID-web2" curl -s -o /dev/null http://mm-core:6167/ && break
+    sleep .2
+  done
+  # mm-core answers, so recordings must be back at once, with the same rules as always.
+  got="$(ask "$base" back)" || true
+  [ "$got" = 200 ] || { echo "mm-core is back, but the recording's answer is $got"; return 1; }
+  [ "$(ask "$base" back)" = 200 ]
+  [ "$(code "$base/abc_rec1.webm?exp=99&sig=wrong")" = 403 ]
+  [ "$(code "$base/other.webm?exp=99&sig=good-back")" = 403 ]
+  sleep 1
+  [ "$(asked good-back core2)" -eq 2 ]
 
   docker rm -f "$ID-core2" >/dev/null
   # takes the free address
@@ -373,7 +400,7 @@ expect() {
 }
 
 # The last test, because it reads all that the others left in the logs: requests while mm-core
-# was absent and hanging, and while the disk was full.
+# was absent, hanging and restarting, and while the disk was full.
 @test "links do not reach the logs" {
   # one that is served, one refused, one for a file that is gone, one for no recording at all
   for base in "$WEB" "$AIO"; do

@@ -7,11 +7,12 @@ load helper
 # sig=good-<anything>: nginx keeps a yes for a while, so a test that looks at what mm-core was
 # asked needs a link of its own.
 #
-# The all-in-one image has the older nginx of its Debian, so its file runs in that version. The
-# real image works here too:
+# Each file runs in the nginx it is made for: mm-web's comes from its Dockerfile, and the
+# all-in-one image has the older one of its Debian. The real image works here too:
 #   MM_TEST_AIO_IMAGE=ghcr.io/matrixmedia-project/matrixmedia-allinone:dev bats recordings_nginx.bats
 
-IMAGE=nginx:alpine
+DOCKERFILE="$DEPLOY_ROOT/../infra/docker/Dockerfile.web"
+IMAGE="$(sed -n 's/^FROM \(nginx:[^ ]*\).*/\1/p' "$DOCKERFILE")"
 DEBIAN_NGINX=nginx:1.26.3-alpine
 AIO_IMAGE="${MM_TEST_AIO_IMAGE:-$DEBIAN_NGINX}"
 GOOD='exp=99&sig=good'
@@ -416,4 +417,14 @@ expect() {
     run bash -c "docker logs '$ID-$c' 2>&1 | grep 'sig='"
     [ -z "$output" ] || { echo "$c:"; head -20 <<<"$output"; return 1; }
   done
+}
+
+@test "the mm-web image is not built with an nginx that is too old for its file" {
+  check="$(sed -n 's/^RUN \(.*NGINX_VERSION.*\)$/\1/p' "$DOCKERFILE")"
+  [ -n "$check" ]
+  docker run --rm --name "$ID-check" --entrypoint sh "$IMAGE" -c "$check"
+  run docker run --rm --name "$ID-check" --entrypoint sh "$DEBIAN_NGINX" -c "$check"
+  echo "$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *1.26.3*1.27.3* ]] || false
 }

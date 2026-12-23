@@ -523,3 +523,68 @@ async fn live_vtt_marks_ready_and_enqueue_noops() {
         .await
         .expect("cleanup");
 }
+
+/// A recording may be deleted while its captions are queued. Whichever comes first, no job is
+/// left waiting for a recording that is gone.
+#[tokio::test]
+async fn a_recording_deleted_at_the_same_moment_gets_no_caption_job() {
+    use mm_api::caption_tracker::{RerunOutcome, rerun_source_captions};
+
+    let Some(pool) = try_pool().await else {
+        eprintln!("MM_DATABASE_URL unset — skipping pg round-trip test");
+        return;
+    };
+    mm_db::run_pg_migrations(&pool).await.expect("migrations");
+    let stream = format!("s_{}", uuid::Uuid::new_v4().simple());
+    for (part, key) in [("a", "/data/recordings/a.webm"), ("b", "/data/recordings/b.mp4"), ("c", "c")] {
+        sqlx::query(
+            "INSERT INTO mm_recordings \
+             (id, stream_id, room_id, host_user_id, status, media_type, storage_key) \
+             VALUES ($1 || '_' || $2, $1, 1, '@h:x', 'ready', 'video', $3)",
+        )
+        .bind(&stream)
+        .bind(part)
+        .bind(key)
+        .execute(&pool)
+        .await
+        .expect("insert recording");
+    }
+    let (a, b) = (format!("{stream}_a"), format!("{stream}_b"));
+
+    // A deletion that has begun: the row is changed, but not yet for the others.
+    let mut deletion = pool.begin().await.unwrap();
+    sqlx::query("UPDATE mm_recordings SET status = 'deleted' WHERE id = ANY($1)")
+        .bind([&a, &b].map(String::as_str))
+        .execute(&mut *deletion)
+        .await
+        .unwrap();
+    let queue = tokio::spawn({
+        let (pool, stream) = (pool.clone(), stream.clone());
+        async move { enqueue_caption_jobs(&pool, &stream).await }
+    });
+    let rerun = tokio::spawn({
+        let (pool, b) = (pool.clone(), b.clone());
+        async move { rerun_source_captions(&pool, &b).await.expect("rerun query") }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    deletion.commit().await.unwrap();
+    queue.await.unwrap();
+    assert_eq!(rerun.await.unwrap(), RerunOutcome::NoRecording);
+
+    let jobs: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT recording_id, status, storage_key FROM mm_recording_captions \
+         WHERE recording_id LIKE $1 || '%'",
+    )
+    .bind(&stream)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    for table in ["mm_recording_captions WHERE recording_id", "mm_recordings WHERE id"] {
+        sqlx::query(&format!("DELETE FROM {table} LIKE $1 || '%'"))
+            .bind(&stream)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    assert_eq!(jobs, [(format!("{stream}_c"), "pending".to_string(), "c.en.vtt".to_string())]);
+}

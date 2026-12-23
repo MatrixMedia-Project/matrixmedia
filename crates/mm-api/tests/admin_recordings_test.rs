@@ -188,3 +188,14 @@ async fn the_end_of_an_encrypted_stream_queues_no_captions() {
     remove_captions(&s, &encrypted).await;
     assert_eq!(jobs, (Some(("pending".into(), None)), None));
 }
+
+/// A server without mm-switch deletes the file itself, and ends the captions in the making too.
+#[tokio::test]
+async fn deleting_a_recording_ends_its_captions_without_a_media_server() {
+    let s = server_or_skip!();
+    let r = recording(&s).await;
+    captions(&s, &r, "pending", None).await;
+    let (status, body) = s.admin_delete(&format!("/recordings/{}", r.id)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(job(&s, &r).await, Some(("failed".into(), Some("recording deleted".into()))));
+}

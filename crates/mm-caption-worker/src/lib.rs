@@ -274,19 +274,35 @@ async fn process_inner(
     if !vtt_bytes.starts_with(b"WEBVTT") {
         return fail(pool, job, "transcriber output is not WebVTT").await;
     }
+    publish(pool, job, &vtt_bytes).await
+}
+
+/// Put the captions in place and mark the row `ready`. The row stays locked in between, and
+/// deleting a recording changes it before the files are deleted. So either the deletion comes
+/// first, and nothing is written here, or it waits for this and then finds the file.
+async fn publish(pool: &PgPool, job: &Job, vtt_bytes: &[u8]) -> Result<(), String> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| format!("check before publishing: {e}"))?;
     // Transcribing takes minutes. A row that is no longer pending means the captions are not
     // wanted any more: another worker has published them, or the recording was deleted.
-    let wanted: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM mm_recording_captions \
-          WHERE recording_id = $1 AND lang = $2 AND kind = 'source' AND status = 'pending')",
+    let wanted: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM mm_recording_captions \
+          WHERE recording_id = $1 AND lang = $2 AND kind = 'source' AND status = 'pending' \
+            FOR UPDATE",
     )
     .bind(&job.recording_id)
     .bind(&job.lang)
-    .fetch_one(pool)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| format!("check before publishing: {e}"))?;
-    if !wanted {
+    if wanted.is_none() {
         return Err("the captions are no longer wanted".into());
+    }
+    // A row made just after its recording was deleted is pending all the same.
+    if !Path::new(&job.media_path).exists() {
+        return Err("media missing at publish time".into());
     }
     if let Some(parent) = Path::new(&job.vtt_path).parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("vtt dir: {e}"))?;
@@ -294,9 +310,15 @@ async fn process_inner(
     // Unique temp name then rename: a late duplicate worker can only ever
     // clean up after itself, never clobber a published sidecar mid-read.
     let tmp = format!("{}.tmp-{}", job.vtt_path, std::process::id());
-    std::fs::write(&tmp, &vtt_bytes).map_err(|e| format!("write sidecar: {e}"))?;
+    std::fs::write(&tmp, vtt_bytes).map_err(|e| format!("write sidecar: {e}"))?;
     std::fs::rename(&tmp, &job.vtt_path).map_err(|e| format!("publish sidecar: {e}"))?;
-    mark_ready(pool, job).await
+    if let Err(e) = mark_ready(&mut tx, job).await {
+        // The lock goes with the connection: the recording may have been deleted before the
+        // file was in place.
+        let _ = std::fs::remove_file(&job.vtt_path);
+        return Err(e);
+    }
+    tx.commit().await.map_err(|e| format!("mark ready: {e}"))
 }
 
 /// Mark the row `failed` with a truncated error. Guarded on `pending` like
@@ -318,7 +340,7 @@ async fn fail(pool: &PgPool, job: &Job, err: &str) -> Result<(), String> {
     Ok(())
 }
 
-async fn mark_ready(pool: &PgPool, job: &Job) -> Result<(), String> {
+async fn mark_ready(conn: &mut sqlx::PgConnection, job: &Job) -> Result<(), String> {
     let n = sqlx::query(
         "UPDATE mm_recording_captions \
           SET status = 'ready', error = NULL, updated_at = now() \
@@ -326,7 +348,7 @@ async fn mark_ready(pool: &PgPool, job: &Job) -> Result<(), String> {
     )
     .bind(&job.recording_id)
     .bind(&job.lang)
-    .execute(pool)
+    .execute(conn)
     .await
     .map_err(|e| format!("mark ready: {e}"))?;
     if n.rows_affected() == 0 {
@@ -833,5 +855,179 @@ mod tests {
         );
         assert_eq!(status, "ready");
         assert_eq!(err, None);
+    }
+
+    /// A pending job whose sidecar is `{dir}/{rec}.en.vtt`.
+    async fn deletable_job(pool: &PgPool, tag: &str) -> (Config, Job) {
+        mm_db::run_pg_migrations(pool).await.expect("migrations");
+        sqlx::raw_sql(ROLE_SQL).execute(pool).await.expect("role");
+        let rec = format!("cap-{tag}-{}", std::process::id());
+        let (media, _) = test_paths(tag);
+        let dir = media.parent().unwrap();
+        stub_bins(dir);
+        std::fs::write(&media, vec![0u8; 20_000]).unwrap();
+        let vtt = dir.join(format!("{rec}.en.vtt"));
+        seed_job(pool, &rec, &media, &vtt, "pending").await;
+        let job = Job {
+            recording_id: rec,
+            lang: "en".into(),
+            media_path: media.to_str().unwrap().into(),
+            vtt_path: vtt.to_str().unwrap().into(),
+        };
+        (test_config(dir), job)
+    }
+
+    /// [`process`] with the rights of the worker's role, on a thread of its own: a test holds it
+    /// back at the file system, and that must not hold back the test.
+    fn work(pool: &PgPool, cfg: Config, job: Job) -> tokio::task::JoinHandle<Result<(), String>> {
+        let pool = pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async { process(&as_worker(&pool).await, &cfg, &job).await })
+        })
+    }
+
+    /// What mm-core stores when a recording is deleted, in one transaction. mm-switch is asked
+    /// to delete the files once it is committed.
+    async fn store_deletion(tx: &mut sqlx::PgConnection, rec: &str) {
+        for sql in [
+            "UPDATE mm_recordings SET status = 'deleted' WHERE id = $1",
+            "UPDATE mm_recording_captions SET status = 'failed', error = 'recording deleted' \
+              WHERE recording_id = $1 AND status = 'pending'",
+        ] {
+            sqlx::query(sql).bind(rec).execute(&mut *tx).await.unwrap();
+        }
+    }
+
+    async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
+        for _ in 0..500 {
+            if done().await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{what} did not happen");
+    }
+
+    /// The deletion has begun when the worker wants to publish: it waits for the outcome.
+    #[tokio::test]
+    async fn captions_are_not_published_while_the_recording_is_being_deleted() {
+        let _serial = SERIAL.lock().await;
+        let Some(pool) = mm_db::test_support::require_or_try_pool().await else {
+            eprintln!("MM_DATABASE_URL not set — skipping");
+            return;
+        };
+        let (cfg, job) = deletable_job(&pool, "delete-first").await;
+        let (rec, vtt) = (job.recording_id.clone(), PathBuf::from(&job.vtt_path));
+
+        let mut deletion = pool.begin().await.unwrap();
+        store_deletion(&mut deletion, &rec).await;
+        let work = work(&pool, cfg, job);
+        until("the worker waiting for the row", async || {
+            sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' \
+                  AND query LIKE '%mm_recording_captions%' AND datname = current_database())",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        })
+        .await;
+        deletion.commit().await.unwrap();
+        let result = work.await.unwrap();
+        let outcome = job_outcome(&pool, &rec).await;
+        let left = vtt.exists();
+        delete_job(&pool, &rec).await;
+        let _ = std::fs::remove_dir_all(vtt.parent().unwrap());
+
+        assert!(!left, "a file was left behind for a deleted recording");
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(outcome, ("failed".into(), Some("recording deleted".into())));
+    }
+
+    /// The recording is deleted after the worker's last look at the row and before the file is
+    /// in place. A named pipe under the sidecar's temporary name holds the worker there: writing
+    /// to it waits for a reader.
+    #[tokio::test]
+    async fn a_deletion_during_publishing_still_finds_the_file() {
+        let _serial = SERIAL.lock().await;
+        let Some(pool) = mm_db::test_support::require_or_try_pool().await else {
+            eprintln!("MM_DATABASE_URL not set — skipping");
+            return;
+        };
+        let (cfg, job) = deletable_job(&pool, "delete-during").await;
+        let (rec, vtt) = (job.recording_id.clone(), PathBuf::from(&job.vtt_path));
+        let pipe = format!("{}.tmp-{}", job.vtt_path, std::process::id());
+        let made = std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        let work_dir = cfg
+            .work_dir
+            .join(format!("{SCRATCH_PREFIX}{rec}-{}", std::process::id()));
+        let work = work(&pool, cfg, job);
+        until("the transcription", async || {
+            work_dir.join("out.vtt").exists()
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let (owner, id, file) = (pool.clone(), rec.clone(), vtt.clone());
+        let mut deletion = tokio::spawn(async move {
+            let mut tx = owner.begin().await.unwrap();
+            store_deletion(&mut tx, &id).await;
+            tx.commit().await.unwrap();
+            // mm-switch, which deletes what is there.
+            let _ = std::fs::remove_file(file);
+        });
+        let early = tokio::time::timeout(Duration::from_millis(500), &mut deletion).await;
+        // Read and write: opening it so does not wait for the other side.
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pipe)
+            .unwrap();
+        let _ = work.await.unwrap();
+        if early.is_err() {
+            deletion.await.unwrap();
+        }
+        drop(reader);
+        let left = vtt.exists();
+        delete_job(&pool, &rec).await;
+        let _ = std::fs::remove_dir_all(vtt.parent().unwrap());
+
+        assert!(!left, "a file was left behind for a deleted recording");
+    }
+
+    /// The row was made after the recording was deleted, so the deletion did not change it.
+    #[tokio::test]
+    async fn captions_of_a_recording_whose_file_is_gone_are_not_published() {
+        let _serial = SERIAL.lock().await;
+        let Some(pool) = mm_db::test_support::require_or_try_pool().await else {
+            eprintln!("MM_DATABASE_URL not set — skipping");
+            return;
+        };
+        let (cfg, job) = deletable_job(&pool, "file-gone").await;
+        let whisper = std::fs::read_to_string(&cfg.whisper_bin).unwrap();
+        std::fs::write(
+            &cfg.whisper_bin,
+            format!("{whisper}rm '{}'\n", job.media_path),
+        )
+        .unwrap();
+
+        let result = process(&as_worker(&pool).await, &cfg, &job).await;
+        let outcome = job_outcome(&pool, &job.recording_id).await;
+        let left = Path::new(&job.vtt_path).exists();
+        delete_job(&pool, &job.recording_id).await;
+        let _ = std::fs::remove_dir_all(Path::new(&job.vtt_path).parent().unwrap());
+
+        assert!(!left, "a file was left behind for a deleted recording");
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(outcome.0, "failed");
     }
 }

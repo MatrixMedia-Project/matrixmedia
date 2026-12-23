@@ -156,6 +156,31 @@ http.Response _accepted() => http.Response(
   200,
 );
 
+MMStream _stream(
+  PlatformWebRTC webrtc,
+  List<String> api, {
+  required bool isHost,
+}) => MMStream(
+  api: MMApiClient(
+    baseUrl: 'https://mm.example',
+    httpClient: MockClient((request) async {
+      api.add('${request.method} ${request.url.path}');
+      return http.Response('{"viewers":1}', 200);
+    }),
+  ),
+  info: MMStreamInfo(
+    streamId: 's1',
+    roomId: '7',
+    hostUserId: '@h:example',
+    mediaType: MMMediaType.video,
+    status: MMStreamStatus.active,
+    participantCount: 1,
+    startedAt: DateTime.utc(2026, 6, 7),
+  ),
+  isHost: isHost,
+  webrtc: webrtc,
+);
+
 /// A failure is caught at once, so that the test can look at it later.
 class _Outcome {
   _Outcome(Future<void> call) {
@@ -323,6 +348,95 @@ void main() {
     });
   });
 
+  group('a failed publish tells the screen', () {
+    late MMStream stream;
+    late List<String> api;
+
+    /// What the screen sees whenever it is told: connected, camera,
+    /// microphone, preview.
+    late List<(bool, bool, bool, bool)> seen;
+
+    setUp(() {
+      api = [];
+      seen = [];
+      stream = _stream(webrtc, api, isHost: true);
+      stream.addListener(
+        () => seen.add((
+          stream.connected,
+          stream.cameraEnabled,
+          stream.micEnabled,
+          stream.publisherStream != null,
+        )),
+      );
+    });
+
+    _Outcome go(Future<http.Response> Function() answer) =>
+        withSwitch(answer, () => stream.publishToSwitch(_switch, 'stream-s1'));
+
+    Future<void> onAir(WidgetTester tester) async {
+      final first = go(() async => _accepted());
+      await sent(tester);
+      expect(first.done, isTrue);
+      expect(seen.last, (true, true, true, true));
+      expect(api, hasLength(1));
+      asked.clear();
+      api.clear();
+      seen.clear();
+    }
+
+    for (final (how, answer) in <(String, Future<http.Response> Function())>[
+      ('refuses', () async => http.Response('full', 503)),
+      ('does not answer', () => Completer<http.Response>().future),
+    ]) {
+      testWidgets('that nothing goes out any more, when mm-switch $how '
+          'another publish of a host on air', (tester) async {
+        await onAir(tester);
+        final second = go(answer);
+        await sent(tester);
+        await tester.pump(const Duration(seconds: 15));
+        expect(second.error, isNotNull);
+        expect(seen.last, (false, false, false, false));
+        expect(stream.publisherFailed, isFalse);
+        expectAllOff();
+
+        // Nobody watches: the viewers are not counted any more.
+        api.clear();
+        await tester.pump(const Duration(minutes: 1));
+        expect(api, isEmpty);
+      });
+    }
+
+    testWidgets('that the earlier one runs on as the host set it, when the '
+        'camera was refused', (tester) async {
+      await onAir(tester);
+      await stream.setMicrophoneEnabled(false);
+      native.permission = Completer();
+      final second = go(() async => _accepted());
+      await tester.pump();
+      native.permission!.completeError(PlatformException(code: 'denied'));
+      await tester.pump();
+      expect(second.error, isNotNull);
+      expect(asked, isEmpty);
+      expect(seen.last, (true, true, false, true));
+      expect(native.stopped, isEmpty);
+      expect(native.closed, 0);
+      await tester.pump(const Duration(seconds: 15));
+      expect(api, hasLength(1));
+      stream.dispose();
+      await tester.pump();
+    });
+
+    testWidgets('nothing about a camera that runs over LiveKit', (
+      tester,
+    ) async {
+      await stream.setCameraEnabled(true);
+      final first = go(() async => http.Response('full', 503));
+      await sent(tester);
+      expect(first.error, isNotNull);
+      expect(seen.last, (false, true, false, false));
+    });
+  });
+
   group('watching', () {
     _Outcome watch(Future<http.Response> Function() answer) =>
         withSwitch(answer, () => webrtc.connectViaSwitch(_switch, 'stream-s1'));
@@ -363,26 +477,7 @@ void main() {
 
       setUp(() {
         api = [];
-        stream = MMStream(
-          api: MMApiClient(
-            baseUrl: 'https://mm.example',
-            httpClient: MockClient((request) async {
-              api.add('${request.method} ${request.url.path}');
-              return http.Response('{"viewers":1}', 200);
-            }),
-          ),
-          info: MMStreamInfo(
-            streamId: 's1',
-            roomId: '7',
-            hostUserId: '@h:example',
-            mediaType: MMMediaType.video,
-            status: MMStreamStatus.active,
-            participantCount: 1,
-            startedAt: DateTime.utc(2026, 6, 7),
-          ),
-          isHost: false,
-          webrtc: webrtc,
-        );
+        stream = _stream(webrtc, api, isHost: false);
       });
 
       _Outcome join(Future<http.Response> Function() answer) => withSwitch(

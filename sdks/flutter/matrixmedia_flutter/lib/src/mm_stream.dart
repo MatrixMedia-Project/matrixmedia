@@ -223,9 +223,18 @@ class MMStream extends ChangeNotifier {
     String sourceId, {
     String? authToken,
   }) async {
+    final wasPublishing = _webrtc.publisherStream != null;
     try {
       await _webrtc.publishToSwitch(switchUrl, sourceId, authToken: authToken);
     } catch (_) {
+      // An earlier publisher makes room for this one, so nothing goes out any
+      // more. It runs on only when the camera was refused.
+      if (wasPublishing && _webrtc.publisherStream == null) {
+        _connected = false;
+        _cameraEnabled = false;
+        _micEnabled = false;
+        _cancelViewerCountPolling();
+      }
       // Camera and microphone are off again: the preview has to go.
       _notify();
       rethrow;

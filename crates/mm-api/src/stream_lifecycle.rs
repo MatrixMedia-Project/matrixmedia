@@ -225,61 +225,9 @@ pub async fn end_and_finalise_stream_with_reason(
         }
     }
 
-    // 2. Close the switch recorder before the row says `ready`. A live
-    // captions VTT rendered from tap finals rides back here (None when the
-    // stream never opted in or stayed silent).
-    let mut live_vtt: Option<mm_core::switch_client::LiveVtt> = None;
-    if let Some(switch) = ctx.switch {
-        match switch_call_value(ctx.switch_call_timeout, switch.record_finalise(&source_id)).await {
-            Ok(closed) => {
-                if let (Some(pool), Some(id)) = (ctx.pg_pool, closed.failed_id()) {
-                    mark_recording_failed(pool, &stream.id, id).await;
-                }
-                live_vtt = closed.live_vtt;
-            }
-            Err(e) => tracing::warn!(stream_id = %stream.id, source = %source_id, error = %e,
-                "end: mm-switch record finalise failed"),
-        }
-    }
-
-    // 3-4. Recording rows.
-    let mut withheld_recordings = Vec::new();
+    // 2-4. The recordings.
+    let mut withheld_recordings = close_recordings(ctx, stream, &source_id, release).await;
     if let Some(pool) = ctx.pg_pool {
-        let finalised = mark_recordings_ready(pool, &stream.id, release).await;
-        if release == RecordingRelease::Withhold {
-            withheld_recordings = finalised;
-        }
-        if let Some(switch) = ctx.switch {
-            track_switch_mp4s(pool, switch, &stream.id).await;
-        }
-        // Live captions VTT (P2): the switch rendered it from tap finals,
-        // so mark the row ready directly — the worker only polls `pending`
-        // and the enqueue below no-ops on the existing row. Must precede
-        // the enqueue: a pending row first would invite a redundant worker
-        // transcription over the same storage key.
-        if let Some(vtt) = live_vtt {
-            crate::caption_tracker::mark_live_vtt_ready(
-                pool,
-                &vtt.recording_id,
-                &vtt.storage_key,
-            )
-            .await;
-        }
-        // Caption consent (V057): only schedule STT work when the streamer
-        // opted in (per-broadcast override wins, else the creator default).
-        // Unknown/error reads fail closed — no STT without a clear yes.
-        match mm_db::captions_db::for_broadcast(pool, &stream.id).await {
-            Ok(Some(b)) if b.opt_in.opted_in() => {
-                crate::caption_tracker::enqueue_caption_jobs(pool, &stream.id).await;
-            }
-            Ok(_) => {
-                tracing::info!(stream_id = %stream.id, "captions not opted in; skipping caption jobs");
-            }
-            Err(e) => {
-                tracing::warn!(stream_id = %stream.id, error = %e,
-                    "caption consent unreadable; skipping caption jobs");
-            }
-        }
         // Dynamic TURN rows for this stream die here (fast path; the 60s
         // reaper is the backstop for crashed hosts and non-stream calls).
         // Best-effort like every media step: a missed revoke only costs one
@@ -295,6 +243,14 @@ pub async fn end_and_finalise_stream_with_reason(
     // until steps 5-6 have run: the media is cut whatever the database does — a
     // force-stopped broadcast must not keep reaching viewers until the sweep retries.
     let ended = mctx.db.end_stream_if_active(&stream_id).await;
+
+    // A record press that was on its way may have started another part since step 2. From
+    // here on none can: a row is written only for an active stream.
+    if let Some(pool) = ctx.pg_pool
+        && has_open_recordings(pool, &stream.id).await
+    {
+        withheld_recordings.extend(close_recordings(ctx, stream, &source_id, release).await);
+    }
 
     // 5. The switch source. After finalise: removing a source does not close its recorder.
     if let Some(switch) = ctx.switch
@@ -391,6 +347,87 @@ pub async fn end_and_finalise_stream_with_reason(
     Ok(EndOutcome { ended_now: true, marker_written: terminal.is_some(), withheld_recordings })
 }
 
+/// Steps 2-4 of [`end_and_finalise_stream`]. Returns the recordings that were withheld.
+async fn close_recordings(
+    ctx: &EndContext<'_>,
+    stream: &Stream,
+    source_id: &str,
+    release: RecordingRelease,
+) -> Vec<String> {
+    // 2. Close the switch recorder before the row says `ready`. A live
+    // captions VTT rendered from tap finals rides back here (None when the
+    // stream never opted in or stayed silent).
+    let mut live_vtt: Option<mm_core::switch_client::LiveVtt> = None;
+    if let Some(switch) = ctx.switch {
+        match switch_call_value(ctx.switch_call_timeout, switch.record_finalise(source_id, None)).await {
+            Ok(closed) => {
+                if let (Some(pool), Some(id)) = (ctx.pg_pool, closed.failed_id()) {
+                    mark_recording_failed(pool, &stream.id, id).await;
+                }
+                live_vtt = closed.live_vtt;
+            }
+            Err(e) => tracing::warn!(stream_id = %stream.id, source = %source_id, error = %e,
+                "end: mm-switch record finalise failed"),
+        }
+    }
+
+    // 3-4. Recording rows.
+    let mut withheld_recordings = Vec::new();
+    if let Some(pool) = ctx.pg_pool {
+        let finalised = mark_recordings_ready(pool, &stream.id, release).await;
+        if release == RecordingRelease::Withhold {
+            withheld_recordings = finalised;
+        }
+        if let Some(switch) = ctx.switch {
+            track_switch_mp4s(pool, switch, &stream.id).await;
+        }
+        // Live captions VTT (P2): the switch rendered it from tap finals,
+        // so mark the row ready directly — the worker only polls `pending`
+        // and the enqueue below no-ops on the existing row. Must precede
+        // the enqueue: a pending row first would invite a redundant worker
+        // transcription over the same storage key.
+        if let Some(vtt) = live_vtt {
+            crate::caption_tracker::mark_live_vtt_ready(
+                pool,
+                &vtt.recording_id,
+                &vtt.storage_key,
+            )
+            .await;
+        }
+        // Caption consent (V057): only schedule STT work when the streamer
+        // opted in (per-broadcast override wins, else the creator default).
+        // Unknown/error reads fail closed — no STT without a clear yes.
+        match mm_db::captions_db::for_broadcast(pool, &stream.id).await {
+            Ok(Some(b)) if b.opt_in.opted_in() => {
+                crate::caption_tracker::enqueue_caption_jobs(pool, &stream.id).await;
+            }
+            Ok(_) => {
+                tracing::info!(stream_id = %stream.id, "captions not opted in; skipping caption jobs");
+            }
+            Err(e) => {
+                tracing::warn!(stream_id = %stream.id, error = %e,
+                    "caption consent unreadable; skipping caption jobs");
+            }
+        }
+    }
+    withheld_recordings
+}
+
+/// Is a recording of this stream still open? "No" when that cannot be read.
+async fn has_open_recordings(pool: &sqlx::PgPool, stream_id: &str) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM mm_recordings \
+                         WHERE stream_id = $1 AND status IN ('recording', 'paused'))",
+    )
+    .bind(stream_id)
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|e| {
+        tracing::warn!(stream_id = %stream_id, error = %e, "end: could not look for open recordings");
+        false
+    })
+}
+
 /// Run one mm-switch call within `limit`; running out of time is an error like any other.
 async fn switch_call(
     limit: Duration,
@@ -403,7 +440,7 @@ async fn switch_call(
 
 /// [`switch_call`] for calls that return a value (record finalise hands
 /// back the live VTT the switch rendered, if any).
-async fn switch_call_value<T>(
+pub(crate) async fn switch_call_value<T>(
     limit: Duration,
     call: impl std::future::Future<Output = Result<T, String>>,
 ) -> Result<T, String> {
@@ -415,37 +452,28 @@ async fn switch_call_value<T>(
 /// The recorder gave up on this recording, so it must not become `ready`. Runs before
 /// [`mark_recordings_ready`], which takes every row that is still open.
 async fn mark_recording_failed(pool: &sqlx::PgPool, stream_id: &str, recording_id: &str) {
-    let updated = sqlx::query(
+    if let Err(e) = fail_open_recording(pool, stream_id, recording_id).await {
+        tracing::warn!(stream_id = %stream_id, recording_id = %recording_id, error = %e,
+            "could not mark a recording as failed");
+    }
+}
+
+/// mm-switch says that the recorder of this recording gave up.
+pub(crate) async fn fail_open_recording(
+    pool: &sqlx::PgPool,
+    stream_id: &str,
+    recording_id: &str,
+) -> sqlx::Result<()> {
+    sqlx::query(
         "UPDATE mm_recordings SET status = 'failed', completed_at = now() \
          WHERE id = $1 AND stream_id = $2 AND status IN ('recording', 'paused')",
     )
     .bind(recording_id)
     .bind(stream_id)
     .execute(pool)
-    .await;
-    match updated {
-        Ok(_) => tracing::warn!(stream_id = %stream_id, recording_id = %recording_id,
-            "mm-switch could not finish this recording"),
-        Err(e) => tracing::warn!(stream_id = %stream_id, recording_id = %recording_id, error = %e,
-            "could not mark a recording as failed"),
-    }
-}
-
-/// Close one part of a recording that mm-switch no longer writes, while its stream goes on.
-pub(crate) async fn close_recording_part(
-    pool: &sqlx::PgPool,
-    switch: &Arc<SwitchClient>,
-    stream_id: &str,
-    recording_id: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE mm_recordings SET status = 'ready', completed_at = now() \
-         WHERE id = $1 AND status IN ('recording', 'paused')",
-    )
-    .bind(recording_id)
-    .execute(pool)
     .await?;
-    track_switch_mp4s(pool, switch, stream_id).await;
+    tracing::warn!(stream_id = %stream_id, recording_id = %recording_id,
+        "mm-switch could not finish this recording");
     Ok(())
 }
 
@@ -484,9 +512,9 @@ async fn mark_recordings_ready(
 }
 
 /// Start MP4 rendition tracking for the stream's just-finalised mm-switch recordings (the
-/// transcode runs async in mm-switch; see `mp4_tracker`). Must run after
-/// [`mark_recordings_ready`]: it matches `status = 'ready'`.
-async fn track_switch_mp4s(pool: &sqlx::PgPool, switch: &Arc<SwitchClient>, stream_id: &str) {
+/// transcode runs async in mm-switch; see `mp4_tracker`). Must run after their rows are
+/// closed: it matches `status = 'ready'`.
+pub(crate) async fn track_switch_mp4s(pool: &sqlx::PgPool, switch: &Arc<SwitchClient>, stream_id: &str) {
     let rec_ids: Vec<String> = match sqlx::query_scalar(
         "UPDATE mm_recordings SET mp4_status = 'pending' \
          WHERE stream_id = $1 AND egress_id LIKE 'mm-switch:%' \
@@ -770,8 +798,8 @@ pub async fn finalise_open_recordings_with(
 ) -> u64 {
     // Option<String>: egress_id is nullable (V007), and one NULL row must not fail the
     // whole fetch and leave every recording running.
-    let open: Vec<Option<String>> = sqlx::query_scalar(
-        "SELECT egress_id FROM mm_recordings \
+    let open: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT id, egress_id FROM mm_recordings \
          WHERE stream_id = $1 AND status IN ('recording', 'paused')",
     )
     .bind(stream_id)
@@ -780,12 +808,13 @@ pub async fn finalise_open_recordings_with(
     .unwrap_or_default();
 
     let mut live_vtts: Vec<mm_core::switch_client::LiveVtt> = Vec::new();
-    for eid in open.into_iter().flatten() {
+    for (id, eid) in open {
+        let Some(eid) = eid else { continue };
         if let Some(source) = eid.strip_prefix("mm-switch:") {
             // Idempotent on 404, so finalising an already-finalised recording is a
             // no-op rather than an error — which is what lets the ladder retry.
             if let Some(switch) = switch {
-                match switch_call_value(END_SWITCH_CALL_TIMEOUT, switch.record_finalise(source)).await {
+                match switch_call_value(END_SWITCH_CALL_TIMEOUT, switch.record_finalise(source, Some(&id))).await {
                     Ok(closed) => {
                         if let Some(id) = closed.failed_id() {
                             mark_recording_failed(pool, stream_id, id).await;

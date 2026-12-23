@@ -111,7 +111,8 @@ impl std::fmt::Display for SwitchViewerError {
     }
 }
 
-/// Why [`SwitchClient::record_start_or_resume`] failed. Every variant carries the message to log.
+/// Why [`SwitchClient::record_start_or_resume`] is not recording under the id it was given.
+/// The strings are messages to log, unless said otherwise.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordStartError {
     /// The node does not have this source: not published yet, or published elsewhere.
@@ -119,8 +120,19 @@ pub enum RecordStartError {
     /// There are files under this recording id already, for example because mm-switch
     /// restarted during the recording. Nothing was touched; a new id works.
     IdTaken(String),
+    /// Another recording of this source, the one named here, is running or paused. It goes on.
+    OtherRunning { recording_id: String },
+    /// The source's recorder, of the recording named here, is over: it gave up (`failed`), or
+    /// was closed with a complete file. Nothing is recorded. An older mm-switch keeps such a
+    /// recorder, and starts no other, until it is finalised (`kept`).
+    RecorderOver { recording_id: String, failed: bool, kept: bool },
+    /// The files of this recording are being deleted.
+    InUse(String),
     /// The recorder cannot write this stream's video codec. Trying again does not help.
     UnsupportedCodec(String),
+    /// No answer that can be read: whether it is being recorded now is not known.
+    NoAnswer(String),
+    /// Refused for any other reason. Nothing was started.
     Other(String),
 }
 
@@ -129,8 +141,73 @@ impl std::fmt::Display for RecordStartError {
         match self {
             Self::SourceNotFound(msg)
             | Self::IdTaken(msg)
+            | Self::InUse(msg)
             | Self::UnsupportedCodec(msg)
+            | Self::NoAnswer(msg)
             | Self::Other(msg) => f.write_str(msg),
+            Self::OtherRunning { recording_id } => {
+                write!(f, "another recording is running: {recording_id}")
+            }
+            Self::RecorderOver { recording_id, failed, .. } => {
+                let how = if *failed { "failed" } else { "was closed" };
+                write!(f, "the recorder of {recording_id} {how}")
+            }
+        }
+    }
+}
+
+/// The recording that mm-switch writes to `path`.
+fn recording_of_path(path: &str) -> Option<&str> {
+    path.rsplit('/').next()?.strip_suffix(".webm").filter(|id| !id.is_empty())
+}
+
+/// What mm-switch answers to a record request, a refusal included. A build before the id was
+/// checked sends only `state` and `path`.
+#[derive(Default, Deserialize)]
+struct RecordAnswer {
+    error: Option<String>,
+    recording_id: Option<String>,
+    state: Option<String>,
+    path: Option<String>,
+}
+
+impl RecordAnswer {
+    /// Is `asked` being recorded, now that mm-switch has answered 200?
+    fn started(self, asked: &str) -> Result<(), RecordStartError> {
+        let written = self
+            .recording_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .or_else(|| recording_of_path(self.path.as_deref()?))
+            .unwrap_or(asked);
+        match self.state.as_deref() {
+            Some(over @ ("failed" | "finished")) => Err(RecordStartError::RecorderOver {
+                recording_id: written.to_owned(),
+                failed: over == "failed",
+                kept: true,
+            }),
+            _ if written != asked => {
+                Err(RecordStartError::OtherRunning { recording_id: written.to_owned() })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Why mm-switch answered 409 to a request to record `asked`.
+    fn conflict(self, asked: &str, msg: String) -> RecordStartError {
+        match (self.error.as_deref(), self.recording_id) {
+            (Some("recording_id_mismatch"), Some(recording_id)) => {
+                RecordStartError::OtherRunning { recording_id }
+            }
+            (Some("recording_id_mismatch"), None) => RecordStartError::Other(msg),
+            (Some("recording_failed"), id) => RecordStartError::RecorderOver {
+                recording_id: id.unwrap_or_else(|| asked.to_owned()),
+                failed: true,
+                kept: false,
+            },
+            (Some("recording_in_use"), _) => RecordStartError::InUse(msg),
+            // `recording_exists`, and whatever a build says that knows no other reason.
+            _ => RecordStartError::IdTaken(msg),
         }
     }
 }
@@ -206,11 +283,14 @@ pub struct LiveVtt {
     pub storage_key: String,
 }
 
-/// What mm-switch says about a recording it has just closed.
+/// What mm-switch says about a recording it has just closed. All empty: there was none to close.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct FinalisedRecording {
     #[serde(default)]
     state: String,
+    /// Missing in an older mm-switch, whose `path` says it.
+    #[serde(default)]
+    recording_id: Option<String>,
     #[serde(default)]
     path: String,
     #[serde(default)]
@@ -223,7 +303,7 @@ impl FinalisedRecording {
         if self.state != "failed" {
             return None;
         }
-        self.path.rsplit('/').next()?.strip_suffix(".webm")
+        self.recording_id.as_deref().or_else(|| recording_of_path(&self.path))
     }
 }
 
@@ -672,8 +752,9 @@ impl SwitchClient {
     /// taps the source's RTP fan-out and writes a single .webm file.
     /// Pause/resume: re-call this method while the source has an
     /// existing paused recording — the file handle stays open and the
-    /// timeline collapses out the gap. The first call must include a
-    /// recording_id to use in the file name.
+    /// timeline collapses out the gap. `recording_id` is the file name.
+    ///
+    /// `Ok` means that `recording_id`, and no other recording, is being written now.
     ///
     /// `captions` carries the streamer's effective opt-in (override wins,
     /// else the creator default), computed by mm-core which owns both.
@@ -691,19 +772,23 @@ impl SwitchClient {
         let resp = self.apply_auth(req)
             .send_timed(crate::http::DEP_SWITCH)
             .await
-            .map_err(|e| RecordStartError::Other(format!("switch record request failed: {e}")))?;
+            .map_err(|e| RecordStartError::NoAnswer(format!("switch record request failed: {e}")))?;
         let status = resp.status();
-        if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
-            let msg = format!("switch record_start error {status}: {text}");
-            return Err(match status.as_u16() {
-                404 => RecordStartError::SourceNotFound(msg),
-                409 => RecordStartError::IdTaken(msg),
-                422 => RecordStartError::UnsupportedCodec(msg),
-                _ => RecordStartError::Other(msg),
-            });
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| RecordStartError::NoAnswer(format!("switch record answer unread: {e}")))?;
+        let answer: RecordAnswer = serde_json::from_str(&text).unwrap_or_default();
+        if status.is_success() {
+            return answer.started(recording_id);
         }
-        Ok(())
+        let msg = format!("switch record_start error {status}: {text}");
+        Err(match status.as_u16() {
+            404 => RecordStartError::SourceNotFound(msg),
+            409 => answer.conflict(recording_id, msg),
+            422 => RecordStartError::UnsupportedCodec(msg),
+            _ => RecordStartError::Other(msg),
+        })
     }
 
     /// Pause an active recording — the file stays open, packets are
@@ -727,30 +812,38 @@ impl SwitchClient {
     }
 
     /// Finalise an active recording — closes the trailer, flushes the
-    /// file, drops the recorder. Called by mm-core on stream end.
-    /// Says whether the recording failed, and which live VTT the switch rendered, if any.
+    /// file, drops the recorder. Says whether the recording failed, and
+    /// which live VTT the switch rendered, if any.
+    ///
+    /// With a `recording_id` only that recording is closed, and another one goes on. An older
+    /// mm-switch closes whatever runs, so name one only when it is the one that should be
+    /// running. `None`, at the end of a stream: whatever runs.
     pub async fn record_finalise(
         &self,
         source_id: &str,
+        recording_id: Option<&str>,
     ) -> Result<FinalisedRecording, String> {
-        let req = self
+        let mut req = self
             .http
             .post(format!(
                 "{}/api/sources/{}/record/finalise",
                 self.base_url, source_id
             ));
+        if let Some(id) = recording_id {
+            req = req.json(&serde_json::json!({ "recording_id": id }));
+        }
         let resp = self.apply_auth(req)
             .send_timed(crate::http::DEP_SWITCH)
             .await
             .map_err(|e| format!("switch record finalise request failed: {e}"))?;
         let status = resp.status();
-        // 404 = nothing to finalise; idempotent.
-        if !status.is_success() && status.as_u16() != 404 {
-            let text = resp.text().await.unwrap_or_default();
-            return Err(format!("switch record_finalise error {status}: {text}"));
+        // 404, or 409 because another recording runs = nothing to finalise; idempotent.
+        if status.as_u16() == 404 || (status.as_u16() == 409 && recording_id.is_some()) {
+            return Ok(FinalisedRecording::default());
         }
         if !status.is_success() {
-            return Ok(FinalisedRecording::default());
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!("switch record_finalise error {status}: {text}"));
         }
         resp.json()
             .await

@@ -132,7 +132,8 @@ async fn start() -> Option<Server> {
         pg_pool: Some(pool.clone()),
         stripe_client: None,
         payment_registry: Some(Arc::new(payments)),
-        lnurl_client: mm_payment::lnurl::LnurlPayClient::new(),
+        // The wallet of these tests is on 127.0.0.1.
+        lnurl_client: mm_payment::lnurl::LnurlPayClient::new_allowing_local(),
         entitlement_service: None,
         redis: None,
         ad_engine: None,

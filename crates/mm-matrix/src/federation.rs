@@ -31,6 +31,7 @@ use async_trait::async_trait;
 use hickory_resolver::TokioResolver;
 use hickory_resolver::proto::rr::RData;
 use mm_core::error::{ErrorCode, MMError};
+use mm_core::ssrf::{error_chain, read_capped};
 use moka::future::Cache;
 use reqwest::redirect::Policy;
 use serde::Deserialize;
@@ -451,34 +452,6 @@ fn cache_ttl(cache_control: Option<&str>) -> Duration {
         Some(secs) => Duration::from_secs(secs).clamp(WELL_KNOWN_MIN_TTL, WELL_KNOWN_MAX_TTL),
         None => WELL_KNOWN_DEFAULT_TTL,
     }
-}
-
-/// Read a response body, refusing one larger than `cap` bytes.
-pub(crate) async fn read_capped(
-    mut resp: reqwest::Response,
-    cap: usize,
-) -> Result<Vec<u8>, String> {
-    let mut body = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| error_chain(&e))? {
-        if body.len() + chunk.len() > cap {
-            return Err(format!("response body exceeds {cap} bytes"));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
-}
-
-/// `reqwest::Error`'s Display omits its causes -- which is where a vetting
-/// refusal or a TLS failure is spelled out.
-pub(crate) fn error_chain(e: &dyn std::error::Error) -> String {
-    let mut message = e.to_string();
-    let mut source = e.source();
-    while let Some(cause) = source {
-        message.push_str(": ");
-        message.push_str(&cause.to_string());
-        source = cause.source();
-    }
-    message
 }
 
 /// reqwest resolver that refuses any answer containing a private/reserved

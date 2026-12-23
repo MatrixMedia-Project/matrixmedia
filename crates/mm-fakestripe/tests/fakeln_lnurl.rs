@@ -52,7 +52,7 @@ async fn lnurl_pay_client_roundtrips_through_fakeln() {
 
     // Drive the real client.
     let address = format!("alice@127.0.0.1:{port}");
-    let client = LnurlPayClient::new();
+    let client = LnurlPayClient::new_allowing_local();
 
     let invoice = client
         .request_invoice(&address, 5_000, Some("hello from a unit test"))

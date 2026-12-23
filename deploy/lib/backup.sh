@@ -94,17 +94,18 @@ _signing_key_to() {
   return 1
 }
 
-# backup_configs TS -- tar the config dir, env files, image pins and compose file (those
-# that exist), plus Synapse's signing key, into one 0600 tarball.
+# backup_configs TS -- tar the config dir, env files, image pins, compose file and templates
+# (those that exist), plus Synapse's signing key, into one 0600 tarball.
 #
 # versions.env and docker-compose.yml are in it because a release upgrade replaces them:
 # restoring the old config and databases under the NEW pins would start the new images on
-# the old database, and they would migrate it forward again.
+# the old database, and they would migrate it forward again. The templates are in it for the
+# same reason: the next `mmctl upgrade` makes the configuration from them.
 backup_configs() {
   local ts="$1"
   _backup_dir || return 1
   local items=() key=() f out="$MM_ROOT/backups/config-$ts.tar.gz" stage
-  for f in config .env .env.secrets versions.env docker-compose.yml; do [ -e "$MM_ROOT/$f" ] && items+=("$f"); done
+  for f in config .env .env.secrets versions.env docker-compose.yml templates docker-compose.tmpl.yml; do [ -e "$MM_ROOT/$f" ] && items+=("$f"); done
   stage="$(mktemp -d "$MM_ROOT/backups/.stage.XXXXXX")" || { warn "config backup FAILED (no temp dir)"; return 1; }
   if _signing_key_to "$stage/synapse.signing.key"; then key=(-C "$stage" synapse.signing.key); fi
 

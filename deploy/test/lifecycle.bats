@@ -318,6 +318,25 @@ _line() { grep -n -m 1 -e "$1" "$MM_ROOT/calls.log" | cut -d: -f1; }
   done
 }
 
+@test "restore brings the templates back too, and none of the newer release stays among them" {
+  _fake_project; _mk_backup 20260714-152500 0
+  mkdir -p "$MM_ROOT/templates"
+  echo old > "$MM_ROOT/templates/nginx.tmpl.conf"; echo 0.10.0 > "$MM_ROOT/templates/.release"
+  tar czf "$MM_ROOT/backups/config-20260714-152500.tar.gz" -C "$MM_ROOT" .env .env.secrets templates
+  echo new > "$MM_ROOT/templates/nginx.tmpl.conf"; echo 0.11.0 > "$MM_ROOT/templates/.release"
+  echo new > "$MM_ROOT/templates/added.tmpl.conf"
+  run mm_restore "$MM_ROOT/backups/config-20260714-152500.tar.gz"
+  [ "$status" -eq 0 ] || { echo "$output"; false; }
+  [ "$(cat "$MM_ROOT/templates/nginx.tmpl.conf" "$MM_ROOT/templates/.release")" = "$(printf 'old\n0.10.0')" ]
+  [ ! -e "$MM_ROOT/templates/added.tmpl.conf" ]
+
+  # A backup from before the templates were in it leaves them as they are.
+  _mk_backup 20260714-152600 0
+  run mm_restore "$MM_ROOT/backups/config-20260714-152600.tar.gz"
+  [ "$status" -eq 0 ]
+  [ -e "$MM_ROOT/templates/nginx.tmpl.conf" ]
+}
+
 @test "restore refuses, changing nothing, when a database container is not running" {
   _fake_project; _mk_backup 20260714-153000 0
   docker() { echo "docker $*" >> "$MM_ROOT/calls.log"; [ "$1" != ps ] || echo "matrixmedia-postgres-1 postgres"; }

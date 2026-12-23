@@ -68,6 +68,18 @@ DAY=86400
 }
 
 # ── what a config backup holds ───────────────────────────────────────────────
+# The files of a release belong together. With the templates of a newer release still on disk, the
+# next upgrade would make that release's configuration for the restored images.
+@test "the config backup carries the templates the configuration was made from" {
+  mkdir -p "$MM_ROOT/templates"; echo t > "$MM_ROOT/templates/nginx.tmpl.conf"; echo 0.10.0 > "$MM_ROOT/templates/.release"
+  echo 'services: {}' > "$MM_ROOT/docker-compose.tmpl.yml"
+  backup_configs 20260714-000000 2>/dev/null
+  run tar tzf "$MM_ROOT/backups/config-20260714-000000.tar.gz"
+  for f in templates/nginx.tmpl.conf templates/.release docker-compose.tmpl.yml; do
+    grep -qx "$f" <<<"$output" || { echo "not in the backup: $f"; return 1; }
+  done
+}
+
 # A release upgrade replaces versions.env and docker-compose.yml. Restoring the config
 # and databases without the old pins would start the NEW images on the OLD database.
 @test "the config backup carries versions.env and docker-compose.yml" {

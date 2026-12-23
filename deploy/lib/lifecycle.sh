@@ -606,6 +606,9 @@ mm_restore() {
 
   : > "$MM_ROOT/backups/$MM_RESTORE_MARK"      # until both databases are in place: no backup
 
+  # A template that only the newer release has must not stay among the restored ones: the next
+  # upgrade would make a file from it. (Not grep -q, see restore_signing_key.)
+  if tar tzf "$cfg" 2>/dev/null | grep '^templates/' >/dev/null; then rm -rf "${MM_ROOT:?}/templates"; fi
   # The signing key went back into Synapse's volume above; no loose copy in $MM_ROOT.
   tar xzf "$cfg" --exclude synapse.signing.key -C "$MM_ROOT" \
     || die "config restore FAILED (tar) — the databases were not touched. $again"

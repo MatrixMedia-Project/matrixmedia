@@ -41,9 +41,9 @@ pub(crate) struct Open {
 
 /// The recordings that mm-switch should be making now, and the paused ones.
 pub(crate) async fn open(state: &SharedState) -> Vec<Open> {
-    let (Some(pool), Some(_)) = (state.payments_pool(), state.origin_switch_ref()) else {
+    if state.origin_switch_ref().is_none() {
         return Vec::new();
-    };
+    }
     sqlx::query_as(
         "SELECT r.id, r.stream_id, r.status = 'paused' AS paused
            FROM mm_recordings r JOIN mm_streams s ON s.id = r.stream_id
@@ -52,7 +52,7 @@ pub(crate) async fn open(state: &SharedState) -> Vec<Open> {
             AND NOT EXISTS (SELECT 1 FROM mm_recordings n
                              WHERE n.stream_id = r.stream_id AND n.created_at > r.created_at)",
     )
-    .fetch_all(pool)
+    .fetch_all(&state.db_pool)
     .await
     .unwrap_or_else(|e| {
         tracing::warn!(error = %e, "could not read which recordings are open");
@@ -88,7 +88,7 @@ fn disagree(source: &SourceState, recording: &Open) -> bool {
 /// stays paused only when its host asked for that; and one that runs under a paused row was
 /// started by a press that its host was told has failed.
 async fn settle(state: &SharedState, recording: &Open) -> Result<(), String> {
-    let (Some(pool), Some(switch)) = (state.payments_pool(), state.origin_switch()) else {
+    let Some(switch) = state.origin_switch() else {
         return Ok(());
     };
     // Its host is at it right now.
@@ -111,7 +111,7 @@ async fn settle(state: &SharedState, recording: &Open) -> Result<(), String> {
     }
     sqlx::query("UPDATE mm_recordings SET status = 'paused' WHERE id = $1 AND status = 'recording'")
         .bind(&now.id)
-        .execute(pool)
+        .execute(&state.db_pool)
         .await
         .map(|_| ())
         .map_err(|e| e.to_string())
@@ -226,9 +226,10 @@ async fn still_running(
     stream_id: &str,
     recording_id: &str,
 ) -> Result<Option<(RecordingStart, i64)>, String> {
-    let (Some(pool), Some(switch)) = (state.payments_pool().cloned(), state.origin_switch()) else {
+    let Some(switch) = state.origin_switch() else {
         return Ok(None);
     };
+    let pool = state.db_pool.clone();
     let stream = state.db.get_stream(&StreamId(stream_id.to_owned())).await.map_err(|e| e.to_string())?;
     let Some(stream) = stream.filter(|s| s.status == "active" && s.paused_since.is_none()) else {
         return Ok(None);
@@ -244,7 +245,7 @@ async fn still_running(
     .fetch_one(&pool)
     .await
     .map_err(|e| e.to_string())?;
-    Ok(is_running.then_some((RecordingStart { pool: Some(pool), switch, stream }, parts)))
+    Ok(is_running.then_some((RecordingStart { pool, switch, stream }, parts)))
 }
 
 /// Close the part and leave it at that. Its host can press record again.

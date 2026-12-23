@@ -556,12 +556,9 @@ pub async fn run(
     // Re-attach MP4 transcode pollers to rows orphaned by a restart
     // (one-shot sweep; see mm_api::mp4_tracker).
     // Recordings live on the origin, so the tracker polls the origin.
-    if let (Some(pool), Some(switch)) = (
-        shared_state.payments_pool().cloned(),
-        shared_state.origin_switch(),
-    ) {
+    if let Some(switch) = shared_state.origin_switch() {
         tokio::spawn(mm_api::mp4_tracker::resume_pending(
-            pool,
+            shared_state.db_pool.clone(),
             switch,
             mm_api::mp4_tracker::Pace::default(),
         ));

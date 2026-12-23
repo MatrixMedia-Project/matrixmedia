@@ -188,7 +188,8 @@ async fn the_system_health_has_no_payment_pool() {
     assert_eq!(body["components"].get("pg_pool"), Some(&Value::Null), "{body}");
 }
 
-/// Neither who may stream in the room, nor the balance, nor the creator's default tier counts.
+/// Neither who may stream in the room nor the balance counts. The creator's default tier is
+/// noted for the recording, and the stream itself is open.
 #[tokio::test]
 async fn a_stream_starts_as_if_nothing_was_left_of_the_payments() {
     let rig = rig_or_skip!();
@@ -196,7 +197,13 @@ async fn a_stream_starts_as_if_nothing_was_left_of_the_payments() {
     let (status, body) = rig.s.call("POST", "/streams", Some(&rig.host), Some(request)).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let id = body["stream_id"].as_str().unwrap();
-    assert!(rig.s.db.get_content_gate("stream", id).await.unwrap().is_none(), "no gate");
+    let gate = rig.s.db.get_content_gate("stream", id).await.unwrap().expect("the default tier");
+    assert_eq!(gate.min_tier_level, 3);
+    let viewer = user("viewer");
+    rig.s.joins(&viewer, &[rig.room.as_str()]);
+    let (status, body) =
+        rig.s.call("POST", &format!("/streams/{id}/join"), Some(&viewer), Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     let stream = rig.s.db.get_stream(&mm_core::types::StreamId(id.into())).await.unwrap().unwrap();
     assert_eq!((stream.min_tier_level, stream.language), (None, None));
 }

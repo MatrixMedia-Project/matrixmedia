@@ -1612,8 +1612,12 @@ where
     })
 }
 
-/// A loop for [`supervise`] whose passes come less often than `MMBackgroundTaskStalled` allows
-/// (5 minutes without a beat): it also beats every minute while it waits for the next one.
+/// A pass of a [`paced`] loop that takes longer than this counts as stuck.
+const LONGEST_PASS: Duration = Duration::from_secs(30 * 60);
+
+/// A loop for [`supervise`] whose passes come less often, or take longer, than
+/// `MMBackgroundTaskStalled` allows (5 minutes without a beat): it also beats every minute while
+/// it waits for the next one, and during a pass up to [`LONGEST_PASS`].
 /// `cancel` ends it between two passes; one that is under way is not cut off.
 async fn paced<P, Fut>(
     name: &'static str,
@@ -1630,7 +1634,18 @@ async fn paced<P, Fut>(
         tokio::select! {
             _ = cancel.cancelled() => break,
             _ = beat.tick() => {}
-            _ = due.tick() => pass().await,
+            _ = due.tick() => {
+                let mut under_way = std::pin::pin!(pass());
+                let stuck = tokio::time::Instant::now() + LONGEST_PASS;
+                loop {
+                    tokio::select! {
+                        _ = &mut under_way => break,
+                        _ = beat.tick(), if tokio::time::Instant::now() < stuck => {
+                            mm_core::metrics_global::heartbeat(name);
+                        }
+                    }
+                }
+            }
         }
         mm_core::metrics_global::heartbeat(name);
     }
@@ -1878,6 +1893,26 @@ mod supervision_tests {
 
         cancel.cancel();
         running.await.expect("ends with the server");
+    }
+
+    /// A pass that asks Stripe or other servers about many things, one after the other, takes
+    /// longer than the alert allows. One that never ends must still raise it.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_pass_beats_for_half_an_hour() {
+        let cancel = CancellationToken::new();
+        let due = tokio::time::interval(Duration::from_secs(24 * 3600));
+        let running = tokio::spawn(paced("long", due, cancel.clone(), std::future::pending::<()>));
+        let beats_within_two_minutes = async || {
+            mm_core::metrics_global::BACKGROUND_TASK_HEARTBEAT.with_label_values(&["long"]).set(0);
+            tokio::time::sleep(Duration::from_secs(120)).await;
+            beat("long") > 0
+        };
+        for minute in (0..28).step_by(2) {
+            assert!(beats_within_two_minutes().await, "after {minute} minutes");
+        }
+        tokio::time::sleep(Duration::from_secs(4 * 60)).await;
+        assert!(!beats_within_two_minutes().await, "a pass that hangs");
+        running.abort();
     }
 
     /// The sweep of lapsed cancellations first changes rows and then tells the rest of the

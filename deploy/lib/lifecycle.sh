@@ -248,6 +248,7 @@ _upgrade_interrupted() {
 # pull: whatever fails up to there has changed nothing (lib/refresh.sh).
 mm_upgrade() {
   fleet_runner_guard upgrade     # before the backup: a refused upgrade changes nothing
+  assert_env_readable
   local cfg; cfg="$(backup_for_upgrade)" || exit 1
 
   # Append-only: fills in secrets new in this release (e.g. MM_SETTINGS_ENCRYPTION_KEY).

@@ -184,7 +184,12 @@ _mk_backup() {   # _mk_backup TS -- a complete, fresh backup set
   [ "$status" -ne 0 ]
   [[ "$output" == *"--to <tag>"* ]] || false
   [[ "$output" != *"COMPOSE-RAN"* ]] || false
-  grep -q -- '--to=\*) *mm_upgrade_to "\${1#--to=}"' "$DEPLOY_ROOT/mmctl"
+  local args
+  for args in "--to v0.11.0" "--to=v0.11.0"; do
+    FAKE_CURL_FAIL=1 run bash "$DEPLOY_ROOT/mmctl" upgrade $args
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"could not download release v0.11.0 "* ]] || { echo "$args: $output"; false; }
+  done
 }
 
 @test "mmctl usage advertises upgrade --to" {

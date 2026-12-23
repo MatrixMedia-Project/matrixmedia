@@ -51,9 +51,9 @@ case "$cmd" in
   backup)   backup "$@" ;;
   # The verbs with start_run or lock_server make or replace files in $MM_ROOT: one at a time.
   rotate)
-    case " $* " in *" --dry-run "*|*" --list "*) ;; *) start_run "mmctl rotate" ;; esac
+    case " $* " in *" --dry-run "*|*" --list "*) ;; *) start_run "mmctl rotate"; assert_env_readable ;; esac
     rotate_cmd "$@" ;;
-  init)      start_run "mmctl init"; mm_init ;;
+  init)      start_run "mmctl init"; assert_env_readable; mm_init ;;
   check)     mm_check ;;
   upgrade)
     # Nothing may be left over: `--to <tag> --dry-run` would otherwise be a real upgrade.

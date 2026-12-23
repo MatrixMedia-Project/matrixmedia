@@ -339,6 +339,47 @@ async fn nothing_changes_while_synapse_does_not_answer() {
     }
 }
 
+/// A level that is there but is no number is not replaced by a default: nobody knows what
+/// the room meant. Only the levels that decide about the caller count.
+#[tokio::test]
+async fn a_level_that_cannot_be_read_is_not_guessed() {
+    let Some(s) = start().await else { return };
+    let create = create_event("5", "@c:hs");
+    let member = user("member");
+    let me = member.as_str();
+    let unreadable = [
+        json!({ "users": { me: 50 }, "state_default": "high" }),
+        json!({ "users": { me: 50 }, "state_default": [100] }),
+        json!({ "users": { me: "none" }, "users_default": 50 }),
+        json!({ "users": { me: false }, "users_default": 50 }),
+        json!({ "users": {}, "users_default": { "level": 50 } }),
+        json!({ "users": [me], "users_default": 50 }),
+    ];
+    let readable = [
+        json!({ "users": { me: "50", "@other:hs": "none" }, "state_default": 50.0 }),
+        json!({ "users": { me: 50 }, "users_default": "none", "events_default": "none" }),
+        // `null` is no level.
+        json!({ "users": { me: null }, "users_default": 50, "state_default": null }),
+        json!({ "users": null, "users_default": 50 }),
+    ];
+    for reads in [bot_reads, admin_reads] {
+        for levels in &unreadable {
+            let room = room_id();
+            s.joins(me, &[room.as_str()]);
+            reads(&s, &room, levels, &create);
+            for message in assert_refused(&s, me, &room).await {
+                assert_eq!(message, UNCHECKED, "{levels}");
+            }
+        }
+        for levels in &readable {
+            let room = room_id();
+            s.joins(me, &[room.as_str()]);
+            reads(&s, &room, levels, &create);
+            assert_allowed(&s, me, &room).await;
+        }
+    }
+}
+
 /// The bot is in the room but its read fails: the admin API decides.
 #[tokio::test]
 async fn a_failed_read_as_the_bot_falls_back_to_the_admin_api() {

@@ -9,7 +9,7 @@ use std::time::Duration;
 use mm_core::config::Config;
 use mm_core::error::{ErrorCode, MMError};
 use mm_core::http::{DEP_SYNAPSE, SendTimed};
-use mm_matrix::client::{HomeserverClient, RoomPower};
+use mm_matrix::client::{HomeserverClient, RoomPower, has_unreadable_level};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -146,8 +146,8 @@ pub(crate) async fn require_in_room(
 ///    `state_default`, the level the room asks for its own settings. A creator of a
 ///    version 12 room outranks every level.
 ///
-/// Everything else is `MM_FORBIDDEN`, also when Synapse cannot be asked. Call it before
-/// the first write.
+/// Everything else is `MM_FORBIDDEN`, also when Synapse cannot be asked or a level cannot
+/// be read. Call it before the first write.
 pub(crate) async fn require_room_control(
     cfg: &Config,
     hs: &HomeserverClient,
@@ -157,7 +157,7 @@ pub(crate) async fn require_room_control(
     require_room_id(matrix_room_id)?;
     require_in_room(cfg, caller, matrix_room_id).await?;
 
-    let power = room_power(cfg, hs, matrix_room_id).await.map_err(|e| {
+    let power = room_power(cfg, hs, caller, matrix_room_id).await.map_err(|e| {
         tracing::warn!(caller, room_id = matrix_room_id, error = %e, "room control refused: the power levels could not be read");
         unchecked()
     })?;
@@ -171,23 +171,16 @@ pub(crate) async fn require_room_control(
     Ok(())
 }
 
-/// The room's power levels and creators: read as the bot where the bot is a member, else
-/// through Synapse's admin API, which answers for every room on this homeserver. The apps
-/// offer the MatrixMedia switch in rooms the bot never joined.
-///
-/// The bot's own membership is read first because a user who left a room is still answered,
-/// with the state from the moment they left.
+/// The room's power levels and creators, for a decision about `caller`: read as the bot
+/// where the bot is a member, else through Synapse's admin API, which answers for every room
+/// on this homeserver. The apps offer the MatrixMedia switch in rooms the bot never joined.
 async fn room_power(
     cfg: &Config,
     hs: &HomeserverClient,
+    caller: &str,
     matrix_room_id: &str,
 ) -> Result<RoomPower, MMError> {
-    let as_bot = match hs.get_state_raw(matrix_room_id, "m.room.member", hs.bot_user_id()).await {
-        Ok(Some(member)) if member["membership"] == "join" => hs.get_room_power(matrix_room_id).await,
-        Ok(_) => Err(MMError::Homeserver("the bot is not in the room".into())),
-        Err(e) => Err(e),
-    };
-    let bot_err = match as_bot {
+    let bot_err = match bot_room_power(hs, caller, matrix_room_id).await {
         Ok(power) => return Ok(power),
         Err(e) => e,
     };
@@ -195,11 +188,41 @@ async fn room_power(
         mm_core::http::shared(),
         &cfg.matrix.homeserver_url,
         &cfg.matrix.synapse_admin_token,
+        caller,
         matrix_room_id,
         ROOM_STATE_MAX_BYTES,
     )
     .await
     .map_err(|admin_err| MMError::Homeserver(format!("{bot_err}; {admin_err}")))
+}
+
+/// [`RoomPower`] as the bot reads it. The bot's own membership is read first because a user
+/// who left a room is still answered, with the state from the moment they left.
+async fn bot_room_power(
+    hs: &HomeserverClient,
+    caller: &str,
+    matrix_room_id: &str,
+) -> Result<RoomPower, MMError> {
+    let member = hs.get_state_raw(matrix_room_id, "m.room.member", hs.bot_user_id()).await?;
+    if member.is_none_or(|m| m["membership"] != "join") {
+        return Err(MMError::Homeserver("the bot is not in the room".into()));
+    }
+    let levels = hs
+        .get_state_raw(matrix_room_id, "m.room.power_levels", "")
+        .await?
+        .ok_or_else(|| MMError::Homeserver("the room has no power levels".into()))?;
+    let create = hs.get_create_event(matrix_room_id).await?;
+    certain_power(caller, &levels, &create)
+}
+
+/// [`RoomPower`] from the content of `m.room.power_levels` and the whole create event.
+/// `Err` when a level that decides about `caller` is there but cannot be read.
+fn certain_power(caller: &str, levels: &Value, create: &Value) -> Result<RoomPower, MMError> {
+    if has_unreadable_level(levels, caller) {
+        return Err(MMError::Homeserver("a power level is not a number".into()));
+    }
+    RoomPower::from_raw(levels, create)
+        .map_err(|e| MMError::Homeserver(format!("power levels: {e}")))
 }
 
 #[derive(Deserialize)]
@@ -214,6 +237,7 @@ async fn synapse_room_power(
     http: &reqwest::Client,
     homeserver_url: &str,
     admin_token: &str,
+    caller: &str,
     matrix_room_id: &str,
     max_bytes: usize,
 ) -> Result<RoomPower, MMError> {
@@ -242,8 +266,7 @@ async fn synapse_room_power(
     let missing = |what: &str| MMError::Homeserver(format!("room state has no {what}"));
     let levels = levels.ok_or_else(|| missing(LEVELS))?;
     let create = create.ok_or_else(|| missing(CREATE))?;
-    RoomPower::from_raw(&levels["content"], &create)
-        .map_err(|e| MMError::Homeserver(format!("room state: {LEVELS}: {e}")))
+    certain_power(caller, &levels["content"], &create)
 }
 
 /// The room's current state events of `event_type`, or all of them from a Synapse that does
@@ -355,7 +378,8 @@ mod synapse_room_power_tests {
     }
 
     async fn power(base: &str, max_bytes: usize) -> Result<RoomPower, MMError> {
-        synapse_room_power(&reqwest::Client::new(), base, "admin-tok", "!r%2F:hs", max_bytes).await
+        let http = reqwest::Client::new();
+        synapse_room_power(&http, base, "admin-tok", "@mod:hs", "!r%2F:hs", max_bytes).await
     }
 
     #[tokio::test]

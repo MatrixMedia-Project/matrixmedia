@@ -75,6 +75,19 @@ async fn store_request(pool: &PgPool, id: &str) -> sqlx::Result<()> {
     tx.commit().await
 }
 
+/// Have the files of a recording deleted that mm-switch made and that has no row here.
+pub(crate) async fn request_deletion_of_unknown(pool: &PgPool, id: &str) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO mm_recording_file_deletions (recording_id)
+         SELECT $1 WHERE NOT EXISTS (SELECT 1 FROM mm_recordings WHERE id = $1)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
 /// Ask for the files of one recording to be deleted, and store how it went. False when the
 /// media server gave no answer.
 async fn delete_files(pool: &PgPool, switch: &SwitchClient, id: &str) -> bool {
@@ -120,7 +133,9 @@ async fn delete_files(pool: &PgPool, switch: &SwitchClient, id: &str) -> bool {
 /// server does not answer.
 pub async fn delete_pending(pool: &PgPool, switch: &SwitchClient) {
     let ids: Vec<String> = match sqlx::query_scalar(
-        "SELECT recording_id FROM mm_recording_file_deletions
+        "SELECT recording_id FROM mm_recording_file_deletions d
+          WHERE NOT EXISTS (SELECT 1 FROM mm_recordings r
+                             WHERE r.id = d.recording_id AND r.status <> 'deleted')
           ORDER BY COALESCE(last_attempt_at, requested_at)",
     )
     .fetch_all(pool)

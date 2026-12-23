@@ -11,7 +11,6 @@ use mm_core::auth::{issue_session_token, refresh_session_token};
 use mm_core::cache::TokenCache;
 use mm_core::error::{ErrorCode, ErrorResponse, MMError};
 use mm_core::fleet::transcode::{TranscodeOptIn, TranscodeOverride};
-use mm_core::switch_client::RecordStartError;
 use mm_core::types::{ParticipantId, ParticipantRole, PauseReason, RoomId, StreamId};
 use mm_db::captions_db::{CaptionOverride, CaptionOverrideRefused, CaptionsOptIn};
 use mm_db::models::{Recording, RecordingStatus};
@@ -28,6 +27,7 @@ use mm_sfu::{
 use crate::error::ApiError;
 use crate::middleware::{AdminAuth, AuthUser};
 use crate::recording_links::RecordingLinks;
+use crate::recording_start::{RecordingStart, StartFailure, recording_min_tier, recording_part};
 use crate::state::SharedState;
 
 // ---------------------------------------------------------------------------
@@ -5291,45 +5291,6 @@ struct StartRecordingResponse {
     segment: i64,
 }
 
-/// The tier a new recording of `stream` is stored with: the strictest of the stream's own
-/// tier, the gate its host put on it, and the host's default for recordings. `None` is free.
-/// A gate row that is not the host's does not count.
-async fn recording_min_tier(
-    pool: &sqlx::PgPool,
-    stream: &mm_db::models::Stream,
-) -> Result<Option<i32>, MMError> {
-    sqlx::query_scalar(
-        "SELECT NULLIF(GREATEST(
-             0,
-             (SELECT min_tier_level FROM mm_streams WHERE id = $1),
-             (SELECT min_tier_level FROM mm_content_gates
-               WHERE content_type = 'stream' AND content_id = $1 AND creator_user_id = $2),
-             (SELECT default_recording_min_tier FROM mm_creator_defaults
-               WHERE creator_user_id = $2)
-         ), 0)",
-    )
-    .bind(&stream.id)
-    .bind(&stream.host_user_id)
-    .fetch_one(pool)
-    .await
-    .map_err(|e| MMError::Database(e.to_string()))
-}
-
-/// The part number in an mm-switch recording id (`{stream}_rec{N}`).
-fn recording_part(stream_id: &str, recording_id: &str) -> Option<i64> {
-    recording_id.strip_prefix(stream_id)?.strip_prefix("_rec")?.parse().ok()
-}
-
-/// The number after the highest part this stream has, whatever became of that part.
-async fn next_recording_part(pool: &sqlx::PgPool, stream_id: &str) -> Result<i64, MMError> {
-    let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM mm_recordings WHERE stream_id = $1")
-        .bind(stream_id)
-        .fetch_all(pool)
-        .await
-        .map_err(|e| MMError::Database(e.to_string()))?;
-    Ok(ids.iter().filter_map(|id| recording_part(stream_id, id)).max().unwrap_or(0) + 1)
-}
-
 #[utoipa::path(
     post,
     path = "/streams/{id}/record",
@@ -5390,165 +5351,34 @@ async fn start_recording(
         1
     };
 
-    // Read before anything starts: a recording whose tier is unknown must not be made.
-    let min_tier_level = match state.pg_pool.as_ref() {
-        Some(pool) => recording_min_tier(pool, &stream).await?,
-        None => None,
-    };
-
-    // mm-switch direct-publish path: tap the existing source RTP
-    // pipe and write one .webm. If mm-switch restarts during the stream,
-    // the recording goes on in a new part (`_rec2`, `_rec3`, ...), so what
-    // was recorded before is kept. This is the path mobile + web +
-    // FluffyChat web all take.
+    // mm-switch direct-publish path: the path mobile + web + FluffyChat web all take.
     //
     // If the host published via LiveKit instead (legacy), the source
     // doesn't exist in mm-switch and we fall through to LiveKit
     // egress below (the `_seg{N}.mp4` path).
     if let Some(switch) = state.origin_switch() {
-        // Resume an in-flight recording for this stream if one exists.
-        let open_id: Option<String> = if let Some(pool) = state.pg_pool.as_ref() {
-            sqlx::query_scalar(
-                "SELECT id FROM mm_recordings \
-                 WHERE stream_id = $1 AND status IN ('recording', 'paused') \
-                 ORDER BY created_at DESC LIMIT 1",
-            )
-            .bind(&stream.id)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| MMError::Database(e.to_string()))?
-        } else {
-            None
-        };
-
-        let switch_source_id = mm_core::switch_client::switch_source_id(&stream.id);
-        // Live captions consent rides record-start so the switch tap needs
-        // no extra round trip. Fail-closed: unreadable consent means no tap.
-        let wants_live_captions: bool = if let Some(pool) = state.pg_pool.as_ref() {
-            mm_db::captions_db::for_broadcast(pool, &stream.id)
-                .await
-                .map(|b| b.map(|b| b.opt_in.opted_in()).unwrap_or(false))
-                .unwrap_or(false)
-        } else {
-            false
-        };
-        let mut next_part = match state.pg_pool.as_ref() {
-            Some(pool) => next_recording_part(pool, &stream.id).await?,
-            None => 1,
-        };
-        let mut new_id = || {
-            let id = format!("{}_rec{next_part}", stream.id);
-            next_part += 1;
-            id
-        };
-        let mut resumed = open_id.is_some();
-        let mut recording_id = open_id.unwrap_or_else(&mut new_id);
-
-        // Retry up to 5x with 250ms backoff if mm-switch hasn't yet
-        // registered the source — covers the small race window where
-        // the host's local camera preview lights up (and the user can
-        // tap REC) before the publish/offer round-trip + ICE
-        // gathering finishes.
-        let mut attempt = 0;
-        let mut taken = 0;
-        let result = loop {
-            match switch.record_start_or_resume(&switch_source_id, &recording_id, wants_live_captions).await {
-                Ok(()) => break Ok(()),
-                Err(RecordStartError::SourceNotFound(_)) if attempt < 4 => {
-                    attempt += 1;
-                    tracing::debug!(
-                        stream_id = %stream.id, attempt,
-                        "mm-switch 404 — source not yet registered, retrying"
-                    );
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                }
-                Err(RecordStartError::IdTaken(_)) if taken < 5 => {
-                    taken += 1;
-                    if resumed && let Some(pool) = state.pg_pool.as_ref() {
-                        crate::stream_lifecycle::close_recording_part(
-                            pool, &switch, &stream.id, &recording_id,
-                        )
-                        .await
-                        .map_err(|e| MMError::Database(e.to_string()))?;
-                    }
-                    resumed = false;
-                    let next = new_id();
-                    tracing::info!(
-                        stream_id = %stream.id, closed = %recording_id, next = %next,
-                        "this recording has a file already; going on with the next part"
-                    );
-                    recording_id = next;
-                }
-                Err(e) => break Err(e),
-            }
-        };
-        match result {
-            Ok(()) => {
-                // Update or insert the row, flipping to 'recording'.
-                if let Some(pool) = state.pg_pool.as_ref() {
-                    if resumed {
-                        let _ = sqlx::query(
-                            "UPDATE mm_recordings SET status = 'recording' WHERE id = $1",
-                        )
-                        .bind(&recording_id)
-                        .execute(pool)
-                        .await;
-                    } else {
-                        let stream_title = stream.title.as_deref().unwrap_or("Untitled");
-                        let title = format!("Recording: {stream_title}");
-                        sqlx::query(
-                            "INSERT INTO mm_recordings (id, stream_id, room_id, host_user_id, status, media_type, storage_key, storage_backend, mime_type, title, egress_id, created_at, min_tier_level) \
-                             VALUES ($1, $2, $3, $4, 'recording', $5, $6, 'local', $7, $8, $9, now(), $10)",
-                        )
-                        .bind(&recording_id)
-                        .bind(&stream.id)
-                        .bind(stream.room_id.clone())
-                        .bind(&stream.host_user_id)
-                        .bind(if is_audio { "audio" } else { "video" })
-                        .bind(format!("/data/recordings/{recording_id}.webm"))
-                        .bind(if is_audio { "audio/webm" } else { "video/webm" })
-                        .bind(&title)
-                        // egress_id sentinel — distinguishes mm-switch
-                        // recordings from LiveKit egress: the end path's
-                        // egress cleanup skips them and MP4 tracking picks
-                        // them up.
-                        .bind(format!("mm-switch:{}", switch_source_id))
-                        .bind(min_tier_level)
-                        .execute(pool)
-                        .await
-                        .map_err(|e| MMError::Database(e.to_string()))?;
-                    }
-                }
-                tracing::info!(
-                    recording_id = %recording_id, source = %switch_source_id,
-                    resumed,
-                    "mm-switch recording started/resumed"
-                );
+        let start = RecordingStart { pool: state.pg_pool.clone(), switch, stream: stream.clone() };
+        match start.run().await {
+            Ok(recording_id) => {
                 return Ok(Json(StartRecordingResponse {
                     segment: recording_part(&stream.id, &recording_id).unwrap_or(1),
                     recording_id,
-                    egress_id: format!("mm-switch:{}", switch_source_id),
+                    egress_id: format!("mm-switch:{}", mm_core::switch_client::switch_source_id(&stream.id)),
                     status: "recording".to_string(),
                 }));
             }
-            Err(RecordStartError::UnsupportedCodec(e)) => {
-                tracing::info!(stream_id = %stream.id, error = %e, "recording refused");
-                return Err(MMError::api(
-                    ErrorCode::InvalidRequest,
-                    "This stream's video format cannot be recorded. Recording needs VP8; OBS sends H.264.",
-                )
-                .into());
-            }
-            Err(e @ (RecordStartError::IdTaken(_) | RecordStartError::Other(_))) => {
-                return Err(MMError::Internal(format!("mm-switch record failed: {e}")).into());
-            }
-            Err(RecordStartError::SourceNotFound(_)) => {
-                // The host probably published via LiveKit instead: fall
-                // through to the egress path.
+            Err(StartFailure::Error(e)) => return Err(e.into()),
+            Err(StartFailure::NoSource) => {
                 tracing::info!(stream_id = %stream.id, "Source not in mm-switch, falling back to LiveKit egress");
             }
         }
     }
+
+    // Read before anything starts: a recording whose tier is unknown must not be made.
+    let min_tier_level = match state.pg_pool.as_ref() {
+        Some(pool) => recording_min_tier(pool, &stream).await?,
+        None => None,
+    };
 
     // Use stream_id + segment for deterministic, grouped filenames.
     let recording_id = format!("{}_seg{}", stream.id, segment);
@@ -5654,20 +5484,15 @@ async fn stop_recording(
         return Err(MMError::api(ErrorCode::Forbidden, "only the host can stop recording").into());
     }
 
-    // Find the active recording for this stream
-    let active: Option<(String, Option<String>)> = if let Some(pool) = state.pg_pool.as_ref() {
-        sqlx::query_as(
-            "SELECT id, egress_id FROM mm_recordings WHERE stream_id = $1 AND status = 'recording' ORDER BY created_at DESC LIMIT 1",
-        )
-        .bind(&stream.id)
-        .fetch_optional(pool)
-        .await
-        .map_err(|e| MMError::Database(e.to_string()))?
-    } else {
-        None
-    };
-
-    if let Some((recording_id, Some(eid))) = &active {
+    // Twice at most: a recording can go on in its next part between the look at the rows and
+    // the change, and then that part is the one to pause.
+    let mut active = None;
+    for _ in 0..2 {
+        // Find the active recording for this stream
+        active = active_recording(&state, &stream.id).await?;
+        let Some((recording_id, Some(eid))) = &active else {
+            break;
+        };
         // mm-switch path: pause (NOT finalise — file stays open for
         // resume). The egress_id starts with "mm-switch:" sentinel.
         if let Some(switch_source) = eid.strip_prefix("mm-switch:") {
@@ -5679,11 +5504,16 @@ async fn stop_recording(
             if let Some(pool) = state.pg_pool.as_ref() {
                 // By id: all parts of a stream share one egress_id, and the
                 // finished ones must stay finished.
-                sqlx::query("UPDATE mm_recordings SET status = 'paused' WHERE id = $1")
+                let paused = sqlx::query(
+                    "UPDATE mm_recordings SET status = 'paused' WHERE id = $1 AND status = 'recording'",
+                )
                 .bind(recording_id)
                 .execute(pool)
                 .await
                 .map_err(|e| MMError::Database(e.to_string()))?;
+                if paused.rows_affected() == 0 {
+                    continue;
+                }
             }
             tracing::info!(source = %switch_source, stream_id = %stream.id, "mm-switch recording paused");
         } else {
@@ -5693,7 +5523,7 @@ async fn stop_recording(
             }
             if let Some(pool) = state.pg_pool.as_ref() {
                 sqlx::query(
-                    "UPDATE mm_recordings SET status = 'ready', completed_at = now() WHERE egress_id = $1",
+                    "UPDATE mm_recordings SET status = 'ready', completed_at = now() WHERE egress_id = $1 AND status = 'recording'",
                 )
                 .bind(eid)
                 .execute(pool)
@@ -5702,6 +5532,7 @@ async fn stop_recording(
             }
             tracing::info!(egress_id = %eid, stream_id = %stream.id, "Recording stopped");
         }
+        break;
     }
 
     Ok(Json(serde_json::json!({
@@ -5709,6 +5540,23 @@ async fn stop_recording(
         "egress_id": active.and_then(|(_, egress_id)| egress_id),
         "status": "ready",
     })))
+}
+
+/// The recording of this stream that is running, newest first: its id and egress id.
+async fn active_recording(
+    state: &SharedState,
+    stream_id: &str,
+) -> Result<Option<(String, Option<String>)>, MMError> {
+    let Some(pool) = state.pg_pool.as_ref() else {
+        return Ok(None);
+    };
+    sqlx::query_as(
+        "SELECT id, egress_id FROM mm_recordings WHERE stream_id = $1 AND status = 'recording' ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(stream_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))
 }
 
 // ---------------------------------------------------------------------------

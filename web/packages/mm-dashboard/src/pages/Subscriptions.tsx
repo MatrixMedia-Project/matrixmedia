@@ -101,9 +101,10 @@ export function Subscriptions() {
     [subscriptions],
   );
 
+  // Sandbox subscriptions move no money: they are counted above, but are no income.
   const mrrEstimate = useMemo(() => {
     const totalCents = subscriptions
-      .filter((s) => s.status === 'active' || s.status === 'trialing')
+      .filter((s) => (s.status === 'active' || s.status === 'trialing') && !s.is_mock)
       .reduce((sum, s) => sum + s.price_cents, 0);
     return formatPrice(totalCents, 'USD');
   }, [subscriptions]);

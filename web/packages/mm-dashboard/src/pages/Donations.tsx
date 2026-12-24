@@ -107,19 +107,22 @@ export function Donations() {
   // Summary metrics
   const totalCount = donations.length;
 
-  const totalRevenue = useMemo(() => {
-    const cents = donations
-      .filter((d) => d.status === 'succeeded')
-      .reduce((sum, d) => sum + d.amount_cents, 0);
-    return formatPrice(cents, 'USD');
-  }, [donations]);
+  // Money that was really paid: sandbox tips move none, so they are only in the list.
+  const paid = useMemo(
+    () => donations.filter((d) => d.status === 'succeeded' && !d.is_mock),
+    [donations],
+  );
+
+  const totalRevenue = useMemo(
+    () => formatPrice(paid.reduce((sum, d) => sum + d.amount_cents, 0), 'USD'),
+    [paid],
+  );
 
   const avgDonation = useMemo(() => {
-    const succeeded = donations.filter((d) => d.status === 'succeeded');
-    if (succeeded.length === 0) return '$0.00';
-    const avg = succeeded.reduce((sum, d) => sum + d.amount_cents, 0) / succeeded.length;
+    if (paid.length === 0) return '$0.00';
+    const avg = paid.reduce((sum, d) => sum + d.amount_cents, 0) / paid.length;
     return formatPrice(Math.round(avg), 'USD');
-  }, [donations]);
+  }, [paid]);
 
   const filteredDonations = useMemo(
     () => providerFilter === 'all'

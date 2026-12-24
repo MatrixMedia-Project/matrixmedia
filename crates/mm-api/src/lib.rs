@@ -66,6 +66,7 @@ pub mod stream_pause;
 pub mod stripe_accounts;
 pub mod switch_pool;
 pub mod switch_proxy;
+mod tip_rail;
 pub mod wellknown;
 pub mod widget;
 

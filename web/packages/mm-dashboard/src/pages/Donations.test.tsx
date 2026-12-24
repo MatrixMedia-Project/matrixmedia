@@ -45,6 +45,9 @@ const stats: LightningStatsResponse = {
   computed_at: '2026-10-15T10:00:00Z',
 };
 
+/** The value on the card with this label. */
+const kpi = (label: string) => screen.getByText(label).parentElement?.textContent?.replace(label, '');
+
 beforeEach(() => {
   vi.resetAllMocks();
   m.listDonations.mockResolvedValue([STRIPE, LIGHTNING]);
@@ -60,6 +63,16 @@ describe('Donations (characterization)', () => {
     expect(screen.getByText('@zap-fan:example.org')).toBeDefined();
     expect(screen.getByText('Total Donations')).toBeDefined();
     expect(m.listDonations).toHaveBeenCalledWith('all');
+  });
+
+  it('leaves sandbox tips out of the money, and keeps them in the list', async () => {
+    const sandbox = donation({ id: 'd-3', donor_user_id: '@tester:example.org', amount_cents: 13_000, is_mock: true });
+    m.listDonations.mockResolvedValue([STRIPE, LIGHTNING, sandbox]);
+    render(<Donations />);
+    expect(await screen.findByText('@tester:example.org')).toBeDefined();
+    // $5.00 and $2.10 were paid.
+    expect(kpi('Total Revenue')).toBe('$7.10');
+    expect(kpi('Average Donation')).toBe('$3.55');
   });
 
   it('asks the server for one status when a status filter is chosen', async () => {

@@ -84,7 +84,7 @@ async fn list_my_rooms(
             r.matrix_room_id                        AS matrix_room_id,
             COUNT(DISTINCT s.id)                    AS stream_count,
             COALESCE(SUM(CASE WHEN d.status = 'succeeded'
-                              THEN d.amount_cents ELSE 0 END), 0) AS donations_cents,
+                              THEN d.amount_cents ELSE 0 END), 0)::BIGINT AS donations_cents,
             MAX(s.started_at)                       AS last_stream_at
         FROM mm_streams       s
         JOIN mm_rooms         r ON r.id = s.room_id
@@ -103,14 +103,16 @@ async fn list_my_rooms(
     .map_err(|e| MMError::Database(e.to_string()))?;
 
     let result = rows
-        .into_iter()
-        .map(|r| MyRoom {
-            matrix_room_id: r.try_get::<String, _>("matrix_room_id").unwrap_or_default(),
-            stream_count_30d: r.try_get("stream_count").unwrap_or(0),
-            donations_cents_30d: r.try_get("donations_cents").unwrap_or(0),
-            last_stream_at: r.try_get("last_stream_at").ok(),
+        .iter()
+        .map(|r| {
+            Ok(MyRoom {
+                matrix_room_id: r.try_get::<String, _>("matrix_room_id").unwrap_or_default(),
+                stream_count_30d: number(r, "stream_count")?,
+                donations_cents_30d: number(r, "donations_cents")?,
+                last_stream_at: r.try_get("last_stream_at").ok(),
+            })
         })
-        .collect();
+        .collect::<Result<_, MMError>>()?;
 
     Ok(Json(result))
 }
@@ -168,21 +170,21 @@ async fn room_summary(
             ), 0) FROM my_streams)::BIGINT                           AS stream_minutes,
             (SELECT COALESCE(MAX(participant_count), 0) FROM my_streams)::BIGINT
                                                                       AS peak_viewers,
-            (SELECT COALESCE(SUM(d.amount_cents), 0) FROM mm_donations d
+            (SELECT COALESCE(SUM(d.amount_cents), 0)::BIGINT FROM mm_donations d
                 JOIN my_streams ms ON ms.id = d.stream_id
                 WHERE d.recipient_user_id = $2 AND d.status = 'succeeded')
                                                                       AS donations_cents,
-            (SELECT COALESCE(SUM(d.amount_cents), 0) FROM mm_donations d
+            (SELECT COALESCE(SUM(d.amount_cents), 0)::BIGINT FROM mm_donations d
                 JOIN my_streams ms ON ms.id = d.stream_id
                 WHERE d.recipient_user_id = $2 AND d.status = 'succeeded'
                   AND d.stripe_session_id IS NULL)
                                                                       AS lightning_paid_cents,
-            (SELECT COALESCE(SUM(d.amount_cents), 0) FROM mm_donations d
+            (SELECT COALESCE(SUM(d.amount_cents), 0)::BIGINT FROM mm_donations d
                 JOIN my_streams ms ON ms.id = d.stream_id
                 WHERE d.recipient_user_id = $2 AND d.status = 'pending'
                   AND d.stripe_session_id IS NULL)
                                                                       AS lightning_invoice_only_cents,
-            (SELECT COALESCE(SUM(d.amount_cents), 0) FROM mm_donations d
+            (SELECT COALESCE(SUM(d.amount_cents), 0)::BIGINT FROM mm_donations d
                 JOIN my_streams ms ON ms.id = d.stream_id
                 WHERE d.recipient_user_id = $2 AND d.status = 'succeeded'
                   AND d.stripe_session_id IS NOT NULL)
@@ -202,16 +204,14 @@ async fn room_summary(
 
     Ok(Json(RoomSummary {
         matrix_room_id,
-        donations_cents_30d: row.try_get("donations_cents").unwrap_or(0),
-        lightning_paid_cents_30d: row.try_get("lightning_paid_cents").unwrap_or(0),
-        lightning_invoice_only_cents_30d: row
-            .try_get("lightning_invoice_only_cents")
-            .unwrap_or(0),
-        stripe_cents_30d: row.try_get("stripe_cents").unwrap_or(0),
-        stream_count_30d: row.try_get("stream_count").unwrap_or(0),
-        stream_minutes_30d: row.try_get("stream_minutes").unwrap_or(0),
-        peak_viewers_30d: row.try_get("peak_viewers").unwrap_or(0),
-        unique_donors_30d: row.try_get("unique_donors").unwrap_or(0),
+        donations_cents_30d: number(&row, "donations_cents")?,
+        lightning_paid_cents_30d: number(&row, "lightning_paid_cents")?,
+        lightning_invoice_only_cents_30d: number(&row, "lightning_invoice_only_cents")?,
+        stripe_cents_30d: number(&row, "stripe_cents")?,
+        stream_count_30d: number(&row, "stream_count")?,
+        stream_minutes_30d: number(&row, "stream_minutes")?,
+        peak_viewers_30d: number(&row, "peak_viewers")?,
+        unique_donors_30d: number(&row, "unique_donors")?,
     }))
 }
 
@@ -387,7 +387,7 @@ async fn room_top_donors(
         r#"
         SELECT
             d.donor_user_id                                        AS donor_user_id,
-            SUM(d.amount_cents)                                    AS total_cents,
+            SUM(d.amount_cents)::BIGINT                            AS total_cents,
             COUNT(*)                                               AS donation_count,
             MAX(d.created_at)                                      AS last_at,
             BOOL_AND(d.stripe_session_id IS NULL)                  AS lightning_only
@@ -413,15 +413,17 @@ async fn room_top_donors(
     .map_err(|e| MMError::Database(e.to_string()))?;
 
     let result = rows
-        .into_iter()
-        .map(|r| TopDonor {
-            donor_user_id: r.try_get("donor_user_id").unwrap_or_default(),
-            total_cents: r.try_get("total_cents").unwrap_or(0),
-            donation_count: r.try_get("donation_count").unwrap_or(0),
-            last_at: r.try_get("last_at").ok(),
-            lightning_only: r.try_get("lightning_only").unwrap_or(false),
+        .iter()
+        .map(|r| {
+            Ok(TopDonor {
+                donor_user_id: r.try_get("donor_user_id").unwrap_or_default(),
+                total_cents: number(r, "total_cents")?,
+                donation_count: number(r, "donation_count")?,
+                last_at: r.try_get("last_at").ok(),
+                lightning_only: r.try_get("lightning_only").unwrap_or(false),
+            })
         })
-        .collect();
+        .collect::<Result<_, MMError>>()?;
 
     Ok(Json(result))
 }
@@ -429,6 +431,14 @@ async fn room_top_donors(
 // ---------------------------------------------------------------------------
 // shared
 // ---------------------------------------------------------------------------
+
+/// A whole number from a result row. One that cannot be read is an error, never a 0: PostgreSQL
+/// sums a BIGINT column as NUMERIC, which does not read as `i64`, and every tip total here was
+/// shown as 0 for as long as the error was swallowed. Sums need `::BIGINT`.
+fn number(row: &sqlx::postgres::PgRow, column: &str) -> Result<i64, MMError> {
+    row.try_get(column)
+        .map_err(|e| MMError::Database(format!("{column}: {e}")))
+}
 
 fn pool(state: &SharedState) -> Result<&sqlx::PgPool, ApiError> {
     state

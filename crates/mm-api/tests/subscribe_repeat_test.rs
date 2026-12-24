@@ -318,6 +318,31 @@ async fn second_tier(pool: &PgPool, f: &Fixture) -> Uuid {
     .expect("second tier")
 }
 
+/// A tier for all the creator's rooms (`room_id` NULL): what the public tier
+/// list offers, and so what every app sells.
+async fn creator_wide_tier(pool: &PgPool, f: &Fixture, level: i32) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO mm_subscription_tiers
+            (creator_user_id, room_id, tier_level, name, price_cents, currency,
+             perks_json, permissions, is_active)
+         VALUES ($1, NULL, $2, 'Everywhere', 700, 'usd', '[]'::jsonb, $3, true)
+         RETURNING id",
+    )
+    .bind(&f.creator)
+    .bind(level)
+    .bind(serde_json::to_value(TierPermissions::full_size_user_default()).unwrap())
+    .fetch_one(pool)
+    .await
+    .expect("creator-wide tier")
+}
+
+/// Pays the `n`th checkout, as Stripe reports it.
+async fn pay(s: &Server, session_id: &str, n: usize) {
+    let stripe_id = format!("sub_test_{}", Uuid::new_v4().simple());
+    let paid = checkout_completed(session_id, &stripe_id, checkout_metadata(s, n), 0);
+    send_webhook(s, "checkout.session.completed", paid).await;
+}
+
 async fn row_tier(pool: &PgPool, id: Uuid) -> Uuid {
     sqlx::query_scalar("SELECT tier_id FROM mm_subscriptions WHERE id = $1")
         .bind(id)
@@ -416,10 +441,25 @@ fn token(user: &str) -> String {
 }
 
 async fn subscribe(s: &Server, f: &Fixture, tier: Uuid) -> (StatusCode, Value) {
+    subscribe_from(s, f, tier, Some(&f.room)).await
+}
+
+/// Subscribe the way the apps do: the locked-stream sheet names the room the
+/// viewer is in, the subscribe sheet names none.
+async fn subscribe_from(
+    s: &Server,
+    f: &Fixture,
+    tier: Uuid,
+    room: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut body = json!({ "tier_id": tier });
+    if let Some(room) = room {
+        body["room_id"] = json!(room);
+    }
     let res = reqwest::Client::new()
         .post(format!("{}/_mm/client/v1/subscriptions", s.base))
         .bearer_auth(token(&f.subscriber))
-        .json(&json!({ "tier_id": tier, "room_id": f.room }))
+        .json(&body)
         .send()
         .await
         .expect("subscribe request");
@@ -1607,5 +1647,220 @@ async fn reuse_of_a_disconnected_row_makes_no_stripe_call_for_its_checkout() {
         "no call about the old checkout: {session_calls:?}"
     );
     assert_eq!(stub.checkout_session_status(&cs_old), "open");
+    cleanup(&s.pool, &f).await;
+}
+
+/// The tier says how far a subscription reaches, not the sheet it was bought
+/// on: a creator-wide tier is one subscription, whichever room the request
+/// names, so nobody pays the same creator for it twice.
+#[tokio::test]
+async fn a_creator_wide_tier_is_never_sold_twice_to_one_viewer() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else { return };
+    let other_room = format!("!rs_other_{}:s", Uuid::new_v4().simple());
+
+    for (tag, first_named, then_named) in [
+        ("locked_then_sheet", true, None),
+        ("sheet_then_locked", false, Some("this")),
+        ("locked_in_two_rooms", true, Some("other")),
+    ] {
+        let f = fixture(tag);
+        onboarded_creator_with_tier(&s.pool, &f).await;
+        let tier = creator_wide_tier(&s.pool, &f, 1).await;
+        let pricier = creator_wide_tier(&s.pool, &f, 2).await;
+        let sold_before = s.checkouts.lock().unwrap().len();
+
+        let (code, body) = subscribe_from(&s, &f, tier, first_named.then_some(&*f.room)).await;
+        assert_eq!(code, StatusCode::OK, "{tag}: first subscribe: {body}");
+        let session = only_row(&s.pool, &f).await.stripe_subscription_id.unwrap();
+        pay(&s, &session, sold_before).await;
+        assert_eq!(only_row(&s.pool, &f).await.status, "active", "{tag}");
+
+        let then = then_named.map(|r| if r == "this" { f.room.as_str() } else { other_room.as_str() });
+        for (tier, which) in [(tier, "the same tier"), (pricier, "a higher tier")] {
+            let (code, body) = subscribe_from(&s, &f, tier, then).await;
+            assert_eq!(code, StatusCode::CONFLICT, "{tag}: {which}: {body}");
+            assert_eq!(body["error"], "MM_ALREADY_SUBSCRIBED", "{tag}: {which}: {body}");
+        }
+        assert_eq!(
+            s.checkouts.lock().unwrap().len(),
+            sold_before + 1,
+            "{tag}: only one checkout was ever created"
+        );
+        assert_eq!(only_row(&s.pool, &f).await.status, "active", "{tag}");
+        cleanup(&s.pool, &f).await;
+    }
+}
+
+/// Rows from before the tier decided the scope: a creator-wide tier stored
+/// under the room it was bought in. While one is live it refuses a new
+/// subscribe; once it has ended it is reused, and then covers every room.
+#[tokio::test]
+async fn an_older_row_kept_under_a_room_counts_for_its_creator_wide_tier() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else { return };
+    let f = fixture("older_row");
+    onboarded_creator_with_tier(&s.pool, &f).await;
+    let tier = creator_wide_tier(&s.pool, &f, 1).await;
+
+    for status in ["active", "past_due"] {
+        let id = seed_row(&s.pool, &f, tier, status, &format!("sub_test_{}", Uuid::new_v4().simple())).await;
+        let (code, body) = subscribe_from(&s, &f, tier, None).await;
+        assert_eq!(code, StatusCode::CONFLICT, "{status}: {body}");
+        assert!(s.checkouts.lock().unwrap().is_empty(), "{status}: no checkout created");
+        sqlx::query("DELETE FROM mm_subscriptions WHERE id = $1").bind(id).execute(&s.pool).await.unwrap();
+    }
+
+    let id = seed_row(&s.pool, &f, tier, "cancelled", "sub_test_ended").await;
+    let (code, body) = subscribe_from(&s, &f, tier, None).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(sub_id(&body), id, "the ended row is reused");
+    let room: Option<String> = sqlx::query_scalar("SELECT room_id FROM mm_subscriptions WHERE id = $1")
+        .bind(id)
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(room, None, "a creator-wide tier is kept without a room");
+    cleanup(&s.pool, &f).await;
+}
+
+/// V025 keeps a room's own tiers apart from the creator-wide ones, so a
+/// viewer may hold one of each. The room tier counts for its room even when
+/// the request names none.
+#[tokio::test]
+async fn a_rooms_own_tier_stays_apart_from_the_creator_wide_one() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else { return };
+    let f = fixture("two_scopes");
+    let room_tier = onboarded_creator_with_tier(&s.pool, &f).await;
+    let everywhere = creator_wide_tier(&s.pool, &f, 1).await;
+
+    let (code, body) = subscribe_from(&s, &f, everywhere, None).await;
+    assert_eq!(code, StatusCode::OK, "creator-wide: {body}");
+    let session = only_row(&s.pool, &f).await.stripe_subscription_id.unwrap();
+    pay(&s, &session, 0).await;
+
+    let (code, body) = subscribe_from(&s, &f, room_tier, None).await;
+    assert_eq!(code, StatusCode::OK, "the room's own tier: {body}");
+    let id = sub_id(&body);
+    let room: Option<String> = sqlx::query_scalar("SELECT room_id FROM mm_subscriptions WHERE id = $1")
+        .bind(id)
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(room.as_deref(), Some(f.room.as_str()), "kept under the tier's room");
+    assert_eq!(rows(&s.pool, &f).await.len(), 2);
+    cleanup(&s.pool, &f).await;
+}
+
+/// The other older shape: a room's own tier stored without a room, which a
+/// request that named none used to make. It is still that tier, once.
+#[tokio::test]
+async fn a_rooms_own_tier_stored_without_a_room_is_not_sold_again() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else { return };
+    let f = fixture("roomless");
+    let room_tier = onboarded_creator_with_tier(&s.pool, &f).await;
+    let id = seed_row(&s.pool, &f, room_tier, "active", "sub_test_roomless").await;
+    sqlx::query("UPDATE mm_subscriptions SET room_id = NULL WHERE id = $1")
+        .bind(id)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+
+    for room in [None, Some(f.room.as_str())] {
+        let (code, body) = subscribe_from(&s, &f, room_tier, room).await;
+        assert_eq!(code, StatusCode::CONFLICT, "naming {room:?}: {body}");
+    }
+    assert!(s.checkouts.lock().unwrap().is_empty(), "no checkout created");
+    cleanup(&s.pool, &f).await;
+}
+
+async fn change_tier(s: &Server, f: &Fixture, id: Uuid, tier: Uuid) -> (StatusCode, Value) {
+    let res = reqwest::Client::new()
+        .post(format!("{}/_mm/client/v1/subscriptions/{id}/change-tier", s.base))
+        .bearer_auth(token(&f.subscriber))
+        .json(&json!({ "tier_id": tier }))
+        .send()
+        .await
+        .expect("change-tier request");
+    let status = res.status();
+    (status, res.json().await.unwrap_or(Value::Null))
+}
+
+/// Changing the tier keeps the scope. Across scopes one call would open every
+/// room for a room's tier, or make a second subscription to the same
+/// creator-wide tiers out of a room's.
+#[tokio::test]
+async fn changing_the_tier_never_changes_which_rooms_it_is_for() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else { return };
+    let f = fixture("change_scope");
+    let room_tier = onboarded_creator_with_tier(&s.pool, &f).await;
+    let everywhere = creator_wide_tier(&s.pool, &f, 1).await;
+    let higher = creator_wide_tier(&s.pool, &f, 2).await;
+    // An older row: a creator-wide tier under the room it was bought in.
+    let id = seed_row(&s.pool, &f, everywhere, "active", "mock_change_scope").await;
+
+    let (code, body) = change_tier(&s, &f, id, room_tier).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "to a room's tier: {body}");
+    assert_eq!(row_tier(&s.pool, id).await, everywhere, "nothing changed");
+
+    let (code, body) = change_tier(&s, &f, id, higher).await;
+    assert_eq!(code, StatusCode::OK, "to a higher creator-wide tier: {body}");
+    assert_eq!(row_tier(&s.pool, id).await, higher);
+
+    sqlx::query("UPDATE mm_subscriptions SET tier_id = $2 WHERE id = $1")
+        .bind(id)
+        .bind(room_tier)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let (code, body) = change_tier(&s, &f, id, everywhere).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "from a room's tier: {body}");
+    cleanup(&s.pool, &f).await;
+}
+
+/// The client goes on with the id it resumed, also when an older row of the
+/// same creator could be reused as well.
+#[tokio::test]
+async fn resume_starts_again_on_the_very_row_it_names() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else { return };
+    let f = fixture("resume_row");
+    onboarded_creator_with_tier(&s.pool, &f).await;
+    let tier = creator_wide_tier(&s.pool, &f, 1).await;
+    let under_room = seed_row(&s.pool, &f, tier, "cancelled", "sub_test_under_room").await;
+    let creator_wide: Uuid = sqlx::query_scalar(
+        "INSERT INTO mm_subscriptions
+            (subscriber_user_id, creator_user_id, tier_id, status, current_period_end)
+         VALUES ($1, $2, $3, 'cancelled', now()) RETURNING id",
+    )
+    .bind(&f.subscriber)
+    .bind(&f.creator)
+    .bind(tier)
+    .fetch_one(&s.pool)
+    .await
+    .unwrap();
+
+    for id in [under_room, creator_wide] {
+        let res = reqwest::Client::new()
+            .post(format!("{}/_mm/client/v1/subscriptions/{id}/resume", s.base))
+            .bearer_auth(token(&f.subscriber))
+            .send()
+            .await
+            .expect("resume request");
+        let status = res.status();
+        let body: Value = res.json().await.unwrap_or(Value::Null);
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(sub_id(&body), id, "{body}");
+        // Never paid; the next round resumes the other row.
+        sqlx::query("UPDATE mm_subscriptions SET status = 'cancelled' WHERE id = $1")
+            .bind(id)
+            .execute(&s.pool)
+            .await
+            .unwrap();
+    }
+    assert_eq!(rows(&s.pool, &f).await.len(), 2, "no third row");
     cleanup(&s.pool, &f).await;
 }

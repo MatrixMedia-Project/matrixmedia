@@ -1495,7 +1495,10 @@ export interface paths {
          *     is meant to emit a Matrix `dev.matrixmedia.subscription_proof` state event
          *     (not sent by the server today).
          *
-         *     A viewer holds at most one subscription per creator per room scope.
+         *     A viewer holds at most one subscription per creator per room scope. The tier
+         *     sets the scope: a tier for all of the creator's rooms is one subscription for
+         *     all of them, whichever room the viewer subscribes from; a room's own tier is
+         *     for that room. To move to another tier, change the tier of the subscription.
          *     While it is `active` or `past_due`, a repeat call is refused with 409
          *     `MM_ALREADY_SUBSCRIBED`. Once it is `incomplete` (an abandoned checkout),
          *     `cancelled` or `expired`, a repeat call reuses it: a fresh checkout on the
@@ -1590,7 +1593,9 @@ export interface paths {
         put?: never;
         /**
          * Change subscription tier
-         * @description Swaps the subscription to another active tier of the same creator.
+         * @description Swaps the subscription to another active tier of the same creator, for the
+         *     same rooms: a tier for all of the creator's rooms and a room's own tier are
+         *     two subscriptions, so a change between them is refused with 400.
          *     Stripe prorates the change; the local tier follows immediately and
          *     the `customer.subscription.updated` webhook re-syncs it.
          */
@@ -5339,7 +5344,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             /**
              * @description `MM_ALREADY_SUBSCRIBED`: the viewer already has a live (`active` or
-             *     `past_due`) subscription to this creator in this room scope, or an
+             *     `past_due`) subscription to this creator in the tier's room scope, or an
              *     `incomplete` one whose checkout was just paid.
              */
             409: {

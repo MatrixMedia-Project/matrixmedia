@@ -3503,7 +3503,16 @@ pub struct TierListResponse {
     pub tiers: Vec<TierResponse>,
 }
 
-/// List active subscription tiers for a creator (public endpoint).
+/// List the tiers a viewer can subscribe to (public endpoint): the creator's
+/// own active creator-wide tiers.
+///
+/// Platform defaults are not among them. They cannot be bought until the
+/// creator adopts one (`create_subscription` refuses them), and then the copy
+/// is the creator's own. The creator finds them on their own tier page.
+///
+/// One caller still gets the defaults: a room id in place of a creator. The
+/// contract does not allow it, but released Android apps ask that way to name
+/// the levels in the host's "Who can watch" picker, and a room sells nothing.
 pub async fn list_creator_tiers(
     State(state): State<SharedState>,
     Path(creator_id): Path<String>,
@@ -3511,22 +3520,12 @@ pub async fn list_creator_tiers(
     require_subscriptions(&state)?;
     let pool = payments_pool(&state)?;
 
-    // Show creator's own tiers first; for any tier_level the creator hasn't
-    // overridden, fall back to the platform default (creator_user_id IS NULL).
     let rows = sqlx::query_as::<_, TierRow>(
-        "WITH own AS (
-             SELECT id, creator_user_id, room_id, name, description, tier_level, price_cents,
-                    currency, stripe_price_id, perks_json, permissions, badge_url, is_active, created_at
-             FROM mm_subscription_tiers
-             WHERE creator_user_id = $1 AND room_id IS NULL AND is_active = true
-         )
-         SELECT * FROM own
-         UNION ALL
-         SELECT id, creator_user_id, room_id, name, description, tier_level, price_cents,
+        "SELECT id, creator_user_id, room_id, name, description, tier_level, price_cents,
                 currency, stripe_price_id, perks_json, permissions, badge_url, is_active, created_at
          FROM mm_subscription_tiers
-         WHERE creator_user_id IS NULL AND room_id IS NULL AND is_active = true
-           AND tier_level NOT IN (SELECT tier_level FROM own)
+         WHERE (creator_user_id = $1 OR (creator_user_id IS NULL AND starts_with($1, '!')))
+           AND room_id IS NULL AND is_active = true
          ORDER BY tier_level ASC",
     )
     .bind(&creator_id)

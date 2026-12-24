@@ -1,4 +1,4 @@
-//! What a subscription opens.
+//! What a viewer can buy from the public tier list, and what it opens.
 //!
 //! The subscriptions here are bought through `POST /subscriptions` by a viewer in the payments
 //! sandbox that settles at once, so the rows are the ones the server really writes. Watching is
@@ -180,4 +180,42 @@ async fn a_rooms_own_tier_opens_only_that_room() {
 
     assert_eq!(may_watch(&s, &stream_a, &who).await, Ok(()));
     assert_eq!(may_watch(&s, &stream_b, &who).await, Err("403".into()));
+}
+
+async fn offered(s: &ApiServer, who: &str, creator: &str) -> Vec<Value> {
+    let (code, body) = s.call("GET", &format!("/creators/{creator}/tiers"), Some(who), None).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    body["tiers"].as_array().unwrap_or_else(|| panic!("no tiers: {body}")).clone()
+}
+
+#[tokio::test]
+async fn every_tier_a_viewer_is_offered_can_be_bought() {
+    let Some(s) = server().await else { return };
+    let host = creator(&s).await;
+    tier(&s, &host, 2).await;
+
+    let list = offered(&s, &viewer(&s).await, &host).await;
+    assert!(!list.is_empty(), "the creator's own tier is offered");
+    for t in &list {
+        let (code, body) = subscribe(&s, &viewer(&s).await, &t["id"], None).await;
+        assert_eq!(code, StatusCode::OK, "level {} \"{}\": {body}", t["tier_level"], t["name"]);
+    }
+
+    let without_tiers = creator(&s).await;
+    let list = offered(&s, &viewer(&s).await, &without_tiers).await;
+    assert!(list.is_empty(), "nothing to buy, nothing offered: {list:?}");
+}
+
+/// Released Android apps ask with the room's id to name the levels in the host's "Who can watch"
+/// picker. A room is no creator and sells nothing, so it still gets the platform's level names.
+#[tokio::test]
+async fn a_room_id_still_answers_the_platforms_level_names() {
+    let Some(s) = server().await else { return };
+    let (room, _) = s.room().await;
+    let levels: Vec<i64> = offered(&s, &user("host"), &room)
+        .await
+        .iter()
+        .map(|t| t["tier_level"].as_i64().unwrap())
+        .collect();
+    assert_eq!(levels, [1, 2, 3, 4]);
 }

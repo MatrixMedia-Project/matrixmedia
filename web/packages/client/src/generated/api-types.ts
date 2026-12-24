@@ -1463,7 +1463,10 @@ export interface paths {
         };
         /**
          * View a creator's subscription tiers
-         * @description Returns all active subscription tiers for the specified creator.
+         * @description Returns the tiers a viewer can subscribe to: the creator's own active tiers
+         *     for all of their rooms. Platform default tiers are not listed, because they
+         *     cannot be bought until the creator adopts them. The list is empty when the
+         *     creator sells no tier.
          */
         get: operations["getCreatorTiers"];
         put?: never;

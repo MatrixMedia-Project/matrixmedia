@@ -555,7 +555,7 @@ pub async fn create_donation(
         cfg.monetization.max_donation_cents,
     )?;
 
-    // M7: Sanitize donation message (strip control chars, HTML-escape, truncate)
+    // M7: Sanitize donation message (strip control chars, HTML-escape, fit into 150)
     let message = req
         .message
         .map(|m| mm_core::validation::sanitize_display_text(&m, 150));
@@ -3219,19 +3219,17 @@ pub async fn create_tier(
         .as_deref()
         .ok_or_else(|| MMError::api(ErrorCode::CreatorNotOnboarded, "No Stripe account"))?;
 
-    // Count existing active tiers in the same scope (creator-default ladder if
-    // room_id is None, otherwise the room-specific ladder). The 5-tier limit is
-    // per-scope so each room can have its own full ladder.
-    let existing_tiers = if req.room_id.is_some() {
-        db.list_tiers_for_room(user_id, req.room_id.as_deref()).await?
-    } else {
-        db.get_creator_tiers(user_id)
-            .await?
-            .into_iter()
-            .filter(|t| t.room_id.is_none())
-            .collect()
-    };
-    let existing_tier_count = existing_tiers.iter().filter(|t| t.is_active).count();
+    // Count the active paid tiers of this very scope: the creator-wide ones, or
+    // the room's own. The 5-tier limit is per scope, so each room can have its
+    // own full ladder. The free Spectator level (0) is no tier the creator
+    // sells. (`list_tiers_for_room` would not do: for a room without tiers of
+    // its own it answers the creator-wide ones.)
+    let existing_tier_count = db
+        .get_creator_tiers(user_id)
+        .await?
+        .iter()
+        .filter(|t| t.room_id == req.room_id && t.is_active && t.tier_level > 0)
+        .count();
 
     // Validate tier parameters.
     subscriptions::validate_tier(req.tier_level, req.price_cents, existing_tier_count)

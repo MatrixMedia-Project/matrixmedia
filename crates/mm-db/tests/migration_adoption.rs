@@ -114,18 +114,18 @@ async fn a_partially_migrated_database_is_not_adopted_and_heals() {
     all_files.sort();
     let newest_file = all_files.last().expect("at least one migration").clone();
     assert!(
-        newest_file.starts_with("V085__"),
-        "this test's probe below is hard-coded to V085's artifact \
-         (mm_ad_link_cleanup_migrated); the newest migration on disk is now \
+        newest_file.starts_with("V086__"),
+        "this test's probe below is hard-coded to V086's artifact \
+         (mm_tier_limit_per_room_migrated); the newest migration on disk is now \
          {newest_file} — update the probe alongside it"
     );
 
     let newest: Option<String> =
-        sqlx::query_scalar("SELECT to_regclass('public.mm_ad_link_cleanup_migrated')::text")
+        sqlx::query_scalar("SELECT to_regclass('public.mm_tier_limit_per_room_migrated')::text")
             .fetch_one(&pool)
             .await
             .expect("probe newest");
-    assert!(newest.is_some(), "V085 was skipped: {newest:?}");
+    assert!(newest.is_some(), "V086 was skipped: {newest:?}");
 }
 
 /// V082 backfills rows that are already `past_due` when it ships: the column does not

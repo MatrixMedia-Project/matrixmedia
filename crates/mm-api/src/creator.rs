@@ -603,35 +603,32 @@ async fn get_my_earnings(
 
     let me = auth.user_id.0.as_str();
 
+    // Payments sandbox rows (`is_mock`) move no money, so no tip and no income here holds them.
+    // `subscribers_active` does: it counts the people the subscriber list shows.
     let don = sqlx::query(
         "SELECT COALESCE(SUM(amount_cents), 0)::bigint AS gross,
                 COUNT(*)::bigint AS count
          FROM mm_donations
-         WHERE recipient_user_id = $1 AND status = 'succeeded'",
+         WHERE recipient_user_id = $1 AND status = 'succeeded' AND NOT is_mock",
     )
     .bind(me)
     .fetch_one(pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
 
-    // Lightning split. Stripe sessions are prefixed `cs_`; the LNURL-pay
-    // path stores the donation UUID instead (rows from the removed
-    // operator-wallet rail hold the BOLT11 payment hash). So
-    // `stripe_session_id NOT LIKE 'cs_%'` is a reliable
-    // proxy for "this donation went via Lightning" until V018 adds a
-    // dedicated `payment_provider` column.
+    // Lightning split (`tip_rail` says how a Lightning tip is told apart).
     //
     // We deliberately count *invoices created*, not payments confirmed —
     // the LNURL-pay path settles wallet-to-wallet without an operator-side
     // webhook, so the dashboard surfaces a "settlement happens off-platform"
     // caveat for this number.
-    let lightning = sqlx::query(
-        "SELECT COALESCE(SUM(amount_cents), 0)::bigint AS gross,
+    let lightning = sqlx::query(&format!(
+        "SELECT COALESCE(SUM(d.amount_cents), 0)::bigint AS gross,
                 COUNT(*)::bigint AS count
-         FROM mm_donations
-         WHERE recipient_user_id = $1
-           AND (stripe_session_id IS NULL OR stripe_session_id NOT LIKE 'cs_%')",
-    )
+         FROM mm_donations d
+         WHERE d.recipient_user_id = $1 AND NOT d.is_mock AND {}",
+        crate::tip_rail::LIGHTNING_SQL
+    ))
     .bind(me)
     .fetch_one(pool)
     .await
@@ -654,7 +651,7 @@ async fn get_my_earnings(
         "SELECT COALESCE(SUM(t.price_cents), 0)::bigint AS mrr_cents
          FROM mm_subscriptions s
          JOIN mm_subscription_tiers t ON s.tier_id = t.id
-         WHERE s.creator_user_id = $1 AND s.status IN ('active','trialing')",
+         WHERE s.creator_user_id = $1 AND s.status IN ('active','trialing') AND NOT s.is_mock",
     )
     .bind(me)
     .fetch_one(pool)

@@ -10,12 +10,21 @@ mod api_server;
 #[path = "support/stub_homeserver.rs"]
 mod stub_homeserver;
 
+use std::sync::OnceLock;
+
 use api_server::{ApiServer, start, user};
 use axum::http::StatusCode;
 use mm_db::Database;
 use mm_db::models::Donation;
 use serde_json::Value;
+use tokio::sync::Mutex;
 use uuid::Uuid;
+
+/// Every test here holds this: the operator's figures are sums over the whole database.
+fn file_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
 
 /// A way of paying, with what it leaves on the tip's row.
 #[derive(Clone, Copy)]
@@ -25,6 +34,9 @@ enum Paid {
     /// An invoice from the creator's own wallet: the tip's own id as the session, and the
     /// invoice with its payment hash.
     Lightning,
+    /// An invoice from the operator's own wallet, a way that is gone: the invoice's hash as the
+    /// session, and nothing else.
+    OldLightning,
     /// The payments sandbox standing in for a card: a `mock_` session.
     SandboxCard,
     /// The payments sandbox standing in for Lightning: a `mock_` session, a made-up invoice.
@@ -47,6 +59,7 @@ async fn tip(s: &ApiServer, stream: &str, donor: &str, host: &str, cents: i64, p
         stripe_session_id: Some(match paid {
             Paid::Card => format!("cs_test_{}", id.simple()),
             Paid::Lightning => id.to_string(),
+            Paid::OldLightning => format!("{0}{0}", id.simple()),
             Paid::SandboxCard | Paid::SandboxLightning => format!("mock_{}", id.simple()),
         }),
         stripe_payment_intent_id: None,
@@ -95,6 +108,7 @@ fn cents(v: &Value, key: &str) -> i64 {
 
 #[tokio::test]
 async fn the_30_day_numbers_hold_the_tips_that_were_paid() {
+    let _file = file_lock().lock().await;
     let Some(s) = start().await else { return };
     let c = channel(&s).await;
     let donor = user("donor");
@@ -116,11 +130,13 @@ async fn the_30_day_numbers_hold_the_tips_that_were_paid() {
 
 #[tokio::test]
 async fn a_lightning_tip_is_never_counted_as_a_card_tip() {
+    let _file = file_lock().lock().await;
     let Some(s) = start().await else { return };
     let c = channel(&s).await;
     let (card, lightning) = (user("card"), user("lightning"));
     tip(&s, &c.stream, &card, &c.host, 500, Paid::Card, "succeeded").await;
-    tip(&s, &c.stream, &lightning, &c.host, 700, Paid::Lightning, "succeeded").await;
+    tip(&s, &c.stream, &lightning, &c.host, 600, Paid::Lightning, "succeeded").await;
+    tip(&s, &c.stream, &lightning, &c.host, 100, Paid::OldLightning, "succeeded").await;
     tip(&s, &c.stream, &lightning, &c.host, 300, Paid::Lightning, "pending").await;
 
     let numbers = summary(&s, &c).await;
@@ -143,6 +159,7 @@ async fn a_lightning_tip_is_never_counted_as_a_card_tip() {
 
 #[tokio::test]
 async fn sandbox_tips_are_not_earnings() {
+    let _file = file_lock().lock().await;
     let Some(s) = start().await else { return };
     let c = channel(&s).await;
     let (donor, tester) = (user("donor"), user("tester"));
@@ -172,4 +189,89 @@ async fn sandbox_tips_are_not_earnings() {
     let drawn: f64 =
         series["buckets"].as_array().unwrap().iter().map(|b| b["value"].as_f64().unwrap()).sum();
     assert_eq!(drawn, 1_200.0, "chart: {series}");
+}
+
+#[tokio::test]
+async fn sandbox_subscriptions_are_not_income() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start().await else { return };
+    let c = channel(&s).await;
+    // Both on the same $5 tier; the second was bought in the payments sandbox.
+    s.subscribe(&user("subscriber"), &c.host, &c.room, 1).await;
+    let tester = user("tester");
+    s.subscribe(&tester, &c.host, &c.room, 1).await;
+    sqlx::query("UPDATE mm_subscriptions SET is_mock = true WHERE subscriber_user_id = $1")
+        .bind(&tester)
+        .execute(&s.pool)
+        .await
+        .expect("mark the sandbox row");
+
+    let earnings = get(&s, &c, "/creator/me/earnings").await;
+    assert_eq!(cents(&earnings, "mrr_cents"), 500, "{earnings}");
+    // The count is of people, and the subscriber list shows both.
+    assert_eq!(cents(&earnings, "subscribers_active"), 2, "{earnings}");
+}
+
+async fn admin(s: &ApiServer, path: &str) -> Value {
+    let (code, body) = s.admin_get(path).await;
+    assert_eq!(code, StatusCode::OK, "GET {path}: {body}");
+    body
+}
+
+#[tokio::test]
+async fn the_operator_sees_how_each_tip_was_paid() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start().await else { return };
+    let c = channel(&s).await;
+    let mut expected = Vec::new();
+    for (paid, provider) in [
+        (Paid::Card, "stripe"),
+        (Paid::Lightning, "lightning"),
+        (Paid::OldLightning, "lightning"),
+        (Paid::SandboxCard, "stripe"),
+        (Paid::SandboxLightning, "lightning"),
+    ] {
+        let donor = user("payer");
+        tip(&s, &c.stream, &donor, &c.host, 500, paid, "succeeded").await;
+        expected.push((donor, provider));
+    }
+
+    let list = admin(&s, "/donations?limit=100").await;
+    for (donor, provider) in expected {
+        let row = list["donations"].as_array().unwrap().iter().find(|d| d["donor_user_id"] == *donor);
+        let row = row.unwrap_or_else(|| panic!("no tip of {donor} in {list}"));
+        assert_eq!(row["provider"], provider, "{row}");
+    }
+}
+
+#[tokio::test]
+async fn sandbox_tips_are_not_the_operators_revenue() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start().await else { return };
+    let c = channel(&s).await;
+    let figures = async || {
+        let overview = admin(&s, "/platform/metrics-summary").await;
+        let revenue = admin(&s, "/platform/revenue").await;
+        let stats = admin(&s, "/lightning-stats").await;
+        [
+            cents(&overview, "donations_total_cents"),
+            cents(&revenue["totals"], "gross_cents"),
+            cents(&stats["lightning"], "total_amount_cents"),
+            cents(&stats["lightning"]["confirmed"], "total_amount_cents"),
+            cents(&stats["stripe"], "total_amount_cents"),
+        ]
+    };
+    let before = figures().await;
+    tip(&s, &c.stream, &user("tester"), &c.host, 11_000, Paid::SandboxCard, "succeeded").await;
+    tip(&s, &c.stream, &user("tester"), &c.host, 13_000, Paid::SandboxLightning, "succeeded").await;
+    tip(&s, &c.stream, &user("donor"), &c.host, 500, Paid::Card, "succeeded").await;
+    tip(&s, &c.stream, &user("donor"), &c.host, 700, Paid::Lightning, "succeeded").await;
+    let after = figures().await;
+
+    let grown: Vec<i64> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+    assert_eq!(
+        grown,
+        [1_200, 1_200, 700, 700, 500],
+        "all tips, 30-day revenue, Lightning, confirmed Lightning, card"
+    );
 }

@@ -22,6 +22,7 @@ use mm_core::error::{ErrorCode, MMError};
 use crate::error::ApiError;
 use crate::middleware::AuthUser;
 use crate::state::SharedState;
+use crate::tip_rail::LIGHTNING_SQL;
 
 pub fn routes(state: SharedState) -> Router {
     Router::new()
@@ -39,21 +40,6 @@ pub fn routes(state: SharedState) -> Router {
             get(room_top_donors),
         )
         .with_state(state)
-}
-
-// ---------------------------------------------------------------------------
-// Shared classification helper
-// ---------------------------------------------------------------------------
-
-/// Treat a donation row as a Lightning donation when the legacy
-/// `stripe_session_id` column is null. The SQL queries below inline
-/// the `IS NULL` check; this helper exists so the convention is
-/// asserted by [`tests::lightning_classifier`] in one place. If we
-/// ever add a real `payment_provider` column, both this helper and
-/// the SQL inline checks should converge to it.
-#[allow(dead_code)]
-fn is_lightning(stripe_session_id: Option<&str>) -> bool {
-    stripe_session_id.is_none()
 }
 
 // ---------------------------------------------------------------------------
@@ -90,6 +76,7 @@ async fn list_my_rooms(
         JOIN mm_rooms         r ON r.id = s.room_id
         LEFT JOIN mm_donations d ON d.stream_id = s.id
                                   AND d.recipient_user_id = $1
+                                  AND NOT d.is_mock
         WHERE s.host_user_id = $1
           AND s.started_at >= $2
         GROUP BY r.matrix_room_id
@@ -153,7 +140,7 @@ async fn room_summary(
     let since = Utc::now() - Duration::days(30);
 
     // Single round-trip: aggregate streams + donations for this user × room.
-    let row = sqlx::query(
+    let row = sqlx::query(&format!(
         r#"
         WITH my_streams AS (
             SELECT s.id, s.started_at, s.ended_at, s.participant_count
@@ -162,6 +149,10 @@ async fn room_summary(
             WHERE r.matrix_room_id = $1
               AND s.host_user_id   = $2
               AND s.started_at    >= $3
+        ),
+        -- Payments sandbox tips move no money, so none of these numbers holds them.
+        my_tips AS (
+            SELECT * FROM mm_donations WHERE recipient_user_id = $2 AND NOT is_mock
         )
         SELECT
             (SELECT COUNT(*) FROM my_streams)                       AS stream_count,
@@ -170,31 +161,31 @@ async fn room_summary(
             ), 0) FROM my_streams)::BIGINT                           AS stream_minutes,
             (SELECT COALESCE(MAX(participant_count), 0) FROM my_streams)::BIGINT
                                                                       AS peak_viewers,
-            (SELECT COALESCE(SUM(d.amount_cents), 0)::BIGINT FROM mm_donations d
+            (SELECT COALESCE(SUM(d.amount_cents), 0)::BIGINT FROM my_tips d
                 JOIN my_streams ms ON ms.id = d.stream_id
-                WHERE d.recipient_user_id = $2 AND d.status = 'succeeded')
+                WHERE d.status = 'succeeded')
                                                                       AS donations_cents,
-            (SELECT COALESCE(SUM(d.amount_cents), 0)::BIGINT FROM mm_donations d
+            (SELECT COALESCE(SUM(d.amount_cents), 0)::BIGINT FROM my_tips d
                 JOIN my_streams ms ON ms.id = d.stream_id
-                WHERE d.recipient_user_id = $2 AND d.status = 'succeeded'
-                  AND d.stripe_session_id IS NULL)
+                WHERE d.status = 'succeeded'
+                  AND {LIGHTNING_SQL})
                                                                       AS lightning_paid_cents,
-            (SELECT COALESCE(SUM(d.amount_cents), 0)::BIGINT FROM mm_donations d
+            (SELECT COALESCE(SUM(d.amount_cents), 0)::BIGINT FROM my_tips d
                 JOIN my_streams ms ON ms.id = d.stream_id
-                WHERE d.recipient_user_id = $2 AND d.status = 'pending'
-                  AND d.stripe_session_id IS NULL)
+                WHERE d.status = 'pending'
+                  AND {LIGHTNING_SQL})
                                                                       AS lightning_invoice_only_cents,
-            (SELECT COALESCE(SUM(d.amount_cents), 0)::BIGINT FROM mm_donations d
+            (SELECT COALESCE(SUM(d.amount_cents), 0)::BIGINT FROM my_tips d
                 JOIN my_streams ms ON ms.id = d.stream_id
-                WHERE d.recipient_user_id = $2 AND d.status = 'succeeded'
-                  AND d.stripe_session_id IS NOT NULL)
+                WHERE d.status = 'succeeded'
+                  AND NOT {LIGHTNING_SQL})
                                                                       AS stripe_cents,
-            (SELECT COUNT(DISTINCT d.donor_user_id) FROM mm_donations d
+            (SELECT COUNT(DISTINCT d.donor_user_id) FROM my_tips d
                 JOIN my_streams ms ON ms.id = d.stream_id
-                WHERE d.recipient_user_id = $2 AND d.status = 'succeeded')
+                WHERE d.status = 'succeeded')
                                                                       AS unique_donors
         "#,
-    )
+    ))
     .bind(&matrix_room_id)
     .bind(user_id)
     .bind(since)
@@ -277,6 +268,7 @@ async fn room_timeseries(
               AND s.host_user_id    = $2
               AND d.recipient_user_id = $2
               AND d.status          = 'succeeded'
+              AND NOT d.is_mock
               AND d.created_at      >= $3
             GROUP BY bucket
             ORDER BY bucket
@@ -383,14 +375,14 @@ async fn room_top_donors(
     let since = Utc::now() - Duration::days(30);
     let limit = q.limit.clamp(1, 100);
 
-    let rows = sqlx::query(
+    let rows = sqlx::query(&format!(
         r#"
         SELECT
             d.donor_user_id                                        AS donor_user_id,
             SUM(d.amount_cents)::BIGINT                            AS total_cents,
             COUNT(*)                                               AS donation_count,
             MAX(d.created_at)                                      AS last_at,
-            BOOL_AND(d.stripe_session_id IS NULL)                  AS lightning_only
+            BOOL_AND({LIGHTNING_SQL})                              AS lightning_only
         FROM mm_donations d
         JOIN mm_streams   s ON s.id = d.stream_id
         JOIN mm_rooms     r ON r.id = s.room_id
@@ -398,12 +390,13 @@ async fn room_top_donors(
           AND s.host_user_id     = $2
           AND d.recipient_user_id = $2
           AND d.status           = 'succeeded'
+          AND NOT d.is_mock
           AND d.created_at       >= $3
         GROUP BY d.donor_user_id
         ORDER BY total_cents DESC
         LIMIT $4
         "#,
-    )
+    ))
     .bind(&matrix_room_id)
     .bind(user_id)
     .bind(since)
@@ -451,13 +444,6 @@ fn pool(state: &SharedState) -> Result<&sqlx::PgPool, ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn lightning_classifier() {
-        assert!(is_lightning(None));
-        assert!(!is_lightning(Some("cs_test_xyz")));
-        assert!(!is_lightning(Some("")));
-    }
 
     #[test]
     fn default_range_value() {

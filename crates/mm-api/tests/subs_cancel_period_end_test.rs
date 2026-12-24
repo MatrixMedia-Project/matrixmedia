@@ -914,7 +914,9 @@ async fn creator_counts_skip_a_lapsed_cancel() {
     };
     let f = fixture("counts");
     let tier = paid_tier(&s.pool, &f).await;
-    let id = subscription(&s.pool, &f, tier, "active", &new_id("mock"), true).await;
+    // Not a sandbox row: those are in none of the creator's numbers. This server has no Stripe
+    // client, so nothing but the sweep ends it either.
+    let id = subscription(&s.pool, &f, tier, "active", &new_id("sub"), false).await;
     let (token, _) = mm_core::auth::issue_session_token(&f.creator, JWT_KEY).unwrap();
     let earnings = || async {
         let res = reqwest::Client::new()

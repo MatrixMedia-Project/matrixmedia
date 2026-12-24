@@ -588,7 +588,7 @@ async fn admin_list_donations(
                 "message": d.message,
                 "tier": d.tier,
                 "status": d.status,
-                "provider": classify_donation_provider(d.stripe_session_id.as_deref()),
+                "provider": if crate::tip_rail::is_lightning(d) { "lightning" } else { "stripe" },
                 "is_mock": d.is_mock,
                 "created_at": d.created_at.to_rfc3339(),
             })
@@ -637,23 +637,6 @@ async fn admin_update_donation_status(
     ))
 }
 
-/// Classify a donation row's payment rail by inspecting its `stripe_session_id`.
-///
-/// Stripe sessions are always prefixed `cs_` (real or fakestripe). The
-/// Lightning paths populate that field opportunistically: LNURL-pay uses
-/// the donation UUID (rows from the removed operator-wallet rail hold the
-/// BOLT11 payment hash instead). Anything that isn't `cs_*` is therefore a
-/// Lightning donation. (Long-term we'll add a
-/// real `payment_provider` column via a future migration; this heuristic
-/// works for all current production data.)
-fn classify_donation_provider(session_id: Option<&str>) -> &'static str {
-    match session_id {
-        Some(s) if s.starts_with("cs_") => "stripe",
-        Some(_) => "lightning",
-        None => "stripe", // legacy rows from before the Lightning rail
-    }
-}
-
 // ---------------------------------------------------------------------------
 // GET /_mm/admin/v1/lightning-stats — operator dashboard summary card
 // ---------------------------------------------------------------------------
@@ -673,11 +656,12 @@ async fn admin_lightning_stats(
         .payments_pool()
         .ok_or_else(|| MMError::api(ErrorCode::MonetizationDisabled, "Monetization not enabled"))?;
 
+    // Payments sandbox rows (`is_mock`) move no money and are left out.
     // Pull all relevant rows once, aggregate in-memory. The donations table
     // is small relative to other monetization data; if it ever bloats we'll
     // push these into proper SQL aggregates.
     let rows: Vec<mm_db::models::Donation> = sqlx::query_as::<_, mm_db::models::Donation>(
-        "SELECT * FROM mm_donations ORDER BY created_at DESC",
+        "SELECT * FROM mm_donations WHERE NOT is_mock ORDER BY created_at DESC",
     )
     .fetch_all(pool)
     .await
@@ -706,8 +690,7 @@ async fn admin_lightning_stats(
         std::collections::HashMap::new();
 
     for d in &rows {
-        let is_lightning = classify_donation_provider(d.stripe_session_id.as_deref()) == "lightning";
-        if is_lightning {
+        if crate::tip_rail::is_lightning(d) {
             total_count += 1;
             total_amount_cents += d.amount_cents;
             if d.created_at >= day_ago {
@@ -1091,7 +1074,7 @@ async fn platform_metrics_summary(
             .await
             .unwrap_or(0);
             let donations: i64 = sqlx::query_scalar(
-                "SELECT COALESCE(SUM(amount_cents), 0)::BIGINT FROM mm_donations WHERE status = 'succeeded'",
+                "SELECT COALESCE(SUM(amount_cents), 0)::BIGINT FROM mm_donations WHERE status = 'succeeded' AND NOT is_mock",
             )
             .fetch_one(pool)
             .await
@@ -1149,6 +1132,7 @@ async fn platform_revenue(
                 COUNT(*)::BIGINT AS donation_count
          FROM mm_donations
          WHERE status = 'succeeded'
+           AND NOT is_mock
            AND created_at > now() - INTERVAL '30 days'
          GROUP BY day
          ORDER BY day DESC",

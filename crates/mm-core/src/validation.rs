@@ -50,17 +50,33 @@ pub fn validate_preview_seconds(secs: i32) -> Result<(), MMError> {
     Ok(())
 }
 
-/// Sanitize user-supplied display text: strip control characters, limit
-/// length, and HTML-escape special characters to prevent XSS.
+/// Sanitize user-supplied display text: strip control characters, HTML-escape
+/// special characters to prevent XSS, and limit the length of the result.
+///
+/// The escapes count towards `max_len`, because what is stored and sent is the
+/// escaped text. The text ends before the first character that does not fit, so
+/// an escape is never cut in two.
 pub fn sanitize_display_text(input: &str, max_len: usize) -> String {
-    input
-        .chars()
-        .filter(|c| !c.is_control() || *c == '\n')
-        .take(max_len)
-        .collect::<String>()
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+    let mut out = String::new();
+    let mut len = 0;
+    for c in input.chars().filter(|c| !c.is_control() || *c == '\n') {
+        let escape = match c {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            _ => "",
+        };
+        len += escape.len().max(1);
+        if len > max_len {
+            break;
+        }
+        if escape.is_empty() {
+            out.push(c);
+        } else {
+            out.push_str(escape);
+        }
+    }
+    out
 }
 
 /// Normalize and validate action_type for interaction recording.
@@ -184,6 +200,17 @@ mod tests {
     #[test]
     fn test_sanitize_truncation() {
         assert_eq!(sanitize_display_text("abcdefghij", 5), "abcde");
+    }
+
+    /// The limit is for the result, which is what the database column and the published events
+    /// hold, and an escape is kept whole or not at all.
+    #[test]
+    fn test_sanitize_counts_the_escapes() {
+        assert_eq!(sanitize_display_text("a&b", 7), "a&amp;b");
+        assert_eq!(sanitize_display_text("a&b", 6), "a&amp;");
+        assert_eq!(sanitize_display_text("a&b", 5), "a");
+        assert_eq!(sanitize_display_text(&"<".repeat(150), 150), "&lt;".repeat(37));
+        assert_eq!(sanitize_display_text(&"é".repeat(200), 150), "é".repeat(150));
     }
 
     #[test]

@@ -8,9 +8,10 @@
 //! [`invalidate_subscription`].
 //!
 //! ## Resolution rule
-//! 1. Find the subscriber's highest-level active subscription in this room
-//!    (room-scoped first, then the creator-wide ladder as a fallback) and use
-//!    that tier's `permissions` blob.
+//! 1. Find the subscriber's highest-level active subscription that covers this
+//!    room (the room's own first, then a creator-wide one) and use that tier's
+//!    `permissions` blob. A creator-wide tier covers every room of its creator,
+//!    also on an older row that names the room it was bought in.
 //! 2. If there is no active subscription, fall back to the room's Spectator
 //!    tier (tier_level 0) permissions.
 //! 3. If neither exists (e.g. monetization disabled, or no PG pool), fail open
@@ -139,8 +140,10 @@ pub async fn resolve_with_pool(
     creator_user_id: &str,
     room_id: &str,
 ) -> TierPermissions {
-    // 1. Highest active subscription in this room (room-scoped first; fall back
-    //    to the creator-wide ladder when the subscription is not room-scoped).
+    // 1. Highest active subscription that covers this room: one for the room,
+    //    then a creator-wide one. The tier says what is creator-wide: rows from
+    //    before `create_subscription` took the scope from the tier name the room
+    //    a creator-wide tier was bought in, and are paid for every room.
     //    The status/period predicate mirrors the EntitlementService contract
     //    exactly, including the past_due grace (TWITCH-70): keep the two in
     //    lockstep or the gate and the entitlement check will disagree.
@@ -150,7 +153,7 @@ pub async fn resolve_with_pool(
            JOIN mm_subscription_tiers t ON t.id = s.tier_id
           WHERE s.subscriber_user_id = $1
             AND s.creator_user_id = $2
-            AND COALESCE(s.room_id, '') IN ($3, '')
+            AND (COALESCE(s.room_id, '') IN ($3, '') OR t.room_id IS NULL)
             AND ((s.status = 'active' AND s.current_period_end > now())
               OR (s.status = 'past_due'
                   AND s.past_due_since + ($4 || ' days')::interval > now()))

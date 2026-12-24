@@ -1901,7 +1901,7 @@ async fn handle_subscription_checkout_completed(
              updated_at = now()
          WHERE stripe_subscription_id = $3 AND status = 'incomplete'
            AND stripe_account_id IS NOT DISTINCT FROM $5::text
-         RETURNING id, subscriber_user_id, creator_user_id, room_id",
+         RETURNING id, subscriber_user_id, creator_user_id",
     )
     .bind(&new_sub_id)
     .bind(period_end)
@@ -2011,7 +2011,7 @@ async fn handle_subscription_checkout_completed(
                      updated_at = now()
                  WHERE id = $3 AND status = 'incomplete'
                    AND stripe_account_id IS NOT DISTINCT FROM $6::text
-                 RETURNING id, subscriber_user_id, creator_user_id, room_id",
+                 RETURNING id, subscriber_user_id, creator_user_id",
             )
             .bind(&new_sub_id)
             .bind(period_end)
@@ -2092,7 +2092,7 @@ async fn handle_subscription_deleted(
              updated_at = now()
          WHERE stripe_subscription_id = $1 AND status != 'cancelled'
            AND stripe_account_id IS NOT DISTINCT FROM $2::text
-         RETURNING id, subscriber_user_id, creator_user_id, room_id",
+         RETURNING id, subscriber_user_id, creator_user_id",
     )
     .bind(stripe_sub_id)
     .bind(bound.stripe_account_id.as_deref())
@@ -2167,7 +2167,7 @@ async fn handle_invoice_payment_failed(
              updated_at = now()
          WHERE stripe_subscription_id = $1 AND status = 'active'
            AND stripe_account_id IS NOT DISTINCT FROM $4::text
-         RETURNING id, subscriber_user_id, creator_user_id, room_id",
+         RETURNING id, subscriber_user_id, creator_user_id",
     )
     .bind(&stripe_sub_id)
     .bind(invoice.id.as_str())
@@ -2227,7 +2227,7 @@ async fn handle_invoice_paid(
              updated_at = now()
          WHERE stripe_subscription_id = $1 AND status = 'past_due'
            AND stripe_account_id IS NOT DISTINCT FROM $4::text
-         RETURNING id, subscriber_user_id, creator_user_id, room_id",
+         RETURNING id, subscriber_user_id, creator_user_id",
     )
     .bind(&stripe_sub_id)
     .bind(invoice.id.as_str())
@@ -2408,7 +2408,7 @@ async fn sync_subscription_row(
              updated_at = now()
          WHERE stripe_subscription_id = $1 AND status != 'cancelled'
            AND stripe_account_id IS NOT DISTINCT FROM $6::text
-         RETURNING id, subscriber_user_id, creator_user_id, room_id",
+         RETURNING id, subscriber_user_id, creator_user_id",
     )
     .bind(sub.id.as_str())
     .bind(status)
@@ -2542,7 +2542,7 @@ async fn handle_charge_revoked(
          SET status = 'cancelled', cancelled_at = now(), updated_at = now()
          WHERE stripe_subscription_id = $1 AND status != 'cancelled'
            AND stripe_account_id IS NOT DISTINCT FROM $2::text
-         RETURNING id, subscriber_user_id, creator_user_id, room_id",
+         RETURNING id, subscriber_user_id, creator_user_id",
     )
     .bind(&stripe_sub_id)
     .bind(account.as_deref())
@@ -2701,7 +2701,6 @@ struct SubscriptionChangeRow {
     id: Uuid,
     subscriber_user_id: String,
     creator_user_id: String,
-    room_id: Option<String>,
 }
 
 /// A subscription just started or ended: drop both caches that answer from its
@@ -2714,12 +2713,9 @@ async fn subscription_changed(state: &SharedState, row: &SubscriptionChangeRow) 
             .invalidate(&row.subscriber_user_id, &row.creator_user_id)
             .await;
     }
-    tier_gate::invalidate_subscription(
-        &state.permissions_cache,
-        &row.subscriber_user_id,
-        row.room_id.as_deref(),
-    )
-    .await;
+    // Every cached room of the subscriber, whatever room the row names: an
+    // older row can hold a creator-wide tier under the room it was bought in.
+    tier_gate::invalidate_subscription(&state.permissions_cache, &row.subscriber_user_id, None).await;
 }
 
 /// Handle account.updated for a creator's connected account.
@@ -3577,8 +3573,8 @@ pub async fn list_creator_tiers(
 #[derive(Debug, Deserialize)]
 pub struct CreateSubscriptionRequest {
     pub tier_id: Uuid,
-    /// When set, the subscription is scoped to this room. Forwarded to Stripe
-    /// as `mm_room_id` metadata and persisted on the subscription row.
+    /// The room the viewer subscribes from. Accepted and not used: the tier
+    /// says which rooms the subscription is for.
     pub room_id: Option<String>,
 }
 
@@ -3608,6 +3604,8 @@ struct ExistingSubRow {
     disconnected: bool,
     /// See [`ACCOUNT_DEAUTHORIZED_SQL`].
     account_deauthorized: bool,
+    /// The row is stored under the scope asked for, not only its tier.
+    in_scope: bool,
 }
 
 /// A condition on a subscription row aliased `s`: the creator disconnected
@@ -3683,7 +3681,7 @@ async fn end_lapsed(
            AND current_period_end <= now()
            AND ($1::text IS NULL OR subscriber_user_id = $1)
            AND ($2::uuid IS NULL OR id = $2)
-         RETURNING id, subscriber_user_id, creator_user_id, room_id",
+         RETURNING id, subscriber_user_id, creator_user_id",
     )
     .bind(subscriber)
     .bind(subscription_id)
@@ -3764,7 +3762,9 @@ async fn close_previous_checkout(state: &SharedState, row: &ExistingSubRow) -> R
 /// Subscribe to a creator's tier. Creates a Stripe Checkout session in
 /// subscription mode and returns the checkout URL.
 ///
-/// A viewer has at most one subscription row per (creator, room scope).
+/// A viewer has at most one subscription row per (creator, room scope), and
+/// the scope is the tier's: its room, or all of the creator's rooms for a
+/// creator-wide tier. The room in the request changes nothing.
 /// While it is live (`active` / `past_due`) a repeat subscribe is a 409
 /// `MM_ALREADY_SUBSCRIBED`. Once it is `incomplete` (an abandoned checkout),
 /// `cancelled` or `expired`, the same row is reused with a fresh checkout,
@@ -3778,6 +3778,16 @@ pub async fn create_subscription(
     State(state): State<SharedState>,
     Json(req): Json<CreateSubscriptionRequest>,
 ) -> Result<Json<CreateSubscriptionResponse>, ApiError> {
+    subscribe(auth, state, req.tier_id, None).await
+}
+
+/// [`create_subscription`] to `tier_id`; with `resumes`, on that ended row.
+async fn subscribe(
+    auth: AuthUser,
+    state: SharedState,
+    tier_id: Uuid,
+    resumes: Option<Uuid>,
+) -> Result<Json<CreateSubscriptionResponse>, ApiError> {
     require_subscriptions(&state)?;
     let pool = payments_pool(&state)?;
     let user_id = auth.user_id.0.as_str();
@@ -3789,7 +3799,7 @@ pub async fn create_subscription(
          FROM mm_subscription_tiers
          WHERE id = $1 AND is_active = true",
     )
-    .bind(req.tier_id)
+    .bind(tier_id)
     .fetch_optional(pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?
@@ -3841,27 +3851,42 @@ pub async fn create_subscription(
         .await
         .unwrap_or(false);
 
+    // The tier says how far the subscription reaches: a room's own tier is for
+    // that room, a creator-wide one for all of the creator's rooms. The room
+    // the request names only says where the viewer was. Scoping the row by it
+    // sold one creator-wide tier twice: in two rooms, or once with a room (a
+    // locked stream) and once without (Android's subscribe sheet).
+    let scope = tier.room_id.as_deref();
+
     // One row per (subscriber, creator, room scope): V025's unique index
     // covers EVERY status, so a repeat subscribe must never INSERT blindly.
     // Looked up BEFORE the provider call, so a refusal leaves no checkout
-    // session behind.
-    let mut existing = sqlx::query_as::<_, ExistingSubRow>(&format!(
+    // session behind. Older rows count by their tier's scope too: they can hold
+    // a creator-wide tier under the room it was bought in, or a room's tier
+    // under none. A new checkout reuses the first: the row a resume names, then
+    // the row of this very scope.
+    let mut held = sqlx::query_as::<_, ExistingSubRow>(&format!(
         "SELECT s.id, s.status, s.cancel_at_period_end, s.stripe_subscription_id,
                 s.stripe_account_id, s.is_mock,
                 s.disconnect_notice_sent_at IS NOT NULL AS disconnected,
-                {ACCOUNT_DEAUTHORIZED_SQL} AS account_deauthorized
+                {ACCOUNT_DEAUTHORIZED_SQL} AS account_deauthorized,
+                COALESCE(s.room_id, '') = COALESCE($3, '') AS in_scope
          FROM mm_subscriptions s
+         JOIN mm_subscription_tiers t ON t.id = s.tier_id
          WHERE s.subscriber_user_id = $1
            AND s.creator_user_id = $2
-           AND COALESCE(s.room_id, '') = COALESCE($3, '')"
+           AND COALESCE($3, '') IN (COALESCE(s.room_id, ''), COALESCE(t.room_id, ''))
+         ORDER BY (s.id = $4) IS TRUE DESC,
+                  (COALESCE(s.room_id, '') = COALESCE($3, '')) DESC, s.updated_at DESC"
     ))
     .bind(user_id)
     .bind(creator_user_id)
-    .bind(req.room_id.as_deref())
-    .fetch_optional(pool)
+    .bind(scope)
+    .bind(resumes)
+    .fetch_all(pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
-    if let Some(row) = &mut existing {
+    for row in &mut held {
         // A pending cancel past its period end has ended, so it no longer
         // blocks a new subscribe.
         end_lapsed_cancellation(&state, pool, row.id).await?;
@@ -3871,27 +3896,29 @@ pub async fn create_subscription(
             .await
             .map_err(|e| MMError::Database(e.to_string()))?;
     }
-    if let Some(row) = &existing
-        && is_live_subscription_status(&row.status)
-    {
+    if let Some(row) = held.iter().find(|row| is_live_subscription_status(&row.status)) {
         return Err(already_subscribed(row.cancel_at_period_end).into());
     }
-    if let Some(row) = &existing {
+    for row in &held {
         close_previous_checkout(&state, row).await?;
     }
+    let existing = held.first();
+    // The reused row moves to the tier's scope, unless another ended row has
+    // that place already.
+    let scope_is_free = !held.iter().skip(1).any(|row| row.in_scope);
 
     // An ended or never-completed row (incomplete / cancelled / expired) is
     // reused: same id, fresh checkout. The id is stable so the checkout
     // metadata, the return pages and the mock settle path all name the row
     // the viewer already has.
-    let subscription_id = existing.as_ref().map_or_else(Uuid::new_v4, |row| row.id);
+    let subscription_id = existing.map_or_else(Uuid::new_v4, |row| row.id);
     let mut metadata = std::collections::HashMap::with_capacity(5);
     metadata.insert("subscription_id".to_owned(), subscription_id.to_string());
     metadata.insert("subscriber_user_id".to_owned(), user_id.to_owned());
     metadata.insert("creator_user_id".to_owned(), creator_user_id.to_owned());
     metadata.insert("tier_id".to_owned(), tier.id.to_string());
-    if let Some(ref room_id) = req.room_id {
-        metadata.insert("mm_room_id".to_owned(), room_id.clone());
+    if let Some(room_id) = scope {
+        metadata.insert("mm_room_id".to_owned(), room_id.to_owned());
     }
 
     // Calculate platform fee.
@@ -3980,8 +4007,9 @@ pub async fn create_subscription(
     if existing.is_some() {
         // Reuse. Everything that described the previous attempt is reset:
         // the new checkout session id (the webhook matches on it), the tier
-        // asked for now, and is_mock in BOTH directions (V047 tags at write
-        // time; the provider of THIS checkout decides). The old receipt goes
+        // asked for now with its scope, and is_mock in BOTH directions (V047
+        // tags at write time; the provider of THIS checkout decides). The old
+        // receipt goes
         // too: a late refund of the old invoice must not find this row by its
         // last_invoice_id, the first match handle_charge_revoked tries.
         //
@@ -3990,6 +4018,7 @@ pub async fn create_subscription(
         let reused = sqlx::query_scalar::<_, Uuid>(
             "UPDATE mm_subscriptions
              SET tier_id = $2,
+                 room_id = CASE WHEN $8 THEN $7 ELSE room_id END,
                  status = 'incomplete',
                  stripe_subscription_id = $3,
                  current_period_end = $4,
@@ -4010,9 +4039,18 @@ pub async fn create_subscription(
         .bind(period_end)
         .bind(mock_user)
         .bind(direct_account.as_deref())
+        .bind(scope)
+        .bind(scope_is_free)
         .fetch_optional(pool)
         .await
-        .map_err(|e| MMError::Database(e.to_string()))?;
+        // Another subscribe took this scope since the lookup above.
+        .map_err(|e| {
+            if is_unique_violation(&e) {
+                already_subscribed(false)
+            } else {
+                MMError::Database(e.to_string())
+            }
+        })?;
         if reused.is_none() {
             return Err(already_subscribed(false).into());
         }
@@ -4027,7 +4065,7 @@ pub async fn create_subscription(
         .bind(subscription_id)
         .bind(user_id)
         .bind(creator_user_id)
-        .bind(req.room_id.as_deref())
+        .bind(scope)
         .bind(tier.id)
         .bind(&checkout_resp.session_id)
         .bind(period_end)
@@ -4151,7 +4189,7 @@ pub async fn cancel_subscription(
             let pending = sqlx::query_as::<_, SubscriptionChangeRow>(
                 "UPDATE mm_subscriptions SET cancel_at_period_end = true, updated_at = now()
                  WHERE id = $1 AND status = 'active'
-                 RETURNING id, subscriber_user_id, creator_user_id, room_id",
+                 RETURNING id, subscriber_user_id, creator_user_id",
             )
             .bind(subscription_id)
             .fetch_optional(pool)
@@ -4236,7 +4274,7 @@ async fn end_subscription_now(
         "UPDATE mm_subscriptions SET status = 'cancelled', cancelled_at = now(), updated_at = now()
          WHERE id = $1 AND status = $2
            AND (NOT $3 OR stripe_subscription_id IS NOT DISTINCT FROM $4::text)
-         RETURNING id, subscriber_user_id, creator_user_id, room_id",
+         RETURNING id, subscriber_user_id, creator_user_id",
     )
     .bind(subscription_id)
     .bind(from_status)
@@ -4273,8 +4311,9 @@ async fn end_subscription_now(
 struct OwnedSubRow {
     subscriber_user_id: String,
     creator_user_id: String,
-    room_id: Option<String>,
     tier_id: Uuid,
+    /// The room its tier is for; `None` is all of the creator's rooms.
+    tier_room_id: Option<String>,
     status: String,
     cancel_at_period_end: bool,
     stripe_subscription_id: Option<String>,
@@ -4301,11 +4340,14 @@ async fn load_owned_sub(
 ) -> Result<OwnedSubRow, ApiError> {
     let read = || async {
         sqlx::query_as::<_, OwnedSubRow>(&format!(
-            "SELECT s.subscriber_user_id, s.creator_user_id, s.room_id, s.tier_id, s.status,
+            "SELECT s.subscriber_user_id, s.creator_user_id, s.tier_id,
+                    t.room_id AS tier_room_id, s.status,
                     s.cancel_at_period_end, s.stripe_subscription_id, s.stripe_account_id,
                     s.disconnect_notice_sent_at IS NOT NULL AS disconnected, s.is_mock,
                     {ACCOUNT_DEAUTHORIZED_SQL} AS account_deauthorized
-             FROM mm_subscriptions s WHERE s.id = $1"
+             FROM mm_subscriptions s
+             JOIN mm_subscription_tiers t ON t.id = s.tier_id
+             WHERE s.id = $1"
         ))
         .bind(subscription_id)
         .fetch_optional(pool)
@@ -4376,7 +4418,7 @@ pub async fn resume_subscription(
         let row = sqlx::query_as::<_, SubscriptionChangeRow>(
             "UPDATE mm_subscriptions SET cancel_at_period_end = false, updated_at = now()
              WHERE id = $1
-             RETURNING id, subscriber_user_id, creator_user_id, room_id",
+             RETURNING id, subscriber_user_id, creator_user_id",
         )
         .bind(subscription_id)
         .fetch_one(pool)
@@ -4399,17 +4441,9 @@ pub async fn resume_subscription(
     }
 
     // Ended: start again on the same tier via the standard create path —
-    // a new checkout on the SAME row (create_subscription reuses an ended
-    // row, so the subscription id the client holds stays valid).
-    let created = create_subscription(
-        auth,
-        State(state),
-        Json(CreateSubscriptionRequest {
-            tier_id: sub.tier_id,
-            room_id: sub.room_id,
-        }),
-    )
-    .await?;
+    // a new checkout on this very row, so the subscription id the client
+    // holds stays valid.
+    let created = subscribe(auth, state, sub.tier_id, Some(subscription_id)).await?;
     Ok(Json(ResumeSubscriptionResponse {
         subscription_id: created.0.subscription_id,
         checkout_url: Some(created.0.checkout_url),
@@ -4424,7 +4458,9 @@ pub struct ChangeTierRequest {
 
 /// Change tier. Stripe prorates the swap; locally the tier follows at once
 /// (the subscription.updated webhook re-syncs the same value). The new
-/// tier must be the same creator's and active.
+/// tier must be the same creator's, active, and for the same rooms: moving
+/// between a room's own tiers and the creator-wide ones is another
+/// subscription.
 pub async fn change_subscription_tier(
     auth: AuthUser,
     State(state): State<SharedState>,
@@ -4471,6 +4507,13 @@ pub async fn change_subscription_tier(
         return Err(MMError::api(
             ErrorCode::InvalidRequest,
             "already on that tier",
+        )
+        .into());
+    }
+    if tier.room_id != sub.tier_room_id {
+        return Err(MMError::api(
+            ErrorCode::InvalidRequest,
+            "that tier is for other rooms than this subscription; subscribe to it instead",
         )
         .into());
     }
@@ -4524,7 +4567,7 @@ pub async fn change_subscription_tier(
     let row = sqlx::query_as::<_, SubscriptionChangeRow>(
         "UPDATE mm_subscriptions SET tier_id = $2, updated_at = now()
          WHERE id = $1
-         RETURNING id, subscriber_user_id, creator_user_id, room_id",
+         RETURNING id, subscriber_user_id, creator_user_id",
     )
     .bind(subscription_id)
     .bind(tier.id)
@@ -4989,7 +5032,7 @@ async fn settle_mock_subscription(
         "UPDATE mm_subscriptions
          SET status = 'active', current_period_end = $2, updated_at = now()
          WHERE id = $1 AND status = 'incomplete' AND is_mock
-         RETURNING id, subscriber_user_id, creator_user_id, room_id",
+         RETURNING id, subscriber_user_id, creator_user_id",
     )
     .bind(subscription_id)
     .bind(period_end)

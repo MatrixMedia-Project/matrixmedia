@@ -2565,6 +2565,8 @@ export interface components {
             currency?: string | null;
             /** @description Pending cancellation; access continues to current_period_end. Distinct from status cancelled. */
             cancel_at_period_end?: boolean;
+            /** @description The creator disconnected the Stripe account this subscription is billed on. It ends at `current_period_end`, like a cancelled one (`cancel_at_period_end` is `true`), but it cannot be resumed and its tier cannot be changed. MatrixMedia can no longer cancel it at Stripe: unless the subscriber had cancelled it before, Stripe goes on charging until they cancel it with the link in their Stripe receipt. Stays `true` after the end, until they subscribe again. */
+            creator_payments_disconnected?: boolean;
             /**
              * Format: uri
              * @description Hosted invoice URL of the newest invoice (the receipt).
@@ -2572,7 +2574,10 @@ export interface components {
             receipt_url?: string | null;
             /** Format: date-time */
             current_period_end: string;
-            /** Format: date-time */
+            /**
+             * Format: date-time
+             * @description When the subscription ended: the end of its period for a cancel that ran out, or the moment of a refund, a dispute or a cancel with a failed payment. `current_period_end` keeps its own, later date in those cases, so show this one for an ended subscription. `null` while it has not ended, and when it is `expired`.
+             */
             cancelled_at?: string | null;
             /** Format: date-time */
             created_at: string;

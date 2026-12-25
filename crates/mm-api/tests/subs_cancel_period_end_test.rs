@@ -906,6 +906,105 @@ async fn the_list_shows_a_lapsed_cancel_as_cancelled() {
     cleanup(&s.pool, &f).await;
 }
 
+/// The one subscription `subscriber` has, as the list shows it.
+async fn listed(s: &Server, subscriber: &str) -> Value {
+    let body = list(s, subscriber).await;
+    let subs = body["subscriptions"].as_array().expect("subscriptions");
+    assert_eq!(subs.len(), 1, "{body}");
+    subs[0].clone()
+}
+
+/// The point in time that `field` of a listed subscription names.
+fn time_of(sub: &Value, field: &str) -> chrono::DateTime<chrono::Utc> {
+    sub[field]
+        .as_str()
+        .unwrap_or_else(|| panic!("{field} is a time: {sub}"))
+        .parse()
+        .unwrap_or_else(|e| panic!("{field} is RFC 3339: {e}: {sub}"))
+}
+
+#[tokio::test]
+async fn a_past_due_subscription_is_listed_as_ended_when_it_was_cancelled() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("list_past_due");
+    let tier = paid_tier(&s.pool, &f).await;
+    let stripe_id = new_id("sub_test");
+    stub.put_subscription(
+        &stripe_id,
+        "past_due",
+        false,
+        period_end(),
+        &new_id("price_test"),
+    );
+    let id = subscription(&s.pool, &f, tier, "past_due", &stripe_id, false).await;
+    let (code, body) = cancel(&s, &f, id).await;
+    assert_eq!(code, StatusCode::NO_CONTENT, "cancel accepted: {body}");
+
+    let sub = listed(&s, &f.subscriber).await;
+
+    assert_eq!(sub["status"], "cancelled", "{sub}");
+    let ended = time_of(&sub, "cancelled_at");
+    assert_eq!(Some(ended), row(&s.pool, id).await.cancelled_at);
+    assert!(
+        ended < time_of(&sub, "current_period_end"),
+        "it ended before its period did: {sub}"
+    );
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
+async fn a_lapsed_cancel_is_listed_as_ended_at_its_period_end() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else {
+        return;
+    };
+    let f = fixture("list_lapsed");
+    let tier = paid_tier(&s.pool, &f).await;
+    let id = subscription(&s.pool, &f, tier, "active", &new_id("mock"), true).await;
+    lapse(&s.pool, id).await;
+
+    let sub = listed(&s, &f.subscriber).await;
+
+    assert_eq!(sub["status"], "cancelled", "{sub}");
+    assert_eq!(
+        time_of(&sub, "cancelled_at"),
+        period_end_of(&s.pool, id).await
+    );
+    cleanup(&s.pool, &f).await;
+}
+
+/// A pending cancel is not an end yet, and a subscriber's own cancel is not
+/// a creator's disconnect. Both fields are in the answer all the same, so an
+/// app can tell "no" from a server that does not know the field.
+#[tokio::test]
+async fn a_pending_cancel_is_listed_as_not_ended_and_not_disconnected() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else {
+        return;
+    };
+    let f = fixture("list_pending");
+    let tier = paid_tier(&s.pool, &f).await;
+    let id = subscription(&s.pool, &f, tier, "active", &new_id("mock"), true).await;
+    let (code, body) = cancel(&s, &f, id).await;
+    assert_eq!(code, StatusCode::NO_CONTENT, "cancel accepted: {body}");
+
+    let sub = listed(&s, &f.subscriber).await;
+
+    assert_eq!(sub["status"], "active", "{sub}");
+    assert_eq!(sub["cancel_at_period_end"], true, "{sub}");
+    assert_eq!(sub.get("cancelled_at"), Some(&Value::Null), "{sub}");
+    assert_eq!(
+        sub.get("creator_payments_disconnected"),
+        Some(&json!(false)),
+        "{sub}"
+    );
+    cleanup(&s.pool, &f).await;
+}
+
 #[tokio::test]
 async fn creator_counts_skip_a_lapsed_cancel() {
     let _file = file_lock().lock().await;

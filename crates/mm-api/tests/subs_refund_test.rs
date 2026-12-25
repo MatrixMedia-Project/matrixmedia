@@ -526,6 +526,61 @@ async fn refund_during_a_pending_cancel_revokes_and_cancels_at_stripe_now() {
     cleanup(&s.pool, &f, &[&event]).await;
 }
 
+/// The viewer had cancelled before the refund, so the row also has a pending
+/// cancel and a period end: without `cancelled_at` the list reads as if it had
+/// run to that day.
+#[tokio::test]
+async fn a_refunded_subscription_is_listed_as_ended_at_the_refund() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start(Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("listed");
+    let tier = paid_tier(&s.pool, &f).await;
+    let sub_r = new_id("sub_test");
+    let in_r = new_id("in_test");
+    subscription(&s.pool, &f, tier, &sub_r, Some(&in_r)).await;
+    sqlx::query(
+        "UPDATE mm_subscriptions SET cancel_at_period_end = true
+         WHERE stripe_subscription_id = $1",
+    )
+    .bind(&sub_r)
+    .execute(&s.pool)
+    .await
+    .expect("pending cancel");
+    stub.put_subscription(&sub_r, "active", true, period_end(), &new_id("price_test"));
+    let before = chrono::Utc::now();
+    let event = send_webhook(&s, "charge.refunded", charge(&in_r, true, 500)).await;
+
+    let (token, _) = mm_core::auth::issue_session_token(&f.subscriber, JWT_KEY).unwrap();
+    let body: Value = reqwest::Client::new()
+        .get(format!("{}/_mm/client/v1/subscriptions", s.base))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("list request")
+        .json()
+        .await
+        .expect("list body");
+
+    let sub = &body["subscriptions"][0];
+    assert_eq!(sub["status"], "cancelled", "{body}");
+    let time = |field: &str| -> chrono::DateTime<chrono::Utc> {
+        sub[field]
+            .as_str()
+            .unwrap_or_else(|| panic!("{field} is a time: {body}"))
+            .parse()
+            .unwrap_or_else(|e| panic!("{field} is RFC 3339: {e}: {body}"))
+    };
+    let ended = time("cancelled_at");
+    // The database's clock can be a little off the test's.
+    let since_refund = (ended - before).num_seconds().abs();
+    assert!(since_refund < 60, "it ended at the refund: {body}");
+    assert!(ended < time("current_period_end"), "{body}");
+    cleanup(&s.pool, &f, &[&event]).await;
+}
+
 #[tokio::test]
 async fn partial_refund_changes_nothing() {
     let _file = file_lock().lock().await;

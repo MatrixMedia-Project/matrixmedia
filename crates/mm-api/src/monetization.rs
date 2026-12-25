@@ -4599,6 +4599,15 @@ pub struct SubscriptionResponse {
     pub price_cents: Option<i64>,
     pub currency: Option<String>,
     pub cancel_at_period_end: bool,
+    /// The creator disconnected the Stripe account the subscription is billed
+    /// on (`disconnect_notice_sent_at`). It ends like a cancelled one, but
+    /// cannot be resumed, and Stripe goes on charging unless the subscriber
+    /// had cancelled before.
+    pub creator_payments_disconnected: bool,
+    /// When it ended. After a refund, a dispute or a cancel with a failed
+    /// payment that is before `current_period_end`, which stays as it was.
+    /// `None` while it has not ended, and for `expired`.
+    pub cancelled_at: Option<String>,
     /// Hosted invoice URL of the newest paid/failed invoice, when any.
     pub receipt_url: Option<String>,
 }
@@ -4623,7 +4632,8 @@ pub async fn list_subscriptions(
     let rows = sqlx::query_as::<_, SubscriptionWithTierRow>(
         "SELECT s.id, s.creator_user_id, s.tier_id, s.status,
                 s.current_period_end, s.created_at,
-                s.cancel_at_period_end, s.last_invoice_url,
+                s.cancel_at_period_end, s.last_invoice_url, s.cancelled_at,
+                s.disconnect_notice_sent_at IS NOT NULL AS disconnected,
                 t.name AS tier_name, t.tier_level, t.price_cents, t.currency
          FROM mm_subscriptions s
          LEFT JOIN mm_subscription_tiers t ON t.id = s.tier_id
@@ -4649,6 +4659,8 @@ pub async fn list_subscriptions(
             price_cents: r.price_cents,
             currency: r.currency,
             cancel_at_period_end: r.cancel_at_period_end,
+            creator_payments_disconnected: r.disconnected,
+            cancelled_at: r.cancelled_at.map(|dt| dt.to_rfc3339()),
             receipt_url: r.last_invoice_url,
         })
         .collect();
@@ -4750,6 +4762,8 @@ struct SubscriptionWithTierRow {
     cancel_at_period_end: bool,
     #[sqlx(default)]
     last_invoice_url: Option<String>,
+    cancelled_at: Option<chrono::DateTime<chrono::Utc>>,
+    disconnected: bool,
 }
 
 // ---------------------------------------------------------------------------

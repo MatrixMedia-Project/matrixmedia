@@ -4056,6 +4056,89 @@ async fn deauthorized_tells_no_one_already_cancelling_and_ends_past_due_without_
     cleanup(&s.pool, &f, &[&event]).await;
 }
 
+/// The one subscription `subscriber` has, as `GET /subscriptions` shows it.
+async fn listed(s: &Server, subscriber: &str) -> Value {
+    let res = reqwest::Client::new()
+        .get(format!("{}/_mm/client/v1/subscriptions", s.base))
+        .bearer_auth(token(subscriber))
+        .send()
+        .await
+        .expect("list request");
+    assert_eq!(res.status(), StatusCode::OK, "list answered");
+    let body: Value = res.json().await.expect("list body");
+    let subs = body["subscriptions"].as_array().expect("subscriptions");
+    assert_eq!(subs.len(), 1, "{body}");
+    subs[0].clone()
+}
+
+/// The disconnect sets the same pending cancel a subscriber's own cancel does.
+/// Only `creator_payments_disconnected` tells the two apart, before the app
+/// offers a resume that would be refused.
+#[tokio::test]
+async fn the_list_tells_a_disconnected_creator_from_a_cancel() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else {
+        return;
+    };
+    let (gone, stays) = (fixture("dclist_gone"), fixture("dclist_stays"));
+    let gone_acct = direct_creator(&s, &gone).await;
+    let stays_acct = direct_creator(&s, &stays).await;
+    for (f, acct) in [(&gone, &gone_acct), (&stays, &stays_acct)] {
+        let tier = tier_at(&s.pool, f, 1, "Gold").await;
+        sub_row_on(&s.pool, f, tier, &new_id("sub"), Some(acct)).await;
+    }
+    sqlx::query(
+        "UPDATE mm_subscriptions SET cancel_at_period_end = true WHERE creator_user_id = $1",
+    )
+    .bind(&stays.creator)
+    .execute(&s.pool)
+    .await
+    .unwrap();
+
+    let event = deauthorize(&s, &gone_acct).await;
+
+    for (f, disconnected) in [(&gone, true), (&stays, false)] {
+        let sub = listed(&s, &f.subscriber).await;
+        assert_eq!(sub["status"], "active", "{sub}");
+        assert_eq!(sub["cancel_at_period_end"], true, "{sub}");
+        assert_eq!(
+            sub["creator_payments_disconnected"],
+            json!(disconnected),
+            "{sub}"
+        );
+    }
+    cleanup(&s.pool, &gone, &[&event]).await;
+    cleanup(&s.pool, &stays, &[]).await;
+}
+
+/// Stripe can go on charging after the access ended here, so the list still
+/// says it then.
+#[tokio::test]
+async fn an_ended_subscription_is_still_listed_with_its_disconnected_creator() {
+    let _file = file_lock().lock().await;
+    let Some(s) = start(None).await else {
+        return;
+    };
+    let f = fixture("dclist_ended");
+    let acct = direct_creator(&s, &f).await;
+    let tier = tier_at(&s.pool, &f, 1, "Gold").await;
+    let id = sub_row_on(&s.pool, &f, tier, &new_id("sub"), Some(&acct)).await;
+    let event = deauthorize(&s, &acct).await;
+    sqlx::query(
+        "UPDATE mm_subscriptions SET current_period_end = now() - interval '1 hour' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&s.pool)
+    .await
+    .unwrap();
+
+    let sub = listed(&s, &f.subscriber).await;
+
+    assert_eq!(sub["status"], "cancelled", "{sub}");
+    assert_eq!(sub["creator_payments_disconnected"], json!(true), "{sub}");
+    cleanup(&s.pool, &f, &[&event]).await;
+}
+
 #[tokio::test]
 async fn the_disconnect_notice_of_a_past_due_subscription_names_the_end_of_its_grace() {
     let _file = file_lock().lock().await;

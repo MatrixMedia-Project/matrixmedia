@@ -16,7 +16,7 @@ pub struct TermsLinks {
 
 /// Only a valid http(s) URL with a host and no credentials is published; the
 /// env-set values are not validated at load time, so this is the gate.
-fn published_url(raw: Option<&str>) -> Option<String> {
+pub(crate) fn published_url(raw: Option<&str>) -> Option<String> {
     let url = url::Url::parse(raw?.trim()).ok()?;
     let ok = matches!(url.scheme(), "http" | "https")
         && url.host_str().is_some_and(|h| !h.is_empty())

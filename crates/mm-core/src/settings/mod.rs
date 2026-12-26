@@ -272,14 +272,16 @@ mod tests {
 
     #[test]
     fn terms_urls_are_live_optional_http_urls() {
-        for (key, env) in [
-            ("monetization.creator_terms_url", "MM_CREATOR_TERMS_URL"),
-            ("monetization.subscriber_terms_url", "MM_SUBSCRIBER_TERMS_URL"),
+        for (key, env, group) in [
+            ("monetization.creator_terms_url", "MM_CREATOR_TERMS_URL", Group::Monetization),
+            ("monetization.subscriber_terms_url", "MM_SUBSCRIBER_TERMS_URL", Group::Monetization),
+            ("matrix.signup_terms_url", "MM_SIGNUP_TERMS_URL", Group::Security),
+            ("matrix.signup_privacy_url", "MM_SIGNUP_PRIVACY_URL", Group::Security),
         ] {
             let def = find(key).unwrap_or_else(|| panic!("{key} is not registered"));
             assert_eq!(def.kind, ValueKind::OptUrl, "{key}");
             assert_eq!(def.class, ApplyClass::Live, "{key}");
-            assert_eq!(def.group, Group::Monetization, "{key}");
+            assert_eq!(def.group, group, "{key}");
             assert!(!def.secret, "{key}");
             assert_eq!(def.env, Some(env), "{key}");
             assert_eq!((def.get)(&Config::default()), Value::Null, "{key} must default to unset");

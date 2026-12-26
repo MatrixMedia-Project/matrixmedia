@@ -216,6 +216,42 @@ All configuration uses environment variables with the `MM_` prefix. Secrets supp
 | `MM_MATRIX_HS_TOKEN` | (none) | **Yes** | Homeserver token (must match `mm_appservice.yaml`). Supports `_FROM_FILE`. |
 | `MM_MATRIX_BOT_LOCALPART` | `mmbot` | No | Bot user localpart |
 
+### Sign-up
+
+| Variable | Default | Required | Description |
+|---|---|---|---|
+| `MM_SIGNUP_RATE_LIMIT_PER_IP_PER_HOUR` | `5` | No | New accounts per IP address and hour. Dashboard setting `matrix.signup_rate_limit_per_ip_per_hour`. |
+| `MM_SIGNUP_TOS_CURRENT_VERSION` | `v1` | No | Version of your terms that a new person accepts. Use letters, digits and `.` `_` `~` `-` only. Dashboard setting `matrix.signup_tos_current_version`. |
+| `MM_SIGNUP_TERMS_URL` | (none) | No | Public `http(s)` URL of your terms of service. Dashboard setting `matrix.signup_terms_url`. |
+| `MM_SIGNUP_PRIVACY_URL` | (none) | No | Public `http(s)` URL of your privacy policy. Dashboard setting `matrix.signup_privacy_url`. |
+
+These only seed Operator Console → Settings → Security at the first start. After that, change
+them there; a change applies at once.
+
+Apps read the version and the links from `GET /mm/v1/register/terms`, without a login:
+
+```json
+{
+  "tos_version": "v1",
+  "policies": {
+    "terms_of_service": {
+      "version": "v1",
+      "en": { "name": "Terms of Service", "url": "https://example.org/terms.html" }
+    }
+  }
+}
+```
+
+`policies` has the form of `m.login.terms` in the Matrix specification. It holds only the
+documents you gave a link for, and is empty (`{}`) without any. `POST /mm/v1/register` accepts
+only the current `tos_version`, and stores it with the new account. With a new version, an app
+that still shows the old terms is refused and has to read them again.
+
+> **Older apps know only `v1` and their own link.** Apps that do not read this route yet always
+> send `v1`, so any other version refuses every sign-up from them. Keep `v1` while your users have
+> such apps. They also ignore both links and show a fixed one of their own, so a new account with
+> `v1` does not prove that the person saw your documents.
+
 ### SFU (LiveKit)
 
 | Variable | Default | Required | Description |

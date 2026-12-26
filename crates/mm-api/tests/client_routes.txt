@@ -127,6 +127,7 @@ POST /_mm/client/v1/streams/{id}/ad-complete
 POST /_mm/client/v1/streams/{id}/ad-break
 # Signup and announcements
 GET /mm/v1/register/available
+GET /mm/v1/register/terms
 POST /mm/v1/register
 GET /mm/v1/announcements/active
 # Operator manifest

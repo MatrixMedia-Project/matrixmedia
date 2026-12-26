@@ -58,6 +58,7 @@ pub mod mp4_tracker;
 pub mod openapi;
 pub mod pool_sync;
 pub mod rate_limit;
+pub mod signup_terms;
 pub mod state;
 pub mod ladder_actuator;
 pub mod matrix_writes;
@@ -137,6 +138,7 @@ pub fn client_router(state: SharedState) -> Router {
         .nest("/_mm/client/v1", rooms::routes(state.clone()))
         // Phase 13: Account signup (unauthenticated registration endpoints)
         .nest("/mm/v1", auth_signup::routes(state.clone()))
+        .nest("/mm/v1", signup_terms::routes(state.config_handle.clone()))
         // Phase 14: Server announcements (unauthenticated public GET)
         .nest("/mm/v1", announcements::routes(state.clone()))
         // Phase 15: Newsfeed (authenticated; dark-launch gated)

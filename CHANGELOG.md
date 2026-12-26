@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **The server tells an app which terms a new person has to accept.** The
+  public route `GET /mm/v1/register/terms` answers with the version sign-up
+  accepts (`tos_version`) and the operator's documents, in the form of the
+  Matrix protocol's `m.login.terms` (`policies`). Two new settings hold the
+  links: `matrix.signup_terms_url` and `matrix.signup_privacy_url`
+  (`MM_SIGNUP_TERMS_URL`, `MM_SIGNUP_PRIVACY_URL`; live; `http(s)` only).
+  On a server set up by the installer, enter them in the dashboard: its compose
+  file does not pass these variables on. Without a link the route still names
+  the version. Apps that do not read the route yet always send `v1` and show a
+  fixed link of their own, so a server with another version refuses their
+  sign-ups, as before.
+
 ## [0.13.0] - 2026-12-23
 
 ### Upgrade notes

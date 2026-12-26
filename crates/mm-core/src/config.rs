@@ -229,6 +229,15 @@ pub struct MatrixConfig {
     #[serde(default = "default_signup_tos_version")]
     pub signup_tos_current_version: String,
 
+    /// Public URL of the operator's terms of service. Apps show it at sign-up
+    /// (`GET /mm/v1/register/terms`); no link when unset.
+    #[serde(default)]
+    pub signup_terms_url: Option<String>,
+
+    /// Public URL of the operator's privacy policy, shown the same way.
+    #[serde(default)]
+    pub signup_privacy_url: Option<String>,
+
     /// Server-side pepper for hashing client IPs (random 32+ bytes; never logged).
     #[serde(default, skip_serializing)]
     pub signup_ip_hash_pepper: String,
@@ -296,7 +305,8 @@ impl MatrixConfig {
 redacting_debug!(MatrixConfig {
     homeserver_url, public_homeserver_url, server_name, bot_localpart, #[secret] as_token,
     #[secret] hs_token, #[secret] synapse_admin_token, #[secret] synapse_registration_secret,
-    signup_rate_limit_per_ip_per_hour, signup_tos_current_version, #[secret] signup_ip_hash_pepper,
+    signup_rate_limit_per_ip_per_hour, signup_tos_current_version, signup_terms_url,
+    signup_privacy_url, #[secret] signup_ip_hash_pepper,
     alert_matrix_room, event_namespace, event_legacy_contract, pin_event_power_levels,
     feed_sender_check,
 });
@@ -314,6 +324,8 @@ impl Default for MatrixConfig {
             synapse_registration_secret: String::new(),
             signup_rate_limit_per_ip_per_hour: default_signup_rate_limit_per_ip_per_hour(),
             signup_tos_current_version: default_signup_tos_version(),
+            signup_terms_url: None,
+            signup_privacy_url: None,
             signup_ip_hash_pepper: String::new(),
             alert_matrix_room: None,
             event_namespace: default_event_namespace(),
@@ -1505,6 +1517,14 @@ impl Config {
         if let Ok(v) = std::env::var("MM_SIGNUP_TOS_CURRENT_VERSION") {
             info!("Config override: MM_SIGNUP_TOS_CURRENT_VERSION={}", v);
             self.matrix.signup_tos_current_version = v;
+        }
+        if let Ok(v) = std::env::var("MM_SIGNUP_TERMS_URL") {
+            info!("Config override: MM_SIGNUP_TERMS_URL");
+            self.matrix.signup_terms_url = if v.trim().is_empty() { None } else { Some(v) };
+        }
+        if let Ok(v) = std::env::var("MM_SIGNUP_PRIVACY_URL") {
+            info!("Config override: MM_SIGNUP_PRIVACY_URL");
+            self.matrix.signup_privacy_url = if v.trim().is_empty() { None } else { Some(v) };
         }
         if let Some(v) = read_env_or_file("MM_SIGNUP_IP_HASH_PEPPER") {
             info!("Config override: MM_SIGNUP_IP_HASH_PEPPER (loaded)");
@@ -3618,6 +3638,23 @@ max_bitrate = 1000000
                 None => std::env::remove_var("MM_SIGNUP_TOS_CURRENT_VERSION"),
             }
         }
+    }
+
+    /// An empty value, as compose files pass on an unset one, means no link.
+    #[test]
+    fn signup_links_from_the_environment() {
+        const VARS: [&str; 2] = ["MM_SIGNUP_TERMS_URL", "MM_SIGNUP_PRIVACY_URL"];
+        let read = |value: &str| {
+            // SAFETY: as above, env vars local to this test.
+            unsafe { VARS.iter().for_each(|v| std::env::set_var(v, value)) };
+            let mut cfg = Config::default();
+            cfg.apply_env_overrides();
+            unsafe { VARS.iter().for_each(|v| std::env::remove_var(v)) };
+            (cfg.matrix.signup_terms_url, cfg.matrix.signup_privacy_url)
+        };
+        let link = Some("https://example.org/t".to_string());
+        assert_eq!(read("https://example.org/t"), (link.clone(), link));
+        assert_eq!(read(" "), (None, None));
     }
 
     #[test]

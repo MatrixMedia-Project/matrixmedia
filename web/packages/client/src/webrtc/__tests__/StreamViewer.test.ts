@@ -112,6 +112,10 @@ function fakeVideoTrack() {
   };
 }
 
+/** A video track as `ontrack` hands it over: no packet has arrived yet. */
+const videoTrack = () =>
+  Object.assign(new EventTarget(), { kind: "video", muted: true });
+
 describe("StreamViewer", () => {
   beforeEach(() => {
     connectMock.mockClear();
@@ -318,7 +322,7 @@ describe("StreamViewer switch transport selection", () => {
     const p = v.connect(JOIN_SWITCH);
     await vi.waitFor(() => expect(pc.ontrack).toBeTypeOf("function"));
     const stream = { id: "ms" } as unknown as MediaStream;
-    pc.ontrack?.({ track: { kind: "video" }, streams: [stream] });
+    pc.ontrack?.({ track: videoTrack(), streams: [stream] });
     await p;
     expect(onSwitchTrack).toHaveBeenCalledTimes(1);
     expect(v.mediaStream).toBe(stream);
@@ -481,7 +485,7 @@ describe("StreamViewer follows an mm-switch move", () => {
           pc.onconnectionstatechange?.({});
           channel.onopen?.(new Event("open"));
           if (!opts.withoutMedia?.includes(index)) {
-            pc.ontrack?.({ track: { kind: "video" }, streams: [stream] });
+            pc.ontrack?.({ track: videoTrack(), streams: [stream] });
           }
           return Promise.resolve();
         },

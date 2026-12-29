@@ -7,13 +7,15 @@
  * credentials mm-core issues in the join response (`switchUrl`,
  * `switchViewerId`, `switchViewerToken`, `switchSourceId`). It mirrors the
  * native `MMSwitchViewer` (Android/iOS) and the Flutter SDK's switch path:
- * two recvonly transceivers (audio then video, pinned order), the
- * `mm-control` data channel (created BEFORE createOffer — mm-switch parses
- * the first data-channel m-line as control), and full-trickle-free ICE
- * gathering before the POST.
+ * three recvonly transceivers (audio, then a video for each codec mm-switch
+ * sends, VP8 and H.264; pinned order), the `mm-control` data channel
+ * (created BEFORE createOffer — mm-switch parses the first data-channel
+ * m-line as control), and full-trickle-free ICE gathering before the POST.
  *
  * The `mm-control` channel carries: `{"type":"caption","segments":[…]}` live
- * caption batches, `{"type":"ended","source":"stream-<id>"}` when the
+ * caption batches, `{"type":"codec","video":"VP8"|"H264"}` when the live
+ * video moves to the other codec's track (an ad before an encoder's
+ * broadcast, say), `{"type":"ended","source":"stream-<id>"}` when the
  * source goes away, and `{"type":"move","source":"stream-<id>","reason":…}`
  * when this node lets the viewer go while the stream is still live (a relay
  * is drained, or relay delivery stops) — the viewer should join again and
@@ -37,7 +39,10 @@ export interface SwitchCaptionSegment {
   final: boolean;
 }
 
-/** Payload for the `track` event: a freshly arrived remote track. */
+/**
+ * Payload for the `track` event. `video` comes again when the live video
+ * moves to another track: show the new stream instead of the one before.
+ */
 export interface SwitchTrackEvent {
   kind: "audio" | "video";
   /** The exact MediaStream the browser delivered with this track. */
@@ -166,6 +171,17 @@ export function isSwitchEndedMessage(text: string): boolean {
   }
 }
 
+/** The codec of mm-switch's "codec" control message; null for any other payload. */
+export function parseSwitchCodecMessage(text: string): "VP8" | "H264" | null {
+  try {
+    const root = JSON.parse(text) as { type?: unknown; video?: unknown };
+    if (root.type !== "codec") return null;
+    return root.video === "VP8" || root.video === "H264" ? root.video : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Decode mm-switch's "move" control message; null for any other payload. */
 export function parseSwitchMoveMessage(text: string): SwitchMoveEvent | null {
   try {
@@ -247,6 +263,10 @@ export class SwitchViewer {
   /** A "move" arrived: the hangup that follows is not the stream ending. */
   private moved = false;
   private _mediaStream: MediaStream | null = null;
+  /** The remote videos in the order mm-switch sends them: VP8, then H.264. */
+  private videos: { track: MediaStreamTrack; stream: MediaStream }[] = [];
+  /** The one of `videos` last announced as `track`. */
+  private shownVideo: MediaStream | null = null;
 
   constructor(opts: SwitchViewerOptions = {}) {
     this.iceServers = opts.iceServers ?? SWITCH_STUN_SERVERS;
@@ -258,7 +278,7 @@ export class SwitchViewer {
     this.fetchFn = opts.fetchFn ?? fetch.bind(globalThis);
   }
 
-  /** MediaStream of the most recently received video track, else audio. */
+  /** MediaStream of the live video track, else audio. */
   get mediaStream(): MediaStream | null {
     return this._mediaStream;
   }
@@ -282,8 +302,8 @@ export class SwitchViewer {
   /**
    * Attach to the stream's switch source using the viewer credentials from
    * a join result: ICE servers resolved (STUN, plus the deployment's TURN
-   * when `turnCredentials` yields it), two recvonly transceivers (audio,
-   * then video), the
+   * when `turnCredentials` yields it), three recvonly transceivers (audio,
+   * then two videos), the
    * `mm-control` channel created before the offer, full non-trickle ICE
    * gathering, then POST /api/viewers/offer and remote-description answer.
    * `Authorization: Bearer {switchViewerToken}` is sent when present.
@@ -322,8 +342,11 @@ export class SwitchViewer {
     const control = pc.createDataChannel(SWITCH_CONTROL_LABEL);
     this.wireControlChannel(control);
 
-    // Pinned m-line order: audio, then video.
+    // Pinned m-line order: audio, then video twice. mm-switch sends VP8 (apps,
+    // ads) and H.264 (encoders such as OBS) as two tracks, and a track without a
+    // transceiver is never announced: H.264 was sound without a picture.
     pc.addTransceiver("audio", { direction: "recvonly" });
+    pc.addTransceiver("video", { direction: "recvonly" });
     pc.addTransceiver("video", { direction: "recvonly" });
 
     try {
@@ -425,6 +448,8 @@ export class SwitchViewer {
     const pc = this.pc;
     this.pc = null;
     this._mediaStream = null;
+    this.videos = [];
+    this.shownVideo = null;
     this.controlOpened = false;
     if (pc) {
       try {
@@ -443,10 +468,17 @@ export class SwitchViewer {
       if (kind !== "audio" && kind !== "video") return;
       const stream = ev.streams[0];
       if (!stream) return;
-      if (kind === "video" || this._mediaStream === null) {
-        this._mediaStream = stream;
+      if (kind === "audio") {
+        this._mediaStream ??= stream;
+        this.emitter.emit("track", { kind, mediaStream: stream });
+        return;
       }
-      this.emitter.emit("track", { kind, mediaStream: stream });
+      // mm-switch does not say which codec it starts with, but only the live
+      // track gets packets, and a track is muted until its first one. The first
+      // track is announced without waiting for that.
+      this.videos.push({ track: ev.track, stream });
+      ev.track.addEventListener("unmute", () => this.showVideo(stream));
+      if (this.videos.length === 1) this.showVideo(stream);
     };
 
     pc.onconnectionstatechange = () => {
@@ -476,6 +508,14 @@ export class SwitchViewer {
     };
   }
 
+  /** Announce `stream` as the live video, unless it already is. */
+  private showVideo(stream: MediaStream): void {
+    if (!this.pc || stream === this.shownVideo) return;
+    this.shownVideo = stream;
+    this._mediaStream = stream;
+    this.emitter.emit("track", { kind: "video", mediaStream: stream });
+  }
+
   private wireControlChannel(channel: RTCDataChannel): void {
     channel.onopen = () => {
       this.controlOpened = true;
@@ -489,6 +529,14 @@ export class SwitchViewer {
       }
       if (isSwitchEndedMessage(ev.data)) {
         this.emitter.emit("ended", undefined);
+        return;
+      }
+      const codec = parseSwitchCodecMessage(ev.data);
+      if (codec) {
+        // A track that never had a packet waits for its first one (see ontrack):
+        // until then the last picture of the other track stays.
+        const video = this.videos[codec === "H264" ? 1 : 0];
+        if (video && !video.track.muted) this.showVideo(video.stream);
         return;
       }
       const move = parseSwitchMoveMessage(ev.data);

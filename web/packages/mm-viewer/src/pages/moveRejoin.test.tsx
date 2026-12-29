@@ -157,7 +157,8 @@ class FakePeerConnection {
     this.onconnectionstatechange?.({});
     this.channel.onopen?.(new Event('open'));
     this.ontrack?.({ track: { kind: 'audio' }, streams: [this.node.audio] });
-    this.ontrack?.({ track: { kind: 'video' }, streams: [this.node.video] });
+    const video = Object.assign(new EventTarget(), { kind: 'video', muted: true });
+    this.ontrack?.({ track: video, streams: [this.node.video] });
     return Promise.resolve();
   }
   addEventListener() {}

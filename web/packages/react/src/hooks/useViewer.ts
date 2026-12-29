@@ -93,6 +93,15 @@ export function useViewer(
     });
     v.on("switchTrack", (e: SwitchTrackEvent) => {
       if (cancelled) return;
+      const before = combinedRef.current?.getTracks() ?? [];
+      if (e.kind === "video" && before.some((t) => t.kind === "video")) {
+        // The live video moved to another track. An element plays a stream's
+        // first video, so the new one starts a new stream, with the same sound.
+        combinedRef.current = new MediaStream();
+        for (const t of before) {
+          if (t.kind !== "video") combinedRef.current.addTrack(t);
+        }
+      }
       absorbStream(e.mediaStream);
     });
     v.on("moved", () => {

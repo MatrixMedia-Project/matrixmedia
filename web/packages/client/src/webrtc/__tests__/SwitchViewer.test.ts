@@ -9,6 +9,7 @@ import {
   canConnectViaSwitch,
   isSwitchEndedMessage,
   parseSwitchCaptionMessage,
+  parseSwitchCodecMessage,
   parseSwitchMoveMessage,
 } from "../SwitchViewer";
 
@@ -25,11 +26,24 @@ interface FakeChannel {
   onclose: ((ev: Event) => void) | null;
 }
 
+/** A remote track: muted until its first packet, as a browser hands it over. */
+class FakeTrack extends EventTarget {
+  muted = true;
+  constructor(readonly kind: string) {
+    super();
+  }
+  /** The first packet arrives. */
+  flow() {
+    this.muted = false;
+    this.dispatchEvent(new Event("unmute"));
+  }
+}
+
 interface FakePc {
   pc: RTCPeerConnection;
   calls: string[];
   channel: FakeChannel;
-  fireTrack(kind: string, stream: MediaStream): void;
+  fireTrack(kind: string, stream: MediaStream): FakeTrack;
   setConnectionState(state: string): void;
 }
 
@@ -81,7 +95,9 @@ function makePc(): FakePc {
     calls,
     channel,
     fireTrack(kind, stream) {
-      pc.ontrack?.({ track: { kind }, streams: [stream] });
+      const track = new FakeTrack(kind);
+      pc.ontrack?.({ track, streams: [stream] });
+      return track;
     },
     setConnectionState(state: string) {
       pc.connectionState = state as RTCPeerConnectionState;
@@ -156,10 +172,11 @@ describe("SwitchViewer", () => {
     });
     await sw.connect(JOIN_SWITCH);
 
-    // mm-control first, then audio, then video, then the offer.
-    expect(fake.calls.slice(0, 4)).toEqual([
+    // mm-control first, then audio, then a video for each codec, then the offer.
+    expect(fake.calls.slice(0, 5)).toEqual([
       "datachannel:mm-control",
       "transceiver:audio",
+      "transceiver:video",
       "transceiver:video",
       "createOffer",
     ]);
@@ -418,6 +435,79 @@ describe("SwitchViewer", () => {
   });
 });
 
+describe("SwitchViewer with a video track for each codec", () => {
+  const VP8 = { id: "mm-video-vp8" } as unknown as MediaStream;
+  const H264 = { id: "mm-video-h264" } as unknown as MediaStream;
+
+  /** Connected, both video tracks announced (VP8 first), no picture yet. */
+  async function connected() {
+    const { sw, fake } = capturingViewer();
+    const shown: MediaStream[] = [];
+    sw.on("track", (t) => {
+      if (t.kind === "video") shown.push(t.mediaStream);
+    });
+    await sw.connect(JOIN_SWITCH);
+    fake.fireTrack("audio", { id: "mm-switch" } as unknown as MediaStream);
+    const vp8 = fake.fireTrack("video", VP8);
+    const h264 = fake.fireTrack("video", H264);
+    const say = (message: unknown) =>
+      fake.channel.onmessage?.({ data: JSON.stringify(message) } as MessageEvent);
+    return { sw, shown, vp8, h264, say };
+  }
+
+  it("a VP8 broadcast is announced once, and at once", async () => {
+    const { sw, shown, vp8 } = await connected();
+    expect(shown).toEqual([VP8]);
+    vp8.flow();
+    expect(shown).toEqual([VP8]);
+    expect(sw.mediaStream).toBe(VP8);
+  });
+
+  it("an H.264 broadcast moves on to its track when pictures arrive there", async () => {
+    const { sw, shown, h264 } = await connected();
+    h264.flow();
+    expect(shown).toEqual([VP8, H264]);
+    expect(sw.mediaStream).toBe(H264);
+  });
+
+  it("keeps the last picture of an ad until the first one of the broadcast", async () => {
+    const { shown, vp8, h264, say } = await connected();
+    vp8.flow();
+    say({ type: "codec", video: "H264" });
+    expect(shown).toEqual([VP8]);
+    h264.flow();
+    expect(shown).toEqual([VP8, H264]);
+  });
+
+  it("follows the codec message back to a track that played before", async () => {
+    const { sw, shown, vp8, h264, say } = await connected();
+    vp8.flow();
+    h264.flow();
+    say({ type: "codec", video: "VP8" });
+    expect(sw.mediaStream).toBe(VP8);
+    say({ type: "codec", video: "H264" });
+    expect(shown).toEqual([VP8, H264, VP8, H264]);
+  });
+
+  it("stays on the one track of a server that sends no other", async () => {
+    const { sw, fake } = capturingViewer();
+    await sw.connect(JOIN_SWITCH);
+    fake.fireTrack("video", VP8).flow();
+    fake.channel.onmessage?.({
+      data: '{"type":"codec","video":"H264"}',
+    } as MessageEvent);
+    expect(sw.mediaStream).toBe(VP8);
+  });
+
+  it("says nothing more once disconnected", async () => {
+    const { sw, shown, h264 } = await connected();
+    await sw.disconnect();
+    h264.flow();
+    expect(shown).toEqual([VP8]);
+    expect(sw.mediaStream).toBeNull();
+  });
+});
+
 describe("SwitchViewer default fetch receiver", () => {
   it("uninjected fetch runs with the global receiver", async () => {
     const originalFetch = globalThis.fetch;
@@ -512,6 +602,14 @@ describe("switch helpers", () => {
     expect(isSwitchEndedMessage('{"type":"ended"}')).toBe(true);
     expect(isSwitchEndedMessage('{"type":"caption"}')).toBe(false);
     expect(isSwitchEndedMessage("garbage")).toBe(false);
+  });
+
+  it("parseSwitchCodecMessage reads the two codecs and nothing else", () => {
+    expect(parseSwitchCodecMessage('{"type":"codec","video":"VP8"}')).toBe("VP8");
+    expect(parseSwitchCodecMessage('{"type":"codec","video":"H264"}')).toBe("H264");
+    expect(parseSwitchCodecMessage('{"type":"codec","video":"AV1"}')).toBeNull();
+    expect(parseSwitchCodecMessage('{"type":"ended","video":"VP8"}')).toBeNull();
+    expect(parseSwitchCodecMessage("garbage")).toBeNull();
   });
 
   it("parseSwitchMoveMessage reads the control move shape and nothing else", () => {

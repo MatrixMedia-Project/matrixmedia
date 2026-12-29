@@ -102,7 +102,10 @@ export interface ViewerTrackEvent {
 export interface StreamViewerEvents {
   connected: void;
   track: ViewerTrackEvent;
-  /** A remote track arrived over mm-switch (plain WebRTC transport). */
+  /**
+   * A remote track arrived over mm-switch (plain WebRTC transport), or the
+   * live video moved to another track: a later `video` replaces the one before.
+   */
   switchTrack: SwitchTrackEvent;
   /** A live-caption batch off the mm-switch control channel. */
   switchCaptions: SwitchCaptionSegment[];

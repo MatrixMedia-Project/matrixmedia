@@ -124,10 +124,13 @@ JSON text messages from the switch:
 Ignore any other type. A control channel that opened and then closed means
 the source is gone, unless a `move` came first.
 
-### Known gap in v1.0
+The first codec is not announced. Only the live track gets packets, so show the
+video track that fires `unmute` first, then follow `codec`.
+
+### Reference
 
 The web SDK's `SwitchViewer` (`web/packages/client/src/webrtc/SwitchViewer.ts`)
-offers a single video transceiver and does not act on `codec` messages, so it
-does not meet rules 2 and 3. Do not copy it as a reference for this rule. The
-Flutter SDK's web path (`sdks/flutter/matrixmedia_flutter/lib/src/webrtc_platform_web.dart`)
-implements both.
+and the Flutter SDK's web path
+(`sdks/flutter/matrixmedia_flutter/lib/src/webrtc_platform_web.dart`) follow
+these rules. Older builds of the web SDK offer one video transceiver and play an
+H.264 broadcast as audio only.

@@ -149,6 +149,26 @@ describe('useLiveKitViewer mm-switch audio', () => {
     expect(play.mock.calls.length).toBeGreaterThan(callsAfterJoin);
   });
 
+  it('shows a later video in the same element, instead of the one before', async () => {
+    const { result } = renderHook(() => useLiveKitViewer());
+    await act(async () => {
+      await result.current.connect(join);
+    });
+
+    // An H.264 broadcast: the VP8 track is announced first and stays empty.
+    act(() => {
+      emit('switchTrack', { kind: 'video', mediaStream: fakeStream(false) });
+    });
+    const element = result.current.videoElement;
+    const live = fakeStream(false);
+    act(() => {
+      emit('switchTrack', { kind: 'video', mediaStream: live });
+    });
+
+    expect(result.current.videoElement).toBe(element);
+    expect(element!.srcObject).toBe(live);
+  });
+
   it('does not double-play a stream the video element already carries', async () => {
     const { result } = renderHook(() => useLiveKitViewer());
     await act(async () => {

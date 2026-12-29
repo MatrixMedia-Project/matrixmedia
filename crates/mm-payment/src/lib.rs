@@ -15,6 +15,7 @@
 //!    |--- donations.rs    Donation tier calc, fee calc, processing
 //!    |--- entitlement.rs  Subscription entitlement + moka cache
 //!    |--- subscriptions.rs Subscription state machine
+//!    |--- rate/           What a dollar is worth in sats, for Lightning tips
 //!    |--- stripe/         Stripe Connect + Checkout + Billing + Webhooks
 //!    └--- mock/           Mock provider for testing
 //! ```
@@ -25,6 +26,7 @@ pub mod donations;
 pub mod lnurl;
 pub mod mock;
 pub mod provider;
+pub mod rate;
 pub mod registry;
 pub mod sats;
 pub mod stripe;

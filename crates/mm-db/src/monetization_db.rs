@@ -275,6 +275,24 @@ pub(crate) const TIER_TO_WATCH: &str = "GREATEST(s.min_tier_level,
     (SELECT g.min_tier_level FROM mm_content_gates g
       WHERE $1 AND g.content_type = 'stream' AND g.content_id = s.id))";
 
+/// The donation stored under `idempotency_key`, whatever became of it.
+pub async fn donation_by_idempotency_key(
+    pool: &PgPool,
+    idempotency_key: &str,
+) -> Result<Option<Donation>, MMError> {
+    sqlx::query_as::<_, Donation>(
+        "SELECT id, stream_id, donor_user_id, recipient_user_id, amount_cents,
+                currency, message, tier, pin_duration_secs, stripe_session_id,
+                stripe_payment_intent_id, status, idempotency_key, created_at, bolt11, payment_hash, is_mock,
+                stripe_account_id
+         FROM mm_donations WHERE idempotency_key = $1",
+    )
+    .bind(idempotency_key)
+    .fetch_optional(pool)
+    .await
+    .map_err(db_err)
+}
+
 /// [`TIER_TO_WATCH`] of `stream_id`, read now. A stream that does not exist is an error.
 pub async fn tier_to_watch(
     pool: &PgPool,

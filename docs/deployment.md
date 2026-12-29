@@ -625,6 +625,21 @@ Address (LNURL-pay). There is no operator wallet: a creator without a Lightning 
 cannot receive Lightning tips or paywall payments, and the server answers 412
 `MM_CREATOR_NOT_ONBOARDED`.
 
+Tips are chosen in dollars and paid in sats. How many sats a dollar is comes from the
+dashboard setting `monetization.lightning_sats_per_usd` (applies at once):
+
+- **Empty** (the default): mm-core finds it out. It asks the public price page of
+  [mempool.space](https://mempool.space), whose price is the middle of several exchanges, at most
+  every 10 minutes and only while somebody opens a tip. The page sees your server's address and
+  nothing about users, creators or tips. If it does not answer, the last price is used until it is
+  two hours old; after that apps offer the card only (`MM_RATE_UNAVAILABLE`). The server needs
+  outgoing HTTPS to `mempool.space`, without a proxy.
+- **A number** (10 to 100,000, for example `2000`): always this one, and nobody is asked. Keep it
+  up to date yourself.
+
+Apps that do not send the sats they have shown (`amount_sats`) are still charged 1,500 sats for a
+dollar, whatever the rate is, because that is the number those apps show.
+
 ---
 
 ## 6. Helm / Kubernetes Deployment

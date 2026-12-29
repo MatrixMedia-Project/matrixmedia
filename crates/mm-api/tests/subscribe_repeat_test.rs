@@ -212,6 +212,7 @@ async fn start_with(gate: Option<Arc<Barrier>>, stripe: Option<&StubStripeApi>) 
         stripe_client: stripe.map(|s| stripe::Client::from_url(s.base().as_str(), "sk_test_stub")),
         payment_registry: Some(Arc::new(payments)),
         lnurl_client: mm_payment::lnurl::LnurlPayClient::new(),
+        lightning_rate: mm_payment::rate::LightningRate::without_page(),
         entitlement_service: None,
         redis: None,
         ad_engine: None,

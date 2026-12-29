@@ -6,17 +6,21 @@
 use axum::{
     Json,
     extract::{Path, Query, State},
+    http::HeaderMap,
+    response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::error::ApiError;
+use crate::error::{ApiError, status_for_code};
 use crate::guards::{
     db, entitlement_service, payment_registry, payments_pool, require_donations, require_monetization,
     require_subscriptions,
 };
+use crate::lightning_rate;
 use crate::middleware::{AuthUser, tier_gate};
 use crate::return_pages::{self, CheckoutKind};
 use crate::state::SharedState;
@@ -26,12 +30,14 @@ use mm_core::permissions::TierPermissions;
 use mm_core::types::{StreamId, UserId};
 use mm_db::Database;
 use mm_db::models::{Donation, DonationStatus};
+use mm_db::monetization_db::donation_by_idempotency_key;
 use mm_payment::donations::{calculate_fees, tier_for_amount};
 use mm_payment::lnurl::LnurlError;
 use mm_payment::provider::{
     ChargeMode, CheckoutMode, CheckoutRequest, CheckoutResponse, ConnectAccountType,
     OnboardingRequest,
 };
+use mm_payment::sats::{still_worth, usd_cents_to_sats};
 use mm_payment::subscriptions;
 
 /// What a Lightning tip or share-link paywall answers (412, `CreatorNotOnboarded`) when
@@ -484,6 +490,11 @@ pub struct CreateDonationRequest {
     /// Default keeps existing clients working unchanged.
     #[serde(default = "default_payment_provider")]
     pub payment_provider: String,
+    /// Lightning only: the sats the donor has seen, for exactly which the invoice is made.
+    /// Apps that do not say it are charged at the rate they were built with
+    /// ([`mm_payment::sats::SATS_PER_USD_FOR_OLD_APPS`]).
+    #[serde(default)]
+    pub amount_sats: Option<i64>,
 }
 
 fn default_payment_provider() -> String {
@@ -525,16 +536,132 @@ pub struct LightningInvoice {
     /// QR code as `data:image/svg+xml;base64,...`. Populated by follow-up PR (PR B).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub qr_data_url: Option<String>,
+    /// What the invoice asks for, read from the invoice. Absent when that is no whole number
+    /// of sats, which only happens to a request without `amount_sats`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount_sats: Option<i64>,
+}
+
+/// Why `POST /donations` made no tip.
+pub enum DonationRefused {
+    Error(ApiError),
+    /// The rate moved away from the sats the donor has seen. The app needs the new one.
+    RateChanged {
+        sats_per_usd: i64,
+    },
+}
+
+impl From<MMError> for DonationRefused {
+    fn from(error: MMError) -> Self {
+        Self::Error(error.into())
+    }
+}
+
+impl From<ApiError> for DonationRefused {
+    fn from(error: ApiError) -> Self {
+        Self::Error(error)
+    }
+}
+
+impl IntoResponse for DonationRefused {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Error(error) => error.into_response(),
+            Self::RateChanged { sats_per_usd } => {
+                let body = json!({
+                    "error": ErrorCode::RateChanged,
+                    "message": "The Lightning rate has changed: show the new number of sats before asking again",
+                    "sats_per_usd": sats_per_usd,
+                });
+                (status_for_code(ErrorCode::RateChanged), Json(body)).into_response()
+            }
+        }
+    }
+}
+
+/// The `Idempotency-Key` of a request as it is stored. The donor is part of it, so a key
+/// never leads to somebody else's tip.
+fn stored_idempotency_key(headers: &HeaderMap, donor: &str) -> Result<Option<String>, MMError> {
+    let Some(key) = headers.get("idempotency-key") else {
+        return Ok(None);
+    };
+    let key = key
+        .to_str()
+        .map(str::trim)
+        .ok()
+        .filter(|key| (1..=255).contains(&key.len()))
+        .ok_or_else(|| {
+            MMError::api(
+                ErrorCode::InvalidRequest,
+                "Idempotency-Key must have 1 to 255 plain characters",
+            )
+        })?;
+    let digest = Sha256::digest(format!("{donor}\n{key}"));
+    Ok(Some(format!("tip:{}", hex::encode(digest))))
+}
+
+/// The answer to a tip with `amount_sats`, from its row, so that a repeated request gets the
+/// very same one.
+fn lightning_tip_answer(tip: &Donation) -> Result<CreateDonationResponse, MMError> {
+    let (Some(bolt11), Some(payment_hash)) = (&tip.bolt11, &tip.payment_hash) else {
+        return Err(MMError::Internal(format!(
+            "Lightning tip {} has no invoice",
+            tip.id
+        )));
+    };
+    Ok(CreateDonationResponse {
+        donation_id: tip.id,
+        checkout_url: bolt11.clone(),
+        invoice: Some(LightningInvoice {
+            bolt11: bolt11.clone(),
+            payment_hash: payment_hash.clone(),
+            qr_data_url: None,
+            amount_sats: invoice_sats(bolt11),
+        }),
+        tier: tip.tier.clone(),
+        pin_duration_secs: tip.pin_duration_secs as u32,
+        is_mock: tip.is_mock,
+    })
+}
+
+/// The tip a repeated request already made. The same key with another tip is refused:
+/// neither the old invoice nor a second one is what the donor asked for.
+async fn repeated_tip(
+    pool: &PgPool,
+    idempotency_key: &str,
+    req: &CreateDonationRequest,
+    message: Option<&str>,
+) -> Result<Option<CreateDonationResponse>, MMError> {
+    let Some(tip) = donation_by_idempotency_key(pool, idempotency_key).await? else {
+        return Ok(None);
+    };
+    let answer = lightning_tip_answer(&tip)?;
+    let sats = answer.invoice.as_ref().and_then(|i| i.amount_sats);
+    let same = tip.stream_id == req.stream_id
+        && tip.amount_cents == req.amount_cents
+        && tip.message.as_deref() == message
+        && sats == req.amount_sats;
+    if !same {
+        return Err(MMError::api(
+            ErrorCode::InvalidRequest,
+            "This Idempotency-Key was already used for another tip",
+        ));
+    }
+    Ok(Some(answer))
 }
 
 /// Create a donation to the host of the specified stream.
 ///
 /// Returns a Stripe Checkout URL. The viewer is redirected there to complete payment.
+///
+/// With `amount_sats` nobody is asked for another number of sats than the one they have
+/// seen: when the rate has moved away from it, or is not known, there is no tip.
 pub async fn create_donation(
     auth: AuthUser,
     State(state): State<SharedState>,
+    headers: HeaderMap,
     Json(req): Json<CreateDonationRequest>,
-) -> Result<Json<CreateDonationResponse>, ApiError> {
+) -> Result<Json<CreateDonationResponse>, DonationRefused> {
     require_donations(&state)?;
 
     // E3 moderation: suspended users may not create donations (guard the donor).
@@ -558,7 +685,29 @@ pub async fn create_donation(
     // M7: Sanitize donation message (strip control chars, HTML-escape, fit into 150)
     let message = req
         .message
-        .map(|m| mm_core::validation::sanitize_display_text(&m, 150));
+        .as_deref()
+        .map(|m| mm_core::validation::sanitize_display_text(m, 150));
+
+    // Judged on the rail the donor asked for: the sandbox sends every tip to "mock".
+    if req.amount_sats.is_some() && !asks_for_lightning(&req.payment_provider) {
+        return Err(MMError::api(
+            ErrorCode::InvalidRequest,
+            "amount_sats is only for Lightning tips",
+        )
+        .into());
+    }
+
+    // Before the rate is looked at: a tip that exists stays what it is. Requests without
+    // `amount_sats` never had their key read, and still have not.
+    let repeat_key = match req.amount_sats {
+        Some(_) => stored_idempotency_key(&headers, &auth.user_id.0)?,
+        None => None,
+    };
+    if let Some(key) = &repeat_key
+        && let Some(tip) = repeated_tip(&state.db_pool, key, &req, message.as_deref()).await?
+    {
+        return Ok(Json(tip));
+    }
 
     // Look up the stream to get the host user_id.
     let stream = state
@@ -666,13 +815,24 @@ pub async fn create_donation(
         None
     };
 
+    // Before anything is made. A tip without `amount_sats` needs no rate and never gets
+    // these two answers, which the released apps do not know.
+    if let Some(seen) = req.amount_sats {
+        let sats_per_usd = lightning_rate::current(&state).await?.sats_per_usd;
+        if !still_worth(req.amount_cents, seen, sats_per_usd) {
+            return Err(DonationRefused::RateChanged { sats_per_usd });
+        }
+    }
+
     // Calculate tier and fees.
     let tier_info = tier_for_amount(req.amount_cents);
     let fees = calculate_fees(req.amount_cents, creator.platform_fee_pct);
 
     // Generate donation ID and idempotency key.
     let donation_id = Uuid::new_v4();
-    let idempotency_key = Uuid::new_v4().to_string();
+    let idempotency_key = repeat_key
+        .clone()
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
 
     // Build metadata for the checkout session (Stripe + Lightning both honor it).
     let donor_user_id = auth.user_id.0.clone();
@@ -707,14 +867,16 @@ pub async fn create_donation(
     // mock-tagged row and run the real entitlement side-effects.
     let mock_lightning = mock_user && asks_for_lightning(&req.payment_provider);
     if mock_lightning {
-        let (fake_bolt11, fake_hash) = mock_lightning_invoice(req.amount_cents);
+        let (fake_bolt11, fake_hash) = mock_lightning_invoice(req.amount_cents, req.amount_sats);
         bolt11_for_storage = Some(fake_bolt11);
         payment_hash_for_storage = Some(fake_hash);
     }
     let checkout_resp = if provider == "lightning"
         && let Some(addr) = lnurl_address
     {
-        let amount_sats = mm_payment::sats::usd_cents_to_sats(req.amount_cents);
+        let amount_sats = req
+            .amount_sats
+            .unwrap_or_else(|| usd_cents_to_sats(req.amount_cents));
         if amount_sats <= 0 {
             return Err(
                 MMError::Lightning("amount converts to <= 0 sats".to_owned()).into(),
@@ -727,6 +889,16 @@ pub async fn create_donation(
             .request_invoice(addr, amount_msat, message.as_deref())
             .await
             .map_err(|e| lightning_invoice_error(addr, e))?;
+
+        // The donor has seen a number, so the invoice must ask for exactly that one.
+        // Without `amount_sats` it is passed on as before; `amount_sats` in the answer says
+        // what it asks for.
+        if req.amount_sats.is_some() {
+            mm_payment::bolt11::assert_invoice_amount_sats(&invoice.pr, amount_sats as u64)
+                .map_err(|e| {
+                    lightning_wallet_failed(addr, format!("not the invoice we asked for: {e}"))
+                })?;
+        }
 
         // Parse payment_hash up-front; if the BOLT11 we got back is
         // malformed, we want to fail FAST with a clean error rather than
@@ -780,12 +952,12 @@ pub async fn create_donation(
     // Insert donation row in PG (status: pending).
     let donation = Donation {
         id: donation_id,
-        stream_id: req.stream_id,
+        stream_id: req.stream_id.clone(),
         donor_user_id,
         recipient_user_id: stream.host_user_id,
         amount_cents: req.amount_cents,
         currency: "usd".to_owned(),
-        message,
+        message: message.clone(),
         tier: tier_info.name.to_owned(),
         pin_duration_secs: tier_info.pin_duration_secs as i32,
         stripe_session_id: Some(checkout_resp.session_id.clone()),
@@ -803,7 +975,16 @@ pub async fn create_donation(
         // session's completion can arrive as soon as the row exists.
         stripe_account_id: direct_account.clone(),
     };
-    db.create_donation(&donation).await?;
+    if let Err(error) = db.create_donation(&donation).await {
+        // The same request at the same time was faster: its tip is the tip, and the invoice
+        // made here is shown to nobody.
+        if let Some(key) = &repeat_key
+            && let Some(tip) = repeated_tip(&state.db_pool, key, &req, message.as_deref()).await?
+        {
+            return Ok(Json(tip));
+        }
+        return Err(error.into());
+    }
 
     state.metrics.donations_total.inc();
 
@@ -841,6 +1022,10 @@ pub async fn create_donation(
             .inc_by(req.amount_cents as u64);
     }
 
+    if req.amount_sats.is_some() {
+        return Ok(Json(lightning_tip_answer(&donation)?));
+    }
+
     // Lightning responses surface the BOLT11 + payment hash so the client can
     // render a QR and poll status. Stripe responses omit `invoice` entirely
     // (serde `skip_serializing_if`) — backward-compatible.
@@ -851,6 +1036,7 @@ pub async fn create_donation(
             (bolt11_for_storage.clone(), payment_hash_for_storage.clone())
     {
         Some(LightningInvoice {
+            amount_sats: invoice_sats(&bolt11),
             bolt11,
             payment_hash,
             qr_data_url: None,
@@ -860,6 +1046,7 @@ pub async fn create_donation(
             bolt11: checkout_resp.checkout_url.clone(),
             payment_hash: checkout_resp.session_id.clone(),
             qr_data_url: None, // PR B (qrcode crate) lands separately.
+            amount_sats: invoice_sats(&checkout_resp.checkout_url),
         })
     } else {
         None
@@ -5119,15 +5306,37 @@ async fn authorize_mock_settle(
 /// parses), with the amount + a hash fragment embedded for traceability.
 /// Settlement never goes through the lightning-proof path (no preimage can
 /// match a random hash) — only the mock settle endpoint / auto_settle flip
-/// the mock-tagged row.
-fn mock_lightning_invoice(amount_cents: i64) -> (String, String) {
+/// the mock-tagged row. `sats` are those the donor has seen; without them the invoice looks
+/// as it always did.
+fn mock_lightning_invoice(amount_cents: i64, sats: Option<i64>) -> (String, String) {
     let fake_hash = format!(
         "{}{}",
         Uuid::new_v4().simple(),
         Uuid::new_v4().simple()
     );
-    let fake_bolt11 = format!("lnmock1sandbox{}h{}pp", amount_cents, &fake_hash[..16]);
+    let sats = sats.map(|sats| format!("s{sats}")).unwrap_or_default();
+    let fake_bolt11 = format!("{MOCK_INVOICE}{amount_cents}{sats}h{}pp", &fake_hash[..16]);
     (fake_bolt11, fake_hash)
+}
+
+const MOCK_INVOICE: &str = "lnmock1sandbox";
+
+/// The sats an invoice asks for: what a wallet will pay, whoever wrote it. `None` when it
+/// names no amount or no whole number of sats.
+fn invoice_sats(bolt11: &str) -> Option<i64> {
+    if let Some(mock) = bolt11.strip_prefix(MOCK_INVOICE) {
+        let (amount, _) = mock.split_once('h')?;
+        return match amount.split_once('s') {
+            Some((_, sats)) => sats.parse().ok(),
+            None => amount.parse().ok().map(usd_cents_to_sats),
+        };
+    }
+    let msat = mm_payment::bolt11::invoice_amount_msat(bolt11).ok()??;
+    if msat % 1_000 == 0 {
+        i64::try_from(msat / 1_000).ok()
+    } else {
+        None
+    }
 }
 
 pub fn mock_routes(state: SharedState) -> axum::Router {
@@ -5146,6 +5355,7 @@ pub fn routes(state: SharedState) -> axum::Router {
         .route("/creator/profile", put(update_creator_profile))
         .route("/donations", post(create_donation))
         .route("/donations/{id}/lightning-proof", post(submit_lightning_proof))
+        .route("/lightning/rate", get(lightning_rate::get_lightning_rate))
         .route("/streams/{stream_id}/donations", get(get_donation_feed))
         // Phase 7b: Subscriptions
         .route("/creator/tiers", post(create_tier))
@@ -5500,6 +5710,7 @@ mod tests {
                 bolt11: "lnbc500m1pwabcdef...".to_owned(),
                 payment_hash: "abc123def456".to_owned(),
                 qr_data_url: None,
+                amount_sats: None,
             }),
             tier: "gold".to_owned(),
             pin_duration_secs: 300,
@@ -5522,7 +5733,7 @@ mod tests {
 
     #[test]
     fn mock_lightning_invoice_is_plainly_fake() {
-        let (bolt11, hash) = super::mock_lightning_invoice(500);
+        let (bolt11, hash) = super::mock_lightning_invoice(500, None);
         assert!(
             bolt11.starts_with("lnmock1sandbox500h"),
             "fake invoice must carry the unpayable lnmock prefix + amount: {bolt11}"
@@ -5537,8 +5748,29 @@ mod tests {
         assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
         // Uniqueness: two invoices never share a hash (no preimage can be
         // reused across mock donations).
-        let (_, hash2) = super::mock_lightning_invoice(500);
+        let (_, hash2) = super::mock_lightning_invoice(500, None);
         assert_ne!(hash, hash2);
+    }
+
+    #[test]
+    fn the_sats_of_a_simulated_invoice_are_read_from_it() {
+        assert_eq!(
+            invoice_sats(&mock_lightning_invoice(500, None).0),
+            Some(7_500)
+        );
+        assert_eq!(
+            invoice_sats(&mock_lightning_invoice(500, Some(10_185)).0),
+            Some(10_185)
+        );
+        for none in [
+            "",
+            "lnmock1sandbox",
+            "lnmock1sandboxh",
+            "lnmock1sandbox5sh",
+            "lnbc2500u1junk",
+        ] {
+            assert_eq!(invoice_sats(none), None, "{none}");
+        }
     }
 
     #[test]

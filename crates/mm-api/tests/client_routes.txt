@@ -57,6 +57,7 @@ POST /_mm/client/v1/feed/seen
 # Monetization
 GET /_mm/client/v1/legal
 POST /_mm/client/v1/donations
+GET /_mm/client/v1/lightning/rate
 GET /_mm/client/v1/streams/{stream_id}/donations
 POST /_mm/client/v1/creator/onboard
 GET /_mm/client/v1/creator/profile

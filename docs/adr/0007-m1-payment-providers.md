@@ -43,6 +43,8 @@ The `PaymentProviderRegistry` in `mm-payment/src/registry.rs` still allows addit
 
 For the pilot, the BTC↔USD rate is hardcoded at 1500 sats/USD in `mm-payment/src/lnbits/types.rs`. A live oracle (Coingecko or Kraken) is M3 work.
 
+> December 2026: the real rate is in place (`mm-payment/src/rate`, see "Lightning tips" in `docs/deployment.md`). The 1500 remains only for tips from apps that do not say how many sats they showed.
+
 ## Alternatives considered
 
 - **Lightning-only at M1 launch.** Rejected: locks out fiat-only donors; Stripe is still needed for the credit-card path and for subscription billing.

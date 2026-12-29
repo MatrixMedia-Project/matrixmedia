@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **A Lightning tip is worth its dollars.** The server counted 1,500 sats for a dollar, always; with a
+  dollar at about 2,000 sats, a $5 tip was worth less than $4 to the creator. `GET /_mm/client/v1/lightning/rate`
+  now names the real rate, and `POST /donations` takes the sats the donor has seen (`amount_sats`): the
+  invoice asks for exactly that number, or there is no tip (409 `MM_RATE_CHANGED` with the new rate, 503
+  `MM_RATE_UNAVAILABLE`). With `amount_sats`, a repeated request with the same `Idempotency-Key` gives the
+  same tip. The invoice in the answer has `amount_sats`. The web viewer shows the sats and sends them.
+  - The rate comes from mempool.space, asked at most every 10 minutes and only when somebody needs it, or is
+    a number you set: `monetization.lightning_sats_per_usd` (dashboard, live). See "Lightning tips" in
+    `docs/deployment.md`.
+  - Requests without `amount_sats` are charged as before, because released apps show 1,500 sats for a dollar.
 - **The server tells an app which terms a new person has to accept.** The
   public route `GET /mm/v1/register/terms` answers with the version sign-up
   accepts (`tos_version`) and the operator's documents, in the form of the

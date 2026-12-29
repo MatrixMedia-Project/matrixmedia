@@ -75,6 +75,21 @@ pub fn assert_invoice_amount_sats(bolt11: &str, expected_sats: u64) -> Result<()
     }
 }
 
+/// Whether a wallet still pays an invoice at `now`: until its timestamp plus its expiry,
+/// which is an hour for an invoice that names none (BOLT 11). An end too far away to be
+/// counted is no end anybody can rely on, so the answer is no.
+pub fn can_be_paid_at(
+    bolt11: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<bool, Bolt11Error> {
+    let invoice = Bolt11Invoice::from_str(bolt11.trim())
+        .map_err(|e| Bolt11Error::ParseError(e.to_string()))?;
+    let end = invoice
+        .expires_at()
+        .and_then(|end| i64::try_from(end.as_secs()).ok());
+    Ok(end.is_some_and(|end| now.timestamp() < end))
+}
+
 /// Verify a donor-supplied preimage against the stored `payment_hash`.
 ///
 /// `preimage_hex` must be a 64-char hex string (32 raw bytes — the
@@ -107,6 +122,18 @@ pub(crate) fn build_test_invoice_with_amount(
     payment_hash_bytes: [u8; 32],
     amount_msat: Option<u64>,
 ) -> String {
+    build_test_invoice_of(payment_hash_bytes, amount_msat, None, None)
+}
+
+/// [`build_test_invoice_with_amount`], made at a Unix time (or now) and with an expiry in
+/// seconds (or without one).
+#[cfg(test)]
+fn build_test_invoice_of(
+    payment_hash_bytes: [u8; 32],
+    amount_msat: Option<u64>,
+    made_at: Option<u64>,
+    expiry_secs: Option<u64>,
+) -> String {
     use bitcoin::hashes::Hash as _;
     use bitcoin::secp256k1::{Secp256k1, SecretKey};
     use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
@@ -115,13 +142,17 @@ pub(crate) fn build_test_invoice_with_amount(
         .expect("32-byte slice");
     let secret = SecretKey::from_slice(&[0x42; 32]).unwrap();
     let secp = Secp256k1::new();
+    let made_at = made_at.unwrap_or_else(|| chrono::Utc::now().timestamp() as u64);
 
     let mut builder = InvoiceBuilder::new(Currency::BitcoinTestnet)
         .description("mm-test".to_string())
         .payment_hash(payment_hash)
         .payment_secret(PaymentSecret([0x11; 32]))
-        .current_timestamp()
+        .duration_since_epoch(std::time::Duration::from_secs(made_at))
         .min_final_cltv_expiry_delta(144);
+    if let Some(secs) = expiry_secs {
+        builder = builder.expiry_time(std::time::Duration::from_secs(secs));
+    }
     if let Some(msat) = amount_msat {
         builder = builder.amount_milli_satoshis(msat);
     }
@@ -282,6 +313,38 @@ mod tests {
             assert_invoice_amount_sats(&invoice, 1),
             Err(Bolt11Error::MissingAmount)
         ));
+    }
+
+    #[test]
+    fn an_invoice_can_be_paid_until_its_time_is_over() {
+        use lightning_invoice::DEFAULT_EXPIRY_TIME;
+        let made = 1_798_000_000;
+        let at = |unix| chrono::DateTime::from_timestamp(unix, 0).unwrap();
+        for (expiry, secs) in [
+            // BOLT 11: an invoice that does not say it can be paid for an hour.
+            (None, DEFAULT_EXPIRY_TIME as i64),
+            (Some(60), 60),
+            (Some(86_400), 86_400),
+            (Some(0), 0),
+        ] {
+            let invoice = build_test_invoice_of([0x08; 32], Some(1_000), Some(made), expiry);
+            for (now, payable) in [
+                (made as i64 - 60, true),
+                (made as i64 + secs - 1, true),
+                (made as i64 + secs, false),
+                (made as i64 + secs + 1, false),
+            ] {
+                assert_eq!(
+                    can_be_paid_at(&invoice, at(now)).unwrap(),
+                    payable,
+                    "{expiry:?} at {now}"
+                );
+            }
+        }
+        // An end that cannot be counted, and what is no invoice.
+        let endless = build_test_invoice_of([0x08; 32], None, Some(made), Some(u64::MAX));
+        assert!(!can_be_paid_at(&endless, at(made as i64)).unwrap());
+        assert!(can_be_paid_at("lnmock1sandbox500h", at(0)).is_err());
     }
 
     #[test]

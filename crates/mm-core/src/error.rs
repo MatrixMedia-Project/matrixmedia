@@ -83,6 +83,14 @@ pub enum ErrorCode {
     /// What a dollar is worth in sats is not known at the moment.
     #[serde(rename = "MM_RATE_UNAVAILABLE")]
     RateUnavailable,
+    /// The `Idempotency-Key` belongs to a tip that is paid. Nobody may be asked for the money
+    /// again. The answer names the tip.
+    #[serde(rename = "MM_TIP_ALREADY_PAID")]
+    TipAlreadyPaid,
+    /// The `Idempotency-Key` belongs to a tip whose invoice has expired, or that has failed.
+    /// The next one needs a new key. The answer names the tip.
+    #[serde(rename = "MM_TIP_NOT_PAYABLE")]
+    TipNotPayable,
     #[serde(rename = "MM_INVALID_REQUEST")]
     InvalidRequest,
     /// The ad creative's lifecycle forbids the request (for example, it was deleted). The

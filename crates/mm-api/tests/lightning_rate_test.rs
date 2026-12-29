@@ -13,6 +13,7 @@ mod stub_homeserver;
 
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use api_server::{ApiServer, JWT_KEY, start_custom, user};
 use axum::http::StatusCode;
@@ -126,17 +127,29 @@ impl Wallet {
     }
 }
 
+/// An invoice made now, which can be paid for an hour.
 fn invoice(msat: Option<u64>) -> String {
+    let nobodys = *uuid::Uuid::new_v4().as_bytes();
+    aged_invoice(msat, [nobodys, nobodys].concat(), 0, None)
+}
+
+/// An invoice made `age` seconds ago, paid with `preimage`. Without `expiry` it does not say
+/// for how many seconds it can be paid.
+fn aged_invoice(msat: Option<u64>, preimage: Vec<u8>, age: u64, expiry: Option<u64>) -> String {
     use bitcoin::hashes::{Hash as _, sha256};
     use bitcoin::secp256k1::{Secp256k1, SecretKey};
     use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
     let secret = SecretKey::from_slice(&[0x42; 32]).unwrap();
+    let now = chrono::Utc::now().timestamp() as u64;
     let mut invoice = InvoiceBuilder::new(Currency::BitcoinTestnet)
         .description("lightning-rate-test".to_string())
-        .payment_hash(sha256::Hash::hash(uuid::Uuid::new_v4().as_bytes()))
+        .payment_hash(sha256::Hash::hash(&preimage))
         .payment_secret(PaymentSecret([0x11; 32]))
-        .current_timestamp()
+        .duration_since_epoch(Duration::from_secs(now - age))
         .min_final_cltv_expiry_delta(144);
+    if let Some(expiry) = expiry {
+        invoice = invoice.expiry_time(Duration::from_secs(expiry));
+    }
     if let Some(msat) = msat {
         invoice = invoice.amount_milli_satoshis(msat);
     }
@@ -212,6 +225,35 @@ impl Rig {
             .await
             .expect("count")
     }
+
+    async fn status(&self, tip: &Value) -> String {
+        sqlx::query_scalar("SELECT status FROM mm_donations WHERE id = $1::uuid")
+            .bind(tip["donation_id"].as_str())
+            .fetch_one(&self.s.pool)
+            .await
+            .expect("status")
+    }
+
+    /// How many times the sandbox has settled something by itself for `donor`.
+    async fn settled_by_itself(&self, donor: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM mm_security_audit
+             WHERE user_id = $1 AND event_type = 'payments_mock.auto_settle'",
+        )
+        .bind(donor)
+        .fetch_one(&self.s.pool)
+        .await
+        .expect("audit")
+    }
+
+    /// The donor's wallet shows that it has paid.
+    async fn prove(&self, donor: &str, tip: &Value, preimage: &[u8]) {
+        let id = tip["donation_id"].as_str().unwrap();
+        let path = format!("/donations/{id}/lightning-proof");
+        let proof = json!({ "preimage": hex::encode(preimage) });
+        let (status, body) = self.s.call("POST", &path, Some(donor), Some(proof)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
 }
 
 /// A $5 Lightning tip as the released apps send it.
@@ -243,6 +285,24 @@ fn rate_changed(sats_per_usd: i64) -> Value {
         "message": "The Lightning rate has changed: show the new number of sats before asking again",
         "sats_per_usd": sats_per_usd,
     })
+}
+
+fn already_paid(tip: &Value) -> (StatusCode, Value) {
+    let body = json!({
+        "error": "MM_TIP_ALREADY_PAID",
+        "message": "This tip is already paid",
+        "donation_id": tip["donation_id"],
+    });
+    (StatusCode::CONFLICT, body)
+}
+
+fn not_payable(tip: &Value) -> (StatusCode, Value) {
+    let body = json!({
+        "error": "MM_TIP_NOT_PAYABLE",
+        "message": "The invoice of this tip can no longer be paid",
+        "donation_id": tip["donation_id"],
+    });
+    (StatusCode::CONFLICT, body)
 }
 
 #[tokio::test]
@@ -580,6 +640,152 @@ async fn requests_at_the_same_time_with_one_key_give_one_tip() {
     assert_eq!(a.0, StatusCode::OK, "{}", a.1);
     assert_eq!((&a, &a), (&b, &c));
     assert_eq!(rig.stored(&stream).await, 1);
+}
+
+/// Nobody is sent to an invoice that no wallet can pay any more. The next tip needs a new key.
+#[tokio::test]
+async fn a_repeated_request_never_gives_an_invoice_whose_time_is_over() {
+    let Some(rig) = rig(PRICE).await else { return };
+    let preimage = [0x5A; 32];
+    for (age, expiry, payable) in [
+        (3_000, None, true),
+        (3_601, None, false),
+        (3_601, Some(7_200), true),
+        (601, Some(600), false),
+        (0, Some(0), false),
+    ] {
+        let wallet =
+            Wallet::writing(move |msat| aged_invoice(Some(msat), preimage.into(), age, expiry))
+                .await;
+        let stream = rig.stream(&wallet.address).await;
+        let (donor, tip) = (user("donor"), tip_of(&stream, 10_185));
+        let (status, first) = rig.tip(&donor, &tip, Some("one")).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        let again = rig.tip(&donor, &tip, Some("one")).await;
+        if payable {
+            assert_eq!(again, (StatusCode::OK, first), "{age} of {expiry:?}");
+            continue;
+        }
+        assert_eq!(again, not_payable(&first), "{age} of {expiry:?}");
+        assert_eq!((rig.stored(&stream).await, wallet.asked().len()), (1, 1));
+        let (status, next) = rig.tip(&donor, &tip, Some("two")).await;
+        assert_eq!(status, StatusCode::OK, "{next}");
+        assert_ne!(next["donation_id"], first["donation_id"]);
+
+        // It may have been paid in time, and the proof comes only now.
+        assert_eq!(rig.status(&first).await, "pending");
+        rig.prove(&donor, &first, &preimage).await;
+        let again = rig.tip(&donor, &tip, Some("one")).await;
+        assert_eq!(again, already_paid(&first));
+    }
+}
+
+/// The money is never asked for a second time.
+#[tokio::test]
+async fn a_repeated_request_for_a_tip_that_is_done_gives_no_invoice() {
+    let Some(rig) = rig(PRICE).await else { return };
+    let preimage = [0x5B; 32];
+    let wallet =
+        Wallet::writing(move |msat| aged_invoice(Some(msat), preimage.into(), 0, None)).await;
+    let stream = rig.stream(&wallet.address).await;
+    let (donor, tip) = (user("donor"), tip_of(&stream, 10_185));
+    let (_, first) = rig.tip(&donor, &tip, Some("one")).await;
+    rig.prove(&donor, &first, &preimage).await;
+    // Also when there is no rate.
+    for cents in [PRICE, 0] {
+        rig.page.cents.store(cents, Ordering::SeqCst);
+        let again = rig.tip(&donor, &tip, Some("one")).await;
+        assert_eq!(again, already_paid(&first));
+    }
+    // Another tip under the same key is still a mistake of the app, not a paid tip.
+    let (status, body) = rig.tip(&donor, &tip_of(&stream, 10_200), Some("one")).await;
+    assert_eq!(
+        (status, &body["error"]),
+        (StatusCode::BAD_REQUEST, &json!("MM_INVALID_REQUEST"))
+    );
+
+    for status in ["failed", "refunded"] {
+        sqlx::query("UPDATE mm_donations SET status = $1 WHERE id = $2::uuid")
+            .bind(status)
+            .bind(first["donation_id"].as_str())
+            .execute(&rig.s.pool)
+            .await
+            .expect("status");
+        let again = rig.tip(&donor, &tip, Some("one")).await;
+        assert_eq!(again, not_payable(&first), "{status}");
+    }
+    assert_eq!((rig.stored(&stream).await, wallet.asked().len()), (1, 1));
+}
+
+/// The first request can end after the tip is stored and before it is settled. A test account
+/// that settles by itself then gets it settled by the next one, once.
+#[tokio::test]
+async fn a_repeated_request_settles_what_the_first_one_left() {
+    let Some(rig) = rig(PRICE).await else { return };
+    let stream = rig.stream("sats@127.0.0.1:9").await;
+    let (donor, tip) = (rig.sandbox_donor().await, tip_of(&stream, 10_185));
+    let by_itself = async |on| {
+        let set = rig.s.db.set_mock_payments(&donor, true, on, "test").await;
+        set.expect("sandbox");
+    };
+    let (status, first) = rig.tip(&donor, &tip, Some("one")).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    // The simulated card counts its sessions from 0 after every start of the server.
+    let (_, older) = rig.tip(&rig.sandbox_donor().await, &tip, None).await;
+    sqlx::query(
+        "UPDATE mm_donations SET stripe_session_id =
+             (SELECT stripe_session_id FROM mm_donations WHERE id = $1::uuid)
+         WHERE id = $2::uuid",
+    )
+    .bind(first["donation_id"].as_str())
+    .bind(older["donation_id"].as_str())
+    .execute(&rig.s.pool)
+    .await
+    .expect("the same session");
+    // The time of an invoice that nobody can pay is never over.
+    assert_eq!(
+        rig.tip(&donor, &tip, Some("one")).await,
+        (StatusCode::OK, first.clone())
+    );
+
+    by_itself(true).await;
+    let ask = || rig.tip(&donor, &tip, Some("one"));
+    let (a, b, c, d) = tokio::join!(ask(), ask(), ask(), ask());
+    for again in [a, b, c, d] {
+        assert_eq!(again, already_paid(&first));
+    }
+    assert_eq!(rig.status(&first).await, "succeeded");
+    assert_eq!(rig.settled_by_itself(&donor).await, 1);
+    assert_eq!(rig.status(&older).await, "pending", "somebody else's tip");
+
+    // The same at the first moment: one tip, settled once, and one invoice.
+    let ask = || rig.tip(&donor, &tip, Some("two"));
+    let (a, b, c) = tokio::join!(ask(), ask(), ask());
+    let (made, others): (Vec<_>, Vec<_>) = [a, b, c]
+        .into_iter()
+        .partition(|(status, _)| status.is_success());
+    assert_eq!((made.len(), others.len()), (1, 2), "{made:?} {others:?}");
+    for other in others {
+        assert_eq!(other, already_paid(&made[0].1));
+    }
+    assert_eq!(rig.settled_by_itself(&donor).await, 2);
+
+    // Settled by hand is paid too.
+    by_itself(false).await;
+    let (_, third) = rig.tip(&donor, &tip, Some("three")).await;
+    let settle = json!({ "donation_id": third["donation_id"] });
+    let (status, body) = rig
+        .s
+        .call("POST", "/mock/settle", Some(&donor), Some(settle))
+        .await;
+    assert_eq!(
+        (status, &body["status"]),
+        (StatusCode::OK, &json!("succeeded")),
+        "{body}"
+    );
+    let again = rig.tip(&donor, &tip, Some("three")).await;
+    assert_eq!(again, already_paid(&third));
+    assert_eq!(rig.stored(&stream).await, 4);
 }
 
 /// A test account needs no wallet and moves no money, but it hears about the rate like

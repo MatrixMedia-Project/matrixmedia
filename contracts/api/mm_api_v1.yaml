@@ -197,6 +197,8 @@ components:
         - MM_INVALID_LIGHTNING_ADDRESS
         - MM_RATE_CHANGED
         - MM_RATE_UNAVAILABLE
+        - MM_TIP_ALREADY_PAID
+        - MM_TIP_NOT_PAYABLE
         - MM_INVALID_REQUEST
         - MM_AD_CONFLICT
         - M_HONEYPOT_FILLED
@@ -1154,6 +1156,19 @@ components:
           type: integer
           format: int64
           description: Whole sats for one US dollar, now.
+
+    RepeatedTipError:
+      type: object
+      description: The error envelope, with the tip that the `Idempotency-Key` belongs to.
+      required: [error, message, donation_id]
+      properties:
+        error:
+          $ref: "#/components/schemas/ErrorCode"
+        message:
+          type: string
+        donation_id:
+          type: string
+          format: uuid
 
     LightningInvoice:
       type: object
@@ -4261,11 +4276,23 @@ paths:
           required: false
           description: |
             Read only together with `amount_sats`. A repeated request of the same
-            donor with the same key gives the same tip and the same invoice, also
-            when the rate has moved or is not known any more; with another stream,
-            amount or message it is refused with `400`. Use a new key (UUID v4
-            recommended, at most 255 characters) for every tip. Without
-            `amount_sats` the header is ignored and every request is a new tip.
+            donor with the same key never makes a second tip. While the first one
+            waits for its payment and its invoice has not expired, the answer is
+            the same tip with the same invoice, also when the rate has moved or is
+            not known any more. After that there is no invoice, but `409`:
+
+            - `MM_TIP_ALREADY_PAID`: show the tip as sent, and do not ask for the
+              money again.
+            - `MM_TIP_NOT_PAYABLE`: the invoice has expired, or the tip has failed
+              or was refunded. A new tip needs a new key and the donor's
+              confirmation. The server learns of a payment only by its proof: if
+              the donor may have paid the old invoice in time, send that proof to
+              `POST /donations/{donation_id}/lightning-proof` first.
+
+            With another stream, amount or message the key is refused with `400`.
+            Use a new key (UUID v4 recommended, at most 255 characters) for every
+            tip. Without `amount_sats` the header is ignored and every request is
+            a new tip.
           schema:
             type: string
             format: uuid
@@ -4341,16 +4368,35 @@ paths:
           $ref: "#/components/responses/StreamNotFound"
         "409":
           description: |
-            Only with `amount_sats`: `amount_cents` are now worth a number of sats
-            more than 3 %, and more than one sat, away from it. No tip was created.
+            Only with `amount_sats`. No tip was created.
+
+            - `MM_RATE_CHANGED`: `amount_cents` are now worth a number of sats more
+              than 3 %, and more than one sat, away from it.
+            - `MM_TIP_ALREADY_PAID`, `MM_TIP_NOT_PAYABLE`: the `Idempotency-Key`
+              belongs to a tip that is paid, or that can no longer be paid; see
+              there.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/RateChangedError"
-              example:
-                error: MM_RATE_CHANGED
-                message: "The Lightning rate has changed: show the new number of sats before asking again"
-                sats_per_usd: 2100
+                oneOf:
+                  - $ref: "#/components/schemas/RateChangedError"
+                  - $ref: "#/components/schemas/RepeatedTipError"
+              examples:
+                rate_changed:
+                  value:
+                    error: MM_RATE_CHANGED
+                    message: "The Lightning rate has changed: show the new number of sats before asking again"
+                    sats_per_usd: 2100
+                already_paid:
+                  value:
+                    error: MM_TIP_ALREADY_PAID
+                    message: "This tip is already paid"
+                    donation_id: "0b1f6d0e-7a53-4d0c-9d5e-2c1f0a9b8e77"
+                not_payable:
+                  value:
+                    error: MM_TIP_NOT_PAYABLE
+                    message: "The invoice of this tip can no longer be paid"
+                    donation_id: "0b1f6d0e-7a53-4d0c-9d5e-2c1f0a9b8e77"
         "429":
           $ref: "#/components/responses/RateLimited"
         "501":

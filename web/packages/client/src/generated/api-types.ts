@@ -2487,8 +2487,9 @@ export interface components {
              * Format: int64
              * @description Only with `payment_provider: "lightning"`: the number of sats the
              *     donor has seen, counted with `GET /lightning/rate`. The invoice asks
-             *     for exactly this number. It may be up to 3 % away from what
-             *     `amount_cents` are worth now; further away the answer is `409`.
+             *     for exactly this number. It may be up to 3 %, or one sat where that
+             *     is more, away from what `amount_cents` are worth now; further away
+             *     the answer is `409`.
              *
              *     Every client that shows sats must send it. Without it (or with
              *     `null`) the server counts 1,500 sats for a dollar, whatever the real
@@ -5150,7 +5151,7 @@ export interface operations {
             404: components["responses"]["StreamNotFound"];
             /**
              * @description Only with `amount_sats`: `amount_cents` are now worth a number of sats
-             *     more than 3 % away from it. No tip was created.
+             *     more than 3 %, and more than one sat, away from it. No tip was created.
              */
             409: {
                 headers: {

@@ -52,6 +52,8 @@ pub enum ApplyClass {
 pub enum ValueKind {
     Bool,
     Int { min: i64, max: i64 },
+    /// Whole number or null.
+    OptInt { min: i64, max: i64 },
     Float { min: f64, max: f64 },
     /// Free text, may be empty.
     Text,
@@ -231,6 +233,9 @@ fn validate_kind(kind: ValueKind, v: &Value, allow_userinfo: bool) -> Result<(),
             }
             Ok(())
         }
+        ValueKind::OptInt { min, max } => {
+            if v.is_null() { Ok(()) } else { validate_kind(ValueKind::Int { min, max }, v, allow_userinfo) }
+        }
         ValueKind::Float { min, max } => {
             let n = v.as_f64().ok_or("expected a number")?;
             if !(min..=max).contains(&n) {
@@ -292,6 +297,22 @@ mod tests {
     }
 
     #[test]
+    fn the_lightning_rate_is_a_live_number_that_may_be_empty() {
+        let def = find("monetization.lightning_sats_per_usd").expect("registered");
+        assert_eq!((def.class, def.group, def.secret), (ApplyClass::Live, Group::Monetization, false));
+        assert_eq!((def.get)(&Config::default()), Value::Null, "the server finds it out itself");
+        for fine in [json!(null), json!(2037)] {
+            let mut config = Config::default();
+            assert!(def.validate(&fine).is_ok(), "{fine}");
+            (def.set)(&mut config, fine.clone()).unwrap();
+            assert_eq!((def.get)(&config), fine);
+        }
+        for wrong in [json!(0), json!(-1), json!(100_001), json!(2037.5), json!("2037"), json!("")] {
+            assert!(def.validate(&wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
     fn keys_are_unique() {
         let mut seen = std::collections::BTreeSet::new();
         for d in registry() {
@@ -329,6 +350,11 @@ mod tests {
             (ValueKind::Int { min: 1, max: 5 }, json!(6), false),
             (ValueKind::Int { min: 1, max: 5 }, json!(0), false),
             (ValueKind::Int { min: 1, max: 5 }, json!(1.5), false),
+            (ValueKind::OptInt { min: 1, max: 5 }, json!(5), true),
+            (ValueKind::OptInt { min: 1, max: 5 }, json!(null), true),
+            (ValueKind::OptInt { min: 1, max: 5 }, json!(6), false),
+            (ValueKind::OptInt { min: 1, max: 5 }, json!("5"), false),
+            (ValueKind::Int { min: 1, max: 5 }, json!(null), false),
             (ValueKind::Float { min: 0.0, max: 0.5 }, json!(0.5), true),
             (ValueKind::Float { min: 0.0, max: 0.5 }, json!(0.51), false),
             (ValueKind::Float { min: 0.1, max: 0.5 }, json!(0.05), false),

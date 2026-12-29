@@ -102,6 +102,11 @@ describe('settings model', () => {
     expect(validateValue({ type: 'int', min: 60, max: 100 }, 59)).toMatch(/between 60 and 100/);
     expect(validateValue({ type: 'int', min: 60, max: 100 }, 1.5)).toMatch(/whole number/);
     expect(validateValue({ type: 'int', min: 60, max: 100 }, null)).toMatch(/whole number/);
+    expect(validateValue({ type: 'opt_int', min: 10, max: 100 }, 10)).toBeNull();
+    expect(validateValue({ type: 'opt_int', min: 10, max: 100 }, null)).toBeNull();
+    expect(validateValue({ type: 'opt_int', min: 10, max: 100 }, 101)).toMatch(/between 10 and 100/);
+    expect(validateValue({ type: 'opt_int', min: 10, max: 100 }, 10.5)).toMatch(/whole number/);
+    expect(validateValue({ type: 'opt_int', min: 10, max: 100 }, '10')).toMatch(/whole number/);
     expect(validateValue({ type: 'float', min: 0, max: 0.5 }, 0.5)).toBeNull();
     expect(validateValue({ type: 'url' }, 'ftp://x')).toMatch(/http/);
     expect(validateValue({ type: 'url' }, 'https://a.example')).toBeNull();

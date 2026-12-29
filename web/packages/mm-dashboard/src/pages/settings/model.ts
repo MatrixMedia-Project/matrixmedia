@@ -256,6 +256,8 @@ export function validateValue(kind: ValueKind, v: SettingValue, secret = false):
     case 'int':
       if (typeof v !== 'number' || !Number.isInteger(v)) return 'expected a whole number';
       return v < kind.min || v > kind.max ? `must be between ${kind.min} and ${kind.max}` : null;
+    case 'opt_int':
+      return v === null ? null : validateValue({ ...kind, type: 'int' }, v);
     case 'float':
       if (typeof v !== 'number' || Number.isNaN(v)) return 'expected a number';
       return v < kind.min || v > kind.max ? `must be between ${kind.min} and ${kind.max}` : null;

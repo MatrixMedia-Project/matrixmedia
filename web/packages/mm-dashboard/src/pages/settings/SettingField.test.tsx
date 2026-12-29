@@ -68,6 +68,34 @@ describe('SettingField', () => {
     expect(screen.getByRole('alert').textContent).toMatch(/between 60 and 604800/);
   });
 
+  describe('a number that may be empty', () => {
+    const key = 'monetization.lightning_sats_per_usd';
+    const rate = schema({ key, kind: { type: 'opt_int', min: 10, max: 100_000 } });
+
+    it('takes a number, and empty as "none"', () => {
+      const { onChange } = setup(rate, view({ value: 2037 }));
+      const input = screen.getByLabelText<HTMLInputElement>(key);
+      expect(input.value).toBe('2037');
+      fireEvent.change(input, { target: { value: '1800' } });
+      expect(onChange).toHaveBeenLastCalledWith(key, 1800);
+      fireEvent.change(input, { target: { value: '' } });
+      expect(onChange).toHaveBeenLastCalledWith(key, null);
+      expect(screen.queryByRole('alert')).toBeNull();
+    });
+
+    it('does not take a slip of the keyboard for empty', () => {
+      // A number input reports '' for text it cannot read, and only `badInput` tells.
+      const calls = renderStateful(rate, view({ value: null }));
+      const input = screen.getByLabelText<HTMLInputElement>(key);
+      fireEvent.change(input, { target: { value: '20' } });
+      Object.defineProperty(input, 'validity', { value: { badInput: true } });
+      fireEvent.change(input, { target: { value: '' } });
+      expect(calls[calls.length - 1]?.[1]).not.toBeNull();
+      expect(calls[calls.length - 1]?.[1]).not.toBeUndefined();
+      expect(screen.getByRole('alert').textContent).toMatch(/whole number/);
+    });
+  });
+
   it('renders bootstrap settings read-only with the reason', () => {
     const s = schema({ key: 'server.admin_bind', class: { kind: 'bootstrap', reason: 'set with --admin-bind' } });
     setup(s, view({ value: '0.0.0.0:6168', source: 'env' }));

@@ -18,15 +18,21 @@ pub fn usd_cents_to_sats(cents: i64) -> i64 {
 /// rate moves while somebody writes a message.
 const MAX_MOVED_PCT: i128 = 3;
 
+/// One sat, in hundredths: this far apart is always fine. Apps show whole sats, and where a
+/// dollar is few of them that alone can be more than [`MAX_MOVED_PCT`].
+const ONE_SAT: i128 = 100;
+
 /// Whether the `sats` a donor saw are still what `cents` are worth at `sats_per_usd`.
 pub fn still_worth(cents: i64, sats: i64, sats_per_usd: i64) -> bool {
+    if sats <= 0 {
+        return false;
+    }
     // Both in hundredths of a sat: no division, so nothing is rounded.
     let worth = i128::from(cents) * i128::from(sats_per_usd);
     let seen = i128::from(sats) * 100;
-    let apart = (seen - worth).abs().checked_mul(100);
-    apart
-        .zip(worth.checked_mul(MAX_MOVED_PCT))
-        .is_some_and(|(apart, most)| apart <= most)
+    let apart = (seen - worth).abs();
+    let moved = apart.checked_mul(100).zip(worth.checked_mul(MAX_MOVED_PCT));
+    apart <= ONE_SAT || moved.is_some_and(|(apart, most)| apart <= most)
 }
 
 #[cfg(test)]
@@ -71,22 +77,43 @@ mod tests {
         assert!(!still_worth(i64::MAX, 1, i64::MAX));
     }
 
-    /// A phone rounds to whole sats, or to whole cents where people choose sats.
+    /// An app rounds to whole sats, or to whole cents where people choose sats. Every amount
+    /// the database takes, at both ends of the allowed rates and between them.
     #[test]
     fn rounding_in_an_app_is_never_a_moved_rate() {
-        for rate in [100, 1_000, 2_037, 9_999, 100_000] {
-            for cents in 100..=10_000 {
+        for rate in [10, 11, 33, 99, 100, 1_500, 2_037, 9_999, 99_999, 100_000] {
+            for cents in 100..=100_000 {
                 let worth = cents * rate;
-                assert!(
-                    still_worth(cents, worth / 100, rate),
-                    "{cents} at {rate}, cut"
-                );
-                assert!(
-                    still_worth(cents, (worth + 99) / 100, rate),
-                    "{cents} at {rate}, up"
-                );
+                for (sats, how) in [
+                    (worth / 100, "sats cut"),
+                    ((worth + 50) / 100, "sats rounded"),
+                    ((worth + 99) / 100, "sats up"),
+                    // The most and the fewest sats that somebody can choose for these cents.
+                    ((worth + rate - 1) / 100, "cents cut"),
+                    ((worth - rate) / 100 + 1, "cents up"),
+                ] {
+                    assert!(
+                        still_worth(cents, sats, rate),
+                        "{cents} at {rate}, {how}: {sats}"
+                    );
+                }
             }
         }
         assert!(still_worth(245, 5_000, 2_037), "5,000 sats are $2.45");
+    }
+
+    /// Where a dollar is few sats, one sat is more than 3 %.
+    #[test]
+    fn one_sat_is_rounding_and_two_are_not() {
+        // $1.05 at 10 sats for a dollar is ten and a half.
+        for (sats, fits) in [(9, false), (10, true), (11, true), (12, false)] {
+            assert_eq!(still_worth(105, sats, 10), fits, "{sats}");
+        }
+        for (sats, fits) in [(8, false), (9, true), (10, true), (11, true), (12, false)] {
+            assert_eq!(still_worth(100, sats, 10), fits, "{sats}");
+        }
+        // Nothing is never what a tip is worth.
+        assert!(!still_worth(5, 0, 10));
+        assert!(!still_worth(1, -1, 10));
     }
 }

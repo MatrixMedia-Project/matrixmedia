@@ -416,6 +416,26 @@ async fn a_rate_that_moved_away_or_is_not_known_makes_no_tip() {
     assert_eq!((blind.stored(&stream).await, wallet.asked().len()), (0, 1));
 }
 
+/// At the lowest rate a sat is ten cents: rounding alone is more than 3 %, and an app that
+/// counts again gets the same number again.
+#[tokio::test]
+async fn rounding_to_whole_sats_is_no_moved_rate() {
+    let Some(rig) = rig(0).await else { return };
+    rig.fix_rate(Some(10));
+    let wallet = Wallet::open(0).await;
+    let stream = rig.stream(&wallet.address).await;
+    for (sats, status) in [(11, StatusCode::OK), (12, StatusCode::CONFLICT)] {
+        let mut tip = tip_of(&stream, sats);
+        tip["amount_cents"] = json!(105);
+        let (got, body) = rig.tip(&user("donor"), &tip, None).await;
+        assert_eq!(got, status, "{sats}: {body}");
+    }
+    assert_eq!(
+        (rig.stored(&stream).await, wallet.asked()),
+        (1, vec![11_000])
+    );
+}
+
 #[tokio::test]
 async fn sats_are_for_lightning_only() {
     let Some(rig) = rig(PRICE).await else { return };

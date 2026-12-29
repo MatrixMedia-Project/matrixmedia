@@ -462,6 +462,7 @@ pub async fn run(
         } else {
             mm_payment::lnurl::LnurlPayClient::new()
         },
+        lightning_rate: mm_payment::rate::LightningRate::from_mempool_space(),
         entitlement_service,
         redis: redis_cache,
         ad_engine,

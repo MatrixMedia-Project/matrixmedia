@@ -76,6 +76,13 @@ pub enum ErrorCode {
     InvalidPaymentProvider,
     #[serde(rename = "MM_INVALID_LIGHTNING_ADDRESS")]
     InvalidLightningAddress,
+    /// The dollar rate moved away from the sats a Lightning donor has seen. The answer names
+    /// the rate now.
+    #[serde(rename = "MM_RATE_CHANGED")]
+    RateChanged,
+    /// What a dollar is worth in sats is not known at the moment.
+    #[serde(rename = "MM_RATE_UNAVAILABLE")]
+    RateUnavailable,
     #[serde(rename = "MM_INVALID_REQUEST")]
     InvalidRequest,
     /// The ad creative's lifecycle forbids the request (for example, it was deleted). The

@@ -1322,9 +1322,39 @@ export interface paths {
          *     a Matrix donation event for the overlay (`com.matrixmedia.donation` while
          *     the legacy contract is active, `dev.matrixmedia.donation` after; ADR-0011).
          *
+         *     **Sats.** A client that shows sats asks `GET /lightning/rate`, shows the
+         *     number and sends it as `amount_sats`. When the rate has moved on
+         *     meanwhile there is no tip: show the new number and wait for the donor to
+         *     confirm it.
+         *
          *     **Rate limit:** 5 requests per minute per user.
          */
         post: operations["createDonation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/lightning/rate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * What a dollar is worth in sats
+         * @description For showing the sats of a Lightning tip before it is made; see `amount_sats`
+         *     of `POST /donations`. The operator can fix the rate
+         *     (`monetization.lightning_sats_per_usd`). Otherwise the server takes the price
+         *     of mempool.space, asks for it at most every 10 minutes and only when somebody
+         *     needs the rate, and uses it until it is two hours old while there is no newer
+         *     one. Servers before this route answer `404`.
+         */
+        get: operations["getLightningRate"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1852,7 +1882,7 @@ export interface components {
          * @description Machine-readable error code.
          * @enum {string}
          */
-        ErrorCode: "MM_NOT_FOUND" | "MM_STREAM_ACTIVE" | "MM_STREAM_ENDED" | "MM_ROOM_FULL" | "MM_RATE_LIMITED" | "MM_SFU_UNAVAILABLE" | "MM_HOMESERVER_UNREACHABLE" | "MM_FORBIDDEN" | "MM_FEATURE_DISABLED" | "MM_INTERNAL" | "MM_MONETIZATION_DISABLED" | "MM_CREATOR_NOT_ONBOARDED" | "MM_INVALID_AMOUNT" | "MM_PAYMENT_FAILED" | "MM_WEBHOOK_INVALID" | "MM_INVALID_TOKEN" | "MM_INSUFFICIENT_TIER" | "MM_CONTENT_GATED" | "MM_PAYMENT_REQUIRED" | "MM_PERMISSION_DENIED" | "MM_TIER_TOO_LOW" | "MM_SUBSCRIPTIONS_DISABLED" | "MM_TIER_LIMIT_REACHED" | "MM_ALREADY_SUBSCRIBED" | "MM_BALANCE_TOO_LOW" | "MM_INVALID_PAYMENT_PROVIDER" | "MM_INVALID_LIGHTNING_ADDRESS" | "MM_INVALID_REQUEST" | "MM_AD_CONFLICT" | "M_HONEYPOT_FILLED" | "M_USERNAME_RESERVED" | "M_LIMIT_EXCEEDED" | "M_USERNAME_INVALID" | "M_USERNAME_TAKEN" | "MM_SETTINGS_READ_ONLY" | "MM_SETTINGS_NO_KEY" | "MM_SETTINGS_INVALID" | "MM_SETTINGS_CONFLICT" | "MM_SETTINGS_LOCKOUT" | "MM_SETTINGS_REENTER_SECRETS" | "MM_AD_UPLOAD_REJECTED" | "MM_AD_UPLOAD_TIMEOUT";
+        ErrorCode: "MM_NOT_FOUND" | "MM_STREAM_ACTIVE" | "MM_STREAM_ENDED" | "MM_ROOM_FULL" | "MM_RATE_LIMITED" | "MM_SFU_UNAVAILABLE" | "MM_HOMESERVER_UNREACHABLE" | "MM_FORBIDDEN" | "MM_FEATURE_DISABLED" | "MM_INTERNAL" | "MM_MONETIZATION_DISABLED" | "MM_CREATOR_NOT_ONBOARDED" | "MM_INVALID_AMOUNT" | "MM_PAYMENT_FAILED" | "MM_WEBHOOK_INVALID" | "MM_INVALID_TOKEN" | "MM_INSUFFICIENT_TIER" | "MM_CONTENT_GATED" | "MM_PAYMENT_REQUIRED" | "MM_PERMISSION_DENIED" | "MM_TIER_TOO_LOW" | "MM_SUBSCRIPTIONS_DISABLED" | "MM_TIER_LIMIT_REACHED" | "MM_ALREADY_SUBSCRIBED" | "MM_BALANCE_TOO_LOW" | "MM_INVALID_PAYMENT_PROVIDER" | "MM_INVALID_LIGHTNING_ADDRESS" | "MM_RATE_CHANGED" | "MM_RATE_UNAVAILABLE" | "MM_INVALID_REQUEST" | "MM_AD_CONFLICT" | "M_HONEYPOT_FILLED" | "M_USERNAME_RESERVED" | "M_LIMIT_EXCEEDED" | "M_USERNAME_INVALID" | "M_USERNAME_TAKEN" | "MM_SETTINGS_READ_ONLY" | "MM_SETTINGS_NO_KEY" | "MM_SETTINGS_INVALID" | "MM_SETTINGS_CONFLICT" | "MM_SETTINGS_LOCKOUT" | "MM_SETTINGS_REENTER_SECRETS" | "MM_AD_UPLOAD_REJECTED" | "MM_AD_UPLOAD_TIMEOUT";
         OpenIdToken: {
             /** @description OpenID access token issued by the Matrix homeserver. */
             access_token: string;
@@ -2448,6 +2478,50 @@ export interface components {
             amount_cents: number;
             /** @description Optional message displayed in the overlay. */
             message?: string;
+            /**
+             * @description How the tip is paid: `stripe` (card) or `lightning` (short: `ln`).
+             * @default stripe
+             */
+            payment_provider: string;
+            /**
+             * Format: int64
+             * @description Only with `payment_provider: "lightning"`: the number of sats the
+             *     donor has seen, counted with `GET /lightning/rate`. The invoice asks
+             *     for exactly this number. It may be up to 3 % away from what
+             *     `amount_cents` are worth now; further away the answer is `409`.
+             *
+             *     Every client that shows sats must send it. Without it (or with
+             *     `null`) the server counts 1,500 sats for a dollar, whatever the real
+             *     rate is: the first released apps show that number.
+             */
+            amount_sats?: number | null;
+        };
+        LightningRate: {
+            /**
+             * Format: int64
+             * @description Whole sats for one US dollar. The sats of a tip are `amount_cents * sats_per_usd / 100`, rounded.
+             */
+            sats_per_usd: number;
+            /**
+             * Format: date-time
+             * @description Since when the server's price page has this price, in UTC. With a rate fixed by the operator: now. It can be up to two hours old while there is no newer one.
+             */
+            as_of: string;
+            /**
+             * Format: int64
+             * @description For how many seconds, from this answer on, asking again brings nothing newer.
+             */
+            valid_secs: number;
+        };
+        /** @description The error envelope, with the rate that is current now. */
+        RateChangedError: {
+            error: components["schemas"]["ErrorCode"];
+            message: string;
+            /**
+             * Format: int64
+             * @description Whole sats for one US dollar, now.
+             */
+            sats_per_usd: number;
         };
         /**
          * @description Lightning invoice metadata returned for
@@ -2460,8 +2534,13 @@ export interface components {
         LightningInvoice: {
             /** @description BOLT11 invoice string (e.g. `lnbc500m1...`). */
             bolt11: string;
-            /** @description Payment hash (hex) of the invoice. */
+            /** @description Payment hash (hex) of the invoice. For a tip without `amount_sats` that is not simulated, this is the `donation_id` instead, as it was before `amount_sats` existed. */
             payment_hash: string;
+            /**
+             * Format: int64
+             * @description The sats the invoice asks for, read from the invoice. With `amount_sats` in the request it is always that number. Missing when the invoice names no amount or a part of a sat, which can only happen to a request without `amount_sats`.
+             */
+            amount_sats?: number;
             /** @description QR code as `data:image/svg+xml;base64,...`. */
             qr_data_url?: string | null;
         };
@@ -5000,8 +5079,16 @@ export interface operations {
     createDonation: {
         parameters: {
             query?: never;
-            header: {
-                "Idempotency-Key": string;
+            header?: {
+                /**
+                 * @description Read only together with `amount_sats`. A repeated request of the same
+                 *     donor with the same key gives the same tip and the same invoice, also
+                 *     when the rate has moved or is not known any more; with another stream,
+                 *     amount or message it is refused with `400`. Use a new key (UUID v4
+                 *     recommended, at most 255 characters) for every tip. Without
+                 *     `amount_sats` the header is ignored and every request is a new tip.
+                 */
+                "Idempotency-Key"?: string;
             };
             path?: never;
             cookie?: never;
@@ -5024,7 +5111,9 @@ export interface operations {
             /**
              * @description Invalid amount, stream not active, or an unusable `payment_provider`
              *     (`MM_INVALID_PAYMENT_PROVIDER`), which includes `lightning` when the
-             *     host turned Lightning tips off for this stream.
+             *     host turned Lightning tips off for this stream. `MM_INVALID_REQUEST`:
+             *     `amount_sats` with a card tip, or an `Idempotency-Key` that was
+             *     already used for another tip.
              */
             400: {
                 headers: {
@@ -5060,6 +5149,25 @@ export interface operations {
             };
             404: components["responses"]["StreamNotFound"];
             /**
+             * @description Only with `amount_sats`: `amount_cents` are now worth a number of sats
+             *     more than 3 % away from it. No tip was created.
+             */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "error": "MM_RATE_CHANGED",
+                     *       "message": "The Lightning rate has changed: show the new number of sats before asking again",
+                     *       "sats_per_usd": 2100
+                     *     }
+                     */
+                    "application/json": components["schemas"]["RateChangedError"];
+                };
+            };
+            /**
              * @description The creator cannot take this kind of payment yet: they have not
              *     completed Stripe onboarding, or (for `payment_provider: "lightning"`)
              *     they have not added a Lightning Address.
@@ -5081,6 +5189,68 @@ export interface operations {
             };
             429: components["responses"]["RateLimited"];
             501: components["responses"]["MonetizationDisabled"];
+            /**
+             * @description Only with `amount_sats`: the rate is not known at the moment. No tip
+             *     was created. Card tips are not affected.
+             */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "error": "MM_RATE_UNAVAILABLE",
+                     *       "message": "The price for Lightning is not known at the moment"
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getLightningRate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The rate. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "sats_per_usd": 2037,
+                     *       "as_of": "2026-12-28T19:50:00Z",
+                     *       "valid_secs": 600
+                     *     }
+                     */
+                    "application/json": components["schemas"]["LightningRate"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            501: components["responses"]["MonetizationDisabled"];
+            /** @description The rate is not known at the moment. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "error": "MM_RATE_UNAVAILABLE",
+                     *       "message": "The price for Lightning is not known at the moment"
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     getDonationFeed: {

@@ -12,6 +12,7 @@ use mm_matrix::client::HomeserverClient;
 use mm_payment::EntitlementService;
 use mm_payment::PaymentProviderRegistry;
 use mm_payment::lnurl::LnurlPayClient;
+use mm_payment::rate::LightningRate;
 use mm_sfu::SfuAdapter;
 use sqlx::PgPool;
 
@@ -56,6 +57,9 @@ pub struct AppState {
     /// stateless); only used when `monetization.enabled` and the creator has
     /// `lightning_address` set.
     pub lnurl_client: LnurlPayClient,
+    /// What a dollar is worth in sats, for Lightning tips. It calls no other host before
+    /// somebody needs the rate. Handlers read it through `lightning_rate::current`.
+    pub lightning_rate: LightningRate,
     /// Entitlement service for subscription-based content gating.
     /// `None` when `monetization.enabled = false` or subscriptions disabled.
     pub entitlement_service: Option<Arc<EntitlementService>>,

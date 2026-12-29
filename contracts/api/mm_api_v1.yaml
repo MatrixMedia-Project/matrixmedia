@@ -195,6 +195,8 @@ components:
         - MM_BALANCE_TOO_LOW
         - MM_INVALID_PAYMENT_PROVIDER
         - MM_INVALID_LIGHTNING_ADDRESS
+        - MM_RATE_CHANGED
+        - MM_RATE_UNAVAILABLE
         - MM_INVALID_REQUEST
         - MM_AD_CONFLICT
         - M_HONEYPOT_FILLED
@@ -1093,6 +1095,64 @@ components:
           type: string
           maxLength: 150
           description: Optional message displayed in the overlay.
+        payment_provider:
+          type: string
+          default: stripe
+          description: >-
+            How the tip is paid: `stripe` (card) or `lightning` (short: `ln`).
+        amount_sats:
+          type: ["integer", "null"]
+          format: int64
+          description: |
+            Only with `payment_provider: "lightning"`: the number of sats the
+            donor has seen, counted with `GET /lightning/rate`. The invoice asks
+            for exactly this number. It may be up to 3 % away from what
+            `amount_cents` are worth now; further away the answer is `409`.
+
+            Every client that shows sats must send it. Without it (or with
+            `null`) the server counts 1,500 sats for a dollar, whatever the real
+            rate is: the first released apps show that number.
+
+    LightningRate:
+      type: object
+      required: [sats_per_usd, as_of, valid_secs]
+      properties:
+        sats_per_usd:
+          type: integer
+          format: int64
+          minimum: 1
+          description: >-
+            Whole sats for one US dollar. The sats of a tip are
+            `amount_cents * sats_per_usd / 100`, rounded.
+        as_of:
+          type: string
+          format: date-time
+          description: >-
+            Since when the server's price page has this price, in UTC. With a
+            rate fixed by the operator: now. It can be up to two hours old while
+            there is no newer one.
+        valid_secs:
+          type: integer
+          format: int64
+          minimum: 60
+          maximum: 600
+          description: >-
+            For how many seconds, from this answer on, asking again brings
+            nothing newer.
+
+    RateChangedError:
+      type: object
+      description: The error envelope, with the rate that is current now.
+      required: [error, message, sats_per_usd]
+      properties:
+        error:
+          $ref: "#/components/schemas/ErrorCode"
+        message:
+          type: string
+        sats_per_usd:
+          type: integer
+          format: int64
+          description: Whole sats for one US dollar, now.
 
     LightningInvoice:
       type: object
@@ -1112,7 +1172,18 @@ components:
           description: BOLT11 invoice string (e.g. `lnbc500m1...`).
         payment_hash:
           type: string
-          description: Payment hash (hex) of the invoice.
+          description: >-
+            Payment hash (hex) of the invoice. For a tip without `amount_sats`
+            that is not simulated, this is the `donation_id` instead, as it was
+            before `amount_sats` existed.
+        amount_sats:
+          type: integer
+          format: int64
+          description: >-
+            The sats the invoice asks for, read from the invoice. With
+            `amount_sats` in the request it is always that number. Missing when
+            the invoice names no amount or a part of a sat, which can only happen
+            to a request without `amount_sats`.
         qr_data_url:
           type: ["string", "null"]
           description: QR code as `data:image/svg+xml;base64,...`.
@@ -4175,13 +4246,25 @@ paths:
         a Matrix donation event for the overlay (`com.matrixmedia.donation` while
         the legacy contract is active, `dev.matrixmedia.donation` after; ADR-0011).
 
+        **Sats.** A client that shows sats asks `GET /lightning/rate`, shows the
+        number and sends it as `amount_sats`. When the rate has moved on
+        meanwhile there is no tip: show the new number and wait for the donor to
+        confirm it.
+
         **Rate limit:** 5 requests per minute per user.
       security:
         - mm_jwt: []
       parameters:
         - name: Idempotency-Key
           in: header
-          required: true
+          required: false
+          description: |
+            Read only together with `amount_sats`. A repeated request of the same
+            donor with the same key gives the same tip and the same invoice, also
+            when the rate has moved or is not known any more; with another stream,
+            amount or message it is refused with `400`. Use a new key (UUID v4
+            recommended, at most 255 characters) for every tip. Without
+            `amount_sats` the header is ignored and every request is a new tip.
           schema:
             type: string
             format: uuid
@@ -4202,7 +4285,9 @@ paths:
           description: |
             Invalid amount, stream not active, or an unusable `payment_provider`
             (`MM_INVALID_PAYMENT_PROVIDER`), which includes `lightning` when the
-            host turned Lightning tips off for this stream.
+            host turned Lightning tips off for this stream. `MM_INVALID_REQUEST`:
+            `amount_sats` with a card tip, or an `Idempotency-Key` that was
+            already used for another tip.
           content:
             application/json:
               schema:
@@ -4240,10 +4325,72 @@ paths:
                 retry_after_ms: null
         "404":
           $ref: "#/components/responses/StreamNotFound"
+        "409":
+          description: |
+            Only with `amount_sats`: `amount_cents` are now worth a number of sats
+            more than 3 % away from it. No tip was created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RateChangedError"
+              example:
+                error: MM_RATE_CHANGED
+                message: "The Lightning rate has changed: show the new number of sats before asking again"
+                sats_per_usd: 2100
         "429":
           $ref: "#/components/responses/RateLimited"
         "501":
           $ref: "#/components/responses/MonetizationDisabled"
+        "503":
+          description: |
+            Only with `amount_sats`: the rate is not known at the moment. No tip
+            was created. Card tips are not affected.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: MM_RATE_UNAVAILABLE
+                message: "The price for Lightning is not known at the moment"
+
+  /_mm/client/v1/lightning/rate:
+    get:
+      operationId: getLightningRate
+      tags: [monetization-viewer]
+      summary: What a dollar is worth in sats
+      description: |
+        For showing the sats of a Lightning tip before it is made; see `amount_sats`
+        of `POST /donations`. The operator can fix the rate
+        (`monetization.lightning_sats_per_usd`). Otherwise the server takes the price
+        of mempool.space, asks for it at most every 10 minutes and only when somebody
+        needs the rate, and uses it until it is two hours old while there is no newer
+        one. Servers before this route answer `404`.
+      security:
+        - mm_jwt: []
+      responses:
+        "200":
+          description: The rate.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LightningRate"
+              example:
+                sats_per_usd: 2037
+                as_of: "2026-12-28T19:50:00Z"
+                valid_secs: 600
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "501":
+          $ref: "#/components/responses/MonetizationDisabled"
+        "503":
+          description: The rate is not known at the moment.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: MM_RATE_UNAVAILABLE
+                message: "The price for Lightning is not known at the moment"
 
   /_mm/client/v1/streams/{stream_id}/donations:
     get:

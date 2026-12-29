@@ -144,6 +144,7 @@ pub async fn start_custom(
         stripe_client: None,
         payment_registry: None,
         lnurl_client: mm_payment::lnurl::LnurlPayClient::new(),
+        lightning_rate: mm_payment::rate::LightningRate::without_page(),
         entitlement_service: Some(Arc::new(EntitlementService::new(pool.clone(), None, None))),
         redis: None,
         ad_engine: None,

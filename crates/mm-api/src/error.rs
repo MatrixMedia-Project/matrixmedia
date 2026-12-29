@@ -18,7 +18,7 @@ impl From<MMError> for ApiError {
 }
 
 /// Map [`ErrorCode`] to an HTTP status code.
-fn status_for_code(code: ErrorCode) -> StatusCode {
+pub(crate) fn status_for_code(code: ErrorCode) -> StatusCode {
     match code {
         ErrorCode::NotFound => StatusCode::NOT_FOUND,
         ErrorCode::StreamActive | ErrorCode::RoomFull => StatusCode::CONFLICT,
@@ -49,6 +49,8 @@ fn status_for_code(code: ErrorCode) -> StatusCode {
         ErrorCode::BalanceTooLow => StatusCode::PAYMENT_REQUIRED,
         ErrorCode::InvalidPaymentProvider => StatusCode::BAD_REQUEST,
         ErrorCode::InvalidLightningAddress => StatusCode::BAD_REQUEST,
+        ErrorCode::RateChanged => StatusCode::CONFLICT,
+        ErrorCode::RateUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         ErrorCode::InvalidRequest => StatusCode::BAD_REQUEST,
         ErrorCode::AdConflict => StatusCode::CONFLICT,
         ErrorCode::HoneypotFilled => StatusCode::UNPROCESSABLE_ENTITY,   // 422

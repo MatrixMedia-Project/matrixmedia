@@ -96,6 +96,9 @@ const FROM_SERVER: Record<ServerErrorCode, ErrorCode> = {
   MM_TIER_LIMIT_REACHED: "unknown",
   // A live subscription to this creator already exists; manage it, don't retry.
   MM_ALREADY_SUBSCRIBED: "unknown",
+  // Lightning tips: show the new number of sats, or offer the card.
+  MM_RATE_CHANGED: "unknown",
+  MM_RATE_UNAVAILABLE: "unknown",
   M_USERNAME_RESERVED: "unknown",
   M_USERNAME_TAKEN: "unknown",
   MM_SFU_UNAVAILABLE: "unknown",
@@ -713,6 +716,8 @@ export interface LightningInvoiceWire {
   bolt11: string;
   /** Payment hash (hex), used for status polling. */
   payment_hash: string;
+  /** The sats the invoice asks for; missing when that is no whole number. */
+  amount_sats?: number;
   /** QR code as `data:image/svg+xml;base64,...`. */
   qr_data_url?: string | null;
 }

@@ -98,6 +98,7 @@ async fn start_on(surface: Surface) -> Option<String> {
         stripe_client: None,
         payment_registry: None,
         lnurl_client: mm_payment::lnurl::LnurlPayClient::new(),
+        lightning_rate: mm_payment::rate::LightningRate::without_page(),
         entitlement_service: None,
         redis: None,
         ad_engine: None,

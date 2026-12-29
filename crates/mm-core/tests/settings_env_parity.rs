@@ -20,7 +20,7 @@ use serde_json::Value;
 fn sample(kind: ValueKind, default: &Value) -> String {
     match kind {
         ValueKind::Bool => if default.as_bool() == Some(true) { "false".into() } else { "true".into() },
-        ValueKind::Int { min, max } => {
+        ValueKind::Int { min, max } | ValueKind::OptInt { min, max } => {
             let d = default.as_i64().unwrap_or(min);
             (if d < max { d + 1 } else { d - 1 }).to_string()
         }
@@ -44,7 +44,7 @@ fn sample(kind: ValueKind, default: &Value) -> String {
 fn expected(kind: ValueKind, value: &str) -> Value {
     match kind {
         ValueKind::Bool => Value::Bool(value.parse::<bool>().expect("sample bool parses")),
-        ValueKind::Int { .. } => Value::from(value.parse::<i64>().expect("sample int parses")),
+        ValueKind::Int { .. } | ValueKind::OptInt { .. } => Value::from(value.parse::<i64>().expect("sample int parses")),
         ValueKind::Float { .. } => Value::from(value.parse::<f64>().expect("sample float parses")),
         ValueKind::Text
         | ValueKind::OptText

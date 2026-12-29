@@ -526,7 +526,7 @@ fn different(key: &str, kind: ValueKind, current: &Value) -> Value {
         ("fleet.credit_notify_at", _) => json!(["500"]),
         (_, ValueKind::List) => json!(["s.example"]),
         (_, ValueKind::Bool) => json!(!current.as_bool().unwrap()),
-        (_, ValueKind::Int { min, max }) => json!(if current.as_i64() == Some(min) { max } else { min }),
+        (_, ValueKind::Int { min, max } | ValueKind::OptInt { min, max }) => json!(if current.as_i64() == Some(min) { max } else { min }),
         (_, ValueKind::Float { min, max }) => json!(if current.as_f64() == Some(min) { max } else { min }),
         (_, ValueKind::Url | ValueKind::OptUrl) => json!("https://sample.example"),
         (_, ValueKind::Choice { options }) => json!(options.iter().find(|o| current.as_str() != Some(**o)).unwrap()),

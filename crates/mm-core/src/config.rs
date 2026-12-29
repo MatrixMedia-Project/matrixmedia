@@ -905,6 +905,10 @@ impl Default for AdvertisingConfig {
     }
 }
 
+/// The sats a dollar can be: a bitcoin between $1,000 and $10,000,000. Outside of it a
+/// price is a mistake, whether a page named it or a person typed it.
+pub const LIGHTNING_SATS_PER_USD: std::ops::RangeInclusive<i64> = 10..=100_000;
+
 /// Monetization configuration.
 ///
 /// When `enabled = false` (default), no PG connection is opened, no Stripe
@@ -930,6 +934,11 @@ pub struct MonetizationConfig {
     /// Maximum donation in cents (default 10000 = $100.00).
     #[serde(default = "default_max_donation_cents")]
     pub max_donation_cents: i64,
+
+    /// How many sats a dollar is, fixed by the operator (see [`LIGHTNING_SATS_PER_USD`]).
+    /// Unset (the default): the server asks mempool.space when somebody needs it.
+    #[serde(default)]
+    pub lightning_sats_per_usd: Option<i64>,
 
     /// Optional platform fee on tips and subscriptions, as a fraction
     /// (0.10 = 10%). Defaults to 0.0: creators keep everything unless the
@@ -1022,7 +1031,7 @@ pub struct MonetizationConfig {
 
 redacting_debug!(MonetizationConfig {
     enabled, donations_enabled, subscriptions_enabled, min_donation_cents, max_donation_cents,
-    platform_fee_pct, creator_terms_url, subscriber_terms_url, #[secret] postgres_url, #[secret] stripe_secret_key,
+    lightning_sats_per_usd, platform_fee_pct, creator_terms_url, subscriber_terms_url, #[secret] postgres_url, #[secret] stripe_secret_key,
     #[secret] stripe_publishable_key, #[secret] webhook_signing_secret,
     #[secret] connect_webhook_signing_secret, stripe_connect_mode, stripe_api_base,
     #[secret] redis_url, lnbits_enabled, lnbits_url, #[secret] lnbits_invoice_key,
@@ -1037,6 +1046,7 @@ impl Default for MonetizationConfig {
             subscriptions_enabled: false,
             min_donation_cents: 100,
             max_donation_cents: 10000,
+            lightning_sats_per_usd: None,
             platform_fee_pct: 0.0,
             creator_terms_url: None,
             subscriber_terms_url: None,
@@ -1163,6 +1173,16 @@ impl MonetizationConfig {
         }
         if self.max_donation_cents < self.min_donation_cents {
             return Err("max_donation_cents must be >= min_donation_cents".into());
+        }
+        if self
+            .lightning_sats_per_usd
+            .is_some_and(|sats| !LIGHTNING_SATS_PER_USD.contains(&sats))
+        {
+            return Err(format!(
+                "lightning_sats_per_usd must be {}-{}: how many sats a dollar is, not the price of a bitcoin",
+                LIGHTNING_SATS_PER_USD.start(),
+                LIGHTNING_SATS_PER_USD.end()
+            ));
         }
 
         // Real-money safety: when a LIVE Stripe key is configured (anything but a
@@ -3435,6 +3455,21 @@ max_bitrate = 1000000
     }
 
     #[test]
+    fn a_fixed_lightning_rate_has_to_be_possible() {
+        let with = |rate| MonetizationConfig {
+            lightning_sats_per_usd: rate,
+            ..connect_ready()
+        };
+        for fine in [None, Some(10), Some(2_037), Some(100_000)] {
+            assert!(with(fine).validate().is_ok(), "{fine:?}");
+        }
+        for wrong in [-2_037, 0, 9, 100_001] {
+            let err = with(Some(wrong)).validate().unwrap_err();
+            assert!(err.contains("lightning_sats_per_usd"), "{wrong}: {err}");
+        }
+    }
+
+    #[test]
     fn test_monetization_config_validate_happy_path() {
         let cfg = MonetizationConfig {
             enabled: true,
@@ -3442,6 +3477,7 @@ max_bitrate = 1000000
             subscriptions_enabled: false,
             min_donation_cents: 100,
             max_donation_cents: 10000,
+            lightning_sats_per_usd: Some(2037),
             platform_fee_pct: 0.10,
             creator_terms_url: None,
             subscriber_terms_url: None,

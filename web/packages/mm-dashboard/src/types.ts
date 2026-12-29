@@ -547,6 +547,7 @@ export type ApplyClass =
 export type ValueKind =
   | { type: 'bool' }
   | { type: 'int'; min: number; max: number }
+  | { type: 'opt_int'; min: number; max: number }
   | { type: 'float'; min: number; max: number }
   | { type: 'text' }
   | { type: 'opt_text' }

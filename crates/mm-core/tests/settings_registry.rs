@@ -280,6 +280,9 @@ fn set_writes_a_distinct_value() {
                 let n = default_v.as_i64().expect("Int default is an int");
                 Value::from(if n != min { min } else { max })
             }
+            ValueKind::OptInt { min, max } => {
+                Value::from(if default_v.as_i64() != Some(min) { min } else { max })
+            }
             ValueKind::Float { min, max } => {
                 let n = default_v.as_f64().expect("Float default is a float");
                 Value::from(if n != min { min } else { max })

@@ -83,6 +83,22 @@ function Input({ id, kind, value, placeholder, onChange }: {
           onChange={(e) => onChange(e.target.value === '' ? null : Number(e.target.value))}
         />
       );
+    case 'opt_int':
+      return (
+        <input
+          id={id}
+          type="number"
+          min={kind.min}
+          max={kind.max}
+          step={1}
+          defaultValue={typeof value === 'number' ? value : ''}
+          // Text the browser cannot read as a number is reported as '' too. Here empty has a
+          // meaning of its own, so such text is passed on as text, which no number setting takes.
+          onChange={(e) =>
+            onChange(e.target.value !== '' ? Number(e.target.value) : e.target.validity.badInput ? 'not a number' : null)
+          }
+        />
+      );
     case 'choice': {
       // A withheld/unknown choice must show an empty placeholder selected, never silently
       // default to options[0] (which would look like a real, chosen value). The initial

@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use super::ValueKind::{Bool, List, OptText, OptUrl, Text, Url};
 use super::{ApplyClass, Excluded, SettingDef, ValueKind, http_url};
-use crate::config::Config;
+use crate::config::{Config, LIGHTNING_SATS_PER_USD};
 
 const LIVE: ApplyClass = ApplyClass::Live;
 const RESTART: ApplyClass = ApplyClass::Restart;
@@ -331,6 +331,10 @@ pub(super) fn all() -> Vec<SettingDef> {
             "Smallest donation, in cents."),
         setting!(monetization.max_donation_cents; Monetization, int(100, 100_000_000), LIVE, secret: false, env: None,
             "Largest donation, in cents."),
+        setting!(monetization.lightning_sats_per_usd; Monetization,
+            ValueKind::OptInt { min: *LIGHTNING_SATS_PER_USD.start(), max: *LIGHTNING_SATS_PER_USD.end() },
+            LIVE, secret: false, env: None,
+            "How many sats a dollar is, for Lightning tips (not the price of a bitcoin). Empty = the server finds it out: it asks mempool.space, at most every 10 minutes and only when somebody needs it. A number = always this one; keep it up to date yourself."),
         setting!(monetization.platform_fee_pct; Monetization, ValueKind::Float { min: 0.0, max: 0.5 }, LIVE, secret: false,
             env: Some("MM_MONETIZATION_PLATFORM_FEE_PCT"), "Optional platform fee on tips and subscriptions, as a fraction (0.10 = 10%). Default 0: creators keep everything."),
         setting!(monetization.creator_terms_url; Monetization, OptUrl, LIVE, secret: false, env: Some("MM_CREATOR_TERMS_URL"),

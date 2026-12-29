@@ -1882,7 +1882,7 @@ export interface components {
          * @description Machine-readable error code.
          * @enum {string}
          */
-        ErrorCode: "MM_NOT_FOUND" | "MM_STREAM_ACTIVE" | "MM_STREAM_ENDED" | "MM_ROOM_FULL" | "MM_RATE_LIMITED" | "MM_SFU_UNAVAILABLE" | "MM_HOMESERVER_UNREACHABLE" | "MM_FORBIDDEN" | "MM_FEATURE_DISABLED" | "MM_INTERNAL" | "MM_MONETIZATION_DISABLED" | "MM_CREATOR_NOT_ONBOARDED" | "MM_INVALID_AMOUNT" | "MM_PAYMENT_FAILED" | "MM_WEBHOOK_INVALID" | "MM_INVALID_TOKEN" | "MM_INSUFFICIENT_TIER" | "MM_CONTENT_GATED" | "MM_PAYMENT_REQUIRED" | "MM_PERMISSION_DENIED" | "MM_TIER_TOO_LOW" | "MM_SUBSCRIPTIONS_DISABLED" | "MM_TIER_LIMIT_REACHED" | "MM_ALREADY_SUBSCRIBED" | "MM_BALANCE_TOO_LOW" | "MM_INVALID_PAYMENT_PROVIDER" | "MM_INVALID_LIGHTNING_ADDRESS" | "MM_RATE_CHANGED" | "MM_RATE_UNAVAILABLE" | "MM_INVALID_REQUEST" | "MM_AD_CONFLICT" | "M_HONEYPOT_FILLED" | "M_USERNAME_RESERVED" | "M_LIMIT_EXCEEDED" | "M_USERNAME_INVALID" | "M_USERNAME_TAKEN" | "MM_SETTINGS_READ_ONLY" | "MM_SETTINGS_NO_KEY" | "MM_SETTINGS_INVALID" | "MM_SETTINGS_CONFLICT" | "MM_SETTINGS_LOCKOUT" | "MM_SETTINGS_REENTER_SECRETS" | "MM_AD_UPLOAD_REJECTED" | "MM_AD_UPLOAD_TIMEOUT";
+        ErrorCode: "MM_NOT_FOUND" | "MM_STREAM_ACTIVE" | "MM_STREAM_ENDED" | "MM_ROOM_FULL" | "MM_RATE_LIMITED" | "MM_SFU_UNAVAILABLE" | "MM_HOMESERVER_UNREACHABLE" | "MM_FORBIDDEN" | "MM_FEATURE_DISABLED" | "MM_INTERNAL" | "MM_MONETIZATION_DISABLED" | "MM_CREATOR_NOT_ONBOARDED" | "MM_INVALID_AMOUNT" | "MM_PAYMENT_FAILED" | "MM_WEBHOOK_INVALID" | "MM_INVALID_TOKEN" | "MM_INSUFFICIENT_TIER" | "MM_CONTENT_GATED" | "MM_PAYMENT_REQUIRED" | "MM_PERMISSION_DENIED" | "MM_TIER_TOO_LOW" | "MM_SUBSCRIPTIONS_DISABLED" | "MM_TIER_LIMIT_REACHED" | "MM_ALREADY_SUBSCRIBED" | "MM_BALANCE_TOO_LOW" | "MM_INVALID_PAYMENT_PROVIDER" | "MM_INVALID_LIGHTNING_ADDRESS" | "MM_RATE_CHANGED" | "MM_RATE_UNAVAILABLE" | "MM_TIP_ALREADY_PAID" | "MM_TIP_NOT_PAYABLE" | "MM_INVALID_REQUEST" | "MM_AD_CONFLICT" | "M_HONEYPOT_FILLED" | "M_USERNAME_RESERVED" | "M_LIMIT_EXCEEDED" | "M_USERNAME_INVALID" | "M_USERNAME_TAKEN" | "MM_SETTINGS_READ_ONLY" | "MM_SETTINGS_NO_KEY" | "MM_SETTINGS_INVALID" | "MM_SETTINGS_CONFLICT" | "MM_SETTINGS_LOCKOUT" | "MM_SETTINGS_REENTER_SECRETS" | "MM_AD_UPLOAD_REJECTED" | "MM_AD_UPLOAD_TIMEOUT";
         OpenIdToken: {
             /** @description OpenID access token issued by the Matrix homeserver. */
             access_token: string;
@@ -2523,6 +2523,13 @@ export interface components {
              * @description Whole sats for one US dollar, now.
              */
             sats_per_usd: number;
+        };
+        /** @description The error envelope, with the tip that the `Idempotency-Key` belongs to. */
+        RepeatedTipError: {
+            error: components["schemas"]["ErrorCode"];
+            message: string;
+            /** Format: uuid */
+            donation_id: string;
         };
         /**
          * @description Lightning invoice metadata returned for
@@ -5083,11 +5090,23 @@ export interface operations {
             header?: {
                 /**
                  * @description Read only together with `amount_sats`. A repeated request of the same
-                 *     donor with the same key gives the same tip and the same invoice, also
-                 *     when the rate has moved or is not known any more; with another stream,
-                 *     amount or message it is refused with `400`. Use a new key (UUID v4
-                 *     recommended, at most 255 characters) for every tip. Without
-                 *     `amount_sats` the header is ignored and every request is a new tip.
+                 *     donor with the same key never makes a second tip. While the first one
+                 *     waits for its payment and its invoice has not expired, the answer is
+                 *     the same tip with the same invoice, also when the rate has moved or is
+                 *     not known any more. After that there is no invoice, but `409`:
+                 *
+                 *     - `MM_TIP_ALREADY_PAID`: show the tip as sent, and do not ask for the
+                 *       money again.
+                 *     - `MM_TIP_NOT_PAYABLE`: the invoice has expired, or the tip has failed
+                 *       or was refunded. A new tip needs a new key and the donor's
+                 *       confirmation. The server learns of a payment only by its proof: if
+                 *       the donor may have paid the old invoice in time, send that proof to
+                 *       `POST /donations/{donation_id}/lightning-proof` first.
+                 *
+                 *     With another stream, amount or message the key is refused with `400`.
+                 *     Use a new key (UUID v4 recommended, at most 255 characters) for every
+                 *     tip. Without `amount_sats` the header is ignored and every request is
+                 *     a new tip.
                  */
                 "Idempotency-Key"?: string;
             };
@@ -5170,22 +5189,20 @@ export interface operations {
             };
             404: components["responses"]["StreamNotFound"];
             /**
-             * @description Only with `amount_sats`: `amount_cents` are now worth a number of sats
-             *     more than 3 %, and more than one sat, away from it. No tip was created.
+             * @description Only with `amount_sats`. No tip was created.
+             *
+             *     - `MM_RATE_CHANGED`: `amount_cents` are now worth a number of sats more
+             *       than 3 %, and more than one sat, away from it.
+             *     - `MM_TIP_ALREADY_PAID`, `MM_TIP_NOT_PAYABLE`: the `Idempotency-Key`
+             *       belongs to a tip that is paid, or that can no longer be paid; see
+             *       there.
              */
             409: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    /**
-                     * @example {
-                     *       "error": "MM_RATE_CHANGED",
-                     *       "message": "The Lightning rate has changed: show the new number of sats before asking again",
-                     *       "sats_per_usd": 2100
-                     *     }
-                     */
-                    "application/json": components["schemas"]["RateChangedError"];
+                    "application/json": components["schemas"]["RateChangedError"] | components["schemas"]["RepeatedTipError"];
                 };
             };
             /**

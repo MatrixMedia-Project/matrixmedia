@@ -13,7 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now names the real rate, and `POST /donations` takes the sats the donor has seen (`amount_sats`): the
   invoice asks for exactly that number, or there is no tip (409 `MM_RATE_CHANGED` with the new rate, 503
   `MM_RATE_UNAVAILABLE`). With `amount_sats`, a repeated request with the same `Idempotency-Key` gives the
-  same tip. The invoice in the answer has `amount_sats`. The web viewer shows the sats and sends them.
+  same tip while its invoice can still be paid; after that it is 409 `MM_TIP_ALREADY_PAID` or
+  `MM_TIP_NOT_PAYABLE`, and no invoice. The invoice in the answer has `amount_sats`. The web viewer shows
+  the sats and sends them.
   - The rate comes from mempool.space, asked at most every 10 minutes and only when somebody needs it, or is
     a number you set: `monetization.lightning_sats_per_usd` (dashboard, live). See "Lightning tips" in
     `docs/deployment.md`.

@@ -99,6 +99,9 @@ const FROM_SERVER: Record<ServerErrorCode, ErrorCode> = {
   // Lightning tips: show the new number of sats, or offer the card.
   MM_RATE_CHANGED: "unknown",
   MM_RATE_UNAVAILABLE: "unknown",
+  // A repeated tip: it is paid, or a new one is needed. Never pay again without asking.
+  MM_TIP_ALREADY_PAID: "unknown",
+  MM_TIP_NOT_PAYABLE: "unknown",
   M_USERNAME_RESERVED: "unknown",
   M_USERNAME_TAKEN: "unknown",
   MM_SFU_UNAVAILABLE: "unknown",

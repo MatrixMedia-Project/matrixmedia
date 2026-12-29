@@ -549,6 +549,14 @@ pub enum DonationRefused {
     RateChanged {
         sats_per_usd: i64,
     },
+    /// The request is a repeated one, and its tip is paid.
+    AlreadyPaid {
+        donation_id: Uuid,
+    },
+    /// The request is a repeated one, and its tip can no longer be paid.
+    NotPayable {
+        donation_id: Uuid,
+    },
 }
 
 impl From<MMError> for DonationRefused {
@@ -565,17 +573,29 @@ impl From<ApiError> for DonationRefused {
 
 impl IntoResponse for DonationRefused {
     fn into_response(self) -> Response {
-        match self {
-            Self::Error(error) => error.into_response(),
-            Self::RateChanged { sats_per_usd } => {
-                let body = json!({
-                    "error": ErrorCode::RateChanged,
-                    "message": "The Lightning rate has changed: show the new number of sats before asking again",
-                    "sats_per_usd": sats_per_usd,
-                });
-                (status_for_code(ErrorCode::RateChanged), Json(body)).into_response()
-            }
-        }
+        let (code, message, detail, value) = match self {
+            Self::Error(error) => return error.into_response(),
+            Self::RateChanged { sats_per_usd } => (
+                ErrorCode::RateChanged,
+                "The Lightning rate has changed: show the new number of sats before asking again",
+                "sats_per_usd",
+                json!(sats_per_usd),
+            ),
+            Self::AlreadyPaid { donation_id } => (
+                ErrorCode::TipAlreadyPaid,
+                "This tip is already paid",
+                "donation_id",
+                json!(donation_id),
+            ),
+            Self::NotPayable { donation_id } => (
+                ErrorCode::TipNotPayable,
+                "The invoice of this tip can no longer be paid",
+                "donation_id",
+                json!(donation_id),
+            ),
+        };
+        let body = json!({ "error": code, "message": message, detail: value });
+        (status_for_code(code), Json(body)).into_response()
     }
 }
 
@@ -624,15 +644,18 @@ fn lightning_tip_answer(tip: &Donation) -> Result<CreateDonationResponse, MMErro
     })
 }
 
-/// The tip a repeated request already made. The same key with another tip is refused:
-/// neither the old invoice nor a second one is what the donor asked for.
+/// The tip a repeated request already made, while it can still be paid. A paid one is not
+/// given back, because apps show the invoice of every answer as one to pay, and neither is
+/// one that no wallet can pay any more. The same key with another tip is refused: neither the
+/// old invoice nor a second one is what the donor asked for.
 async fn repeated_tip(
-    pool: &PgPool,
+    state: &SharedState,
+    auth: &AuthUser,
     idempotency_key: &str,
     req: &CreateDonationRequest,
     message: Option<&str>,
-) -> Result<Option<CreateDonationResponse>, MMError> {
-    let Some(tip) = donation_by_idempotency_key(pool, idempotency_key).await? else {
+) -> Result<Option<CreateDonationResponse>, DonationRefused> {
+    let Some(mut tip) = donation_by_idempotency_key(&state.db_pool, idempotency_key).await? else {
         return Ok(None);
     };
     let answer = lightning_tip_answer(&tip)?;
@@ -645,9 +668,38 @@ async fn repeated_tip(
         return Err(MMError::api(
             ErrorCode::InvalidRequest,
             "This Idempotency-Key was already used for another tip",
-        ));
+        )
+        .into());
     }
-    Ok(Some(answer))
+
+    // A test account that settles by itself: the first request ended before it did, or is
+    // about to.
+    if tip.is_mock
+        && tip.status == DonationStatus::Pending.as_str()
+        && db(state)
+            .mock_auto_settle(&auth.user_id.0)
+            .await
+            .unwrap_or(false)
+    {
+        tip = settle_mock_donation(state, tip.id, auth, true).await?;
+    }
+
+    let donation_id = tip.id;
+    match DonationStatus::from_str(&tip.status) {
+        DonationStatus::Succeeded => Err(DonationRefused::AlreadyPaid { donation_id }),
+        // The invoice of a test account names no time, and it is settled without a wallet.
+        DonationStatus::Pending
+            if tip.is_mock
+                || mm_payment::bolt11::can_be_paid_at(&answer.checkout_url, chrono::Utc::now())
+                    .unwrap_or(false) =>
+        {
+            Ok(Some(answer))
+        }
+        // It stays pending: the proof of a payment made in time may still come.
+        DonationStatus::Pending | DonationStatus::Failed | DonationStatus::Refunded => {
+            Err(DonationRefused::NotPayable { donation_id })
+        }
+    }
 }
 
 /// Create a donation to the host of the specified stream.
@@ -704,7 +756,7 @@ pub async fn create_donation(
         None => None,
     };
     if let Some(key) = &repeat_key
-        && let Some(tip) = repeated_tip(&state.db_pool, key, &req, message.as_deref()).await?
+        && let Some(tip) = repeated_tip(&state, &auth, key, &req, message.as_deref()).await?
     {
         return Ok(Json(tip));
     }
@@ -976,7 +1028,7 @@ pub async fn create_donation(
         // The same request at the same time was faster: its tip is the tip, and the invoice
         // made here is shown to nobody.
         if let Some(key) = &repeat_key
-            && let Some(tip) = repeated_tip(&state.db_pool, key, &req, message.as_deref()).await?
+            && let Some(tip) = repeated_tip(&state, &auth, key, &req, message.as_deref()).await?
         {
             return Ok(Json(tip));
         }
@@ -5166,11 +5218,25 @@ async fn settle_mock_donation(
     if row.status == DonationStatus::Succeeded.as_str() {
         return Ok(row);
     }
-    let session = row.stripe_session_id.clone().unwrap_or_default();
-    let settled = db
-        .update_donation_status(&session, DonationStatus::Succeeded, Some("mock_settle"))
-        .await?
-        .unwrap_or(row);
+    // By the row's own id: the simulated provider counts its session ids from 0 after every
+    // start, so an older tip can have the same one. Of several requests at the same time only
+    // the one that moves the row goes on from here, so a tip is announced once.
+    let moved = sqlx::query_as::<_, Donation>(
+        "UPDATE mm_donations
+         SET status = 'succeeded', stripe_payment_intent_id = 'mock_settle'
+         WHERE id = $1 AND status = 'pending' AND is_mock
+         RETURNING id, stream_id, donor_user_id, recipient_user_id, amount_cents,
+                   currency, message, tier, pin_duration_secs, stripe_session_id,
+                   stripe_payment_intent_id, status, idempotency_key, created_at, bolt11, payment_hash, is_mock,
+                   stripe_account_id",
+    )
+    .bind(donation_id)
+    .fetch_optional(payments_pool(state)?)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
+    let Some(settled) = moved else {
+        return Ok(db.get_donation(donation_id).await?.unwrap_or(row));
+    };
     spawn_donation_side_effects(state, settled.clone());
     db.record_audit_event(
         if auto {

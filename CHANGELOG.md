@@ -20,6 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fixed link of their own, so a server with another version refuses their
   sign-ups, as before.
 
+### Fixed
+- **The web viewer shows the picture of broadcasts from OBS and other encoders.** They send H.264, which
+  mm-switch delivers on a video track of its own; the viewer and the web SDK asked for one track only, so there
+  was sound and a black picture. They now ask for both and follow the live one, also from an ad to the broadcast
+  and back.
+
 ## [0.13.0] - 2026-12-23
 
 ### Upgrade notes

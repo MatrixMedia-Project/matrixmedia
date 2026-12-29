@@ -125,6 +125,37 @@ describe("useViewer programme stream", () => {
     expect(combined.getTracks().map((t) => t.id).sort()).toEqual(["a1", "v1"]);
   });
 
+  it("a second switch video replaces the first, in a new stream", async () => {
+    const seen: unknown[] = [];
+    await act(async () => {
+      render(<StreamProbe j={joinable} onStream={(s) => seen.push(s)} />);
+    });
+    const audio = new FakeStream();
+    audio.addTrack({ id: "a1", kind: "audio" });
+    // mm-switch gives the tracks of both codecs the same id.
+    const vp8 = new FakeStream();
+    const vp8Track = { id: "video", kind: "video" };
+    vp8.addTrack(vp8Track);
+    const h264 = new FakeStream();
+    const h264Track = { id: "video", kind: "video" };
+    h264.addTrack(h264Track);
+    const [emit] = handlersFor("switchTrack");
+    await act(async () => {
+      emit({ kind: "audio", mediaStream: audio });
+      emit({ kind: "video", mediaStream: vp8 });
+    });
+    const first = seen.filter(Boolean).pop() as FakeStream;
+    expect(first.getTracks()).toContain(vp8Track);
+    await act(async () => {
+      emit({ kind: "video", mediaStream: h264 });
+    });
+    const second = seen.filter(Boolean).pop() as FakeStream;
+    expect(second).not.toBe(first);
+    expect(second.getTracks()).toHaveLength(2);
+    expect(second.getTracks()[0].id).toBe("a1");
+    expect(second.getTracks()[1]).toBe(h264Track);
+  });
+
   it("merges LiveKit audio + video tracks into one stream", async () => {
     const seen: unknown[] = [];
     await act(async () => {

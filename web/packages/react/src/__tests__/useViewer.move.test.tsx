@@ -88,7 +88,8 @@ function fakeNodes() {
     const serve = (kind: "audio" | "video") => {
       const stream = new FakeStream();
       stream.addTrack({ id: `${kind[0]}${n}`, kind });
-      pc.ontrack?.({ track: { kind }, streams: [stream] });
+      const track = Object.assign(new EventTarget(), { kind, muted: true });
+      pc.ontrack?.({ track, streams: [stream] });
     };
     const pc = {
       iceGatheringState: "complete",

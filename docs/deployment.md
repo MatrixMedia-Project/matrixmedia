@@ -640,6 +640,9 @@ dashboard setting `monetization.lightning_sats_per_usd` (applies at once):
 Apps that do not send the sats they have shown (`amount_sats`) are still charged 1,500 sats for a
 dollar, whatever the rate is, because that is the number those apps show.
 
+The invoice comes from the creator's own wallet. If it does not ask for exactly the sats that
+mm-core asked the wallet for, there is no tip, and the server answers 402 `MM_PAYMENT_FAILED`.
+
 ---
 
 ## 6. Helm / Kubernetes Deployment

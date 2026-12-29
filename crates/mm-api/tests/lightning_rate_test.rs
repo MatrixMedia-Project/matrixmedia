@@ -1,7 +1,8 @@
 //! The dollar rate for Lightning tips: `GET /lightning/rate`, and `POST /donations` with the
 //! sats the donor has seen (`amount_sats`). Nobody may be asked for another number of sats
 //! than the one shown, and a tip without `amount_sats` stays what it always was, because the
-//! released apps depend on it.
+//! released apps depend on it. For both, an invoice over another number than the wallet was
+//! asked for is refused.
 //!
 //! Needs a real Postgres: skips without `MM_DATABASE_URL`, fails loudly with `MM_REQUIRE_DB`.
 
@@ -70,7 +71,7 @@ async fn rig(cents: i64) -> Option<Rig> {
 /// 2,037 sats for a dollar.
 const PRICE: i64 = 4_908_000;
 
-/// A wallet that writes a real signed invoice for what it is asked, plus `extra` msat.
+/// A wallet that answers with a real signed invoice.
 struct Wallet {
     address: String,
     /// The amount of each request, in msat.
@@ -78,7 +79,13 @@ struct Wallet {
 }
 
 impl Wallet {
-    async fn open(extra: u64) -> Self {
+    /// Its invoices ask for what it was asked for.
+    async fn honest() -> Self {
+        Self::writing(|msat| invoice(Some(msat))).await
+    }
+
+    /// `invoice` gets the msat it was asked for.
+    async fn writing(invoice: impl Fn(u64) -> String + Clone + Send + Sync + 'static) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = listener.local_addr().unwrap();
         let metadata = json!({
@@ -103,7 +110,7 @@ impl Wallet {
                             .unwrap();
                         let msat: u64 = amount.parse().unwrap();
                         log.lock().unwrap().push(msat);
-                        axum::Json(json!({ "pr": invoice(msat + extra), "routes": [] }))
+                        axum::Json(json!({ "pr": invoice(msat), "routes": [] }))
                     },
                 ),
             );
@@ -119,18 +126,21 @@ impl Wallet {
     }
 }
 
-fn invoice(msat: u64) -> String {
+fn invoice(msat: Option<u64>) -> String {
     use bitcoin::hashes::{Hash as _, sha256};
     use bitcoin::secp256k1::{Secp256k1, SecretKey};
     use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
     let secret = SecretKey::from_slice(&[0x42; 32]).unwrap();
-    InvoiceBuilder::new(Currency::BitcoinTestnet)
+    let mut invoice = InvoiceBuilder::new(Currency::BitcoinTestnet)
         .description("lightning-rate-test".to_string())
         .payment_hash(sha256::Hash::hash(uuid::Uuid::new_v4().as_bytes()))
         .payment_secret(PaymentSecret([0x11; 32]))
         .current_timestamp()
-        .min_final_cltv_expiry_delta(144)
-        .amount_milli_satoshis(msat)
+        .min_final_cltv_expiry_delta(144);
+    if let Some(msat) = msat {
+        invoice = invoice.amount_milli_satoshis(msat);
+    }
+    invoice
         .build_signed(|hash| Secp256k1::new().sign_ecdsa_recoverable(hash, &secret))
         .unwrap()
         .to_string()
@@ -308,7 +318,7 @@ async fn the_operators_number_wins_and_applies_at_once() {
 async fn a_tip_without_amount_sats_is_what_it_always_was() {
     for price in [PRICE, 0] {
         let Some(rig) = rig(price).await else { return };
-        let wallet = Wallet::open(0).await;
+        let wallet = Wallet::honest().await;
         let stream = rig.stream(&wallet.address).await;
         let donor = user("donor");
         // $5.00, and the $2.45 that an iPhone makes of 3,675 sats.
@@ -341,24 +351,10 @@ async fn a_tip_without_amount_sats_is_what_it_always_was() {
     }
 }
 
-/// A wallet that writes an invoice of its own mind was passed on before, and still is, but
-/// `amount_sats` says what the invoice asks for, never what it should have asked for.
-#[tokio::test]
-async fn amount_sats_is_read_from_the_invoice() {
-    let Some(rig) = rig(PRICE).await else { return };
-    for (extra, sats) in [(1_000, json!(7_501)), (1, Value::Null)] {
-        let wallet = Wallet::open(extra).await;
-        let stream = rig.stream(&wallet.address).await;
-        let (status, body) = rig.tip(&user("donor"), &old_tip(&stream), None).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["invoice"]["amount_sats"], sats, "{body}");
-    }
-}
-
 #[tokio::test]
 async fn the_invoice_asks_for_the_sats_the_donor_has_seen() {
     let Some(rig) = rig(PRICE).await else { return };
-    let wallet = Wallet::open(0).await;
+    let wallet = Wallet::honest().await;
     let stream = rig.stream(&wallet.address).await;
     // $5.00 is 10,185 sats; up to 3 % away from it is still the same tip.
     for sats in [10_185, 9_880, 10_490] {
@@ -381,7 +377,7 @@ async fn the_invoice_asks_for_the_sats_the_donor_has_seen() {
 #[tokio::test]
 async fn a_rate_that_moved_away_or_is_not_known_makes_no_tip() {
     let Some(rig) = rig(PRICE).await else { return };
-    let wallet = Wallet::open(0).await;
+    let wallet = Wallet::honest().await;
     let stream = rig.stream(&wallet.address).await;
     let donors = [user("donor"), rig.sandbox_donor().await];
     for donor in &donors {
@@ -422,7 +418,7 @@ async fn a_rate_that_moved_away_or_is_not_known_makes_no_tip() {
 async fn rounding_to_whole_sats_is_no_moved_rate() {
     let Some(rig) = rig(0).await else { return };
     rig.fix_rate(Some(10));
-    let wallet = Wallet::open(0).await;
+    let wallet = Wallet::honest().await;
     let stream = rig.stream(&wallet.address).await;
     for (sats, status) in [(11, StatusCode::OK), (12, StatusCode::CONFLICT)] {
         let mut tip = tip_of(&stream, sats);
@@ -460,7 +456,7 @@ async fn sats_are_for_lightning_only() {
 #[tokio::test]
 async fn the_limits_stay_on_the_dollars() {
     let Some(rig) = rig(PRICE).await else { return };
-    let wallet = Wallet::open(0).await;
+    let wallet = Wallet::honest().await;
     let stream = rig.stream(&wallet.address).await;
     for (cents, sats, fine) in [
         (99, 2_017, false),
@@ -478,29 +474,50 @@ async fn the_limits_stay_on_the_dollars() {
     }
 }
 
+/// Whoever pays an invoice pays what it says, and the proof counts as the whole tip. So it is
+/// the number that was asked for or no tip, also for the released apps, which name no sats.
 #[tokio::test]
 async fn an_invoice_for_another_number_is_refused() {
     let Some(rig) = rig(PRICE).await else { return };
-    for extra in [1, 1_000] {
-        let wallet = Wallet::open(extra).await;
-        let stream = rig.stream(&wallet.address).await;
-        let (status, body) = rig
-            .tip(&user("donor"), &tip_of(&stream, 10_185), None)
-            .await;
-        assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{body}");
-        let heard = json!({
-            "error": "MM_PAYMENT_FAILED",
-            "message": "this Lightning Address did not answer correctly",
-        });
-        assert_eq!(body, heard);
-        assert_eq!((rig.stored(&stream).await, wallet.asked().len()), (0, 1));
+    type Writes = fn(u64) -> Option<u64>;
+    let wallets: [(&str, Writes); 7] = [
+        ("one sat", |_| Some(1_000)),
+        ("a sat less", |msat| Some(msat - 1_000)),
+        ("a sat more", |msat| Some(msat + 1_000)),
+        ("twice as many", |msat| Some(msat * 2)),
+        ("a part of a sat less", |msat| Some(msat - 1)),
+        ("a part of a sat more", |msat| Some(msat + 1)),
+        ("no amount", |_| None),
+    ];
+    for (what, writes) in wallets {
+        for with_sats in [false, true] {
+            let wallet = Wallet::writing(move |msat| invoice(writes(msat))).await;
+            let stream = rig.stream(&wallet.address).await;
+            let (tip, sats) = if with_sats {
+                (tip_of(&stream, 10_185), 10_185)
+            } else {
+                (old_tip(&stream), 7_500)
+            };
+            let (status, body) = rig.tip(&user("donor"), &tip, None).await;
+            let heard = json!({
+                "error": "MM_PAYMENT_FAILED",
+                "message": "this Lightning Address did not answer correctly",
+            });
+            assert_eq!(
+                (status, body),
+                (StatusCode::PAYMENT_REQUIRED, heard),
+                "{what}, amount_sats: {with_sats}"
+            );
+            assert_eq!(wallet.asked(), [sats * 1_000]);
+            assert_eq!(rig.stored(&stream).await, 0, "{what}");
+        }
     }
 }
 
 #[tokio::test]
 async fn a_repeated_request_gives_the_same_tip() {
     let Some(rig) = rig(PRICE).await else { return };
-    let wallet = Wallet::open(0).await;
+    let wallet = Wallet::honest().await;
     let stream = rig.stream(&wallet.address).await;
     for donor in [user("donor"), rig.sandbox_donor().await] {
         rig.fix_rate(None);
@@ -555,7 +572,7 @@ async fn a_repeated_request_gives_the_same_tip() {
 #[tokio::test]
 async fn requests_at_the_same_time_with_one_key_give_one_tip() {
     let Some(rig) = rig(PRICE).await else { return };
-    let wallet = Wallet::open(0).await;
+    let wallet = Wallet::honest().await;
     let stream = rig.stream(&wallet.address).await;
     let (donor, tip) = (user("donor"), tip_of(&stream, 10_185));
     let ask = || rig.tip(&donor, &tip, Some("one key"));

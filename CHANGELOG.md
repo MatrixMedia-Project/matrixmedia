@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     a number you set: `monetization.lightning_sats_per_usd` (dashboard, live). See "Lightning tips" in
     `docs/deployment.md`.
   - Requests without `amount_sats` are charged as before, because released apps show 1,500 sats for a dollar.
+  - **For every Lightning tip**, with or without `amount_sats`: the invoice of the creator's wallet has to ask
+    for exactly the sats the server asked it for. Before, an invoice over any number was passed on, and paying it
+    counted as the whole tip. Now the tip is refused (402 `MM_PAYMENT_FAILED`) and nothing is stored.
 - **The server tells an app which terms a new person has to accept.** The
   public route `GET /mm/v1/register/terms` answers with the version sign-up
   accepts (`tos_version`) and the operator's documents, in the form of the

@@ -2539,7 +2539,7 @@ export interface components {
             payment_hash: string;
             /**
              * Format: int64
-             * @description The sats the invoice asks for, read from the invoice. With `amount_sats` in the request it is always that number. Missing when the invoice names no amount or a part of a sat, which can only happen to a request without `amount_sats`.
+             * @description The sats the invoice asks for, read from the invoice: `amount_sats` of the request, or 1,500 for a dollar when it has none. An invoice of the creator's wallet over any other number is refused with `402`. Missing only from older servers.
              */
             amount_sats?: number;
             /** @description QR code as `data:image/svg+xml;base64,...`. */
@@ -5132,6 +5132,26 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
+            /**
+             * @description No payment could be started. For a Lightning tip: the creator's wallet
+             *     gave no invoice, or one that does not ask for exactly the sats it was
+             *     asked for. No tip was created.
+             */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "error": "MM_PAYMENT_FAILED",
+                     *       "message": "this Lightning Address did not answer correctly",
+                     *       "retry_after_ms": null
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description Legacy entry, kept because the committed contract baseline promises it. The server answers 412 (`MM_CREATOR_NOT_ONBOARDED`) in this case. */
             403: {
                 headers: {

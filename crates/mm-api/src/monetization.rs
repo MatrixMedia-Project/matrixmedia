@@ -536,8 +536,8 @@ pub struct LightningInvoice {
     /// QR code as `data:image/svg+xml;base64,...`. Populated by follow-up PR (PR B).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub qr_data_url: Option<String>,
-    /// What the invoice asks for, read from the invoice. Absent when that is no whole number
-    /// of sats, which only happens to a request without `amount_sats`.
+    /// What the invoice asks for, read from the invoice. Never absent from a tip made here: an
+    /// invoice over another number than the one the wallet was asked for is refused.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub amount_sats: Option<i64>,
 }
@@ -890,15 +890,12 @@ pub async fn create_donation(
             .await
             .map_err(|e| lightning_invoice_error(addr, e))?;
 
-        // The donor has seen a number, so the invoice must ask for exactly that one.
-        // Without `amount_sats` it is passed on as before; `amount_sats` in the answer says
-        // what it asks for.
-        if req.amount_sats.is_some() {
-            mm_payment::bolt11::assert_invoice_amount_sats(&invoice.pr, amount_sats as u64)
-                .map_err(|e| {
-                    lightning_wallet_failed(addr, format!("not the invoice we asked for: {e}"))
-                })?;
-        }
+        // Whoever pays it pays what it says, and the proof then counts as the whole tip. So
+        // it must ask for exactly the number asked for, which is also the one the donor has
+        // seen: released apps, which send no `amount_sats`, show the same 1,500 for a dollar.
+        mm_payment::bolt11::assert_invoice_amount_sats(&invoice.pr, amount_sats as u64).map_err(
+            |e| lightning_wallet_failed(addr, format!("not the invoice we asked for: {e}")),
+        )?;
 
         // Parse payment_hash up-front; if the BOLT11 we got back is
         // malformed, we want to fail FAST with a clean error rather than

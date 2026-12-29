@@ -707,6 +707,17 @@ body {
   border-color: var(--mm-color-primary);
 }
 
+.mm-tip-sats {
+  margin: 0 0 var(--mm-space-md);
+  font-size: 1.05rem;
+  font-weight: 600;
+}
+
+.mm-tip-notice {
+  margin: 0 0 var(--mm-space-md);
+  font-size: 0.9rem;
+}
+
 .mm-tip-submit,
 .mm-tip-modal button {
   background: var(--mm-color-primary);
@@ -723,6 +734,12 @@ body {
 
 .mm-tip-modal button:hover {
   background: var(--mm-color-primary-hover);
+}
+
+.mm-tip-modal button:disabled {
+  background: var(--mm-color-surface);
+  color: var(--mm-color-text-secondary);
+  cursor: not-allowed;
 }
 
 .mm-tip-modal-close {

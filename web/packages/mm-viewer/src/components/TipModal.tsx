@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 
 import {
   clearPairing,
@@ -8,6 +8,7 @@ import {
   setPairing,
   type NwcPairing,
 } from '../api/NwcClient';
+import { invoiceSats, OLD_SERVER_SATS_PER_USD, satsFor } from '../api/lightningAmount';
 import { ApiError, viewerApi } from '../api/ViewerApiClient';
 import type {
   CreateDonationResponse,
@@ -24,10 +25,34 @@ interface TipModalProps {
   onClose: () => void;
 }
 
+/** What is known about the price of a dollar in sats. */
+type RateState =
+  | { kind: 'loading' }
+  | { kind: 'known'; satsPerUsd: number }
+  /** A server that has no rate route and counts in its own way. */
+  | { kind: 'old-server' }
+  /** Lightning cannot be offered now. */
+  | { kind: 'unknown'; message: string };
+
+const RATE_UNKNOWN =
+  'The price for Lightning is not known at the moment. You can tip by card, or try again later.';
+const RATE_CHANGED =
+  'The rate has changed. Please look at the new number of sats and press Continue again.';
+const WRONG_INVOICE =
+  'The invoice asks for another number of sats than the one shown here, so it was not used. Nothing was paid.';
+
+function rateProblem(e: unknown): RateState {
+  const signIn = e instanceof ApiError && e.status === 401;
+  return { kind: 'unknown', message: signIn ? e.message : RATE_UNKNOWN };
+}
+
+const dollars = (cents: number) => `$${(cents / 100).toFixed(2)}`;
+const inSats = (sats: number) => `${sats.toLocaleString('en-US')} sats`;
+
 type FlowState =
-  | { kind: 'pick' }
+  | { kind: 'pick'; notice?: string }
   | { kind: 'creating' }
-  | { kind: 'lightning'; invoice: LightningInvoice; donationId: string; preimageDraft: string; submitting: boolean; submitError?: string }
+  | { kind: 'lightning'; invoice: LightningInvoice; sats: number; donationId: string; preimageDraft: string; submitting: boolean; submitError?: string }
   | { kind: 'stripe-redirect'; checkoutUrl: string }
   | { kind: 'sent' }
   | { kind: 'error'; message: string };
@@ -66,10 +91,36 @@ export function TipModal({ streamId, allowLightning = true, onClose }: TipModalP
   );
   const [message, setMessage] = useState<string>('');
   const [flow, setFlow] = useState<FlowState>({ kind: 'pick' });
+  const [rate, setRate] = useState<RateState>({ kind: 'loading' });
   const [pairing, setPairingState] = useState<NwcPairing | null>(() => getPairing());
   const [showPairing, setShowPairing] = useState(false);
   const [pairingUri, setPairingUri] = useState('');
   const [pairingError, setPairingError] = useState('');
+
+  useEffect(() => {
+    if (!allowLightning) return;
+    let open = true;
+    viewerApi
+      .getLightningRate()
+      .then<RateState, RateState>(
+        (r) => (r ? { kind: 'known', satsPerUsd: r.sats_per_usd } : { kind: 'old-server' }),
+        rateProblem,
+      )
+      .then((known) => {
+        if (open) setRate(known);
+      });
+    return () => {
+      open = false;
+    };
+  }, [allowLightning]);
+
+  /** The sats shown for the chosen amount, and sent; undefined when none are shown. */
+  const shownSats =
+    provider === 'lightning' && rate.kind === 'known'
+      ? satsFor(amountCents, rate.satsPerUsd)
+      : undefined;
+  const lightningBlocked =
+    provider === 'lightning' && (rate.kind === 'loading' || rate.kind === 'unknown');
 
   async function handleSubmit() {
     setFlow({ kind: 'creating' });
@@ -79,12 +130,24 @@ export function TipModal({ streamId, allowLightning = true, onClose }: TipModalP
         amount_cents: amountCents,
         message: message.trim() === '' ? undefined : message.trim(),
         payment_provider: provider,
+        ...(shownSats === undefined ? {} : { amount_sats: shownSats }),
       });
 
       if (provider === 'lightning' && resp.invoice) {
+        // Before the invoice is shown or a wallet opens: it must ask for the sats the
+        // person has seen, or, from an older server, for what such a server always asks.
+        const expected = shownSats ?? satsFor(amountCents, OLD_SERVER_SATS_PER_USD);
+        const asked = resp.is_mock
+          ? (resp.invoice.amount_sats ?? expected)
+          : invoiceSats(resp.invoice.bolt11);
+        if (asked !== expected) {
+          setFlow({ kind: 'error', message: WRONG_INVOICE });
+          return;
+        }
         setFlow({
           kind: 'lightning',
           invoice: resp.invoice,
+          sats: asked,
           donationId: resp.donation_id,
           preimageDraft: '',
           submitting: false,
@@ -108,6 +171,18 @@ export function TipModal({ streamId, allowLightning = true, onClose }: TipModalP
         });
       }
     } catch (e) {
+      const code = e instanceof ApiError ? e.code : undefined;
+      if (e instanceof ApiError && code === 'MM_RATE_CHANGED' && e.satsPerUsd !== undefined) {
+        // Never on to the new number without another click.
+        setRate({ kind: 'known', satsPerUsd: e.satsPerUsd });
+        setFlow({ kind: 'pick', notice: RATE_CHANGED });
+        return;
+      }
+      if (code === 'MM_RATE_UNAVAILABLE') {
+        setRate(rateProblem(e));
+        setFlow({ kind: 'pick' });
+        return;
+      }
       const msg = e instanceof ApiError ? e.message : (e as Error).message;
       setFlow({ kind: 'error', message: msg });
     }
@@ -254,7 +329,7 @@ export function TipModal({ streamId, allowLightning = true, onClose }: TipModalP
                     checked={amountCents === cents}
                     onChange={() => setAmountCents(cents)}
                   />
-                  ${(cents / 100).toFixed(2)}
+                  {dollars(cents)}
                 </label>
               ))}
             </fieldset>
@@ -294,10 +369,25 @@ export function TipModal({ streamId, allowLightning = true, onClose }: TipModalP
               />
             </label>
 
+            {flow.notice && (
+              <p className="mm-tip-notice" role="alert">
+                {flow.notice}
+              </p>
+            )}
+            {shownSats !== undefined && (
+              <p className="mm-tip-sats">{`${dollars(amountCents)} = ${inSats(shownSats)}`}</p>
+            )}
+            {provider === 'lightning' && rate.kind === 'unknown' && (
+              <p className="mm-tip-notice" role="alert">
+                {rate.message}
+              </p>
+            )}
+
             <button
               type="button"
               className="mm-tip-submit"
               onClick={handleSubmit}
+              disabled={lightningBlocked}
             >
               Continue
             </button>
@@ -309,6 +399,7 @@ export function TipModal({ streamId, allowLightning = true, onClose }: TipModalP
         {flow.kind === 'lightning' && (
           <>
             <h2>Pay with Lightning</h2>
+            <p>{`This invoice asks for ${inSats(flow.sats)} (${dollars(amountCents)}).`}</p>
             {pairing ? (
               <>
                 <p>

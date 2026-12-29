@@ -6,7 +6,13 @@ import { mapStreamInfo, type StreamResponseWire } from '../types';
 
 vi.mock('../api/ViewerApiClient', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../api/ViewerApiClient')>();
-  return { ...actual, viewerApi: { createDonation: vi.fn() } };
+  return {
+    ...actual,
+    viewerApi: {
+      createDonation: vi.fn(),
+      getLightningRate: vi.fn(async () => ({ sats_per_usd: 2037, as_of: '', valid_secs: 600 })),
+    },
+  };
 });
 
 const wire: StreamResponseWire = {
@@ -35,8 +41,9 @@ describe("the host's \"Allow Lightning tips\" switch", () => {
     expect(mapStreamInfo(wire).allowLightningTips).toBe(true);
   });
 
-  it('leaves Lightning offered and preselected when the host allows it', () => {
+  it('leaves Lightning offered and preselected when the host allows it', async () => {
     openTip();
+    expect(await screen.findByText('$5.00 = 10,185 sats')).toBeTruthy();
     expect(screen.getByRole<HTMLInputElement>('radio', { name: /Lightning/ }).checked).toBe(true);
   });
 
@@ -48,8 +55,10 @@ describe("the host's \"Allow Lightning tips\" switch", () => {
       pin_duration_secs: 0,
     });
     vi.spyOn(window, 'open').mockReturnValue(null);
+    vi.mocked(viewerApi.getLightningRate).mockClear();
     openTip(false);
 
+    expect(viewerApi.getLightningRate).not.toHaveBeenCalled();
     expect(screen.queryByRole('radio', { name: /Lightning/ })).toBeNull();
     expect(screen.getByRole<HTMLInputElement>('radio', { name: /Card/ }).checked).toBe(true);
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }));

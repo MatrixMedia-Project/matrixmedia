@@ -5,6 +5,7 @@ import type {
   RecordingInfo,
   CreateDonationRequest,
   CreateDonationResponse,
+  LightningRate,
   PaywallInvoiceResponse,
   PaywallProofResponse,
   PaywallStatusResponse,
@@ -168,6 +169,26 @@ export class ViewerApiClient {
   }
 
   /**
+   * What a dollar is worth in sats. `null` from an older server that does not have the
+   * route; an {@link ApiError} (`MM_RATE_UNAVAILABLE`) when the server does not know it.
+   *
+   * Auth required, like {@link createDonation}.
+   */
+  async getLightningRate(): Promise<LightningRate | null> {
+    const res = await fetch(`${BASE}/lightning/rate`, { headers: this.headers() });
+    if (res.status === 404) return null;
+    if (res.status === 401) {
+      throw new ApiError('Authentication required to donate', 401);
+    }
+    if (!res.ok) throw await refusal(res, 'The Lightning rate is not known');
+    const rate = (await res.json()) as LightningRate;
+    if (!isRate(rate.sats_per_usd)) {
+      throw new ApiError('The server sent no usable Lightning rate', res.status);
+    }
+    return rate;
+  }
+
+  /**
    * Create a donation. Provider chosen via `payment_provider` field
    * (defaults to "stripe" if omitted, for backward compat with v0 callers).
    *
@@ -175,6 +196,10 @@ export class ViewerApiClient {
    * string + payment_hash; the donor's wallet settles it and the caller
    * proves it with `submitLightningProof`. Stripe responses give a
    * `checkout_url` to redirect to.
+   *
+   * With `amount_sats` the server refuses when the rate has moved away from it (409,
+   * `MM_RATE_CHANGED`, with the current rate in `satsPerUsd`) or is not known (503,
+   * `MM_RATE_UNAVAILABLE`). Then there is no tip.
    *
    * Auth required (caller must have set a token).
    */
@@ -199,6 +224,9 @@ export class ViewerApiClient {
     if (res.status === 400) {
       const body = await res.json().catch(() => ({}));
       throw new ApiError(body.message ?? `Donation rejected: ${res.statusText}`, 400);
+    }
+    if (res.status === 409 || res.status === 503) {
+      throw await refusal(res, `Failed to create donation: ${res.statusText}`);
     }
     if (!res.ok) {
       throw new ApiError(`Failed to create donation: ${res.statusText}`, res.status);
@@ -359,14 +387,39 @@ export class ViewerApiClient {
   }
 }
 
+/** What the server's error envelope says besides its message. */
+export interface ApiErrorDetails {
+  /** The server's error code, e.g. `MM_RATE_CHANGED`. */
+  code?: string;
+  /** With `MM_RATE_CHANGED`: the rate now. */
+  satsPerUsd?: number;
+}
+
 export class ApiError extends Error {
   status: number;
+  code?: string;
+  satsPerUsd?: number;
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, details: ApiErrorDetails = {}) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    this.code = details.code;
+    this.satsPerUsd = details.satsPerUsd;
   }
+}
+
+function isRate(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) > 0;
+}
+
+/** The error in the server's envelope, or `fallback` when the answer has none. */
+async function refusal(res: Response, fallback: string): Promise<ApiError> {
+  const body = await res.json().catch(() => null);
+  return new ApiError(body?.message ?? fallback, res.status, {
+    code: body?.error,
+    satsPerUsd: isRate(body?.sats_per_usd) ? body.sats_per_usd : undefined,
+  });
 }
 
 /** Singleton instance for convenience. */

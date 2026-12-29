@@ -110,6 +110,18 @@ export interface LightningInvoice {
   payment_hash: string;
   /** Optional QR code as `data:image/svg+xml;base64,...` (server-rendered, future PR). */
   qr_data_url?: string;
+  /** What the invoice asks for. Absent from servers without `GET /lightning/rate`. */
+  amount_sats?: number;
+}
+
+/** Answer of `GET /lightning/rate`. */
+export interface LightningRate {
+  /** Whole sats for one US dollar. */
+  sats_per_usd: number;
+  /** When the server learned this rate (RFC 3339). */
+  as_of: string;
+  /** For how many seconds asking again brings nothing newer. */
+  valid_secs: number;
 }
 
 /** Request body for `POST /donations`. */
@@ -119,6 +131,8 @@ export interface CreateDonationRequest {
   message?: string;
   /** "stripe" (default) or "lightning". Omitting keeps backward-compat with v0 clients. */
   payment_provider?: PaymentProvider;
+  /** Lightning only: the number of sats the person has seen. The invoice asks for exactly it. */
+  amount_sats?: number;
 }
 
 /** Response body for `POST /donations`. */
@@ -130,6 +144,8 @@ export interface CreateDonationResponse {
   invoice?: LightningInvoice;
   tier: string;
   pin_duration_secs: number;
+  /** A test account: the invoice is simulated and no wallet can read it. */
+  is_mock?: boolean;
 }
 
 /**

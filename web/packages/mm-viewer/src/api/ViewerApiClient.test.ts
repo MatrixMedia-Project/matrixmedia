@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import { ViewerApiClient } from './ViewerApiClient';
+import { ApiError, ViewerApiClient } from './ViewerApiClient';
 
 /**
  * Regression test for the "No active stream" share-link bug: the API
@@ -125,5 +125,56 @@ describe('ViewerApiClient.createDonation refusals', () => {
       message: 'Stream host has not completed payment onboarding',
       status: 412,
     });
+  });
+});
+
+describe('ViewerApiClient and the Lightning rate', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const rate = { sats_per_usd: 2037, as_of: '2026-12-28T19:50:00Z', valid_secs: 600 };
+
+  it('asks for the rate as the signed-in person', async () => {
+    mockFetch(rate);
+    await expect(new ViewerApiClient('jwt').getLightningRate()).resolves.toEqual(rate);
+    const [url, init] = vi.mocked(globalThis.fetch).mock.calls[0] ?? [];
+    expect(url).toBe('/_mm/client/v1/lightning/rate');
+    expect((init?.headers as Record<string, string>)['Authorization']).toBe('Bearer jwt');
+  });
+
+  it('tells a server without the route from one without a rate', async () => {
+    mockFetch({}, 404);
+    await expect(new ViewerApiClient().getLightningRate()).resolves.toBeNull();
+    mockFetch({ error: 'MM_RATE_UNAVAILABLE', message: 'not known' }, 503);
+    await expect(new ViewerApiClient().getLightningRate()).rejects.toMatchObject({
+      status: 503,
+      code: 'MM_RATE_UNAVAILABLE',
+      message: 'not known',
+    });
+  });
+
+  it.each([0, -5, 20.5, '2037', null, undefined])('takes %s for no rate', async (wrong) => {
+    mockFetch({ ...rate, sats_per_usd: wrong });
+    await expect(new ViewerApiClient().getLightningRate()).rejects.toBeInstanceOf(ApiError);
+  });
+
+  it('hands on what the server says about a changed rate', async () => {
+    mockFetch({ error: 'MM_RATE_CHANGED', message: 'moved', sats_per_usd: 2200 }, 409);
+    await expect(
+      new ViewerApiClient().createDonation({ stream_id: 's1', amount_cents: 500, amount_sats: 1 }),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'MM_RATE_CHANGED',
+      message: 'moved',
+      satsPerUsd: 2200,
+    });
+  });
+
+  it('hands on that the rate is not known', async () => {
+    mockFetch({ error: 'MM_RATE_UNAVAILABLE', message: 'not known' }, 503);
+    await expect(
+      new ViewerApiClient().createDonation({ stream_id: 's1', amount_cents: 500, amount_sats: 1 }),
+    ).rejects.toMatchObject({ status: 503, code: 'MM_RATE_UNAVAILABLE' });
   });
 });

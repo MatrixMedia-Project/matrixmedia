@@ -1181,10 +1181,10 @@ components:
           type: integer
           format: int64
           description: >-
-            The sats the invoice asks for, read from the invoice. With
-            `amount_sats` in the request it is always that number. Missing when
-            the invoice names no amount or a part of a sat, which can only happen
-            to a request without `amount_sats`.
+            The sats the invoice asks for, read from the invoice: `amount_sats`
+            of the request, or 1,500 for a dollar when it has none. An invoice of
+            the creator's wallet over any other number is refused with `402`.
+            Missing only from older servers.
         qr_data_url:
           type: ["string", "null"]
           description: QR code as `data:image/svg+xml;base64,...`.
@@ -4299,6 +4299,19 @@ paths:
                 retry_after_ms: null
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "402":
+          description: |
+            No payment could be started. For a Lightning tip: the creator's wallet
+            gave no invoice, or one that does not ask for exactly the sats it was
+            asked for. No tip was created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: MM_PAYMENT_FAILED
+                message: "this Lightning Address did not answer correctly"
+                retry_after_ms: null
         "403":
           description: >-
             Legacy entry, kept because the committed contract baseline promises

@@ -877,8 +877,9 @@ paths:
       description: |-
         Returns the room's streams (all statuses, newest first, at most 50) when
         the caller has joined the room. Anyone else gets only the streams they
-        host there, usually none. A failed membership lookup counts as "not
-        joined". A room MM has never seen answers with an empty list, not 404.
+        host there, usually none. When the homeserver does not say who has joined,
+        the answer is 503 and says nothing about any stream: keep what you know. A
+        room MM has never seen answers with an empty list, not 404.
       operationId: list_room_streams
       parameters:
       - name: room_id
@@ -902,6 +903,12 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '401':
           description: Missing/invalid MM JWT
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: 'MM_HOMESERVER_UNREACHABLE: the homeserver does not say whether the caller has joined the room. Says nothing about the streams; keep what you know and ask again'
           content:
             application/json:
               schema:
@@ -1037,6 +1044,12 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '404':
           description: Stream not found, or the caller is neither its host nor in its room
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: 'MM_HOMESERVER_UNREACHABLE: the homeserver does not say whether the caller is in the stream''s room. Try again'
           content:
             application/json:
               schema:
@@ -1310,6 +1323,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: 'MM_HOMESERVER_UNREACHABLE: the homeserver does not say whether the caller is in the stream''s room. Try again'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
       security:
       - mm_jwt: []
   /_mm/client/v1/streams/{id}/leave:
@@ -1378,6 +1397,12 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '404':
           description: Stream not found, or the caller is neither its host nor in its room
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: 'MM_HOMESERVER_UNREACHABLE: the homeserver does not say whether the caller is in the stream''s room. Try again'
           content:
             application/json:
               schema:
@@ -2269,6 +2294,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: 'MM_HOMESERVER_UNREACHABLE: the homeserver does not say whether the caller is in the stream''s room'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
       security:
       - mm_jwt: []
   /_mm/fleet/v1/streams/{id}/api/viewers/offer:
@@ -2357,7 +2388,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '503':
-          description: The node rejected or could not answer the offer
+          description: 'The node rejected or could not answer the offer; or MM_HOMESERVER_UNREACHABLE: the homeserver does not say whether the member is in the room'
           content:
             application/json:
               schema:

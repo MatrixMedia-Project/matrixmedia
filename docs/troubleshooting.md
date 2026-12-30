@@ -67,6 +67,9 @@ This guide covers common operational issues, their symptoms, diagnosis steps, li
   that Synapse, Redis or the database does not answer disconnects nobody.
 - **401 MM_FORBIDDEN** on joining: the `message` says why. "account suspended"; "blocked by creator"; "the streamer
   cannot join their own stream as a watcher"; or a missing or unreadable `Authorization` header.
+- **503 MM_HOMESERVER_UNREACHABLE** on joining or on the list of a channel's broadcasts: Synapse does not say who is
+  in the channel. The log of mm-core has what it answered (`joined-rooms lookup failed`): Synapse is down or slow,
+  or `MM_SYNAPSE_ADMIN_TOKEN` is not valid any more. Whoever is watching goes on watching.
 - **429 MM_RATE_LIMITED** on a share link: more than 60 new viewers over this link in the last minute.
 - **403 MM_PERMISSION_DENIED**: User lacks required power level.
 - **503 MM_SFU_UNAVAILABLE**: LiveKit down or circuit breaker open.

@@ -100,6 +100,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   round. mm-core opens up to four more database connections for this, beside `MM_PG_MAX_CONNS`.
 - **Suspended accounts and people the host blocked cannot join a broadcast** (401 `MM_FORBIDDEN`). Until now
   neither stopped anybody from watching.
+- **A silent Synapse no longer ends broadcasts on the screen.** While Synapse did not answer, the list of a
+  channel's broadcasts was empty, and the apps told people who were watching that the broadcast had ended. A join
+  said 404, as to a stranger. Now both answer 503 `MM_HOMESERVER_UNREACHABLE`, and the apps keep what they have,
+  also the versions that are out. So does everything else about a live stream that only its viewers may see:
+  details, participants, tips, ad decision, the viewer proxy. Nobody sees more than before, and without
+  `MM_SYNAPSE_ADMIN_TOKEN` nothing changes.
 - **Seats are given back.** A broadcast has 50 seats, the host's included, and a closed tab kept its seat until
   the broadcast ended. About 50 reloads of a share link filled a broadcast. Now a viewer who is on no media
   server for five minutes loses the seat; coming back takes a new one. No seat is freed while a media server

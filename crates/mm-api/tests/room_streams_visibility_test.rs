@@ -22,6 +22,7 @@ use sqlx::PgPool;
 use tokio::sync::Mutex;
 
 use mm_api::client::room_streams_visible_to;
+use mm_core::error::{ErrorCode, MMError};
 use mm_core::types::{RoomId, UserId};
 use mm_db::models::Stream;
 use mm_db::{Database, PgDatabase};
@@ -126,8 +127,8 @@ async fn fixture(pool: &PgPool, test: &str) -> Fixture {
     Fixture { db, stub, synapse_url, room, host, host_stream, guest_stream }
 }
 
-async fn visible(f: &Fixture, caller: &UserId, admin_token: &str) -> Vec<String> {
-    room_streams_visible_to(
+async fn answer(f: &Fixture, caller: &UserId, admin_token: &str) -> Result<Vec<String>, MMError> {
+    let streams = room_streams_visible_to(
         &f.db,
         &reqwest::Client::new(),
         &f.synapse_url,
@@ -135,11 +136,12 @@ async fn visible(f: &Fixture, caller: &UserId, admin_token: &str) -> Vec<String>
         &f.room,
         caller,
     )
-    .await
-    .expect("room_streams_visible_to")
-    .into_iter()
-    .map(|s| s.id)
-    .collect()
+    .await?;
+    Ok(streams.into_iter().map(|s| s.id).collect())
+}
+
+async fn visible(f: &Fixture, caller: &UserId, admin_token: &str) -> Vec<String> {
+    answer(f, caller, admin_token).await.expect("room_streams_visible_to")
 }
 
 fn sorted(mut ids: Vec<String>) -> Vec<String> {
@@ -198,27 +200,49 @@ async fn a_host_who_is_not_a_member_gets_only_their_own_streams() {
     assert_eq!(visible(&f, &f.host, "admin-tok").await, vec![f.host_stream.id.clone()]);
 }
 
+/// The apps take a live broadcast that is not on the list for one that has ended, so a list
+/// without it must not come from a Synapse that said nothing. Nobody sees more either.
 #[tokio::test]
-async fn a_failed_membership_lookup_fails_closed() {
+async fn while_synapse_does_not_answer_there_is_no_list() {
     let Some(pool) = try_pool().await else {
-        eprintln!("MM_DATABASE_URL not set — skipping a_failed_membership_lookup_fails_closed");
+        eprintln!("MM_DATABASE_URL not set — skipping while_synapse_does_not_answer_there_is_no_list");
         return;
     };
     ensure_migrations(&pool).await;
-    let f = fixture(&pool, "fail-closed").await;
+    let f = fixture(&pool, "silent").await;
+    let member = UserId(format!("@member-{}:hs", uuid::Uuid::new_v4().simple()));
+    let outsider = UserId(format!("@outsider-{}:hs", uuid::Uuid::new_v4().simple()));
+    f.stub.join(&member.0, &f.room.0);
+
+    f.stub.fail.store(true, Ordering::SeqCst);
+    // The host too: a list with only their own would say that the other broadcast is over.
+    for caller in [&member, &outsider, &f.host] {
+        match answer(&f, caller, "admin-tok").await {
+            Err(MMError::Api { code: ErrorCode::HomeserverUnreachable, message, .. }) => {
+                assert!(!message.contains("synapse is down"), "Synapse's words stay in the log: {message}");
+            }
+            other => panic!("expected 'the homeserver did not answer', got {other:?}"),
+        }
+    }
+
+    f.stub.fail.store(false, Ordering::SeqCst);
+    assert_eq!(visible(&f, &member, "admin-tok").await.len(), 2, "it answers again");
+}
+
+#[tokio::test]
+async fn without_an_admin_token_only_the_callers_own_streams_are_listed() {
+    let Some(pool) = try_pool().await else {
+        eprintln!("MM_DATABASE_URL not set — skipping without_an_admin_token_only_the_callers_own_streams_are_listed");
+        return;
+    };
+    ensure_migrations(&pool).await;
+    let f = fixture(&pool, "no-token").await;
     let member = UserId(format!("@member-{}:hs", uuid::Uuid::new_v4().simple()));
     f.stub.join(&member.0, &f.room.0);
 
-    // Synapse erroring: even a real member sees nothing of anyone else's.
-    f.stub.fail.store(true, Ordering::SeqCst);
-    assert!(visible(&f, &member, "admin-tok").await.is_empty());
-    // The host still gets their own.
-    assert_eq!(visible(&f, &f.host, "admin-tok").await, vec![f.host_stream.id.clone()]);
-
-    // No admin token configured: the same, and Synapse is never asked.
-    f.stub.fail.store(false, Ordering::SeqCst);
     let before = f.stub.requests();
     assert!(visible(&f, &member, "").await.is_empty());
+    assert_eq!(visible(&f, &f.host, "").await, vec![f.host_stream.id.clone()]);
     assert_eq!(f.stub.requests(), before, "no token, no request");
 }
 

@@ -20,6 +20,7 @@ use sqlx::PgPool;
 use tokio::sync::Mutex;
 
 use mm_api::client::stream_visible_to;
+use mm_core::error::{ErrorCode, MMError};
 use mm_core::types::{RoomId, UserId};
 use mm_db::models::Stream;
 use mm_db::{Database, PgDatabase};
@@ -97,6 +98,10 @@ async fn fixture(pool: &PgPool, test: &str) -> Fixture {
 
 impl Fixture {
     async fn can_see(&self, caller: &UserId, token: &str) -> bool {
+        self.answer(caller, token).await.expect("stream_visible_to")
+    }
+
+    async fn answer(&self, caller: &UserId, token: &str) -> Result<bool, MMError> {
         stream_visible_to(
             &self.db,
             &reqwest::Client::new(),
@@ -106,7 +111,6 @@ impl Fixture {
             caller,
         )
         .await
-        .expect("stream_visible_to")
     }
 
     fn join(&self, user: &UserId, room: &str) {
@@ -173,20 +177,37 @@ async fn holding_the_stream_id_is_not_enough() {
 }
 
 #[tokio::test]
-async fn a_failed_membership_lookup_fails_closed() {
+async fn a_synapse_that_does_not_answer_is_neither_yes_nor_no() {
     let Some(pool) = try_pool().await else {
-        eprintln!("MM_DATABASE_URL not set — skipping a_failed_membership_lookup_fails_closed");
+        eprintln!("MM_DATABASE_URL not set — skipping a_synapse_that_does_not_answer_is_neither_yes_nor_no");
         return;
     };
     ensure_migrations(&pool).await;
-    let f = fixture(&pool, "fail-closed").await;
+    let f = fixture(&pool, "silent").await;
     let member = someone("member");
     f.join(&member, &f.room.0);
 
     f.stub.fail.store(true, Ordering::SeqCst);
-    assert!(!f.can_see(&member, "admin-tok").await, "Synapse erroring");
+    for caller in [&member, &someone("outsider")] {
+        let answer = f.answer(caller, "admin-tok").await;
+        assert!(
+            matches!(answer, Err(MMError::Api { code: ErrorCode::HomeserverUnreachable, .. })),
+            "got {answer:?}"
+        );
+    }
+}
 
-    f.stub.fail.store(false, Ordering::SeqCst);
+#[tokio::test]
+async fn without_an_admin_token_nobody_but_the_host_sees_it() {
+    let Some(pool) = try_pool().await else {
+        eprintln!("MM_DATABASE_URL not set — skipping without_an_admin_token_nobody_but_the_host_sees_it");
+        return;
+    };
+    ensure_migrations(&pool).await;
+    let f = fixture(&pool, "no-token").await;
+    let member = someone("member");
+    f.join(&member, &f.room.0);
+
     let before = f.requests();
     assert!(!f.can_see(&member, "").await, "no admin token configured");
     assert_eq!(f.requests(), before, "no token, no request");

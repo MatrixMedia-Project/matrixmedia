@@ -104,12 +104,14 @@ export function useViewer(
       }
       absorbStream(e.mediaStream);
     });
-    v.on("moved", () => {
-      // The node let this viewer go: its tracks are dead. Start a new
-      // combined stream, so the tracks of the node the viewer lands on are
-      // not queued behind them (an element plays a stream's first video).
+    // The node let this viewer go: its tracks are dead. Start a new
+    // combined stream, so the tracks of the node the viewer lands on are
+    // not queued behind them (an element plays a stream's first video).
+    const startAnew = () => {
       combinedRef.current = null;
-    });
+    };
+    v.on("moved", startAnew);
+    v.on("dropped", startAnew);
     v.on("reconnecting", () => {
       if (!cancelled) setState("reconnecting");
     });

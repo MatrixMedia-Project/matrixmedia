@@ -114,6 +114,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   broadcast no longer spends their single-use link.
 - **Ending a recording no longer keeps a processor busy.** Because of a fault in a library, the end of many
   recordings, phone broadcasts included, cost about a second of a whole processor. The files are the same.
+- **The web viewer says why the picture stopped.** Whoever was disconnected saw a frozen picture under "LIVE". Now
+  the page joins once more. Whoever may still join, after a lost connection for example, gets the picture back.
+  Everybody else reads why it stopped: the link does not open the broadcast any more, or it is for subscribers
+  now. "Try again" asks anew. A link for one visit does not open a second time after a lost connection either, as
+  before. A page that was open before the update has to be loaded again.
 - **The web viewer shows the picture of broadcasts from OBS and other encoders.** They send H.264, which
   mm-switch delivers on a video track of its own; the viewer and the web SDK asked for one track only, so there
   was sound and a black picture. They now ask for both and follow the live one, also from an ad to the broadcast

@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, cleanup, act, waitFor } from '@testing-library/react';
+import { render, screen, cleanup, act, fireEvent, waitFor } from '@testing-library/react';
 import { MemoryRouter, Routes, Route } from 'react-router-dom';
-import type { JoinStreamResponse } from '@matrixmedia/client';
+import { MMError, type JoinStreamResponse } from '@matrixmedia/client';
 import { WatchPage } from './WatchPage';
 import { EmbedPage } from './EmbedPage';
 import { mmClient } from '../api/mmClient';
@@ -13,6 +13,10 @@ import { mmClient } from '../api/mmClient';
  * and embed pages must then join again by themselves — one fresh join, a
  * new offer to the node that join names — instead of sitting disconnected
  * on a live stream. A real end must still not be rejoined.
+ *
+ * It also hangs up without a word on whoever may not watch any more. The
+ * page then joins once more: the answer says whether they still may, and
+ * if not, why.
  *
  * These run the real pages, the real viewer hook and the real SDK viewer
  * (the built `@matrixmedia/client`); only the network edges are faked: the
@@ -52,6 +56,15 @@ vi.mock('../api/mmClient', () => ({
   },
 }));
 
+/** Stands in for the guest who pays. */
+const paid = vi.hoisted(() => ({ with: null as ((token: string) => void) | null }));
+vi.mock('../components/PaywallSheet', () => ({
+  PaywallSheet: ({ onPaid }: { onPaid: (token: string) => void }) => {
+    paid.with = onPaid;
+    return <div className="mm-paywall" />;
+  },
+}));
+
 // Page chrome that has nothing to do with joining (and needs canvas,
 // ResizeObserver or matchMedia, which jsdom lacks).
 vi.mock('../components/AudioVisualizer', () => ({ AudioVisualizer: () => null }));
@@ -86,6 +99,8 @@ interface NodeConnection {
   move(): void;
   /** The node says "ended", then hangs up. */
   end(): void;
+  /** The node hangs up without a word. */
+  hangUp(): void;
 }
 
 interface Offer {
@@ -96,6 +111,10 @@ interface Offer {
 
 const connections: NodeConnection[] = [];
 const offers: Offer[] = [];
+/** What the next offers are answered with; 200 when nothing is said. */
+const offerStatuses: (number | undefined)[] = [];
+/** The next offer waits for this. */
+let holdOffer: Promise<void> | undefined;
 
 function fakeStream(id: string, withAudio: boolean): MediaStream {
   return {
@@ -139,6 +158,7 @@ class FakePeerConnection {
         say({ type: 'ended', source: 'stream-s1' });
         hangUp();
       },
+      hangUp,
     };
     connections.push(this.node);
   }
@@ -175,6 +195,8 @@ class FakePeerConnection {
 beforeEach(() => {
   connections.length = 0;
   offers.length = 0;
+  offerStatuses.length = 0;
+  holdOffer = undefined;
   live.stream.paywall_price_sats = null;
   window.localStorage.clear();
   vi.mocked(mmClient.joinStream).mockReset();
@@ -189,9 +211,11 @@ beforeEach(() => {
         authorization: init.headers.Authorization,
         body: JSON.parse(init.body) as Record<string, unknown>,
       });
+      const status = offerStatuses[offers.length - 1] ?? 200;
+      if (offers.length > 1) await holdOffer;
       return {
-        ok: true,
-        status: 200,
+        ok: status === 200,
+        status,
         json: async () => ({ answer: { type: 'answer', sdp: 'a' } }),
       };
     }),
@@ -212,13 +236,19 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
+
+/** What the join answers a viewer it refuses. */
+const refusal = (status: number, code: string, message: string) =>
+  new MMError('unknown', status, message, null, {}, code);
+const LINK_REVOKED = refusal(404, 'MM_NOT_FOUND', 'stream not found');
 
 describe.each([
   ['WatchPage', WatchPage, '/watch'],
   ['EmbedPage', EmbedPage, '/embed'],
-])('%s and an mm-switch move', (_name, Page, base) => {
+])('%s when its node lets the viewer go', (_name, Page, base) => {
   function renderPage(query = '') {
     return render(
       <MemoryRouter initialEntries={[`${base}/s1${query}`]}>
@@ -345,5 +375,175 @@ describe.each([
     expect(mmClient.joinStream).toHaveBeenCalledTimes(2);
     expect(connections).toHaveLength(2);
     expect(connections[1]!.closed).toBe(true);
+  });
+
+  /** Watching over a share link; then the node hangs up without a word. */
+  async function cutOff(answer: () => Promise<JoinStreamResponse>) {
+    vi.mocked(mmClient.publicJoinStream)
+      .mockResolvedValueOnce(JOIN_A)
+      .mockImplementationOnce(answer);
+    const container = await watching('?grant=g1');
+    await act(async () => {
+      connections[0]!.hangUp();
+    });
+    return container;
+  }
+
+  it.each([
+    [LINK_REVOKED, 'This link does not open the broadcast any more.'],
+    [refusal(402, 'MM_CONTENT_GATED', 'for subscribers'), 'This broadcast is for subscribers now.'],
+    [refusal(410, 'MM_STREAM_ENDED', 'stream has ended'), 'The broadcast has ended.'],
+  ])('whoever is cut off is told why instead of a frozen picture: %s', async (error, words) => {
+    const container = await cutOff(() => Promise.reject(error));
+
+    expect(await screen.findByText(words)).toBeTruthy();
+    expect(container.querySelector('video')).toBeNull();
+    // Asked once; the server's own words are not shown.
+    expect(mmClient.publicJoinStream).toHaveBeenCalledTimes(2);
+    expect(container.textContent).not.toMatch(/stream not found|for subscribers$|Connection error/);
+  });
+
+  it('a member who is cut off is told so, without the reason', async () => {
+    vi.mocked(mmClient.joinStream)
+      .mockResolvedValueOnce(JOIN_A)
+      .mockRejectedValue(refusal(401, 'MM_FORBIDDEN', 'blocked by creator'));
+    const container = await watching();
+    await act(async () => {
+      connections[0]!.hangUp();
+    });
+
+    expect(await screen.findByText('You cannot watch this broadcast any more.')).toBeTruthy();
+    expect(container.textContent).not.toMatch(/blocked/);
+  });
+
+  it('a link that is refused at the first join says so in the same words', async () => {
+    vi.mocked(mmClient.publicJoinStream).mockRejectedValueOnce(LINK_REVOKED);
+    const { container } = renderPage('?grant=g1');
+    expect(await screen.findByText('This link does not open the broadcast any more.')).toBeTruthy();
+    expect(container.textContent).not.toMatch(/stream not found/);
+
+    vi.mocked(mmClient.publicJoinStream).mockResolvedValue(JOIN_A);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    });
+    await waitFor(() =>
+      expect(container.querySelector('video')?.srcObject).toBe(connections[0]?.video),
+    );
+  });
+
+  it('whoever may still watch gets the picture back', async () => {
+    const container = await cutOff(() => Promise.resolve(JOIN_B));
+
+    await waitFor(() =>
+      expect(container.querySelector('video')?.srcObject).toBe(connections[1]?.video),
+    );
+    expect(mmClient.publicJoinStream).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+  });
+
+  it('a lost connection is no refusal: it says so, and "Try again" brings the picture back', async () => {
+    const container = await cutOff(() =>
+      Promise.reject(new MMError('network', 0, 'Failed to fetch')),
+    );
+    expect(await screen.findByText('The connection was lost.')).toBeTruthy();
+    expect(container.textContent).not.toMatch(/any more/);
+
+    vi.mocked(mmClient.publicJoinStream).mockResolvedValue(JOIN_B);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    });
+    await waitFor(() =>
+      expect(container.querySelector('video')?.srcObject).toBe(connections[1]?.video),
+    );
+    expect(screen.queryByText('The connection was lost.')).toBeNull();
+  });
+
+  it('a join that works while the node takes nobody is a lost connection too', async () => {
+    offerStatuses[1] = 503;
+    const container = await cutOff(() => Promise.resolve(JOIN_B));
+    expect(await screen.findByText('The connection was lost.')).toBeTruthy();
+    expect(container.textContent).not.toMatch(/Connection error/);
+
+    vi.mocked(mmClient.publicJoinStream).mockResolvedValue(JOIN_B);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    });
+    await waitFor(() =>
+      expect(container.querySelector('video')?.srcObject).toBe(connections[2]?.video),
+    );
+    expect(screen.queryByText('The connection was lost.')).toBeNull();
+  });
+
+  it('says that it is reconnecting for as long as that takes, and nothing else meanwhile', async () => {
+    let answered!: () => void;
+    holdOffer = new Promise((resolve) => (answered = resolve));
+    const container = await cutOff(() => Promise.resolve(JOIN_B));
+    await waitFor(() => expect(offers).toHaveLength(2));
+    expect(screen.getByText('Reconnecting...')).toBeTruthy();
+    expect(screen.queryByText('The connection was lost.')).toBeNull();
+
+    await act(async () => answered());
+    await waitFor(() =>
+      expect(container.querySelector('video')?.srcObject).toBe(connections[1]?.video),
+    );
+    expect(screen.queryByText('Reconnecting...')).toBeNull();
+  });
+
+  it('whoever is let in again can come back with "Try again"', async () => {
+    const container = await cutOff(() => Promise.reject(LINK_REVOKED));
+    await screen.findByText('This link does not open the broadcast any more.');
+
+    vi.mocked(mmClient.publicJoinStream).mockResolvedValue(JOIN_B);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    });
+    await waitFor(() =>
+      expect(container.querySelector('video')?.srcObject).toBe(connections[1]?.video),
+    );
+  });
+
+  it('a node that hangs up again and again is not joined in a loop', async () => {
+    await cutOff(() => Promise.resolve(JOIN_B));
+    await waitFor(() => expect(connections).toHaveLength(2));
+    vi.mocked(mmClient.publicJoinStream).mockResolvedValue(JOIN_B);
+
+    await act(async () => {
+      connections[1]!.hangUp();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+
+    expect(mmClient.publicJoinStream).toHaveBeenCalledTimes(2);
+    expect(await screen.findByText('The connection was lost.')).toBeTruthy();
+  });
+
+  it('a page that is closed while it asks does not connect any more', async () => {
+    let answer!: (join: JoinStreamResponse) => void;
+    await cutOff(() => new Promise((resolve) => (answer = resolve)));
+    cleanup();
+    await act(async () => {
+      answer(JOIN_B);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+
+    expect(connections).toHaveLength(1);
+  });
+
+  it('a paid link whose payment no longer counts leads to the paywall', async () => {
+    live.stream.paywall_price_sats = 21;
+    window.localStorage.setItem('mm-paywall-token:stream:s1:g1', 'paid-token');
+    const container = await cutOff(() =>
+      Promise.reject(refusal(402, 'MM_PAYMENT_REQUIRED', 'payment required')),
+    );
+
+    await waitFor(() => expect(container.querySelector('.mm-paywall')).toBeTruthy());
+    expect(window.localStorage.getItem('mm-paywall-token:stream:s1:g1')).toBeNull();
+    expect(container.textContent).not.toMatch(/connection was lost/);
+
+    // Paid again, and then the broadcast is full: the page speaks of that, not of the old payment.
+    vi.mocked(mmClient.publicJoinStream).mockRejectedValue(refusal(409, 'MM_ROOM_FULL', 'every seat is taken'));
+    await act(async () => paid.with!('new-token'));
+    await waitFor(() => expect(container.textContent).toMatch(/every seat is taken/));
+    expect(mmClient.publicJoinStream).toHaveBeenLastCalledWith('s1', 'g1', 'new-token');
+    expect(container.textContent).not.toMatch(/connection was lost/);
   });
 });

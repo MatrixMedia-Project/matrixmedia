@@ -417,6 +417,8 @@ describe("StreamViewer follows an mm-switch move", () => {
     end(): void;
     /** The node hangs up with no message at all. */
     hangUp(): void;
+    /** The network goes: the browser finds out by itself. */
+    loseNetwork(): void;
   }
 
   interface Offer {
@@ -466,6 +468,10 @@ describe("StreamViewer follows an mm-switch move", () => {
           hangUp();
         },
         hangUp,
+        loseNetwork() {
+          pc.connectionState = "disconnected";
+          pc.onconnectionstatechange?.({});
+        },
       };
       const pc = {
         iceGatheringState: "complete",
@@ -527,7 +533,7 @@ describe("StreamViewer follows an mm-switch move", () => {
   /** Record, in order, the lifecycle events a consumer would see. */
   function record(v: StreamViewer): string[] {
     const events: string[] = [];
-    const names = ["moved", "reconnecting", "reconnected", "disconnected", "error"] as const;
+    const names = ["moved", "dropped", "reconnecting", "reconnected", "disconnected", "error"] as const;
     for (const name of names) {
       v.on(name, () => {
         events.push(name);
@@ -651,10 +657,13 @@ describe("StreamViewer follows an mm-switch move", () => {
     });
   });
 
+  // Not rejoined by itself after "dropped" either: somebody with the same broadcast in two tabs
+  // would throw themselves out of one with the other, again and again.
   it.each([
-    ["an ended message", (c: NodeConnection) => c.end()],
-    ["a hangup with no message", (c: NodeConnection) => c.hangUp()],
-  ])("%s disconnects as before and is never rejoined", async (_name, endIt) => {
+    ["an ended message", (c: NodeConnection) => c.end(), ["disconnected"]],
+    ["a hangup with no message", (c: NodeConnection) => c.hangUp(), ["disconnected", "dropped"]],
+    ["a lost network", (c: NodeConnection) => c.loseNetwork(), ["disconnected", "dropped"]],
+  ])("%s disconnects and is never rejoined", async (_name, endIt, expected) => {
     vi.useFakeTimers();
     const net = fakeNodes();
     const rejoin = vi.fn().mockResolvedValue(JOIN_B);
@@ -670,10 +679,98 @@ describe("StreamViewer follows an mm-switch move", () => {
     // Long enough for every backoff a wrongly started rejoin would use.
     await vi.advanceTimersByTimeAsync(60_000);
 
-    expect(events).toEqual(["disconnected"]);
+    expect(events).toEqual(expected);
     expect(rejoin).not.toHaveBeenCalled();
     expect(net.connections).toHaveLength(1);
     expect(net.connections[0].closed).toBe(true);
+  });
+
+  it("reconnect() after a drop goes on with a fresh join, also called from the dropped listener", async () => {
+    vi.useFakeTimers();
+    const net = fakeNodes();
+    const rejoin = vi.fn().mockResolvedValue(JOIN_B);
+    const v = new StreamViewer({
+      switchPeerConnectionFactory: net.factory,
+      switchFetch: net.fetchFn,
+      rejoin,
+    });
+    await v.connect(JOIN_A, { grantId: "grant-1" });
+    const events = record(v);
+    let back: Promise<void> | undefined;
+    v.on("dropped", () => (back = v.reconnect()));
+
+    net.connections[0].hangUp();
+    await settle();
+    await back;
+
+    expect(rejoin).toHaveBeenCalledTimes(1);
+    expect(net.offers[1].url).toBe("https://origin.example/api/viewers/offer");
+    expect(net.offers[1].body).toMatchObject({ id: "viewer-b", grant_id: "grant-1" });
+    expect(v.mediaStream).toBe(net.connections[1].stream);
+    expect(events).toEqual(["disconnected", "dropped"]);
+  });
+
+  it("reconnect() rejects with the server's refusal, or when the node does not take the viewer, and never tries LiveKit", async () => {
+    vi.useFakeTimers();
+    const net = fakeNodes([200, 503]);
+    const refusal = new Error("stream not found");
+    const rejoin = vi.fn().mockRejectedValueOnce(refusal).mockResolvedValue(JOIN_B);
+    const v = new StreamViewer({
+      switchPeerConnectionFactory: net.factory,
+      switchFetch: net.fetchFn,
+      rejoin,
+    });
+    await v.connect(JOIN_A);
+    net.connections[0].hangUp();
+    await settle();
+
+    await expect(v.reconnect()).rejects.toBe(refusal);
+    await expect(v.reconnect()).rejects.toThrow(/HTTP 503/);
+    expect(connectMock).not.toHaveBeenCalled();
+    // And a later try can still work.
+    await v.reconnect();
+    expect(v.mediaStream).toBe(net.connections[2].stream);
+  });
+
+  it("disconnect() while reconnect() asks: nothing is connected any more", async () => {
+    vi.useFakeTimers();
+    const net = fakeNodes();
+    let answer!: (join: JoinStreamResponse) => void;
+    const v = new StreamViewer({
+      switchPeerConnectionFactory: net.factory,
+      switchFetch: net.fetchFn,
+      rejoin: () => new Promise((resolve) => (answer = resolve)),
+    });
+    await v.connect(JOIN_A);
+    net.connections[0].hangUp();
+    await settle();
+    const back = expect(v.reconnect()).rejects.toThrow(/disconnected/);
+    await settle();
+    await v.disconnect();
+    answer(JOIN_B);
+    await back;
+    expect(net.connections).toHaveLength(1);
+  });
+
+  it("says nothing of a drop when the caller disconnects, or before anything played", async () => {
+    vi.useFakeTimers();
+    const net = fakeNodes([], { withoutMedia: [1] });
+    const v = new StreamViewer({
+      switchPeerConnectionFactory: net.factory,
+      switchFetch: net.fetchFn,
+    });
+    const events = record(v);
+    await v.connect(JOIN_A);
+    await v.disconnect();
+    expect(events).toEqual(["disconnected"]);
+
+    // The second connection is answered, plays nothing, and is hung up on: a failed connect.
+    connectMock.mockRejectedValueOnce(new Error("no LiveKit here"));
+    const failed = expect(v.connect(JOIN_A)).rejects.toThrow(/before media arrived/);
+    await settle();
+    net.connections[1].hangUp();
+    await failed;
+    expect(events).not.toContain("dropped");
   });
 
   it("after a move, the new connection ending is a real end: no second rejoin", async () => {

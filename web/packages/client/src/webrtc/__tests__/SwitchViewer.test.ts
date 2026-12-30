@@ -374,9 +374,14 @@ describe("SwitchViewer", () => {
       data: JSON.stringify({ type: "ended", source: "stream-1" }),
     } as MessageEvent);
     expect(onEnded).toHaveBeenCalledTimes(1);
+    expect(onEnded).toHaveBeenLastCalledWith({ announced: true });
+    // The hangup that follows the message is the announced one.
+    fake.channel.onopen?.(new Event("open"));
+    fake.channel.onclose?.(new Event("close"));
+    expect(onEnded).toHaveBeenLastCalledWith({ announced: true });
   });
 
-  it("a control channel that opened then closed means ended; never-opened does not", async () => {
+  it("a control channel that opened then closed means ended, not announced; never-opened does not", async () => {
     const fake = makePc();
     const sw = new SwitchViewer({
       peerConnectionFactory: () => fake.pc,
@@ -390,6 +395,7 @@ describe("SwitchViewer", () => {
     fake.channel.onopen?.(new Event("open"));
     fake.channel.onclose?.(new Event("close"));
     expect(onEnded).toHaveBeenCalledTimes(1);
+    expect(onEnded).toHaveBeenCalledWith({ announced: false });
   });
 
   it("emits moved, not ended, for a move message and for the hangup that follows it", async () => {

@@ -53,6 +53,8 @@ interface NodeConnection {
   move(): void;
   /** The node says "ended", then hangs up. */
   end(): void;
+  /** The node hangs up without a word. */
+  hangUp(): void;
 }
 
 /**
@@ -84,6 +86,7 @@ function fakeNodes() {
         say({ type: "ended", source: "stream-s1" });
         hangUp();
       },
+      hangUp,
     };
     const serve = (kind: "audio" | "video") => {
       const stream = new FakeStream();
@@ -205,6 +208,18 @@ describe("useViewer and an mm-switch move", () => {
     expect(states().slice(-3)).toEqual(["connected", "reconnecting", "connected"]);
     expect(latest().error).toBeNull();
     expect(net.connections[0].closed).toBe(true);
+  });
+
+  it("after a hangup without a word, reconnect() hands over the new node's tracks only", async () => {
+    const { net, latest, trackIds } = watch(vi.fn().mockResolvedValue(JOIN_B));
+    await waitFor(() => expect(trackIds()).toEqual(["a0", "v0"]));
+
+    await act(async () => net.connections[0].hangUp());
+    expect(latest().state).toBe("disconnected");
+    await act(async () => latest().viewer!.reconnect());
+
+    expect(trackIds()).toEqual(["a1", "v1"]);
+    expect(latest().state).toBe("connected");
   });
 
   it("does not rejoin when the broadcast really ends", async () => {

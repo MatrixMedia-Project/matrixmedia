@@ -23,10 +23,17 @@ export interface LiveKitViewerHandle {
   captionSegments: TranscriptionSegment[];
   error: string | null;
   /**
+   * The picture stopped, and coming back failed: what the fresh join was
+   * answered. Null while there is nothing to say.
+   */
+  lost: unknown;
+  /** Try once more after `lost`. */
+  comeBack: () => void;
+  /**
    * Connect with a join result. `rejoin` fetches a fresh join for the same
-   * stream: when mm-switch moves this viewer off its node while the stream
-   * is still live, the viewer uses it to join again by itself
-   * (`reconnecting` is true meanwhile).
+   * stream. The viewer uses it to join again by itself (`reconnecting` is
+   * true meanwhile) when mm-switch moves it off its node while the stream is
+   * still live, and once when the connection goes without a word.
    */
   connect: (
     join: JoinStreamResponse,
@@ -37,6 +44,12 @@ export interface LiveKitViewerHandle {
   setVolume: (volume: number) => void;
   setMuted: (muted: boolean) => void;
 }
+
+/**
+ * Whoever loses the connection again sooner than this after they came back is not joined again
+ * by itself: a node that lets go every time would be followed at once every time.
+ */
+const STABLE_MS = 30_000;
 
 /**
  * Subscribe-only viewer hook.
@@ -58,6 +71,7 @@ export function useLiveKitViewer(): LiveKitViewerHandle {
   const [isScreenShare, setIsScreenShare] = useState(false);
   const [captionSegments, setCaptionSegments] = useState<TranscriptionSegment[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [lost, setLost] = useState<unknown>(null);
 
   const viewerRef = useRef<StreamViewer | null>(null);
   const audioElementRef = useRef<HTMLAudioElement | null>(null);
@@ -65,6 +79,9 @@ export function useLiveKitViewer(): LiveKitViewerHandle {
   const audioContextRef = useRef<AudioContext | null>(null);
   const volumeRef = useRef(1);
   const mutedRef = useRef(false);
+  const comeBackRef = useRef<() => void>(() => {});
+  /** When the viewer last came back (ms since epoch; 0: never). */
+  const cameBackAt = useRef(0);
 
   // -------------------------------------------------------------------------
   // Internal helpers
@@ -240,6 +257,7 @@ export function useLiveKitViewer(): LiveKitViewerHandle {
     setE2eeEnabled(false);
     setRoom(null);
     setError(null);
+    setLost(null);
   }, [cleanupAudio]);
 
   const connect = useCallback(
@@ -247,7 +265,7 @@ export function useLiveKitViewer(): LiveKitViewerHandle {
       join: JoinStreamResponse,
       grant?: SwitchViewerGrant,
       rejoin?: () => Promise<JoinStreamResponse>,
-    ) => {
+    ): Promise<void> => {
       setError(null);
 
       try {
@@ -267,6 +285,37 @@ export function useLiveKitViewer(): LiveKitViewerHandle {
         viewer.on('disconnected', () => {
           setConnected(false);
           setReconnecting(false);
+        });
+        // Whoever may still watch comes back with a fresh join, and whoever may not learns why.
+        let asking = false;
+        const comeBack = async () => {
+          if (asking) return;
+          asking = true;
+          setLost(null);
+          setReconnecting(true);
+          try {
+            await viewer.reconnect();
+            cameBackAt.current = Date.now();
+            setConnected(true);
+          } catch (err) {
+            // Otherwise the page has gone, or has connected anew, meanwhile.
+            if (viewerRef.current === viewer) {
+              cleanupAudio();
+              setLost(err);
+            }
+          } finally {
+            asking = false;
+            if (viewerRef.current === viewer) setReconnecting(false);
+          }
+        };
+        comeBackRef.current = () => void comeBack();
+        viewer.on('dropped', () => {
+          if (Date.now() - cameBackAt.current >= STABLE_MS) {
+            void comeBack();
+          } else {
+            cleanupAudio();
+            setLost(new Error('the connection went again at once'));
+          }
         });
         viewer.on('reconnecting', () => setReconnecting(true));
         viewer.on('reconnected', () => setReconnecting(false));
@@ -289,6 +338,8 @@ export function useLiveKitViewer(): LiveKitViewerHandle {
     },
     [disconnect, onTrack, onSwitchTrack, onSwitchCaptions],
   );
+
+  const comeBack = useCallback(() => comeBackRef.current(), []);
 
   const setVolume = useCallback(
     (volume: number) => {
@@ -338,6 +389,7 @@ export function useLiveKitViewer(): LiveKitViewerHandle {
   useEffect(() => {
     return () => {
       const v = viewerRef.current;
+      viewerRef.current = null;
       if (v) {
         void v.disconnect();
       }
@@ -362,6 +414,8 @@ export function useLiveKitViewer(): LiveKitViewerHandle {
     isScreenShare,
     captionSegments,
     error,
+    lost,
+    comeBack,
     connect,
     disconnect,
     setVolume,

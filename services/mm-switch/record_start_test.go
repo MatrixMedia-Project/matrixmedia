@@ -29,11 +29,11 @@ func postRecord(t *testing.T, body string) (int, map[string]any) {
 	return call(t, roleServer, "POST", "/api/sources/stream-1/record", body)
 }
 
-// failRecording makes the recorder of stream-1 give up, as an H.264 track does.
+// failRecording makes the recorder of stream-1 give up, as a VP9 track does.
 func failRecording(t *testing.T, src *WebRTCSource) {
 	t.Helper()
 	rec := mediaSwitch.GetRecorder("stream-1")
-	setCodec(src, "video/H264")
+	setCodec(src, "video/VP9")
 	src.ingest(&seqWindow{}, "video", makeVP8Pkt(true, 1, 0))
 	waitForState(t, rec, RecordingFailed)
 	setCodec(src, "video/VP8")
@@ -221,7 +221,7 @@ func TestARecordingThatIsBeingDeletedIsReportedBeforeItsCodec(t *testing.T) {
 	useRecordingsDir(t)
 	setSwitch(NewMediaSwitch())
 	src := newTestWebRTCSource("stream-1")
-	setCodec(src, "video/H264")
+	setCodec(src, "video/VP9")
 	mediaSwitch.AddSource("stream-1", src)
 	unlock, _ := recordingsInUse.lockForDelete("S_rec1")
 	defer unlock()
@@ -295,8 +295,8 @@ func TestARecordingThatFailsWhileItStartsIsNotAnnounced(t *testing.T) {
 			t.Fatalf("after %d %v: recorder %s, files %v", code, body, st, left)
 		}
 	}
-	notVP8 := func(src *WebRTCSource) {
-		setCodec(src, "video/H264")
+	notRecordable := func(src *WebRTCSource) {
+		setCodec(src, "video/VP9")
 		src.fanout("video", makeVP8Pkt(true, 1, 0))
 	}
 	const subscriber = "recorder-S_rec1"
@@ -312,7 +312,7 @@ func TestARecordingThatFailsWhileItStartsIsNotAnnounced(t *testing.T) {
 		mediaSwitch.replaceMu.Lock() // the press waits here, between creating the recorder and registering it
 		go func() { defer close(answered); code, body = startRecording(t, "S_rec1") }()
 		waitFor(t, "the recorder to listen", func() bool { return subscribed(src, subscriber) })
-		notVP8(src)
+		notRecordable(src)
 		waitFor(t, "the recorder to give up", func() bool { return !subscribed(src, subscriber) })
 		mediaSwitch.replaceMu.Unlock()
 		<-answered
@@ -338,7 +338,7 @@ func TestARecordingThatFailsWhileItStartsIsNotAnnounced(t *testing.T) {
 			code, body = postRecord(t, `{"recording_id":"S_rec1","captions":true}`)
 		}()
 		waitFor(t, "the captions to be attached", func() bool { return holdsOn("S_rec1") == 2 })
-		notVP8(src)
+		notRecordable(src)
 		waitForState(t, mediaSwitch.GetRecorder("stream-1"), RecordingFailed)
 		tap.mu.Unlock()
 		<-answered
@@ -351,7 +351,7 @@ func TestARecordingThatFailsWhileItStartsIsNotAnnounced(t *testing.T) {
 		if st := recorderState(t, "stream-1"); st != "recording" {
 			t.Fatalf("answered 200, and the recorder is %s", st)
 		}
-		notVP8(src)
+		notRecordable(src)
 		waitForState(t, mediaSwitch.GetRecorder("stream-1"), RecordingFailed)
 		waitDeleted(t, dir, "S_rec1")
 	})
@@ -373,7 +373,7 @@ func TestARecordingThatFailsWhileItStartsIsNotAnnounced(t *testing.T) {
 					case <-stop:
 						return
 					default:
-						notVP8(src)
+						notRecordable(src)
 					}
 				}
 			})

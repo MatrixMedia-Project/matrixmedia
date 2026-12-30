@@ -278,7 +278,7 @@ func TestAttachBindsRecordingWindow(t *testing.T) {
 	}
 	ms.PauseCaptionRecording("s1")
 
-	key, err := renderLiveVTT("rec1")
+	key, err := renderLiveVTT("rec1", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,7 +340,7 @@ func TestPauseResumeWindowsConcatenate(t *testing.T) {
 	}
 	ms.PauseCaptionRecording("s1")
 
-	key, err := renderLiveVTT("rec2")
+	key, err := renderLiveVTT("rec2", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -383,7 +383,7 @@ func TestRenderLiveVTTWindows(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	key, err := renderLiveVTT("rec3")
+	key, err := renderLiveVTT("rec3", 0)
 	if err != nil {
 		t.Fatal(err)
 	}

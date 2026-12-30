@@ -353,11 +353,11 @@ func TestCaptionsFollowTheRecordingID(t *testing.T) {
 
 func setCodec(src *WebRTCSource, mime string) { src.videoMime.Store(&mime) }
 
-func TestRecordStartRefusesAnythingButVP8(t *testing.T) {
+func TestRecordStartRefusesAnythingButVP8AndH264(t *testing.T) {
 	for mime, want := range map[string]int{
-		"video/H264": 422, "video/VP9": 422, "video/AV1": 422,
-		"video/VP8": 200,
-		"":          200, // no video yet, or audio only
+		"video/VP9": 422, "video/AV1": 422,
+		"video/VP8": 200, "video/H264": 200,
+		"": 200, // no video yet, or audio only
 	} {
 		dir := useRecordingsDir(t)
 		setSwitch(NewMediaSwitch())
@@ -385,10 +385,10 @@ func TestRecordStartRefusesAnythingButVP8(t *testing.T) {
 }
 
 // The codec is unknown until the first video track arrives, and a re-publish may bring
-// another one. The recorder then fails instead of writing H.264 into a VP8 track. Packets
+// another one. The recorder then fails instead of writing VP9 into a VP8 track. Packets
 // go through the real fan-out, which holds the source's lock: a recorder that asks for the
 // codec under it, or unsubscribes from it, would hang here.
-func TestRecorderFailsWhenTheVideoIsNotVP8(t *testing.T) {
+func TestRecorderFailsWhenTheVideoCannotBeRecorded(t *testing.T) {
 	for _, mode := range []string{recorderModeAsync, recorderModeInline} {
 		t.Run(mode, func(t *testing.T) {
 			t.Setenv(recorderIsolationEnv, mode)
@@ -400,13 +400,13 @@ func TestRecorderFailsWhenTheVideoIsNotVP8(t *testing.T) {
 			if st := rec.State(); st != RecordingActive {
 				t.Fatalf("state %q before any video, want recording", st)
 			}
-			setCodec(late, "video/H264")
+			setCodec(late, "video/VP9")
 			late.ingest(&seqWindow{}, "video", makeVP8Pkt(true, 1, 0))
 			waitForState(t, rec, RecordingFailed)
 
 			first, second := newTestWebRTCSource("first"), newTestWebRTCSource("second")
 			setCodec(first, "video/VP8")
-			setCodec(second, "video/H264")
+			setCodec(second, "video/VP9")
 			moved := newTestRecorder(t, first, "moved-"+mode)
 			first.ingest(&seqWindow{}, "video", makeVP8Pkt(true, 1, 0))
 			if st := moved.State(); st != RecordingActive {

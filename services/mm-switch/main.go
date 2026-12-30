@@ -834,12 +834,17 @@ func handleSwitch(w http.ResponseWriter, r *http.Request) {
 // A variable so tests can use a folder of their own.
 var recordingsDir = "/data/recordings"
 
+// whipCodecWait is how long a record start waits for the video of an encoder that is connecting.
+const whipCodecWait = 2 * time.Second
+
 // POST /api/sources/{id}/record — start a new recording for a source, or continue the one
 // that is running or paused. Which one is the caller's to say, and it is checked.
 //
 // Body: { "recording_id": "<id>", "captions": bool }
 //
-// 200 {"id", "recording_id", "state": "recording", "path"}: it is being recorded now.
+// 200 {"id", "recording_id", "state": "recording", "path", "video_codec"}: it is being recorded
+// now. video_codec is that of its file, "VP8" or "H264", and never changes. An H.264 file is for
+// making the MP4 from, not for players.
 // Without a recording_id a recording that is there is continued, whichever it is (callers
 // from before the id was always sent); without a recording that is a 400.
 //
@@ -851,7 +856,9 @@ var recordingsDir = "/data/recordings"
 // the recording was closed when its source was removed (which may be back by now), or the
 // switch was restarted. Use another id.
 // 409 {"error":"recording_in_use"}: the files of this id are being deleted.
-// 422 {"error":"unsupported_codec"}: the stream's video is not VP8 (OBS sends H.264).
+// 422 {"error":"unsupported_codec"}: the stream's video is neither VP8 nor H.264.
+// 422 {"error":"b_frames"}: its encoder sends pictures out of order. The recording would not
+// play; nor do viewers see the live picture as it should be.
 func handleStartOrResumeRecording(w http.ResponseWriter, r *http.Request) {
 	sourceID := r.PathValue("id")
 	if sourceID == "" {
@@ -887,9 +894,13 @@ func handleStartOrResumeRecording(w http.ResponseWriter, r *http.Request) {
 			"recording_id": rec.ID(),
 			"state":        string(RecordingActive),
 			"path":         rec.Path(),
+			"video_codec":  rec.VideoCodec(),
 		})
 	}
 	if rec := ms.GetRecorder(sourceID); rec != nil {
+		if src, ok := ms.GetSource(sourceID).(*WebRTCSource); ok && rec.Open() {
+			rec.checkCodecOf(src)
+		}
 		another := req.RecordingID != "" && req.RecordingID != rec.ID()
 		switch {
 		case another && rec.Open():
@@ -936,6 +947,10 @@ func handleStartOrResumeRecording(w http.ResponseWriter, r *http.Request) {
 			"supported for direct-publish sources", 400)
 		return
 	}
+	if wsrc.whip {
+		// The encoder has just connected, perhaps. A file is for one codec, so it is worth waiting.
+		wsrc.awaitVideoCodec(r.Context(), whipCodecWait)
+	}
 	// Held until the recorder has closed its file.
 	release, ok := recordingsInUse.hold(req.RecordingID)
 	if !ok {
@@ -945,6 +960,11 @@ func handleStartOrResumeRecording(w http.ResponseWriter, r *http.Request) {
 	if !wsrc.recordable() {
 		release()
 		http.Error(w, `{"error":"unsupported_codec"}`, http.StatusUnprocessableEntity)
+		return
+	}
+	if wsrc.bFrames.Load() {
+		release()
+		http.Error(w, `{"error":"`+refusedBFrames+`"}`, http.StatusUnprocessableEntity)
 		return
 	}
 	path := filepath.Join(recordingsDir, req.RecordingID+".webm")
@@ -978,7 +998,7 @@ func handleStartOrResumeRecording(w http.ResponseWriter, r *http.Request) {
 	ms.SetCaptionFlag(sourceID, req.Captions)
 	ms.attachCaptionsTo(sourceID, rec)
 	if !rec.Open() {
-		// The first packets already ended it, with a video that is not VP8 for example.
+		// The first packets already ended it, with a video that cannot be recorded for example.
 		ms.UnregisterRecorder(sourceID, rec)
 		rec.discard("it ended while it was starting")
 		refuseRecording(w, "recording_failed", rec.ID())
@@ -1163,7 +1183,7 @@ func handleFinaliseRecording(w http.ResponseWriter, r *http.Request) {
 	// Absent when the stream never opted into live captions or nothing
 	// was recorded while opted in (VOD worker path unchanged).
 	ms.EndCaptionRecording(sourceID, rec.ID()) // closes any open window
-	if key, err := renderLiveVTT(rec.ID()); err != nil {
+	if key, err := renderLiveVTT(rec.ID(), rec.Lead()); err != nil {
 		log.Printf("[live-captions:%s] VTT sidecar failed: %v", sourceID, err)
 	} else if key != "" {
 		resp["live_vtt"] = map[string]string{

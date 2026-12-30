@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"log"
 	"sync"
 	"sync/atomic"
@@ -51,6 +52,10 @@ type WebRTCSource struct {
 	lastPLI time.Time
 	// For the PLI log line, which summarises rather than logging every request.
 	plisSent, plisThrottled atomic.Int64
+
+	// bFrames: the publisher's H.264 has pictures out of order. It stays so: the encoder's
+	// settings do not change while it publishes.
+	bFrames atomic.Bool
 
 	// keyframes counts the video keyframes fanned out, so a new subscriber's PLI burst
 	// can tell when one has reached it.
@@ -159,11 +164,29 @@ func (s *WebRTCSource) VideoCodec() string {
 	return ""
 }
 
-// recordable reports whether the recorder can write this source's video: VP8, or none yet.
-// Safe to call from a packet handler.
+// recordable reports whether the recorder can write this source's video: VP8, H.264, or none
+// yet. Safe to call from a packet handler.
 func (s *WebRTCSource) recordable() bool {
-	mime := s.videoMime.Load()
-	return mime == nil || CodecMimeSubtype(*mime) == VideoCodecVP8
+	return s.videoMime.Load() == nil || s.VideoCodec() != ""
+}
+
+// sends reports whether this source's video is of the codec, or has not arrived. Safe to call
+// from a packet handler.
+func (s *WebRTCSource) sends(codec string) bool {
+	return s.videoMime.Load() == nil || s.VideoCodec() == codec
+}
+
+// awaitVideoCodec waits, but for at most limit, until the source knows the codec of its video.
+func (s *WebRTCSource) awaitVideoCodec(ctx context.Context, limit time.Duration) {
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	for s.videoMime.Load() == nil {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
 }
 
 // connectionStateChanged is the publisher PeerConnection's state handler: Failed or
@@ -238,6 +261,10 @@ func (s *WebRTCSource) ingest(win *seqWindow, kind string, pkt *rtp.Packet) bool
 	if !win.accept(pkt.SequenceNumber) {
 		sourceDuplicatePacketsTotal.WithLabelValues(kind).Inc()
 		return false
+	}
+	if kind == "video" && !s.bFrames.Load() && s.VideoCodec() == VideoCodecH264 && h264HasBSlice(pkt.Payload) {
+		s.bFrames.Store(true)
+		log.Printf("[webrtc-source:%s] the encoder sends B-frames: viewers see them out of order, and they cannot be recorded", s.id)
 	}
 	// Counted BEFORE the fan-out: a burst that sees the count move then knows the
 	// keyframe was fanned out after its subscriber was registered (see Subscribe).

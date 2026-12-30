@@ -66,7 +66,8 @@ pub async fn start_with(edit: impl FnOnce(&mut Config)) -> Option<ApiServer> {
     start_custom(edit, |_| {}).await
 }
 
-/// [`start_custom`], as a server runs with `monetization.enabled = false`.
+/// [`start_custom`], as a server runs with `monetization.enabled = false`. It still has a Stripe
+/// client, as with a key that is stored: with it, too, nothing may be sold.
 pub async fn start_without_payments(
     edit: impl FnOnce(&mut Config),
     replace: impl FnOnce(&mut AppState),
@@ -78,6 +79,7 @@ pub async fn start_without_payments(
         },
         |state| {
             state.payments_on = false;
+            state.stripe_client = Some(stripe::Client::from_url(DEAD, "sk_test_stored"));
             state.entitlement_service = None;
             replace(state);
         },

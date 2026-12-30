@@ -68,6 +68,18 @@ groups:
           summary: "Stream join latency p95 > 2s"
           description: "Join-to-audio latency p95 has been above 2 seconds for 10 minutes."
 
+      - alert: MMClosedAccountsNotChecked
+        # Stands still without MM_SYNAPSE_ADMIN_TOKEN, while Synapse's admin interface does not
+        # answer, while something could not be stopped, and while more accounts are newly closed
+        # than closed_accounts.max_new_per_run. mm-core's log says which.
+        expr: time() - mm_closed_accounts_checked_timestamp_seconds > 6 * 3600
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "Closed Matrix accounts have not been cleaned up for 6 hours"
+          description: "Somebody who closed their account may go on paying for a subscription. Look for \"closed accounts\" in mm-core's log (docs/user-management.md, Deactivate User)."
+
       - alert: MMAuthFailureSpike
         expr: rate(mm_auth_failures_total[5m]) > 1
         for: 5m

@@ -270,6 +270,18 @@ pub static FLEET_RUNNER_HEARTBEAT_AGE: LazyLock<IntGauge> = LazyLock::new(|| {
     .expect("mm_fleet_runner_heartbeat_age_seconds definition")
 });
 
+/// When the check for closed accounts last looked at everybody it should and could act on
+/// what it found. It stands still while the homeserver does not answer, without an admin
+/// token, while something could not be stopped or removed, and while there are more newly
+/// closed accounts than one check may touch. Switched off, it moves on.
+pub static CLOSED_ACCOUNTS_CHECKED_AT: LazyLock<IntGauge> = LazyLock::new(|| {
+    IntGauge::new(
+        "mm_closed_accounts_checked_timestamp_seconds",
+        "Unix time of the last complete check for closed Matrix accounts; 0 before the first",
+    )
+    .expect("mm_closed_accounts_checked_timestamp_seconds definition")
+});
+
 /// Ad conversion (internal spec 2026-10-11, deviation 2): set by mm-core from the database every
 /// 30 s, because mm-media-worker has no port. Jobs waiting, including those in retry backoff.
 pub static AD_CONVERSION_QUEUED: LazyLock<IntGauge> = LazyLock::new(|| {
@@ -686,6 +698,7 @@ pub fn register_all(registry: &Registry) -> prometheus::Result<()> {
     registry.register(Box::new(FLEET_ORPHANS_DESTROYED.clone()))?;
     registry.register(Box::new(FLEET_REAPER_DEADLINE_KILLS.clone()))?;
     registry.register(Box::new(FLEET_RUNNER_HEARTBEAT_AGE.clone()))?;
+    registry.register(Box::new(CLOSED_ACCOUNTS_CHECKED_AT.clone()))?;
     registry.register(Box::new(AD_CONVERSION_QUEUED.clone()))?;
     registry.register(Box::new(AD_CONVERSION_OLDEST_QUEUED_SECONDS.clone()))?;
     registry.register(Box::new(AD_CONVERSION_LONGEST_RUNNING_SECONDS.clone()))?;

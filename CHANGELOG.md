@@ -11,8 +11,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **mm-core and mm-switch belong together, as always.** With an older mm-switch, H.264 broadcasts are not
   recorded, as before. With an older mm-core, the link to a recording of one opens a file that hardly any player
   can play until its MP4 is ready.
+- **New, and off at first: cleaning up after closed Matrix accounts.** Until you switch it on, somebody who closes
+  their account goes on paying for their subscriptions, as before. Set `closed_accounts.mode` to `report` in the
+  dashboard and read in the log what it would do, then to `on`. It also acts on accounts closed long ago: with more
+  than 10 of them it does nothing by itself, the log names them, and raising `closed_accounts.max_new_per_run`
+  confirms them; lower it again afterwards. It needs `MM_SYNAPSE_ADMIN_TOKEN`, and also with payments switched off
+  the Stripe key, if anything was sold before.
 
 ### Added
+- **Closing the Matrix account ends what it has here** (`closed_accounts.mode`, off at first). Until now somebody
+  who closed their account in the app, in another Matrix app or through an administrator went on paying for their
+  subscriptions, and their subscribers went on paying them. Switched on, the server asks Synapse every 15 minutes
+  about everybody who has something here. When an account is closed: its subscriptions and those to it renew no
+  more (the paid month stays paid, nothing is held or given back), its running broadcast ends, its stream keys
+  and links stop working, its recordings are hidden, and nobody can start paying it. When the account opens again
+  its recordings are shown again and it can be paid again; keys and links have to be made anew. A day later the
+  bot tells the subscribers and the personal data here is removed; the recordings are deleted after 30 days
+  (`closed_accounts.keep_recordings_days`; 0 keeps them hidden). Records of payments stay.
 - **Broadcasts from OBS and other encoders can be recorded.** They send H.264, which mm-switch refused to
   record. Now it does, and the MP4 gets the very pictures that were sent, without a second encoding: better to
   look at, and little work for the server. An encoder has no record button, so there is a switch for creators,

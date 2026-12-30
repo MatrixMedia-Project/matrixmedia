@@ -72,6 +72,9 @@ pub struct Config {
     pub streaming: StreamingConfig,
 
     #[serde(default)]
+    pub closed_accounts: ClosedAccountsConfig,
+
+    #[serde(default)]
     pub e2ee: E2eeConfig,
 
     #[serde(default)]
@@ -95,7 +98,7 @@ pub struct Config {
 }
 
 redacting_debug!(Config {
-    server, matrix, sfu, database, media, video, storage, cdn, recording, streaming, e2ee,
+    server, matrix, sfu, database, media, video, storage, cdn, recording, streaming, closed_accounts, e2ee,
     federation, monetization, advertising, turn, fleet, #[secret] jwt_signing_key,
 });
 
@@ -645,6 +648,68 @@ impl Default for StreamingConfig {
             auto_end_grace_secs: default_auto_end_grace_secs(),
             switch_viewer_capacity: 0,
             max_broadcast_secs: default_max_broadcast_secs(),
+        }
+    }
+}
+
+/// What happens here after somebody closed their Matrix account (Synapse says
+/// `deactivated`), in the app, in another Matrix app or by an administrator.
+/// See `mm_api::closed_accounts`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClosedAccountsConfig {
+    /// **Override via `MM_CLOSED_ACCOUNTS_MODE` env var.**
+    #[serde(default)]
+    pub mode: ClosedAccountsMode,
+    /// The recordings of a closed account are hidden at once and deleted this many days
+    /// after the account was first seen closed; `0` = they stay hidden.
+    /// **Override via `MM_CLOSED_ACCOUNTS_KEEP_RECORDINGS_DAYS` env var.**
+    #[serde(default = "default_keep_recordings_days")]
+    pub keep_recordings_days: u64,
+    /// More newly closed accounts than this in one check, and none of them is touched: it
+    /// may be a mistake of the homeserver. Raising the number confirms them.
+    /// **Override via `MM_CLOSED_ACCOUNTS_MAX_NEW_PER_RUN` env var.**
+    #[serde(default = "default_max_new_closed_per_run")]
+    pub max_new_per_run: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClosedAccountsMode {
+    /// Clean up after closed accounts.
+    On,
+    /// Look, and only log what `On` would do.
+    Report,
+    /// **Default.** Never look. It deletes recordings, also of accounts closed long ago, so the
+    /// operator decides when it begins.
+    #[default]
+    Off,
+}
+
+impl ClosedAccountsMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "on" => Some(Self::On),
+            "report" => Some(Self::Report),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+fn default_keep_recordings_days() -> u64 {
+    30
+}
+
+fn default_max_new_closed_per_run() -> u64 {
+    10
+}
+
+impl Default for ClosedAccountsConfig {
+    fn default() -> Self {
+        Self {
+            mode: ClosedAccountsMode::default(),
+            keep_recordings_days: default_keep_recordings_days(),
+            max_new_per_run: default_max_new_closed_per_run(),
         }
     }
 }
@@ -1719,6 +1784,30 @@ impl Config {
         {
             info!("Config override: MM_STREAMING_MAX_BROADCAST_SECS");
             self.streaming.max_broadcast_secs = n;
+        }
+
+        // Closed accounts. A typo must not delete anything: it only looks then.
+        if let Ok(v) = std::env::var("MM_CLOSED_ACCOUNTS_MODE") {
+            self.closed_accounts.mode = ClosedAccountsMode::parse(&v).unwrap_or_else(|| {
+                tracing::error!(
+                    value = %v,
+                    "MM_CLOSED_ACCOUNTS_MODE is not one of on/report/off; using `report`, which changes nothing"
+                );
+                ClosedAccountsMode::Report
+            });
+            info!("Config override: MM_CLOSED_ACCOUNTS_MODE");
+        }
+        if let Ok(v) = std::env::var("MM_CLOSED_ACCOUNTS_KEEP_RECORDINGS_DAYS")
+            && let Ok(n) = v.parse::<u64>()
+        {
+            info!("Config override: MM_CLOSED_ACCOUNTS_KEEP_RECORDINGS_DAYS");
+            self.closed_accounts.keep_recordings_days = n;
+        }
+        if let Ok(v) = std::env::var("MM_CLOSED_ACCOUNTS_MAX_NEW_PER_RUN")
+            && let Ok(n) = v.parse::<u64>()
+        {
+            info!("Config override: MM_CLOSED_ACCOUNTS_MAX_NEW_PER_RUN");
+            self.closed_accounts.max_new_per_run = n;
         }
 
         // E2EE config overrides.
@@ -2921,6 +3010,19 @@ max_duration_secs = 3600
             from_file.streaming.max_broadcast_secs, 43_200,
             "a config file without the key gets the default"
         );
+    }
+
+    #[test]
+    fn closed_accounts_are_left_alone_until_the_operator_switches_the_cleanup_on() {
+        let nothing_said: Config = toml::from_str("").unwrap();
+        assert_eq!(nothing_said.closed_accounts.mode, ClosedAccountsMode::Off);
+        assert_eq!(nothing_said.closed_accounts.keep_recordings_days, 30);
+        assert_eq!(nothing_said.closed_accounts.max_new_per_run, 10);
+        let report: Config = toml::from_str("[closed_accounts]\nmode = \"report\"\n").unwrap();
+        assert_eq!(report.closed_accounts.mode, ClosedAccountsMode::Report);
+        assert_eq!(report.closed_accounts.keep_recordings_days, 30);
+        assert_eq!(ClosedAccountsMode::parse(" OFF "), Some(ClosedAccountsMode::Off));
+        assert_eq!(ClosedAccountsMode::parse("yes"), None, "no guessing");
     }
 
     #[test]

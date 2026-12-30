@@ -771,6 +771,7 @@ pub async fn create_donation(
     if stream.status != "active" {
         return Err(MMError::api(ErrorCode::StreamEnded, "Stream is not active").into());
     }
+    refuse_closed_creator(&state, &stream.host_user_id).await?;
 
     // The host's "Allow Lightning tips" choice (V079). Judged on the rail the
     // viewer asked for, not on `provider` below: a sandbox user asking for
@@ -4047,6 +4048,8 @@ async fn subscribe(
         )
     })?;
 
+    refuse_closed_creator(&state, creator_user_id).await?;
+
     // Ensure the creator is onboarded.
     let db = db(&state);
     let creator = db
@@ -4381,14 +4384,93 @@ pub async fn cancel_subscription(
     let pool = payments_pool(&state)?;
     let user_id = auth.user_id.0.as_str();
     let sub = load_owned_sub(&state, pool, subscription_id, user_id).await?;
+    cancel(&state, pool, subscription_id, &sub).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
 
+/// Stop a subscription because an account on one side of it is closed (`closed_accounts`), as
+/// the subscriber's own cancel does; one that has ended is fine. Also while payments are
+/// switched off here: what was sold before still runs at Stripe.
+///
+/// Without a Stripe client a subscription that Stripe knows is an error and stays as it is.
+/// Ended here alone, nobody would see that Stripe goes on charging it. Only when its creator
+/// disconnected the Stripe account it lives on is there nothing else to be done.
+pub(crate) async fn stop_for_closed_account(
+    state: &SharedState,
+    subscription_id: Uuid,
+) -> Result<Stopped, MMError> {
+    let pool = &state.db_pool;
+    end_lapsed_cancellation(state, pool, subscription_id).await?;
+    let Some(sub) = read_sub(pool, subscription_id).await? else {
+        return Ok(Stopped::ForGood);
+    };
+    if !matches!(sub.status.as_str(), "active" | "past_due" | "incomplete") {
+        return Ok(Stopped::ForGood);
+    }
+    let known_to_stripe = !sub.is_mock
+        && sub
+            .stripe_subscription_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("sub_") || id.starts_with("cs_"));
+    let lost = sub.disconnected || sub.account_deauthorized;
+    if known_to_stripe && !lost && state.stripe_client.is_none() {
+        return Err(MMError::Internal(
+            "there is no Stripe key to stop it with; cancel it in the Stripe dashboard".to_owned(),
+        ));
+    }
+    match cancel(state, pool, subscription_id, &sub).await {
+        Ok(()) if known_to_stripe && lost => Ok(Stopped::OnlyHere),
+        Ok(()) => Ok(Stopped::ForGood),
+        // The creator may have connected another account since, and then nothing here says
+        // that this one was disconnected.
+        Err(_) if !lost && stripe_account_is_lost(state, sub.stripe_account_id.as_deref()).await => {
+            let sub = OwnedSubRow { disconnected: true, account_deauthorized: true, ..sub };
+            cancel(state, pool, subscription_id, &sub).await?;
+            Ok(Stopped::OnlyHere)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// How [`stop_for_closed_account`] went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stopped {
+    /// Nobody is charged for it any more, once the paid period is over.
+    ForGood,
+    /// It ends here, but on a Stripe account that this server can no longer reach. Whether
+    /// Stripe goes on charging it is not known.
+    OnlyHere,
+}
+
+/// Does Stripe say that the creator's account `account` is not connected to this platform any
+/// more? Only its clear answer counts, not a failure.
+async fn stripe_account_is_lost(state: &SharedState, account: Option<&str>) -> bool {
+    let (Some(platform), Some(Ok(id))) =
+        (&state.stripe_client, account.map(|a| a.parse::<stripe::AccountId>()))
+    else {
+        return false;
+    };
+    matches!(
+        stripe::Account::retrieve(platform, &id, &[]).await,
+        Err(stripe::StripeError::Stripe(refused))
+            if refused.http_status == 403 && refused.code == Some(stripe::ErrorCode::AccountInvalid)
+    )
+}
+
+/// The cancel itself, for [`cancel_subscription`]: whoever may do it was checked before.
+async fn cancel(
+    state: &SharedState,
+    pool: &sqlx::PgPool,
+    subscription_id: Uuid,
+    sub: &OwnedSubRow,
+) -> Result<(), MMError> {
     match sub.status.as_str() {
         "active" if sub.cancel_at_period_end => {}
         "active" => {
             if !sub.disconnected
                 && let (Some(stripe_id), Some(client)) = (
                     &sub.stripe_subscription_id,
-                    client_for_account(&state, sub.stripe_account_id.as_deref())?,
+                    client_for_account(state, sub.stripe_account_id.as_deref())?,
                 )
                 && stripe_id.starts_with("sub_")
             {
@@ -4400,7 +4482,7 @@ pub async fn cancel_subscription(
                 {
                     Ok(current) => current.status == stripe::SubscriptionStatus::Canceled,
                     Err(e) if stripe_not_found(&e) => true,
-                    Err(e) => return Err(stripe_call_error(e).into()),
+                    Err(e) => return Err(stripe_call_error(e)),
                 };
                 if ended_at_stripe {
                     tracing::info!(
@@ -4408,8 +4490,8 @@ pub async fn cancel_subscription(
                         stripe_subscription_id = %stripe_id,
                         "Stripe already ended the subscription; ending it locally"
                     );
-                    end_subscription_now(&state, pool, subscription_id, "active", None).await?;
-                    return Ok(axum::http::StatusCode::NO_CONTENT);
+                    end_subscription_now(state, pool, subscription_id, "active", None).await?;
+                    return Ok(());
                 }
                 let params = stripe::UpdateSubscription {
                     cancel_at_period_end: Some(true),
@@ -4429,7 +4511,7 @@ pub async fn cancel_subscription(
             .await
             .map_err(|e| MMError::Database(e.to_string()))?;
             if let Some(row) = pending {
-                subscription_changed(&state, &row).await;
+                subscription_changed(state, &row).await;
             }
         }
         "past_due" | "incomplete" => {
@@ -4439,7 +4521,7 @@ pub async fn cancel_subscription(
                 && !sub.disconnected
                 && let Some(stripe_id) = &sub.stripe_subscription_id
             {
-                cancel_at_stripe_now(&state, stripe_id, sub.stripe_account_id.as_deref())
+                cancel_at_stripe_now(state, stripe_id, sub.stripe_account_id.as_deref())
                     .await?;
             }
             // An unpaid row's checkout stays payable until it expires; paid
@@ -4456,12 +4538,12 @@ pub async fn cancel_subscription(
             {
                 let account = sub.stripe_account_id.as_deref();
                 if stripe_id.starts_with("sub_") {
-                    cancel_at_stripe_now(&state, stripe_id, account).await?;
+                    cancel_at_stripe_now(state, stripe_id, account).await?;
                 } else {
-                    match expire_open_checkout(&state, stripe_id, account).await? {
+                    match expire_open_checkout(state, stripe_id, account).await? {
                         OpenCheckout::Closed => {}
                         OpenCheckout::Paid(Some(stripe_sub_id)) => {
-                            cancel_at_stripe_now(&state, &stripe_sub_id, account).await?;
+                            cancel_at_stripe_now(state, &stripe_sub_id, account).await?;
                         }
                         OpenCheckout::Paid(None) => tracing::warn!(
                             subscription_id = %subscription_id,
@@ -4475,17 +4557,15 @@ pub async fn cancel_subscription(
             // closed above.
             let holding =
                 (sub.status == "incomplete").then_some(sub.stripe_subscription_id.as_deref());
-            end_subscription_now(&state, pool, subscription_id, &sub.status, holding).await?;
+            end_subscription_now(state, pool, subscription_id, &sub.status, holding).await?;
         }
         // cancelled, expired: already ended.
         _ => {
-            return Err(
-                MMError::api(ErrorCode::InvalidAmount, "Subscription already cancelled").into(),
-            );
+            return Err(MMError::api(ErrorCode::InvalidAmount, "Subscription already cancelled"));
         }
     }
 
-    Ok(axum::http::StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 /// End the subscription now (`cancelled`), guarded on the status the cancel
@@ -4561,6 +4641,35 @@ struct OwnedSubRow {
     account_deauthorized: bool,
 }
 
+async fn read_sub(pool: &sqlx::PgPool, subscription_id: Uuid) -> Result<Option<OwnedSubRow>, MMError> {
+    sqlx::query_as::<_, OwnedSubRow>(&format!(
+        "SELECT s.subscriber_user_id, s.creator_user_id, s.tier_id,
+                t.room_id AS tier_room_id, s.status,
+                s.cancel_at_period_end, s.stripe_subscription_id, s.stripe_account_id,
+                s.disconnect_notice_sent_at IS NOT NULL AS disconnected, s.is_mock,
+                {ACCOUNT_DEAUTHORIZED_SQL} AS account_deauthorized
+         FROM mm_subscriptions s
+         JOIN mm_subscription_tiers t ON t.id = s.tier_id
+         WHERE s.id = $1"
+    ))
+    .bind(subscription_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))
+}
+
+/// No new payment to a creator whose Matrix account is closed. `onboarding_complete` cannot
+/// say it: Stripe's events set that one.
+async fn refuse_closed_creator(state: &SharedState, creator: &str) -> Result<(), MMError> {
+    if crate::closed_accounts::is_closed(&state.db_pool, creator).await? {
+        return Err(MMError::api(
+            ErrorCode::CreatorNotOnboarded,
+            "This creator's account is closed",
+        ));
+    }
+    Ok(())
+}
+
 /// The caller's subscription: 404 when there is none, 403 when it is someone
 /// else's. Once ownership is checked, a pending cancel past its period end is
 /// ended (`end_lapsed_cancellation`) and the row read again, so the status
@@ -4572,21 +4681,9 @@ async fn load_owned_sub(
     user_id: &str,
 ) -> Result<OwnedSubRow, ApiError> {
     let read = || async {
-        sqlx::query_as::<_, OwnedSubRow>(&format!(
-            "SELECT s.subscriber_user_id, s.creator_user_id, s.tier_id,
-                    t.room_id AS tier_room_id, s.status,
-                    s.cancel_at_period_end, s.stripe_subscription_id, s.stripe_account_id,
-                    s.disconnect_notice_sent_at IS NOT NULL AS disconnected, s.is_mock,
-                    {ACCOUNT_DEAUTHORIZED_SQL} AS account_deauthorized
-             FROM mm_subscriptions s
-             JOIN mm_subscription_tiers t ON t.id = s.tier_id
-             WHERE s.id = $1"
-        ))
-        .bind(subscription_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(|e| MMError::Database(e.to_string()))?
-        .ok_or_else(|| MMError::api(ErrorCode::NotFound, "Subscription not found"))
+        read_sub(pool, subscription_id)
+            .await?
+            .ok_or_else(|| MMError::api(ErrorCode::NotFound, "Subscription not found"))
     };
     let sub = read().await?;
     if sub.subscriber_user_id != user_id {
@@ -4633,6 +4730,7 @@ pub async fn resume_subscription(
             )
             .into());
         }
+        refuse_closed_creator(&state, &sub.creator_user_id).await?;
         // Clear the pending cancel at Stripe too, when we can reach it.
         if let (Some(stripe_id), Some(client)) = (
             &sub.stripe_subscription_id,
@@ -4718,6 +4816,7 @@ pub async fn change_subscription_tier(
         )
         .into());
     }
+    refuse_closed_creator(&state, &sub.creator_user_id).await?;
     let tier = sqlx::query_as::<_, TierRow>(
         "SELECT id, creator_user_id, room_id, name, description, tier_level, price_cents, currency,
                 stripe_price_id, perks_json, is_active, created_at

@@ -14,7 +14,8 @@
 //! is still open, for the in-app banner (`GET /_mm/client/v1/credits`).
 //!
 //! The same room carries the bot's notices to subscribers: [`disconnect_notice`] is the
-//! message sent when a creator disconnects their Stripe account from MatrixMedia.
+//! message sent when a creator disconnects their Stripe account from MatrixMedia, and
+//! [`closed_account_notice`] the one sent after a creator closed their Matrix account.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -142,7 +143,31 @@ pub fn disconnect_notice(
     )
 }
 
-/// How the server tells subscribers things (today: a creator's Stripe disconnect).
+/// The bot's message to a subscriber whose creator closed their Matrix account. `ends`: when
+/// the subscription ends; `None` when it has ended already. The creator is named as in
+/// [`disconnect_notice`].
+pub fn closed_account_notice(
+    display_name: Option<&str>,
+    creator_mxid: &str,
+    ends: Option<DateTime<Utc>>,
+) -> String {
+    let creator = display_name
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(creator_mxid);
+    let subscription = match ends {
+        Some(ends) => format!(
+            "Your subscription will not renew; it ends on {}.",
+            ends.format("%Y-%m-%d")
+        ),
+        None => "Your subscription has ended.".to_owned(),
+    };
+    format!(
+        "{creator}'s account is closed, and their broadcasts and recordings are no longer \
+         available. {subscription} For payments already made, use the link in your Stripe receipt."
+    )
+}
+
+/// How the server tells subscribers things (a creator's Stripe disconnect, a closed account).
 #[derive(Clone)]
 pub struct SubscriberNotifier {
     /// Delivers one message to one user; startup uses the bot's [`BotNotifier`].

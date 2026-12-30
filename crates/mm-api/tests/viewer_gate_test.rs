@@ -430,6 +430,37 @@ async fn a_full_room_refuses_a_new_viewer_on_both_but_not_one_already_seated() {
     assert_eq!(f.both(&stream, &seated).await, Outcome::Admitted);
 }
 
+/// A signed-in viewer who offers without a seat takes one, so nobody watches uncounted: their
+/// seat was freed while they were away, or they never called /join.
+#[tokio::test]
+async fn a_members_offer_takes_a_seat() {
+    let pool = pool_or_skip!("a_members_offer_takes_a_seat");
+    let f = fixture(&pool, "offer-seat").await;
+    sqlx::query("UPDATE mm_rooms SET max_participants = 1 WHERE id = $1")
+        .bind(f.room_row)
+        .execute(&f.pool)
+        .await
+        .expect("shrink the room");
+    let stream = f.stream(None).await;
+    let id = StreamId(stream.id.clone());
+    let mut cfg = mm_core::config::Config::default();
+    cfg.advertising.switch_auth_secret = "secret".into();
+
+    // The proxy is off for this stream: refused, and no seat taken.
+    let member = f.member("viewer");
+    let refused = admit_member_offer(&f.gate(), &cfg, None, &stream.id, &member, None).await;
+    assert!(refused.is_err());
+    assert!(f.db.list_participants(&id).await.expect("seats").is_empty());
+
+    cfg.fleet.proxy_viewers = true;
+    for _ in 0..2 {
+        let offer = admit_member_offer(&f.gate(), &cfg, None, &stream.id, &member, None).await;
+        assert_eq!(outcome(offer.map(|(s, _)| s)).await, Outcome::Admitted);
+        let seats = f.db.list_participants(&id).await.expect("seats");
+        assert_eq!(seats.iter().map(|p| &p.user_id).collect::<Vec<_>>(), [&member.0]);
+    }
+}
+
 #[tokio::test]
 async fn without_a_monetization_backend_no_gate_applies_but_membership_does() {
     let pool = pool_or_skip!("without_a_monetization_backend_no_gate_applies_but_membership_does");

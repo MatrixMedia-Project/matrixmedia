@@ -57,6 +57,24 @@ pub fn verify_switch_token(
     token: &str,
     expected_role: &str,
 ) -> Result<SwitchTokenClaims, MMError> {
+    let claims = verify_switch_token_of_any_age(secret, token, expected_role)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| MMError::api(ErrorCode::Internal, "system clock is before the Unix epoch"))?
+        .as_secs();
+    if claims.exp < now {
+        return Err(MMError::api(ErrorCode::InvalidToken, "switch token is expired"));
+    }
+    Ok(claims)
+}
+
+/// [`verify_switch_token`] without the expiry: whom the token was minted for, not that it still
+/// opens anything. For giving something back, never for letting somebody in.
+pub fn verify_switch_token_of_any_age(
+    secret: &str,
+    token: &str,
+    expected_role: &str,
+) -> Result<SwitchTokenClaims, MMError> {
     let invalid = |msg: &str| MMError::api(ErrorCode::InvalidToken, msg);
     let parts: Vec<&str> = token.split('.').collect();
     if parts.len() != 3 {
@@ -93,13 +111,6 @@ pub fn verify_switch_token(
         .get("exp")
         .and_then(|v| v.as_u64())
         .ok_or_else(|| invalid("switch token payload has no expiry"))?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| MMError::api(ErrorCode::Internal, "system clock is before the Unix epoch"))?
-        .as_secs();
-    if exp < now {
-        return Err(invalid("switch token is expired"));
-    }
     Ok(SwitchTokenClaims {
         role: role.to_owned(),
         sub,
@@ -238,5 +249,19 @@ mod tests {
             serde_json::json!({"role": "viewer", "sub": "v-9"}),
         );
         assert!(verify_switch_token("s3cret", &no_exp, "viewer").is_err());
+    }
+
+    /// Whose token it was can still be read when it has expired; everything else must be right.
+    #[test]
+    fn a_token_of_any_age_still_names_its_owner() {
+        let past = mint_with(
+            "s3cret",
+            serde_json::json!({"role": "viewer", "sub": "v-9", "exp": 1}),
+        );
+        let claims = verify_switch_token_of_any_age("s3cret", &past, "viewer").expect("signed by us");
+        assert_eq!(claims.sub, "v-9");
+        assert!(verify_switch_token_of_any_age("other", &past, "viewer").is_err());
+        assert!(verify_switch_token_of_any_age("s3cret", &past, "publisher").is_err());
+        assert!(verify_switch_token_of_any_age("s3cret", "x.y.z", "viewer").is_err());
     }
 }

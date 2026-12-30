@@ -135,6 +135,21 @@ pub struct CensusPass {
     /// (node, broadcast) pairs with at least one session listed, connected or not,
     /// relay links included. What holds a relay; it counts nothing.
     pub listed: HashSet<(mm_core::fleet::NodeId, String)>,
+    /// The origin did not answer: whom it serves is not known.
+    pub origin_unanswered: bool,
+    /// Every session id listed, connected or not, with the fan-out node that lists it (`None`:
+    /// the origin). For whom a viewer's seat is still needed ([`crate::seats`]).
+    pub sessions: HashMap<String, Option<mm_core::fleet::NodeId>>,
+}
+
+/// What one gather brought back.
+struct Gathered {
+    /// Every node's viewer list; empty for one that did not answer.
+    lists: Vec<(CensusTarget, Vec<SwitchViewer>)>,
+    /// The fan-out nodes that did not answer.
+    unanswered: HashSet<mm_core::fleet::NodeId>,
+    /// The origin did not answer.
+    origin_unanswered: bool,
 }
 
 /// The fan-out nodes a gather was sent to that did not answer: errored, ran out of
@@ -165,15 +180,10 @@ impl SwitchCensus {
     /// [`Self::viewers_by_source`] and [`Self::viewers_per_node`] used to each do on their
     /// own, polling every node a SECOND time for the exact same data within the same
     /// `sync_once` tick. A node that times out or errors reports an empty viewer list
-    /// (under-counting is the safe direction — see both callers' doc comments); such a
-    /// fan-out node is also named in the returned set, for a caller to which "zero" and
-    /// "unknown" are not the same thing.
-    async fn gather(
-        &self,
-    ) -> (
-        Vec<(CensusTarget, Vec<SwitchViewer>)>,
-        HashSet<mm_core::fleet::NodeId>,
-    ) {
+    /// (under-counting is the safe direction — see both callers' doc comments), and the
+    /// result says that it did not answer, for a caller to which "zero" and "unknown" are
+    /// not the same thing.
+    async fn gather(&self) -> Gathered {
         let mut targets: Vec<(CensusTarget, Arc<mm_core::switch_client::SwitchClient>)> =
             vec![(None, self.pool.origin())];
         for node in self.pool.nodes().await {
@@ -221,11 +231,15 @@ impl SwitchCensus {
 
         let mut out = Vec::new();
         let mut answered = HashSet::new();
+        let mut origin_unanswered = true;
         while let Some(res) = tasks.join_next().await {
             match res {
                 Ok((target, Some(viewers))) => {
-                    if let Some(node_id) = &target {
-                        answered.insert(node_id.clone());
+                    match &target {
+                        Some(node_id) => {
+                            answered.insert(node_id.clone());
+                        }
+                        None => origin_unanswered = false,
                     }
                     out.push((target, viewers));
                 }
@@ -238,7 +252,11 @@ impl SwitchCensus {
                 ),
             }
         }
-        (out, not_answered(&spawned, &answered))
+        Gathered {
+            lists: out,
+            unanswered: not_answered(&spawned, &answered),
+            origin_unanswered,
+        }
     }
 
     /// Viewer counts per programme source, gathered across the origin and every
@@ -251,7 +269,7 @@ impl SwitchCensus {
     /// and the client disagree about the audience during every break.
     async fn viewers_by_source(&self) -> HashMap<String, u32> {
         let mut counts: HashMap<String, u32> = HashMap::new();
-        for (_, viewers) in self.gather().await.0 {
+        for (_, viewers) in self.gather().await.lists {
             for v in viewers.iter().filter(|v| is_audience(v)) {
                 // An ad viewer is attributed to nothing here; the caller
                 // adds them per broadcast, because only it knows which
@@ -270,7 +288,7 @@ impl SwitchCensus {
     /// [`Self::viewers_by_source`]: the planner (and now the capacity gauge) would
     /// rather see a node emptier than it is than fuller.
     pub async fn viewers_per_node(&self) -> HashMap<mm_core::fleet::NodeId, i64> {
-        tally(&self.gather().await.0).per_node
+        tally(&self.gather().await.lists).per_node
     }
 
     /// m4: `pool_sync.rs`'s `sync_once` used to call [`Self::viewers_per_node`] and (via
@@ -291,7 +309,11 @@ impl SwitchCensus {
                 .await
                 .map_err(|e| format!("listing active streams failed: {e}"))?;
 
-        let (gathered, unanswered) = self.gather().await;
+        let Gathered {
+            lists: gathered,
+            unanswered,
+            origin_unanswered,
+        } = self.gather().await;
         let Tally {
             per_node,
             by_source,
@@ -301,6 +323,13 @@ impl SwitchCensus {
         } = tally(&gathered);
         self.insert_relay_usage_samples(&per_node_per_broadcast, Utc::now())
             .await;
+
+        let sessions = gathered
+            .into_iter()
+            .flat_map(|(target, viewers)| {
+                viewers.into_iter().map(move |v| (v.id, target.clone()))
+            })
+            .collect();
 
         let ad_viewers: u32 = by_source
             .iter()
@@ -333,6 +362,8 @@ impl SwitchCensus {
             unanswered,
             ad_break_nodes,
             listed,
+            origin_unanswered,
+            sessions,
         })
     }
 

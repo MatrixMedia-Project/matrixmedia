@@ -31,6 +31,7 @@ use crate::recording_links::RecordingLinks;
 use crate::recording_start::{
     RecordingStart, StartFailure, TIER_NOW, begin_row, recording_min_tier, recording_part,
 };
+use crate::seats::{TakenSeat, take_viewer_seat};
 use crate::state::SharedState;
 
 // ---------------------------------------------------------------------------
@@ -507,6 +508,7 @@ fn api_router() -> OpenApiRouter<SharedState> {
         .routes(routes!(create_share_grant))
         .routes(routes!(delete_share_grant))
         .routes(routes!(public_join))
+        .routes(routes!(crate::seats::public_leave))
         .routes(routes!(public_view_stream))
         .routes(routes!(create_recording_share_grant))
         .routes(routes!(delete_recording_share_grant))
@@ -1625,7 +1627,8 @@ impl<'a> ViewerGate<'a> {
 ///    the room; a Spectator lacks `can_join_live`, and that must not paywall it.
 /// 5. Capacity: 409 `MM_ROOM_FULL` when every seat is taken, unless the caller
 ///    already holds one. A re-join, or the proxied offer that follows a join,
-///    takes no new seat.
+///    takes no new seat. This only looks: the seat is taken after the gate
+///    ([`crate::seats::take_viewer_seat`]), which counts again.
 ///
 /// The host skips 3 and 4. They have no subscription to themselves, so they
 /// would otherwise be paywalled from their own stream (recordings do the same).
@@ -1921,7 +1924,7 @@ pub fn guest_seat_user_id(grant_id: &str) -> mm_core::types::UserId {
 ///
 /// Anything that is not a UUID is returned as it came: no such id gets past the
 /// lookup, so no seat is ever named after one.
-fn canonical_grant_id(grant_id: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn canonical_grant_id(grant_id: &str) -> std::borrow::Cow<'_, str> {
     match uuid::Uuid::parse_str(grant_id) {
         Ok(id) => std::borrow::Cow::Owned(id.hyphenated().to_string()),
         Err(_) => std::borrow::Cow::Borrowed(grant_id),
@@ -1966,7 +1969,9 @@ const GUEST_LABEL_LEN: usize = "guest-".len() + 8;
 ///    a priced stream needs `access_token` from a settled paywall
 ///    claim, else 402 `MM_PAYMENT_REQUIRED`; a `*_FREE` link never
 ///    charges.
-/// 5. Capacity: 409 `MM_ROOM_FULL` when every participant row is taken.
+/// 5. The link's new viewers per minute: 429 `MM_RATE_LIMITED`
+///    ([`crate::seats::LINK_JOINS_PER_MINUTE`]).
+/// 6. A seat, taken here and returned: 409 `MM_ROOM_FULL` without a free one.
 ///    Each join mints a fresh `guest:{grant}:{join}` seat, so a re-join is a
 ///    new seat — there is no "already seated" exemption.
 ///
@@ -1975,22 +1980,17 @@ const GUEST_LABEL_LEN: usize = "guest-".len() + 8;
 /// a single-use link is consumed atomically and expires from this
 /// moment (a concurrent loser gets 404). Refusals above return
 /// first, so an unpaid or turned-away viewer never spends a
-/// single-use link.
+/// single-use link; the loser gives their seat back.
 pub async fn authorize_public_viewer(
     gate: &ViewerGate<'_>,
     id: &str,
     grant_id: &str,
     access_token: Option<&str>,
-) -> Result<mm_db::models::Stream, ApiError> {
+) -> Result<(mm_db::models::Stream, TakenSeat), ApiError> {
     let (stream, grant) = public_stream_or_404(gate, id, grant_id).await?;
     if stream.status == "ended" {
         return Err(MMError::api(ErrorCode::StreamEnded, "stream has ended").into());
     }
-    let room = gate
-        .db
-        .get_room(stream.room_id)
-        .await?
-        .ok_or_else(|| MMError::Internal("room not found for stream".to_string()))?;
 
     reject_public_stream_tier_gate(gate, &stream).await?;
     require_paywall_admission(
@@ -2003,23 +2003,16 @@ pub async fn authorize_public_viewer(
     )
     .await?;
 
-    // Capacity is a hard cap on participant rows. Each public join below mints
-    // a fresh `guest:{grant}:{join}` user id — one seat per browser, not per
-    // link — so a rejoin is a new seat, and there is no "already seated"
-    // caller to exempt: the pre-change bare `guest:{grant}` rows (if any)
-    // count toward the cap like everything else.
-    let participants = gate.db.list_participants(&StreamId(stream.id.clone())).await?;
-    if participants.len() >= room.max_participants as usize {
-        return Err(MMError::api(ErrorCode::RoomFull, "room has reached maximum capacity").into());
+    // The seat before the link: a viewer without a seat must not spend it.
+    crate::seats::link_join_allowed(grant_id)?;
+    let seat = take_viewer_seat(gate.db, &stream.id, &guest_seat_user_id(grant_id)).await?;
+    let not_found = MMError::api(ErrorCode::NotFound, "stream not found");
+    if let Err(refusal) = redeem_share_grant(gate, &grant, not_found).await {
+        let seat_id = ParticipantId(seat.participant.id);
+        gate.db.remove_participant(&StreamId(stream.id), &seat_id).await?;
+        return Err(refusal);
     }
-
-    redeem_share_grant(
-        gate,
-        &grant,
-        MMError::api(ErrorCode::NotFound, "stream not found"),
-    )
-    .await?;
-    Ok(stream)
+    Ok((stream, seat))
 }
 
 /// The `(stream, viewer id)` for an anonymous share-link viewer's proxied
@@ -2034,14 +2027,16 @@ pub async fn authorize_public_viewer(
 ///   winner proves it by presenting a token whose subject matches a live
 ///   participant seat for this grant. A loser holds no seat and lands on
 ///   401, so the link stays single-winner without a second consume.
-/// - Capacity is NOT re-checked. The join took the seat; re-checking could
-///   turn the winner's own seat away if the room filled in the meantime.
+/// - Capacity is NOT re-checked for a guest who holds their seat. The join
+///   took it; re-checking could turn the winner's own seat away if the room
+///   filled in the meantime. A guest whose seat was freed (they left, or were
+///   gone too long) takes it again here: 409 when none is free.
 ///
-/// In order: 401 for a missing/foreign/expired token or a token with no
-/// live seat; then the join gate verbatim (404 revoked/expired/unknown
-/// grant or non-public stream, 410 ended, 402/403 tier, 402 paywall);
-/// multi-use links stamp `last_used_at` as at join. Refusals return before
-/// any stamp, as at join.
+/// In order: 401 for a missing/foreign/expired token; then the join gate
+/// verbatim (404 revoked/expired/unknown grant or non-public stream, 410
+/// ended, 402/403 tier, 402 paywall); 401 for a token no seat of this link
+/// was ever behind; 400 for another stream's source; multi-use links stamp
+/// `last_used_at` as at join. Refusals return before any stamp, as at join.
 pub async fn authorize_anonymous_offer(
     gate: &ViewerGate<'_>,
     id: &str,
@@ -2101,24 +2096,26 @@ pub async fn authorize_anonymous_offer(
     )
     .await?;
 
-    // The winner's proof: a live participant seat for this grant whose
+    // The winner's proof: a participant seat for this grant, live or freed, whose
     // derived viewer id is exactly the token's subject. The subject is
     // server-verified above, so matching recomputes — never string surgery
     // on untrusted input — and a bare pre-change `guest:{grant}` seat
     // matches too, keeping sessions from before this change working.
     let participants = gate.db.list_participants(&StreamId(stream.id.clone())).await?;
-    let seat = participants.iter().find(|p| {
+    let seated = participants.iter().any(|p| {
         is_grant_seat(&p.user_id, grant_id)
             && mm_core::switch_client::switch_viewer_id(&stream.id, &p.user_id) == claims.sub
     });
-    let Some(seat) = seat else {
-        return Err(invalid("viewer token matches no current seat for this link"));
+    let returning = if seated {
+        None
+    } else {
+        let freed = crate::seats::freed_guest(gate.share_pool, &stream.id, &claims.sub).await?;
+        match freed {
+            Some(guest) if is_grant_seat(&guest.0, grant_id) => Some(guest),
+            _ => return Err(invalid("viewer token matches no seat for this link")),
+        }
     };
-    let viewer_id = mm_core::switch_client::switch_viewer_id(&stream.id, &seat.user_id);
 
-    if !grant.share_type().is_single_use() {
-        let _ = mm_db::share_grants_db::touch_grant_used(gate.share_pool, grant_id).await;
-    }
     if let Some(requested) = requested_source
         && requested != mm_core::switch_client::switch_source_id(&stream.id)
     {
@@ -2128,7 +2125,13 @@ pub async fn authorize_anonymous_offer(
         )
         .into());
     }
-    Ok((stream, viewer_id))
+    if let Some(guest) = returning {
+        take_viewer_seat(gate.db, &stream.id, &guest).await?;
+    }
+    if !grant.share_type().is_single_use() {
+        let _ = mm_db::share_grants_db::touch_grant_used(gate.share_pool, grant_id).await;
+    }
+    Ok((stream, claims.sub))
 }
 
 /// The stream `id`, if an anonymous caller holding share grant `grant_id`
@@ -3061,12 +3064,12 @@ async fn pause_stream(
     Ok(Json(stream_response(stream)))
 }
 
-/// Seat `user_id` as a viewer of an already-authorized stream and mint its
-/// join credentials: participant row, join metrics, SFU viewer token, the
+/// Mint the join credentials of a viewer who has just taken `seat` on an
+/// already-authorized stream: join metrics, SFU viewer token, the
 /// current E2EE key, and the mm-switch viewer fields. Shared by the member
 /// join (`POST /streams/{id}/join`, after [`authorize_viewer`]) and the
 /// public share-link join (`POST /streams/{id}/public-join`, after
-/// [`authorize_public_viewer`], with `user_id` = `guest:{grant_id}:{join}`),
+/// [`authorize_public_viewer`], with the seat of `guest:{grant_id}:{join}`),
 /// so both return the identical [`JoinStreamResponse`] shape. Authorization
 /// is the caller's job; this must only run for an admitted viewer.
 /// The identity the switch viewer is keyed by.
@@ -3082,16 +3085,10 @@ async fn issue_viewer_join(
     state: &SharedState,
     cfg: &mm_core::config::Config,
     stream: &mm_db::models::Stream,
-    user_id: &mm_core::types::UserId,
+    seat: TakenSeat,
 ) -> Result<JoinStreamResponse, ApiError> {
-    let stream_id = StreamId(stream.id.clone());
-
-    // Add participant to DB.
-    let join_start = std::time::Instant::now();
-    let participant = state
-        .db
-        .add_participant(&stream_id, user_id, ParticipantRole::Viewer, None)
-        .await?;
+    let TakenSeat { participant, took } = seat;
+    let user_id = &participant.user_id;
 
     // Record participant join metrics.
     state.metrics.participant_joins_total.inc();
@@ -3099,7 +3096,7 @@ async fn issue_viewer_join(
     state
         .metrics
         .join_latency_seconds
-        .observe(join_start.elapsed().as_secs_f64());
+        .observe(took.as_secs_f64());
 
     // Build SFU room info from stream. The sfu_room_id column stores the
     // LiveKit room NAME (not the internal SID) so the viewer's token
@@ -3125,7 +3122,7 @@ async fn issue_viewer_join(
             &sfu_room,
             &ParticipantInfo {
                 sfu_participant_id: participant.id.clone(),
-                identity: guest_alias(&user_id.0).unwrap_or_else(|| user_id.0.clone()),
+                identity: guest_alias(user_id).unwrap_or_else(|| user_id.clone()),
                 name: None,
             },
             ParticipantPermissions::viewer(),
@@ -3156,7 +3153,7 @@ async fn issue_viewer_join(
         // and cleanup can target it. The user id is already unique per
         // browser (`guest:{grant}:{join}` for share-link guests), so deriving
         // verbatim keeps each browser its own switch viewer.
-        let vid = mm_core::switch_client::switch_viewer_id(&stream.id, &user_id.0);
+        let vid = mm_core::switch_client::switch_viewer_id(&stream.id, user_id);
         let token = cfg.advertising.switch_auth_secret_opt().map(|secret| {
             mm_core::switch_auth::generate_switch_token(secret, "viewer", &vid, 300)
         });
@@ -3201,7 +3198,7 @@ async fn issue_viewer_join(
 /// 1. Admits the caller through [`authorize_viewer`]: membership (anyone but
 ///    the host and members of its room gets 404), not ended, the content and
 ///    tier gates, and capacity.
-/// 2. Adds participant to DB.
+/// 2. Takes a seat.
 /// 3. Generates SFU token with subscriber permissions.
 /// 4. Returns SFU URL + token + participant ID.
 #[utoipa::path(
@@ -3230,7 +3227,8 @@ async fn join_stream(
     // fleet viewer proxy applies to the offer.
     let stream = authorize_viewer(&ViewerGate::from_state(&state, &cfg), &id, &auth.user_id).await?;
 
-    let joined = issue_viewer_join(&state, &cfg, &stream, &auth.user_id).await?;
+    let seat = take_viewer_seat(state.db.as_ref(), &stream.id, &auth.user_id).await?;
+    let joined = issue_viewer_join(&state, &cfg, &stream, seat).await?;
 
     // If this user lives on a different homeserver than the local one,
     // treat it as a federated join so we can track cross-server usage.
@@ -3647,6 +3645,7 @@ async fn delete_share_grant(
         (status = 404, description = "Stream not found, not public, or the grant is unknown, revoked, expired, or for another stream", body = ErrorResponse),
         (status = 409, description = "Every seat is taken", body = ErrorResponse),
         (status = 410, description = "Stream already ended", body = ErrorResponse),
+        (status = 429, description = "Too many new viewers over this link in the last minute", body = ErrorResponse),
     ),
 )]
 async fn public_join(
@@ -3655,16 +3654,14 @@ async fn public_join(
     Json(body): Json<PublicJoinRequest>,
 ) -> Result<Json<JoinStreamResponse>, ApiError> {
     let cfg = state.config();
-    let stream = authorize_public_viewer(
+    let (stream, seat) = authorize_public_viewer(
         &ViewerGate::from_state(&state, &cfg),
         &id,
         &body.grant_id,
         body.access_token.as_deref(),
     )
     .await?;
-    // One seat per browser ([`guest_seat_user_id`]).
-    let guest = guest_seat_user_id(&body.grant_id);
-    let joined = issue_viewer_join(&state, &cfg, &stream, &guest).await?;
+    let joined = issue_viewer_join(&state, &cfg, &stream, seat).await?;
     Ok(Json(joined))
 }
 

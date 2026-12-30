@@ -458,8 +458,9 @@ pub async fn admit_offer(
 /// served, refused before any lookup); [`admit_offer`], `/join`'s gate; then whether the
 /// proxy serves this stream and viewer ([`proxy_serves_admitted`]). The proxy is decided
 /// after the gate, as for the token and share-link paths, so the answer to a caller the gate
-/// refuses never depends on the state the stream was stored in. Returns the stream and the
-/// viewer id derived from the caller.
+/// refuses never depends on the state the stream was stored in. Last the caller's seat: nobody
+/// watches without one, also a member whose seat was freed and who offers without joining
+/// again. Returns the stream and the viewer id derived from the caller.
 pub async fn admit_member_offer(
     gate: &ViewerGate<'_>,
     cfg: &mm_core::config::Config,
@@ -475,6 +476,7 @@ pub async fn admit_member_offer(
     // Derived, never taken from the body.
     let viewer_id = mm_core::switch_client::switch_viewer_id(&stream.id, &caller.0);
     proxy_serves_admitted(cfg, pool, &stream, &viewer_id).await?;
+    crate::seats::take_viewer_seat(gate.db, &stream.id, caller).await?;
     Ok((stream, viewer_id))
 }
 
@@ -592,7 +594,7 @@ pub async fn authorize_member_token_offer(
         (status = 402, description = "Stream is tier-gated and the caller is not entitled", body = ErrorResponse),
         (status = 403, description = "The caller's tier lacks can_join_live, or is below the stream's content gate", body = ErrorResponse),
         (status = 404, description = "Stream not found or not public; the grant is unknown, revoked, or expired; or the member caller is neither the host nor in the room", body = ErrorResponse),
-        (status = 409, description = "Every seat is taken and the caller holds none (members only; a guest's seat was taken at join)", body = ErrorResponse),
+        (status = 409, description = "Every seat is taken and the caller holds none", body = ErrorResponse),
         (status = 410, description = "Stream already ended", body = ErrorResponse),
         (status = 501, description = "The proxy is off for this stream (it needs the switch auth secret and fleet.proxy_viewers or a relay media path, now or the one the stream started in), or the switch or its auth secret is not configured", body = ErrorResponse),
         (status = 503, description = "The node rejected or could not answer the offer", body = ErrorResponse),

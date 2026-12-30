@@ -58,7 +58,9 @@ This guide covers common operational issues, their symptoms, diagnosis steps, li
 
 **Common Causes**:
 - **409 MM_STREAM_ACTIVE**: Previous stream did not clean up. Check for stale state event.
-- **409 MM_ROOM_FULL**: Participant cap reached (see `MM_MAX_PARTICIPANTS_PER_ROOM`).
+- **409 MM_ROOM_FULL**: Every seat of the broadcast is taken (`mm_rooms.max_participants`, 50 with the host's).
+  The seat of a viewer who is gone is free again after five minutes, unless a media server does not answer.
+- **429 MM_RATE_LIMITED** on a share link: more than 60 new viewers over this link in the last minute.
 - **403 MM_PERMISSION_DENIED**: User lacks required power level.
 - **503 MM_SFU_UNAVAILABLE**: LiveKit down or circuit breaker open.
 - **500 MM_DB_ERROR**: Database write failed (disk full, connection pool exhausted).

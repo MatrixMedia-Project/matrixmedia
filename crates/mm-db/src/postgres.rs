@@ -3,12 +3,12 @@ use chrono::{DateTime, Utc};
 use sqlx::Row;
 use uuid::Uuid;
 
-use mm_core::error::MMError;
+use mm_core::error::{ErrorCode, MMError};
 use mm_core::types::{
     ParticipantId, ParticipantRole, PauseReason, RoomId, StreamId, StreamStatus, UserId,
 };
 
-use crate::Database;
+use crate::{Database, SeatAnswer, seats_db};
 use crate::models::{
     CaptionTrack, ContentCategory, ContentGate, CreatorBlock, CreatorFollow, CreatorProfile,
     Donation, DonationStatus, FollowRoom, InteractionSummary, MockUser, Participant, Recording,
@@ -95,27 +95,12 @@ impl PgDatabase {
             .map_err(|e| MMError::Database(format!("PG migration failed: {e}")))
     }
 
-    /// Re-compute participant_count from the actual number of active
-    /// participants and update the stream row.
+    /// Store the number of seats taken, and the peak, after a change to them.
     async fn sync_participant_count(&self, stream_id: &StreamId) -> Result<(), MMError> {
-        let row = sqlx::query(
-            "SELECT COUNT(*) as cnt FROM mm_participants WHERE stream_id = $1 AND left_at IS NULL",
-        )
-        .bind(&stream_id.0)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(db_err)?;
-
-        let count: i64 = row.try_get("cnt").map_err(db_err)?;
-
-        sqlx::query("UPDATE mm_streams SET participant_count = $1 WHERE id = $2")
-            .bind(count as i32)
-            .bind(&stream_id.0)
-            .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
-
-        Ok(())
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        seats_db::lock_stream(&mut tx, &stream_id.0).await.map_err(db_err)?;
+        seats_db::recount(&mut tx, &stream_id.0).await.map_err(db_err)?;
+        tx.commit().await.map_err(db_err)
     }
 }
 
@@ -849,6 +834,45 @@ impl Database for PgDatabase {
         self.sync_participant_count(stream_id).await?;
 
         Participant::from_pg_row(&row).map_err(db_err)
+    }
+
+    async fn take_seat(&self, stream_id: &StreamId, user_id: &UserId) -> Result<SeatAnswer, MMError> {
+        let mut tx = self.pool.begin().await.map_err(db_err)?;
+        let stream = seats_db::lock_stream(&mut tx, &stream_id.0)
+            .await
+            .map_err(db_err)?
+            .ok_or_else(|| MMError::api(ErrorCode::NotFound, "stream not found"))?;
+        if !stream.active {
+            return Ok(SeatAnswer::Ended);
+        }
+        let (taken, held): (i64, bool) = sqlx::query_as(
+            "SELECT COUNT(*), COALESCE(BOOL_OR(user_id = $2), false)
+               FROM mm_participants WHERE stream_id = $1 AND left_at IS NULL",
+        )
+        .bind(&stream_id.0)
+        .bind(&user_id.0)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if !held && taken >= i64::from(stream.seats) {
+            return Ok(SeatAnswer::Full);
+        }
+        let row = sqlx::query(
+            "INSERT INTO mm_participants (id, stream_id, user_id, role)
+             VALUES ($1, $2, $3, 'viewer')
+             ON CONFLICT (stream_id, user_id) DO UPDATE SET
+               sfu_participant_id = NULL, joined_at = now(), left_at = NULL
+             RETURNING *",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(&stream_id.0)
+        .bind(&user_id.0)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        seats_db::recount(&mut tx, &stream_id.0).await.map_err(db_err)?;
+        tx.commit().await.map_err(db_err)?;
+        Participant::from_pg_row(&row).map(SeatAnswer::Seated).map_err(db_err)
     }
 
     async fn remove_participant(

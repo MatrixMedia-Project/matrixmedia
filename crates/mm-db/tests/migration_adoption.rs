@@ -114,18 +114,63 @@ async fn a_partially_migrated_database_is_not_adopted_and_heals() {
     all_files.sort();
     let newest_file = all_files.last().expect("at least one migration").clone();
     assert!(
-        newest_file.starts_with("V086__"),
-        "this test's probe below is hard-coded to V086's artifact \
-         (mm_tier_limit_per_room_migrated); the newest migration on disk is now \
+        newest_file.starts_with("V087__"),
+        "this test's probe below is hard-coded to V087's artifact \
+         (mm_peak_participants_migrated); the newest migration on disk is now \
          {newest_file} — update the probe alongside it"
     );
 
     let newest: Option<String> =
-        sqlx::query_scalar("SELECT to_regclass('public.mm_tier_limit_per_room_migrated')::text")
+        sqlx::query_scalar("SELECT to_regclass('public.mm_peak_participants_migrated')::text")
             .fetch_one(&pool)
             .await
             .expect("probe newest");
-    assert!(newest.is_some(), "V086 was skipped: {newest:?}");
+    assert!(newest.is_some(), "V087 was skipped: {newest:?}");
+}
+
+/// V087 fills the peak of the streams there are from their last number of seats, which is what
+/// the statistics showed until then, and never lowers a peak.
+#[tokio::test]
+async fn the_migration_keeps_the_viewer_numbers_statistics_showed() {
+    let Some(pool) = pool().await else {
+        eprintln!("MM_DATABASE_URL not set — skipping");
+        return;
+    };
+    let _guard = file_lock().lock().await;
+    mm_db::run_pg_migrations(&pool).await.expect("migrations");
+
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let room: i64 = sqlx::query_scalar("INSERT INTO mm_rooms (matrix_room_id) VALUES ($1) RETURNING id")
+        .bind(format!("!peak-{tag}:test"))
+        .fetch_one(&pool)
+        .await
+        .expect("room");
+    for (id, seats, peak) in [("old", 17, 0), ("new", 2, 9)] {
+        sqlx::query(
+            "INSERT INTO mm_streams (id, room_id, host_user_id, status, participant_count, peak_participants)
+             VALUES ($1, $2, '@host:test', 'ended', $3, $4)",
+        )
+        .bind(format!("{id}-{tag}"))
+        .bind(room)
+        .bind(seats)
+        .bind(peak)
+        .execute(&pool)
+        .await
+        .expect("stream");
+    }
+    sqlx::query("DELETE FROM mm_schema_migrations WHERE name = 'V087_peak_participants'")
+        .execute(&pool)
+        .await
+        .expect("forget V087");
+    mm_db::run_pg_migrations(&pool).await.expect("apply V087 again");
+    for (id, peak) in [("old", 17), ("new", 9)] {
+        let stored: i32 = sqlx::query_scalar("SELECT peak_participants FROM mm_streams WHERE id = $1")
+            .bind(format!("{id}-{tag}"))
+            .fetch_one(&pool)
+            .await
+            .expect("read the peak");
+        assert_eq!(stored, peak, "{id}");
+    }
 }
 
 /// V082 backfills rows that are already `past_due` when it ships: the column does not

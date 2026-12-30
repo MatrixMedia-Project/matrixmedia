@@ -35,6 +35,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fixed link of their own, so a server with another version refuses their
   sign-ups, as before.
 
+### Changed
+- **The highest number of viewers has a field of its own** (`mm_streams.peak_participants`, migration V087). The
+  creator's statistics read it. `participant_count` is the number of seats taken now, and goes down with the
+  viewers.
+
 ### Fixed
 - **The web viewer shows the picture of broadcasts from OBS and other encoders.** They send H.264, which
   mm-switch delivers on a video track of its own; the viewer and the web SDK asked for one track only, so there

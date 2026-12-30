@@ -10,6 +10,7 @@ pub mod moderation_db;
 pub mod monetization_db;
 pub mod paywall_db;
 pub mod postgres;
+pub mod seats_db;
 pub mod settings_db;
 pub mod share_grants_db;
 pub mod signups;
@@ -445,6 +446,10 @@ async fn run_pg_migrations_locked(
             "V086_tier_limit_per_room",
             include_str!("../migrations/V086__tier_limit_per_room.sql"),
         ),
+        (
+            "V087_peak_participants",
+            include_str!("../migrations/V087__peak_participants.sql"),
+        ),
     ];
 
     // ── Apply-once bookkeeping ───────────────────────────────────────────────
@@ -497,15 +502,15 @@ async fn run_pg_migrations_locked(
         // DDL), each is recorded as it goes, and the database heals itself — which is what
         // the old always-rerun runner did well and this must not lose.
         //
-        // UPDATE THIS PROBE when adding a migration past V086. (V086's LAST statement
-        // creates the mm_tier_limit_per_room_migrated marker table; the table did not
-        // exist before V086, so its presence alone proves the migration ran to completion.)
+        // UPDATE THIS PROBE when adding a migration past V087. (V087's LAST statement
+        // creates the mm_peak_participants_migrated marker table; the table did not
+        // exist before V087, so its presence alone proves the migration ran to completion.)
         //
         let fully_migrated: Option<String> = sqlx::query_scalar(
             "SELECT tablename::text
                FROM pg_tables
               WHERE schemaname = 'public'
-                AND tablename  = 'mm_tier_limit_per_room_migrated'",
+                AND tablename  = 'mm_peak_participants_migrated'",
         )
         .fetch_optional(pool)
         .await
@@ -734,6 +739,17 @@ mod migration_registry_tests {
             "migration(s) registered in run_pg_migrations but missing from migrations/: {missing:?}"
         );
     }
+}
+
+/// What [`Database::take_seat`] answered.
+#[derive(Debug, Clone)]
+pub enum SeatAnswer {
+    /// The viewer has a seat: a new one, or the one they already held.
+    Seated(Participant),
+    /// Every seat is taken, and the viewer holds none.
+    Full,
+    /// The stream has ended.
+    Ended,
 }
 
 /// Unified database abstraction for MatrixMedia.
@@ -983,6 +999,12 @@ pub trait Database: Send + Sync + 'static {
         role: ParticipantRole,
         sfu_participant_id: Option<&str>,
     ) -> Result<Participant, MMError>;
+
+    /// Seat `user_id` as a viewer of `stream_id`, if its room has a seat left
+    /// (`max_participants`, the host's included). Counting and taking are one step, so joins at
+    /// the same moment cannot share the last seat. A viewer who already holds a seat keeps it,
+    /// also in a full room, and counts as joined now.
+    async fn take_seat(&self, stream_id: &StreamId, user_id: &UserId) -> Result<SeatAnswer, MMError>;
 
     /// Remove a participant from a stream (set left_at).
     async fn remove_participant(

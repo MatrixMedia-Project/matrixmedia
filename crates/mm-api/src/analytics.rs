@@ -124,7 +124,7 @@ struct RoomSummary {
     /// Sum of (ended_at − started_at) for ended streams, in minutes.
     /// Streams still active are excluded; user can refresh to capture them.
     stream_minutes_30d: i64,
-    /// Peak `participant_count` observed across this room's streams in window.
+    /// The most seats taken at one time (`peak_participants`), over this room's streams in window.
     peak_viewers_30d: i64,
     /// Distinct donor count.
     unique_donors_30d: i64,
@@ -143,7 +143,7 @@ async fn room_summary(
     let row = sqlx::query(&format!(
         r#"
         WITH my_streams AS (
-            SELECT s.id, s.started_at, s.ended_at, s.participant_count
+            SELECT s.id, s.started_at, s.ended_at, s.peak_participants
             FROM mm_streams s
             JOIN mm_rooms   r ON r.id = s.room_id
             WHERE r.matrix_room_id = $1
@@ -159,7 +159,7 @@ async fn room_summary(
             (SELECT COALESCE(SUM(
                 EXTRACT(EPOCH FROM (COALESCE(ended_at, now()) - started_at)) / 60.0
             ), 0) FROM my_streams)::BIGINT                           AS stream_minutes,
-            (SELECT COALESCE(MAX(participant_count), 0) FROM my_streams)::BIGINT
+            (SELECT COALESCE(MAX(peak_participants), 0) FROM my_streams)::BIGINT
                                                                       AS peak_viewers,
             (SELECT COALESCE(SUM(d.amount_cents), 0)::BIGINT FROM my_tips d
                 JOIN my_streams ms ON ms.id = d.stream_id
@@ -292,7 +292,7 @@ async fn room_timeseries(
         "viewers" => (
             r#"
             SELECT date_trunc('day', s.started_at) AS bucket,
-                   MAX(s.participant_count)::DOUBLE PRECISION AS value
+                   MAX(s.peak_participants)::DOUBLE PRECISION AS value
             FROM mm_streams s
             JOIN mm_rooms   r ON r.id = s.room_id
             WHERE r.matrix_room_id = $1

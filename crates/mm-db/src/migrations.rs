@@ -263,6 +263,13 @@ pub const V079_STREAM_ALLOW_LIGHTNING_TIPS: &str = r#"
 ALTER TABLE mm_streams ADD COLUMN allow_lightning_tips INTEGER NOT NULL DEFAULT 1;
 "#;
 
+/// The most seats a stream had at one time (V087 parity for SQLite).
+pub const V087_PEAK_PARTICIPANTS: &str = r#"
+ALTER TABLE mm_streams ADD COLUMN peak_participants INTEGER NOT NULL DEFAULT 0;
+UPDATE mm_streams SET peak_participants = participant_count
+ WHERE peak_participants < participant_count;
+"#;
+
 pub fn all_migrations() -> Vec<(&'static str, &'static str)> {
     vec![
         ("V001_initial", V001_INITIAL),
@@ -282,5 +289,6 @@ pub fn all_migrations() -> Vec<(&'static str, &'static str)> {
         ("V069_stream_metadata", V069_STREAM_METADATA),
         ("V070_public_catalogue", V070_PUBLIC_CATALOGUE),
         ("V079_stream_allow_lightning_tips", V079_STREAM_ALLOW_LIGHTNING_TIPS),
+        ("V087_peak_participants", V087_PEAK_PARTICIPANTS),
     ]
 }

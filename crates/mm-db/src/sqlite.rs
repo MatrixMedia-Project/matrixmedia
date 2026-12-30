@@ -4,12 +4,12 @@ use sqlx::Row;
 use tracing::{debug, info};
 use uuid::Uuid;
 
-use mm_core::error::MMError;
+use mm_core::error::{ErrorCode, MMError};
 use mm_core::types::{
     ParticipantId, ParticipantRole, PauseReason, RoomId, StreamId, StreamStatus, UserId,
 };
 
-use crate::Database;
+use crate::{Database, SeatAnswer};
 use crate::models::{
     CaptionTrack, ContentCategory, ContentGate, CreatorBlock, CreatorFollow, CreatorProfile,
     Donation, FollowRoom,
@@ -857,6 +857,45 @@ impl Database for SqliteDatabase {
         .map_err(db_err)?;
 
         Participant::from_row(&row).map_err(db_err)
+    }
+
+    async fn take_seat(&self, stream_id: &StreamId, user_id: &UserId) -> Result<SeatAnswer, MMError> {
+        // One statement, so one writer at a time: SQLite takes its write lock before it reads.
+        let taken = sqlx::query(
+            "INSERT INTO mm_participants (id, stream_id, user_id, role, joined_at)
+             SELECT ?1, s.id, ?3, 'viewer', ?4
+               FROM mm_streams s JOIN mm_rooms r ON r.id = s.room_id
+              WHERE s.id = ?2 AND s.status = 'active'
+                AND (EXISTS (SELECT 1 FROM mm_participants
+                              WHERE stream_id = ?2 AND user_id = ?3 AND left_at IS NULL)
+                     OR (SELECT COUNT(*) FROM mm_participants
+                          WHERE stream_id = ?2 AND left_at IS NULL) < r.max_participants)
+             ON CONFLICT(stream_id, user_id) DO UPDATE SET
+               sfu_participant_id = NULL,
+               joined_at = excluded.joined_at, left_at = NULL",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(&stream_id.0)
+        .bind(&user_id.0)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?
+        .rows_affected();
+        if taken == 0 {
+            let stream = self
+                .get_stream(stream_id)
+                .await?
+                .ok_or_else(|| MMError::api(ErrorCode::NotFound, "stream not found"))?;
+            return Ok(if stream.status == "active" { SeatAnswer::Full } else { SeatAnswer::Ended });
+        }
+        self.sync_participant_count(stream_id).await?;
+        self.list_participants(stream_id)
+            .await?
+            .into_iter()
+            .find(|p| p.user_id == user_id.0)
+            .map(SeatAnswer::Seated)
+            .ok_or_else(|| MMError::Internal("the seat just taken is gone".to_string()))
     }
 
     async fn remove_participant(
@@ -1735,7 +1774,11 @@ impl SqliteDatabase {
 
         let count: i32 = row.try_get("cnt").map_err(db_err)?;
 
-        sqlx::query("UPDATE mm_streams SET participant_count = ?1 WHERE id = ?2")
+        sqlx::query(
+            "UPDATE mm_streams
+                SET participant_count = ?1, peak_participants = MAX(peak_participants, ?1)
+              WHERE id = ?2",
+        )
             .bind(count)
             .bind(&stream_id.0)
             .execute(&self.pool)

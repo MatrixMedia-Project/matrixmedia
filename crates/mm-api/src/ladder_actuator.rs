@@ -154,12 +154,15 @@ impl LadderActuator for StateLadderActuator {
                 .signed_duration_since(stream.started_at)
                 .num_seconds()
                 .max(0) as u64;
+            let peak = mm_db::seats_db::peak_participants(&self.state.db_pool, &stream.id)
+                .await
+                .unwrap_or(stream.participant_count);
             let _ = mm_matrix::events::notify_stream_ended(
                 &self.state.hs_client,
                 &room.matrix_room_id,
                 &stream.host_user_id,
                 duration_secs,
-                stream.participant_count as u32,
+                peak as u32,
             )
             .await;
         }

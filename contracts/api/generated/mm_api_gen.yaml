@@ -3233,8 +3233,8 @@ components:
             H.264/AAC faststart MP4 rendition transcoded by mm-switch at
             finalise (V030). Present only when the transcode is ready;
             clients should prefer it over `playback_url` for native
-            players (AVPlayer / ExoPlayer / <video>) and fall back to the
-            WebM `playback_url` when absent.
+            players (AVPlayer / ExoPlayer / <video>) and fall back to
+            `playback_url` when absent.
         mxc_url:
           type:
           - string
@@ -3256,7 +3256,9 @@ components:
           description: |-
             Preferred playback URL: signed CDN URL if available, otherwise
             the raw MXC URL, otherwise the server's own file, otherwise `None`.
-            A link to the server's own file ends after 12 to 13 hours, as do
+            The server's own file is WebM, or the MP4 for a broadcast that came
+            as H.264, as from OBS: such a recording is `processing` until the MP4
+            is there. A link to the server's own file ends after 12 to 13 hours, as do
             `mp4_url` and `caption_urls`: use it as it is, query part included,
             and ask again for a new one instead of storing it.
         size_bytes:

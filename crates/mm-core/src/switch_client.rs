@@ -124,6 +124,15 @@ impl std::fmt::Display for SwitchViewerError {
     }
 }
 
+/// The file that mm-switch writes a recording to. It is settled when the recording starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordingFile {
+    /// WebM with VP8, which players can open.
+    WebM,
+    /// Matroska with H.264, which hardly any player opens: it is for making the MP4 from.
+    H264,
+}
+
 /// Why [`SwitchClient::record_start_or_resume`] is not recording under the id it was given.
 /// The strings are messages to log, unless said otherwise.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,6 +152,9 @@ pub enum RecordStartError {
     InUse(String),
     /// The recorder cannot write this stream's video codec. Trying again does not help.
     UnsupportedCodec(String),
+    /// The encoder sends pictures out of order (B-frames), which cannot be recorded. Trying again
+    /// does not help.
+    BFrames(String),
     /// No answer that can be read: whether it is being recorded now is not known.
     NoAnswer(String),
     /// Refused for any other reason. Nothing was started.
@@ -156,6 +168,7 @@ impl std::fmt::Display for RecordStartError {
             | Self::IdTaken(msg)
             | Self::InUse(msg)
             | Self::UnsupportedCodec(msg)
+            | Self::BFrames(msg)
             | Self::NoAnswer(msg)
             | Self::Other(msg) => f.write_str(msg),
             Self::OtherRunning { recording_id } => {
@@ -182,11 +195,13 @@ struct RecordAnswer {
     recording_id: Option<String>,
     state: Option<String>,
     path: Option<String>,
+    /// That of the file. A build that does not say records VP8 only.
+    video_codec: Option<String>,
 }
 
 impl RecordAnswer {
     /// Is `asked` being recorded, now that mm-switch has answered 200?
-    fn started(self, asked: &str) -> Result<(), RecordStartError> {
+    fn started(self, asked: &str) -> Result<RecordingFile, RecordStartError> {
         let written = self
             .recording_id
             .as_deref()
@@ -202,7 +217,8 @@ impl RecordAnswer {
             _ if written != asked => {
                 Err(RecordStartError::OtherRunning { recording_id: written.to_owned() })
             }
-            _ => Ok(()),
+            _ if self.video_codec.as_deref() == Some("H264") => Ok(RecordingFile::H264),
+            _ => Ok(RecordingFile::WebM),
         }
     }
 
@@ -245,6 +261,14 @@ pub struct SwitchSource {
     /// The recording of that recorder. An older mm-switch does not say.
     #[serde(default)]
     pub recording_id: Option<String>,
+    /// The codec of its video, `VP8` or `H264`. `None` while no video has arrived, and from an
+    /// older mm-switch.
+    #[serde(default)]
+    pub video_codec: Option<String>,
+    /// Its publisher is an encoder with a stream key, not an app. An older mm-switch does not
+    /// say, so `false` can also mean that.
+    #[serde(default)]
+    pub whip: bool,
 }
 
 /// One source's cumulative egress within one epoch.
@@ -794,7 +818,7 @@ impl SwitchClient {
         source_id: &str,
         recording_id: &str,
         captions: bool,
-    ) -> Result<(), RecordStartError> {
+    ) -> Result<RecordingFile, RecordStartError> {
         let req = self.http.post(format!(
             "{}/api/sources/{}/record",
             self.base_url, source_id
@@ -816,6 +840,7 @@ impl SwitchClient {
         Err(match status.as_u16() {
             404 => RecordStartError::SourceNotFound(msg),
             409 => answer.conflict(recording_id, msg),
+            422 if answer.error.as_deref() == Some("b_frames") => RecordStartError::BFrames(msg),
             422 => RecordStartError::UnsupportedCodec(msg),
             _ => RecordStartError::Other(msg),
         })

@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 
 use axum::http::StatusCode;
-use mm_core::switch_client::{RecordStartError, SwitchClient};
+use mm_core::switch_client::{RecordStartError, RecordingFile, SwitchClient};
 use serde_json::Value;
 
 /// A switch with one answer for everything, which keeps the last request body.
@@ -28,20 +28,25 @@ fn over(id: &str, failed: bool, kept: bool) -> RecordStartError {
 #[tokio::test]
 async fn a_start_says_what_is_really_recorded() {
     let other = || RecordStartError::OtherRunning { recording_id: "s_rec1".into() };
-    let started: [(&str, Result<(), RecordStartError>); 11] = [
-        (r#"{"recording_id":"s_rec2","state":"recording","path":"/data/recordings/s_rec2.webm"}"#, Ok(())),
+    use RecordingFile::{H264, WebM};
+    let started: [(&str, Result<RecordingFile, RecordStartError>); 14] = [
+        (r#"{"recording_id":"s_rec2","state":"recording","path":"/data/recordings/s_rec2.webm"}"#, Ok(WebM)),
         (r#"{"recording_id":"s_rec1","state":"recording","path":"/data/recordings/s_rec1.webm"}"#, Err(other())),
         // The build before the id was in the answer: the file says it.
-        (r#"{"state":"recording","path":"/data/recordings/s_rec2.webm"}"#, Ok(())),
+        (r#"{"state":"recording","path":"/data/recordings/s_rec2.webm"}"#, Ok(WebM)),
         (r#"{"state":"recording","path":"/data/recordings/s_rec1.webm"}"#, Err(other())),
         (r#"{"state":"failed","path":"/data/recordings/s_rec2.webm"}"#, Err(over("s_rec2", true, true))),
         (r#"{"state":"finished","path":"/data/recordings/s_rec2.webm"}"#, Err(over("s_rec2", false, true))),
         (r#"{"state":"failed","path":"/data/recordings/s_rec1.webm"}"#, Err(over("s_rec1", true, true))),
         // Nothing says otherwise.
-        (r#"{"state":"recording"}"#, Ok(())),
-        (r#"{"recording_id":"","path":""}"#, Ok(())),
-        (r#"{}"#, Ok(())),
-        ("ok", Ok(())),
+        (r#"{"state":"recording"}"#, Ok(WebM)),
+        (r#"{"recording_id":"","path":""}"#, Ok(WebM)),
+        (r#"{}"#, Ok(WebM)),
+        ("ok", Ok(WebM)),
+        // The file may be one that players cannot open. A build that does not say has WebM only.
+        (r#"{"recording_id":"s_rec2","state":"recording","video_codec":"H264"}"#, Ok(H264)),
+        (r#"{"recording_id":"s_rec2","state":"recording","video_codec":"VP8"}"#, Ok(WebM)),
+        (r#"{"recording_id":"s_rec1","state":"recording","video_codec":"H264"}"#, Err(other())),
     ];
     for (answer, expected) in started {
         let (client, body) = switch(200, answer).await;
@@ -63,6 +68,8 @@ async fn a_refused_start_says_why() {
         (409, "{\"error\":\"recording_in_use\"}\n", "InUse"),
         (409, "{\"error\":\"recording_id_mismatch\"}\n", "Other"),
         (422, "{\"error\":\"unsupported_codec\"}\n", "UnsupportedCodec"),
+        (422, "{\"error\":\"a reason from later\"}\n", "UnsupportedCodec"),
+        (422, "{\"error\":\"b_frames\"}\n", "BFrames"),
         (500, "{\"error\":\"could not create the recording\"}\n", "Other"),
     ] {
         let (client, _) = switch(status, answer).await;
@@ -71,6 +78,7 @@ async fn a_refused_start_says_why() {
             IdTaken(_) => "IdTaken",
             InUse(_) => "InUse",
             UnsupportedCodec(_) => "UnsupportedCodec",
+            BFrames(_) => "BFrames",
             Other(_) => "Other",
             e => panic!("{status} {answer}: {e:?}"),
         };

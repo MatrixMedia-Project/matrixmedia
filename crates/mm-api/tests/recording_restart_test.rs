@@ -264,7 +264,7 @@ async fn a_codec_that_cannot_be_recorded_ends_the_recording() {
             let mut switch = rig.switch.lock().unwrap();
             switch.restart();
             let source = rig.source.clone();
-            switch.h264.insert(source);
+            switch.not_recordable.insert(source);
         }
         rig.sweep().await;
         assert_eq!(rig.rows().await, ["rec1 ready"]);
@@ -484,7 +484,7 @@ async fn a_recording_that_stops_for_good_is_an_error_in_the_log() {
                 }
                 "codec" => {
                     switch.restart();
-                    switch.h264.insert(source);
+                    switch.not_recordable.insert(source);
                 }
                 _ => {
                     switch.disk_full = true;

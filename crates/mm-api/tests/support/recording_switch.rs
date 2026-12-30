@@ -42,7 +42,13 @@ pub struct Switch {
     /// Sources that are not there (any other id is).
     pub gone: HashSet<String>,
     /// Sources whose video cannot be recorded.
-    pub h264: HashSet<String>,
+    pub not_recordable: HashSet<String>,
+    /// Sources whose encoder sends B-frames.
+    pub b_frames: HashSet<String>,
+    /// Sources whose publisher is an encoder.
+    pub whip: HashSet<String>,
+    /// The codec of a source's video, where it is known.
+    pub codec: HashMap<String, &'static str>,
     /// Sources that are held.
     pub held: HashSet<String>,
     /// The sources `GET /api/sources` lists.
@@ -131,6 +137,9 @@ impl Switch {
         });
         if !self.today {
             body["recording_id"] = json!(rec.id);
+            if let Some(codec) = self.codec.get(source) {
+                body["video_codec"] = json!(codec);
+            }
         }
         Json(body).into_response()
     }
@@ -187,7 +196,10 @@ async fn record(State(shared): State<Shared>, Path(source): Path<String>, body: 
         if s.deleting.contains(&asked) {
             return refused(StatusCode::CONFLICT, "recording_in_use", None);
         }
-        if s.h264.contains(&source) {
+        if s.b_frames.contains(&source) {
+            return refused(StatusCode::UNPROCESSABLE_ENTITY, "b_frames", None);
+        }
+        if s.not_recordable.contains(&source) {
             return refused(StatusCode::UNPROCESSABLE_ENTITY, "unsupported_codec", None);
         }
         if s.files.contains(&asked) {
@@ -338,6 +350,12 @@ async fn list(State(shared): State<Shared>) -> Response {
             }
             if let Some(rec) = rec && !s.today {
                 source["recording_id"] = json!(rec.id);
+            }
+            if let Some(codec) = s.codec.get(id) {
+                source["video_codec"] = json!(codec);
+            }
+            if s.whip.contains(id) {
+                source["whip"] = json!(true);
             }
             source
         })

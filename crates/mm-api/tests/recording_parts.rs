@@ -186,7 +186,7 @@ async fn a_codec_that_cannot_be_recorded_is_refused_with_the_reason() {
     switch.lock().unwrap().refuse_codec = true;
     let (status, body) = call(&s, "POST", &stream, "record").await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(body.to_string().contains("Recording needs VP8"), "{body}");
+    assert!(body.to_string().contains("Recording needs H.264"), "{body}");
     assert!(parts(&s, &stream).await.is_empty(), "no row, and nothing asked of LiveKit");
     assert_eq!(switch.lock().unwrap().asked.len(), 1, "asked once");
 }

@@ -27,6 +27,7 @@ use mm_sfu::{
 use crate::error::ApiError;
 use crate::middleware::{AdminAuth, AuthUser};
 use crate::rate_limit::{AD_REQUESTS_PER_MINUTE, SignupRateLimiter};
+use crate::recording_format;
 use crate::recording_links::RecordingLinks;
 use crate::recording_start::{
     RecordingStart, StartFailure, TIER_NOW, begin_row, recording_min_tier, recording_part,
@@ -298,7 +299,9 @@ pub struct RecordingResponse {
     pub size_bytes: Option<i64>,
     /// Preferred playback URL: signed CDN URL if available, otherwise
     /// the raw MXC URL, otherwise the server's own file, otherwise `None`.
-    /// A link to the server's own file ends after 12 to 13 hours, as do
+    /// The server's own file is WebM, or the MP4 for a broadcast that came
+    /// as H.264, as from OBS: such a recording is `processing` until the MP4
+    /// is there. A link to the server's own file ends after 12 to 13 hours, as do
     /// `mp4_url` and `caption_urls`: use it as it is, query part included,
     /// and ask again for a new one instead of storing it.
     pub playback_url: Option<String>,
@@ -312,8 +315,8 @@ pub struct RecordingResponse {
     /// H.264/AAC faststart MP4 rendition transcoded by mm-switch at
     /// finalise (V030). Present only when the transcode is ready;
     /// clients should prefer it over `playback_url` for native
-    /// players (AVPlayer / ExoPlayer / <video>) and fall back to the
-    /// WebM `playback_url` when absent.
+    /// players (AVPlayer / ExoPlayer / <video>) and fall back to
+    /// `playback_url` when absent.
     pub mp4_url: Option<String>,
     /// Caption track URLs by language code (`{ "en": ".../rec_x.en.vtt" }`).
     /// One entry per `ready` track row (`mm_recording_captions`, V057) with
@@ -365,7 +368,7 @@ impl RecordingResponse {
             .cdn_url
             .clone()
             .or_else(|| r.mxc_url.clone())
-            .or_else(|| served.then(|| links.signed(&r.storage_key)).flatten());
+            .or_else(|| served.then(|| links.signed(&recording_format::playable_key(&r)?)).flatten());
         // The poster frame lies next to the recording as {stem}.jpg. mm-switch's
         // WebMRecorder.Finalise writes it (best-effort ffmpeg). Its link is not signed.
         let stem = r
@@ -378,13 +381,14 @@ impl RecordingResponse {
         let mp4_url = (served && r.mp4_status == "ready")
             .then(|| links.signed(&format!("{stem}.mp4")))
             .flatten();
+        let status = recording_format::shown_status(&r).to_owned();
         Self {
             id: r.id,
             stream_id: r.stream_id,
             host_user_id: r.host_user_id,
             media_type: r.media_type,
             title: r.title,
-            status: r.status,
+            status,
             duration_ms: r.duration_ms,
             size_bytes: r.size_bytes,
             playback_url,
@@ -5423,6 +5427,7 @@ async fn start_recording(
                 }));
             }
             Err(StartFailure::Error(e)) => return Err(e.into()),
+            Err(StartFailure::NotRecordable(why)) => return Err(why.error().into()),
             Err(StartFailure::Overtaken) => {
                 return Err(MMError::api(ErrorCode::InvalidRequest, "stream is not active").into());
             }

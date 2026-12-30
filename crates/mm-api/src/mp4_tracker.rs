@@ -159,6 +159,19 @@ async fn mark_failed(pool: &PgPool, recording_id: &str) {
 /// restart. Bounded by the V030 partial index. One after the other: mm-switch
 /// is often starting as well, and there can be hundreds.
 pub async fn resume_pending(pool: PgPool, switch: Arc<SwitchClient>, pace: Pace) {
+    // Of an H.264 recording there is nothing to play without the MP4. So one that nobody asked
+    // for, because mm-core stopped at that moment, is asked for now; and one that failed gets
+    // another chance, because its recording is there all the same.
+    let missing = sqlx::query(
+        "UPDATE mm_recordings SET mp4_status = 'pending' \
+          WHERE mp4_status IN ('none', 'failed') AND status = 'ready' AND mime_type = $1",
+    )
+    .bind(crate::recording_format::RAW_H264)
+    .execute(&pool)
+    .await;
+    if let Err(e) = missing {
+        tracing::warn!(error = %e, "could not look for recordings without an mp4");
+    }
     let ids: Vec<String> = sqlx::query_scalar(
         "SELECT id FROM mm_recordings WHERE mp4_status = 'pending' AND status <> 'deleted' \
          ORDER BY created_at DESC",

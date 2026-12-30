@@ -864,6 +864,8 @@ pub(crate) mod fixtures {
             pause_reason: None,
             recorder: None,
             recording_id: None,
+            video_codec: None,
+            whip: false,
         }
     }
 

@@ -39,6 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The highest number of viewers has a field of its own** (`mm_streams.peak_participants`, migration V087). The
   creator's statistics read it. `participant_count` is the number of seats taken now, and goes down with the
   viewers.
+- **mm-core asks mm-switch who is watching on a server without payments too** (the pool sync). Until now it did
+  so only where payments are set up.
 
 ### Fixed
 - **The web viewer shows the picture of broadcasts from OBS and other encoders.** They send H.264, which

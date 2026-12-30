@@ -1408,15 +1408,13 @@ pub async fn run(
     // `mm_fleet_nodes` as the runner provisions and tears down relays, and keeps the
     // relay tree: a stream not in state `core` that nears its viewer threshold is
     // seeded on the relays, each fed by the closest relay already carrying it (R2).
-    // Same gating as the fleet planner above — both need a switch and Postgres to
-    // have anything to sync.
-    match (
-        shared_state.switch_pool.as_ref(),
-        shared_state.payments_pool(),
-    ) {
-        (Some(switch_pool), Some(pg)) => {
+    // It also gives back the seats of viewers who are gone, which every server with a switch
+    // needs: unlike the fleet planner above it runs with payments off too, where it finds no
+    // relays.
+    match shared_state.switch_pool.as_ref() {
+        Some(switch_pool) => {
             let pool_sync_pool = switch_pool.clone();
-            let pool_sync_db = pg.clone();
+            let pool_sync_db = shared_state.db_pool.clone();
             let pool_sync_secret = config
                 .advertising
                 .switch_auth_secret_opt()
@@ -1442,9 +1440,11 @@ pub async fn run(
                     pool_sync_cancel.clone(),
                 )
             });
-            info!("Pool sync running (tick 10 s): mm_fleet_nodes -> SwitchPool, relay tree");
+            info!(
+                "Pool sync running (tick 10 s): mm_fleet_nodes -> SwitchPool, relay tree, viewer seats"
+            );
         }
-        _ => info!("Pool sync off: it needs a switch and Postgres"),
+        None => info!("Pool sync off: it needs a switch"),
     }
 
     // Wait for shutdown signal.

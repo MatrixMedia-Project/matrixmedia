@@ -1256,7 +1256,7 @@ paths:
         1. Admits the caller through [`authorize_viewer`]: membership (anyone but
            the host and members of its room gets 404), not ended, the content and
            tier gates, and capacity.
-        2. Adds participant to DB.
+        2. Takes a seat.
         3. Generates SFU token with subscriber permissions.
         4. Returns SFU URL + token + participant ID.
       operationId: join_stream
@@ -1695,6 +1695,55 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '410':
           description: Stream already ended
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Too many new viewers over this link in the last minute
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /_mm/client/v1/streams/{id}/public-leave:
+    post:
+      tags:
+      - streams
+      summary: |-
+        POST /streams/{id}/public-leave -- A share-link guest gives their seat back. No auth: the
+        token of their join is the credential.
+      description: |-
+        The media server closes the guest's connection, if it is still open. Leaving twice, or after
+        the stream has ended, is no error.
+      operationId: public_leave
+      parameters:
+      - name: id
+        in: path
+        description: Stream id
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PublicLeaveRequest'
+        required: true
+      responses:
+        '200':
+          description: The guest holds no seat
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OkResponse'
+        '401':
+          description: The token is not one a join of this stream answered with
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '501':
+          description: The switch auth secret is not configured, so no join answers with a token
           content:
             application/json:
               schema:
@@ -2290,7 +2339,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '409':
-          description: Every seat is taken and the caller holds none (members only; a guest's seat was taken at join)
+          description: Every seat is taken and the caller holds none
           content:
             application/json:
               schema:
@@ -3098,6 +3147,17 @@ components:
         grant_id:
           type: string
           description: The share grant id from the share link.
+    PublicLeaveRequest:
+      type: object
+      description: Request body for `POST /streams/{id}/public-leave`.
+      required:
+      - viewer_token
+      properties:
+        viewer_token:
+          type: string
+          description: |-
+            The `switch_viewer_token` the guest's `public-join` answered with. It may have expired:
+            it proves whose seat this is, and a visit is longer than the token's life.
     RecordingPaywallPriceResponse:
       type: object
       description: Response for `PUT /recordings/{recording_id}/paywall`.

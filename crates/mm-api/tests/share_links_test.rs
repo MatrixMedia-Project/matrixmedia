@@ -229,8 +229,9 @@ impl Fixture {
         grant_id: &str,
         access_token: Option<&str>,
     ) -> Outcome {
-        outcome(authorize_public_viewer(&self.gate(), &stream.id, grant_id, access_token).await)
-            .await
+        let answer =
+            authorize_public_viewer(&self.gate(), &stream.id, grant_id, access_token).await;
+        outcome(answer.map(|(stream, _seat)| stream)).await
     }
 
     async fn public_info_outcome(&self, stream: &Stream, grant_id: &str) -> Outcome {
@@ -1187,6 +1188,90 @@ async fn anonymous_offer_with_a_cross_stream_token_gets_401() {
     assert_eq!(
         offer(&f, &stream, &grant_id, None, &viewer_token(&foreign_vid)).await,
         Err((StatusCode::UNAUTHORIZED, "MM_INVALID_TOKEN".to_string())),
+    );
+}
+
+/// Free the seat of `user_id`, as the pool sync does when its viewer is gone.
+async fn free_seat(f: &Fixture, stream: &Stream, user_id: &str) {
+    let seats = mm_db::seats_db::live_viewer_seats(&f.pool).await.expect("read the seats");
+    let seat = seats
+        .iter()
+        .find(|s| s.stream_id == stream.id && s.user_id == user_id)
+        .expect("a live seat");
+    let gone = [(seat, std::time::Duration::from_secs(300))];
+    let freed = mm_db::seats_db::give_back(&f.pool, &stream.id, &gone).await.expect("free it");
+    assert_eq!(freed, 1);
+}
+
+/// A guest whose seat was freed is let in again with the token of their join, and has the seat
+/// again. The link's kind does not matter: a single-use link was spent by this very guest.
+#[tokio::test]
+async fn a_guest_whose_seat_was_freed_comes_back_through_the_offer() {
+    let pool = pool_or_skip!("a_guest_whose_seat_was_freed_comes_back_through_the_offer");
+    let f = fixture(&pool, "comes-back").await;
+    let stream = f.public_stream(None).await;
+    let id = StreamId(stream.id.clone());
+    for share_type in [ShareType::ShareForAllFree, ShareType::SingleShareFree] {
+        let grant_id = f.grant_typed(&stream, chrono::Duration::hours(1), share_type).await;
+        let (user, vid) = seat_browser(&f, &stream, &grant_id).await;
+        free_seat(&f, &stream, &user).await;
+
+        assert_eq!(
+            offer(&f, &stream, &grant_id, None, &viewer_token(&vid)).await,
+            Ok(vid.clone()),
+            "{share_type:?}"
+        );
+        let seats = f.db.list_participants(&id).await.expect("seats");
+        assert!(seats.iter().any(|p| p.user_id == user), "{share_type:?}: seated again");
+
+        // Another link's id does not open it, and neither does a token for a seat nobody had.
+        free_seat(&f, &stream, &user).await;
+        let other = f.grant(&stream, chrono::Duration::hours(1)).await;
+        let never = switch_viewer_id(&stream.id, &guest_seat_user_id(&grant_id).0);
+        for (grant, viewer) in [(&other, &vid), (&grant_id, &never)] {
+            assert_eq!(
+                offer(&f, &stream, grant, None, &viewer_token(viewer)).await,
+                Err((StatusCode::UNAUTHORIZED, "MM_INVALID_TOKEN".to_string())),
+            );
+        }
+        assert!(f.db.list_participants(&id).await.expect("seats").is_empty());
+    }
+}
+
+/// Coming back takes a seat like any join: none in a full room, none for an offer that is
+/// refused for another reason.
+#[tokio::test]
+async fn a_guest_who_comes_back_needs_a_free_seat() {
+    let pool = pool_or_skip!("a_guest_who_comes_back_needs_a_free_seat");
+    let f = fixture(&pool, "comes-back-full").await;
+    let stream = f.public_stream(None).await;
+    let id = StreamId(stream.id.clone());
+    sqlx::query("UPDATE mm_rooms SET max_participants = 1 WHERE id = $1")
+        .bind(f.room_row)
+        .execute(&pool)
+        .await
+        .expect("shrink the room");
+    let grant_id = f.grant(&stream, chrono::Duration::hours(1)).await;
+    let (user, vid) = seat_browser(&f, &stream, &grant_id).await;
+    free_seat(&f, &stream, &user).await;
+
+    let wrong_source = authorize_anonymous_offer(
+        &f.gate(),
+        &stream.id,
+        &grant_id,
+        None,
+        &viewer_token(&vid),
+        SWITCH_SECRET,
+        Some("stream-another"),
+    )
+    .await;
+    assert!(wrong_source.is_err());
+    assert!(f.db.list_participants(&id).await.expect("seats").is_empty());
+
+    seat_browser(&f, &stream, &grant_id).await;
+    assert_eq!(
+        offer(&f, &stream, &grant_id, None, &viewer_token(&vid)).await,
+        Err((StatusCode::CONFLICT, "MM_ROOM_FULL".to_string())),
     );
 }
 

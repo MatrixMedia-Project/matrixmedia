@@ -2,6 +2,8 @@
 //! `mm_fleet_nodes`, and keeps the relay tree: which relay carries which stream,
 //! and which node feeds it.
 //!
+//! From the same census it gives back the seats of viewers who are gone ([`crate::seats`]).
+//!
 //! The pure decisions, kept apart from the I/O on purpose:
 //!
 //! * [`sync_actions`] is the diff between what the database says exists and
@@ -31,6 +33,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::fleet_census::{CensusPass, SwitchCensus};
+use crate::seats::{self, Look, SEAT_LIMIT, SeatWatch};
 use crate::switch_pool::SwitchPool;
 use mm_fleet::nodes_db;
 
@@ -986,6 +989,11 @@ pub struct PoolSyncContext {
     inactive_grace: StdDuration,
     /// How long a relay that does not answer the census keeps its count ([`SILENCE_LIMIT`]).
     silence_limit: StdDuration,
+    /// How long a viewer may be on no media server before their seat is freed
+    /// ([`SEAT_LIMIT`]).
+    seat_limit: StdDuration,
+    /// How long each viewer has been on none.
+    seat_watch: Arc<AsyncMutex<SeatWatch>>,
 }
 
 impl PoolSyncContext {
@@ -1002,6 +1010,8 @@ impl PoolSyncContext {
             tick: StdDuration::from_secs(10),
             inactive_grace: INACTIVE_GRACE,
             silence_limit: SILENCE_LIMIT,
+            seat_limit: SEAT_LIMIT,
+            seat_watch: Arc::default(),
         }
     }
 
@@ -1009,6 +1019,13 @@ impl PoolSyncContext {
     /// carries. For tests, which cannot wait out [`SILENCE_LIMIT`].
     pub fn with_silence_limit(mut self, limit: StdDuration) -> Self {
         self.silence_limit = limit;
+        self
+    }
+
+    /// Set how long a viewer may be on no media server before their seat is freed. For tests,
+    /// which cannot wait out [`SEAT_LIMIT`].
+    pub fn with_seat_limit(mut self, limit: StdDuration) -> Self {
+        self.seat_limit = limit;
         self
     }
 
@@ -1138,7 +1155,7 @@ pub async fn sync_once(pool: &Arc<SwitchPool>, db: &PgPool, ctx: &PoolSyncContex
     // Gathered from the pool we just synced above (so a node just evicted is not polled,
     // and a node just upserted already is).
     let census = SwitchCensus::new(pool.clone(), db.clone());
-    let pass = match census.viewers_per_node_and_live_broadcasts().await {
+    let mut pass = match census.viewers_per_node_and_live_broadcasts().await {
         Ok(pass) => pass,
         Err(e) => {
             tracing::error!("pool sync: census failed: {e}");
@@ -1180,6 +1197,16 @@ pub async fn sync_once(pool: &Arc<SwitchPool>, db: &PgPool, ctx: &PoolSyncContex
     let Some(secret) = ctx.switch_secret.as_deref() else {
         return;
     };
+    // The viewers' seats, from the same census. Only with the secret: without it a viewer's id
+    // on the media server is what the client says, so absence would mean nothing.
+    let look = Look {
+        listed: std::mem::take(&mut pass.sessions),
+        origin_answered: !pass.origin_unanswered,
+        relays_answered: every_relay_answered(&db_nodes, &pass),
+    };
+    let live = pass.live.iter().map(|b| b.broadcast_id.as_str());
+    seats::run_once(&ctx.seat_watch, pool, db, &look, live, ctx.seat_limit).await;
+
     let relays: Vec<RelayPlace> = upserted
         .into_iter()
         .map(|(row, base_url)| RelayPlace {
@@ -1197,6 +1224,21 @@ pub async fn sync_once(pool: &Arc<SwitchPool>, db: &PgPool, ctx: &PoolSyncContex
         .collect();
     let entry_url = cascade_origin_url(ctx.public_switch_base_url.as_deref(), pool);
     feed_relays(pool, db, ctx, secret, &relays, &pass, &entry_url).await;
+}
+
+/// Did every relay that can have viewers answer the census? One that is draining or being
+/// destroyed has left the pool and is not asked, but its last viewers can still be on it.
+fn every_relay_answered(db_nodes: &[FleetNode], pass: &CensusPass) -> bool {
+    db_nodes
+        .iter()
+        .filter(|n| {
+            n.flavor == NodeFlavor::Fanout
+                && matches!(
+                    n.state,
+                    NodeState::Healthy | NodeState::Draining | NodeState::Destroying
+                )
+        })
+        .all(|n| pass.per_node.contains_key(&n.id) && !pass.unanswered.contains(&n.id))
 }
 
 /// The relay tree's step of a tick: read the stored rows and the streams' states, plan,

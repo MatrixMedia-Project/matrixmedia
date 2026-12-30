@@ -35,7 +35,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fixed link of their own, so a server with another version refuses their
   sign-ups, as before.
 
+- **A share-link guest can give their seat back.** `POST /_mm/client/v1/streams/{id}/public-leave` takes the
+  viewer token of their join, expired or not. The web viewer calls it when the page closes, and before it joins
+  again; web apps have `MMClient.publicLeaveStream`.
+
 ### Changed
+- **One share link lets in 60 new viewers a minute.** Beyond that a join is answered with 429 and the time to
+  wait, which the web client does by itself.
 - **The highest number of viewers has a field of its own** (`mm_streams.peak_participants`, migration V087). The
   creator's statistics read it. `participant_count` is the number of seats taken now, and goes down with the
   viewers.
@@ -43,6 +49,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so only where payments are set up.
 
 ### Fixed
+- **Seats are given back.** A broadcast has 50 seats, the host's included, and a closed tab kept its seat until
+  the broadcast ended. About 50 reloads of a share link filled a broadcast. Now a viewer who is on no media
+  server for five minutes loses the seat; coming back takes a new one. No seat is freed while a media server
+  does not answer or the broadcast is paused, and never the host's.
+- **Two people who join at the same moment cannot both take the last seat,** and a viewer who finds a full
+  broadcast no longer spends their single-use link.
 - **The web viewer shows the picture of broadcasts from OBS and other encoders.** They send H.264, which
   mm-switch delivers on a video track of its own; the viewer and the web SDK asked for one track only, so there
   was sound and a black picture. They now ask for both and follow the live one, also from an ad to the broadcast

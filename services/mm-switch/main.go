@@ -587,7 +587,7 @@ func handlePublishOffer(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	// Set remote description (publisher's offer)
-	if err := pc.SetRemoteDescription(req.Offer); err != nil {
+	if err := pc.SetRemoteDescription(withoutRTCPComponent(req.Offer)); err != nil {
 		http.Error(w, err.Error(), 500)
 		return
 	}
@@ -727,7 +727,7 @@ func handleViewerOffer(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	// Set remote description (viewer's offer)
-	if err := pc.SetRemoteDescription(req.Offer); err != nil {
+	if err := pc.SetRemoteDescription(withoutRTCPComponent(req.Offer)); err != nil {
 		http.Error(w, err.Error(), 500)
 		return
 	}

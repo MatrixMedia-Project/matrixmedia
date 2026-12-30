@@ -336,7 +336,7 @@ func whipCreate(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	offer := webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: string(raw)}
-	if err := pc.SetRemoteDescription(offer); err != nil {
+	if err := pc.SetRemoteDescription(withoutRTCPComponent(offer)); err != nil {
 		whipRequestsTotal.WithLabelValues("bad_sdp").Inc()
 		http.Error(w, `{"error":"invalid SDP offer"}`, http.StatusBadRequest)
 		return

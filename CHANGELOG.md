@@ -83,6 +83,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the host's app, an administrator's browser, or mm-switch for OBS, which waits five seconds and does not ask
   again. Then viewers saw the broadcast as live for about ten minutes more, or its end and its recording were
   never announced. An end that a restart of mm-core cuts off is finished after the start.
+- **Firefox shows broadcasts behind a VPN too.** Firefox offers a second connection channel that it does not use.
+  When a network gave mm-switch a direct way to that channel, such as a VPN, it could choose it, and the page
+  stayed without picture and sound for ever. mm-switch now leaves that channel out, for viewers and for those who
+  broadcast.
 - **Whoever loses the right to watch is disconnected.** The right to watch was checked only when somebody joined,
   so they went on watching until the broadcast ended. Now mm-core asks again every 10 seconds, and the media
   server hangs up on:

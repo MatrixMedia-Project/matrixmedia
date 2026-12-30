@@ -98,6 +98,28 @@ async fn seats_of(pool: &PgPool, stream: &StreamId) -> Vec<ViewerSeat> {
         .collect()
 }
 
+/// Take the stream and its room away again. Test programs that run later in the same database
+/// empty `mm_streams`, which a seat left behind would refuse.
+async fn tidy(pool: &PgPool, stream: &StreamId) {
+    let room: i64 = sqlx::query_scalar("SELECT room_id FROM mm_streams WHERE id = $1")
+        .bind(&stream.0)
+        .fetch_one(pool)
+        .await
+        .expect("the stream's room");
+    for table in ["mm_participants WHERE stream_id", "mm_streams WHERE id"] {
+        sqlx::query(&format!("DELETE FROM {table} = $1"))
+            .bind(&stream.0)
+            .execute(pool)
+            .await
+            .expect(table);
+    }
+    sqlx::query("DELETE FROM mm_rooms WHERE id = $1")
+        .bind(room)
+        .execute(pool)
+        .await
+        .expect("remove the room");
+}
+
 fn seated(answer: &SeatAnswer) -> bool {
     matches!(answer, SeatAnswer::Seated(_))
 }
@@ -129,6 +151,7 @@ async fn joins_at_the_same_moment_cannot_share_the_last_seat() {
         let full = answers.iter().filter(|a| matches!(a, SeatAnswer::Full)).count();
         assert_eq!((in_, full), (1, 7), "round {round}");
         assert_eq!(counts(&pool, &stream).await, (3, 3), "round {round}");
+        tidy(&pool, &stream).await;
     }
 }
 
@@ -146,6 +169,7 @@ async fn joins_at_the_same_moment_are_all_counted() {
         }
         assert!(joins.join_all().await.iter().all(|a| seated(a.as_ref().unwrap())));
         assert_eq!(counts(&pool, &stream).await, (13, 13), "round {round}");
+        tidy(&pool, &stream).await;
     }
 }
 
@@ -182,6 +206,7 @@ async fn a_seat_is_kept_lost_and_taken_again_in_postgres() {
     let stream = live_stream(&db).await;
     set_seats(&pool, &stream, 2).await;
     a_seat_is_kept_lost_and_taken_again(&db, &stream).await;
+    tidy(&pool, &stream).await;
 }
 
 #[tokio::test]
@@ -217,6 +242,7 @@ async fn the_highest_number_of_viewers_stays() {
     assert_eq!(seats_db::give_back(&pool, &stream.0, &gone).await.unwrap(), 2);
     assert_eq!(counts(&pool, &stream).await, (1, 4));
     assert_eq!(seats_db::peak_participants(&pool, &stream.0).await.unwrap(), 4);
+    tidy(&pool, &stream).await;
 }
 
 /// A freed seat says when its viewer was last seen, never a time before they joined.
@@ -249,6 +275,7 @@ async fn a_freed_seat_ends_when_its_viewer_was_last_seen() {
             assert_eq!(left, seat.joined_at, "joined a moment ago");
         }
     }
+    tidy(&pool, &stream).await;
 }
 
 /// What the freeing must not touch, even when asked to: the host, a viewer who joined again
@@ -296,6 +323,7 @@ async fn seats_that_must_stay_are_not_freed() {
     assert!(seats_of(&pool, &stream).await.is_empty());
     assert_eq!(seats_db::give_back(&pool, &stream.0, &[(&seats[0], LONG_AGO)]).await.unwrap(), 0);
     assert_eq!(counts(&pool, &stream).await, (2, 2));
+    tidy(&pool, &stream).await;
 }
 
 /// Viewers of a broadcast can be on relays while it is stored in a relay state, and for a
@@ -314,6 +342,7 @@ async fn a_seat_knows_whether_its_viewer_can_be_on_a_relay() {
         sqlx::query(change).bind(&stream.0).execute(&pool).await.unwrap();
         assert!(seats_of(&pool, &stream).await[0].on_relays, "{change}");
     }
+    tidy(&pool, &stream).await;
 }
 
 /// The guests who lost their seat on a stream, and only them.
@@ -332,4 +361,5 @@ async fn guests_without_a_seat_are_found() {
         seats.iter().filter(|s| s.user_id != here.0).map(|s| (s, LONG_AGO)).collect();
     assert_eq!(seats_db::give_back(&pool, &stream.0, &lost).await.unwrap(), 2);
     assert_eq!(seats_db::freed_guest_seats(&pool, &stream.0).await.unwrap(), vec![gone.0]);
+    tidy(&pool, &stream).await;
 }

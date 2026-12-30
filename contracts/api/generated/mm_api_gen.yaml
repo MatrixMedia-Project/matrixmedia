@@ -1254,8 +1254,8 @@ paths:
       summary: POST /streams/:id/join -- Join as viewer (returns SFU token). Requires auth.
       description: |-
         1. Admits the caller through [`authorize_viewer`]: membership (anyone but
-           the host and members of its room gets 404), not ended, the content and
-           tier gates, and capacity.
+           the host and members of its room gets 404), not ended, neither suspended
+           nor blocked by the host, the content and tier gates, and capacity.
         2. Takes a seat.
         3. Generates SFU token with subscriber permissions.
         4. Returns SFU URL + token + participant ID.
@@ -1275,7 +1275,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/JoinStreamResponse'
         '401':
-          description: Missing/invalid MM JWT
+          description: 'Missing/invalid MM JWT; or MM_FORBIDDEN: the caller''s account is suspended, or the host has blocked them, or the caller is the host'
           content:
             application/json:
               schema:
@@ -2315,7 +2315,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '401':
-          description: 'No usable credential: neither a member JWT nor a body viewer token matching a live seat for grant_id'
+          description: 'No usable credential: neither a member JWT nor a body viewer token matching a live seat for grant_id; or MM_FORBIDDEN: the member''s account is suspended, or the host has blocked them, or the caller is the host'
           content:
             application/json:
               schema:

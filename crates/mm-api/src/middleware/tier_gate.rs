@@ -53,7 +53,7 @@ pub async fn effective_permissions(
 
 /// [`effective_permissions`] over the two things it reads, the cache and the
 /// pool, for callers factored over their dependencies rather than the whole
-/// state (the live viewer gate, `client::authorize_viewer`).
+/// state. A database that cannot be read counts as a spectator, for this one answer.
 pub async fn effective_permissions_in(
     cache: &moka::future::Cache<(String, String), TierPermissions>,
     payments_pool: Option<&sqlx::PgPool>,
@@ -61,21 +61,46 @@ pub async fn effective_permissions_in(
     creator_user_id: &str,
     room_id: &str,
 ) -> TierPermissions {
+    try_effective_permissions_in(cache, payments_pool, subscriber_user_id, creator_user_id, room_id)
+        .await
+        .unwrap_or_else(|e| spectator_for_want_of_an_answer(&e))
+}
+
+/// [`effective_permissions_in`], with an error when the database cannot be read. For the live
+/// viewer gate (`client::authorize_viewer`), which also decides who has to go. Only answers
+/// are remembered.
+pub async fn try_effective_permissions_in(
+    cache: &moka::future::Cache<(String, String), TierPermissions>,
+    payments_pool: Option<&sqlx::PgPool>,
+    subscriber_user_id: &str,
+    creator_user_id: &str,
+    room_id: &str,
+) -> Result<TierPermissions, MMError> {
     let key = (subscriber_user_id.to_owned(), room_id.to_owned());
     if let Some(cached) = cache.get(&key).await {
-        return cached;
+        return Ok(cached);
     }
     let resolved = match payments_pool {
-        Some(pool) => resolve_with_pool(pool, subscriber_user_id, creator_user_id, room_id).await,
+        Some(pool) => {
+            try_resolve_with_pool(pool, subscriber_user_id, creator_user_id, room_id)
+                .await
+                .map_err(|e| MMError::Database(e.to_string()))?
+        }
         // No monetization backend — fail open to spectator (read + tip).
         None => TierPermissions::spectator_default(),
     };
     cache.insert(key, resolved).await;
-    resolved
+    Ok(resolved)
+}
+
+fn spectator_for_want_of_an_answer(error: &dyn std::fmt::Display) -> TierPermissions {
+    tracing::warn!(%error, "tier rights cannot be read, answering with a spectator's");
+    TierPermissions::spectator_default()
 }
 
 /// Enforce a single capability for `(subscriber, room)`. Returns
-/// [`ErrorCode::PermissionDenied`] (403) when the predicate is not satisfied.
+/// [`ErrorCode::PermissionDenied`] (403) when the predicate is not satisfied, and a
+/// database error when that cannot be found out.
 pub async fn require_permission(
     state: &SharedState,
     subscriber_user_id: &str,
@@ -95,7 +120,7 @@ pub async fn require_permission(
 }
 
 /// [`require_permission`] over the cache and the pool; see
-/// [`effective_permissions_in`].
+/// [`try_effective_permissions_in`].
 pub async fn require_permission_in(
     cache: &moka::future::Cache<(String, String), TierPermissions>,
     payments_pool: Option<&sqlx::PgPool>,
@@ -104,9 +129,14 @@ pub async fn require_permission_in(
     room_id: &str,
     predicate: fn(&TierPermissions) -> bool,
 ) -> Result<(), ApiError> {
-    let perms =
-        effective_permissions_in(cache, payments_pool, subscriber_user_id, creator_user_id, room_id)
-            .await;
+    let perms = try_effective_permissions_in(
+        cache,
+        payments_pool,
+        subscriber_user_id,
+        creator_user_id,
+        room_id,
+    )
+    .await?;
     if predicate(&perms) {
         Ok(())
     } else {
@@ -140,6 +170,18 @@ pub async fn resolve_with_pool(
     creator_user_id: &str,
     room_id: &str,
 ) -> TierPermissions {
+    try_resolve_with_pool(pool, subscriber_user_id, creator_user_id, room_id)
+        .await
+        .unwrap_or_else(|e| spectator_for_want_of_an_answer(&e))
+}
+
+/// [`resolve_with_pool`], with an error when the database cannot be read.
+async fn try_resolve_with_pool(
+    pool: &sqlx::PgPool,
+    subscriber_user_id: &str,
+    creator_user_id: &str,
+    room_id: &str,
+) -> Result<TierPermissions, sqlx::Error> {
     // 1. Highest active subscription that covers this room: one for the room,
     //    then a creator-wide one. The tier says what is creator-wide: rows from
     //    before `create_subscription` took the scope from the tier name the room
@@ -165,12 +207,10 @@ pub async fn resolve_with_pool(
     .bind(room_id)
     .bind(mm_payment::entitlement::PAST_DUE_GRACE_DAYS.to_string())
     .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten();
+    .await?;
 
     if let Some(blob) = active {
-        return perms_from_blob(blob);
+        return Ok(perms_from_blob(blob));
     }
 
     // 2. No active subscription → the room's Spectator tier (tier 0).
@@ -185,15 +225,13 @@ pub async fn resolve_with_pool(
     .bind(creator_user_id)
     .bind(room_id)
     .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten();
+    .await?;
 
-    match spectator {
+    Ok(match spectator {
         Some(blob) => perms_from_blob(blob),
         // 3. No Spectator row yet (not seeded) → fail open to spectator perms.
         None => TierPermissions::spectator_default(),
-    }
+    })
 }
 
 /// Deserialize a stored permissions blob. An empty `{}` (the column default)
@@ -254,6 +292,31 @@ mod tests {
 
     fn key(subscriber: &str, room: &str) -> (String, String) {
         (subscriber.to_owned(), room.to_owned())
+    }
+
+    /// No database there: every read fails, soon.
+    fn lost_database() -> sqlx::PgPool {
+        sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(100))
+            .connect_lazy("postgres://nobody@127.0.0.1:9/none")
+            .unwrap()
+    }
+
+    /// Taken for an answer, "cannot be read" would be "no subscription", for a minute and for
+    /// everybody who asks.
+    #[tokio::test]
+    async fn rights_that_cannot_be_read_are_an_error_and_are_not_remembered() {
+        let cache = new_permissions_cache();
+        let lost = lost_database();
+        let answer =
+            try_effective_permissions_in(&cache, Some(&lost), "@bob:s", "@host:s", "!a:s").await;
+        assert!(matches!(answer, Err(MMError::Database(_))), "{answer:?}");
+
+        // Whoever has to decide now goes on with a spectator's rights, once.
+        let perms =
+            effective_permissions_in(&cache, Some(&lost), "@bob:s", "@host:s", "!a:s").await;
+        assert_eq!(perms, TierPermissions::spectator_default());
+        assert!(cache.get(&key("@bob:s", "!a:s")).await.is_none(), "not remembered");
     }
 
     #[tokio::test]

@@ -32,6 +32,7 @@ use tokio::sync::Mutex;
 use mm_api::client::{ViewerGate, authorize_viewer};
 use mm_api::error::ApiError;
 use mm_api::switch_proxy::{admit_member_offer, admit_offer};
+use mm_core::error::MMError;
 use mm_core::permissions::TierPermissions;
 use mm_core::switch_client::switch_source_id;
 use mm_core::types::{ParticipantRole, RoomId, StreamId, UserId};
@@ -350,6 +351,57 @@ async fn a_free_stream_admits_a_member_on_both() {
         let stream = f.stream(min).await;
         assert_eq!(f.both(&stream, &member).await, Outcome::Admitted, "min_tier_level {min:?}");
     }
+}
+
+#[tokio::test]
+async fn a_suspended_or_blocked_member_is_refused_by_both() {
+    let pool = pool_or_skip!("a_suspended_or_blocked_member_is_refused_by_both");
+    let f = fixture(&pool, "shut-out").await;
+    let stream = f.stream(None).await;
+    let (suspended, blocked) = (f.member("suspended"), f.member("blocked"));
+    mm_db::moderation_db::set_user_suspended(&pool, &suspended.0, true, "@mod:hs", "test")
+        .await
+        .expect("suspend");
+    f.db.block_user(&f.host.0, &blocked.0).await.expect("block");
+    for (who, why) in [(&suspended, "account suspended"), (&blocked, "blocked by creator")] {
+        let answer = f.both(&stream, who).await;
+        assert_eq!(refused(&answer), (StatusCode::UNAUTHORIZED, "MM_FORBIDDEN"));
+        let Outcome::Refused { message, .. } = answer else { unreachable!() };
+        assert_eq!(message, why);
+    }
+    // Another host's block means nothing here, and a suspension that was lifted neither.
+    f.db.block_user("@other-host:hs", &suspended.0).await.expect("block elsewhere");
+    mm_db::moderation_db::set_user_suspended(&pool, &suspended.0, false, "@mod:hs", "test")
+        .await
+        .expect("lift the suspension");
+    assert_eq!(f.both(&stream, &suspended).await, Outcome::Admitted);
+
+    // Without payments nobody can lift a block, so there it does not count.
+    let gate = ViewerGate { monetization_enabled: false, ..f.gate() };
+    assert!(authorize_viewer(&gate, &stream.id, &blocked).await.is_ok());
+}
+
+/// A database that cannot be read is no "not subscribed": whoever joins is not sent to the
+/// paywall, and whoever watches is not disconnected.
+#[tokio::test]
+async fn rights_that_cannot_be_read_are_no_refusal() {
+    let pool = pool_or_skip!("rights_that_cannot_be_read_are_no_refusal");
+    let f = fixture(&pool, "unreadable").await;
+    let stream = f.stream(Some(1)).await;
+    let member = f.member("subscriber");
+    let tier = f.tier(1, TierPermissions::full_size_user_default()).await;
+    f.subscribe(&member, tier).await;
+    let lost = try_pool().await.expect("a second pool");
+    lost.close().await;
+    let no_subscriptions = EntitlementService::new(lost.clone(), None, None);
+    for gate in [
+        ViewerGate { payments_pool: Some(&lost), ..f.gate() },
+        ViewerGate { entitlements: Some(&no_subscriptions), ..f.gate() },
+    ] {
+        let answer = authorize_viewer(&gate, &stream.id, &member).await;
+        assert!(matches!(answer, Err(ApiError(MMError::Database(_)))));
+    }
+    assert_eq!(f.both(&stream, &member).await, Outcome::Admitted);
 }
 
 #[tokio::test]

@@ -52,8 +52,8 @@ Operators can take graduated action depending on severity:
 
 - **Content removal** — force-stop a live stream, or hide / delete a recording.
 - **Account suspension** *(reversible)* — a suspended account can still sign in
-  and read, but cannot stream, broadcast, or transact (donations/subscriptions)
-  until the suspension is lifted.
+  and read, but cannot stream, broadcast, watch live broadcasts, or transact
+  (donations/subscriptions) until the suspension is lifted.
 - **Account deactivation** *(permanent)* — for severe or repeated violations,
   the Matrix account is deactivated.
 

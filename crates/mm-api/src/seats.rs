@@ -306,13 +306,15 @@ async fn seat_or_hang_up(pool: &SwitchPool, db: &PgPool, look: &Look, stream: &s
     }
 }
 
-async fn hang_up(client: &SwitchClient, viewer: &str) {
+/// End the viewer's connection. `false`: the media server did not confirm it. One that has no
+/// such viewer (any more) does.
+pub(crate) async fn hang_up(client: &SwitchClient, viewer: &str) -> bool {
     match tokio::time::timeout(HANG_UP_TIMEOUT, client.remove_viewer(viewer)).await {
-        Ok(Ok(())) => {}
-        // Usual: the page has closed its connection before.
-        Ok(Err(e)) => tracing::debug!(error = %e, "viewer seats: hanging up failed"),
-        Err(_) => tracing::warn!("viewer seats: hanging up timed out"),
+        Ok(Ok(())) => return true,
+        Ok(Err(e)) => tracing::warn!(error = %e, "hanging up on a viewer failed"),
+        Err(_) => tracing::warn!("hanging up on a viewer timed out"),
     }
+    false
 }
 
 // ---------------------------------------------------------------------------

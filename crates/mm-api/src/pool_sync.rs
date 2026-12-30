@@ -2,7 +2,8 @@
 //! `mm_fleet_nodes`, and keeps the relay tree: which relay carries which stream,
 //! and which node feeds it.
 //!
-//! From the same census it gives back the seats of viewers who are gone ([`crate::seats`]).
+//! From the same census it gives back the seats of viewers who are gone ([`crate::seats`]) and
+//! disconnects those who may not watch any more ([`crate::viewer_access`]).
 //!
 //! The pure decisions, kept apart from the I/O on purpose:
 //!
@@ -35,6 +36,7 @@ use tokio_util::sync::CancellationToken;
 use crate::fleet_census::{CensusPass, SwitchCensus};
 use crate::seats::{self, Look, SEAT_LIMIT, SeatWatch};
 use crate::switch_pool::SwitchPool;
+use crate::viewer_access::{Round, ViewerAccess};
 use mm_fleet::nodes_db;
 
 /// The port every mm-switch instance listens on, fleet or origin alike. Matches
@@ -994,6 +996,8 @@ pub struct PoolSyncContext {
     seat_limit: StdDuration,
     /// How long each viewer has been on none.
     seat_watch: Arc<AsyncMutex<SeatWatch>>,
+    /// Who may still watch ([`Self::with_viewer_access`]).
+    access: Option<ViewerAccess>,
 }
 
 impl PoolSyncContext {
@@ -1012,7 +1016,14 @@ impl PoolSyncContext {
             silence_limit: SILENCE_LIMIT,
             seat_limit: SEAT_LIMIT,
             seat_watch: Arc::default(),
+            access: None,
         }
+    }
+
+    /// Disconnect viewers who may not watch any more.
+    pub fn with_viewer_access(mut self, access: ViewerAccess) -> Self {
+        self.access = Some(access);
+        self
     }
 
     /// Set how long a relay that does not answer the census keeps its count and what it
@@ -1051,6 +1062,18 @@ impl PoolSyncContext {
         let since_epoch = now.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
         let tick_ms = self.tick.as_millis().max(1);
         u64::try_from(since_epoch.as_millis() / tick_ms).unwrap_or(u64::MAX)
+    }
+
+    /// B2: every server-role route on a relay (cascade seeding, token renewal,
+    /// switch_viewer, remove_source, …) is `wrapAuth(authSecret, serverOnly, …)` — it
+    /// demands mm-core's own bearer. A client built via `SwitchClient::new` never sends
+    /// one and 401s on all of them; `with_auth` is the client every relay call in this
+    /// loop must use whenever a secret is configured.
+    fn relay_client(&self, base_url: &str) -> Arc<SwitchClient> {
+        Arc::new(match self.switch_secret.as_deref() {
+            Some(secret) => SwitchClient::with_auth(base_url, secret.to_string()),
+            None => SwitchClient::new(base_url),
+        })
     }
 
     /// Replace how a relay's address becomes its switch URL. For tests, whose stand-in
@@ -1136,16 +1159,7 @@ pub async fn sync_once(pool: &Arc<SwitchPool>, db: &PgPool, ctx: &PoolSyncContex
             continue;
         };
         let base_url = (ctx.relay_base_url)(ip);
-        // B2: every server-role route on a relay (cascade seeding, token renewal,
-        // switch_viewer, remove_source, …) is `wrapAuth(authSecret, serverOnly, …)` — it
-        // demands mm-core's own bearer. A client built via `SwitchClient::new` never sends
-        // one and 401s on all of them; `with_auth` is the client every relay call in this
-        // loop must use whenever a secret is configured.
-        let client: Arc<SwitchClient> = match ctx.switch_secret.as_deref() {
-            Some(secret) => Arc::new(SwitchClient::with_auth(&base_url, secret.to_string())),
-            None => Arc::new(SwitchClient::new(&base_url)),
-        };
-        pool.upsert_with_deadline(node, client, row.destroy_deadline)
+        pool.upsert_with_deadline(node, ctx.relay_client(&base_url), row.destroy_deadline)
             .await;
         upserted.push((row, base_url));
     }
@@ -1206,6 +1220,20 @@ pub async fn sync_once(pool: &Arc<SwitchPool>, db: &PgPool, ctx: &PoolSyncContex
     };
     let live = pass.live.iter().map(|b| b.broadcast_id.as_str());
     seats::run_once(&ctx.seat_watch, pool, db, &look, live, ctx.seat_limit).await;
+    if let Some(access) = &ctx.access {
+        let leaving = rows
+            .iter()
+            .filter(|r| {
+                r.node.flavor == NodeFlavor::Fanout
+                    && matches!(r.node.state, NodeState::Draining | NodeState::Destroying)
+            })
+            .filter_map(|r| r.public_ip.as_deref())
+            .map(|ip| ctx.relay_client(&(ctx.relay_base_url)(ip)))
+            .collect();
+        let live = pass.live.iter().map(|b| b.broadcast_id.clone()).collect();
+        let listed = std::mem::take(&mut pass.sessions_by_node);
+        access.start(pool, Round { live, listed, leaving });
+    }
 
     let relays: Vec<RelayPlace> = upserted
         .into_iter()

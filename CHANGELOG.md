@@ -64,6 +64,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so only where payments are set up.
 
 ### Fixed
+- **Whoever loses the right to watch is disconnected.** The right to watch was checked only when somebody joined,
+  so they went on watching until the broadcast ended. Now mm-core asks again every 10 seconds, and the media
+  server hangs up on:
+  - anybody who is not in the channel any more (banned, removed, or left),
+  - anybody whose subscription ended, or who does not have the tier the host asks for since then. A failed payment
+    keeps access for three days, as before, and the news of a renewal has a day to arrive,
+  - the guests of a share link the host revoked, or of a broadcast that is not open to links any more. A link
+    whose time runs out lets nobody else in; its guests stay, and the host can still revoke it,
+  - accounts suspended by a moderator, and people the host blocked.
+
+  Most are gone within 10 to 20 seconds; when paid time runs out it can be a minute and a half. A question that
+  Synapse, Redis or the database does not answer disconnects nobody. Needs the switch secret
+  (`MM_SWITCH_AUTH_SECRET`) and the Synapse admin token. Broadcasts published through LiveKit are not checked. The
+  token of a join opens mm-switch for five minutes; whoever comes back with it is disconnected again in the next
+  round. mm-core opens up to four more database connections for this, beside `MM_PG_MAX_CONNS`.
+- **Suspended accounts and people the host blocked cannot join a broadcast** (401 `MM_FORBIDDEN`). Until now
+  neither stopped anybody from watching.
 - **Seats are given back.** A broadcast has 50 seats, the host's included, and a closed tab kept its seat until
   the broadcast ended. About 50 reloads of a share link filled a broadcast. Now a viewer who is on no media
   server for five minutes loses the seat; coming back takes a new one. No seat is freed while a media server

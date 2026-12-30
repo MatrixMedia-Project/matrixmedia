@@ -423,8 +423,8 @@ fn unwrap_node_answer(body: serde_json::Value) -> serde_json::Value {
 ///    stream was stored in. The route is mounted whatever the settings say: they live in
 ///    the database and can change while mm-core runs, so they are read per request rather
 ///    than when the router is built.
-/// 2. `/join`'s viewer gate, the same function: membership, ended, the content
-///    and tier gates, capacity. Minting a viewer token is handing out the
+/// 2. `/join`'s viewer gate, the same function: membership, ended, suspended or
+///    blocked by the host, the content and tier gates, capacity. Minting a viewer token is handing out the
 ///    stream, so the proxy must refuse whoever `/join` refuses, with the same
 ///    status, or it is a way around the paywall.
 /// 3. A `source_id` in the body, if any, is this stream's own. The gate admits
@@ -590,7 +590,7 @@ pub async fn authorize_member_token_offer(
     responses(
         (status = 200, description = "The node's SDP answer", body = ProxyOfferResponse),
         (status = 400, description = "source_id names a source other than this stream's", body = ErrorResponse),
-        (status = 401, description = "No usable credential: neither a member JWT nor a body viewer token matching a live seat for grant_id", body = ErrorResponse),
+        (status = 401, description = "No usable credential: neither a member JWT nor a body viewer token matching a live seat for grant_id; or MM_FORBIDDEN: the member's account is suspended, or the host has blocked them, or the caller is the host", body = ErrorResponse),
         (status = 402, description = "Stream is tier-gated and the caller is not entitled", body = ErrorResponse),
         (status = 403, description = "The caller's tier lacks can_join_live, or is below the stream's content gate", body = ErrorResponse),
         (status = 404, description = "Stream not found or not public; the grant is unknown, revoked, or expired; or the member caller is neither the host nor in the room", body = ErrorResponse),

@@ -812,7 +812,8 @@ pub async fn run(
     });
 
     // Share-link sweep: every 60s, delete expired `mm_share_grants` rows
-    // (V058; liveness is also enforced at read time, so this is hygiene)
+    // (V058; liveness is also enforced at read time) except those of a running
+    // broadcast, which are still needed (`reap_expired_grants` says for what),
     // and flip expired pending `mm_paywall_claims` to `expired` (V059;
     // succeeded claims never lapse). Unconditional: two cheap statements
     // that no-op while the tables are empty.
@@ -1408,9 +1409,9 @@ pub async fn run(
     // `mm_fleet_nodes` as the runner provisions and tears down relays, and keeps the
     // relay tree: a stream not in state `core` that nears its viewer threshold is
     // seeded on the relays, each fed by the closest relay already carrying it (R2).
-    // It also gives back the seats of viewers who are gone, which every server with a switch
-    // needs: unlike the fleet planner above it runs with payments off too, where it finds no
-    // relays.
+    // It also gives back the seats of viewers who are gone and disconnects those who may not
+    // watch any more, which every server with a switch needs: unlike the fleet planner above it
+    // runs with payments off too, where it finds no relays.
     match shared_state.switch_pool.as_ref() {
         Some(switch_pool) => {
             let pool_sync_pool = switch_pool.clone();
@@ -1429,7 +1430,8 @@ pub async fn run(
                     .public_url
                     .as_deref()
                     .map(|public| format!("{public}/_mm/switch")),
-            );
+            )
+            .with_viewer_access(mm_api::viewer_access::ViewerAccess::new(shared_state.clone()));
             let pool_sync_cancel = cancel.clone();
             supervise("pool_sync", cancel.clone(), move || {
                 mm_api::pool_sync::run_pool_sync(
@@ -1441,7 +1443,7 @@ pub async fn run(
                 )
             });
             info!(
-                "Pool sync running (tick 10 s): mm_fleet_nodes -> SwitchPool, relay tree, viewer seats"
+                "Pool sync running (tick 10 s): mm_fleet_nodes -> SwitchPool, relay tree, viewer seats and access"
             );
         }
         None => info!("Pool sync off: it needs a switch"),

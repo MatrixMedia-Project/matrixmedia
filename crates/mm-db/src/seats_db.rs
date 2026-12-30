@@ -84,6 +84,14 @@ pub async fn live_viewer_seats(pool: &PgPool) -> Result<Vec<ViewerSeat>, sqlx::E
     .await
 }
 
+/// The user id of everybody who has, or ever had, a seat on the stream.
+pub async fn everybody_seated(pool: &PgPool, stream_id: &str) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT user_id FROM mm_participants WHERE stream_id = $1")
+        .bind(stream_id)
+        .fetch_all(pool)
+        .await
+}
+
 /// Free the seats `gone` of one stream; each with how long its viewer has not been seen, which
 /// dates the end of the visit. Returns how many were freed.
 ///

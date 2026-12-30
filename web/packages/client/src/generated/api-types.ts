@@ -139,6 +139,9 @@ export interface paths {
          *     joined its room. Anyone else, and a caller whose room membership cannot be
          *     resolved, gets 404 -- not 403, which clients read as a tier gate.
          *
+         *     A suspended account, and somebody the host has blocked, cannot join
+         *     (401 `MM_FORBIDDEN` below).
+         *
          *     A gated stream then needs an entitled caller (402/403 below); the host is
          *     never gated from their own stream. A caller who already holds a seat (a
          *     re-join) passes the capacity check. The fleet viewer proxy
@@ -3602,7 +3605,19 @@ export interface operations {
                     "application/json": components["schemas"]["JoinStreamResponse"];
                 };
             };
-            401: components["responses"]["Unauthorized"];
+            /**
+             * @description Missing or invalid authentication token, or `MM_FORBIDDEN`: the account
+             *     is suspended ("account suspended"), the host has blocked the caller
+             *     ("blocked by creator"), or the caller is the host.
+             */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /**
              * @description The stream is gated and the caller is not entitled: `MM_CONTENT_GATED`
              *     (no subscription to the creator) or `MM_TIER_TOO_LOW` (below the

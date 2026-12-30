@@ -59,7 +59,7 @@ func TestTheFilesOfAFailedRecordingCanBeDeleted(t *testing.T) {
 			src := recordOnStream1(t, "F_rec1")
 			rec := mediaSwitch.GetRecorder("stream-1")
 
-			setCodec(src, "video/H264") // it arrives after the recording began
+			setCodec(src, "video/VP9") // it arrives after the recording began
 			src.ingest(&seqWindow{}, "video", makeVP8Pkt(true, 1, 0))
 			waitForState(t, rec, RecordingFailed)
 			waitDeleted(t, dir, "F_rec1")
@@ -119,7 +119,7 @@ func TestCaptionsStopWritingIntoAFailedRecording(t *testing.T) {
 	t.Cleanup(func() { mediaSwitch.StopCaptionTap("stream-1") })
 	tap.appendFinal(captionFinal{T0: 0, T1: 1, Text: "during"})
 
-	setCodec(src, "video/H264")
+	setCodec(src, "video/VP9")
 	src.ingest(&seqWindow{}, "video", makeVP8Pkt(true, 1, 0))
 	waitForState(t, rec, RecordingFailed)
 	waitFor(t, "the captions to leave the recording", func() bool {

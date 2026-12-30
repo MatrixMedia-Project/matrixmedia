@@ -419,8 +419,10 @@ func (ms *MediaSwitch) ListSources() []SourceInfo {
 	var recs []*WebMRecorder // of result[i], or nil
 	for id, src := range ms.sources {
 		var held holdReason
+		var codec string
+		var whip bool
 		if w, ok := src.(*WebRTCSource); ok {
-			held = w.heldFor()
+			held, codec, whip = w.heldFor(), w.VideoCodec(), w.whip
 		}
 		result = append(result, SourceInfo{
 			ID:   id,
@@ -430,6 +432,8 @@ func (ms *MediaSwitch) ListSources() []SourceInfo {
 			Paused:      held != "",
 			PauseReason: string(held),
 			Recorder:    "none",
+			VideoCodec:  codec,
+			WHIP:        whip,
 		})
 		recs = append(recs, ms.recorders[id])
 	}
@@ -487,6 +491,10 @@ type SourceInfo struct {
 	// Recorder is the state of the source's recorder (a RecordingState), "none" without
 	// one. Always present, so a reader can tell "none" from a build without the field.
 	Recorder string `json:"recorder"`
+	// VideoCodec is "VP8" or "H264"; left out while no video has arrived.
+	VideoCodec string `json:"video_codec,omitempty"`
+	// WHIP: the publisher is an encoder with a stream key (OBS), not an app.
+	WHIP bool `json:"whip,omitempty"`
 	// RecordingID is the recording of that recorder; left out without one.
 	RecordingID string `json:"recording_id,omitempty"`
 }

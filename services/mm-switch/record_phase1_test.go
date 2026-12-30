@@ -285,7 +285,7 @@ func TestAsyncFinaliseFlushesAndFinishes(t *testing.T) {
 
 // makeVP8Pkt builds a single-packet VP8 access unit. The payload is a VP8
 // descriptor (0x10: S=1, PID=0) + a frame whose first byte's P-bit encodes
-// keyframe (clear) vs inter-frame (set) — matching handleVP8's detection.
+// keyframe (clear) vs inter-frame (set) — matching vp8Recording.inspect.
 func makeVP8Pkt(keyframe bool, seq uint16, ts uint32) *rtp.Packet {
 	first := byte(0x01) // P-bit set -> inter-frame (P-frame)
 	if keyframe {
@@ -314,7 +314,7 @@ func TestRecorderDropsLeadingInterFramesUntilKeyframe(t *testing.T) {
 	rec.onPacket("video", makeVP8Pkt(false, 1, 1000))
 	rec.onPacket("video", makeVP8Pkt(false, 2, 4000))
 	rec.mu.Lock()
-	wrote := rec.vp8WroteKey
+	wrote := rec.wroteKey
 	rec.mu.Unlock()
 	if wrote {
 		t.Fatal("file began on a P-frame — VOD would be a black screen")
@@ -326,7 +326,7 @@ func TestRecorderDropsLeadingInterFramesUntilKeyframe(t *testing.T) {
 	rec.onPacket("video", makeVP8Pkt(true, 3, 7000))
 	rec.onPacket("video", makeVP8Pkt(false, 4, 10000))
 	rec.mu.Lock()
-	wrote = rec.vp8WroteKey
+	wrote = rec.wroteKey
 	rec.mu.Unlock()
 	if !wrote {
 		t.Fatal("first keyframe did not open the file")

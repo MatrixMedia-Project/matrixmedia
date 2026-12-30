@@ -748,9 +748,19 @@ func mapFinalsToWindows(finals []captionFinal, windows []captionRecWindow) []cap
 // renderLiveVTT maps persisted finals through the recording windows and
 // writes the VTT sidecar. Empty (no key) when nothing was recorded while
 // opted in — the VOD worker path then transcribes instead.
-func renderLiveVTT(recordingID string) (string, error) {
+//
+// lead is how long the recording had been running before its file began (WebMRecorder.Lead).
+// What was said before that is not in the file.
+func renderLiveVTT(recordingID string, lead time.Duration) (string, error) {
 	finals, windows := readLiveCaptions(recordingID)
-	return writeLiveVTT(recordingID, mapFinalsToWindows(finals, windows))
+	var inFile []captionFinal
+	for _, f := range mapFinalsToWindows(finals, windows) {
+		f.T0, f.T1 = max(0, f.T0-lead.Seconds()), f.T1-lead.Seconds()
+		if f.T1 > 0 {
+			inFile = append(inFile, f)
+		}
+	}
+	return writeLiveVTT(recordingID, inFile)
 }
 
 // stop cancels the tap: subscription removed, finals file closed (content stays for

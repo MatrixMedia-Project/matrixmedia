@@ -13,7 +13,7 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use mm_core::error::MMError;
+use mm_core::error::{ErrorCode, MMError};
 use mm_core::http::{DEP_SYNAPSE, SendTimed};
 use serde::Deserialize;
 
@@ -92,17 +92,16 @@ pub async fn synapse_room_members(
     Ok(parsed.members)
 }
 
-/// The rooms `user_id` has joined, or none when that cannot be found out.
+/// The rooms `user_id` has joined, for an answer to them. When Synapse does not say, that is 503
+/// `MM_HOMESERVER_UNREACHABLE` and neither yes nor no; what it said instead goes to the log only.
 ///
-/// Fails closed: with no admin token configured, or when Synapse errors, the
-/// answer is "no rooms", so a per-caller listing shrinks to the rows the caller
-/// owns instead of showing rooms they may not be in.
-pub async fn joined_rooms_or_none(
+/// With no admin token configured nobody can ever find out, so that is no failure: no rooms.
+pub async fn joined_rooms(
     http: &reqwest::Client,
     homeserver_url: &str,
     admin_token: &str,
     user_id: &str,
-) -> Vec<String> {
+) -> Result<Vec<String>, MMError> {
     if admin_token.is_empty() {
         // Every client polls this, so say it once rather than per request.
         static WARNED: AtomicBool = AtomicBool::new(false);
@@ -112,15 +111,26 @@ pub async fn joined_rooms_or_none(
                  so callers see only the streams they host"
             );
         }
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    match synapse_joined_rooms(http, homeserver_url, admin_token, user_id).await {
-        Ok(rooms) => rooms,
-        Err(e) => {
-            tracing::warn!(user_id, error = %e, "joined-rooms lookup failed; showing only the caller's own streams");
-            Vec::new()
-        }
-    }
+    synapse_joined_rooms(http, homeserver_url, admin_token, user_id).await.map_err(|e| {
+        tracing::warn!(user_id, error = %e, "joined-rooms lookup failed");
+        MMError::api(ErrorCode::HomeserverUnreachable, "the Matrix homeserver did not answer")
+    })
+}
+
+/// [`joined_rooms`], or none when that cannot be found out.
+///
+/// Fails closed: a per-caller listing shrinks to the rows the caller owns instead of showing rooms
+/// they may not be in. Only for lists where a missing row says nothing: the apps take a live
+/// broadcast that is missing for one that has ended.
+pub async fn joined_rooms_or_none(
+    http: &reqwest::Client,
+    homeserver_url: &str,
+    admin_token: &str,
+    user_id: &str,
+) -> Vec<String> {
+    joined_rooms(http, homeserver_url, admin_token, user_id).await.unwrap_or_default()
 }
 
 #[cfg(test)]

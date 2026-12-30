@@ -2468,9 +2468,8 @@ paths:
       description: |
         Returns details for the specified stream, including ended streams (for a
         limited retention period). Live streams are members-only: only the host and
-        users who have joined the stream's room see it. Anyone else, and a caller
-        whose room membership cannot be resolved, gets 404, as for a stream that
-        does not exist.
+        users who have joined the stream's room see it. Anyone else gets 404, as
+        for a stream that does not exist.
       security:
         - mm_jwt: []
       parameters:
@@ -2486,6 +2485,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/StreamNotFound"
+        "503":
+          $ref: "#/components/responses/HomeserverUnreachable"
     patch:
       operationId: updateStreamInfo
       tags: [streams]
@@ -2541,8 +2542,9 @@ paths:
         credentials. The server enforces the room's maximum participant count.
 
         Live streams are members-only: the caller must host the stream or have
-        joined its room. Anyone else, and a caller whose room membership cannot be
-        resolved, gets 404 -- not 403, which clients read as a tier gate.
+        joined its room. Anyone else gets 404 -- not 403, which clients read as a
+        tier gate. While the homeserver does not say who is in the room, everybody
+        but the host gets 503 `MM_HOMESERVER_UNREACHABLE`.
 
         A suspended account, and somebody the host has blocked, cannot join
         (401 `MM_FORBIDDEN` below).
@@ -2611,7 +2613,14 @@ paths:
         "429":
           $ref: "#/components/responses/RateLimited"
         "503":
-          $ref: "#/components/responses/SfuUnavailable"
+          description: |
+            `MM_SFU_UNAVAILABLE`, or `MM_HOMESERVER_UNREACHABLE`: the homeserver does
+            not say whether the caller is in the stream's room. Neither is a refusal;
+            try again.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /_mm/client/v1/streams/{stream_id}/leave:
     post:
@@ -2684,8 +2693,7 @@ paths:
       description: |
         Returns the list of current participants in the stream, including their roles
         and join times. Only the host and users who have joined the stream's room
-        see it; anyone else (and a caller whose membership cannot be resolved) gets
-        404, as for a stream that does not exist.
+        see it; anyone else gets 404, as for a stream that does not exist.
       security:
         - mm_jwt: []
       parameters:
@@ -2701,6 +2709,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/StreamNotFound"
+        "503":
+          $ref: "#/components/responses/HomeserverUnreachable"
 
   /_mm/client/v1/ws:
     get:
@@ -2851,9 +2861,11 @@ paths:
       description: |
         Returns the room's streams -- one row per broadcast, live and ended, newest
         first, at most 50 -- when the caller has joined the room. Anyone else gets
-        only the streams they host there, usually none. If the server cannot
-        resolve the caller's room membership, it treats them as not joined. A
-        room the server has never seen answers with an empty list, not 404.
+        only the streams they host there, usually none. A room the server has
+        never seen answers with an empty list, not 404.
+
+        A stream that is missing from the list has not ended: ended streams are
+        listed too, as `ended`. It is missing for a caller who has left the room.
       security:
         - mm_jwt: []
       parameters:
@@ -2873,6 +2885,8 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "503":
+          $ref: "#/components/responses/HomeserverUnreachable"
 
   /_mm/client/v1/creator/me/captions:
     get:
@@ -4592,6 +4606,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/StreamNotFound"
+        "503":
+          $ref: "#/components/responses/HomeserverUnreachable"
 
   # ========================================================================
   # Monetization API -- Subscriptions (Phase 7b)

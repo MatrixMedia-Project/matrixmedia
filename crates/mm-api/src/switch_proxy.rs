@@ -597,7 +597,7 @@ pub async fn authorize_member_token_offer(
         (status = 409, description = "Every seat is taken and the caller holds none", body = ErrorResponse),
         (status = 410, description = "Stream already ended", body = ErrorResponse),
         (status = 501, description = "The proxy is off for this stream (it needs the switch auth secret and fleet.proxy_viewers or a relay media path, now or the one the stream started in), or the switch or its auth secret is not configured", body = ErrorResponse),
-        (status = 503, description = "The node rejected or could not answer the offer", body = ErrorResponse),
+        (status = 503, description = "The node rejected or could not answer the offer; or MM_HOMESERVER_UNREACHABLE: the homeserver does not say whether the member is in the room", body = ErrorResponse),
     ),
     security(("mm_jwt" = [])),
 )]
@@ -897,6 +897,7 @@ pub struct ViewerCountResponse {
     responses(
         (status = 200, description = "Connected viewer count", body = ViewerCountResponse),
         (status = 401, description = "Unauthenticated", body = ErrorResponse),
+        (status = 503, description = "MM_HOMESERVER_UNREACHABLE: the homeserver does not say whether the caller is in the stream's room", body = ErrorResponse),
     ),
     security(("mm_jwt" = [])),
 )]

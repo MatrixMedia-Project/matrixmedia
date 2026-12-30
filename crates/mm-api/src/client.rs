@@ -1461,9 +1461,9 @@ async fn create_stream(
 /// viewers): they host it, or they have joined its room. Holding the stream id
 /// is not enough; live streams are members-only.
 ///
-/// Membership comes from [`crate::membership::joined_rooms_or_none`] and fails
-/// closed, so a failed lookup means no. The host needs no lookup. Tier gates
-/// are separate and run after this.
+/// Membership comes from [`crate::membership::joined_rooms`]: when Synapse does
+/// not answer, this is neither yes nor no but an error (503). The host needs no
+/// lookup. Tier gates are separate and run after this.
 ///
 /// Public, and taking its dependencies as arguments, so tests can drive it
 /// against a real database and a stub Synapse.
@@ -1481,20 +1481,22 @@ pub async fn stream_visible_to(
     let Some(room) = db.get_room(stream.room_id).await? else {
         return Ok(false);
     };
-    let joined = crate::membership::joined_rooms_or_none(
+    let joined = crate::membership::joined_rooms(
         http,
         homeserver_url,
         synapse_admin_token,
         &caller.0,
     )
-    .await;
+    .await?;
     Ok(joined.contains(&room.matrix_room_id))
 }
 
 /// The stream `id`, if `caller` may see it ([`stream_visible_to`]). A stream
 /// the caller may not see is reported exactly like one that does not exist:
 /// 404, not 403. Clients read 403 `MM_PERMISSION_DENIED` as a tier gate and
-/// would show a paywall that buying a tier could never lift.
+/// would show a paywall that buying a tier could never lift. They read the 404
+/// as "you may not watch this any more", so a silent homeserver is 503. Only
+/// then a stream that exists differs from one that does not; ids are random.
 pub(crate) async fn visible_stream_or_404(
     state: &SharedState,
     id: &str,
@@ -2367,6 +2369,7 @@ pub async fn authorize_public_recording(
         (status = 200, description = "Stream details", body = StreamResponse),
         (status = 401, description = "Missing/invalid MM JWT", body = ErrorResponse),
         (status = 404, description = "Stream not found, or the caller is neither its host nor in its room", body = ErrorResponse),
+        (status = 503, description = "MM_HOMESERVER_UNREACHABLE: the homeserver does not say whether the caller is in the stream's room. Try again", body = ErrorResponse),
     ),
     security(("mm_jwt" = [])),
 )]
@@ -3277,6 +3280,7 @@ async fn issue_viewer_join(
         (status = 404, description = "Stream not found, or the caller is neither its host nor in its room", body = ErrorResponse),
         (status = 409, description = "Every seat is taken and the caller holds none", body = ErrorResponse),
         (status = 410, description = "Stream already ended", body = ErrorResponse),
+        (status = 503, description = "MM_HOMESERVER_UNREACHABLE: the homeserver does not say whether the caller is in the stream's room. Try again", body = ErrorResponse),
     ),
     security(("mm_jwt" = [])),
 )]
@@ -5041,6 +5045,7 @@ async fn rotate_stream_key(
         (status = 200, description = "Current participants", body = ParticipantsResponse),
         (status = 401, description = "Missing/invalid MM JWT", body = ErrorResponse),
         (status = 404, description = "Stream not found, or the caller is neither its host nor in its room", body = ErrorResponse),
+        (status = 503, description = "MM_HOMESERVER_UNREACHABLE: the homeserver does not say whether the caller is in the stream's room. Try again", body = ErrorResponse),
     ),
     security(("mm_jwt" = [])),
 )]
@@ -5805,10 +5810,11 @@ const ROOM_STREAMS_LIMIT: u32 = 50;
 /// [`ROOM_STREAMS_LIMIT`] when the caller has joined the room, otherwise only
 /// the ones among them the caller hosts.
 ///
-/// Membership comes from [`crate::membership::joined_rooms_or_none`] and fails
-/// closed, so a failed lookup leaves the caller with their own streams. Synapse
-/// is only asked when the answer matters: a room MM has never seen, or one
-/// whose streams are all the caller's, needs no lookup.
+/// Membership comes from [`crate::membership::joined_rooms`]. When Synapse does
+/// not answer there is no list but an error (503): the apps take a live stream
+/// that is not on the list for one that has ended. Synapse is only asked when
+/// the answer matters: a room MM has never seen, or one whose streams are all
+/// the caller's, needs no lookup.
 ///
 /// Public, and taking its dependencies as arguments, so tests can drive it
 /// against a real database and a stub Synapse (`AppState` is impractical to
@@ -5829,13 +5835,13 @@ pub async fn room_streams_visible_to(
         return Ok(streams);
     }
 
-    let joined = crate::membership::joined_rooms_or_none(
+    let joined = crate::membership::joined_rooms(
         http,
         homeserver_url,
         synapse_admin_token,
         &caller.0,
     )
-    .await;
+    .await?;
     if !joined.contains(&matrix_room_id.0) {
         streams.retain(|s| s.host_user_id == caller.0);
     }
@@ -5846,8 +5852,9 @@ pub async fn room_streams_visible_to(
 ///
 /// Returns the room's streams (all statuses, newest first, at most 50) when
 /// the caller has joined the room. Anyone else gets only the streams they
-/// host there, usually none. A failed membership lookup counts as "not
-/// joined". A room MM has never seen answers with an empty list, not 404.
+/// host there, usually none. When the homeserver does not say who has joined,
+/// the answer is 503 and says nothing about any stream: keep what you know. A
+/// room MM has never seen answers with an empty list, not 404.
 #[utoipa::path(
     get,
     path = "/rooms/{room_id}/streams",
@@ -5857,6 +5864,7 @@ pub async fn room_streams_visible_to(
         (status = 200, description = "Streams in the room when the caller has joined it; otherwise only the caller's own (empty when MM has never seen the room)", body = RoomStreamsResponse),
         (status = 400, description = "MM_INVALID_REQUEST: room_id is not a Matrix room ID", body = ErrorResponse),
         (status = 401, description = "Missing/invalid MM JWT", body = ErrorResponse),
+        (status = 503, description = "MM_HOMESERVER_UNREACHABLE: the homeserver does not say whether the caller has joined the room. Says nothing about the streams; keep what you know and ask again", body = ErrorResponse),
     ),
     security(("mm_jwt" = [])),
 )]

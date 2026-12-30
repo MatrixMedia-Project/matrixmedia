@@ -97,9 +97,8 @@ export interface paths {
          * Get stream details
          * @description Returns details for the specified stream, including ended streams (for a
          *     limited retention period). Live streams are members-only: only the host and
-         *     users who have joined the stream's room see it. Anyone else, and a caller
-         *     whose room membership cannot be resolved, gets 404, as for a stream that
-         *     does not exist.
+         *     users who have joined the stream's room see it. Anyone else gets 404, as
+         *     for a stream that does not exist.
          */
         get: operations["getStream"];
         put?: never;
@@ -136,8 +135,9 @@ export interface paths {
          *     credentials. The server enforces the room's maximum participant count.
          *
          *     Live streams are members-only: the caller must host the stream or have
-         *     joined its room. Anyone else, and a caller whose room membership cannot be
-         *     resolved, gets 404 -- not 403, which clients read as a tier gate.
+         *     joined its room. Anyone else gets 404 -- not 403, which clients read as a
+         *     tier gate. While the homeserver does not say who is in the room, everybody
+         *     but the host gets 503 `MM_HOMESERVER_UNREACHABLE`.
          *
          *     A suspended account, and somebody the host has blocked, cannot join
          *     (401 `MM_FORBIDDEN` below).
@@ -217,8 +217,7 @@ export interface paths {
          * List stream participants
          * @description Returns the list of current participants in the stream, including their roles
          *     and join times. Only the host and users who have joined the stream's room
-         *     see it; anyone else (and a caller whose membership cannot be resolved) gets
-         *     404, as for a stream that does not exist.
+         *     see it; anyone else gets 404, as for a stream that does not exist.
          */
         get: operations["listParticipants"];
         put?: never;
@@ -323,9 +322,11 @@ export interface paths {
          * List streams in a room
          * @description Returns the room's streams -- one row per broadcast, live and ended, newest
          *     first, at most 50 -- when the caller has joined the room. Anyone else gets
-         *     only the streams they host there, usually none. If the server cannot
-         *     resolve the caller's room membership, it treats them as not joined. A
-         *     room the server has never seen answers with an empty list, not 404.
+         *     only the streams they host there, usually none. A room the server has
+         *     never seen answers with an empty list, not 404.
+         *
+         *     A stream that is missing from the list has not ended: ended streams are
+         *     listed too, as `ended`. It is missing for a caller who has left the room.
          */
         get: operations["listRoomStreams"];
         put?: never;
@@ -3537,6 +3538,7 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["StreamNotFound"];
+            503: components["responses"]["HomeserverUnreachable"];
         };
     };
     updateStreamInfo: {
@@ -3648,7 +3650,19 @@ export interface operations {
             409: components["responses"]["RoomFull"];
             410: components["responses"]["Gone"];
             429: components["responses"]["RateLimited"];
-            503: components["responses"]["SfuUnavailable"];
+            /**
+             * @description `MM_SFU_UNAVAILABLE`, or `MM_HOMESERVER_UNREACHABLE`: the homeserver does
+             *     not say whether the caller is in the stream's room. Neither is a refusal;
+             *     try again.
+             */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     leaveStream: {
@@ -3729,6 +3743,7 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["StreamNotFound"];
+            503: components["responses"]["HomeserverUnreachable"];
         };
     };
     streamEvents: {
@@ -3886,6 +3901,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
+            503: components["responses"]["HomeserverUnreachable"];
         };
     };
     getCaptionsDefault: {
@@ -5440,6 +5456,7 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["StreamNotFound"];
+            503: components["responses"]["HomeserverUnreachable"];
         };
     };
     createTier: {

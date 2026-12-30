@@ -17,7 +17,7 @@
 //! rows directly: a stub would let the two halves of the gate disagree.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use axum::Router;
@@ -58,11 +58,16 @@ async fn ensure_migrations(pool: &PgPool) {
 struct StubSynapse {
     /// MXID → the rooms Synapse says it has joined.
     joined: StdMutex<HashMap<String, Vec<String>>>,
+    /// Answer every lookup with a 500.
+    fail: AtomicBool,
     requests: AtomicUsize,
 }
 
 async fn joined_rooms(State(stub): State<Arc<StubSynapse>>, Path(user_id): Path<String>) -> Response {
     stub.requests.fetch_add(1, Ordering::SeqCst);
+    if stub.fail.load(Ordering::SeqCst) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "synapse is down").into_response();
+    }
     let rooms = stub.joined.lock().unwrap().get(&user_id).cloned().unwrap_or_default();
     axum::Json(json!({ "total": rooms.len(), "joined_rooms": rooms })).into_response()
 }
@@ -414,6 +419,23 @@ async fn a_non_member_gets_404_from_both_never_a_paywall() {
     let answer = f.both(&stream, &stranger).await;
     // A 402/403 here would show a paywall no purchase can lift.
     assert_eq!(refused(&answer), (StatusCode::NOT_FOUND, "MM_NOT_FOUND"));
+}
+
+/// The apps read this 404 as "you may not watch this any more". A member must not get it because
+/// Synapse is silent.
+#[tokio::test]
+async fn a_member_is_told_on_both_that_the_homeserver_does_not_answer() {
+    let pool = pool_or_skip!("a_member_is_told_on_both_that_the_homeserver_does_not_answer");
+    let f = fixture(&pool, "silent").await;
+    let stream = f.stream(None).await;
+    let member = f.member("member");
+
+    f.stub.fail.store(true, Ordering::SeqCst);
+    let answer = f.both(&stream, &member).await;
+    assert_eq!(refused(&answer), (StatusCode::SERVICE_UNAVAILABLE, "MM_HOMESERVER_UNREACHABLE"));
+
+    f.stub.fail.store(false, Ordering::SeqCst);
+    assert_eq!(f.both(&stream, &member).await, Outcome::Admitted);
 }
 
 #[tokio::test]

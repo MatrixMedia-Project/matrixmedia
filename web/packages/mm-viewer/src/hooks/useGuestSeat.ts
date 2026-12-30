@@ -33,17 +33,32 @@ export function useGuestSeat(
 
   useEffect(() => {
     closed.current = false;
-    const onPageHide = (event: PageTransitionEvent) => {
-      // A page the browser keeps for "back" is not closed.
-      if (!event.persisted) void leave();
+    let left = false;
+    const goodbye = () => {
+      const token = held.current;
+      if (!token || !streamId) return;
+      left = true;
+      void mmClient.publicLeaveStream(streamId, token, { closing: true }).catch(() => {});
+      held.current = null;
     };
-    window.addEventListener('pagehide', onPageHide);
+    // Twice on purpose. Firefox (162) stops the script it finds running while it closes a
+    // tab: nine times out of ten that was this handler, before it had said anything. The
+    // one after it runs. When the first one got through, the second has nothing to say.
+    const goodbyes = [() => goodbye(), () => goodbye()];
+    // The browser may keep the page for "back". It comes back without its seat and
+    // without its connection, so it starts anew.
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted && left) window.location.reload();
+    };
+    goodbyes.forEach((g) => window.addEventListener('pagehide', g));
+    window.addEventListener('pageshow', onPageShow);
     return () => {
-      window.removeEventListener('pagehide', onPageHide);
+      goodbyes.forEach((g) => window.removeEventListener('pagehide', g));
+      window.removeEventListener('pageshow', onPageShow);
       closed.current = true;
       void leave();
     };
-  }, [leave]);
+  }, [leave, streamId]);
 
   return useCallback(
     async (accessToken?: string) => {

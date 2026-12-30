@@ -400,6 +400,36 @@ describe("MMClient", () => {
     expect(init.keepalive).toBe(true);
   });
 
+  it("publicLeaveStream of a closing page hands the request to the browser at once", async () => {
+    const fetchMock = vi.fn().mockImplementation(async () => jsonResponse({ ok: true }));
+    const beacon = vi.fn().mockReturnValue(true);
+    vi.stubGlobal("navigator", { sendBeacon: beacon });
+    vi.stubGlobal("location", new URL("https://x/watch/s1"));
+    try {
+      const c = new MMClient({ baseUrl: "https://x", getToken: () => "", fetch: fetchMock });
+      // Not awaited: a closing page does not come back to a promise.
+      void c.publicLeaveStream("s1", "hmac-token", { closing: true });
+      expect(beacon).toHaveBeenCalledTimes(1);
+      const [url, body] = beacon.mock.calls[0];
+      expect(url).toBe("https://x/_mm/client/v1/streams/s1/public-leave");
+      expect(body.type).toBe("application/json");
+      expect(JSON.parse(await body.text())).toEqual({ viewer_token: "hmac-token" });
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      // Refused by the browser, or a server on another origin: the request that needs an answer.
+      beacon.mockReturnValue(false);
+      await c.publicLeaveStream("s1", "hmac-token", { closing: true });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      beacon.mockClear();
+      const other = new MMClient({ baseUrl: "https://y", getToken: () => "", fetch: fetchMock });
+      await other.publicLeaveStream("s1", "hmac-token", { closing: true });
+      expect(beacon).not.toHaveBeenCalled();
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("publicJoinStream sends access_token when a paywall token is given", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       jsonResponse({

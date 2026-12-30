@@ -238,17 +238,24 @@ export class MMClient {
   /**
    * Give back the seat of a {@link publicJoinStream}, so that somebody else can
    * have it at once. Pass the `switchViewerToken` that join returned; it proves
-   * whose seat it is and may have expired. Works while the page closes
-   * (`pagehide`). Without it the server frees the seat about five minutes after
-   * the viewer is gone. Servers up to 0.13 answer 404.
+   * whose seat it is and may have expired. Without it the server frees the seat
+   * about five minutes after the viewer is gone. Servers up to 0.13 answer 404.
+   *
+   * On `pagehide` pass `closing: true`: the browser then takes the request over
+   * within the call (`navigator.sendBeacon`), and nobody learns the answer. An
+   * ordinary request, `keepalive` or not, is sometimes lost there. A server on
+   * another origin gets the ordinary request in both cases.
    */
-  async publicLeaveStream(streamId: string, viewerToken: string): Promise<void> {
-    await this.req<void>(
-      "POST",
-      `/streams/${encodeURIComponent(streamId)}/public-leave`,
-      { viewer_token: viewerToken },
-      { keepalive: true },
-    );
+  async publicLeaveStream(
+    streamId: string,
+    viewerToken: string,
+    opts: { closing?: boolean } = {},
+  ): Promise<void> {
+    const path = `/streams/${encodeURIComponent(streamId)}/public-leave`;
+    const body = { viewer_token: viewerToken };
+    // No `await` before this: a page that is going does not get to the rest.
+    if (opts.closing && this.beacon(path, body)) return;
+    await this.req<void>("POST", path, body, { keepalive: true });
   }
 
   /**
@@ -579,6 +586,14 @@ export class MMClient {
     throw (
       lastError ?? new MMError("unknown", 0, "Request failed", null, {})
     );
+  }
+
+  /** Hand a POST to the browser to send after the page; `false`: it did not take it. */
+  private beacon(path: string, body: unknown): boolean {
+    const url = `${this.baseUrl}${API_PREFIX}${path}`;
+    const nav = (globalThis as { navigator?: Partial<Navigator> }).navigator;
+    if (typeof nav?.sendBeacon !== "function" || !isSameOrigin(url)) return false;
+    return nav.sendBeacon(url, new Blob([JSON.stringify(body)], { type: "application/json" }));
   }
 
   /** Exponential backoff with full jitter, capped at 5s. */

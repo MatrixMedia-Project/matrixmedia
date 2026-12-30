@@ -3,7 +3,8 @@
 // MP4 rendition of finalised recordings. The .webm written by
 // WebMRecorder stays the source of truth; transcodeToMP4 derives an
 // H.264/AAC faststart MP4 sibling so AVPlayer / ExoPlayer / <video>
-// can play VOD natively. Runs async after Finalise, together with the
+// can play VOD natively. Pictures that are H.264 already (from OBS) are
+// copied into it, all others are encoded. Runs async after Finalise, together with the
 // preview picture; mm-core polls GET /api/recordings/{id}/mp4 and owns
 // the mm_recordings.mp4_status column. What a restart cut off is made
 // when mm-core asks for it (POST on the same path).
@@ -404,7 +405,96 @@ func convertToMP4(id, webmPath string, limit time.Duration) error {
 	tmpPath := mp4Path + ".part"
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "ffmpeg",
+	copied := false
+	if picturesFitMP4(ctx, id, webmPath) {
+		err := copyToMP4(ctx, webmPath, tmpPath)
+		if copied = err == nil; !copied {
+			log.Printf("[transcode:%s] copying the pictures failed, encoding them: %v", id, err)
+		}
+	}
+	if !copied {
+		if err := encodeToMP4(ctx, webmPath, tmpPath); err != nil {
+			return err
+		}
+	}
+	fi, err := os.Stat(tmpPath)
+	if err != nil {
+		return fmt.Errorf("ffmpeg mp4: %w", err)
+	}
+	if err := os.Rename(tmpPath, mp4Path); err != nil {
+		os.Remove(tmpPath)
+		return fmt.Errorf("ffmpeg mp4: rename: %w", err)
+	}
+	log.Printf("[transcode:%s] mp4 ready → %s (%d bytes, pictures copied: %t)", id, mp4Path, fi.Size(), copied)
+	return nil
+}
+
+// picturesFitMP4 reports whether the pictures of a recording can go into its MP4 as they are:
+// H.264, in the colours that every player knows, and with one set of parameters from beginning to
+// end. An MP4 has these once, in its head. The recorder writes them in between only when they
+// change, such as with the size of the picture. All this is read from the file, because the
+// process that recorded it may be gone.
+func picturesFitMP4(ctx context.Context, id, webmPath string) bool {
+	out, err := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-select_streams", "v:0",
+		"-show_entries", "stream=codec_name,pix_fmt", "-of", "csv=p=0", webmPath).Output()
+	if err != nil {
+		log.Printf("[transcode:%s] the kind of video could not be read: %v", id, err)
+		return false
+	}
+	switch strings.TrimSpace(string(out)) {
+	case "h264,yuv420p", "h264,yuvj420p":
+	default:
+		return false
+	}
+	// Nothing but the parameter sets that are between the pictures. It takes about as long as
+	// copying the file.
+	cmd := exec.CommandContext(ctx, "ffmpeg", "-loglevel", "error", "-threads", "1", "-i", webmPath,
+		"-map", "0:v:0", "-c", "copy", "-bsf:v", "filter_units=pass_types=7|8", "-f", "data", "-")
+	var complaints bytes.Buffer
+	cmd.Stderr = &complaints
+	between, err := cmd.StdoutPipe()
+	if err == nil {
+		err = cmd.Start()
+	}
+	if err != nil {
+		log.Printf("[transcode:%s] the pictures could not be examined: %v", id, err)
+		return false
+	}
+	n, _ := between.Read(make([]byte, 1))
+	if n > 0 {
+		_ = cmd.Process.Kill() // one is enough
+		_ = cmd.Wait()
+		log.Printf("[transcode:%s] the size or the settings of the pictures change on the way", id)
+		return false
+	}
+	err = cmd.Wait()
+	// ffmpeg goes on after a picture that the filter cannot read, and succeeds.
+	if err != nil || bytes.Contains(complaints.Bytes(), []byte("filter_units")) {
+		log.Printf("[transcode:%s] the pictures could not be examined: %v %s", id, err, strings.TrimSpace(complaints.String()))
+		return false
+	}
+	return true
+}
+
+// copyToMP4 makes the MP4 of a recording for which picturesFitMP4 is true: only the sound is
+// encoded.
+func copyToMP4(ctx context.Context, webmPath, tmpPath string) error {
+	return runToMP4(ctx, tmpPath, "ffmpeg",
+		"-loglevel", "error", "-y",
+		"-threads", "1", "-i", webmPath, "-threads", "1",
+		// The pictures are in the order in which they are shown (the recorder makes sure of that),
+		// but not every encoder says so, and ffmpeg would guess when to decode them.
+		"-c:v", "copy", "-bsf:v", "setts=dts=PTS",
+		"-c:a", "aac", "-b:a", "128k", "-ar", "48000",
+		"-movflags", "+faststart",
+		"-f", "mp4",
+		tmpPath,
+	)
+}
+
+// encodeToMP4 makes the MP4 of any recording.
+func encodeToMP4(ctx context.Context, webmPath, tmpPath string) error {
+	return runToMP4(ctx, tmpPath, "ffmpeg",
 		"-loglevel", "error", "-y",
 		// "-threads" before "-i" is for the decoder, after it for the encoder. Each of them, and
 		// the scaling, would otherwise take a thread per core. The encoder does nearly all of
@@ -425,21 +515,19 @@ func convertToMP4(id, webmPath string, limit time.Duration) error {
 		"-f", "mp4",
 		tmpPath,
 	)
-	out, err := cmd.CombinedOutput()
+}
+
+// runToMP4 runs a command that writes tmpPath, and leaves nothing there unless it succeeds.
+func runToMP4(ctx context.Context, tmpPath, name string, args ...string) error {
+	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
 	if err != nil {
 		os.Remove(tmpPath)
 		return fmt.Errorf("ffmpeg mp4: %v: %s", err, strings.TrimSpace(string(out)))
 	}
-	fi, statErr := os.Stat(tmpPath)
-	if statErr != nil || fi.Size() == 0 {
+	if !hasContent(tmpPath) {
 		os.Remove(tmpPath)
 		return fmt.Errorf("ffmpeg mp4: produced no output")
 	}
-	if err := os.Rename(tmpPath, mp4Path); err != nil {
-		os.Remove(tmpPath)
-		return fmt.Errorf("ffmpeg mp4: rename: %w", err)
-	}
-	log.Printf("[transcode:%s] mp4 ready → %s (%d bytes)", id, mp4Path, fi.Size())
 	return nil
 }
 

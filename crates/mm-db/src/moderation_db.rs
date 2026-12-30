@@ -180,6 +180,34 @@ pub async fn is_user_suspended(pool: &PgPool, user_id: &str) -> sqlx::Result<boo
     Ok(row.map(|t| t.0).unwrap_or(false))
 }
 
+/// Why somebody may not watch a host's broadcasts, whatever they pay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutOut {
+    /// A moderator suspended the account.
+    Suspended,
+    /// The host blocked them.
+    Blocked,
+}
+
+/// Who of `users` is suspended, or blocked by `host` (`None`: blocks do not count).
+pub async fn shut_out(
+    pool: &PgPool, host: Option<&str>, users: &[&str],
+) -> sqlx::Result<Vec<(String, ShutOut)>> {
+    let rows: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT u.id, m.user_id IS NOT NULL
+           FROM unnest($2::TEXT[]) AS u(id)
+           LEFT JOIN mm_user_moderation m ON m.user_id = u.id AND m.suspended
+           LEFT JOIN mm_creator_blocks b ON b.creator_user_id = $1 AND b.blocked_user_id = u.id
+          WHERE m.user_id IS NOT NULL OR b.blocked_user_id IS NOT NULL",
+    ).bind(host).bind(users).fetch_all(pool).await?;
+    Ok(rows
+        .into_iter()
+        .map(|(user, suspended)| {
+            (user, if suspended { ShutOut::Suspended } else { ShutOut::Blocked })
+        })
+        .collect())
+}
+
 pub async fn get_user_moderation(pool: &PgPool, user_id: &str) -> sqlx::Result<Option<UserModeration>> {
     sqlx::query_as::<_, UserModeration>("SELECT * FROM mm_user_moderation WHERE user_id = $1")
         .bind(user_id).fetch_optional(pool).await

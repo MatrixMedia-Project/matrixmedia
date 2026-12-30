@@ -508,11 +508,16 @@ impl SwitchClient {
     }
 
     /// Disconnect a viewer from this node. Server-role: mm-core is acting on its
-    /// own behalf to clean up, not on a viewer's.
+    /// own behalf to clean up, not on a viewer's. The id is made from a Matrix name, which
+    /// may contain a `/`.
     pub async fn remove_viewer(&self, viewer_id: &str) -> Result<(), String> {
-        let req = self
-            .http
-            .delete(format!("{}/api/viewers/{}", self.base_url, viewer_id));
+        let mut url = reqwest::Url::parse(&format!("{}/api/viewers/", self.base_url))
+            .map_err(|e| format!("viewer remove failed: {e}"))?;
+        url.path_segments_mut()
+            .map_err(|()| "viewer remove failed: the switch URL has no path".to_string())?
+            .pop_if_empty()
+            .push(viewer_id);
+        let req = self.http.delete(url);
         let resp = self
             .apply_auth(req)
             .send_timed(crate::http::DEP_SWITCH)

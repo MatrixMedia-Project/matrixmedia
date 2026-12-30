@@ -80,20 +80,35 @@ impl EntitlementService {
     /// Returns `Some(Entitlement)` if an active subscription exists with
     /// `current_period_end > now()`, or `None` otherwise.
     ///
+    /// A database that cannot be read counts as no subscription; [`Self::try_check`] tells the
+    /// two apart.
+    ///
     /// Lookup order: L1 (moka) -> L2 (Redis) -> L3 (PostgreSQL).
     pub async fn check(&self, user_id: &str, creator_user_id: &str) -> Option<Entitlement> {
+        self.try_check(user_id, creator_user_id).await.unwrap_or_else(|e| {
+            tracing::warn!(
+                user_id,
+                creator_user_id,
+                error = %e,
+                "entitlement PG query failed, treating as no entitlement"
+            );
+            None
+        })
+    }
+
+    /// [`Self::check`], with an error when the database cannot be read. For whoever takes
+    /// something away on "no subscription".
+    pub async fn try_check(
+        &self,
+        user_id: &str,
+        creator_user_id: &str,
+    ) -> Result<Option<Entitlement>, sqlx::Error> {
         let key = (user_id.to_owned(), creator_user_id.to_owned());
 
         // -- L1: moka -------------------------------------------------------
         if let Some(cached) = self.l1.get(&key).await {
-            return cached;
+            return Ok(cached);
         }
-
-        // Build the Redis key once (reused for both read and write-back).
-        let redis_key = self
-            .redis
-            .as_ref()
-            .map(|_| format!("entitlement:{user_id}:{creator_user_id}"));
 
         // -- L2: Redis (if configured) --------------------------------------
         // SECURITY(L5): Redis is best-effort. On failure `RedisCache::get()`
@@ -101,14 +116,14 @@ impl EntitlementService {
         // The `mm_redis_fallback_total` metric is incremented on deserialization
         // errors so operators can alert on sustained cache corruption.
         if let Some(ref redis) = self.redis {
-            let rk = redis_key.as_deref().unwrap();
+            let rk = &redis_key(&key);
             if let Some(json) = redis.get(rk).await {
                 // Deserialize the cached JSON.
                 match serde_json::from_str::<Option<Entitlement>>(&json) {
                     Ok(ent) => {
                         // Backfill L1 so we don't hit Redis again for 15 s.
                         self.l1.insert(key, ent.clone()).await;
-                        return ent;
+                        return Ok(ent);
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -125,35 +140,42 @@ impl EntitlementService {
         }
 
         // -- L3: PostgreSQL -------------------------------------------------
-        let result = query_entitlement(&self.pg, user_id, creator_user_id).await;
-        match result {
-            Ok(ent) => {
-                // Write back to L1.
-                self.l1.insert(key, ent.clone()).await;
-                // Write back to L2.
-                if let Some(ref redis) = self.redis {
-                    let rk = redis_key.as_deref().unwrap();
-                    if let Ok(json) = serde_json::to_string(&ent)
-                        && let Err(e) = redis.set(rk, &json, REDIS_TTL_SECS).await
-                    {
-                        tracing::warn!(error = %e, "failed to write entitlement to redis");
-                        if let Some(ref counter) = self.redis_fallback_counter {
-                            counter.inc();
-                        }
-                    }
+        self.load(key).await
+    }
+
+    /// Read the subscription from PostgreSQL now, whatever is remembered of it, and remember
+    /// that. For whoever is about to take something away on a remembered "no".
+    pub async fn refresh(&self, user_id: &str, creator_user_id: &str) -> Result<(), sqlx::Error> {
+        self.load((user_id.to_owned(), creator_user_id.to_owned())).await.map(|_| ())
+    }
+
+    /// The same service, with the same memory, reading through `pg`.
+    pub fn on_pool(&self, pg: PgPool) -> Self {
+        Self {
+            pg,
+            l1: self.l1.clone(),
+            redis: self.redis.clone(),
+            redis_fallback_counter: self.redis_fallback_counter.clone(),
+        }
+    }
+
+    async fn load(&self, key: (String, String)) -> Result<Option<Entitlement>, sqlx::Error> {
+        let ent = query_entitlement(&self.pg, &key.0, &key.1).await?;
+        let rk = redis_key(&key);
+        // Write back to L1.
+        self.l1.insert(key, ent.clone()).await;
+        // Write back to L2.
+        if let Some(ref redis) = self.redis {
+            if let Ok(json) = serde_json::to_string(&ent)
+                && let Err(e) = redis.set(&rk, &json, REDIS_TTL_SECS).await
+            {
+                tracing::warn!(error = %e, "failed to write entitlement to redis");
+                if let Some(ref counter) = self.redis_fallback_counter {
+                    counter.inc();
                 }
-                ent
-            }
-            Err(e) => {
-                tracing::warn!(
-                    user_id,
-                    creator_user_id,
-                    error = %e,
-                    "entitlement PG query failed, treating as no entitlement"
-                );
-                None
             }
         }
+        Ok(ent)
     }
 
     /// Invalidate the cached entitlement for a (user, creator) pair.
@@ -172,12 +194,15 @@ impl EntitlementService {
 
         // L2 Redis invalidation (best-effort but still awaited).
         if let Some(ref redis) = self.redis {
-            let redis_key = format!("entitlement:{user_id}:{creator_user_id}");
-            if let Err(e) = redis.del(&redis_key).await {
+            if let Err(e) = redis.del(&redis_key(&key)).await {
                 tracing::warn!(error = %e, "Redis cache invalidation failed");
             }
         }
     }
+}
+
+fn redis_key((user_id, creator_user_id): &(String, String)) -> String {
+    format!("entitlement:{user_id}:{creator_user_id}")
 }
 
 /// Raw PG query for entitlement lookup.
@@ -222,6 +247,40 @@ async fn query_entitlement(
         tier_name: r.tier_name,
         expires_at: r.current_period_end,
     }))
+}
+
+/// How long a subscription that renews by itself may be past its paid time and still be on its
+/// way to the next one. Stripe says within seconds that a period began. But the end of the first
+/// one can be counted as 30 days from the payment, up to a day before the month is over; the
+/// hour on top covers messages that come late.
+const RENEWAL_ON_ITS_WAY_HOURS: i32 = 25;
+
+/// Is a subscription of `user_id` to `creator_user_id`, of `min_tier_level` or above, just being
+/// renewed? Then its paid time is over in the database and nothing is wrong. This lets nobody
+/// in ([`EntitlementService::check`] does); it is for not throwing out somebody who is.
+pub async fn renewal_on_its_way(
+    pg: &PgPool,
+    user_id: &str,
+    creator_user_id: &str,
+    min_tier_level: i32,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM mm_subscriptions s
+              JOIN mm_subscription_tiers t ON t.id = s.tier_id
+             WHERE s.subscriber_user_id = $1
+               AND s.creator_user_id = $2
+               AND t.tier_level >= $3
+               AND s.status = 'active' AND NOT s.cancel_at_period_end
+               AND s.current_period_end <= now()
+               AND s.current_period_end > now() - make_interval(hours => $4))",
+    )
+    .bind(user_id)
+    .bind(creator_user_id)
+    .bind(min_tier_level)
+    .bind(RENEWAL_ON_ITS_WAY_HOURS)
+    .fetch_one(pg)
+    .await
 }
 
 /// Internal row type for the entitlement query.
@@ -287,9 +346,7 @@ mod tests {
     #[test]
     fn test_entitlement_cache_l1_l2_key_format() {
         // Verify the Redis key format for entitlements.
-        let user_id = "@alice:example.com";
-        let creator_user_id = "@bob:example.com";
-        let key = format!("entitlement:{user_id}:{creator_user_id}");
+        let key = redis_key(&("@alice:example.com".to_owned(), "@bob:example.com".to_owned()));
         assert_eq!(key, "entitlement:@alice:example.com:@bob:example.com");
     }
 }

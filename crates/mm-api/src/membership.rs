@@ -10,6 +10,7 @@
 //! join), and for a remote user it returns the rooms our server shares with
 //! them — which covers every MM room, since the bot that runs them is local.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use mm_core::error::MMError;
@@ -52,6 +53,43 @@ pub async fn synapse_joined_rooms(
         .await
         .map_err(|e| MMError::Homeserver(format!("joined_rooms parse failed: {e}")))?;
     Ok(parsed.joined_rooms)
+}
+
+/// Everybody who has joined the room, per Synapse's admin API
+/// (`GET /_synapse/admin/v1/rooms/{room_id}/members`); nobody when Synapse knows no such room.
+pub async fn synapse_room_members(
+    http: &reqwest::Client,
+    homeserver_url: &str,
+    admin_token: &str,
+    room_id: &str,
+) -> Result<HashSet<String>, MMError> {
+    #[derive(Deserialize)]
+    struct RoomMembersResp {
+        members: HashSet<String>,
+    }
+    let url = format!(
+        "{}/_synapse/admin/v1/rooms/{}/members",
+        homeserver_url.trim_end_matches('/'),
+        urlencoding::encode(room_id)
+    );
+    let resp = http
+        .get(&url)
+        .bearer_auth(admin_token)
+        .send_timed(DEP_SYNAPSE)
+        .await
+        .map_err(|e| MMError::Homeserver(format!("room members request failed: {e}")))?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(HashSet::new());
+    }
+    if !status.is_success() {
+        return Err(MMError::Homeserver(format!("room members returned {status}")));
+    }
+    let parsed: RoomMembersResp = resp
+        .json()
+        .await
+        .map_err(|e| MMError::Homeserver(format!("room members parse failed: {e}")))?;
+    Ok(parsed.members)
 }
 
 /// The rooms `user_id` has joined, or none when that cannot be found out.

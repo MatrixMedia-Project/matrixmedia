@@ -140,6 +140,9 @@ pub struct CensusPass {
     /// Every session id listed, connected or not, with the fan-out node that lists it (`None`:
     /// the origin). For whom a viewer's seat is still needed ([`crate::seats`]).
     pub sessions: HashMap<String, Option<mm_core::fleet::NodeId>>,
+    /// The same, with every node that lists a session: one viewer can be on several. For ending
+    /// all of a viewer's connections ([`crate::viewer_access`]).
+    pub sessions_by_node: Vec<(String, Option<mm_core::fleet::NodeId>)>,
 }
 
 /// What one gather brought back.
@@ -324,12 +327,13 @@ impl SwitchCensus {
         self.insert_relay_usage_samples(&per_node_per_broadcast, Utc::now())
             .await;
 
-        let sessions = gathered
+        let sessions_by_node: Vec<_> = gathered
             .into_iter()
             .flat_map(|(target, viewers)| {
                 viewers.into_iter().map(move |v| (v.id, target.clone()))
             })
             .collect();
+        let sessions = sessions_by_node.iter().cloned().collect();
 
         let ad_viewers: u32 = by_source
             .iter()
@@ -364,6 +368,7 @@ impl SwitchCensus {
             listed,
             origin_unanswered,
             sessions,
+            sessions_by_node,
         })
     }
 

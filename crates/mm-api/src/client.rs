@@ -14,6 +14,7 @@ use mm_core::fleet::transcode::{TranscodeOptIn, TranscodeOverride};
 use mm_core::types::{ParticipantId, ParticipantRole, PauseReason, RoomId, StreamId};
 use mm_db::captions_db::{CaptionOverride, CaptionOverrideRefused, CaptionsOptIn};
 use mm_db::models::{Recording, RecordingStatus};
+use mm_db::moderation_db::ShutOut;
 use mm_db::transcode_db::OverrideRefused;
 
 use mm_core::e2ee::{E2eeKey, E2eeStreamInfo};
@@ -1616,28 +1617,23 @@ impl<'a> ViewerGate<'a> {
 /// The stream `id`, if `caller` may watch it. This is the one viewer gate for
 /// every way a live stream is watched: `POST /streams/{id}/join` and the fleet
 /// viewer proxy (`switch_proxy::admit_offer`) both call it, so the two cannot
-/// drift apart again. In order:
+/// drift apart again. 1, 3 and 4 hold for as long as somebody watches
+/// ([`crate::viewer_access`]); the others are for who comes in. In order:
 ///
 /// 1. Membership ([`stream_visible_to`]). Anyone but the host and members of
 ///    the stream's room gets 404, first, so they learn nothing about the stream:
 ///    not whether it ended, nor its gate.
-/// 2. Ended: 410.
-/// 3. The legacy content gate (`mm_content_gates`): 402 `MM_CONTENT_GATED`
-///    without a subscription to the creator, 403 `MM_INSUFFICIENT_TIER` below
-///    its level.
-/// 4. The per-tier gate (V026/V027), only for a stream with
-///    `min_tier_level > 0`: 403 `MM_PERMISSION_DENIED` without `can_join_live`,
-///    402 `MM_TIER_TOO_LOW` below the level. A free stream is for everyone in
-///    the room; a Spectator lacks `can_join_live`, and that must not paywall it.
+/// 2. Ended: 410. The host as their own watcher: 401 `MM_FORBIDDEN`.
+/// 3. Suspended by a moderator, or blocked by the host ([`shut_out`]): 401
+///    `MM_FORBIDDEN`.
+/// 4. The gate and the tier ([`require_tier`]): 402 or 403.
 /// 5. Capacity: 409 `MM_ROOM_FULL` when every seat is taken, unless the caller
 ///    already holds one. A re-join, or the proxied offer that follows a join,
 ///    takes no new seat. This only looks: the seat is taken after the gate
 ///    ([`crate::seats::take_viewer_seat`]), which counts again.
 ///
-/// The host skips 3 and 4. They have no subscription to themselves, so they
-/// would otherwise be paywalled from their own stream (recordings do the same).
-/// The apps read the 402s and 403s of 3 and 4 as "show the paywall", which is
-/// why 1 must answer 404 and never 403.
+/// The apps read the 402s and 403s of 4 as "show the paywall", which is why 1
+/// must answer 404 and never 403.
 pub async fn authorize_viewer(
     gate: &ViewerGate<'_>,
     id: &str,
@@ -1663,63 +1659,19 @@ pub async fn authorize_viewer(
         .await?
         .ok_or_else(|| MMError::Internal("room not found for stream".to_string()))?;
 
-    if let Some(entitlements) = gate.entitlements
-        && stream.host_user_id != caller.0
-    {
-        if gate.monetization_enabled
-            && let Some(content_gate) = gate.db.get_content_gate("stream", &stream.id).await?
-        {
-            match entitlements.check(&caller.0, &content_gate.creator_user_id).await {
-                Some(entitlement) if entitlement.tier_level < content_gate.min_tier_level => {
-                    return Err(MMError::api(
-                        ErrorCode::InsufficientTier,
-                        format!(
-                            "Requires tier level {} or higher (you have {})",
-                            content_gate.min_tier_level, entitlement.tier_level
-                        ),
-                    )
-                    .into());
-                }
-                Some(_) => {}
-                None => {
-                    return Err(MMError::api(
-                        ErrorCode::ContentGated,
-                        format!(
-                            "This stream requires a tier {} subscription to the creator",
-                            content_gate.min_tier_level
-                        ),
-                    )
-                    .into());
-                }
-            }
-        }
-
-        if let Some(min) = stream.min_tier_level
-            && min > 0
-        {
-            crate::middleware::tier_gate::require_permission_in(
-                gate.permissions_cache,
-                gate.payments_pool,
-                &caller.0,
-                &stream.host_user_id,
-                &room.matrix_room_id,
-                |p| p.can_join_live,
-            )
-            .await?;
-            let level = entitlements
-                .check(&caller.0, &stream.host_user_id)
-                .await
-                .map(|e| e.tier_level)
-                .unwrap_or(0);
-            if level < min {
-                return Err(MMError::api(
-                    ErrorCode::TierTooLow,
-                    format!("Requires tier level {min} or higher to watch this stream"),
-                )
-                .into());
-            }
-        }
+    let shut_out = shut_out(gate, &stream, &[caller.0.as_str()]).await?;
+    if let Some((_, why)) = shut_out.first() {
+        return Err(MMError::api(
+            ErrorCode::Forbidden,
+            match why {
+                ShutOut::Suspended => "account suspended",
+                ShutOut::Blocked => "blocked by creator",
+            },
+        )
+        .into());
     }
+    let content_gate = stream_content_gate(gate, &stream).await?;
+    require_tier(gate, &stream, &room.matrix_room_id, content_gate.as_ref(), &caller.0).await?;
 
     let participants = gate.db.list_participants(&StreamId(stream.id.clone())).await?;
     let seated = participants.iter().any(|p| p.user_id == caller.0);
@@ -1727,6 +1679,105 @@ pub async fn authorize_viewer(
         return Err(MMError::api(ErrorCode::RoomFull, "room has reached maximum capacity").into());
     }
     Ok(stream)
+}
+
+/// Who of `users` may not watch the stream whatever they pay: a moderator has suspended them,
+/// or its host has blocked them. Blocking belongs to following: without monetization nobody can
+/// follow, block or lift a block, so an old block does not count.
+pub(crate) async fn shut_out(
+    gate: &ViewerGate<'_>,
+    stream: &mm_db::models::Stream,
+    users: &[&str],
+) -> Result<Vec<(String, ShutOut)>, MMError> {
+    let host = gate.monetization_enabled.then_some(stream.host_user_id.as_str());
+    mm_db::moderation_db::shut_out(gate.share_pool, host, users)
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))
+}
+
+/// The legacy content gate (`mm_content_gates`) on the stream, where a member is asked for it.
+pub(crate) async fn stream_content_gate(
+    gate: &ViewerGate<'_>,
+    stream: &mm_db::models::Stream,
+) -> Result<Option<mm_db::models::ContentGate>, MMError> {
+    if !gate.monetization_enabled || gate.entitlements.is_none() {
+        return Ok(None);
+    }
+    gate.db.get_content_gate("stream", &stream.id).await
+}
+
+/// Does `caller`, not the host, have what the stream asks for? A server that sells nothing asks
+/// for nothing. An error that is not one of these refusals means that it could not be found out:
+///
+/// * The [`stream_content_gate`]: 402 `MM_CONTENT_GATED` without a subscription to the creator,
+///   403 `MM_INSUFFICIENT_TIER` below its level.
+/// * The per-tier gate (V026/V027), only for a stream with `min_tier_level > 0`: 403
+///   `MM_PERMISSION_DENIED` without `can_join_live`, 402 `MM_TIER_TOO_LOW` below the level. A
+///   free stream is for everyone in the room; a Spectator lacks `can_join_live`, and that must
+///   not paywall it.
+pub(crate) async fn require_tier(
+    gate: &ViewerGate<'_>,
+    stream: &mm_db::models::Stream,
+    matrix_room_id: &str,
+    content_gate: Option<&mm_db::models::ContentGate>,
+    caller: &str,
+) -> Result<(), MMError> {
+    let Some(entitlements) = gate.entitlements else {
+        return Ok(());
+    };
+    let subscription = async |creator: &str| {
+        entitlements
+            .try_check(caller, creator)
+            .await
+            .map_err(|e| MMError::Database(e.to_string()))
+    };
+    if let Some(content_gate) = content_gate {
+        match subscription(&content_gate.creator_user_id).await? {
+            Some(entitlement) if entitlement.tier_level < content_gate.min_tier_level => {
+                return Err(MMError::api(
+                    ErrorCode::InsufficientTier,
+                    format!(
+                        "Requires tier level {} or higher (you have {})",
+                        content_gate.min_tier_level, entitlement.tier_level
+                    ),
+                ));
+            }
+            Some(_) => {}
+            None => {
+                return Err(MMError::api(
+                    ErrorCode::ContentGated,
+                    format!(
+                        "This stream requires a tier {} subscription to the creator",
+                        content_gate.min_tier_level
+                    ),
+                ));
+            }
+        }
+    }
+
+    if let Some(min) = stream.min_tier_level
+        && min > 0
+    {
+        crate::middleware::tier_gate::require_permission_in(
+            gate.permissions_cache,
+            gate.payments_pool,
+            caller,
+            &stream.host_user_id,
+            matrix_room_id,
+            |p| p.can_join_live,
+        )
+        .await
+        .map_err(|ApiError(e)| e)?;
+        let level =
+            subscription(&stream.host_user_id).await?.map(|e| e.tier_level).unwrap_or(0);
+        if level < min {
+            return Err(MMError::api(
+                ErrorCode::TierTooLow,
+                format!("Requires tier level {min} or higher to watch this stream"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The tier [`authorize_viewer`] asks of a viewer of `stream_id`, as stored now; `None` or 0 is
@@ -1771,13 +1822,25 @@ async fn public_stream_or_404(
         .await
         .map_err(|e| MMError::Database(e.to_string()))?
         .ok_or_else(not_found)?;
-    if grant.kind != "stream"
-        || grant.target_id != stream.id
+    if !link_opens(&stream, &grant)
         || !mm_db::share_grants_db::grant_is_live(&grant, chrono::Utc::now())
     {
         return Err(not_found().into());
     }
     Ok((stream, grant))
+}
+
+/// Is this a link to the stream that its host has not taken back, on a stream open to links?
+/// This holds for as long as a guest watches. That the link's time has run out, or that a
+/// single-use link is used, keeps others out and nobody who is in.
+pub(crate) fn link_opens(
+    stream: &mm_db::models::Stream,
+    grant: &mm_db::share_grants_db::ShareGrant,
+) -> bool {
+    stream.link_access == "public"
+        && grant.kind == "stream"
+        && grant.target_id == stream.id
+        && grant.revoked_at.is_none()
 }
 
 /// The paywall price *this link* charges: `*_PAID` grants charge the
@@ -1832,7 +1895,7 @@ async fn redeem_share_grant(
 /// monetization is on, is 402 `MM_CONTENT_GATED` — paying the Lightning
 /// paywall price (slice 2) does not lift a subscription gate either.
 /// The sats price is checked separately ([`require_paywall_admission`]).
-async fn reject_public_stream_tier_gate(
+pub(crate) async fn reject_public_stream_tier_gate(
     gate: &ViewerGate<'_>,
     stream: &mm_db::models::Stream,
 ) -> Result<(), ApiError> {
@@ -2075,11 +2138,7 @@ pub async fn authorize_anonymous_offer(
         .await
         .map_err(|e| MMError::Database(e.to_string()))?
         .ok_or_else(not_found)?;
-    let now = chrono::Utc::now();
-    if grant.kind != "stream" || grant.target_id != stream.id {
-        return Err(not_found().into());
-    }
-    if grant.revoked_at.is_some() || grant.expires_at <= now {
+    if !link_opens(&stream, &grant) || grant.expires_at <= chrono::Utc::now() {
         // Matches the join gate: an expired or revoked link is 404, even for
         // the single-use winner still holding a seat — revocation is the
         // host's kill switch and takes effect promptly.
@@ -3200,8 +3259,8 @@ async fn issue_viewer_join(
 /// POST /streams/:id/join -- Join as viewer (returns SFU token). Requires auth.
 ///
 /// 1. Admits the caller through [`authorize_viewer`]: membership (anyone but
-///    the host and members of its room gets 404), not ended, the content and
-///    tier gates, and capacity.
+///    the host and members of its room gets 404), not ended, neither suspended
+///    nor blocked by the host, the content and tier gates, and capacity.
 /// 2. Takes a seat.
 /// 3. Generates SFU token with subscriber permissions.
 /// 4. Returns SFU URL + token + participant ID.
@@ -3212,7 +3271,7 @@ async fn issue_viewer_join(
     params(("id" = String, Path, description = "Stream id")),
     responses(
         (status = 200, description = "Viewer credentials for the stream", body = JoinStreamResponse),
-        (status = 401, description = "Missing/invalid MM JWT", body = ErrorResponse),
+        (status = 401, description = "Missing/invalid MM JWT; or MM_FORBIDDEN: the caller's account is suspended, or the host has blocked them, or the caller is the host", body = ErrorResponse),
         (status = 402, description = "Stream is tier-gated and the caller is not entitled", body = ErrorResponse),
         (status = 403, description = "The caller's tier lacks can_join_live, or is below the stream's content gate", body = ErrorResponse),
         (status = 404, description = "Stream not found, or the caller is neither its host nor in its room", body = ErrorResponse),

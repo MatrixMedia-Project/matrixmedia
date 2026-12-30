@@ -175,6 +175,16 @@ pub async fn grant_by_id(pool: &PgPool, id: &str) -> sqlx::Result<Option<ShareGr
     .await
 }
 
+/// The grants with these ids, without those that are not there (any more).
+pub async fn grants_by_ids(pool: &PgPool, ids: &[Uuid]) -> sqlx::Result<Vec<ShareGrant>> {
+    sqlx::query_as::<_, ShareGrant>(&format!(
+        "SELECT {COLUMNS} FROM mm_share_grants WHERE id = ANY($1)"
+    ))
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
 /// Revoke one grant. Idempotent: revoking an already-revoked (or unknown)
 /// grant updates nothing and returns 0; the first revoke returns 1 and
 /// keeps its original `revoked_at` on later calls.
@@ -253,12 +263,21 @@ pub async fn live_grants_for_target(
     .await
 }
 
-/// Backstop sweep: delete expired rows (live or revoked — once past
-/// `expires_at` the row carries no further signal). Returns rows removed.
+/// Backstop sweep: delete expired rows (live or revoked). Returns rows removed.
+///
+/// Not those of a running broadcast. The guests who are in stay when the link's
+/// time is over, and it is by the row that the host still sends them out, and
+/// that the server knows that they are to go.
 pub async fn reap_expired_grants(pool: &PgPool) -> sqlx::Result<u64> {
-    let r = sqlx::query("DELETE FROM mm_share_grants WHERE expires_at <= now()")
-        .execute(pool)
-        .await?;
+    let r = sqlx::query(
+        "DELETE FROM mm_share_grants g
+          WHERE g.expires_at <= now()
+            AND NOT EXISTS (SELECT 1 FROM mm_streams s
+                             WHERE g.kind = 'stream' AND s.id = g.target_id
+                               AND s.status = 'active')",
+    )
+    .execute(pool)
+    .await?;
     Ok(r.rows_affected())
 }
 

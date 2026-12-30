@@ -60,6 +60,13 @@ This guide covers common operational issues, their symptoms, diagnosis steps, li
 - **409 MM_STREAM_ACTIVE**: Previous stream did not clean up. Check for stale state event.
 - **409 MM_ROOM_FULL**: Every seat of the broadcast is taken (`mm_rooms.max_participants`, 50 with the host's).
   The seat of a viewer who is gone is free again after five minutes, unless a media server does not answer.
+- **A viewer is disconnected in the middle of a broadcast**: they may not watch it any more. The log of mm-core says
+  why (`viewer access:`): not in the channel, no subscription or too low a tier, share link revoked, closed to
+  share links, for subscribers, suspended, or blocked by the host.
+- **Somebody who was banned watches on**: look for `viewer access: no answer` in the log of mm-core. A question
+  that Synapse, Redis or the database does not answer disconnects nobody.
+- **401 MM_FORBIDDEN** on joining: the `message` says why. "account suspended"; "blocked by creator"; "the streamer
+  cannot join their own stream as a watcher"; or a missing or unreadable `Authorization` header.
 - **429 MM_RATE_LIMITED** on a share link: more than 60 new viewers over this link in the last minute.
 - **403 MM_PERMISSION_DENIED**: User lacks required power level.
 - **503 MM_SFU_UNAVAILABLE**: LiveKit down or circuit breaker open.

@@ -171,6 +171,13 @@ async fn the_migration_keeps_the_viewer_numbers_statistics_showed() {
             .expect("read the peak");
         assert_eq!(stored, peak, "{id}");
     }
+    for (table, column) in [("mm_streams", "room_id"), ("mm_rooms", "id")] {
+        sqlx::query(&format!("DELETE FROM {table} WHERE {column} = $1"))
+            .bind(room)
+            .execute(&pool)
+            .await
+            .expect("tidy up");
+    }
 }
 
 /// V082 backfills rows that are already `past_due` when it ships: the column does not

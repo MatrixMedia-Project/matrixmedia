@@ -206,7 +206,7 @@ async fn a_new_part_closes_every_part_before_it() {
             }
             rig.sql("UPDATE mm_recordings SET egress_id = 'EG_x' WHERE id = '{stream}_seg3'").await;
             if codec {
-                rig.switch.lock().unwrap().h264.insert(rig.source.clone());
+                rig.switch.lock().unwrap().not_recordable.insert(rig.source.clone());
                 assert_eq!(rig.press().await.0, StatusCode::BAD_REQUEST);
                 assert_eq!(rig.rows().await, ["rec1 ready", "rec2 ready", "seg3 recording"]);
             } else {
@@ -644,11 +644,11 @@ async fn a_codec_that_cannot_be_recorded_closes_the_part_before_it() {
     {
         let mut switch = rig.switch.lock().unwrap();
         switch.files.insert(rig.id("rec1"));
-        switch.h264.insert(rig.source.clone());
+        switch.not_recordable.insert(rig.source.clone());
     }
     let (status, body) = rig.press().await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(body.to_string().contains("Recording needs VP8"), "{body}");
+    assert!(body.to_string().contains("Recording needs H.264"), "{body}");
     assert_eq!(rig.rows().await, ["rec1 ready"]);
 }
 

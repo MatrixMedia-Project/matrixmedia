@@ -85,6 +85,8 @@ fn populated() -> Arc<SnapshotCell> {
                 pause_reason: None,
                 recorder: None,
                 recording_id: None,
+                video_codec: None,
+                whip: false,
             }]),
             viewers: Ok(vec![SwitchViewer {
                 id: switch_viewer_id(STREAM_ID, VIEWER),

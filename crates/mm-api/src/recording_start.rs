@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use mm_core::error::{ErrorCode, MMError};
 use mm_core::switch_client::{
-    FinalisedRecording, RecordStartError, SwitchClient, switch_source_id,
+    FinalisedRecording, RecordStartError, RecordingFile, SwitchClient, switch_source_id,
 };
 use mm_db::models::Stream;
 use sqlx::PgPool;
@@ -45,7 +45,33 @@ pub(crate) enum StartFailure {
     /// The stream ended meanwhile, or the recording was paused, closed or deleted, or somebody
     /// else goes on with it.
     Overtaken,
+    /// The video of the stream cannot be recorded, now or later.
+    NotRecordable(NotRecordable),
     Error(MMError),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotRecordable {
+    Codec,
+    BFrames,
+}
+
+impl NotRecordable {
+    /// For the host.
+    pub(crate) fn error(self) -> MMError {
+        MMError::api(
+            ErrorCode::InvalidRequest,
+            match self {
+                Self::Codec => {
+                    "This stream's video format cannot be recorded. Recording needs H.264, as OBS sends it, or VP8."
+                }
+                Self::BFrames => {
+                    "This stream cannot be recorded because its encoder sends B-frames. \
+                     Set B-frames to 0 in the encoder (in OBS: Settings, Output, Streaming) and start the stream again."
+                }
+            },
+        )
+    }
 }
 
 impl From<MMError> for StartFailure {
@@ -217,8 +243,8 @@ impl RecordingStart {
         let (mut waits, mut moves, mut orphan_closed) = (0, 0, false);
         loop {
             let e = match (self.ask(&asked, captions).await, open.as_ref().filter(|part| part.id == asked)) {
-                (Ok(()), Some(part)) => return self.resumed(part).await,
-                (Ok(()), None) => return self.started(asked, previous, min_tier_level).await,
+                (Ok(_), Some(part)) => return self.resumed(part).await,
+                (Ok(file), None) => return self.started(asked, file, previous, min_tier_level).await,
                 (Err(e), _) => e,
             };
             tracing::info!(stream_id = %self.stream.id, asked, answer = %e, "mm-switch does not record this part");
@@ -265,7 +291,7 @@ impl RecordingStart {
                         _ => return Err(internal(format!("{recording_id} is running, and is not known"))),
                     }
                 }
-                RecordStartError::UnsupportedCodec(_) => {
+                RecordStartError::UnsupportedCodec(_) | RecordStartError::BFrames(_) => {
                     // mm-switch looks at the codec only when it has no recorder, so the open
                     // part is over.
                     close_parts(&self.pool, &self.stream.id, None).await?;
@@ -273,11 +299,11 @@ impl RecordingStart {
                     if let Some(Previous { id, must_run: true }) = &previous {
                         log_stopped(id, &self.stream.id, "its video cannot be recorded any more");
                     }
-                    return Err(MMError::api(
-                        ErrorCode::InvalidRequest,
-                        "This stream's video format cannot be recorded. Recording needs VP8; OBS sends H.264.",
-                    )
-                    .into());
+                    let why = match e {
+                        RecordStartError::BFrames(_) => NotRecordable::BFrames,
+                        _ => NotRecordable::Codec,
+                    };
+                    return Err(StartFailure::NotRecordable(why));
                 }
                 e => {
                     if matches!(e, RecordStartError::NoAnswer(_)) {
@@ -292,7 +318,7 @@ impl RecordingStart {
         }
     }
 
-    async fn ask(&self, recording_id: &str, captions: bool) -> Result<(), RecordStartError> {
+    async fn ask(&self, recording_id: &str, captions: bool) -> Result<RecordingFile, RecordStartError> {
         let source = switch_source_id(&self.stream.id);
         let request = self.switch.record_start_or_resume(&source, recording_id, captions);
         tokio::time::timeout(END_SWITCH_CALL_TIMEOUT, request).await.unwrap_or_else(|_| {
@@ -350,10 +376,11 @@ impl RecordingStart {
     async fn started(
         &self,
         id: String,
+        file: RecordingFile,
         previous: Option<Previous>,
         min_tier_level: Option<i32>,
     ) -> Result<String, StartFailure> {
-        let written = self.write_row(&id, previous, min_tier_level).await;
+        let written = self.write_row(&id, file, previous, min_tier_level).await;
         let failure = match written {
             Ok(true) => None,
             Ok(false) => Some(StartFailure::Overtaken),
@@ -378,6 +405,7 @@ impl RecordingStart {
     async fn write_row(
         &self,
         id: &str,
+        file: RecordingFile,
         previous: Option<Previous>,
         min_tier_level: Option<i32>,
     ) -> sqlx::Result<bool> {
@@ -412,7 +440,7 @@ impl RecordingStart {
         .bind(&stream.id)
         .bind(if is_audio { "audio" } else { "video" })
         .bind(format!("/data/recordings/{id}.webm"))
-        .bind(if is_audio { "audio/webm" } else { "video/webm" })
+        .bind(crate::recording_format::mime_type(file, is_audio))
         .bind(format!("Recording: {}", stream.title.as_deref().unwrap_or("Untitled")))
         // egress_id sentinel — distinguishes mm-switch recordings from LiveKit egress: the end
         // path's egress cleanup skips them and MP4 tracking picks them up.

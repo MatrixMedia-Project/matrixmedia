@@ -215,6 +215,8 @@ async fn go_on(state: &SharedState, stream_id: &str, part: LostPart) -> Result<(
         }
         Err(StartFailure::Overtaken) => Ok(()),
         Err(StartFailure::NoSource) => Err("mm-switch does not have the stream any more".into()),
+        // Its recording is closed, and why is noted and logged.
+        Err(StartFailure::NotRecordable(_)) => Ok(()),
         Err(StartFailure::Error(e)) => Err(e.to_string()),
     }
 }
@@ -264,7 +266,7 @@ async fn give_up(state: &SharedState, stream_id: &str, part: LostPart, why: &str
         Err(StartFailure::Error(e)) => {
             tracing::warn!(recording_id = %id, error = %e, "could not close a recording that lost its recorder");
         }
-        Err(StartFailure::Overtaken | StartFailure::NoSource) => {}
+        Err(StartFailure::Overtaken | StartFailure::NoSource | StartFailure::NotRecordable(_)) => {}
     }
 }
 

@@ -48,6 +48,10 @@ pub struct SourceState {
     /// [`SwitchSource`](mm_core::switch_client::SwitchSource) has them.
     pub recorder: Option<String>,
     pub recording_id: Option<String>,
+    /// The codec of its video; `None` while no video has arrived.
+    pub video_codec: Option<String>,
+    /// Its publisher is known to be an encoder, not an app.
+    pub whip: bool,
 }
 
 /// The WebRTC sources mm-switch lists, as `source id -> state`.
@@ -76,6 +80,8 @@ pub async fn switch_source_states_within(
                             pause_reason: s.pause_reason,
                             recorder: s.recorder,
                             recording_id: s.recording_id,
+                            video_codec: s.video_codec,
+                            whip: s.whip,
                         },
                     )
                 })

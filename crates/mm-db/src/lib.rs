@@ -1,6 +1,7 @@
 pub mod announcements;
 pub mod captions_db;
 pub mod catalog_db;
+pub mod ends_db;
 pub mod feed_db;
 pub mod migrations;
 pub mod models;
@@ -459,6 +460,10 @@ async fn run_pg_migrations_locked(
             "V089_closed_accounts",
             include_str!("../migrations/V089__closed_accounts.sql"),
         ),
+        (
+            "V091_unfinished_ends",
+            include_str!("../migrations/V091__unfinished_ends.sql"),
+        ),
     ];
 
     // ── Apply-once bookkeeping ───────────────────────────────────────────────
@@ -511,15 +516,15 @@ async fn run_pg_migrations_locked(
         // DDL), each is recorded as it goes, and the database heals itself — which is what
         // the old always-rerun runner did well and this must not lose.
         //
-        // UPDATE THIS PROBE when adding a migration past V089. (V089's last statement
-        // creates the mm_closed_account_subscriptions table; it did not exist before, so
+        // UPDATE THIS PROBE when adding a migration past V091. (V091's last statement
+        // creates the mm_unfinished_ends table; it did not exist before, so
         // its presence alone proves the migration ran to completion.)
         //
         let fully_migrated: Option<String> = sqlx::query_scalar(
             "SELECT tablename::text
                FROM pg_tables
               WHERE schemaname = 'public'
-                AND tablename  = 'mm_closed_account_subscriptions'",
+                AND tablename  = 'mm_unfinished_ends'",
         )
         .fetch_optional(pool)
         .await

@@ -23,7 +23,8 @@
 //!    [`RecordingRelease`]). Media finalisation (LiveKit egresses, the
 //!    mm-switch recording, recording rows, the switch source, the SFU room),
 //!    the DB transition, then the Matrix side through
-//!    [`finalize_stream_marker`].
+//!    [`finalize_stream_marker`]. What a stop of mm-core cuts off after the DB
+//!    transition is finished after the next start ([`finish_cut_off_ends`]).
 //!
 //! All are factored over [`MarkerContext`] / [`EndContext`] (rather than the full
 //! `SharedState`, which is impractical to construct in tests) so the flow
@@ -44,6 +45,7 @@ use mm_core::metrics::Metrics;
 use mm_core::switch_client::{SwitchClient, switch_source_id};
 use mm_core::types::StreamId;
 use mm_db::Database;
+use mm_db::ends_db::{self, UnfinishedEnd};
 use mm_db::models::Stream;
 use mm_matrix::client::HomeserverClient;
 use mm_matrix::events;
@@ -156,7 +158,7 @@ pub struct EndOutcome {
 /// Runs the end that a request asked for to its end, also when whoever asked hangs up in the
 /// middle: axum drops the request then, and everything that is awaited in it. As long as the
 /// stream is not written as ended the sweep would make up for that, minutes later. After that
-/// nothing looks at the stream again.
+/// only the next start of mm-core would ([`finish_cut_off_ends`]).
 ///
 /// Whoever stays gets the answer of `end`.
 pub(crate) async fn run_to_its_end<T: Send + 'static>(
@@ -223,6 +225,99 @@ pub async fn end_and_finalise_stream_with_reason(
     release: RecordingRelease,
     reason: Option<&str>,
 ) -> Result<EndOutcome, MMError> {
+    carry_out_end(ctx, stream, release, reason, None).await
+}
+
+/// An end that a stop of mm-core cut off after the stream was written as ended.
+#[derive(Clone, Copy)]
+struct CutOff<'a> {
+    /// The messages that are out already.
+    sent: &'a [String],
+    /// The room still shows this very broadcast as live, and no newer one.
+    shown_as_live: bool,
+}
+
+/// How long the end of a broadcast waits for its room to answer before it is finished without
+/// the marker.
+const CUT_OFF_END_WAITS: Duration = Duration::from_secs(24 * 3600);
+
+/// Finishes the ends that began longer than `ago` and that a stop of mm-core cut off after the
+/// stream was written as ended: a source that is still on the switch goes, and whoever was not
+/// told yet is told now. Returns how many.
+///
+/// `ago` must be long enough that none of them can still be running.
+pub async fn finish_cut_off_ends(ctx: &EndContext<'_>, ago: Duration) -> usize {
+    let Some(pool) = ctx.db_pool else { return 0 };
+    let ends = match ends_db::unfinished(pool, ago).await {
+        Ok(ends) => ends,
+        Err(e) => {
+            tracing::warn!(error = %e, "end: could not look for ends that were cut off");
+            return 0;
+        }
+    };
+    let mut finished = 0;
+    for end in &ends {
+        match finish_cut_off_end(ctx, end).await {
+            Ok(()) => {
+                finished += 1;
+                tracing::info!(stream_id = %end.stream_id,
+                    "end: finished one that a stop of mm-core had cut off");
+            }
+            Err(e) => tracing::warn!(stream_id = %end.stream_id, error = %e,
+                "end: one that a stop of mm-core cut off cannot be finished yet"),
+        }
+    }
+    finished
+}
+
+async fn finish_cut_off_end(ctx: &EndContext<'_>, end: &UnfinishedEnd) -> Result<(), MMError> {
+    let stream = ctx
+        .marker
+        .db
+        .get_stream(&StreamId(end.stream_id.clone()))
+        .await?
+        .filter(|stream| stream.status != "active")
+        .ok_or_else(|| MMError::Internal("its stream is not an ended one".into()))?;
+    // After this the end is ticked off, so the homeserver has to answer first. When everything
+    // was restarted it may not be up yet.
+    let shown_as_live = match shown_as_live(&ctx.marker, &stream).await {
+        Err(e) if (chrono::Utc::now() - end.begun_at).to_std().is_ok_and(|age| age < CUT_OFF_END_WAITS) => {
+            return Err(e);
+        }
+        shown => shown.unwrap_or(false),
+    };
+    let release = match end.withhold {
+        true => RecordingRelease::Withhold,
+        false => RecordingRelease::Publish,
+    };
+    let cut_off = CutOff { sent: &end.sent, shown_as_live };
+    carry_out_end(ctx, &stream, release, end.reason.as_deref(), Some(cut_off)).await?;
+    Ok(())
+}
+
+/// Does its room show this very broadcast as live, under one of the marker's names?
+async fn shown_as_live(ctx: &MarkerContext<'_>, stream: &Stream) -> Result<bool, MMError> {
+    let Some(room) = ctx.db.get_room(stream.room_id).await? else { return Ok(false) };
+    let names = crate::matrix_writes::write_names(ctx)
+        .state_names(mm_core::event_namespace::EventSuffix::Stream, true);
+    for name in names {
+        let marker = ctx.hs_client.get_state_raw(&room.matrix_room_id, &name.event_type, "").await?;
+        if marker.is_some_and(|m| m["stream_id"] == stream.id.as_str() && m["status"] == "active") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// [`end_and_finalise_stream`]. With `cut_off` the stream is written as ended already, and this
+/// is the rest of that end; the media steps are idempotent and simply run again.
+async fn carry_out_end(
+    ctx: &EndContext<'_>,
+    stream: &Stream,
+    release: RecordingRelease,
+    reason: Option<&str>,
+    cut_off: Option<CutOff<'_>>,
+) -> Result<EndOutcome, MMError> {
     let mctx = &ctx.marker;
     let stream_id = StreamId(stream.id.clone());
     let source_id = switch_source_id(&stream.id);
@@ -265,7 +360,14 @@ pub async fn end_and_finalise_stream_with_reason(
     // tells the viewers, and what they re-read must already say ended). Its error waits
     // until steps 5-6 have run: the media is cut whatever the database does — a
     // force-stopped broadcast must not keep reaching viewers until the sweep retries.
-    let ended = mctx.db.end_stream_if_active(&stream_id).await;
+    let ended = match (cut_off, ctx.db_pool) {
+        (Some(_), _) => Ok(true),
+        (None, Some(pool)) => {
+            let withhold = release == RecordingRelease::Withhold;
+            ends_db::end_stream_if_active(pool, &stream.id, withhold, reason).await
+        }
+        (None, None) => mctx.db.end_stream_if_active(&stream_id).await,
+    };
 
     // A record press that was on its way may have started another part since step 2. From
     // here on none can: a row is written only for an active stream.
@@ -301,33 +403,60 @@ pub async fn end_and_finalise_stream_with_reason(
         return Ok(EndOutcome { ended_now: false, marker_written: false, withheld_recordings: Vec::new() });
     }
 
-    mctx.metrics.streams_ended_total.inc();
-    mctx.metrics.streams_active.dec();
-    if stream.e2ee_enabled {
-        mctx.metrics.streams_e2ee_active.dec();
+    // The numbers of a process start anew with it, so this one has not counted the stream.
+    if cut_off.is_none() {
+        mctx.metrics.streams_ended_total.inc();
+        mctx.metrics.streams_active.dec();
+        if stream.e2ee_enabled {
+            mctx.metrics.streams_e2ee_active.dec();
+        }
     }
+    let marker_written = tell_everybody(ctx, stream, release, reason, cut_off).await;
+    if let Some(pool) = ctx.db_pool
+        && let Err(e) = ends_db::finished(pool, &stream.id).await
+    {
+        tracing::warn!(stream_id = %stream.id, error = %e,
+            "end: finished, but it could not be noted; the next start of mm-core looks at it again");
+    }
+    Ok(EndOutcome { ended_now: true, marker_written, withheld_recordings })
+}
 
+/// The part of an end after the stream is written as ended and its media is gone. Returns
+/// whether the terminal marker was written.
+async fn tell_everybody(
+    ctx: &EndContext<'_>,
+    stream: &Stream,
+    release: RecordingRelease,
+    reason: Option<&str>,
+    cut_off: Option<CutOff<'_>>,
+) -> bool {
+    let mctx = &ctx.marker;
     let room = match mctx.db.get_room(stream.room_id).await {
         Ok(Some(room)) => room,
         Ok(None) => {
             tracing::error!(stream_id = %stream.id, "end: room row missing; cannot write terminal marker");
-            return Ok(EndOutcome { ended_now: true, marker_written: false, withheld_recordings });
+            return false;
         }
         Err(e) => {
             tracing::error!(stream_id = %stream.id, error = %e,
                 "end: room lookup failed; terminal marker and feed events not written");
-            return Ok(EndOutcome { ended_now: true, marker_written: false, withheld_recordings });
+            return false;
         }
     };
 
     // Terminal marker: guaranteed-write path (ensure bot in room + retry + failure metric;
-    // also clears the E2EE key state event). A Matrix failure never fails the end.
-    let terminal =
-        finalize_stream_marker_with_reason(mctx, stream, &room.matrix_room_id, reason).await;
+    // also clears the E2EE key state event). A Matrix failure never fails the end. An end that
+    // was cut off is late: the room may show a newer broadcast by now, which stays.
+    let marker_written = match cut_off {
+        Some(end) if !end.shown_as_live => stream.ended_event_id.is_some(),
+        _ => finalize_stream_marker_with_reason(mctx, stream, &room.matrix_room_id, reason)
+            .await
+            .is_some(),
+    };
 
     // Newsfeed: flip the LIVE indicator off. `feed_started_event_id` (V023) threads an
     // `m.reference` so consumers can pair started↔ended.
-    let now = chrono::Utc::now();
+    let now = stream.ended_at.unwrap_or_else(chrono::Utc::now);
     let duration_ms = now
         .signed_duration_since(stream.started_at)
         .num_milliseconds()
@@ -339,10 +468,9 @@ pub async fn end_and_finalise_stream_with_reason(
         duration_ms,
         stream.feed_started_event_id.clone(),
     );
-    if let Err(e) =
-        crate::matrix_writes::emit_feed_broadcast_ended(mctx, &room.matrix_room_id, &feed_ended_content)
-            .await
-    {
+    let ended_message =
+        crate::matrix_writes::emit_feed_broadcast_ended(mctx, &room.matrix_room_id, &feed_ended_content);
+    if let Err(e) = send_once(ctx, stream, cut_off, "ended", ended_message).await {
         tracing::warn!(
             stream_id = %stream.id,
             room_id = %room.matrix_room_id,
@@ -355,7 +483,9 @@ pub async fn end_and_finalise_stream_with_reason(
     if release == RecordingRelease::Publish
         && let Some(pool) = ctx.db_pool
     {
-        announced = announce_ready_recordings(ctx, pool, stream, &room.matrix_room_id, duration_ms).await;
+        announced =
+            announce_ready_recordings(ctx, pool, stream, &room.matrix_room_id, duration_ms, cut_off)
+                .await;
     }
 
     // Public catalogue (V070, C1): the live entry dies with the stream, and trending's
@@ -378,7 +508,28 @@ pub async fn end_and_finalise_stream_with_reason(
         crate::follow_rooms::spawn_notify_new_videos(state, &stream.host_user_id, announced);
     }
 
-    Ok(EndOutcome { ended_now: true, marker_written: terminal.is_some(), withheld_recordings })
+    marker_written
+}
+
+/// Sends a message of an end and notes that it is out. One that was out when the end was cut
+/// off does not go again.
+async fn send_once(
+    ctx: &EndContext<'_>,
+    stream: &Stream,
+    cut_off: Option<CutOff<'_>>,
+    what: &str,
+    message: impl Future<Output = Result<String, MMError>>,
+) -> Result<(), MMError> {
+    if cut_off.is_some_and(|end| end.sent.iter().any(|sent| sent == what)) {
+        return Ok(());
+    }
+    message.await?;
+    if let Some(pool) = ctx.db_pool
+        && let Err(e) = ends_db::note_sent(pool, &stream.id, what).await
+    {
+        tracing::warn!(stream_id = %stream.id, what, error = %e, "end: could not note a message as sent");
+    }
+    Ok(())
 }
 
 /// Steps 2-4 of [`end_and_finalise_stream`]. Returns the recordings that were withheld.
@@ -636,6 +787,7 @@ async fn announce_ready_recordings(
     stream: &Stream,
     matrix_room_id: &str,
     stream_duration_ms: i64,
+    cut_off: Option<CutOff<'_>>,
 ) -> Vec<events::FeedRecordingAvailableContent> {
     let rows = match sqlx::query_as::<_, (String, Option<String>, Option<i64>, String, String, Option<i32>)>(
         "SELECT id, title, duration_ms, storage_key, storage_backend, min_tier_level \
@@ -711,10 +863,9 @@ async fn announce_ready_recordings(
             thumbnail_url_hint,
             summary,
         );
-        if let Err(e) =
-            crate::matrix_writes::emit_feed_recording_available(&ctx.marker, matrix_room_id, &content)
-                .await
-        {
+        let message =
+            crate::matrix_writes::emit_feed_recording_available(&ctx.marker, matrix_room_id, &content);
+        if let Err(e) = send_once(ctx, stream, cut_off, &rec_id, message).await {
             tracing::warn!(stream_id = %stream.id, recording_id = %rec_id, error = %e,
                 "Failed to emit feed recording.available event");
         }
@@ -1558,8 +1709,8 @@ pub async fn sweep_tick(
 
 /// One sweep tick over the shared handler state (called from the mm-server ticker).
 /// Reads both rules from the live config each tick, so a change applies without a restart.
-/// Then recordings that lost their recorder go on ([`crate::recording_restart`]), whatever the
-/// rules.
+/// Then recordings that lost their recorder go on ([`crate::recording_restart`]), and ends that
+/// were cut off are finished ([`finish_cut_off_ends`]), whatever the rules.
 ///
 /// Lists mm-switch's sources at most once per tick: while the liveness rule is on (the
 /// duration cap needs no liveness), or a recording is open. Otherwise a paused
@@ -1594,6 +1745,9 @@ pub async fn run_stream_sweep(state: &SharedState, sweeper: &mut StreamSweeper) 
     if let Some(states) = &states {
         sweeper.restarts.run(state, recordings, states).await;
     }
+    // Those that began before this start: the stop before it cut them off. The minute is for a
+    // deployment that stops the old mm-core only when the new one runs.
+    finish_cut_off_ends(&ctx, state.started_at.elapsed().max(Duration::from_secs(60))).await;
     report
 }
 

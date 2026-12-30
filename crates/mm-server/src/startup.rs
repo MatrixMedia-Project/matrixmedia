@@ -331,10 +331,10 @@ pub async fn run(
             )
         } else {
             info!("Monetization disabled -- skipping Stripe init");
-            (None, None, None)
+            (stripe_client_while_off(&config.monetization), None, None)
         };
     // What works only with payments goes by this, not by the setting: it is never on without
-    // the Stripe client and the registry that were made above.
+    // the Stripe client and the registry that were made above. A client alone does not mean it.
     let payments_on = stripe_client.is_some() && payment_registry.is_some();
     let payments_pool = payments_on.then(|| db_pool.clone());
 
@@ -433,13 +433,12 @@ pub async fn run(
         ))
     });
 
-    // The bot's DMs to subscribers (a creator's Stripe disconnect notice), sent
-    // into the same account room the credit notices use.
-    let subscriber_notifier = payments_pool.map(|pool| {
-        mm_api::account_notices::SubscriberNotifier::new(Arc::new(
-            mm_api::account_notices::BotNotifier::new(pool, hs_client.clone()),
-        ))
-    });
+    // The bot's DMs to subscribers (a creator's Stripe disconnect notice, a creator's closed
+    // account), sent into the same account room the credit notices use. Also with payments
+    // off: subscriptions from before may still run.
+    let subscriber_notifier = Some(mm_api::account_notices::SubscriberNotifier::new(Arc::new(
+        mm_api::account_notices::BotNotifier::new(db_pool.clone(), hs_client.clone()),
+    )));
 
     let shared_state = Arc::new(AppState {
         db: Box::new(db),
@@ -550,6 +549,20 @@ pub async fn run(
             paced("lapsed_cancellations", due, lapsed_cancel.clone(), move || {
                 let state = state.clone();
                 async move { mm_api::monetization::sweep_lapsed_cancellations(&state).await }
+            })
+        });
+    }
+
+    // Closed Matrix accounts: what they pay and are paid is stopped, and what they left here
+    // is cleaned up. Also with payments off: what was sold before still runs at Stripe.
+    {
+        let (state, closed_cancel) = (shared_state.clone(), cancel.clone());
+        supervise("closed_accounts", cancel.clone(), move || {
+            let state = state.clone();
+            let due = mm_api::closed_accounts::schedule();
+            paced("closed_accounts", due, closed_cancel.clone(), move || {
+                let state = state.clone();
+                async move { mm_api::closed_accounts::run(&state).await }
             })
         });
     }
@@ -1537,6 +1550,13 @@ async fn metered_nodes(
     nodes
 }
 
+/// With payments off nothing is sold, but what was sold before still runs at Stripe, and has to
+/// be stopped there when an account is closed (`mm_api::closed_accounts`).
+fn stripe_client_while_off(config: &mm_core::config::MonetizationConfig) -> Option<stripe::Client> {
+    (!config.stripe_secret_key.is_empty())
+        .then(|| stripe::Client::from_url(config.stripe_api_base.as_str(), &config.stripe_secret_key))
+}
+
 /// Run a background loop under supervision.
 ///
 /// The three long-lived loops (SFU health, moderation sync, stream sweeper) were
@@ -1999,6 +2019,17 @@ mod supervision_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without a client nothing sold earlier could be stopped at Stripe; without a key there is
+    /// nobody to ask.
+    #[test]
+    fn stripe_stays_in_reach_while_payments_are_off_if_there_is_a_key() {
+        let mut config = mm_core::config::MonetizationConfig::default();
+        config.stripe_secret_key = String::new();
+        assert!(stripe_client_while_off(&config).is_none());
+        config.stripe_secret_key = "sk_test_x".into();
+        assert!(stripe_client_while_off(&config).is_some());
+    }
 
     /// THE MOST LIKELY SILENT FAILURE OF THE WHOLE METER. `frozen` is the default
     /// fleet mode, and in `frozen` there are no fleet nodes — every viewer is served

@@ -206,6 +206,12 @@ pub(super) fn all() -> Vec<SettingDef> {
             "End a stream this many seconds after it stops being live — no active mm-switch publisher and no LiveKit participants (0 = never)."),
         setting!(streaming.max_broadcast_secs; Streaming, int(0, 604_800), LIVE, secret: false, env: Some("MM_STREAMING_MAX_BROADCAST_SECS"),
             "End a broadcast this many seconds after it started, live or not, and finalise its recording (0 = no limit)."),
+        setting!(closed_accounts.mode; General, ValueKind::Choice { options: &["off", "report", "on"] }, LIVE, secret: false, env: Some("MM_CLOSED_ACCOUNTS_MODE"),
+            "After somebody closed their Matrix account. on: stop their subscriptions and those to them, hide and later delete their recordings, remove their personal data. report: only log what would happen. off (default): never look; whoever closes their account goes on paying."),
+        setting!(closed_accounts.keep_recordings_days; General, int(0, 3_650), LIVE, secret: false, env: Some("MM_CLOSED_ACCOUNTS_KEEP_RECORDINGS_DAYS"),
+            "Delete the recordings of a closed account this many days after it was first seen closed (0 = never; they stay hidden)."),
+        setting!(closed_accounts.max_new_per_run; General, int(1, 1_000_000), LIVE, secret: false, env: Some("MM_CLOSED_ACCOUNTS_MAX_NEW_PER_RUN"),
+            "When one check finds more newly closed accounts than this, none of them is touched and the log says so. Raise it to confirm them."),
         setting!(streaming.switch_viewer_capacity; Fleet, int(0, 100_000), LIVE, secret: false, env: None,
             "Estimated viewers the origin mm-switch can serve (0 = not measured). Shown on Broadcast servers; nothing enforces it."),
         // ── Broadcast fleet (group Fleet: Broadcast servers → Configuration and Settings → Fleet).

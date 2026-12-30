@@ -77,6 +77,8 @@ struct Inner {
     tax_settings: Mutex<HashMap<Option<String>, TaxAnswer>>,
     /// Checkout Sessions a test put in, by id.
     checkout_sessions: Mutex<HashMap<String, StubCheckoutSession>>,
+    /// Accounts whose owner disconnected them from the platform.
+    lost_accounts: Mutex<Vec<String>>,
 }
 
 /// The stub's side of a held request: it says when the request arrived and
@@ -268,6 +270,12 @@ impl StubStripeApi {
     /// no such price).
     pub fn price_account(&self, id: &str) -> Option<Option<String>> {
         self.inner.prices.lock().unwrap().get(id).cloned()
+    }
+
+    /// From now on the platform has no access to `account`: its owner disconnected it. Every
+    /// request on it or about it is refused like Stripe does.
+    pub fn lose_account(&self, account: &str) {
+        self.inner.lost_accounts.lock().unwrap().push(account.to_string());
     }
 
     /// The next `n` requests answer 500 with a Stripe `api_error` body.
@@ -604,6 +612,18 @@ async fn handle(State(stub): State<Arc<Inner>>, req: Request<Body>) -> Response 
     if let Some(gate) = gate {
         let _ = gate.reached.send(());
         let _ = gate.release.await;
+    }
+
+    let asked_about = path.strip_prefix("/v1/accounts/").map(str::to_string);
+    let lost = |a: &Option<String>| {
+        a.as_ref().is_some_and(|a| stub.lost_accounts.lock().unwrap().contains(a))
+    };
+    if lost(&account) || lost(&asked_about) {
+        return stripe_error(
+            StatusCode::FORBIDDEN,
+            json!({ "type": "invalid_request_error", "code": "account_invalid",
+                    "message": "The provided key does not have access to the account" }),
+        );
     }
 
     let delay = stub.delay_next.lock().unwrap().take();

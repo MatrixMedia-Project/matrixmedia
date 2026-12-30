@@ -59,6 +59,34 @@ curl -s -X POST "$HS/_synapse/admin/v1/deactivate/@someuser:localhost" \
   -d '{"erase": false}'
 ```
 
+MatrixMedia can clean up after closed accounts. **This is off at first:** until you switch it on, somebody who closes
+their account goes on paying for their subscriptions here. Set `closed_accounts.mode` to `report`, read in the log
+what it would do, then set it to `on`. It needs `MM_SYNAPSE_ADMIN_TOKEN`. Then a closed account is noticed within
+15 minutes, whoever closed it:
+
+| When | What |
+|---|---|
+| At once | The subscriptions of this account, and those to it, renew no more. A running broadcast ends, stream keys and links stop working, recordings are hidden. |
+| After 24 hours | Subscribers get a message from the bot. The personal data in MatrixMedia is removed: follows, feed, preferences, keys, and the name on what they watched. Records of payments stay, and so do the terms they accepted at sign-up. |
+| After 30 days | The recordings are deleted. |
+
+If the account is opened again in time, its recordings are shown again and it can be paid again. Stream keys and
+links have to be made anew. Cancelled subscriptions do not come back by themselves: a subscriber can resume theirs
+until the paid month is over.
+
+A subscription whose creator had disconnected their Stripe account cannot be stopped from here. It ends in
+MatrixMedia, and the log names it: only its subscriber can cancel it with Stripe, with the link in the receipt.
+With payments switched off, keep `MM_STRIPE_SECRET_KEY` set as long as subscriptions run; without it nothing can be
+stopped.
+
+| Setting | Environment variable | Default | |
+|---|---|---|---|
+| `closed_accounts.mode` | `MM_CLOSED_ACCOUNTS_MODE` | `off` | `off` never looks; `report` only writes to the log what would happen; `on` cleans up |
+| `closed_accounts.keep_recordings_days` | `MM_CLOSED_ACCOUNTS_KEEP_RECORDINGS_DAYS` | `30` | `0`: recordings stay hidden and are never deleted |
+| `closed_accounts.max_new_per_run` | `MM_CLOSED_ACCOUNTS_MAX_NEW_PER_RUN` | `10` | With more newly closed accounts at once nothing is done for any of them, and the log names them. Raise it to confirm them, and lower it again afterwards |
+
+Once it is on, the alert `MMClosedAccountsNotChecked` says when the check has not succeeded for six hours.
+
 ## Get User Info
 
 ```bash

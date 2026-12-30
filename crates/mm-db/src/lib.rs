@@ -455,6 +455,10 @@ async fn run_pg_migrations_locked(
             "V088_ingest_recording",
             include_str!("../migrations/V088__ingest_recording.sql"),
         ),
+        (
+            "V089_closed_accounts",
+            include_str!("../migrations/V089__closed_accounts.sql"),
+        ),
     ];
 
     // ── Apply-once bookkeeping ───────────────────────────────────────────────
@@ -507,15 +511,15 @@ async fn run_pg_migrations_locked(
         // DDL), each is recorded as it goes, and the database heals itself — which is what
         // the old always-rerun runner did well and this must not lose.
         //
-        // UPDATE THIS PROBE when adding a migration past V088. (V088's only statement
-        // creates the mm_ingest_recording table; the table did not exist before V088, so
+        // UPDATE THIS PROBE when adding a migration past V089. (V089's last statement
+        // creates the mm_closed_account_subscriptions table; it did not exist before, so
         // its presence alone proves the migration ran to completion.)
         //
         let fully_migrated: Option<String> = sqlx::query_scalar(
             "SELECT tablename::text
                FROM pg_tables
               WHERE schemaname = 'public'
-                AND tablename  = 'mm_ingest_recording'",
+                AND tablename  = 'mm_closed_account_subscriptions'",
         )
         .fetch_optional(pool)
         .await

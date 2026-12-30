@@ -229,7 +229,7 @@ pub(crate) fn operator_id(admin: &AdminAuth, state: &SharedState) -> String {
 /// its recordings, every part of the broadcast, are finalised but withheld (hidden, never
 /// announced) — the moderator publishes one with `unhide_recording`. Returns the withheld
 /// recording ids for the audit log.
-async fn actuate_force_stop_stream(
+pub(crate) async fn actuate_force_stop_stream(
     state: &SharedState,
     stream_id: &str,
 ) -> Result<Vec<String>, ApiError> {

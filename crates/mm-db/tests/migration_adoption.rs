@@ -114,18 +114,18 @@ async fn a_partially_migrated_database_is_not_adopted_and_heals() {
     all_files.sort();
     let newest_file = all_files.last().expect("at least one migration").clone();
     assert!(
-        newest_file.starts_with("V088__"),
-        "this test's probe below is hard-coded to V088's artifact \
-         (mm_ingest_recording); the newest migration on disk is now \
+        newest_file.starts_with("V089__"),
+        "this test's probe below is hard-coded to V089's artifact \
+         (mm_closed_account_subscriptions); the newest migration on disk is now \
          {newest_file} — update the probe alongside it"
     );
 
     let newest: Option<String> =
-        sqlx::query_scalar("SELECT to_regclass('public.mm_ingest_recording')::text")
+        sqlx::query_scalar("SELECT to_regclass('public.mm_closed_account_subscriptions')::text")
             .fetch_one(&pool)
             .await
             .expect("probe newest");
-    assert!(newest.is_some(), "V088 was skipped: {newest:?}");
+    assert!(newest.is_some(), "V089 was skipped: {newest:?}");
 }
 
 /// V087 fills the peak of the streams there are from their last number of seats, which is what

@@ -15,6 +15,7 @@ pub mod announcements;
 pub mod appservice;
 pub mod auth_signup;
 pub mod client;
+pub mod closed_accounts;
 pub mod client_ip;
 pub mod creator;
 pub mod credit_gate;

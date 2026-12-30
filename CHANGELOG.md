@@ -87,6 +87,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   When a network gave mm-switch a direct way to that channel, such as a VPN, it could choose it, and the page
   stayed without picture and sound for ever. mm-switch now leaves that channel out, for viewers and for those who
   broadcast.
+- **The web viewer starts sooner on computers with several networks.** With a VPN or a virtual machine, Firefox
+  could wait 12 seconds for answers from networks that lead nowhere. The viewer now waits 3 seconds at most.
 - **Whoever loses the right to watch is disconnected.** The right to watch was checked only when somebody joined,
   so they went on watching until the broadcast ended. Now mm-core asks again every 10 seconds, and the media
   server hangs up on:

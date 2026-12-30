@@ -113,6 +113,16 @@ export const SWITCH_ICE_SERVERS: ReadonlyArray<RTCIceServer> =
 /** How long connect() waits for TURN credentials before going on without. */
 export const SWITCH_TURN_TIMEOUT_MS = 5_000;
 
+/**
+ * How long connect() gathers ICE candidates before it sends the offer with
+ * those it has. Usable ones come in the first moments. The end can take 12 s:
+ * a browser that sees every network of the computer (Firefox does once a page
+ * may use the camera) also waits for STUN answers on a VPN or a virtual
+ * network that never come. A candidate missing from the offer is not lost:
+ * mm-switch has a public address and learns ours from the checks we send.
+ */
+export const SWITCH_GATHER_TIMEOUT_MS = 3_000;
+
 /** ICE URL schemes a browser accepts (RFC 7064 / RFC 7065). */
 const ICE_URL = /^(stun|stuns|turn|turns):/i;
 
@@ -368,6 +378,10 @@ export class SwitchViewer {
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
       await waitForIceGathering(pc);
+      // disconnect() while gathering: an offer now would take a viewer seat.
+      if (this.pc !== pc) {
+        throw new Error("SwitchViewer was disconnected while connecting");
+      }
 
       const local = pc.localDescription;
       if (!local) throw new Error("local description vanished after gather");
@@ -414,8 +428,9 @@ export class SwitchViewer {
       });
     } catch (err) {
       const e = err instanceof Error ? err : new Error("Failed to connect via mm-switch");
+      const released = this.pc !== pc; // by disconnect(): nobody is listening
       this.teardownPc();
-      this.emitter.emit("error", e);
+      if (!released) this.emitter.emit("error", e);
       throw e;
     }
   }
@@ -573,16 +588,22 @@ export class SwitchViewer {
   }
 }
 
-/** Resolve when ICE gathering completes (mm-switch does no trickle). */
+/**
+ * Resolve when ICE gathering completes, or after {@link SWITCH_GATHER_TIMEOUT_MS}
+ * (mm-switch does no trickle, so the offer carries what is there by then).
+ */
 function waitForIceGathering(pc: RTCPeerConnection): Promise<void> {
   if (pc.iceGatheringState === "complete") return Promise.resolve();
   return new Promise<void>((resolve) => {
-    const check = () => {
-      if (pc.iceGatheringState === "complete") {
-        pc.removeEventListener("icegatheringstatechange", check);
-        resolve();
-      }
+    const done = () => {
+      clearTimeout(timer);
+      pc.removeEventListener("icegatheringstatechange", check);
+      resolve();
     };
+    const check = () => {
+      if (pc.iceGatheringState === "complete") done();
+    };
+    const timer = setTimeout(done, SWITCH_GATHER_TIMEOUT_MS);
     pc.addEventListener("icegatheringstatechange", check);
   });
 }

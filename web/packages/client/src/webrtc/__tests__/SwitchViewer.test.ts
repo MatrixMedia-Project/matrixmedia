@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from "vitest";
 import type { JoinStreamResponse, TurnCredentials } from "../../types";
 import {
   SwitchViewer,
+  SWITCH_GATHER_TIMEOUT_MS,
   SWITCH_ICE_SERVERS,
   SWITCH_STUN_SERVERS,
   switchIceServers,
@@ -307,6 +308,48 @@ describe("SwitchViewer", () => {
     await sw.connect(JOIN_SWITCH);
     expect(fake.calls).toContain("setRemoteDescription");
     expect(hasTurn(config())).toBe(false);
+  });
+
+  // Firefox with a VPN or a virtual machine waits about 12 s for STUN answers on
+  // networks that lead nowhere before it calls the gathering complete (2026-12-30).
+  it("sends the offer with the addresses it has when gathering takes too long", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchFn = answerFetch();
+      const { sw, fake } = capturingViewer({ fetchFn });
+      Object.assign(fake.pc, { iceGatheringState: "gathering" });
+      const connected = sw.connect(JOIN_SWITCH);
+      await vi.advanceTimersByTimeAsync(SWITCH_GATHER_TIMEOUT_MS - 1);
+      expect(fetchFn).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      await connected;
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+      expect(fake.calls).toContain("setRemoteDescription");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("sends no offer when disconnected while gathering", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchFn = answerFetch();
+      const { sw, fake } = capturingViewer({ fetchFn });
+      Object.assign(fake.pc, { iceGatheringState: "gathering" });
+      const onError = vi.fn();
+      sw.on("error", onError);
+      const connecting = expect(sw.connect(JOIN_SWITCH)).rejects.toThrow(
+        /disconnected while connecting/,
+      );
+      await vi.advanceTimersByTimeAsync(10);
+      await sw.disconnect();
+      await vi.advanceTimersByTimeAsync(60_000);
+      await connecting;
+      expect(fetchFn).not.toHaveBeenCalled();
+      expect(onError).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("keeps a caller's base list and adds TURN on top", async () => {

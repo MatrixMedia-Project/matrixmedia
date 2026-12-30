@@ -110,9 +110,6 @@ means the access token is not valid. See
 
 OBS 30 and newer speak WHIP natively.
 
-OBS sends H.264 video. Viewers can watch it, but the server cannot record it:
-recording needs VP8.
-
 1. **Settings → Stream:** Service **WHIP**, Server
    `https://matrix.example.org/_mm/switch/whip`, Bearer Token = your key.
 2. **Settings → Output**, Output Mode **Advanced**, **Streaming** tab: video
@@ -125,7 +122,15 @@ recording needs VP8.
    few seconds. **Stop Streaming** ends it.
 
 The encoder rules are part of the contract: H.264 without B-frames, a
-keyframe every 2 seconds, Opus audio. Viewers' players depend on them.
+keyframe every 2 seconds, Opus audio. Viewers' players depend on them, and so
+do recordings: a broadcast with B-frames is not recorded.
+
+**To record your broadcasts**, turn on **Record my OBS broadcasts** in the
+dashboard, below the stream keys (**Profile → Defaults**). It is off at first.
+From then on the server starts a recording a few seconds after an encoder
+connects with any of your keys, and gives it your default recording tier.
+After the broadcast it shows as processing until its MP4 is ready. If a
+broadcast could not be recorded, the same card says why.
 
 ## 4b. Publish with the bridge example
 

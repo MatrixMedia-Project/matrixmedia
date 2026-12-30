@@ -7,6 +7,7 @@ import {
 import { TranscodeDefaultCard } from './transcode/TranscodeDefaultCard';
 import { CaptionsDefaultCard } from './transcode/CaptionsDefaultCard';
 import { IngestKeyCard } from './transcode/IngestKeyCard';
+import { IngestRecordingCard } from './transcode/IngestRecordingCard';
 import { LabelledKeysCard } from './transcode/LabelledKeysCard';
 import { PageHeader } from '../components/PageHeader';
 
@@ -133,6 +134,7 @@ export function MyDefaults() {
       <CaptionsDefaultCard />
       <IngestKeyCard />
       <LabelledKeysCard />
+      <IngestRecordingCard />
     </div>
   );
 }

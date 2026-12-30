@@ -235,6 +235,12 @@ impl ApiServer {
         send("POST", &format!("{}{path}", self.admin_base), Some(ADMIN_TOKEN.into()), Some(body)).await
     }
 
+    /// A call of another MatrixMedia service, with the token they share.
+    pub async fn internal_post(&self, path: &str, token: &str, body: Value) -> (StatusCode, Value) {
+        let base = self.client_base.strip_suffix("/client/v1").unwrap();
+        send("POST", &format!("{base}/internal/v1{path}"), Some(token.into()), Some(body)).await
+    }
+
     /// A fresh room MM knows; returns its Matrix id and row id.
     pub async fn room(&self) -> (String, i64) {
         let id = format!("!room-{}:hs", Uuid::new_v4().simple());

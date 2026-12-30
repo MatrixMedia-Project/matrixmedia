@@ -196,6 +196,26 @@ that (ffmpeg → RTP → a pion gateway → WHIP). Encoder settings for ffmpeg:
 `-c:v libx264 -profile:v baseline -pix_fmt yuv420p -bf 0 -g 60 -keyint_min 60`
 (`-g 60` is 2 s at 30 fps) and `-c:a libopus -ar 48000 -ac 2`.
 
+### Recording
+
+This section describes the server; it is not part of the contract.
+
+A creator can have their encoder broadcasts recorded (`PUT
+/_mm/client/v1/creator/me/ingest-recording`, off by default; not specific to a
+key). The server then starts the recording itself, a few seconds after the
+encoder has connected. The encoder has nothing to do for it, but its settings
+decide how good it is:
+
+- The recording begins with the first keyframe. After lost packets it goes on
+  with the next one. Hence the interval of 2 s.
+- A broadcast with B-frames is refused: its pictures would be at the wrong time.
+- H.264 pictures go into the MP4 as they were sent, without a second encoding.
+  When their size or the encoder's settings change during a recording, the MP4
+  is encoded.
+- When a broadcast goes on with another video codec, for example from the
+  creator's phone, the recording ends there and the next part begins within
+  about a minute.
+
 ## Key rules at the edge
 
 - **Shown once.** The full key appears in exactly one HTTP response, the one

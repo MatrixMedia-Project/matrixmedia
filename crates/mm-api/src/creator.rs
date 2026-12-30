@@ -38,6 +38,10 @@ pub fn routes(state: SharedState) -> Router {
         .route("/creator/me/ingest-key/rotate", post(rotate_my_ingest_key))
         .route("/creator/me/ingest-key/revoke", post(revoke_my_ingest_key))
         .route(
+            "/creator/me/ingest-recording",
+            get(crate::ingest_recording::get_mine).put(crate::ingest_recording::put_mine),
+        )
+        .route(
             "/creator/me/ingest-key/default-room",
             put(put_my_ingest_default_room),
         )

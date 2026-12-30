@@ -7,7 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+- **mm-core and mm-switch belong together, as always.** With an older mm-switch, H.264 broadcasts are not
+  recorded, as before. With an older mm-core, the link to a recording of one opens a file that hardly any player
+  can play until its MP4 is ready.
+
 ### Added
+- **Broadcasts from OBS and other encoders can be recorded.** They send H.264, which mm-switch refused to
+  record. Now it does, and the MP4 gets the very pictures that were sent, without a second encoding: better to
+  look at, and little work for the server. An encoder has no record button, so there is a switch for creators,
+  "Record my OBS broadcasts", beside the stream keys (Profile → Defaults; `GET/PUT /creator/me/ingest-recording`;
+  off at first). The recording gets the creator's default tier for recordings. Until its MP4 is ready it is
+  `processing`, and then `playback_url` is the MP4. Encoders must not send B-frames; such a broadcast is refused,
+  and the card in the dashboard says so.
+- **A recording survives a change of the video codec.** When a creator goes on with the phone after OBS, or the
+  other way round, the recording ends there, complete, and the next part begins within a minute. Before, it was
+  marked as failed.
 - **A Lightning tip is worth its dollars.** The server counted 1,500 sats for a dollar, always; with a
   dollar at about 2,000 sats, a $5 tip was worth less than $4 to the creator. `GET /_mm/client/v1/lightning/rate`
   now names the real rate, and `POST /donations` takes the sats the donor has seen (`amount_sats`): the
@@ -55,6 +70,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does not answer or the broadcast is paused, and never the host's.
 - **Two people who join at the same moment cannot both take the last seat,** and a viewer who finds a full
   broadcast no longer spends their single-use link.
+- **Ending a recording no longer keeps a processor busy.** Because of a fault in a library, the end of many
+  recordings, phone broadcasts included, cost about a second of a whole processor. The files are the same.
 - **The web viewer shows the picture of broadcasts from OBS and other encoders.** They send H.264, which
   mm-switch delivers on a video track of its own; the viewer and the web SDK asked for one track only, so there
   was sound and a black picture. They now ask for both and follow the live one, also from an ad to the broadcast

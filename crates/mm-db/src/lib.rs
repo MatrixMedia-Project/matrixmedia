@@ -15,6 +15,7 @@ pub mod settings_db;
 pub mod share_grants_db;
 pub mod signups;
 pub mod ingest_db;
+pub mod ingest_recording_db;
 pub mod creator_keys;
 pub mod overlay_db;
 pub mod badge_db;
@@ -450,6 +451,10 @@ async fn run_pg_migrations_locked(
             "V087_peak_participants",
             include_str!("../migrations/V087__peak_participants.sql"),
         ),
+        (
+            "V088_ingest_recording",
+            include_str!("../migrations/V088__ingest_recording.sql"),
+        ),
     ];
 
     // ── Apply-once bookkeeping ───────────────────────────────────────────────
@@ -502,15 +507,15 @@ async fn run_pg_migrations_locked(
         // DDL), each is recorded as it goes, and the database heals itself — which is what
         // the old always-rerun runner did well and this must not lose.
         //
-        // UPDATE THIS PROBE when adding a migration past V087. (V087's LAST statement
-        // creates the mm_peak_participants_migrated marker table; the table did not
-        // exist before V087, so its presence alone proves the migration ran to completion.)
+        // UPDATE THIS PROBE when adding a migration past V088. (V088's only statement
+        // creates the mm_ingest_recording table; the table did not exist before V088, so
+        // its presence alone proves the migration ran to completion.)
         //
         let fully_migrated: Option<String> = sqlx::query_scalar(
             "SELECT tablename::text
                FROM pg_tables
               WHERE schemaname = 'public'
-                AND tablename  = 'mm_peak_participants_migrated'",
+                AND tablename  = 'mm_ingest_recording'",
         )
         .fetch_optional(pool)
         .await

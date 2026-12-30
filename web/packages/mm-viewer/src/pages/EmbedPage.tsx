@@ -1,5 +1,6 @@
 import { useParams, useSearchParams } from 'react-router-dom';
 import { useCallback, useEffect, useState } from 'react';
+import { needsPayment, whyRefused, WhyStopped } from '../components/WhyStopped';
 import { useStream } from '../hooks/useStream';
 import { useGuestSeat } from '../hooks/useGuestSeat';
 import { useLiveKitViewer } from '../hooks/useLiveKitViewer';
@@ -53,7 +54,8 @@ export function EmbedPage() {
     };
   }, [theme]);
 
-  const [joinError, setJoinError] = useState<string | null>(null);
+  const [joinError, setJoinError] = useState<unknown>(null);
+  const [attempt, setAttempt] = useState(0);
 
   // Connect to LiveKit when stream is active
   useEffect(() => {
@@ -64,10 +66,23 @@ export function EmbedPage() {
     // One join call for the first join and for every rejoin: when mm-switch
     // moves this viewer off its node while the stream is still live, the
     // viewer asks again and is placed on a node that has the stream.
-    const fetchJoin = () =>
-      grant
-        ? joinAsGuest(paywallToken ?? undefined)
-        : mmClient.joinStream(streamId!);
+    const fetchJoin = async () => {
+      try {
+        return await (grant
+          ? joinAsGuest(paywallToken ?? undefined)
+          : mmClient.joinStream(streamId!));
+      } catch (err) {
+        // A stored token the server no longer honors (link revoked and
+        // re-minted, price raised beyond a fresh claim) comes back as
+        // MM_PAYMENT_REQUIRED: drop it and show the paywall again.
+        if (grant && needsPayment(err) && !cancelled) {
+          clearPaywallToken('stream', streamId!, grant);
+          setPaywallToken(null);
+          setPaywallRejected(true);
+        }
+        throw err;
+      }
+    };
 
     async function joinStream() {
       setJoinError(null);
@@ -88,19 +103,8 @@ export function EmbedPage() {
           );
         }
       } catch (err) {
-        const serverCode = (err as { serverCode?: string | null })?.serverCode;
-        if (grant && serverCode === 'MM_PAYMENT_REQUIRED' && !cancelled) {
-          clearPaywallToken('stream', streamId!, grant);
-          setPaywallToken(null);
-          setPaywallRejected(true);
-          return;
-        }
         // Surface the failure instead of the silent idle screen.
-        if (!cancelled) {
-          setJoinError(
-            err instanceof Error ? err.message : 'Failed to join stream',
-          );
-        }
+        if (!cancelled && !needsPayment(err)) setJoinError(err);
       }
     }
 
@@ -110,7 +114,7 @@ export function EmbedPage() {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stream?.active, streamId, grant, paywallToken, needsPaywall]);
+  }, [stream?.active, streamId, grant, paywallToken, needsPaywall, attempt]);
 
   // Disconnect when stream ends
   useEffect(() => {
@@ -129,6 +133,10 @@ export function EmbedPage() {
     (muted: boolean) => lk.setMuted(muted),
     [lk],
   );
+
+  // A link whose payment no longer counts has led to the paywall instead.
+  const lost = needsPayment(lk.lost) ? null : lk.lost;
+  const tryAgain = () => (lost ? lk.comeBack() : setAttempt((n) => n + 1));
 
   if (loading) {
     return (
@@ -156,6 +164,16 @@ export function EmbedPage() {
     );
   }
 
+  // The first join was refused, or the picture stopped and coming back was.
+  const refusal = whyRefused(lost ?? joinError, !!grant);
+  if (refusal) {
+    return (
+      <div className="mm-embed mm-embed--ended">
+        <WhyStopped text={refusal} onRetry={tryAgain} />
+      </div>
+    );
+  }
+
   if (needsPaywall && grant && streamId && priceSats !== null) {
     return (
       <div className="mm-embed">
@@ -173,6 +191,14 @@ export function EmbedPage() {
     );
   }
 
+  if (lost) {
+    return (
+      <div className="mm-embed mm-embed--ended">
+        <WhyStopped text="The connection was lost." onRetry={tryAgain} />
+      </div>
+    );
+  }
+
   return (
     <div className="mm-embed">
       {lk.videoElement ? (
@@ -180,7 +206,12 @@ export function EmbedPage() {
       ) : (
         <AudioVisualizer analyserNode={lk.analyserNode} active={stream.active && lk.connected} />
       )}
-      {joinError && <p className="mm-embed__error">Could not join stream: {joinError}</p>}
+      {lk.reconnecting && <p className="mm-embed__error">Reconnecting...</p>}
+      {joinError != null && (
+        <p className="mm-embed__error">
+          Could not join stream: {joinError instanceof Error ? joinError.message : 'unknown error'}
+        </p>
+      )}
       {lk.error && <p className="mm-embed__error">Connection error: {lk.error}</p>}
       <ViewerControls onVolumeChange={handleVolumeChange} onMuteToggle={handleMuteToggle} />
     </div>

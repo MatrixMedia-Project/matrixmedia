@@ -20,9 +20,9 @@
  * when this node lets the viewer go while the stream is still live (a relay
  * is drained, or relay delivery stops) — the viewer should join again and
  * is placed on a node that still has the stream. A control channel that
- * opened and then closed likewise means "the source is gone", unless a
- * "move" came first; one that never opened means nothing (servers without
- * the channel never accept it).
+ * opened and then closed without either is a hangup without a word: this
+ * viewer may not watch any more, or the node went away. One that never
+ * opened means nothing (servers without the channel never accept it).
  */
 import { Emitter, type Listener } from "./emitter";
 import type { JoinStreamResponse, TurnCredentials } from "../types";
@@ -57,14 +57,27 @@ export interface SwitchMoveEvent {
   reason: string;
 }
 
+/** Payload for the `ended` event. */
+export interface SwitchEndedEvent {
+  /**
+   * True when mm-switch said that the source is gone. False when it hung up
+   * without a word: ask for a fresh join, its answer says whether the stream
+   * is over, or whether this viewer may not watch any more.
+   */
+  announced: boolean;
+}
+
 /** Event map for {@link SwitchViewer}. */
 export interface SwitchViewerEvents {
   connected: void;
   track: SwitchTrackEvent;
   disconnected: void;
   error: Error;
-  /** mm-switch says the source is gone (host ended / publisher dropped). */
-  ended: void;
+  /**
+   * mm-switch says the source is gone (host ended / publisher dropped), or
+   * it hung up without a word (`announced` is false).
+   */
+  ended: SwitchEndedEvent;
   /**
    * mm-switch is hanging up on this node while the stream is still live:
    * join again to be placed on a node that has it. Never followed by
@@ -262,6 +275,8 @@ export class SwitchViewer {
   private controlOpened = false;
   /** A "move" arrived: the hangup that follows is not the stream ending. */
   private moved = false;
+  /** mm-switch said "ended": the hangup that follows is the announced one. */
+  private saidEnded = false;
   private _mediaStream: MediaStream | null = null;
   /** The remote videos in the order mm-switch sends them: VP8, then H.264. */
   private videos: { track: MediaStreamTrack; stream: MediaStream }[] = [];
@@ -528,7 +543,8 @@ export class SwitchViewer {
         return;
       }
       if (isSwitchEndedMessage(ev.data)) {
-        this.emitter.emit("ended", undefined);
+        this.saidEnded = true;
+        this.emitter.emit("ended", { announced: true });
         return;
       }
       const codec = parseSwitchCodecMessage(ev.data);
@@ -546,12 +562,12 @@ export class SwitchViewer {
       }
     };
     channel.onclose = () => {
-      // A channel that opened and then closed means the source is gone;
+      // A channel that opened and then closed means that mm-switch hung up;
       // one that never opened means nothing (servers without the channel).
       // After a "move" the close is this node hanging up, not the stream
       // ending, so it must not read as `ended`.
       if (this.controlOpened && !this.moved) {
-        this.emitter.emit("ended", undefined);
+        this.emitter.emit("ended", { announced: this.saidEnded });
       }
     };
   }

@@ -16,6 +16,7 @@ export {
 } from "./SwitchViewer";
 export type {
   SwitchViewerEvents,
+  SwitchEndedEvent,
   SwitchTrackEvent,
   SwitchCaptionSegment,
   SwitchMoveEvent,

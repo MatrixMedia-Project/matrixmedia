@@ -84,7 +84,8 @@ export interface StreamViewerOptions {
    * `reconnected`. Tries are bounded ({@link MOVE_REJOIN_DELAYS_MS}); when
    * they run out the viewer emits `disconnected` and `error`. Without the
    * callback a move ends in `moved` then `disconnected`, and rejoining is
-   * up to the caller. Never called when the stream has ended.
+   * up to the caller. Never called when the stream has ended, nor after
+   * `dropped`.
    */
   rejoin?: () => Promise<JoinStreamResponse>;
 }
@@ -115,6 +116,16 @@ export interface StreamViewerEvents {
    * `disconnected`.
    */
   moved: SwitchMoveEvent;
+  /**
+   * The mm-switch connection went in the middle of the stream, and nobody
+   * said why: mm-switch hangs up like this on whoever may not watch any
+   * more, and a lost network looks the same. Comes after `disconnected`.
+   * {@link StreamViewer.reconnect} asks for a fresh join, and its answer
+   * says whether this viewer may go on. The viewer does not do that by
+   * itself. A member who opens the stream in a second tab is let go in the
+   * first one, and both would take turns.
+   */
+  dropped: void;
   disconnected: void;
   reconnecting: void;
   reconnected: void;
@@ -152,6 +163,8 @@ export class StreamViewer {
   private readonly turnCredentials?: SwitchViewerOptions["turnCredentials"];
   private readonly switchIceServers?: ReadonlyArray<RTCIceServer>;
   private readonly rejoin?: () => Promise<JoinStreamResponse>;
+  /** What the last connect() came with, for reconnect(). */
+  private grant?: SwitchViewerGrant;
   private readonly emitter = new Emitter<StreamViewerEvents>();
   private _room: Room | null = null;
   private _mediaStream: MediaStream | null = null;
@@ -237,6 +250,7 @@ export class StreamViewer {
     // A connect from outside supersedes a move rejoin still in flight, and
     // is a new start: it gets the full set of rejoin tries.
     const generation = ++this.generation;
+    this.grant = grant;
     this.followingMove = false;
     this.moveTries = 0;
     if (!join.e2ee?.enabled && canConnectViaSwitch(join)) {
@@ -262,6 +276,31 @@ export class StreamViewer {
       }
     }
     await this.connectLiveKit(join);
+  }
+
+  /**
+   * Come back after `dropped`: one fresh join from the `rejoin` option, and
+   * a connection to the node it names. Rejects with the join's own error (an
+   * `MMError` says whether this viewer may still watch), or with what went
+   * wrong on the way; call it again to try again. Stays on mm-switch, like a
+   * move rejoin. disconnect() and connect() cancel it.
+   */
+  async reconnect(): Promise<void> {
+    const rejoin = this.rejoin;
+    if (!rejoin) throw new Error("StreamViewer.reconnect() needs the `rejoin` option");
+    const generation = ++this.generation;
+    this.followingMove = false;
+    this.moveTries = 0;
+    const goOn = () => {
+      if (this.generation !== generation) {
+        throw new Error("StreamViewer was disconnected while reconnecting");
+      }
+    };
+    await this.release();
+    goOn();
+    const join = await rejoin();
+    goOn();
+    await this.attachSwitch(onSwitch(join), this.grant, true);
   }
 
   private async connectViaSwitch(join: JoinStreamResponse, grant?: SwitchViewerGrant): Promise<void> {
@@ -294,14 +333,25 @@ export class StreamViewer {
     sw.on("connected", () => this.emitter.emit("connected", undefined));
     sw.on("track", (t) => this.emitter.emit("switchTrack", t));
     sw.on("captions", (segs) => this.emitter.emit("switchCaptions", segs));
-    sw.on("ended", () => void this.disconnect());
+    // Last, when nothing of this connection is left: a listener may reconnect().
+    const sayDropped = (generation: number) => {
+      if (this.generation === generation) this.emitter.emit("dropped", undefined);
+    };
+    sw.on("ended", ({ announced }) => {
+      const dropped = attached && !announced && this._switchViewer === sw;
+      const gone = this.disconnect();
+      const generation = this.generation;
+      if (dropped) void gone.then(() => sayDropped(generation));
+    });
     sw.on("moved", (move) => {
       if (attached) void this.followMove(sw, move, grant);
     });
     sw.on("disconnected", () => {
       if (this._switchViewer !== sw) return;
       this._switchViewer = null;
+      const generation = this.generation;
       this.emitter.emit("disconnected", undefined);
+      if (attached) sayDropped(generation);
     });
     sw.on("error", (e) => {
       if (attached || !quietUntilAttached) this.emitter.emit("error", e);
@@ -367,10 +417,7 @@ export class StreamViewer {
       try {
         const join = await rejoin();
         if (this.generation !== generation) return;
-        if (join.e2ee?.enabled || !canConnectViaSwitch(join)) {
-          throw new Error("the fresh join has no mm-switch viewer credentials");
-        }
-        await this.attachSwitch(join, grant, true);
+        await this.attachSwitch(onSwitch(join), grant, true);
       } catch (err) {
         if (this.generation !== generation) return;
         lastError = err instanceof Error ? err : new Error(String(err));
@@ -568,6 +615,14 @@ export class StreamViewer {
   private readonly onReconnected = (): void => {
     this.emitter.emit("reconnected", undefined);
   };
+}
+
+/** `join`, when it leads to mm-switch, where the viewer came from. */
+function onSwitch(join: JoinStreamResponse): JoinStreamResponse {
+  if (join.e2ee?.enabled || !canConnectViaSwitch(join)) {
+    throw new Error("the fresh join has no mm-switch viewer credentials");
+  }
+  return join;
 }
 
 /**

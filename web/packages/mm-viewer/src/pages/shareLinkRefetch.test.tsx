@@ -45,7 +45,11 @@ vi.mock('../api/ViewerApiClient', () => {
   return { ApiError, viewerApi: { getStream, getPublicStream } };
 });
 vi.mock('../api/mmClient', () => ({
-  mmClient: { joinStream: vi.fn(), publicJoinStream },
+  mmClient: {
+    joinStream: vi.fn(),
+    publicJoinStream,
+    publicLeaveStream: vi.fn().mockResolvedValue(undefined),
+  },
 }));
 vi.mock('../hooks/useLiveKitViewer', () => ({ useLiveKitViewer: () => lk }));
 vi.mock('../components/VideoPlayer', () => ({

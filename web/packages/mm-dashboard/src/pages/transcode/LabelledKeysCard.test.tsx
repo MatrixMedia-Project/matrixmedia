@@ -14,6 +14,7 @@ vi.mock('../../api/CreatorApiClient', async (importOriginal) => {
     getTranscodeDefault: vi.fn(),
     getCaptionsDefault: vi.fn(),
     getMyIngestKey: vi.fn(),
+    getIngestRecording: vi.fn(),
   };
 });
 
@@ -413,6 +414,7 @@ describe('MyDefaults composition', () => {
     m.getMyDefaults.mockResolvedValue({ default_stream_min_tier: 0, default_recording_min_tier: 0, ads_enabled: true });
     m.getTranscodeDefault.mockReturnValue(new Promise(() => {}));
     m.getCaptionsDefault.mockReturnValue(new Promise(() => {}));
+    m.getIngestRecording.mockResolvedValue({ enabled: false, problem: null });
     m.getMyIngestKey.mockResolvedValue({
       has_key: true,
       masked_key: 'mm_live_9999…0000',

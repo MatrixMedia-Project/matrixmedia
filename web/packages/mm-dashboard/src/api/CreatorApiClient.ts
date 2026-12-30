@@ -378,6 +378,28 @@ export function putTranscodeDefault(defaultOptIn: boolean): Promise<TranscodeDef
   });
 }
 
+// ---- Recording of encoder broadcasts ----
+//
+// On its own endpoint for the same reason as the defaults above. A server from before it
+// answers 404.
+
+export interface IngestRecording {
+  enabled: boolean;
+  /** Why the last broadcast that was to be recorded was not; null when it was. */
+  problem: { code: string; at: string } | null;
+}
+
+export function getIngestRecording(): Promise<IngestRecording> {
+  return request<IngestRecording>('/ingest-recording');
+}
+
+export function putIngestRecording(enabled: boolean): Promise<IngestRecording> {
+  return request<IngestRecording>('/ingest-recording', {
+    method: 'PUT',
+    body: JSON.stringify({ enabled }),
+  });
+}
+
 // ---- Live captions opt-in (captions P1) ----
 //
 // Mirrors the GPU transcode opt-in above: the broadcaster's default lives on

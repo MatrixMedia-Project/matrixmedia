@@ -259,6 +259,7 @@ async fn resolve_ingest_key(
     })?;
     let stream_id = ensure_ingest_stream(&state, &row.creator_user_id, &room_id, min_stream)
         .await?;
+    crate::ingest_recording::record_when_connected(&state, &row.creator_user_id, &stream_id);
 
     // Best-effort last-used stamp: never fail a publish over bookkeeping. A
     // labelled key stamps only its own row; the primary key, its creator's.

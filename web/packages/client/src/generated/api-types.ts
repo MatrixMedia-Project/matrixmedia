@@ -458,6 +458,36 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/_mm/client/v1/creator/me/ingest-recording": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Does the server record the creator's encoder broadcasts?
+         * @description An encoder such as OBS has no record button, so its creator decides
+         *     once. Works with payments off as well.
+         */
+        get: operations["getIngestRecording"];
+        /**
+         * Record the creator's encoder broadcasts, or not
+         * @description When it is on, a recording starts by itself a few seconds after an
+         *     encoder has connected with the creator's stream key or a labelled key.
+         *     It has the creator's default tier for recordings, and the host can pause
+         *     and continue it like any other. A change counts from the next broadcast.
+         *     A broadcast that has a recording already, whatever became of it, gets no
+         *     other one.
+         */
+        put: operations["putIngestRecording"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/_mm/client/v1/creator/me/keys": {
         parameters: {
             query?: never;
@@ -2210,7 +2240,9 @@ export interface components {
             streams: components["schemas"]["StreamDetails"][];
         };
         /**
-         * @description Current status of a recording.
+         * @description Current status of a recording. `processing`: it is complete, but the
+         *     file to play is still being made; there is no `playback_url` yet. Only a
+         *     broadcast that came as H.264, as from OBS, has this state.
          * @enum {string}
          */
         RecordingStatus: "recording" | "processing" | "ready" | "failed" | "deleted";
@@ -2245,7 +2277,9 @@ export interface components {
             /**
              * @description Preferred playback URL. Returns the signed CDN URL when available,
              *     otherwise the raw MXC URL, otherwise a local `/_mm/recordings/...`
-             *     URL, otherwise `null`. A local URL ends after 12 to 13 hours, as do
+             *     URL, otherwise `null`. That is a WebM file, or the MP4 itself (the
+             *     same link as `mp4_url`) for a broadcast that came as H.264, as from
+             *     OBS. A local URL ends after 12 to 13 hours, as do
              *     `mp4_url` and `caption_urls`: use it as it is, query part included,
              *     and ask again for a new one instead of storing it. Withheld
              *     (`null`) on the list endpoint when the viewer does not meet
@@ -3045,6 +3079,30 @@ export interface components {
              *     field may be omitted; omitted fields keep their value.
              */
             default_target_langs: string[];
+        };
+        /**
+         * @description Whether the server records what the creator broadcasts with an
+         *     encoder such as OBS (`GET/PUT /_mm/client/v1/creator/me/ingest-recording`).
+         *     Mirrors mm-api's `IngestRecordingView`.
+         */
+        IngestRecording: {
+            /** @description Off until the creator turns it on. */
+            enabled: boolean;
+            /**
+             * @description Why the last such broadcast was not recorded; `null` when it was,
+             *     and after every `PUT`.
+             */
+            problem: {
+                /**
+                 * @description `b_frames` (the encoder sends pictures out of order; set
+                 *     B-frames to 0), `unsupported_codec` (the video is neither H.264
+                 *     nor VP8), `balance_too_low`, or `not_started` (the server could
+                 *     not start the recording). Clients must accept other values.
+                 */
+                code: string;
+                /** Format: date-time */
+                at: string;
+            } | null;
         };
         /**
          * @description A broadcast's captions setting and what it resolves to
@@ -3984,6 +4042,54 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["NotFound"];
+        };
+    };
+    getIngestRecording: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The creator's choice, and how the last such recording went. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IngestRecording"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    putIngestRecording: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    enabled: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description The choice as stored. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IngestRecording"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
         };
     };
     listCreatorKeys: {

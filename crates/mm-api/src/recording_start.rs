@@ -167,6 +167,20 @@ impl RecordingStart {
         tokio::spawn(press).await.unwrap_or_else(|e| Err(internal(e)))
     }
 
+    /// The encoder of the stream has connected, and its host wants that recorded. `None`: the
+    /// stream has a recording already. Whatever became of it was somebody's decision, so this
+    /// starts none after it, and does not go on with it either.
+    pub(crate) async fn first(self) -> Result<Option<String>, StartFailure> {
+        let first = async move {
+            let _turn = turn(&self.stream.id).await;
+            if self.next_part().await? > 1 {
+                return Ok(None);
+            }
+            self.start(None).await.map(Some)
+        };
+        tokio::spawn(first).await.unwrap_or_else(|e| Err(internal(e)))
+    }
+
     /// Go on after a part that lost its recorder, unless anything has changed since that was
     /// seen. Nobody pressed a button for this, so whatever a person did meanwhile wins. The
     /// caller has the [`turn`].
@@ -303,6 +317,7 @@ impl RecordingStart {
                         RecordStartError::BFrames(_) => NotRecordable::BFrames,
                         _ => NotRecordable::Codec,
                     };
+                    crate::ingest_recording::note_not_recordable(&self.pool, &self.stream, why).await;
                     return Err(StartFailure::NotRecordable(why));
                 }
                 e => {

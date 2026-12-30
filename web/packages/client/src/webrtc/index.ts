@@ -12,6 +12,7 @@ export {
   switchIceServers,
   SWITCH_ICE_SERVERS,
   SWITCH_STUN_SERVERS,
+  SWITCH_GATHER_TIMEOUT_MS,
   SWITCH_TURN_TIMEOUT_MS,
 } from "./SwitchViewer";
 export type {

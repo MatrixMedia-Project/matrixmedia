@@ -4868,6 +4868,14 @@ async fn end_stream(
     State(state): State<SharedState>,
     Path(id): Path<String>,
 ) -> Result<Json<OkResponse>, ApiError> {
+    crate::stream_lifecycle::run_to_its_end(end_stream_as_host(auth, state, id)).await
+}
+
+async fn end_stream_as_host(
+    auth: AuthUser,
+    state: SharedState,
+    id: String,
+) -> Result<Json<OkResponse>, ApiError> {
     let stream_id = StreamId(id);
     let stream = state
         .db
@@ -4883,7 +4891,7 @@ async fn end_stream(
     // The shared end path (`stream_lifecycle::end_and_finalise_stream`) — the liveness
     // sweep runs the same one, so a crashed host's broadcast is finalised exactly like
     // this (egresses, the mm-switch recording, the recording rows, the switch source, the
-    // SFU room, then the DB + Matrix side). The handler doc above is the public API
+    // SFU room, then the DB + Matrix side). The doc of `end_stream` is the public API
     // description (utoipa → contracts/api/generated/): keep internals out of it.
     let cfg = state.config();
     crate::stream_lifecycle::end_and_finalise_stream(

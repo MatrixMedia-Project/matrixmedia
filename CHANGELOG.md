@@ -79,6 +79,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so only where payments are set up.
 
 ### Fixed
+- **The end of a broadcast is carried out to its end.** It stopped half-way when whoever had asked for it hung up:
+  the host's app, an administrator's browser, or mm-switch for OBS, which waits five seconds and does not ask
+  again. Then viewers saw the broadcast as live for about ten minutes more, or its end and its recording were
+  never announced.
 - **Whoever loses the right to watch is disconnected.** The right to watch was checked only when somebody joined,
   so they went on watching until the broadcast ended. Now mm-core asks again every 10 seconds, and the media
   server hangs up on:

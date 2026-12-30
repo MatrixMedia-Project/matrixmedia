@@ -34,6 +34,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use tokio::time::Instant;
+use tracing::Instrument;
 
 use std::sync::Arc;
 
@@ -48,6 +49,7 @@ use mm_matrix::client::HomeserverClient;
 use mm_matrix::events;
 use mm_sfu::SfuAdapter;
 
+use crate::error::ApiError;
 use crate::recording_restart::Restarts;
 use crate::state::SharedState;
 use crate::stream_pause::SourceState;
@@ -149,6 +151,20 @@ pub struct EndOutcome {
     /// With [`RecordingRelease::Withhold`]: the recordings this end hid (for the moderation
     /// audit log and the admin response). Empty otherwise.
     pub withheld_recordings: Vec<String>,
+}
+
+/// Runs the end that a request asked for to its end, also when whoever asked hangs up in the
+/// middle: axum drops the request then, and everything that is awaited in it. As long as the
+/// stream is not written as ended the sweep would make up for that, minutes later. After that
+/// nothing looks at the stream again.
+///
+/// Whoever stays gets the answer of `end`.
+pub(crate) async fn run_to_its_end<T: Send + 'static>(
+    end: impl Future<Output = Result<T, ApiError>> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::spawn(end.in_current_span())
+        .await
+        .map_err(|e| MMError::Internal(format!("the end of a broadcast: {e}")))?
 }
 
 /// The end path of a live stream. Every end runs it: the host's `POST /streams/{id}/end`,
@@ -274,7 +290,12 @@ pub async fn end_and_finalise_stream_with_reason(
         tracing::debug!(stream_id = %stream.id, error = %e, "end: SFU room delete failed");
     }
 
-    if !ended? {
+    // Said here too: whoever asked for the end may be gone.
+    let ended = ended.inspect_err(|e| {
+        tracing::warn!(stream_id = %stream.id, error = %e,
+            "end: could not write the stream as ended; it stays live until the next end or the sweep");
+    })?;
+    if !ended {
         tracing::info!(stream_id = %stream.id,
             "end: stream was already ended; repeated the media cleanup only");
         return Ok(EndOutcome { ended_now: false, marker_written: false, withheld_recordings: Vec::new() });

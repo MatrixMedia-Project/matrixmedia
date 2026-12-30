@@ -357,6 +357,14 @@ async fn force_stop_stream(
     State(state): State<SharedState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    crate::stream_lifecycle::run_to_its_end(force_stop(admin, state, id)).await
+}
+
+async fn force_stop(
+    admin: AdminAuth,
+    state: SharedState,
+    id: String,
+) -> Result<Json<Value>, ApiError> {
     admin.require_admin()?;
     let stream_id = StreamId(id);
     let stream = state

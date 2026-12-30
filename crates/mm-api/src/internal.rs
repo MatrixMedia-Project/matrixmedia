@@ -406,10 +406,20 @@ fn ingest_end_decision(
 /// `MM_PERMISSION_DENIED`), and an unverifiable marker (homeserver read
 /// failure) fails closed. Idempotent: an already-ended stream answers
 /// `200 {ended:false}`; an unknown stream is 404.
+///
+/// mm-switch waits five seconds for the answer and does not ask again, so all of
+/// it goes on without its caller, the marker read included.
 async fn end_ingest_stream(
     _caller: IngestCaller,
     State(state): State<crate::state::SharedState>,
     Json(req): Json<EndIngestRequest>,
+) -> Result<Json<EndIngestResponse>, ApiError> {
+    crate::stream_lifecycle::run_to_its_end(end_ingest(state, req)).await
+}
+
+async fn end_ingest(
+    state: crate::state::SharedState,
+    req: EndIngestRequest,
 ) -> Result<Json<EndIngestResponse>, ApiError> {
     use mm_db::Database as _;
 

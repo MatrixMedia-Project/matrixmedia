@@ -389,6 +389,17 @@ describe("MMClient", () => {
     expect(init.headers.Authorization).toBeUndefined();
   });
 
+  it("publicLeaveStream POSTs the viewer token and outlives the page", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ ok: true }));
+    const c = new MMClient({ baseUrl: "https://x", getToken: () => "", fetch: fetchMock });
+    await c.publicLeaveStream("s1", "hmac-token");
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("https://x/_mm/client/v1/streams/s1/public-leave");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(init.body)).toEqual({ viewer_token: "hmac-token" });
+    expect(init.keepalive).toBe(true);
+  });
+
   it("publicJoinStream sends access_token when a paywall token is given", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       jsonResponse({

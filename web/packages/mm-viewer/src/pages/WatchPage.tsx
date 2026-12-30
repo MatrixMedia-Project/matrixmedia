@@ -1,6 +1,7 @@
 import { useParams, useSearchParams } from 'react-router-dom';
 import { useCallback, useEffect, useState } from 'react';
 import { useStream } from '../hooks/useStream';
+import { useGuestSeat } from '../hooks/useGuestSeat';
 import { useLiveKitViewer } from '../hooks/useLiveKitViewer';
 import { mmClient } from '../api/mmClient';
 import {
@@ -30,6 +31,7 @@ export function WatchPage() {
   const grant = searchParams.get('grant');
   const { stream, loading, error, notFound } = useStream(streamId, grant);
   const lk = useLiveKitViewer();
+  const joinAsGuest = useGuestSeat(streamId, grant);
   const lkCaptionSegments = useTranscriptionSegments(lk.room);
   // Live captions: LiveKit room segments when on that transport, else the
   // mm-switch control-channel segments the hook collected.
@@ -64,7 +66,7 @@ export function WatchPage() {
     // viewer asks again and is placed on a node that has the stream.
     const fetchJoin = () =>
       grant
-        ? mmClient.publicJoinStream(streamId!, grant, paywallToken ?? undefined)
+        ? joinAsGuest(paywallToken ?? undefined)
         : mmClient.joinStream(streamId!);
 
     async function joinStream() {

@@ -105,6 +105,8 @@ type HttpMethod = "GET" | "POST" | "DELETE" | "PUT" | "PATCH";
 interface RequestOptions {
   /** `false`: a `429` rejects at once instead of being retried. Default `true`. */
   retryRateLimited?: boolean;
+  /** Let the request finish after the page has closed. Default `false`. */
+  keepalive?: boolean;
 }
 
 export class MMClient {
@@ -230,6 +232,22 @@ export class MMClient {
     );
     return mapJoinStreamResponse(
       body as Parameters<typeof mapJoinStreamResponse>[0],
+    );
+  }
+
+  /**
+   * Give back the seat of a {@link publicJoinStream}, so that somebody else can
+   * have it at once. Pass the `switchViewerToken` that join returned; it proves
+   * whose seat it is and may have expired. Works while the page closes
+   * (`pagehide`). Without it the server frees the seat about five minutes after
+   * the viewer is gone. Servers up to 0.13 answer 404.
+   */
+  async publicLeaveStream(streamId: string, viewerToken: string): Promise<void> {
+    await this.req<void>(
+      "POST",
+      `/streams/${encodeURIComponent(streamId)}/public-leave`,
+      { viewer_token: viewerToken },
+      { keepalive: true },
     );
   }
 
@@ -482,6 +500,7 @@ export class MMClient {
         headers[X_MM_CLIENT] = this.clientHeader;
       }
       const init: RequestInit = { method, headers };
+      if (opts.keepalive) init.keepalive = true;
       if (bodyJson !== undefined) {
         headers["Content-Type"] = "application/json";
         init.body = bodyJson;

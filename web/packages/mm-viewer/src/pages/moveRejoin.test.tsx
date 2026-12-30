@@ -45,7 +45,11 @@ vi.mock('../hooks/useStream', () => ({
 }));
 
 vi.mock('../api/mmClient', () => ({
-  mmClient: { joinStream: vi.fn(), publicJoinStream: vi.fn() },
+  mmClient: {
+    joinStream: vi.fn(),
+    publicJoinStream: vi.fn(),
+    publicLeaveStream: vi.fn().mockResolvedValue(undefined),
+  },
 }));
 
 // Page chrome that has nothing to do with joining (and needs canvas,
@@ -289,6 +293,8 @@ describe.each([
 
     expect(mmClient.publicJoinStream).toHaveBeenCalledTimes(2);
     expect(mmClient.publicJoinStream).toHaveBeenNthCalledWith(2, 's1', 'g1', 'paid-token');
+    // The seat on the first node is given back: each join of a guest takes a new one.
+    expect(mmClient.publicLeaveStream).toHaveBeenCalledWith('s1', JOIN_A.switchViewerToken);
     expect(mmClient.joinStream).not.toHaveBeenCalled();
     expect(offers).toHaveLength(2);
     expect(offers[1]!.url).toBe('https://origin.example/api/viewers/offer');

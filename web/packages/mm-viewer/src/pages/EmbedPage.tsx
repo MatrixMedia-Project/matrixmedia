@@ -1,6 +1,7 @@
 import { useParams, useSearchParams } from 'react-router-dom';
 import { useCallback, useEffect, useState } from 'react';
 import { useStream } from '../hooks/useStream';
+import { useGuestSeat } from '../hooks/useGuestSeat';
 import { useLiveKitViewer } from '../hooks/useLiveKitViewer';
 import { mmClient } from '../api/mmClient';
 import {
@@ -26,6 +27,7 @@ export function EmbedPage() {
   const grant = searchParams.get('grant');
   const { stream, loading, notFound } = useStream(streamId, grant);
   const lk = useLiveKitViewer();
+  const joinAsGuest = useGuestSeat(streamId, grant);
 
   const priceSats = stream?.paywall_price_sats ?? null;
   const [paywallToken, setPaywallToken] = useState<string | null>(() =>
@@ -64,7 +66,7 @@ export function EmbedPage() {
     // viewer asks again and is placed on a node that has the stream.
     const fetchJoin = () =>
       grant
-        ? mmClient.publicJoinStream(streamId!, grant, paywallToken ?? undefined)
+        ? joinAsGuest(paywallToken ?? undefined)
         : mmClient.joinStream(streamId!);
 
     async function joinStream() {

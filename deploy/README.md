@@ -83,7 +83,9 @@ mm-core talks to Synapse's admin API with its own account, `@mm-core:<domain>`
 (password `MM_SYNAPSE_SERVICE_PASS` in `.env.secrets`), never with the owner's
 session. So the owner can change their password freely, and a re-run of the
 installer leaves the owner account alone unless `--admin-user`/`--admin-pass`
-is passed.
+is passed. The installer also takes this account off Synapse's rate limits: with its
+tokens the bot is invited into every new channel, and Synapse would take only 5 such
+invitations in a row, then one in 5.5 minutes. Everybody else stays limited.
 
 ### Driving the installer from a program
 

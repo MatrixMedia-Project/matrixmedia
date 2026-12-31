@@ -39,6 +39,7 @@ mod recording_restart;
 mod recording_start;
 pub mod reserved_names;
 pub mod legal;
+mod late_announcement;
 mod lightning_rate;
 pub mod return_pages;
 pub mod room_marker;

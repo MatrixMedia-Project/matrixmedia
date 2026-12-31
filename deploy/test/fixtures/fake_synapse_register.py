@@ -8,6 +8,9 @@ NUL-separated), and answers 400 M_USER_IN_USE for EXISTING_USER. Like Synapse, i
 device (a session) for the new account unless the request sets inhibit_login. Each
 registration is logged to LOG as "REGISTERED <user> admin=<bool> device=<yes|no>" plus a
 "PASSWORD <password>" line. The port it listens on is written to PORTFILE.
+
+It also takes the account off its limits (/_synapse/admin/v1/users/<id>/override_ratelimit) for
+the token syt_SERVICE, logged as "UNLIMITED <user id> <body>"; any other token gets 401.
 """
 import hashlib
 import hmac
@@ -15,6 +18,7 @@ import json
 import os
 import re
 import sys
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 config, portfile, log = sys.argv[1:4]
@@ -45,6 +49,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        override = re.fullmatch(r"/_synapse/admin/v1/users/([^/]+)/override_ratelimit", self.path)
+        if override:
+            if self.headers.get("Authorization") != "Bearer syt_SERVICE":
+                return self.answer(401, {"errcode": "M_UNKNOWN_TOKEN", "error": "Invalid access token"})
+            with open(log, "a", encoding="utf-8") as f:
+                f.write("UNLIMITED %s %s\n" % (urllib.parse.unquote(override.group(1)),
+                                               json.dumps(body, sort_keys=True)))
+            return self.answer(200, body)
         if body.get("nonce") not in nonces:
             return self.answer(400, {"errcode": "M_UNKNOWN", "error": "unrecognised nonce"})
         nonces.discard(body["nonce"])

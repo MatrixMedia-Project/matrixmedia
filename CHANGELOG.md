@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   than 10 of them it does nothing by itself, the log names them, and raising `closed_accounts.max_new_per_run`
   confirms them; lower it again afterwards. It needs `MM_SYNAPSE_ADMIN_TOKEN`, and also with payments switched off
   the Stripe key, if anything was sold before.
+- **With a Synapse of your own: take mm-core's account off its limits** (one call, no restart; the command is in
+  `docs/troubleshooting.md`, "First broadcasts are announced late"). The installer does it, also with
+  `mmctl upgrade --to`. Without it everything works, but after 5 new channels in a short time the first broadcasts
+  of others are announced late.
 
 ### Added
 - **Nothing is sold to people whose app was installed from Google Play, until you allow it**
@@ -117,6 +121,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   because it belongs to the bot; `mm-bot` looks like it. An account that already has the name `mm-bot` stays.
 
 ### Fixed
+- **The first broadcast of a new channel is announced, also when many start at the same time.** The bot has to be in
+  the channel to announce a broadcast there. Synapse takes 5 invitations of one account in a row and then one in 5.5
+  minutes, counted for the whole server, and mm-core sent one at every start and every end, also where the bot was
+  already. When they were used up, a broadcast in a new channel appeared neither in the channel nor in the Feed, and
+  nobody was told; one from OBS there could not be ended by its encoder. Now:
+  - only a channel without the bot needs an invitation, and a public one not even that;
+  - when Synapse refuses, the broadcast starts at once, and mm-core announces it as soon as Synapse lets the bot in,
+    with what is true by then. A restart of mm-core in that time leaves it unannounced;
+  - the installer takes mm-core's own Synapse account off the limits, so that Synapse does not refuse. Everybody
+    else stays limited. A new alert, `MMBotInvitesRefused`, says when it is missing;
+  - "Enable MatrixMedia" in the dashboard answers 429 `MM_RATE_LIMITED` with the time to wait, not a server error.
 - **A new tier at a level whose tier was removed** ended in an error of the server (500). Now the answer says why it
   is refused (409 `MM_TIER_LIMIT_REACHED`): a level keeps its tier, so that nobody who still has it finds
   themselves on another one with another price.

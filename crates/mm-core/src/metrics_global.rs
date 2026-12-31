@@ -23,7 +23,7 @@
 use std::sync::LazyLock;
 
 use prometheus::{
-    CounterVec, Histogram, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec,
+    CounterVec, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec,
     Registry, opts,
 };
 
@@ -55,6 +55,15 @@ pub static HTTP_REQUEST_DURATION: LazyLock<HistogramVec> = LazyLock::new(|| {
         &["route", "method", "status"],
     )
     .expect("mm_http_request_duration_seconds definition")
+});
+
+/// Invitations of the bot the homeserver refused because it takes no more for now (429).
+pub static BOT_INVITES_REFUSED: LazyLock<IntCounter> = LazyLock::new(|| {
+    IntCounter::new(
+        "mm_bot_invites_refused_total",
+        "Invitations of the bot into a channel that the homeserver refused with 429",
+    )
+    .expect("mm_bot_invites_refused_total definition")
 });
 
 /// Outbound dependency latency, by dependency and outcome.
@@ -683,6 +692,7 @@ pub fn count_client_request(header: Option<&str>) {
 
 pub fn register_all(registry: &Registry) -> prometheus::Result<()> {
     registry.register(Box::new(CLIENT_REQUESTS.clone()))?;
+    registry.register(Box::new(BOT_INVITES_REFUSED.clone()))?;
     registry.register(Box::new(FEED_SENDER_CHECK.clone()))?;
     registry.register(Box::new(HTTP_REQUEST_DURATION.clone()))?;
     registry.register(Box::new(OUTBOUND_REQUEST_DURATION.clone()))?;
@@ -819,6 +829,17 @@ mod tests {
         for want in ["mm_streams_paused", "mm_stream_pauses_total", "mm_stream_pause_seconds"] {
             assert!(names.iter().any(|n| n == want), "{want} missing from {names:?}");
         }
+    }
+
+    /// An alert on a name that nothing exports never fires.
+    #[test]
+    fn the_refused_bot_invitations_are_exported_and_alerted_on() {
+        let r = Registry::new();
+        register_all(&r).expect("register");
+        let name = "mm_bot_invites_refused_total";
+        assert!(r.gather().iter().any(|f| f.get_name() == name));
+        let rules = include_str!("../../../infra/prometheus/matrixmedia-alerts.yml");
+        assert!(rules.contains(&format!("increase({name}[15m]) > 0")));
     }
 
     /// The go-live refusal counter reaches the exposition once a series exists.

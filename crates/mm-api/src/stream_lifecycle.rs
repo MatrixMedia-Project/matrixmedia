@@ -431,6 +431,7 @@ async fn tell_everybody(
     cut_off: Option<CutOff<'_>>,
 ) -> bool {
     let mctx = &ctx.marker;
+    crate::late_announcement::is_out(&stream.id).await;
     let room = match mctx.db.get_room(stream.room_id).await {
         Ok(Some(room)) => room,
         Ok(None) => {
@@ -962,6 +963,15 @@ async fn room_listed_for_vod(
     }
 }
 
+/// Did a marker of this stream's start reach its room? Read fresh: the caller's copy may be older
+/// than a late announcement. When it cannot be read: yes, so that the end is tried.
+async fn was_announced(ctx: &MarkerContext<'_>, stream: &Stream) -> bool {
+    let id = StreamId(stream.id.clone());
+    let legacy = ctx.db.get_stream(&id).await.map(|s| s.and_then(|s| s.state_event_id));
+    let current = ctx.db.get_stream_current_event_ids(&id).await.map(|(started, _)| started);
+    !matches!((legacy, current), (Ok(None), Ok(None)))
+}
+
 /// Number of attempts for the terminal state-event write.
 const TERMINAL_WRITE_ATTEMPTS: u32 = 3;
 
@@ -976,7 +986,9 @@ fn retry_backoff(attempt: u32) -> Duration {
 /// Sequence:
 /// 1. `ensure_bot_in_room` (warn-and-continue — the write is still
 ///    attempted so a transient invite failure can't lose the event when the
-///    bot is in fact already a member);
+///    bot is in fact already a member). Only when the homeserver refuses the
+///    invitation and the start was never announced
+///    ([`crate::late_announcement`]) nothing is written;
 /// 2. bump `mm_streams.marker_generation` so the terminal payload carries a
 ///    generation strictly greater than the active marker's;
 /// 3. clear the per-stream E2EE key state event when applicable (moved here
@@ -1111,6 +1123,11 @@ pub async fn finalize_stream_marker_with_reason(
         crate::rooms::ensure_bot_in_room_cfg(ctx.matrix, &stream.host_user_id, matrix_room_id)
             .await
     {
+        if crate::rooms::invites_refused_for(&e).is_some() && !was_announced(ctx, stream).await {
+            tracing::info!(stream_id = %stream.id, room_id = %matrix_room_id,
+                "finalize: over before it was announced; the room has nothing to take back");
+            return None;
+        }
         tracing::warn!(
             stream_id = %stream.id,
             room_id = %matrix_room_id,

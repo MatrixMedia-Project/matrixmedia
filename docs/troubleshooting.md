@@ -95,6 +95,32 @@ This guide covers common operational issues, their symptoms, diagnosis steps, li
 
 ---
 
+## First Broadcasts Are Announced Late
+
+**Symptoms**:
+- A broadcast in a new channel runs, but appears in the channel and in the Feed only minutes later
+- The log of mm-core says `the homeserver takes no invitation of the bot now`
+- The alert `MMBotInvitesRefused` fires, or `mm_bot_invites_refused_total` grows
+
+**Cause**: the bot has to be in a channel to announce something there. Synapse takes 5 invitations of one account in
+a row, then one in 5.5 minutes, counted for the whole server (`rc_invites.per_user`). Every new channel needs one, of
+the bot. mm-core waits as long as Synapse asks for and tries again, so with many new channels the wait grows by 5.5
+minutes for each. Channels that have the bot already need none.
+
+**Fix**: take mm-core's own Synapse account off the limits. Synapse then does not count its invitations; everybody
+else stays limited. No restart, and Synapse keeps it.
+- A server set up by the installer: run `install.sh` again. It says `Synapse does not limit @mm-core:…`.
+- A Synapse of your own: the account is the one whose token is `MM_SYNAPSE_ADMIN_TOKEN`. If that is a person's
+  account, the limits do not count for that person any more either; better give mm-core an account of its own.
+  ```bash
+  curl -X POST "$HS/_synapse/admin/v1/users/@mm-core:example.com/override_ratelimit" \
+    -H "Authorization: Bearer $MM_SYNAPSE_ADMIN_TOKEN" \
+    -d '{"messages_per_second": 0, "burst_count": 0}'
+  ```
+  `-X DELETE` on the same address, without `-d`, puts the limits back.
+
+---
+
 ## Join Latency Too High
 
 **Symptoms**:

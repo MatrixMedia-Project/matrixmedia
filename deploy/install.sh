@@ -224,6 +224,7 @@ stack_up matrixmedia
 # A re-run whose stored token still works keeps it and signs nobody in (lib/bootstrap.sh).
 mm_step owner
 bootstrap_owner "$DOMAIN"
+unlimit_service_account "$DOMAIN"
 render_templates
 # Via compose_env_files, NOT a hand-rolled --env-file pair: this is the installer's LAST
 # act, and re-creating mm-core without versions.env would recreate it from the compose

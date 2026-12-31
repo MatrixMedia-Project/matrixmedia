@@ -307,3 +307,31 @@ _fake_register_synapse() {
   grep -qx 'REGISTERED mm-core admin=True device=no' "$MM_ROOT/register.log"
   grep -qx 'REGISTERED admin admin=True device=no' "$MM_ROOT/register.log"
 }
+
+# ── The bot may be invited into any number of channels ───────────────────────
+# Synapse takes 5 invitations of one account, then one in 5.5 minutes. mm-core has the bot
+# invited into every new channel, for every creator, with a token of its own account; Synapse
+# does not count what an account without limits asks for.
+@test "mm-core's own account is taken off Synapse's limits, and nobody else" {
+  _fake_register_synapse
+  printf 'MM_SYNAPSE_ADMIN_TOKEN=syt_SERVICE\n' > "$MM_ROOT/.env.secrets"
+  run unlimit_service_account example.com
+  [ "$status" -eq 0 ]
+  [ "$(cat "$MM_ROOT/register.log")" = 'UNLIMITED @mm-core:example.com {"burst_count": 0, "messages_per_second": 0}' ]
+  ! grep -q 'syt_SERVICE' "$MM_ROOT/docker.log"
+}
+@test "an install goes on when Synapse refuses that, and says what it means" {
+  _fake_register_synapse
+  printf 'MM_SYNAPSE_ADMIN_TOKEN=syt_OTHER\n' > "$MM_ROOT/.env.secrets"
+  run unlimit_service_account example.com
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"WARN"*"Invalid access token"* ]] || false
+  [[ "$output" != *"syt_OTHER"* ]] || false
+  [[ "$output" != *"Traceback"* ]] || false
+}
+@test "install.sh does it on every run, once mm-core's account has its token" {
+  owner="$(grep -n '^bootstrap_owner "\$DOMAIN"$' "$DEPLOY_ROOT/install.sh" | cut -d: -f1)"
+  unlimit="$(grep -n '^unlimit_service_account "\$DOMAIN"$' "$DEPLOY_ROOT/install.sh" | cut -d: -f1)"
+  [ -n "$owner" ] && [ -n "$unlimit" ]
+  [ "$owner" -lt "$unlimit" ]
+}

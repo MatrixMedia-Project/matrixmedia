@@ -59,3 +59,50 @@ PY
   grep -q 'dependency-audit.yml' "$R/docs/security-audit.md"
   ! grep -qF 'workflows/ci.yml' "$R/docs/security-audit.md" || false
 }
+
+@test "a pull request checks only the dependencies whose lock file it changes" {
+  wf="$R/.github/workflows/dependency-audit.yml"
+  # The script of the job `changed`, as the runner gets it.
+  awk '/^  changed:/{j=1;next} j&&/^  [a-z]/{exit} j&&/^        run: \|/{r=1;next} r&&!/^          /{exit} r{print substr($0,11)}' \
+    "$wf" > "$BATS_TEST_TMPDIR/changed.sh"
+  [ -s "$BATS_TEST_TMPDIR/changed.sh" ]
+  for part in rust web go; do
+    grep -A2 "^  $part:" "$wf" | grep -q 'needs: changed' || { echo "$part does not ask"; return 1; }
+    grep -A3 "^  $part:" "$wf" | grep -qF "needs.changed.outputs.$part == 'true'" || { echo "$part always runs"; return 1; }
+    grep -qF "$part: \${{ steps.files.outputs.$part }}" "$wf" || { echo "$part is never told"; return 1; }
+  done
+
+  g="$BATS_TEST_TMPDIR/repo"
+  # What the job answers when a pull request changes the files $2.. and the event is $1.
+  answer() {
+    local event="$1"; shift
+    rm -rf "$g"; mkdir -p "$g/web" "$g/services/mm-switch"
+    git init -q -b base "$g"
+    git -C "$g" config user.email t@t; git -C "$g" config user.name t
+    (cd "$g" && touch Cargo.lock deny.toml web/package-lock.json services/mm-switch/go.mod services/mm-switch/go.sum README.md)
+    git -C "$g" add -A; git -C "$g" commit -qm base; git -C "$g" switch -qc pr
+    for f in "$@"; do echo x >> "$g/$f"; done
+    git -C "$g" commit -qam pr --allow-empty; git -C "$g" switch -q base
+    # The base moved on: its own changes are not the pull request's.
+    echo y >> "$g/deny.toml"; git -C "$g" commit -qam later
+    git -C "$g" merge -q --no-ff -X theirs -m merge pr >/dev/null
+    : > "$BATS_TEST_TMPDIR/out"
+    (cd "$g" && EVENT="$event" GITHUB_OUTPUT="$BATS_TEST_TMPDIR/out" bash -e "$BATS_TEST_TMPDIR/changed.sh") >/dev/null
+    paste -sd' ' "$BATS_TEST_TMPDIR/out"
+  }
+  is() { local want="$1"; shift; got="$(answer "$@")"; [ "$got" = "$want" ] || { echo "$*: $got, not $want"; return 1; }; }
+  is "rust=false web=true go=false"  pull_request web/package-lock.json
+  is "rust=true web=false go=false"  pull_request Cargo.lock
+  is "rust=true web=false go=false"  pull_request deny.toml
+  is "rust=false web=false go=true"  pull_request services/mm-switch/go.sum
+  is "rust=true web=true go=false"   pull_request Cargo.lock web/package-lock.json
+  is "rust=false web=false go=false" pull_request README.md
+  # Every week, and by hand, everything.
+  is "rust=true web=true go=true"    schedule README.md
+  is "rust=true web=true go=true"    workflow_dispatch README.md
+  # Without the base to compare with, too much is checked and not too little.
+  answer pull_request README.md; git -C "$g" checkout -q --orphan alone; git -C "$g" commit -qm alone
+  : > "$BATS_TEST_TMPDIR/out"
+  (cd "$g" && EVENT=pull_request GITHUB_OUTPUT="$BATS_TEST_TMPDIR/out" bash -e "$BATS_TEST_TMPDIR/changed.sh") >/dev/null
+  [ "$(paste -sd' ' "$BATS_TEST_TMPDIR/out")" = "rust=true web=true go=true" ]
+}

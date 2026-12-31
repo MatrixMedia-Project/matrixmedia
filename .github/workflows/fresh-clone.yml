@@ -21,7 +21,7 @@ name: fresh-clone
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, development]
   workflow_dispatch:
 
 # A new push to a pull request cancels that PR's older, now-superseded run of
@@ -42,13 +42,21 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2   # the plan compares with the commit before
+      - uses: ./.github/actions/needed
+        id: need
+        with:
+          check: fresh-clone
 
       # Honour the pins the repo declares, rather than whatever the runner happens to ship.
       - uses: actions/setup-node@v4
+        if: steps.need.outputs.run == 'true'
         with:
           node-version-file: .nvmrc
 
       - name: install just
+        if: steps.need.outputs.run == 'true'
         # Straight from the release download: install-action ships its own version
         # manifest. extractions/setup-just asked the GitHub releases API which version
         # to fetch, and that call answered 504 on six runs in a row (2026-11-08),
@@ -65,7 +73,7 @@ jobs:
       # README lists.
       - name: install just (fallback from PyPI)
         id: just-pypi
-        if: steps.install-just.outcome == 'failure'
+        if: steps.install-just.outcome == 'failure' && steps.need.outputs.run == 'true'
         run: |
           pipx install rust-just
           bin="$(pipx environment --value PIPX_BIN_DIR)"
@@ -73,19 +81,23 @@ jobs:
           echo "$bin" >> "$GITHUB_PATH"
 
       - name: install bats
+        if: steps.need.outputs.run == 'true'
         # `just doctor` hard-gates on every tool `just ci` invokes (see the
         # doctor recipe) — bats runs the deploy/installer suite. The runner
         # image doesn't ship it.
         run: sudo apt-get update -q && sudo apt-get install -y -q bats
       - name: just doctor
+        if: steps.need.outputs.run == 'true'
         run: just doctor
 
       # The real test. `docker compose up` with no profile must not reference the external
       # traefik network, and Synapse must generate its own config on an empty volume.
       - name: cold start the dev stack
+        if: steps.need.outputs.run == 'true'
         run: just dev
 
       - name: Synapse must answer on a volume that has never existed
+        if: steps.need.outputs.run == 'true'
         run: |
           for i in $(seq 1 60); do
             if curl -fsS http://localhost:8008/_matrix/client/versions >/dev/null 2>&1; then
@@ -100,14 +112,15 @@ jobs:
           exit 1
 
       - name: seed a user
+        if: steps.need.outputs.run == 'true'
         run: just seed ci-user ci-password
 
       - name: stack logs (on failure)
-        if: failure()
+        if: failure() && steps.need.outputs.run == 'true'
         run: docker compose -f infra/docker/docker-compose.yml logs --tail=80
 
       # Without just nothing was started, so skip instead of failing a second time with
       # "just: command not found" and burying the real error.
       - name: tear down
-        if: always() && (steps.install-just.outcome == 'success' || steps.just-pypi.outcome == 'success')
+        if: always() && (steps.install-just.outcome == 'success' || steps.just-pypi.outcome == 'success') && steps.need.outputs.run == 'true'
         run: just dev-reset

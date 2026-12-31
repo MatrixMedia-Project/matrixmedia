@@ -25,6 +25,7 @@ node tools/stream-test/stream-test.mjs
 | --- | --- |
 | `--image IMAGE` | the all-in-one image to test (default: `:dev`, the newest from `development`) |
 | `--viewer DIR` | use this built viewer page (`web/packages/mm-viewer/dist`, built with `--base=/_mm/viewer/`) instead of the image's own |
+| `--core FILE`, `--fakestripe FILE`, `--switch FILE` | the same for the programs `mm-server`, `mm-fakestripe` and `mm-switch`, built for Linux |
 | `--repeat N` | so many times, each on a new server; stops at the first failure |
 | `--out DIR` | where pictures, recordings and logs go (default `stream-test-out`) |
 
@@ -32,7 +33,9 @@ It uses the ports 18008 (TCP) and 50100 (UDP), so only one can run on a machine 
 server, its data and both browser profiles are removed at the end.
 
 In CI (`.github/workflows/stream-test.yml`) it runs after each merge into `development`, on the
-image made from it, and 20 times for a pull request that changes the test.
+image made from it, and 20 times for a pull request that changes the test. For a pull request that
+changes the server or the viewer page, `stream-changed.yml` puts the changed parts into the newest
+image and plays a stream through that.
 
 ## What it does not cover
 

@@ -1,0 +1,30 @@
+name: needed
+description: >-
+  Asks scripts/ci_plan.py whether this change needs the check. Every step after it asks
+  `if: steps.<id>.outputs.run == 'true'`. Check out with `fetch-depth: 2` first: the plan compares
+  the merge that GitHub makes of a pull request with the branch it goes into.
+inputs:
+  check:
+    description: a name from CHECKS in scripts/ci_plan.py
+    required: true
+outputs:
+  run:
+    description: "'true' or 'false'"
+    value: ${{ steps.ask.outputs.run }}
+runs:
+  using: composite
+  steps:
+    - id: ask
+      shell: bash
+      env:
+        CHECK: ${{ inputs.check }}
+      # Exit code 10 is the only no. A broken plan leaves nothing out.
+      run: |
+        rc=0
+        python3 scripts/ci_plan.py needs "$CHECK" || rc=$?
+        if [ "$rc" -eq 10 ]; then
+          echo "run=false" >> "$GITHUB_OUTPUT"
+          echo "$CHECK: not needed, nothing it tests has changed." >> "$GITHUB_STEP_SUMMARY"
+        else
+          echo "run=true" >> "$GITHUB_OUTPUT"
+        fi

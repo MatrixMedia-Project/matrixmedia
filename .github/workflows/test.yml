@@ -31,10 +31,32 @@ concurrency:
 # Every job here runs on GitHub's own machines. This workflow runs for pull requests, which
 # can come from anyone, and the project's runners are on the stage server.
 jobs:
-  cargo-test:
+  # Which checks this change needs (scripts/ci_plan.py), as a table on the page of the run, and
+  # the tests of the plan itself. Each check asks the plan again by itself.
+  plan:
+    name: what this change needs
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: the plan
+        run: python3 scripts/ci_plan.py show | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: tests of the plan
+        run: python3 scripts/test_ci_plan.py
+
+  # The Rust tests on three machines, evenly by time. The first also runs the unit tests of all
+  # crates, the third those with the `s3` feature. `cargo-test` below gives the one answer.
+  rust:
+    name: rust tests (${{ matrix.group }} of 3)
     runs-on: ubuntu-latest
     # A run without a cache compiles the whole workspace on a small machine.
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [1, 2, 3]
     env:
       # Shorter debug information: backtraces keep file and line, and the build uses much
       # less of the machine's small disk.
@@ -44,19 +66,41 @@ jobs:
       # skip (return early), which left the runtime sqlx query_as / FromRow
       # layer untested in CI — the exact class of bug behind the /creators 500
       # (a struct field with no matching SELECT column only fails at runtime).
-      # One database per run attempt, so nothing depends on what else uses the server.
-      MM_TEST_DB: mm_test_${{ github.run_id }}_${{ github.run_attempt }}
-      MM_DATABASE_URL: postgres://postgres:citest@localhost:5432/mm_test_${{ github.run_id }}_${{ github.run_attempt }}
+      # Every program gets a database of its own from scripts/ci-own-db.sh. The one named here
+      # does not exist, so a program that is started without the script fails.
+      MM_DATABASE_URL: postgres://postgres:citest@localhost:5432/each_program_has_its_own
       # Fail-loud guard: with this set, mm_db::test_support panics instead
       # of skipping when the DB is missing/unreachable. CI must never skip.
       MM_REQUIRE_DB: "1"
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2   # the plan compares with the commit before
+      - uses: ./.github/actions/needed
+        id: need
+        with:
+          check: cargo-test
+      - uses: ./.github/actions/needed
+        id: s3
+        with:
+          check: rust-s3
+      - name: which tests this machine runs
+        id: work
+        if: steps.need.outputs.run == 'true'
+        env:
+          GROUP: ${{ matrix.group }}
+          S3: ${{ matrix.group == 3 && steps.s3.outputs.run == 'true' }}
+        run: |
+          tests="$(python3 scripts/ci_plan.py rust-tests "$GROUP")"
+          if [ "$GROUP" = 1 ]; then tests="--lib --bins $tests"; fi
+          echo "tests=$tests" >> "$GITHUB_OUTPUT"
+          if [ -n "$tests" ] || [ "$S3" = true ]; then echo "run=true" >> "$GITHUB_OUTPUT"; fi
 
       # pkg-config + libssl-dev are for native-tls / openssl-sys. Postgres comes from apt, not
       # from a `services:` container. scripts/ci-apt-get.sh waits while another process holds
       # an apt lock (unattended upgrades on a fresh machine) instead of failing at once.
       - name: install build toolchain + postgres
+        if: steps.work.outputs.run == 'true'
         run: |
           bash scripts/ci-apt-get.sh update -qq
           bash scripts/ci-apt-get.sh install -y -qq --no-install-recommends \
@@ -66,8 +110,6 @@ jobs:
           sudo service postgresql start \
             || sudo pg_ctlcluster "$(pg_lsclusters -h | awk 'NR==1{print $1}')" main start
           sudo -u postgres psql -c "ALTER USER postgres PASSWORD 'citest';"
-          sudo -u postgres dropdb --if-exists "$MM_TEST_DB"
-          sudo -u postgres createdb "$MM_TEST_DB"
           ok=0
           for i in $(seq 1 30); do
             pg_isready -h localhost -p 5432 -U postgres && { ok=1; break; }
@@ -76,24 +118,49 @@ jobs:
           [ "$ok" -eq 1 ] || { echo "::error::Postgres never became ready after 30s"; exit 1; }
 
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.work.outputs.run == 'true'
 
       - uses: Swatinem/rust-cache@v2
+        if: steps.work.outputs.run == 'true'
+        with:
+          # One cache for the three. Only `development` writes it, and pull requests read that.
+          # The third machine does, because it also builds what the `s3` feature needs.
+          shared-key: cargo-test
+          save-if: ${{ matrix.group == 3 && github.ref == 'refs/heads/development' }}
+      # After the cache: that counts everything called CARGO_... as part of its name.
+      - name: a database of its own for every test program
+        if: steps.work.outputs.run == 'true'
+        run: echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=$GITHUB_WORKSPACE/scripts/ci-own-db.sh" >> "$GITHUB_ENV"
 
-      - name: cargo test --workspace
+      # --workspace also for a few tests: the crates then get the same features, and so the same
+      # build, as when all of them are tested. --locked, as in the images: a Cargo.toml whose
+      # change is missing in Cargo.lock fails here.
+      - name: cargo test
+        if: steps.work.outputs.run == 'true' && steps.work.outputs.tests != ''
+        env:
+          TESTS: ${{ steps.work.outputs.tests }}
         run: |
           set -o pipefail
-          cargo test --workspace --no-fail-fast 2>&1 | tee /tmp/cargo-test.log
+          # shellcheck disable=SC2086
+          cargo test --locked --workspace --no-fail-fast $TESTS 2>&1 | tee /tmp/cargo-test.log
+      - name: cargo test, the examples in the documentation
+        if: steps.work.outputs.run == 'true' && matrix.group == 1
+        run: |
+          set -o pipefail
+          cargo test --locked --workspace --no-fail-fast --doc 2>&1 | tee -a /tmp/cargo-test.log
 
-      # The dashboard's S3 connection test (including its timeouts) only
-      # compiles with the `s3` feature, which the workspace run leaves off.
-      - name: cargo test settings checks with the s3 feature
-        run: cargo test -p mm-api --features s3 --lib settings_checks
+      # The dashboard's S3 connection test (including its timeouts) only compiles with the `s3`
+      # feature, which the workspace run leaves off. The released server has it too:
+      # stream-changed.yml builds that one.
+      - name: the s3 feature
+        if: steps.work.outputs.run == 'true' && matrix.group == 3 && steps.s3.outputs.run == 'true'
+        run: cargo test --locked -p mm-api --features s3 --lib settings_checks
 
       # Defense-in-depth behind the MM_REQUIRE_DB guard: catches any future
       # test file that reinvents a silent "— skipping" early-return without
       # going through mm_db::test_support.
       - name: assert nothing skipped
-        if: always()
+        if: always() && steps.work.outputs.run == 'true' && steps.work.outputs.tests != ''
         run: |
           if grep -F -- "— skipping" /tmp/cargo-test.log; then
             echo "::error::DB-gated tests skipped in CI — env wiring or Postgres is broken"
@@ -101,7 +168,20 @@ jobs:
               grep -F -- "— skipping" /tmp/cargo-test.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
-          echo "## cargo-test: 0 skipped (DB-gated suite ran)" >> "$GITHUB_STEP_SUMMARY"
+          echo "## rust tests: 0 skipped (DB-gated suite ran)" >> "$GITHUB_STEP_SUMMARY"
+
+  # The one answer for the Rust tests, under the name that the repository requires.
+  cargo-test:
+    needs: [plan, rust]
+    # GitHub takes a job that was skipped, because one before it failed, for a good one.
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: all three machines and the plan have to be good
+        run: |
+          echo "the plan: ${{ needs.plan.result }}, the three machines: ${{ needs.rust.result }}"
+          [ "${{ needs.plan.result }}" = success ] && [ "${{ needs.rust.result }}" = success ]
 
   # OpenAPI spec-from-code parity gate (incremental; see
   # WorkingDirectory/docs/improvements/02-api-contract-typegen.md).
@@ -114,22 +194,33 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2   # the plan compares with the commit before
+      - uses: ./.github/actions/needed
+        id: need
+        with:
+          check: spec-gen
 
       # Same packages as cargo-test; no postgres needed — the emitter only builds.
       - name: install build toolchain
+        if: steps.need.outputs.run == 'true'
         run: |
           bash scripts/ci-apt-get.sh update -qq
           bash scripts/ci-apt-get.sh install -y -qq --no-install-recommends \
             build-essential pkg-config libssl-dev
 
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.need.outputs.run == 'true'
 
       - uses: Swatinem/rust-cache@v2
+        if: steps.need.outputs.run == 'true'
 
       - name: regenerate OpenAPI spec
+        if: steps.need.outputs.run == 'true'
         run: cargo run -p mm-api --bin mm-openapi
 
       - name: fail on drift
+        if: steps.need.outputs.run == 'true'
         run: git diff --exit-code -- contracts/api/generated/
 
   # mm-switch is goroutine-heavy (relay/viewer/source fan-out) — run with the
@@ -141,26 +232,37 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2   # the plan compares with the commit before
+      - uses: ./.github/actions/needed
+        id: need
+        with:
+          check: go-test
       - uses: actions/setup-go@v5
+        if: steps.need.outputs.run == 'true'
         with:
           go-version-file: services/mm-switch/go.mod
           cache-dependency-path: services/mm-switch/go.sum
       # The MP4 and preview picture tests skip themselves without ffmpeg.
       - name: install ffmpeg
+        if: steps.need.outputs.run == 'true'
         run: |
           bash scripts/ci-apt-get.sh update -qq
           bash scripts/ci-apt-get.sh install -y -qq --no-install-recommends ffmpeg
           ffmpeg -version | head -1
           ffprobe -version | head -1
       - name: go vet + test (mm-switch)
+        if: steps.need.outputs.run == 'true'
         working-directory: services/mm-switch
         run: |
           go vet ./...
           go test -race -count=1 ./...
       - name: go test (internal-ebml-fork — separate module)
+        if: steps.need.outputs.run == 'true'
         working-directory: services/mm-switch/internal-ebml-fork
         run: go test -race -count=1 ./...
       - name: summary
+        if: steps.need.outputs.run == 'true'
         run: |
           echo "## go-test: mm-switch + ebml-fork passed (-race)" >> "$GITHUB_STEP_SUMMARY"
 
@@ -175,14 +277,23 @@ jobs:
         working-directory: web
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2   # the plan compares with the commit before
+      - uses: ./.github/actions/needed
+        id: need
+        with:
+          check: web-test
       - uses: actions/setup-node@v4
+        if: steps.need.outputs.run == 'true'
         with:
           node-version: 20
           cache: npm
           cache-dependency-path: web/package-lock.json
       - name: install
+        if: steps.need.outputs.run == 'true'
         run: npm ci
       - name: check generated API types are fresh
+        if: steps.need.outputs.run == 'true'
         # Regenerate from the checked-in OpenAPI contract and fail on drift, so
         # the hand-written SDK types stay validated against the spec (the
         # parity test-d in @matrixmedia/client asserts they match).
@@ -191,6 +302,7 @@ jobs:
           git diff --exit-code -- packages/client/src/generated/ \
             || { echo "::error::web/packages/client/src/generated is stale — run 'npm run gen:types' in web/"; exit 1; }
       - name: build packages
+        if: steps.need.outputs.run == 'true'
         # The SDK packages resolve each other through their dist/ entry points
         # (package.json main/module), so widget/react tests fail with "Failed
         # to resolve entry for package @matrixmedia/client" on a fresh checkout
@@ -207,4 +319,5 @@ jobs:
             --workspace=packages/mm-dashboard \
             --workspace=examples/react-app
       - name: test (all workspaces)
+        if: steps.need.outputs.run == 'true'
         run: npm test

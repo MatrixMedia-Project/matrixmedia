@@ -615,6 +615,11 @@ services:
       MM_SWITCH_UDP_START: '50100'
       MM_SWITCH_UDP_END: '50300'
       MM_SWITCH_AUTH_SECRET: ${MM_SWITCH_AUTH_SECRET:?missing in .env.secrets}
+      # Where mm-switch asks whose stream key OBS or another encoder sent (WHIP). Without the
+      # address every such stream is refused with 502. mm-core accepts the question from the
+      # docker network, or, once MM_ALERT_WEBHOOK_TOKEN is set, only with that same token.
+      MM_CORE_INTERNAL_URL: http://mm-core:6167
+      MM_CORE_INTERNAL_TOKEN: ${MM_ALERT_WEBHOOK_TOKEN:-}
       # Live captions (P2): tap programme audio when the streamer opts in
       # and POST windows to the mm-live-engine companion. Off keeps the
       # switch exactly as before (no taps, no engine traffic).

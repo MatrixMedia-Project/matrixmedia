@@ -138,6 +138,7 @@ services:
       MM_SWITCH_STUN: "stun:stun.l.google.com:19302"
       MM_SWITCH_AUTH_SECRET: "${MM_SWITCH_SECRET:?set MM_SWITCH_SECRET in .env}"  # must match mm-core
       MM_SWITCH_PRIVATE_VIEWER_LIST: "true"        # the list of viewers needs a login
+      MM_CORE_INTERNAL_URL: "http://mm-core:6167"  # asks mm-core whose stream key OBS sent
     restart: unless-stopped
 
   # ---------- PostgreSQL ----------
@@ -488,6 +489,7 @@ spec:
 Key points for Kubernetes:
 - Put `MM_SWITCH_AUTH_SECRET` (`openssl rand -hex 32`) into the Secret `mm-core-secrets`. Both services need the same value: mm-switch is reachable on the node's network and must know which requests come from mm-core
 - mm-switch uses `hostNetwork: true` — the pod binds directly to the node's network
+- OBS and other encoders need mm-switch to ask mm-core whose stream key they send. Set `MM_CORE_INTERNAL_URL` on mm-switch to an address of mm-core that the node can reach, and the same secret value as `MM_ALERT_WEBHOOK_TOKEN` on mm-core and `MM_CORE_INTERNAL_TOKEN` on mm-switch: with `hostNetwork` the question may come from a public address, which mm-core refuses without a token
 - Schedule mm-switch on a node with a known public IP (use `nodeSelector` or `nodeAffinity`)
 - mm-core goes behind a standard Ingress / Gateway
 - Use managed PostgreSQL (not in-cluster) for production

@@ -79,6 +79,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so only where payments are set up.
 
 ### Fixed
+- **OBS and other encoders can stream to a server set up with the installer.** Every such stream was refused with
+  502: mm-switch was not told where to ask whose stream key it is. The installer, the all-in-one image, the
+  example and the manual guide now set `MM_CORE_INTERNAL_URL`, and `MM_CORE_INTERNAL_TOKEN` where mm-core wants a
+  token (`MM_ALERT_WEBHOOK_TOKEN`). An installed server gets both with `mmctl upgrade --to`. With a setup of your
+  own, add them to mm-switch.
 - **The end of a broadcast is carried out to its end.** It stopped half-way when whoever had asked for it hung up:
   the host's app, an administrator's browser, or mm-switch for OBS, which waits five seconds and does not ask
   again. Then viewers saw the broadcast as live for about ten minutes more, or its end and its recording were

@@ -495,7 +495,7 @@ func TestCaptionsAreWhereTheSoundIsAlthoughTheFileBeginsLate(t *testing.T) {
 	}
 }
 
-// The library's own way to end took a second of a whole processor for these (see finishPictures).
+// The library we had before took a second of a whole processor to end these.
 func TestARecordingEndsQuickly(t *testing.T) {
 	t.Setenv("PATH", "")
 	best := time.Hour

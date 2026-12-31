@@ -83,6 +83,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   carries, it sends packets of nothing but padding. mm-switch took them for the beginning of the next picture and
   lost that one, and with it everything up to the next full picture. 0.13.0 has this fault too. Recordings made
   before are not repaired.
+- **Recordings of slides and still screens keep their pictures.** A picture went into the recording only when the
+  next one arrived. One that stayed for more than half a minute was lost, and so was nearly every picture that came
+  more than half a second after a packet of padding. The last picture before a pause or a new connection was always
+  lost. Now a picture is written as soon as it is complete. After a disturbance of the line, recordings with a
+  camera find back to the picture sooner, too. Recordings made before are not repaired.
 - **Recordings: after a mute the sound stays with the picture.** Our Android app sends no sound while its
   microphone is muted, and its clock stands still meanwhile. After a mute of 30 seconds, all the sound that
   followed was 30 seconds too early in the recording. Recordings that exist already are not repaired. Whoever

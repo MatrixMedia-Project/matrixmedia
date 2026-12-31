@@ -161,8 +161,7 @@ func TestTheRecordingCarriesOnAcrossARepublish(t *testing.T) {
 			old.ingest(&oldWin, "video", pkt)
 		}
 	}
-	// Frame 9 waits in the sample builder for the next packet; 0-8 are written.
-	waitUntil(t, 3*time.Second, "pre-hold frames written", func() bool { return len(capture.snapshot()) == 9 })
+	waitUntil(t, 3*time.Second, "pre-hold frames written", func() bool { return len(capture.snapshot()) == 10 })
 	if _, err := ms.HoldProgramme("stream-a", old, holdPublisherGone); err != nil {
 		t.Fatalf("HoldProgramme: %v", err)
 	}

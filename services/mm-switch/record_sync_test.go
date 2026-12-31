@@ -97,6 +97,13 @@ func newRecordingRig(t *testing.T, mime string) *recordingRig {
 	return r
 }
 
+// newLongRecordingRig is for tests that read the .webm only. Without ffmpeg nothing is converted
+// behind them: that is done one after the other, and tests that wait for an MP4 would wait for all.
+func newLongRecordingRig(t *testing.T, mime string) *recordingRig {
+	t.Setenv("PATH", "")
+	return newRecordingRig(t, mime)
+}
+
 // deliver hands the packets over in the order they arrive.
 func (r *recordingRig) deliver(parts ...[]arrival) {
 	var all []arrival
@@ -242,6 +249,29 @@ func TestFillerCostsNoPictures(t *testing.T) {
 	}
 }
 
+// The same with slides, or a screen on which little happens: the next picture comes long after the
+// filler.
+func TestFillerCostsNoSlides(t *testing.T) {
+	for _, apart := range []int{400, 520, 1_000, 3_000} {
+		for _, n := range []int{1, 2, 25} {
+			t.Run(fmt.Sprint(apart, " ", n), func(t *testing.T) {
+				r := newLongRecordingRig(t, "video/VP8")
+				h := &host{videoSeq: 65_500, videoRTP: 9_000}
+				video, audio := every(apart, 0, 0, h.video(0, 30_000, 0)), h.audio(0, 30_000)
+				var after []int
+				for i := 0; i < len(video); i += 2 {
+					after = append(after, video[i].captured)
+				}
+				r.deliver(numbered(video, n, after...), audio)
+				pictures, sounds := r.finish()
+				expectAll(t, "pictures", pictures, video)
+				expectAll(t, "sounds", sounds, audio)
+				expectTogether(t, pictures, sounds, 0, 30_000)
+			})
+		}
+	}
+}
+
 // Filler does not hide a loss: without its reference a picture must not be written.
 func TestALostPictureBetweenFillerIsStillNoticed(t *testing.T) {
 	r := newRecordingRig(t, "video/VP8")
@@ -256,6 +286,115 @@ func TestALostPictureBetweenFillerIsStillNoticed(t *testing.T) {
 			t.Fatalf("the picture of %d ms is in the file, but it needs the lost one of 1000 ms", ms)
 		}
 	}
+}
+
+func TestALostSlideBetweenFillerIsStillNoticed(t *testing.T) {
+	r := newLongRecordingRig(t, "video/VP8")
+	h := &host{}
+	video, audio := every(1_000, 0, 0, h.video(0, 30_000, 0, 20_000)), h.audio(0, 30_000)
+	sent := numbered(video, 3, 9_000, 10_000, 11_000)
+	r.deliver(slices.DeleteFunc(sent, func(a arrival) bool { return a.captured == 10_000 && len(a.pkt.Payload) > 0 }), audio)
+	pictures, _ := r.finish()
+	expectAll(t, "pictures", pictures, append(slices.Clone(video[:10]), video[20:]...))
+	for ms := 10_000; ms < 20_000; ms += 1_000 {
+		if _, ok := pictures[ms]; ok {
+			t.Fatalf("the picture of %d ms is in the file, but it needs the lost one of 10000 ms", ms)
+		}
+	}
+}
+
+// After a loss comes a keyframe, and filler stands between the two: the keyframe is kept.
+func TestAKeyframeBehindALossAndFillerIsKept(t *testing.T) {
+	for _, apart := range []int{40, 1_000} {
+		for _, n := range []int{1, 2, 3} {
+			t.Run(fmt.Sprint(apart, " ", n), func(t *testing.T) {
+				r := newLongRecordingRig(t, "video/VP8")
+				h := &host{}
+				lost, key := 10*apart, 11*apart
+				video, audio := every(apart, 0, 0, h.video(0, 30*apart, 0, key)), h.audio(0, 30*apart)
+				sent := numbered(video, n, lost)
+				r.deliver(slices.DeleteFunc(sent, func(a arrival) bool { return a.captured == lost && len(a.pkt.Payload) > 0 }), audio)
+				pictures, _ := r.finish()
+				expectAll(t, "pictures", pictures, append(slices.Clone(video[:10]), video[11:]...))
+			})
+		}
+	}
+}
+
+// Without PictureIDs only the packet numbers tell whether a picture is missing. Filler is none.
+func TestFillerIsNoLossWithoutPictureIDs(t *testing.T) {
+	for _, apart := range []int{40, 1_000} {
+		t.Run(fmt.Sprint(apart), func(t *testing.T) {
+			r := newLongRecordingRig(t, "video/VP8")
+			h := &host{}
+			video, audio := every(apart, 0, 0, h.video(0, 30*apart, 0)), h.audio(0, 30*apart)
+			sent := numbered(video, 2, 5*apart, 6*apart, 20*apart)
+			for _, a := range sent {
+				if len(a.pkt.Payload) > 0 {
+					a.pkt.Payload = append([]byte{0x10}, a.pkt.Payload[4:]...)
+				}
+			}
+			r.deliver(sent, audio)
+			pictures, _ := r.finish()
+			expectAll(t, "pictures", pictures, video)
+		})
+	}
+}
+
+// Filler that arrives after the next picture, or never.
+func TestFillerThatComesLateOrNever(t *testing.T) {
+	for _, apart := range []int{40, 1_000} {
+		for _, late := range []int{apart + 10, 3*apart + 10, 1_000_000} {
+			t.Run(fmt.Sprint(apart, " ", late), func(t *testing.T) {
+				r := newLongRecordingRig(t, "video/VP8")
+				h := &host{}
+				video, audio := every(apart, 0, 0, h.video(0, 60*apart, 0)), h.audio(0, 60*apart)
+				sent := numbered(video, 1, 10*apart, 11*apart, 30*apart)
+				for i := range sent {
+					if len(sent[i].pkt.Payload) == 0 {
+						sent[i].atMs += late
+					}
+				}
+				sent = slices.DeleteFunc(sent, func(a arrival) bool { return a.atMs > 60*apart })
+				r.deliver(sent, audio)
+				pictures, sounds := r.finish()
+				expectAll(t, "pictures", pictures, video)
+				expectTogether(t, pictures, sounds, 0, 60*apart)
+			})
+		}
+	}
+}
+
+// A recording that begins while the screen stands still may get filler first. It has the time of a
+// picture from long ago, and says nothing about the place of the next one.
+func TestARecordingThatBeginsWithFiller(t *testing.T) {
+	r := newLongRecordingRig(t, "video/VP8")
+	h := &host{}
+	old := h.video(0, 40)
+	video, audio := h.video(9_000, 14_000, 9_000), h.audio(8_000, 14_000)
+	filler := old[0]
+	filler.atMs, filler.pkt.Payload, filler.pkt.Padding, filler.pkt.PaddingSize = 8_100, nil, true, 255
+	r.deliver([]arrival{filler}, video, audio)
+	pictures, sounds := r.finish()
+	expectAll(t, "pictures", pictures, video)
+	expectTogether(t, pictures, sounds, 9_000, 14_000)
+}
+
+// A slide that is lost first and repaired 400 ms later, behind filler, is not lost.
+func TestARepairedSlideBehindFillerIsKept(t *testing.T) {
+	r := newLongRecordingRig(t, "video/VP8")
+	h := &host{}
+	video, audio := every(1_000, 0, 0, h.video(0, 30_000, 0)), h.audio(0, 30_000)
+	sent := numbered(video, 2, 9_000, 10_000, 11_000)
+	for i := range sent {
+		if sent[i].captured == 10_000 && len(sent[i].pkt.Payload) > 0 {
+			sent[i].atMs += 400
+		}
+	}
+	r.deliver(sent, audio)
+	pictures, sounds := r.finish()
+	expectAll(t, "pictures", pictures, video)
+	expectTogether(t, pictures, sounds, 0, 30_000)
 }
 
 // The picture comes back later than the sound after each pause (it waits for a keyframe),

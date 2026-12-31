@@ -12,8 +12,9 @@ import (
 )
 
 // vp8RecordingSHA256 is of the file the recorder wrote for these packets when VP8 was the only
-// video it knew. Change it only together with a wanted change of VP8 recordings.
-const vp8RecordingSHA256 = "f19d25292245cfc01ed79a6253c8a29d3e3f73b6435e842e9dcd1068cc169023"
+// video it knew, and with the last picture before the pause and before the re-publish, which got
+// lost then. Change it only together with a wanted change of VP8 recordings.
+const vp8RecordingSHA256 = "cca646c18d17b2154fe53d08546da854c684f0d95f3381201656846e56765634"
 
 func TestAVP8RecordingIsTheSameFileAsEver(t *testing.T) {
 	r := newRecordingRig(t, "video/VP8")

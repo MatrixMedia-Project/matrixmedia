@@ -568,6 +568,100 @@ async fn search_skips_suspended_hosts() {
     drop_recording(&pool, &vod_id).await;
 }
 
+/// What is only for people whom its creator lets in is not for others to find, title and all. What
+/// costs money is: whoever finds it can pay.
+#[tokio::test]
+async fn search_skips_what_is_only_for_people_let_in() {
+    let _g = lock().lock().await;
+    let Some(pool) = try_pool().await else { return };
+    ensure_migrations(&pool).await;
+    let origin = unique_origin("letin");
+    let host = format!("@nova:{origin}");
+    catalog_db::upsert_entry(&pool, &catalog_db::room_entry(&origin, "!room:test", "Channel"))
+        .await
+        .expect("channel");
+    let id = |level: i32| format!("r{level}-{origin}");
+    for level in [2, 3, 4] {
+        insert_ready_recording(&pool, &id(level)).await;
+        sqlx::query("UPDATE mm_recordings SET host_user_id = $2, min_tier_level = $3 WHERE id = $1")
+            .bind(id(level))
+            .bind(&host)
+            .bind(level)
+            .execute(&pool)
+            .await
+            .expect("a recording for a level");
+        let mut vod = entry(&origin, &id(level), "vod");
+        vod.title = Some("Wombat Dinner".to_string());
+        vod.host_user_id = Some(host.clone());
+        vod.min_tier_level = Some(level);
+        catalog_db::upsert_entry(&pool, &vod).await.expect("seed");
+    }
+    // A broadcast with the creator's default level, which is stored beside it.
+    let live_id = format!("live3-{origin}");
+    insert_listed_stream(&pool, &live_id).await;
+    sqlx::query("UPDATE mm_streams SET host_user_id = $2 WHERE id = $1")
+        .bind(&live_id)
+        .bind(&host)
+        .execute(&pool)
+        .await
+        .expect("a broadcast of the host");
+    sqlx::query(
+        "INSERT INTO mm_content_gates (content_type, content_id, creator_user_id, min_tier_level)
+         VALUES ('stream', $1, $2, 3)",
+    )
+    .bind(&live_id)
+    .bind(&host)
+    .execute(&pool)
+    .await
+    .expect("its level");
+    let mut live = entry(&origin, &live_id, "live");
+    live.title = Some("Wombat Dinner".to_string());
+    live.host_user_id = Some(host.clone());
+    catalog_db::upsert_entry(&pool, &live).await.expect("seed");
+    let find = async || {
+        let rows = catalog_db::search(
+            &pool, &origin, "wombat", None, None, None, None, "@viewer:test", false, 10, 0,
+        );
+        let mut found: Vec<_> = rows.await.unwrap().into_iter().map(|r| r.resource_id).collect();
+        found.sort();
+        found
+    };
+    let all = [live_id.clone(), id(2), id(3), id(4)];
+    assert_eq!(find().await, all);
+    let tier: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO mm_subscription_tiers (creator_user_id, tier_level, name, price_cents, needs_approval)
+         VALUES ($1, 3, 'Family', 0, true) RETURNING id",
+    )
+    .bind(&host)
+    .fetch_one(&pool)
+    .await
+    .expect("tier");
+    assert_eq!(find().await, [id(2)]);
+    sqlx::query("UPDATE mm_subscription_tiers SET is_active = false WHERE id = $1")
+        .bind(tier)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(find().await, [id(2)], "a removed tier does not open what was made for it");
+    let open: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO mm_subscription_tiers (creator_user_id, tier_level, name, price_cents)
+         VALUES ($1, 4, 'Anybody', 0) RETURNING id",
+    )
+    .bind(&host)
+    .fetch_one(&pool)
+    .await
+    .expect("open tier");
+    assert_eq!(find().await, all, "and an open one above it does");
+
+    sqlx::query("DELETE FROM mm_subscription_tiers WHERE id IN ($1, $2)").bind(tier).bind(open).execute(&pool).await.ok();
+    sqlx::query("DELETE FROM mm_content_gates WHERE content_id = $1").bind(&live_id).execute(&pool).await.ok();
+    sqlx::query("DELETE FROM mm_public_catalogue WHERE origin_server = $1").bind(&origin).execute(&pool).await.ok();
+    for level in [2, 3, 4] {
+        drop_recording(&pool, &id(level)).await;
+    }
+    drop_stream(&pool, &live_id).await;
+}
+
 /// M9: tombstoning a key that has no row writes no tombstone (a stream that was never
 /// catalogued must not be exported as deleted, and the table must not grow for it).
 #[tokio::test]

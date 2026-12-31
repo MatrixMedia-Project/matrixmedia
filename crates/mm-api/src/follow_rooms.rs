@@ -289,25 +289,36 @@ async fn fan_out(
     }
 }
 
-/// Is anybody asked for a tier? Without subscriptions everybody may watch, whatever tier is
-/// stored, so everybody is told.
-fn tiers_count(state: &SharedState) -> bool {
-    state.entitlement_service.is_some()
+/// The tier that nobody has.
+const NOBODY: i32 = i32::MAX;
+
+/// Without subscriptions everybody may watch, whatever tier is stored, so everybody is told. Not
+/// of what is only for people whom the creator has let in: nobody may watch that then.
+fn tier_without_subscriptions(only_let_in: bool) -> i32 {
+    if only_let_in { NOBODY } else { 0 }
 }
 
 /// The tier a follower needs for a recording, as stored now; `None` when it was hidden or
 /// deleted. Its own tier is the whole answer, it includes the stream's from the start.
 async fn tier_of_video(state: &SharedState, recording_id: &str) -> Result<Option<i32>, MMError> {
-    let recording = state.db.get_recording(recording_id).await?.filter(|r| r.status == "ready");
-    Ok(recording.map(|r| r.min_tier_level.filter(|_| tiers_count(state)).unwrap_or(0)))
+    match state.db.get_recording(recording_id).await?.filter(|r| r.status == "ready") {
+        None => Ok(None),
+        Some(r) if state.entitlement_service.is_some() => Ok(Some(r.min_tier_level.unwrap_or(0))),
+        Some(r) => {
+            mm_db::monetization_db::only_let_in(&state.db_pool, &r.host_user_id, r.min_tier_level)
+                .await
+                .map(|closed| Some(tier_without_subscriptions(closed)))
+        }
+    }
 }
 
 /// The tier a follower needs for a stream, as stored now.
 async fn tier_of_stream(state: &SharedState, stream_id: &str) -> Result<i32, MMError> {
-    if !tiers_count(state) {
-        return Ok(0);
+    if state.entitlement_service.is_some() {
+        return Ok(crate::client::tier_to_watch(state, stream_id).await?.unwrap_or(0));
     }
-    Ok(crate::client::tier_to_watch(state, stream_id).await?.unwrap_or(0))
+    let closed = mm_db::monetization_db::stream_only_let_in(&state.db_pool, stream_id).await?;
+    Ok(tier_without_subscriptions(closed))
 }
 
 /// The tier a follower needs now for what `update` tells; `None` when the stream has ended, or

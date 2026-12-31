@@ -13,6 +13,8 @@ import { DataTable } from '../components/studio/DataTable';
 import { StatusPill } from '../components/studio/StatusPill';
 import { TermsLinks } from '../components/TermsLinks';
 import { NewFreeTier } from '../components/NewFreeTier';
+import { PeopleWhoAsk } from '../components/PeopleWhoAsk';
+import { WhoCanJoin } from '../components/WhoCanJoin';
 
 function formatPrice(cents: number, currency: string): string {
   if (cents === 0) return 'Free';
@@ -143,8 +145,10 @@ export function MyTiers() {
         </div>
       )}
 
+      <PeopleWhoAsk canBeAsked={tiers.some((t) => t.needs_approval)} />
+
       <DataTable
-        columns={['Level', 'Name', 'Price', 'Badge', 'Source', 'Action']}
+        columns={['Level', 'Name', 'Price', 'Who can join', 'Badge', 'Source', 'Action']}
         emptyTitle="No tiers"
       >
         {tiers.map((t) => (
@@ -159,6 +163,9 @@ export function MyTiers() {
               )}
             </td>
             <td>{formatPrice(t.price_cents, t.currency)}</td>
+            <td>
+              <WhoCanJoin tier={t} onChanged={refresh} />
+            </td>
             <td>
               {t.badge_url ? (
                 <img src={t.badge_url} alt={`${t.name} badge`} className="tier-badge-img" />

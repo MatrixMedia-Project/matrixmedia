@@ -1516,28 +1516,20 @@ impl Database for PgDatabase {
         description: Option<&str>,
         badge_url: Option<&str>,
     ) -> Result<SubscriptionTier, MMError> {
-        let default_perks = serde_json::Value::Array(vec![]);
-        let perks = perks_json.unwrap_or(&default_perks);
-        sqlx::query_as::<_, SubscriptionTier>(
-            "INSERT INTO mm_subscription_tiers
-                (creator_user_id, room_id, name, price_cents, tier_level, description,
-                 perks_json, badge_url)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-             RETURNING id, creator_user_id, room_id, name, description, price_cents, currency,
-                       tier_level, perks_json, badge_url, is_active, stripe_price_id,
-                       permissions, created_at, updated_at",
-        )
-        .bind(creator_user_id)
-        .bind(room_id)
-        .bind(name)
-        .bind(price_cents)
-        .bind(tier_level)
-        .bind(description)
-        .bind(perks)
-        .bind(badge_url)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(db_err)
+        let mut conn = self.pool.acquire().await.map_err(db_err)?;
+        let tier = crate::monetization_db::NewTier {
+            creator_user_id,
+            room_id,
+            tier_level,
+            name,
+            price_cents,
+            perks: perks_json.cloned().unwrap_or_else(|| serde_json::json!([])),
+            description,
+            badge_url,
+            permissions: serde_json::json!({}),
+            needs_approval: false,
+        };
+        crate::monetization_db::insert_tier(&mut conn, &tier).await
     }
 
     async fn list_tiers_for_room(

@@ -559,6 +559,37 @@ async fn without_a_monetization_backend_no_gate_applies_but_membership_does() {
     }
 }
 
+/// What the host has made only for people they let in was never for sale. It stays closed, also when
+/// its level is the host's default, which is stored beside the stream.
+#[tokio::test]
+async fn without_a_monetization_backend_what_is_for_people_let_in_stays_closed() {
+    let pool = pool_or_skip!("without_a_monetization_backend_what_is_for_people_let_in_stays_closed");
+    let f = fixture(&pool, "no-backend-let-in").await;
+    sqlx::query(
+        "INSERT INTO mm_subscription_tiers (creator_user_id, tier_level, name, price_cents, needs_approval)
+         VALUES ($1, 3, 'Family', 0, true)",
+    )
+    .bind(&f.host.0)
+    .execute(&f.pool)
+    .await
+    .expect("a tier people are let into");
+    let member = f.member("viewer");
+    let gate = ViewerGate { entitlements: None, monetization_enabled: false, payments_pool: None, ..f.gate() };
+    let mut closed = Vec::new();
+    for (level, beside) in [(2, false), (3, false), (2, true), (3, true)] {
+        let stream = f.stream((!beside).then_some(level)).await;
+        if beside {
+            f.db.create_content_gate("stream", &stream.id, &f.host.0, level, 0).await.expect("gate");
+        }
+        let join = outcome(authorize_viewer(&gate, &stream.id, &member).await).await;
+        if join != Outcome::Admitted {
+            assert_eq!(refused(&join), (StatusCode::PAYMENT_REQUIRED, "MM_TIER_TOO_LOW"));
+            closed.push((level, beside));
+        }
+    }
+    assert_eq!(closed, [(3, false), (3, true)]);
+}
+
 #[tokio::test]
 async fn an_ended_stream_is_gone_on_both() {
     let pool = pool_or_skip!("an_ended_stream_is_gone_on_both");

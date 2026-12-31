@@ -501,6 +501,8 @@ export interface CreatorTier {
   perks: string[] | unknown;
   /** Chat badge image for subscribers of this tier (TWITCH-65). */
   badge_url: string | null;
+  /** The creator lets people in. Only a tier that costs nothing has it. Missing on an older server. */
+  needs_approval?: boolean;
   active: boolean;
 }
 
@@ -538,17 +540,24 @@ export async function listMyTiers(): Promise<CreatorTier[]> {
 }
 
 /**
- * A tier that costs nothing, for all rooms. Whoever takes it can do everything a member can.
- * 409 with a reason when the level has, or had, a tier.
+ * A tier that costs nothing, for all rooms. Whoever has it can do everything a member can.
+ * 409 with a reason when the level has, or had, a tier; 400 when a tier that anybody can get
+ * would stand above one that the creator lets people into.
  */
-export function createFreeTier(tier: { level: number; name: string; description: string }): Promise<unknown> {
-  const { level, name, description } = tier;
+export function createFreeTier(tier: {
+  level: number;
+  name: string;
+  description: string;
+  needsApproval: boolean;
+}): Promise<unknown> {
+  const { level, name, description, needsApproval } = tier;
   return clientRequest('/creator/tiers', {
     method: 'POST',
     body: JSON.stringify({
       tier_level: level,
       name,
       price_cents: 0,
+      needs_approval: needsApproval,
       ...(description ? { description } : {}),
       permissions: {
         can_read: true,
@@ -562,6 +571,40 @@ export function createFreeTier(tier: { level: number; name: string; description:
       },
     }),
   });
+}
+
+/** Who can join a free tier: anybody, or only whom the creator lets in. Whoever has it keeps it. */
+export function setTierNeedsApproval(tierId: string, needsApproval: boolean): Promise<unknown> {
+  return clientRequest(`/creator/tiers/${encodeURIComponent(tierId)}`, {
+    method: 'PUT',
+    body: JSON.stringify({ needs_approval: needsApproval }),
+  });
+}
+
+/** Somebody who asks to be let into a free tier. */
+export interface TierRequest {
+  id: string;
+  user_id: string;
+  tier_id: string;
+  tier_name: string;
+  tier_level: number;
+  note: string | null;
+  /** Unix seconds. */
+  asked_at: number;
+}
+
+export async function listTierRequests(): Promise<TierRequest[]> {
+  const r = await request<{ requests: TierRequest[] }>('/tier-requests');
+  return r.requests;
+}
+
+export function answerTierRequest(id: string, yes: boolean): Promise<unknown> {
+  return request(`/tier-requests/${encodeURIComponent(id)}/${yes ? 'accept' : 'decline'}`, { method: 'POST' });
+}
+
+/** Ends somebody's free subscription. The server refuses it for one that is paid for. */
+export function removeFreeSubscriber(subscriptionId: string): Promise<unknown> {
+  return request(`/subscribers/${encodeURIComponent(subscriptionId)}/remove`, { method: 'POST' });
 }
 
 export function adoptPlatformTier(

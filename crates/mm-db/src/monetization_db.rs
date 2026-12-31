@@ -307,6 +307,101 @@ pub async fn tier_to_watch(
         .map_err(db_err)
 }
 
+/// A tier to be made, see [`insert_tier`].
+pub struct NewTier<'a> {
+    pub creator_user_id: &'a str,
+    /// `None`: for all rooms of the creator.
+    pub room_id: Option<&'a str>,
+    pub tier_level: i32,
+    pub name: &'a str,
+    pub price_cents: i64,
+    pub perks: serde_json::Value,
+    pub description: Option<&'a str>,
+    pub badge_url: Option<&'a str>,
+    pub permissions: serde_json::Value,
+    /// The creator lets people in. Only for a tier that costs nothing.
+    pub needs_approval: bool,
+}
+
+/// Makes a tier, all of it in one write: a private one is never open for a moment.
+pub async fn insert_tier(
+    conn: &mut sqlx::PgConnection,
+    tier: &NewTier<'_>,
+) -> Result<SubscriptionTier, MMError> {
+    sqlx::query_as::<_, SubscriptionTier>(
+        "INSERT INTO mm_subscription_tiers
+            (creator_user_id, room_id, name, price_cents, tier_level, description,
+             perks_json, badge_url, permissions, needs_approval)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+         RETURNING id, creator_user_id, room_id, name, description, price_cents, currency,
+                   tier_level, perks_json, badge_url, is_active, stripe_price_id,
+                   permissions, created_at, updated_at",
+    )
+    .bind(tier.creator_user_id)
+    .bind(tier.room_id)
+    .bind(tier.name)
+    .bind(tier.price_cents)
+    .bind(tier.tier_level)
+    .bind(tier.description)
+    .bind(&tier.perks)
+    .bind(tier.badge_url)
+    .bind(&tier.permissions)
+    .bind(tier.needs_approval)
+    .fetch_one(conn)
+    .await
+    .map_err(db_err)
+}
+
+/// The condition that something of `host` for `level` is only for people whom the creator has let
+/// in: they have a tier like that at this level or below it, and no other tier opens the level. A
+/// removed one counts, what was made for it is still there. Both are pasted into the SQL as they are: column names and placeholders
+/// only, never input.
+pub fn only_let_in_sql(host: &str, level: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM mm_subscription_tiers li
+                   WHERE li.creator_user_id = {host} AND li.needs_approval
+                     AND li.tier_level BETWEEN 1 AND {level})
+          AND NOT EXISTS (SELECT 1 FROM mm_subscription_tiers op
+                           WHERE op.creator_user_id = {host} AND op.is_active
+                             AND NOT op.needs_approval AND op.tier_level >= {level}))"
+    )
+}
+
+/// SQL: what [`TIER_TO_WATCH`] says of the stream `s`, whether or not anybody is asked for it now.
+/// `s` is pasted as it is: an alias only, never input.
+pub fn stored_stream_tier_sql(s: &str) -> String {
+    format!(
+        "GREATEST({s}.min_tier_level,
+                  (SELECT g.min_tier_level FROM mm_content_gates g
+                    WHERE g.content_type = 'stream' AND g.content_id = {s}.id))"
+    )
+}
+
+/// The condition [`only_let_in_sql`] for the stream `s`.
+pub fn stream_only_let_in_sql(s: &str) -> String {
+    only_let_in_sql(&format!("{s}.host_user_id"), &stored_stream_tier_sql(s))
+}
+
+/// Is the stream only for people whom its host has let in? One that does not exist is an error.
+pub async fn stream_only_let_in(pool: &PgPool, stream_id: &str) -> Result<bool, MMError> {
+    let condition = stream_only_let_in_sql("s");
+    sqlx::query_scalar(&format!("SELECT {condition} FROM mm_streams s WHERE s.id = $1"))
+        .bind(stream_id)
+        .fetch_one(pool)
+        .await
+        .map_err(db_err)
+}
+
+/// [`only_let_in_sql`], asked for one thing.
+pub async fn only_let_in(pool: &PgPool, host: &str, level: Option<i32>) -> Result<bool, MMError> {
+    sqlx::query_scalar(&format!("SELECT {}", only_let_in_sql("$1", "$2::int")))
+        .bind(host)
+        .bind(level)
+        .fetch_one(pool)
+        .await
+        .map_err(db_err)
+}
+
 /// PostgreSQL implementation of MonetizationDb.
 pub struct PgMonetizationDb {
     pool: PgPool,

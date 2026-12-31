@@ -285,12 +285,14 @@ const CACHE_KEY: &str = "hourly";
 
 /// The live-row rule for a local stream, as `AND …` conditions: discoverable and not
 /// E2EE (what `catalog_db::live_entry_for_stream` checks), its room a listed channel
-/// (a local `kind=room` row for the room's matrix id), host not suspended. `stream`
+/// (a local `kind=room` row for the room's matrix id), host not suspended, and not only
+/// for people whom the host has let in. `stream`
 /// aliases `mm_streams`, `room` its `mm_rooms` row, and `origin_param` is the
 /// placeholder bound to this server's name. All three are pasted into the SQL as they
 /// are: pass string literals only, never input. Trending and related use the one rule.
 pub(crate) fn live_row_rule_sql(stream: &str, room: &str, origin_param: &str) -> String {
     let (s, m, o) = (stream, room, origin_param);
+    let only_let_in = mm_db::monetization_db::stream_only_let_in_sql(s);
     format!(
         "
                AND {s}.discoverable AND NOT {s}.e2ee_enabled
@@ -298,7 +300,8 @@ pub(crate) fn live_row_rule_sql(stream: &str, room: &str, origin_param: &str) ->
                            WHERE lr_ch.origin_server = {o} AND lr_ch.kind = 'room'
                              AND lr_ch.resource_id = {m}.matrix_room_id)
                AND NOT EXISTS (SELECT 1 FROM mm_user_moderation lr_u
-                               WHERE lr_u.user_id = {s}.host_user_id AND lr_u.suspended)"
+                               WHERE lr_u.user_id = {s}.host_user_id AND lr_u.suspended)
+               AND NOT {only_let_in}"
     )
 }
 

@@ -19,6 +19,7 @@ use mm_core::error::{ErrorCode, MMError};
 use crate::error::ApiError;
 use crate::middleware::AuthUser;
 use crate::state::SharedState;
+use crate::tier_requests::{check_ladder, hold_ladder};
 
 pub fn routes(state: SharedState) -> Router {
     Router::new()
@@ -464,7 +465,8 @@ async fn list_my_tiers(
     let room_specific = if let Some(room) = q.room_id.as_deref() {
         sqlx::query(
             "SELECT id, creator_user_id, room_id, name, description, tier_level, price_cents,
-                    currency, perks_json, permissions, badge_url, is_active, created_at
+                    currency, perks_json, permissions, badge_url, needs_approval, is_active,
+                    created_at
              FROM mm_subscription_tiers
              WHERE creator_user_id = $1 AND room_id = $2 AND is_active = true
              ORDER BY tier_level ASC",
@@ -484,14 +486,16 @@ async fn list_my_tiers(
         sqlx::query(
             "WITH own AS (
                  SELECT id, creator_user_id, room_id, name, description, tier_level, price_cents,
-                        currency, perks_json, permissions, badge_url, is_active, created_at
+                        currency, perks_json, permissions, badge_url, needs_approval, is_active,
+                    created_at
                  FROM mm_subscription_tiers
                  WHERE creator_user_id = $1 AND room_id IS NULL AND is_active = true
              )
              SELECT * FROM own
              UNION ALL
              SELECT id, creator_user_id, room_id, name, description, tier_level, price_cents,
-                    currency, perks_json, permissions, badge_url, is_active, created_at
+                    currency, perks_json, permissions, badge_url, needs_approval, is_active,
+                    created_at
              FROM mm_subscription_tiers
              WHERE creator_user_id IS NULL AND room_id IS NULL AND is_active = true
                AND tier_level NOT IN (SELECT tier_level FROM own)
@@ -522,6 +526,7 @@ async fn list_my_tiers(
                 "perks": r.try_get::<serde_json::Value, _>("perks_json").unwrap_or(json!([])),
                 "permissions": r.try_get::<serde_json::Value, _>("permissions").unwrap_or(json!({})),
                 "badge_url": r.try_get::<Option<String>, _>("badge_url").unwrap_or(None),
+                "needs_approval": r.try_get::<bool, _>("needs_approval").unwrap_or(true),
                 "active": r.try_get::<bool, _>("is_active").unwrap_or(false),
             })
         })
@@ -553,6 +558,20 @@ async fn adopt_platform_tier(
 
     let req = body.map(|Json(b)| b).unwrap_or_default();
 
+    let mut tx = pool.begin().await.map_err(|e| MMError::Database(e.to_string()))?;
+    let level: Option<i32> = sqlx::query_scalar(
+        "SELECT tier_level FROM mm_subscription_tiers
+          WHERE id = $1 AND creator_user_id IS NULL AND is_active",
+    )
+    .bind(platform_tier_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
+    if let Some(level) = level {
+        hold_ladder(&mut tx, &auth.user_id.0).await?;
+        check_ladder(&mut tx, &auth.user_id.0, level, false, None).await?;
+    }
+
     let row = sqlx::query(
         // `permissions` MUST be carried across. Without it the adopted tier is
         // created at the column default '{}', which deserializes to deny-all at
@@ -575,9 +594,10 @@ async fn adopt_platform_tier(
     .bind(auth.user_id.0.as_str())
     .bind(platform_tier_id)
     .bind(req.room_id.as_deref())
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
+    tx.commit().await.map_err(|e| MMError::Database(e.to_string()))?;
 
     let row = row.ok_or_else(|| {
         MMError::api(

@@ -246,6 +246,31 @@ async fn a_recording_is_announced_to_those_who_may_watch_it() {
 
 /// Announcements of one creator come one after the other. What a moderator withheld in the
 /// meantime, and what became a paid recording, is looked at again when its turn comes.
+/// Without subscriptions everybody may watch what is for sale elsewhere, and nobody what is only
+/// for people the creator let in. So nobody is told of it.
+#[tokio::test]
+async fn nobody_is_told_of_what_is_for_people_let_in_while_there_are_no_subscriptions() {
+    let rig = rig_or_skip!(false);
+    sqlx::query(
+        "INSERT INTO mm_subscription_tiers (creator_user_id, tier_level, name, price_cents, needs_approval)
+         VALUES ($1, 3, 'Family', 0, true)",
+    )
+    .bind(&rig.host)
+    .execute(&rig.s.pool)
+    .await
+    .expect("a tier people are let into");
+    let follower = rig.follower(0).await;
+    let (family, gold) = (rig.stream(Some(3)).await, rig.stream(Some(2)).await);
+    for stream in [&family, &gold] {
+        mm_api::follow_rooms::spawn_notify_go_live(&rig.s.state, stream, Some("t".into()));
+        rig.s.recording(stream, stream.min_tier_level).await;
+        rig.end(stream).await;
+    }
+    assert!(until(|| !rig.videos(&follower).is_empty()).await);
+    assert_eq!(rig.videos(&follower), [format!("{}_rec1", gold.id)]);
+    assert!(!rig.starts(&follower).contains(&family.id));
+}
+
 #[tokio::test]
 async fn two_ends_of_one_creator_are_announced_one_after_the_other() {
     let rig = rig_or_skip!();

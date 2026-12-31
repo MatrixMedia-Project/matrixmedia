@@ -19,7 +19,8 @@ use crate::state::SharedState;
 use crate::stream_lifecycle::MarkerContext;
 
 /// May this stream be announced? The catalogue gate: `matrix_room_id` is a listed
-/// channel and the host is not suspended. Fails closed.
+/// channel and the host is not suspended. Not when it is only for people whom the
+/// host has let in. Fails closed.
 async fn announceable(
     state: &SharedState,
     stream: &mm_db::models::Stream,
@@ -27,6 +28,14 @@ async fn announceable(
 ) -> bool {
     let pool = crate::guards::catalogue_pool(state);
     let origin = state.config().matrix.server_name.clone();
+    match mm_db::monetization_db::stream_only_let_in(pool, &stream.id).await {
+        Ok(false) => {}
+        Ok(true) => return false,
+        Err(e) => {
+            tracing::warn!(stream_id = %stream.id, error = %e, "directory announce skipped: tiers unknown");
+            return false;
+        }
+    }
     crate::catalogue::stream_catalogable(pool, &origin, matrix_room_id, &stream.host_user_id).await
 }
 

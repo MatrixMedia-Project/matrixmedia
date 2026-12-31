@@ -36,6 +36,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nothing can be paid or charged for that any more. `GET /creator/me/earnings` says how many subscribers pay nothing
   (`subscribers_free`). People with the app from Google Play see and take free tiers also while nothing is sold to
   them.
+- **Free tiers that a creator lets people into.** For each tier that costs nothing the creator chooses who can join:
+  anybody, or only whom they let in (Creator Studio → My Tiers; `needs_approval` in `POST` and
+  `PUT /creator/tiers`). For the second kind people ask, with a few words if they like
+  (`POST /tiers/{tier_id}/request`), and the creator says yes or no under "People who ask"
+  (`GET /creator/me/tier-requests`, then `…/{id}/accept` or `…/{id}/decline`). Nobody gets in another way:
+  subscribing, changing and resuming are refused with 403, which released apps show as an error. The bot tells the
+  creator that somebody asks, at most once an hour, and the person that they are in; a no is not told. Whoever has
+  a level sees everything below it, so the server keeps such tiers above all others, for money too, and above
+  everybody whom the creator has not let in, and says why when it refuses one. What is made for such a tier is
+  not in search or trending and not announced to other servers, and its members have no badge in the chat and no
+  alert in the broadcast. The people in the room still see that there is a broadcast or a recording, with its title,
+  as for every tier. With subscriptions switched off for the server, what is for sale opens to everybody in the room,
+  as before; what is for people let in stays closed for all but its creator. New as well: a creator can take somebody out of a free tier
+  (`POST /creator/me/subscribers/{id}/remove`). Requests go with a closed Matrix account.
 - **A web page in the profile.** Everybody can name a page of their own, on whatever site it is (Creator Studio →
   Profile; `GET/PUT /me/web-page`). Apps read it without a sign-in (`GET /creators/{user_id}/web-page`: the
   address, and the name of the site to show for it). Only `https://` addresses, without a name or password in them,

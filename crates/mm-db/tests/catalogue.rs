@@ -27,6 +27,10 @@ async fn ensure_migrations(pool: &PgPool) {
 /// hosts) act on them.
 const EXPORTER: &str = "exporter.catalogue-test";
 
+/// The database can hold the rows of every test that ran before, oldest first in a list, so no
+/// list here may stop at a page.
+const ALL: i64 = 100_000;
+
 fn lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
@@ -68,7 +72,7 @@ async fn catalogue_upsert_tombstone_expire() {
         .expect("upsert vod");
 
     let since = chrono::Utc::now() - chrono::Duration::minutes(5);
-    let rows = catalog_db::list_since(&pool, EXPORTER, since, 100)
+    let rows = catalog_db::list_since(&pool, EXPORTER, since, ALL)
         .await
         .expect("list");
     let mine: Vec<_> = rows.iter().filter(|r| r.origin_server == origin).collect();
@@ -80,7 +84,7 @@ async fn catalogue_upsert_tombstone_expire() {
     catalog_db::upsert_entry(&pool, &changed)
         .await
         .expect("re-upsert");
-    let rows = catalog_db::list_since(&pool, EXPORTER, since, 100)
+    let rows = catalog_db::list_since(&pool, EXPORTER, since, ALL)
         .await
         .expect("list 2");
     let mine: Vec<_> = rows.iter().filter(|r| r.origin_server == origin).collect();
@@ -91,7 +95,7 @@ async fn catalogue_upsert_tombstone_expire() {
     catalog_db::tombstone(&pool, &origin, "live", "s1")
         .await
         .expect("tombstone");
-    let rows = catalog_db::list_since(&pool, EXPORTER, since, 100)
+    let rows = catalog_db::list_since(&pool, EXPORTER, since, ALL)
         .await
         .expect("list 3");
     assert_eq!(rows.iter().filter(|r| r.origin_server == origin).count(), 1);
@@ -114,7 +118,7 @@ async fn catalogue_upsert_tombstone_expire() {
         &pool,
         EXPORTER,
         chrono::Utc::now() - chrono::Duration::days(2),
-        100,
+        ALL,
     )
     .await
     .expect("list 4");
@@ -350,7 +354,7 @@ async fn upsert_if_changed_skips_identical_rows() {
             .await
             .expect("second")
     );
-    let rows = catalog_db::list_since(&pool, EXPORTER, t_after_first, 1000)
+    let rows = catalog_db::list_since(&pool, EXPORTER, t_after_first, ALL)
         .await
         .expect("list");
     assert!(
@@ -377,7 +381,7 @@ async fn upsert_if_changed_skips_identical_rows() {
         &pool,
         EXPORTER,
         chrono::Utc::now() - chrono::Duration::minutes(5),
-        1000,
+        ALL,
     )
     .await
     .expect("list 2");
@@ -399,16 +403,16 @@ async fn upsert_clears_tombstone() {
 
     catalog_db::upsert_entry(&pool, &entry(&origin, "v1", "vod")).await.expect("seed");
     catalog_db::tombstone(&pool, &origin, "vod", "v1").await.expect("tombstone");
-    assert!(catalog_db::list_tombstones_since(&pool, epoch, 100_000).await.expect("t1").contains(&key));
+    assert!(catalog_db::list_tombstones_since(&pool, epoch, ALL).await.expect("t1").contains(&key));
     assert!(catalog_db::upsert_entry_if_changed(&pool, &entry(&origin, "v1", "vod"))
         .await
         .expect("upsert if changed"));
-    assert!(!catalog_db::list_tombstones_since(&pool, epoch, 100_000).await.expect("t2").contains(&key));
+    assert!(!catalog_db::list_tombstones_since(&pool, epoch, ALL).await.expect("t2").contains(&key));
 
     catalog_db::tombstone(&pool, &origin, "vod", "v1").await.expect("tombstone 2");
-    assert!(catalog_db::list_tombstones_since(&pool, epoch, 100_000).await.expect("t3").contains(&key));
+    assert!(catalog_db::list_tombstones_since(&pool, epoch, ALL).await.expect("t3").contains(&key));
     catalog_db::upsert_entry(&pool, &entry(&origin, "v1", "vod")).await.expect("upsert");
-    assert!(!catalog_db::list_tombstones_since(&pool, epoch, 100_000).await.expect("t4").contains(&key));
+    assert!(!catalog_db::list_tombstones_since(&pool, epoch, ALL).await.expect("t4").contains(&key));
 }
 
 #[tokio::test]
@@ -435,13 +439,13 @@ async fn tombstone_host_removes_all_rows_of_user() {
     let n = catalog_db::tombstone_host(&pool, &origin, &a).await.expect("tombstone_host");
     assert_eq!(n, 3);
 
-    let rows = catalog_db::list_since(&pool, EXPORTER, epoch, 100_000)
+    let rows = catalog_db::list_since(&pool, EXPORTER, epoch, ALL)
         .await
         .expect("list");
     let mine: Vec<_> = rows.iter().filter(|r| r.origin_server == origin).collect();
     assert_eq!(mine.len(), 1);
     assert_eq!(mine[0].resource_id, "r2");
-    let tombs = catalog_db::list_tombstones_since(&pool, epoch, 100_000).await.expect("tombs");
+    let tombs = catalog_db::list_tombstones_since(&pool, epoch, ALL).await.expect("tombs");
     assert_eq!(tombs.iter().filter(|t| t.0 == origin).count(), 3);
 }
 
@@ -575,13 +579,13 @@ async fn tombstone_of_a_missing_row_writes_nothing() {
     let epoch = chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).expect("epoch");
 
     catalog_db::tombstone(&pool, &origin, "live", "never-catalogued").await.expect("tombstone");
-    let tombs = catalog_db::list_tombstones_since(&pool, epoch, 100_000).await.expect("tombs");
+    let tombs = catalog_db::list_tombstones_since(&pool, epoch, ALL).await.expect("tombs");
     assert!(!tombs.iter().any(|t| t.0 == origin), "no row, no tombstone: {tombs:?}");
 
     // A row that exists is still tombstoned.
     catalog_db::upsert_entry(&pool, &entry(&origin, "s1", "live")).await.expect("seed");
     catalog_db::tombstone(&pool, &origin, "live", "s1").await.expect("tombstone 2");
-    let tombs = catalog_db::list_tombstones_since(&pool, epoch, 100_000).await.expect("tombs 2");
+    let tombs = catalog_db::list_tombstones_since(&pool, epoch, ALL).await.expect("tombs 2");
     assert_eq!(tombs.iter().filter(|t| t.0 == origin).count(), 1);
 }
 
@@ -684,7 +688,7 @@ async fn list_since_leaves_out_feed_rows() {
     let since = chrono::Utc::now() - chrono::Duration::seconds(5);
     seed_feed_fixture(&pool, &local, &remote, &tag).await;
 
-    let rows = catalog_db::list_since(&pool, EXPORTER, since, 100_000)
+    let rows = catalog_db::list_since(&pool, EXPORTER, since, ALL)
         .await
         .expect("list");
     for origin in [&local, &remote] {

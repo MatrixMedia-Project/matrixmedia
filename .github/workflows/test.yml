@@ -45,6 +45,8 @@ jobs:
         run: python3 scripts/ci_plan.py show | tee -a "$GITHUB_STEP_SUMMARY"
       - name: tests of the plan
         run: python3 scripts/test_ci_plan.py
+      - name: tests of the report about development
+        run: python3 scripts/test_development_state.py
 
   # The Rust tests on three machines, evenly by time. The first also runs the unit tests of all
   # crates, the third those with the `s3` feature. `cargo-test` below gives the one answer.
@@ -321,3 +323,10 @@ jobs:
       - name: test (all workspaces)
         if: steps.need.outputs.run == 'true'
         run: npm test
+
+  report:
+    name: report a red development
+    needs: [plan, rust, cargo-test, spec-gen, go-test, web-test]
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/development' }}
+    permissions: { contents: read, actions: read, issues: write }
+    uses: ./.github/workflows/development-state.yml

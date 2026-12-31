@@ -1,0 +1,34 @@
+name: development-state
+
+# The last job of every workflow that tests development after a merge. It opens the issue
+# "development is red", assigned to whoever merged, or closes it when all is green again:
+# scripts/development_state.py. As a job of those workflows and not as one of its own
+# (`workflow_run`), because GitHub starts that only from the default branch, and because so it
+# also notices when a failed run is repeated.
+#
+# The caller:
+#   report:
+#     name: report a red development
+#     needs: [every other job]
+#     if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/development' }}
+#     permissions: { contents: read, actions: read, issues: write }
+#     uses: ./.github/workflows/development-state.yml
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+  actions: read
+  issues: write
+
+jobs:
+  state:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/development_state.py report | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}

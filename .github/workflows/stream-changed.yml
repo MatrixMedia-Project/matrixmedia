@@ -108,3 +108,10 @@ jobs:
           path: ${{ runner.temp }}/stream-test
           if-no-files-found: ignore
           retention-days: 14
+
+  report:
+    name: report a red development
+    needs: [stream]
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/development' }}
+    permissions: { contents: read, actions: read, issues: write }
+    uses: ./.github/workflows/development-state.yml

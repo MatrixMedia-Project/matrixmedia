@@ -5,10 +5,11 @@ name: stream-test
 # and once like OBS, opens both in Chrome and Firefox, records them and plays the recordings.
 #
 # Triggers:
-#   - after a merge: allinone-image.yml calls this with the image it has just published
 #   - a pull request that changes the test itself: 20 runs in a row have to be good, because
 #     a stream test that fails now and then would soon be ignored
 #   - workflow_dispatch
+# After a merge allinone-image.yml plays the same streams before it publishes its image, and
+# stream-changed.yml does it for a pull request that changes the server or the viewer page.
 #
 # A failure is not repeated here in silence: it is either a fault of the server or of the
 # test, and both have to be looked at. The pictures of the pages and the logs are kept.
@@ -16,9 +17,6 @@ name: stream-test
 # Runs on GitHub's own machines and needs no secret: the image is public.
 
 on:
-  workflow_call:
-    inputs:
-      image: { type: string, required: true }
   pull_request:
     branches: [main, development]
     paths:

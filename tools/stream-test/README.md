@@ -32,8 +32,9 @@ node tools/stream-test/stream-test.mjs
 It uses the ports 18008 (TCP) and 50100 (UDP), so only one can run on a machine at a time. The
 server, its data and both browser profiles are removed at the end.
 
-In CI (`.github/workflows/stream-test.yml`) it runs after each merge into `development`, on the
-image made from it, and 20 times for a pull request that changes the test. For a pull request that
+In CI it runs after each merge into `development`: `allinone-image.yml` publishes the `:dev` image
+only after it has played these streams. `stream-test.yml` runs it 20 times for a pull request that
+changes the test. For a pull request that
 changes the server or the viewer page, `stream-changed.yml` puts the changed parts into the newest
 image and plays a stream through that.
 

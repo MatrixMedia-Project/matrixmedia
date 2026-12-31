@@ -158,6 +158,16 @@ fn default_events_default() -> i64 {
     0
 }
 
+/// What everybody may know of somebody ([`HomeserverClient::get_profile`]).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PublicProfile {
+    #[serde(default)]
+    pub displayname: Option<String>,
+    /// `mxc://…`
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+}
+
 /// A room's power levels together with its privileged creators.
 ///
 /// From room version 12 (MSC4289) the room's creators -- the sender of
@@ -324,7 +334,12 @@ impl HomeserverClient {
     /// may hold any character, so every part is percent-encoded here, and nowhere else: the
     /// homeserver decodes once. An empty last part (an empty state key) keeps its slash.
     fn client_url(&self, parts: &[&str]) -> Result<String, mm_core::error::MMError> {
-        let mut url = format!("{}/_matrix/client/v3", self.homeserver_url);
+        self.url_below("v3", parts)
+    }
+
+    /// [`Self::client_url`] for another version of the API.
+    fn url_below(&self, version: &str, parts: &[&str]) -> Result<String, mm_core::error::MMError> {
+        let mut url = format!("{}/_matrix/client/{version}", self.homeserver_url);
         for part in parts {
             // The URL parser takes these two out of the path, encoded or not.
             if matches!(*part, "." | "..") {
@@ -369,6 +384,77 @@ impl HomeserverClient {
         resp.json()
             .await
             .map_err(|e| mm_core::error::MMError::Homeserver(format!("whoami parse failed: {e}")))
+    }
+
+    // ---------------------------------------------------------------
+    // somebody's name and picture
+    // ---------------------------------------------------------------
+
+    /// The name and the picture somebody has chosen. `None` when there is no such person.
+    ///
+    /// `GET /_matrix/client/v3/profile/{user_id}`
+    pub async fn get_profile(
+        &self,
+        user_id: &str,
+    ) -> Result<Option<PublicProfile>, mm_core::error::MMError> {
+        let url = self.client_url(&["profile", user_id])?;
+        let failed = |e| mm_core::error::MMError::Homeserver(format!("get profile failed: {e}"));
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.as_token)
+            .query(&[("user_id", &self.bot_user_id)])
+            .send_timed(mm_core::http::DEP_SYNAPSE)
+            .await
+            .map_err(|e| failed(e.to_string()))?;
+        match resp.status().as_u16() {
+            404 => Ok(None),
+            200 => resp.json().await.map(Some).map_err(|e| failed(e.to_string())),
+            status => Err(failed(format!("status {status}"))),
+        }
+    }
+
+    /// The picture `mxc` in small, as the homeserver has made it: never the file somebody has
+    /// uploaded. `None` when there is none, or when it has more than `max_bytes`. What the bytes
+    /// are is for the caller to look at.
+    ///
+    /// `GET /_matrix/client/v1/media/thumbnail/{server}/{media_id}`
+    pub async fn small_picture(
+        &self,
+        mxc: &str,
+        side: u32,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, mm_core::error::MMError> {
+        let Some((server, media_id)) = mxc
+            .strip_prefix("mxc://")
+            .and_then(|rest| rest.split_once('/'))
+            .filter(|(server, id)| !server.is_empty() && !id.is_empty() && !id.contains('/'))
+        else {
+            return Ok(None);
+        };
+        let url = self.url_below("v1", &["media", "thumbnail", server, media_id])?;
+        let failed = |e: String| mm_core::error::MMError::Homeserver(format!("get picture failed: {e}"));
+        let side = side.to_string();
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.as_token)
+            .query(&[
+                ("user_id", self.bot_user_id.as_str()),
+                ("width", &side),
+                ("height", &side),
+                ("method", "crop"),
+            ])
+            .send_timed(mm_core::http::DEP_SYNAPSE)
+            .await
+            .map_err(|e| failed(e.to_string()))?;
+        match resp.status().as_u16() {
+            200 => {}
+            // No such picture, or a file no small one can be made of.
+            400 | 404 | 413 => return Ok(None),
+            status => return Err(failed(format!("status {status}"))),
+        }
+        Ok(read_capped(resp, max_bytes).await.ok())
     }
 
     // ---------------------------------------------------------------

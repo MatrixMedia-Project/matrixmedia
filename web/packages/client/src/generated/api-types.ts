@@ -776,7 +776,8 @@ export interface paths {
         /**
          * Name, change or remove my own web page
          * @description A page on whatever site. Only `https://` addresses with the name of a
-         *     site, without a user name or password, at most 200 characters. An empty
+         *     site, without a user name or password, at most 200 characters, and no page
+         *     of this server (`/_mm/…`). An empty
          *     `url` removes it. Needs neither payments nor a creator profile. The 400
          *     says in `message` what is wrong with the address.
          */
@@ -803,6 +804,120 @@ export interface paths {
         get: operations["getWebPage"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/me/page": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read my own page */
+        get: operations["getMyPage"];
+        /**
+         * Show, change or hide my own page
+         * @description The page is `/_mm/viewer/creator/{name}`, for everybody to open, and is not
+         *     there before `shown` is set. What is left out stays as it is. `about` has at
+         *     most 300 characters. 403 for people of another server.
+         */
+        put: operations["putMyPage"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/creators/{name}/page": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * What the page of a creator shows
+         * @description Without a login. 404 for everything that is not there: no such person, a page
+         *     that is not shown, somebody who is suspended or whose Matrix account is closed.
+         *     A name, picture or closed account is noticed within five minutes.
+         *     `live` and `recording` are what the public search may show, without anything
+         *     rated for adults, and never what is only for people let in.
+         */
+        get: operations["getCreatorPage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/creators/{name}/page/picture": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The picture of a creator with a page
+         * @description The profile picture of the Matrix account, in small. Without a login.
+         */
+        get: operations["getCreatorPicture"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/creators/{name}/support": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * An invoice for supporting a creator
+         * @description Without a login, for a creator whose page is shown and has `support`. The
+         *     server asks the wallet behind the creator's Lightning address for an invoice
+         *     over what `amount_cents` is worth now, and passes it on. It keeps nothing of
+         *     it, and it opens nothing. At most 6 a minute for one address and 30 for one
+         *     creator.
+         */
+        post: operations["supportCreator"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/auth/password": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Sign in with a name and a password
+         * @description For pages of this server that are no Matrix client. Gives the key an app gets
+         *     from `POST /auth/token`. Only for accounts of this server: 400 for any other,
+         *     and the password goes nowhere. At most 30 tries an hour from one address and
+         *     60 for one name.
+         */
+        post: operations["signInWithPassword"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2085,6 +2200,54 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        MyPage: {
+            /** @description Everybody can open the page. */
+            shown: boolean;
+            /** @description Whoever opens it may also watch what I have shared with a link for everybody. */
+            watch_links: boolean;
+            about: string;
+            /** @description Null when the server does not know its public address. */
+            address: string | null;
+        };
+        CreatorPage: {
+            user_id: string;
+            server: string;
+            name: string;
+            about: string;
+            web_page: {
+                url: string;
+                site: string;
+            } | null;
+            /** @description Its path on this server. */
+            picture: string | null;
+            live: components["schemas"]["OnCreatorPage"] | null;
+            recording: components["schemas"]["OnCreatorPage"] | null;
+            /** @description How much somebody can give. Null when this creator cannot be supported here. */
+            support: {
+                /** Format: int64 */
+                min_cents: number;
+                /** Format: int64 */
+                max_cents: number;
+            } | null;
+        };
+        OnCreatorPage: {
+            title: string | null;
+            /** @description The name of its channel. */
+            channel: string | null;
+            /**
+             * Format: int64
+             * @description Seconds since 1970.
+             */
+            started_at: number;
+            /** Format: int64 */
+            duration_secs: number | null;
+            /** @description The tier somebody needs for it. Null for everybody in the channel. */
+            tier_level: number | null;
+            /** @description A picture from it, not from what needs a tier. */
+            picture: string | null;
+            /** @description The path where it can be watched without an account. */
+            watch: string | null;
+        };
         WebPageAnswer: {
             web_page: {
                 /** @description The address, starting with `https://`. */
@@ -3572,6 +3735,8 @@ export interface components {
         };
     };
     parameters: {
+        /** @description `nova`, or the whole Matrix name (URL-encoded). Only people of this server. */
+        CreatorName: string;
         /** @description Unique stream identifier (server-assigned UUID). */
         stream_id: string;
         /**
@@ -4806,6 +4971,234 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["WebPageAnswer"];
+                };
+            };
+        };
+    };
+    getMyPage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description My page, whether it is shown or not. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MyPage"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    putMyPage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    shown?: boolean;
+                    watch_links?: boolean;
+                    about?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description The page as it is stored. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MyPage"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+        };
+    };
+    getCreatorPage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description `nova`, or the whole Matrix name (URL-encoded). Only people of this server. */
+                name: components["parameters"]["CreatorName"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The page. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreatorPage"];
+                };
+            };
+            404: components["responses"]["NotFound"];
+        };
+    };
+    getCreatorPicture: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description `nova`, or the whole Matrix name (URL-encoded). Only people of this server. */
+                name: components["parameters"]["CreatorName"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The picture. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/png": unknown;
+                    "image/jpeg": unknown;
+                    "image/webp": unknown;
+                    "image/gif": unknown;
+                };
+            };
+            404: components["responses"]["NotFound"];
+        };
+    };
+    supportCreator: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description `nova`, or the whole Matrix name (URL-encoded). Only people of this server. */
+                name: components["parameters"]["CreatorName"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Format: int64 */
+                    amount_cents: number;
+                    /** @description For the creator, at most 150 characters. */
+                    message?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description The invoice of the creator's wallet. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description BOLT 11. */
+                        invoice: string;
+                        /** Format: int64 */
+                        amount_cents: number;
+                        /** Format: int64 */
+                        amount_sats: number;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            /** @description The wallet gave no usable invoice (`MM_PAYMENT_FAILED`). */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            404: components["responses"]["NotFound"];
+            /** @description The creator has no Lightning address (`MM_CREATOR_NOT_ONBOARDED`). */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            429: components["responses"]["RateLimited"];
+            /** @description The server takes no tips (`MM_MONETIZATION_DISABLED`). */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The price is not known at the moment (`MM_RATE_UNAVAILABLE`). */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    signInWithPassword: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @description `nova` or `@nova:example.org` */
+                    name: string;
+                    /** Format: password */
+                    password: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Signed in. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        mm_token: string;
+                        refresh_token: string;
+                        user_id: string;
+                        /** @description Seconds. */
+                        expires_in: number;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            429: components["responses"]["RateLimited"];
+            /** @description The Matrix server does not answer (`MM_HOMESERVER_UNREACHABLE`). It says nothing about the password. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };

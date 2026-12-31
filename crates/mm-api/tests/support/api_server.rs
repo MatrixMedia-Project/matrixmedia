@@ -231,6 +231,10 @@ impl ApiServer {
         answer(request(method, &url, token, body).header("X-MM-Client", client)).await
     }
 
+    pub fn admin_url(&self, path: &str) -> String {
+        format!("{}/{path}", self.admin_base)
+    }
+
     /// An admin API `GET` with the admin token.
     pub async fn admin_get(&self, path: &str) -> (StatusCode, Value) {
         send("GET", &format!("{}{path}", self.admin_base), Some(ADMIN_TOKEN.into()), None).await

@@ -1751,26 +1751,46 @@ struct AdminLoginResponse {
 }
 
 /// What the homeserver's password login gave back.
-struct SynapseLogin {
-    access_token: String,
-    user_id: String,
+pub(crate) struct SynapseLogin {
+    pub access_token: String,
+    pub user_id: String,
 }
 
-/// Step 1 of [`admin_login`]: password login against the homeserver's client API.
-///
-/// `POST /login` is public, so every message this returns is one an anonymous caller may
-/// read: a transport or decode error is never put in it (those name the internal homeserver
-/// URL, e.g. `http://synapse:8008`, or quote the response body) — the detail goes to the
-/// log instead. The one text relayed is the homeserver's own `error` field on a refused
-/// login, which it words for end users ("Invalid username or password").
+/// Step 1 of [`admin_login`]: [`password_login`], where every failure is `Forbidden`.
 async fn synapse_password_login(
     http: &reqwest::Client,
     hs_url: &str,
     user_id: &str,
     password: &str,
 ) -> Result<SynapseLogin, MMError> {
-    let login_resp = http
-        .post(format!("{hs_url}/_matrix/client/v3/login"))
+    password_login(http, hs_url, user_id, password, None)
+        .await
+        .map_err(|(_, message)| MMError::api(ErrorCode::Forbidden, message))
+}
+
+/// Password login against the homeserver's client API.
+///
+/// Both routes that use it are public, so every message this returns is one an anonymous caller may
+/// read: a transport or decode error is never put in it (those name the internal homeserver
+/// URL, e.g. `http://synapse:8008`, or quote the response body) — the detail goes to the
+/// log instead. The one text relayed is the homeserver's own `error` field on a refused
+/// login, which it words for end users ("Invalid username or password").
+///
+/// With `visitor`, the address of whoever types the password, the homeserver counts wrong ones for
+/// that address and not for this server.
+pub(crate) async fn password_login(
+    http: &reqwest::Client,
+    hs_url: &str,
+    user_id: &str,
+    password: &str,
+    visitor: Option<std::net::IpAddr>,
+) -> Result<SynapseLogin, (ErrorCode, String)> {
+    let no_answer = |message: &str| (ErrorCode::HomeserverUnreachable, message.to_owned());
+    let mut login = http.post(format!("{hs_url}/_matrix/client/v3/login"));
+    if let Some(visitor) = visitor {
+        login = login.header("X-Forwarded-For", visitor.to_string());
+    }
+    let login_resp = login
         .json(&serde_json::json!({
             "type": "m.login.password",
             "identifier": { "type": "m.id.user", "user": user_id },
@@ -1780,22 +1800,27 @@ async fn synapse_password_login(
         .await
         .map_err(|e| {
             tracing::warn!(error = %e, "admin login: homeserver unreachable");
-            MMError::api(ErrorCode::Forbidden, "homeserver unreachable")
+            no_answer("homeserver unreachable")
         })?;
 
-    if !login_resp.status().is_success() {
+    let status = login_resp.status();
+    if !status.is_success() {
         let body: serde_json::Value = login_resp.json().await.unwrap_or_default();
-        let msg = body["error"].as_str().unwrap_or("invalid credentials");
-        return Err(MMError::api(ErrorCode::Forbidden, msg));
+        let code = match status.as_u16() {
+            429 => ErrorCode::RateLimited,
+            500.. => ErrorCode::HomeserverUnreachable,
+            _ => ErrorCode::Forbidden,
+        };
+        return Err((code, body["error"].as_str().unwrap_or("invalid credentials").to_owned()));
     }
 
     let login_data: serde_json::Value = login_resp.json().await.map_err(|e| {
         tracing::warn!(error = %e, "admin login: unreadable login response from the homeserver");
-        MMError::api(ErrorCode::Forbidden, "unreadable response from the homeserver")
+        no_answer("unreadable response from the homeserver")
     })?;
     let access_token = login_data["access_token"].as_str().ok_or_else(|| {
         tracing::warn!("admin login: the homeserver's login response has no access_token");
-        MMError::api(ErrorCode::Forbidden, "no access_token in login response")
+        no_answer("no access_token in login response")
     })?;
     let confirmed_user_id = login_data["user_id"].as_str().unwrap_or(user_id);
 

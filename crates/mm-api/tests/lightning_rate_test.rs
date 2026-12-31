@@ -55,7 +55,10 @@ async fn rig(cents: i64) -> Option<Rig> {
     page.cents.store(cents, Ordering::SeqCst);
     let asked = Some(Arc::new(page.clone()) as Arc<dyn PricePage>);
     let s = start_custom(
-        |c| c.monetization.donations_enabled = true,
+        |c| {
+            c.monetization.donations_enabled = true;
+            c.matrix.server_name = "hs".into();
+        },
         |state| {
             let mut payments = PaymentProviderRegistry::new();
             payments.register(Arc::new(MockProvider::new()));
@@ -824,4 +827,132 @@ async fn test_accounts_keep_working() {
         (StatusCode::OK, None),
         "{body}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Support from the page of a creator: no account, no broadcast (mm-api's `support`)
+// ---------------------------------------------------------------------------
+
+impl Rig {
+    /// A creator with a page, paid at `address`.
+    async fn creator(&self, address: Option<&str>) -> String {
+        let nova = user("nova");
+        self.s.db.create_creator_profile(&nova, "Nova", 0.0).await.expect("creator profile");
+        self.s.db.set_creator_lightning_address(&nova, address).await.expect("address");
+        self.page_is(&nova, true).await;
+        nova
+    }
+
+    async fn page_is(&self, who: &str, shown: bool) {
+        let (status, body) = self.s.call("PUT", "/me/page", Some(who), Some(json!({ "shown": shown }))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    async fn offered(&self, who: &str) -> Value {
+        let path = format!("/creators/{}/page", urlencoding::encode(who));
+        self.s.call("GET", &path, None, None).await.1["support"].clone()
+    }
+
+    async fn support(&self, who: &str, visitor: &str, body: Value) -> (StatusCode, Value) {
+        let name = urlencoding::encode(who).into_owned();
+        let response = reqwest::Client::new()
+            .post(format!("{}/_mm/client/v1/creators/{name}/support", self.s.root))
+            .header("X-Forwarded-For", visitor)
+            .json(&body)
+            .send()
+            .await
+            .expect("request");
+        (response.status(), response.json().await.unwrap_or(Value::Null))
+    }
+}
+
+#[tokio::test]
+async fn somebody_without_an_account_supports_a_creator_who_is_not_live() {
+    let Some(r) = rig(PRICE).await else { return };
+    let wallet = Wallet::honest().await;
+    let nova = r.creator(Some(&wallet.address)).await;
+    assert_eq!(r.offered(&nova).await, json!({ "min_cents": 100, "max_cents": 10_000 }));
+
+    let gift = json!({ "amount_cents": 500, "message": "Thank you for last night!" });
+    let (status, body) = r.support(&nova, "203.0.113.1", gift).await;
+    // 5 dollars at 2,037 sats for one, and exactly that is what the wallet writes.
+    assert_eq!((status, &body["amount_sats"]), (StatusCode::OK, &json!(10_185)), "{body}");
+    assert_eq!(wallet.asked(), [10_185_000]);
+    let invoice = body["invoice"].as_str().unwrap();
+    mm_payment::bolt11::assert_invoice_amount_sats(invoice, 10_185).unwrap();
+
+    // Nothing of it stays here.
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM mm_donations WHERE recipient_user_id = $1")
+        .bind(&nova)
+        .fetch_one(&r.s.pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, 0);
+}
+
+#[tokio::test]
+async fn support_is_only_where_there_is_a_page_and_a_wallet() {
+    let Some(r) = rig(PRICE).await else { return };
+    let wallet = Wallet::honest().await;
+    let nova = r.creator(Some(&wallet.address)).await;
+    let gift = || json!({ "amount_cents": 500 });
+
+    r.page_is(&nova, false).await;
+    assert_eq!(r.support(&nova, "203.0.113.2", gift()).await.0, StatusCode::NOT_FOUND);
+    r.page_is(&nova, true).await;
+
+    let poor = r.creator(None).await;
+    assert_eq!(r.offered(&poor).await, Value::Null);
+    assert_eq!(r.support(&poor, "203.0.113.2", gift()).await.0, StatusCode::PRECONDITION_FAILED);
+
+    for wrong in [json!(0), json!(-500), json!(99), json!(10_001)] {
+        let (status, body) = r.support(&nova, "203.0.113.2", json!({ "amount_cents": wrong })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{wrong}: {body}");
+    }
+    let long = json!({ "amount_cents": 500, "message": "a".repeat(151) });
+    assert_eq!(r.support(&nova, "203.0.113.2", long).await.0, StatusCode::BAD_REQUEST);
+
+    let mut config = (*r.s.state.config()).clone();
+    config.monetization.donations_enabled = false;
+    r.s.state.config_handle.store(config);
+    assert_eq!(r.offered(&nova).await, Value::Null, "the operator takes no tips");
+    assert!(r.support(&nova, "203.0.113.2", gift()).await.0.is_server_error());
+    assert_eq!(wallet.asked(), [0u64; 0], "no wallet was asked for any of it");
+}
+
+#[tokio::test]
+async fn an_invoice_over_another_sum_is_not_passed_on() {
+    let Some(r) = rig(PRICE).await else { return };
+    let greedy = Wallet::writing(|msat| invoice(Some(msat * 2))).await;
+    let nova = r.creator(Some(&greedy.address)).await;
+    let (status, body) = r.support(&nova, "203.0.113.3", json!({ "amount_cents": 500 })).await;
+    assert_eq!((status, body.get("invoice")), (StatusCode::PAYMENT_REQUIRED, None), "{body}");
+}
+
+#[tokio::test]
+async fn without_a_rate_nobody_is_asked_for_a_wrong_sum() {
+    let Some(r) = rig(0).await else { return };
+    let wallet = Wallet::honest().await;
+    let nova = r.creator(Some(&wallet.address)).await;
+    let (status, body) = r.support(&nova, "203.0.113.4", json!({ "amount_cents": 500 })).await;
+    assert_eq!(body["error"], "MM_RATE_UNAVAILABLE", "{status} {body}");
+    assert_eq!(wallet.asked(), [0u64; 0]);
+}
+
+#[tokio::test]
+async fn nobody_makes_this_server_ask_a_wallet_without_end() {
+    use mm_api::support::{ASKS_PER_CREATOR, ASKS_PER_VISITOR};
+    let Some(r) = rig(PRICE).await else { return };
+    let wallet = Wallet::honest().await;
+    let nova = r.creator(Some(&wallet.address)).await;
+    let ask = async |visitor: String| r.support(&nova, &visitor, json!({ "amount_cents": 500 })).await.0;
+    for _ in 0..ASKS_PER_VISITOR {
+        assert_eq!(ask("203.0.113.5".into()).await, StatusCode::OK);
+    }
+    assert_eq!(ask("203.0.113.5".into()).await, StatusCode::TOO_MANY_REQUESTS);
+    for n in ASKS_PER_VISITOR..ASKS_PER_CREATOR {
+        assert_eq!(ask(format!("198.51.100.{n}")).await, StatusCode::OK);
+    }
+    assert_eq!(ask("198.51.100.200".into()).await, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(wallet.asked().len(), ASKS_PER_CREATOR as usize);
 }

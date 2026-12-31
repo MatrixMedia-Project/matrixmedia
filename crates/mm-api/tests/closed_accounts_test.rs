@@ -108,6 +108,7 @@ async fn a_web_page_or_a_request_is_enough_to_be_asked_about() {
     let s = server!();
     for sql in [
         "INSERT INTO mm_web_pages (user_id, url) VALUES ($1, 'https://nova.example/')",
+        "INSERT INTO mm_creator_pages (user_id, shown) VALUES ($1, true)",
         "WITH tier AS (INSERT INTO mm_subscription_tiers
                            (creator_user_id, tier_level, name, price_cents, needs_approval)
                        VALUES ('@of-' || $1, 1, 'Family', 0, true) RETURNING id)
@@ -1101,6 +1102,7 @@ async fn personal_data_goes_after_a_day_and_payment_records_stay() {
         "INSERT INTO mm_follow_rooms (follower_user_id, creator_user_id, room_id) VALUES ($1, '@x:hs', '!f:hs')",
         "INSERT INTO mm_creator_defaults (creator_user_id) VALUES ($1)",
         "INSERT INTO mm_web_pages (user_id, url) VALUES ($1, 'https://nova.example/')",
+        "INSERT INTO mm_creator_pages (user_id, shown, about) VALUES ($1, true, 'Me')",
         "INSERT INTO mm_tier_requests (creator_user_id, subscriber_user_id, tier_id)
          SELECT $1, '@asks:' || $1, id FROM mm_subscription_tiers LIMIT 1",
         "INSERT INTO mm_tier_requests (creator_user_id, subscriber_user_id, tier_id)
@@ -1132,13 +1134,14 @@ async fn personal_data_goes_after_a_day_and_payment_records_stay() {
         .execute(&s.pool)
         .await
         .expect("which is over");
-    const PERSONAL: [&str; 12] = [
+    const PERSONAL: [&str; 13] = [
         "SELECT count(*) FROM mm_participants WHERE user_id = $1",
         "SELECT count(*) FROM mm_ad_impressions WHERE viewer_user_id = $1",
         "SELECT count(*) FROM mm_creator_follows WHERE user_id = $1",
         "SELECT count(*) FROM mm_follow_rooms WHERE follower_user_id = $1",
         "SELECT count(*) FROM mm_creator_defaults WHERE creator_user_id = $1",
         "SELECT count(*) FROM mm_web_pages WHERE user_id = $1",
+        "SELECT count(*) FROM mm_creator_pages WHERE user_id = $1",
         "SELECT count(*) FROM mm_tier_requests WHERE creator_user_id = $1",
         "SELECT count(*) FROM mm_tier_requests WHERE subscriber_user_id = $1",
         "SELECT count(*) FROM mm_creator_blocks WHERE creator_user_id = $1",

@@ -22,6 +22,13 @@ const MAX_MOVED_PCT: i128 = 3;
 /// dollar is few of them that alone can be more than [`MAX_MOVED_PCT`].
 const ONE_SAT: i128 = 100;
 
+/// The sats that `cents` are worth at `sats_per_usd`, rounded to a whole number, as the web pages
+/// count them.
+pub fn worth_now(cents: i64, sats_per_usd: i64) -> i64 {
+    let hundredths = i128::from(cents) * i128::from(sats_per_usd);
+    i64::try_from((hundredths + 50).div_euclid(100)).unwrap_or(i64::MAX)
+}
+
 /// Whether the `sats` a donor saw are still what `cents` are worth at `sats_per_usd`.
 pub fn still_worth(cents: i64, sats: i64, sats_per_usd: i64) -> bool {
     if sats <= 0 {
@@ -38,6 +45,14 @@ pub fn still_worth(cents: i64, sats: i64, sats_per_usd: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_shown_is_what_is_asked_for() {
+        assert_eq!(worth_now(500, 2_040), 10_200);
+        assert_eq!([worth_now(1, 149), worth_now(1, 150), worth_now(0, 1_500)], [1, 2, 0]);
+        assert_eq!(worth_now(i64::MAX, i64::MAX), i64::MAX);
+        assert!(still_worth(137, worth_now(137, 1_061), 1_061));
+    }
 
     #[test]
     fn one_dollar_is_1500_sats() {

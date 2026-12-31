@@ -711,7 +711,7 @@ fn first_time(flag: &std::sync::atomic::AtomicBool) -> bool {
 /// Synapse (404). `Err`: the lookup failed (request error, timeout, any other non-2xx,
 /// unreadable body). Only `deactivated` is read; the answer also carries the account's
 /// contact details, so it is never logged.
-async fn deactivated_in_synapse(
+pub(crate) async fn deactivated_in_synapse(
     homeserver_url: &str,
     token: &str,
     user_id: &str,

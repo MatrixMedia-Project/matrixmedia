@@ -132,6 +132,8 @@ pub struct StubHomeserver {
     fail_times: Mutex<HashMap<String, usize>>,
     /// `GET` answers by path suffix (account data, power levels, state).
     get_answers: Mutex<Vec<(String, StatusCode, Value)>>,
+    /// Files by path suffix, with the type they are sent as.
+    files: Mutex<Vec<(String, String, Vec<u8>)>>,
     /// `POST` answers by path suffix; the first match wins over the defaults.
     post_answers: Mutex<Vec<(String, StatusCode, Value)>>,
     /// Requests whose path contains the text wait until the sender says `true` (`hold`).
@@ -186,6 +188,11 @@ impl StubHomeserver {
             .lock()
             .unwrap()
             .push((suffix.to_string(), status, body));
+    }
+
+    /// Answer `GET` requests whose path ends with `suffix` with a file.
+    pub fn answer_file(&self, suffix: &str, content_type: &str, bytes: &[u8]) {
+        self.files.lock().unwrap().push((suffix.into(), content_type.into(), bytes.into()));
     }
 
     /// Answer `POST` requests whose path ends with `suffix`.
@@ -320,6 +327,11 @@ async fn handle(State(stub): State<Arc<StubHomeserver>>, req: Request<Body>) -> 
         axum::Json(json!({})).into_response()
     } else if method == "POST" && path.contains("/join") {
         axum::Json(json!({ "room_id": "!stub:room" })).into_response()
+    } else if let Some((_, content_type, bytes)) = (method == "GET")
+        .then(|| stub.files.lock().unwrap().iter().rev().find(|(s, _, _)| path.ends_with(s.as_str())).cloned())
+        .flatten()
+    {
+        ([(axum::http::header::CONTENT_TYPE, content_type)], bytes).into_response()
     } else if method == "GET" {
         let answer = stub
             .get_answers

@@ -33,7 +33,7 @@ struct Answer {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-struct WebPage {
+pub(crate) struct WebPage {
     url: String,
     /// The name of the site, to be shown for the link. Letters that are not Latin stay in their
     /// `xn--` form, so that no name looks like that of another site.
@@ -71,6 +71,24 @@ impl WebPage {
     fn stored(url: Option<String>) -> Option<Self> {
         url.and_then(|url| Self::parse(&url).ok())
     }
+
+    /// What others see of `user_id`'s page.
+    pub(crate) async fn shown(state: &SharedState, user_id: &str) -> Result<Option<Self>, MMError> {
+        let url = web_page_db::shown(&state.db_pool, user_id).await.map_err(db)?;
+        Ok(Self::stored(url))
+    }
+
+    /// Is this one of the pages MatrixMedia itself serves at `public_url`? The apps open somebody's
+    /// web page from their profile, and must not lead to a page of this server that sells.
+    fn is_ours(&self, public_url: Option<&str>) -> bool {
+        let Some(ours) = public_url.and_then(|url| Url::parse(url).ok()) else {
+            return false;
+        };
+        Url::parse(&self.url).is_ok_and(|page| {
+            page.host() == ours.host()
+                && urlencoding::decode(page.path()).is_ok_and(|path| path.starts_with("/_mm"))
+        })
+    }
 }
 
 fn db(e: sqlx::Error) -> MMError {
@@ -97,7 +115,12 @@ async fn set_own_page(
     let web_page = if typed.is_empty() {
         None
     } else {
-        Some(WebPage::parse(typed).map_err(|why| MMError::api(ErrorCode::InvalidRequest, why))?)
+        let refuse = |why| MMError::api(ErrorCode::InvalidRequest, why);
+        let page = WebPage::parse(typed).map_err(refuse)?;
+        if page.is_ours(state.config().server.public_url.as_deref()) {
+            return Err(refuse("this is a page of this server; name one of your own").into());
+        }
+        Some(page)
     };
     web_page_db::set(&state.db_pool, &auth.user_id.0, web_page.as_ref().map(|page| page.url.as_str()))
         .await
@@ -111,8 +134,7 @@ async fn page_of(
     State(state): State<SharedState>,
     Path(user_id): Path<String>,
 ) -> Result<Json<Answer>, ApiError> {
-    let url = web_page_db::shown(&state.db_pool, &user_id).await.map_err(db)?;
-    Ok(Json(Answer { web_page: WebPage::stored(url) }))
+    Ok(Json(Answer { web_page: WebPage::shown(&state, &user_id).await? }))
 }
 
 #[cfg(test)]
@@ -160,6 +182,23 @@ mod tests {
         ] {
             assert!(WebPage::parse(typed).is_err(), "{typed:?}");
         }
+    }
+
+    #[test]
+    fn a_page_of_this_server_is_known() {
+        let ours = |page: &str| WebPage::parse(page).unwrap().is_ours(Some("https://mm.example:8443/x"));
+        for page in [
+            "https://mm.example/_mm/viewer/creator/nova",
+            "https://MM.example:444/_mm",
+            "https://mm.example/a/../_mm/viewer/",
+            "https://mm.example/%5Fmm/viewer/creator/nova",
+        ] {
+            assert!(ours(page), "{page}");
+        }
+        for page in ["https://mm.example/", "https://mm.example/shows/_mm", "https://nova.example/_mm/viewer/"] {
+            assert!(!ours(page), "{page}");
+        }
+        assert!(!WebPage::parse("https://mm.example/_mm/").unwrap().is_ours(None));
     }
 
     #[test]

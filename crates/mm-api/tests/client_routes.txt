@@ -111,6 +111,12 @@ PUT /_mm/client/v1/me/badge-prefs
 GET /_mm/client/v1/me/web-page
 PUT /_mm/client/v1/me/web-page
 GET /_mm/client/v1/creators/{user_id}/web-page
+GET /_mm/client/v1/me/page
+PUT /_mm/client/v1/me/page
+GET /_mm/client/v1/creators/{name}/page
+GET /_mm/client/v1/creators/{name}/page/picture
+POST /_mm/client/v1/creators/{name}/support
+POST /_mm/client/v1/auth/password
 GET /_mm/client/v1/creator/me/analytics/rooms
 # Share links, discovery, moderation (store apps)
 POST /_mm/client/v1/streams/{id}/share-grants

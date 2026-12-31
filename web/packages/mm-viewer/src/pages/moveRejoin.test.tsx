@@ -228,13 +228,16 @@ beforeEach(() => {
   );
   vi.stubGlobal(
     'AudioContext',
-    vi.fn(() => ({
-      state: 'running',
-      resume: vi.fn().mockResolvedValue(undefined),
-      close: vi.fn().mockResolvedValue(undefined),
-      createMediaStreamSource: vi.fn(() => ({ connect: vi.fn() })),
-      createAnalyser: vi.fn(() => ({ fftSize: 0, smoothingTimeConstant: 0 })),
-    })),
+    // A plain function, because an arrow function cannot be called with `new`.
+    vi.fn(function () {
+      return {
+        state: 'running',
+        resume: vi.fn().mockResolvedValue(undefined),
+        close: vi.fn().mockResolvedValue(undefined),
+        createMediaStreamSource: vi.fn(() => ({ connect: vi.fn() })),
+        createAnalyser: vi.fn(() => ({ fftSize: 0, smoothingTimeConstant: 0 })),
+      };
+    }),
   );
   HTMLMediaElement.prototype.play = vi.fn().mockResolvedValue(undefined);
   HTMLMediaElement.prototype.pause = vi.fn();

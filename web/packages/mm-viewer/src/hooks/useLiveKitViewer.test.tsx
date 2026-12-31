@@ -62,7 +62,10 @@ beforeEach(() => {
   };
   vi.stubGlobal(
     'AudioContext',
-    vi.fn(() => audioContext),
+    // A plain function, because an arrow function cannot be called with `new`.
+    vi.fn(function () {
+      return audioContext;
+    }),
   );
 });
 
@@ -114,13 +117,15 @@ describe('useLiveKitViewer mm-switch audio', () => {
     const resume = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal(
       'AudioContext',
-      vi.fn(() => ({
-        state: 'suspended',
-        resume,
-        close: vi.fn().mockResolvedValue(undefined),
-        createMediaStreamSource: vi.fn(() => ({ connect: vi.fn() })),
-        createAnalyser: vi.fn(() => ({ fftSize: 0, smoothingTimeConstant: 0 })),
-      })),
+      vi.fn(function () {
+        return {
+          state: 'suspended',
+          resume,
+          close: vi.fn().mockResolvedValue(undefined),
+          createMediaStreamSource: vi.fn(() => ({ connect: vi.fn() })),
+          createAnalyser: vi.fn(() => ({ fftSize: 0, smoothingTimeConstant: 0 })),
+        };
+      }),
     );
     const play = HTMLMediaElement.prototype.play as unknown as ReturnType<typeof vi.fn>;
     play.mockRejectedValue(new Error('play() failed: no user gesture'));

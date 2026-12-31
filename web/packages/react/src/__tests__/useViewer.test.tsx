@@ -9,14 +9,17 @@ const on = vi.fn();
 
 vi.mock("@matrixmedia/client/webrtc", () => {
   return {
-    StreamViewer: vi.fn().mockImplementation(() => ({
-      connect,
-      disconnect,
-      on,
-      get mediaStream() {
-        return null;
-      },
-    })),
+    // A plain function, because an arrow function cannot be called with `new`.
+    StreamViewer: vi.fn(function () {
+      return {
+        connect,
+        disconnect,
+        on,
+        get mediaStream() {
+          return null;
+        },
+      };
+    }),
   };
 });
 

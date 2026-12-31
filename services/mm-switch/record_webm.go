@@ -117,6 +117,20 @@ const (
 	// recorderJoinGapMs separates what was written before a pause or a
 	// re-publish from what follows: one Opus frame.
 	recorderJoinGapMs = 20
+	// recorderMuteMs: sound that stays away for longer, and by its timestamps does not know
+	// it, is looked at (see soundWatch).
+	recorderMuteMs = 200
+	// recorderMuteLook is how long it is looked at, and recorderMuteLookMax how long when no
+	// picture arrives meanwhile. Until then it is not written.
+	recorderMuteLook    = 200 * time.Millisecond
+	recorderMuteLookMax = 800 * time.Millisecond
+	// recorderMuteAloneMs: without a picture to compare with, only a longer gap can be a mute.
+	recorderMuteAloneMs = 1000
+	// recorderAlikeMs: times on the way that differ by less are the same. When sound and pictures
+	// are equally late, the line has stalled, and there is nothing more to look at.
+	recorderAlikeMs = 50
+	// latenessSpan is how far back lateness looks, at least.
+	latenessSpan = 100 * time.Millisecond
 )
 
 // recorderItem is one queued unit of work for the async writer.
@@ -151,6 +165,52 @@ func (c *trackClock) place(ts uint32) int64 {
 	c.rtp = ts
 	return c.ticks / c.rate
 }
+
+// lateOf is how long after its place in the file (ms) a packet arrives.
+func (c *trackClock) lateOf(ts uint32, ms int64) int64 {
+	return ms - (c.ticks+int64(int32(ts-c.rtp)))/c.rate
+}
+
+// lateness is how late the latest packets of one track arrived: the least late of them, because a
+// single one may have been held up on its way.
+type lateness struct {
+	since       time.Time // when the present span began; zero: nothing has arrived
+	now, before int64     // the least late (ms) of this span and of the one before
+}
+
+func (l *lateness) saw(at time.Time, late int64) {
+	switch age := at.Sub(l.since); {
+	case age < latenessSpan:
+		l.now = min(l.now, late)
+		return
+	case age < 2*latenessSpan:
+		l.before = l.now
+	default:
+		l.before = late
+	}
+	l.since, l.now = at, late
+}
+
+func (l *lateness) least() int64 { return min(l.now, l.before) }
+
+// soundWatch finds the ends of mutes. An app that sends nothing while its microphone is muted
+// may stop its RTP clock with it (ours for Android does): the sound after the mute goes on where
+// the last one stopped, and by its timestamps all of it would be too early by the length of the
+// mute. A line that stalls or gets slower looks the same at first, but it holds back the pictures
+// as well. So the sound after a gap is held until it is clear how late the pictures are.
+type soundWatch struct {
+	sound, pictures lateness
+	last            time.Time // when the latest sound arrived
+	apart           int64     // how much later than the pictures the sound arrived, when both last did
+
+	since  time.Time // arrival of the first sound after the gap being looked at; zero: none is
+	from   int       // that sound's index in held
+	first  int64     // how late it was
+	before int64     // how late the sound was before the gap
+}
+
+// moved is how much later the sound arrives than before the gap, compared with the pictures (ms).
+func (w *soundWatch) moved() int64 { return w.sound.least() - w.pictures.least() - w.apart }
 
 // soundFrame is an Opus frame and its place in the file.
 type soundFrame struct {
@@ -240,8 +300,10 @@ type WebMRecorder struct {
 	started   bool      // something has been written, so what is 0 ms no longer changes
 	video     trackClock
 	audio     trackClock
-	// held is the sound waiting for the first keyframe (see recorderPictureWait).
-	held []soundFrame
+	// held is the sound waiting for the first keyframe (see recorderPictureWait), or for the end
+	// of a look at it (see soundWatch).
+	held  []soundFrame
+	watch soundWatch
 
 	// How long it had been recording when the file began, for a file that waited for its first
 	// picture: the captions count from the start of the recording. Guarded by mu.
@@ -925,6 +987,7 @@ func (r *WebMRecorder) closeFile(src *WebRTCSource) bool {
 
 	// The end came before the first keyframe: the sound that waited for it is all there is.
 	r.mu.Lock()
+	r.endLookLocked(false)
 	if !r.started && len(r.held) > 0 {
 		r.startLocked(r.held[0].ms)
 	}
@@ -1105,10 +1168,15 @@ func (r *WebMRecorder) anchorLocked(c *trackClock, item recorderItem) bool {
 	if r.atSection != item.section {
 		// The first packet of the section, on either track, says where the section begins.
 		// The other track then goes by its own arrival, however much later that is.
+		r.endLookLocked(false)
+		r.watch = soundWatch{}
 		r.atSection = item.section
 		r.zero = item.at
 		if r.started {
 			end := max(r.video.lastMs, r.audio.lastMs)
+			if n := len(r.held); n > 0 {
+				end = max(end, r.held[n-1].ms)
+			}
 			r.zero = item.at.Add(-time.Duration(end+recorderJoinGapMs) * time.Millisecond)
 		} else {
 			r.held = nil // from before a pause; the file begins after it
@@ -1147,6 +1215,10 @@ func (r *WebMRecorder) takeSoundLocked() []soundFrame {
 	}
 	sound := r.held
 	r.held = nil
+	if !r.watch.since.IsZero() {
+		sound, r.held = sound[:r.watch.from:r.watch.from], sound[r.watch.from:]
+		r.watch.from = 0
+	}
 	for len(sound) > 0 && sound[0].ms < 0 {
 		sound = sound[1:]
 	}
@@ -1178,7 +1250,8 @@ func (r *WebMRecorder) handleVideo(item recorderItem) {
 		return
 	}
 	seq, ts := item.pkt.SequenceNumber, item.pkt.Timestamp
-	if r.anchorLocked(&r.video, item) {
+	first := r.anchorLocked(&r.video, item)
+	if first {
 		r.lastSeq, r.lastTS = seq, ts
 		// The frames buffered before a pause or from another source can never complete,
 		// and what follows needs a keyframe.
@@ -1186,6 +1259,12 @@ func (r *WebMRecorder) handleVideo(item recorderItem) {
 		r.format.newSection()
 		r.awaitKey = r.wroteKey
 	}
+	if len(item.pkt.Payload) > 0 && (first || int32(ts-r.lastTS) > 0) {
+		// Only the first packet of a new picture tells how late the pictures are: the others,
+		// repairs and filler carry the time of one that was sent before.
+		r.watch.pictures.saw(item.at, r.video.lateOf(ts, item.at.Sub(r.zero).Milliseconds()))
+	}
+	r.lookLocked(item.at)
 	if int16(seq-r.lastSeq) > 0 {
 		r.lastSeq, r.lastTS = seq, ts
 	}
@@ -1344,7 +1423,9 @@ func (r *WebMRecorder) handleOpus(item recorderItem) {
 		r.mu.Unlock()
 		return
 	}
+	late := r.audio.lateOf(ts, item.at.Sub(r.zero).Milliseconds())
 	r.held = append(r.held, soundFrame{r.audio.place(ts), item.pkt.Payload})
+	r.watchLocked(item.at, late)
 	if !r.started && !r.awaitsPictureLocked(item.at) {
 		r.startLocked(r.held[0].ms)
 	}
@@ -1355,6 +1436,81 @@ func (r *WebMRecorder) handleOpus(item recorderItem) {
 		return
 	}
 	r.writeSound(sound)
+}
+
+// watchLocked takes note of the sound that has just been put at the end of held, and of how late
+// it is. Caller holds r.mu.
+func (r *WebMRecorder) watchLocked(at time.Time, late int64) {
+	w := &r.watch
+	away := at.Sub(w.last)
+	w.last = at
+	if away.Milliseconds() > recorderMuteMs && !w.sound.since.IsZero() {
+		// A look at an earlier gap that has seen no picture yet decides nothing. Then this one is
+		// about both gaps.
+		both := !w.since.IsZero() && w.pictures.since.IsZero()
+		late -= r.endLookLocked(false)
+		if before := w.sound.least(); late-before > recorderMuteMs {
+			if both {
+				before = w.before
+			}
+			w.since, w.from, w.first, w.before = at, len(r.held)-1, late, before
+			w.sound, w.pictures = lateness{}, lateness{}
+		}
+	}
+	w.sound.saw(at, late)
+	if w.since.IsZero() {
+		if at.Sub(w.pictures.since) < 2*latenessSpan {
+			w.apart = w.sound.least() - w.pictures.least()
+		}
+		return
+	}
+	r.lookLocked(at)
+}
+
+// lookLocked ends the look at the sound after a gap when enough has arrived. Caller holds r.mu.
+func (r *WebMRecorder) lookLocked(at time.Time) {
+	w := &r.watch
+	if w.since.IsZero() {
+		return
+	}
+	looked := at.Sub(w.since)
+	pictures := !w.pictures.since.IsZero()
+	caughtUp := w.sound.least()-w.before <= recorderMuteMs
+	alike := pictures && max(w.moved(), -w.moved()) <= recorderAlikeMs
+	long := looked >= recorderMuteLookMax
+	if caughtUp || alike || long || pictures && looked >= recorderMuteLook {
+		r.endLookLocked(long)
+	}
+}
+
+// endLookLocked decides about the sound being looked at, and returns by how much it moved it (ms).
+// If the pictures are not as late as the sound, the sound's clock stood still, and it belongs that
+// much later. If no picture has arrived since the gap, not even in a long look, there are few or
+// none: then it was a mute if the gap was long and the sound is not catching up. A look that is cut
+// short without a picture decides nothing. Caller holds r.mu.
+func (r *WebMRecorder) endLookLocked(long bool) (muted int64) {
+	w := &r.watch
+	if w.since.IsZero() {
+		return 0
+	}
+	w.since = time.Time{}
+	if !w.pictures.since.IsZero() {
+		if muted = w.moved(); muted <= recorderMuteMs {
+			return 0
+		}
+	} else {
+		muted = w.sound.least() - w.before
+		if !long || muted <= recorderMuteAloneMs || w.first-w.sound.least() > recorderAlikeMs {
+			return 0
+		}
+	}
+	for i := w.from; i < len(r.held); i++ {
+		r.held[i].ms += muted
+	}
+	r.audio.ticks += muted * r.audio.rate
+	w.sound.now -= muted
+	w.sound.before -= muted
+	return muted
 }
 
 // awaitsPictureLocked reports whether a file that has not begun should still wait for a

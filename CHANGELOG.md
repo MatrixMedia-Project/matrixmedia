@@ -83,6 +83,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   carries, it sends packets of nothing but padding. mm-switch took them for the beginning of the next picture and
   lost that one, and with it everything up to the next full picture. 0.13.0 has this fault too. Recordings made
   before are not repaired.
+- **Recordings: after a mute the sound stays with the picture.** Our Android app sends no sound while its
+  microphone is muted, and its clock stands still meanwhile. After a mute of 30 seconds, all the sound that
+  followed was 30 seconds too early in the recording. Recordings that exist already are not repaired. Whoever
+  watched live heard the sound at the right time.
 - **A browser without H.264 can watch again.** The web viewer asks for two video formats since broadcasts from OBS
   have a picture there. mm-switch refused a browser that has only one of them with 500, also for broadcasts from
   phones. It now leaves the other one out. Firefox is in that state right after it is installed. A broadcast from

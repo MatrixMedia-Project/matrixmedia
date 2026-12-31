@@ -82,6 +82,9 @@ services:
       MM_SWITCH_PUBLIC_IP: ${MM_PUBLIC_IP}
       # Viewer ids contain user names, so the list of viewers needs a login.
       MM_SWITCH_PRIVATE_VIEWER_LIST: "true"
+      # Where mm-switch asks whose stream key OBS sent. If you give mm-core an
+      # MM_ALERT_WEBHOOK_TOKEN, set MM_CORE_INTERNAL_TOKEN here to the same value.
+      MM_CORE_INTERNAL_URL: http://mm-core:6167
 
 volumes:
   pgdata:

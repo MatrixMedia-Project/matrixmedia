@@ -312,7 +312,7 @@ appservice bot. The path is not routed through Traefik; Alertmanager reaches mm-
 over the docker network.
 
 Give the receiver a token. Generate one (`openssl rand -hex 32`), set it as
-`MM_ALERT_WEBHOOK_TOKEN` in `.env.secrets`, recreate mm-core (`mmctl start`), and give
+`MM_ALERT_WEBHOOK_TOKEN` in `.env.secrets`, recreate mm-core and mm-switch, which uses it for stream keys too (`mmctl start` does both), and give
 Alertmanager the same value. mm-core logs `alert webhook: bearer token required` at
 startup once the token is in effect.
 

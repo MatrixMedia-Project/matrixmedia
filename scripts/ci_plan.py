@@ -27,8 +27,9 @@ import re
 import subprocess
 import sys
 
-# False: the plan only says what it would leave out, and everything runs.
-LEAVE_OUT = False
+# False: the plan only says what it would leave out, and everything runs. That is the way back
+# if a check is ever left out that would have failed.
+LEAVE_OUT = True
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 NOT_NEEDED = 10

@@ -168,6 +168,10 @@ cargo test --all                         # All 137 tests
    - Breaking change notes (if any)
    - Related issues (`Closes #123`)
 
+   The checks of a pull request into `development` leave out what your change cannot affect; the
+   run "what this change needs" shows the list. `python3 scripts/ci_plan.py why FILE...` tells you
+   beforehand. After the merge everything runs.
+
 7. **Respond to review feedback.** Maintainers aim to review within 2 business days.
 
 8. **Squash and merge.** Once approved and CI is green, a maintainer will merge.

@@ -38,7 +38,8 @@ pub struct PaywallClaim {
     pub payment_hash: String,
     /// 'pending' | 'succeeded' | 'expired' (CHECK-constrained).
     pub status: String,
-    /// SHA-256 hex of the bearer access token. Set only on settlement;
+    /// SHA-256 hex of the bearer access token: the browser's own secret from
+    /// the start, or set on settlement. It opens nothing before that, and
     /// the token itself is never persisted.
     pub access_token_hash: Option<String>,
     pub expires_at: DateTime<Utc>,
@@ -70,42 +71,114 @@ const COLUMNS: &str = "id, share_grant_id, kind, target_id, recipient_user_id, \
     amount_sats, bolt11, payment_hash, status, access_token_hash, \
     expires_at, paid_at, is_mock, created_at";
 
-/// Insert a newly created claim as `pending` (schema default). `id`
-/// comes from [`new_claim_id`]; a duplicate `payment_hash` is an error
-/// (UNIQUE — one claim per invoice).
-#[allow(clippy::too_many_arguments)]
-pub async fn insert_claim(
-    pool: &PgPool,
-    id: &str,
-    share_grant_id: &str,
-    kind: &str,
-    target_id: &str,
-    recipient_user_id: &str,
-    amount_sats: i64,
-    bolt11: &str,
-    payment_hash: &str,
-    expires_at: DateTime<Utc>,
-    is_mock: bool,
-) -> sqlx::Result<()> {
+/// What a new claim is made of. `id` comes from [`new_claim_id`].
+#[derive(Debug, Clone)]
+pub struct NewClaim<'a> {
+    pub id: &'a str,
+    pub share_grant_id: &'a str,
+    pub kind: &'a str,
+    pub target_id: &'a str,
+    pub recipient_user_id: &'a str,
+    pub amount_sats: i64,
+    pub bolt11: &'a str,
+    pub payment_hash: &'a str,
+    pub expires_at: DateTime<Utc>,
+    pub is_mock: bool,
+    /// The hash of a secret the viewer's browser made before paying: it opens the target as
+    /// soon as the claim is settled. Without one, settlement mints a token.
+    pub access_token_hash: Option<&'a str>,
+    /// Where to ask whether the invoice is paid, when the wallet service can be asked.
+    pub verify_url: Option<&'a str>,
+}
+
+/// Insert a newly created claim as `pending` (schema default). A duplicate `payment_hash` is
+/// an error (UNIQUE — one claim per invoice).
+pub async fn insert_claim(pool: &PgPool, claim: &NewClaim<'_>) -> sqlx::Result<()> {
+    let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO mm_paywall_claims \
-           (id, share_grant_id, kind, target_id, recipient_user_id, \
-            amount_sats, bolt11, payment_hash, expires_at, is_mock) \
-         VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10)",
+           (id, share_grant_id, kind, target_id, recipient_user_id, amount_sats, \
+            bolt11, payment_hash, expires_at, is_mock, access_token_hash) \
+         VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
-    .bind(id)
-    .bind(share_grant_id)
-    .bind(kind)
-    .bind(target_id)
-    .bind(recipient_user_id)
-    .bind(amount_sats)
-    .bind(bolt11)
-    .bind(payment_hash)
-    .bind(expires_at)
-    .bind(is_mock)
+    .bind(claim.id)
+    .bind(claim.share_grant_id)
+    .bind(claim.kind)
+    .bind(claim.target_id)
+    .bind(claim.recipient_user_id)
+    .bind(claim.amount_sats)
+    .bind(claim.bolt11)
+    .bind(claim.payment_hash)
+    .bind(claim.expires_at)
+    .bind(claim.is_mock)
+    .bind(claim.access_token_hash)
+    .execute(&mut *tx)
+    .await?;
+    if let Some(url) = claim.verify_url {
+        sqlx::query("INSERT INTO mm_paywall_checks (claim_id, verify_url) VALUES ($1::uuid, $2)")
+            .bind(claim.id)
+            .bind(url)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await
+}
+
+/// Where to ask now whether the claim's invoice is paid, and note that it is asked. `None` when
+/// it is settled, when its wallet service cannot be asked, and when it was asked just now: every
+/// viewer with the link can cause a question, so it is every 3 seconds at most, after half an
+/// hour every 15 seconds, and after a day every 10 minutes. It goes on for as long as somebody
+/// has the page open and the link lives, so whoever paid and comes back days later gets in.
+pub async fn whom_to_ask(pool: &PgPool, claim_id: &str) -> sqlx::Result<Option<String>> {
+    let Ok(uuid) = Uuid::parse_str(claim_id) else {
+        return Ok(None);
+    };
+    sqlx::query_scalar(
+        "UPDATE mm_paywall_checks k SET asked_at = now() \
+           FROM mm_paywall_claims c \
+          WHERE k.claim_id = $1 AND c.id = k.claim_id \
+            AND c.status IN ('pending', 'expired') \
+            AND (k.asked_at IS NULL OR k.asked_at <= now() - \
+                 CASE WHEN c.created_at > now() - interval '30 minutes' THEN interval '3 seconds' \
+                      WHEN c.created_at > now() - interval '1 day' THEN interval '15 seconds' \
+                      ELSE interval '10 minutes' END) \
+      RETURNING k.verify_url",
+    )
+    .bind(uuid)
+    .fetch_optional(pool)
+    .await
+}
+
+/// The claim's wallet service refused the question or did not answer: leave it alone for a while.
+/// Every open page asks, so without a pause a service that has had enough would never recover.
+pub async fn ask_later(pool: &PgPool, claim_id: Uuid) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE mm_paywall_checks SET asked_at = now() + interval '12 seconds' WHERE claim_id = $1",
+    )
+    .bind(claim_id)
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Whether anybody has paid through this link, not counting the claim `but`. A link for one
+/// viewer is not sold twice, and whoever has paid must not be taken for somebody else.
+pub async fn grant_is_paid(
+    pool: &PgPool,
+    share_grant_id: &str,
+    but: Option<Uuid>,
+) -> sqlx::Result<bool> {
+    let Ok(uuid) = Uuid::parse_str(share_grant_id) else {
+        return Ok(false);
+    };
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM mm_paywall_claims \
+          WHERE share_grant_id = $1 AND status = 'succeeded' AND id IS DISTINCT FROM $2)",
+    )
+    .bind(uuid)
+    .bind(but)
+    .fetch_one(pool)
+    .await
 }
 
 /// Fetch one claim by id, in any status — the caller decides what the
@@ -124,11 +197,12 @@ pub async fn claim_by_id(pool: &PgPool, id: &str) -> sqlx::Result<Option<Paywall
     .await
 }
 
-/// Settle a pending claim: stamp `paid_at`, flip to `succeeded`, and
-/// store the access-token hash — but only when the claim is still
-/// `pending` AND its stored `payment_hash` matches the one proven
-/// paid. Returns rows updated: 1 for the one true settlement, 0 for a
-/// wrong hash, an unknown claim, or a replay (second settle).
+/// Settle a claim: stamp `paid_at`, flip to `succeeded`, and store the
+/// access-token hash unless the claim came with one — but only when it is
+/// not settled yet AND its stored `payment_hash` matches the one proven
+/// paid. An `expired` claim settles too: the money may have come in time
+/// and the proof late. Returns rows updated: 1 for the one true settlement,
+/// 0 for a wrong hash, an unknown claim, or a replay (second settle).
 pub async fn settle_claim_with_token(
     pool: &PgPool,
     claim_id: &str,
@@ -140,8 +214,9 @@ pub async fn settle_claim_with_token(
     };
     let r = sqlx::query(
         "UPDATE mm_paywall_claims \
-         SET status = 'succeeded', paid_at = now(), access_token_hash = $3 \
-         WHERE id = $1 AND status = 'pending' AND payment_hash = $2",
+         SET status = 'succeeded', paid_at = now(), \
+             access_token_hash = COALESCE(access_token_hash, $3) \
+         WHERE id = $1 AND status IN ('pending', 'expired') AND payment_hash = $2",
     )
     .bind(uuid)
     .bind(payment_hash)
@@ -153,9 +228,9 @@ pub async fn settle_claim_with_token(
 
 /// Resolve a settled claim from the access-token hash a viewer
 /// presents, scoped to one share grant + target so a token minted for
-/// one link/target opens nothing else. Succeeded claims only — a
-/// pending or expired claim has no token to match anyway, but the
-/// status filter keeps that invariant in the query, not the caller.
+/// one link/target opens nothing else. Succeeded claims only: a claim
+/// has the hash of the browser's secret from the start, so this filter is
+/// what keeps out everybody who has not paid.
 pub async fn claim_by_token(
     pool: &PgPool,
     share_grant_id: &str,

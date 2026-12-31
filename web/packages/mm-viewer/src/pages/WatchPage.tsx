@@ -4,11 +4,13 @@ import { needsPayment, whyRefused, WhyStopped } from '../components/WhyStopped';
 import { useStream } from '../hooks/useStream';
 import { useGuestSeat } from '../hooks/useGuestSeat';
 import { useLiveKitViewer } from '../hooks/useLiveKitViewer';
+import { usePaidReturn } from '../hooks/usePaidReturn';
 import { mmClient } from '../api/mmClient';
 import {
   clearPaywallToken,
   getPaywallToken,
 } from '../api/paywallToken';
+import { JOIN_AGAIN_MS, whyGone, willPass } from '../api/paidButOutside';
 import { PaywallSheet } from '../components/PaywallSheet';
 import { StreamHeader } from '../components/StreamHeader';
 import { AudioVisualizer } from '../components/AudioVisualizer';
@@ -42,6 +44,8 @@ export function WatchPage() {
   // same silent idle screen as an empty room, hiding real breakage.
   const [joinError, setJoinError] = useState<unknown>(null);
   const [attempt, setAttempt] = useState(0);
+  /** They have paid, and the join is tried again by itself. */
+  const [waiting, setWaiting] = useState<string | null>(null);
 
   // Share-link Lightning paywall: a priced stream joins only with the
   // access token a settled claim minted (kept in localStorage per link).
@@ -62,6 +66,7 @@ export function WatchPage() {
     if (!stream?.active || !streamId || lk.connected || needsPaywall) return;
 
     let cancelled = false;
+    let again: number | undefined;
 
     // One join call for the first join and for every rejoin: when mm-switch
     // moves this viewer off its node while the stream is still live, the
@@ -86,8 +91,10 @@ export function WatchPage() {
 
     async function joinStream() {
       setJoinError(null);
+      let joined = false;
       try {
         const joinResp = await fetchJoin();
+        joined = true;
         if (!cancelled) {
           // Anonymous joins ride the fleet viewer proxy, which admits the
           // offer from the body's grant credential — no member JWT exists.
@@ -101,12 +108,17 @@ export function WatchPage() {
               : undefined,
             fetchJoin,
           );
+          setWaiting(null);
         }
       } catch (err) {
+        const passing = !joined && paywallToken ? willPass(err) : null;
+        if (cancelled) return;
+        setWaiting(passing);
+        if (passing) again = window.setTimeout(() => setAttempt((n) => n + 1), JOIN_AGAIN_MS);
         // The join may fail if auth is required (member path) or the media
         // path is broken. The failure is visible instead of a silent idle
         // screen; one that asks for a payment has led to the paywall.
-        if (!cancelled && !needsPayment(err)) setJoinError(err);
+        else if (!needsPayment(err)) setJoinError(err);
       }
     }
 
@@ -114,6 +126,7 @@ export function WatchPage() {
 
     return () => {
       cancelled = true;
+      window.clearTimeout(again);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stream?.active, streamId, grant, paywallToken, needsPaywall, attempt]);
@@ -138,6 +151,7 @@ export function WatchPage() {
 
   // A link whose payment no longer counts has led to the paywall instead.
   const lost = needsPayment(lk.lost) ? null : lk.lost;
+  const paidReturn = usePaidReturn(lost, !!paywallToken, () => lk.comeBack());
   const tryAgain = () => (lost ? lk.comeBack() : setAttempt((n) => n + 1));
 
   if (loading) {
@@ -154,7 +168,7 @@ export function WatchPage() {
   if (notFound) {
     return (
       <div className="mm-watch">
-        <StreamNotFound />
+        <StreamNotFound paid={!!paywallToken} />
       </div>
     );
   }
@@ -188,7 +202,8 @@ export function WatchPage() {
   }
 
   // The first join was refused, or the picture stopped and coming back was.
-  const refusal = whyRefused(lost ?? joinError, !!grant);
+  const refused = lost ?? joinError;
+  const refusal = (paywallToken && whyGone(refused)) || whyRefused(refused, !!grant);
   if (refusal) {
     return (
       <div className="mm-watch">
@@ -212,7 +227,7 @@ export function WatchPage() {
           }}
         />
       ) : lost ? (
-        <WhyStopped text="The connection was lost." onRetry={tryAgain} />
+        <WhyStopped text={paidReturn ?? 'The connection was lost.'} onRetry={tryAgain} />
       ) : (
         <div className="mm-watch__media">
           {lk.videoElement ? (
@@ -225,6 +240,11 @@ export function WatchPage() {
       )}
       {lk.reconnecting && (
         <p className="mm-watch__reconnecting">Reconnecting...</p>
+      )}
+      {waiting && (
+        <p className="mm-watch__lk-error" role="status">
+          {waiting}
+        </p>
       )}
       {joinError != null && (
         <p className="mm-watch__lk-error">

@@ -282,22 +282,33 @@ export class ViewerApiClient {
     action: 'invoice' | 'proof' | 'status',
     body: Record<string, unknown>,
   ): Promise<T> {
-    const res = await fetch(`${BASE}/${kindPath}/paywall/${action}`, {
-      method: 'POST',
-      headers: this.headers(),
-      body: JSON.stringify(body),
-    });
-    if (!res.ok) {
-      let msg = `Paywall request failed: ${res.statusText}`;
-      try {
-        const errBody = await res.json();
-        if (errBody?.message) msg = errBody.message;
-      } catch {
-        /* ignore */
+    // A phone that changes networks can leave a request open for ever, and the page asks
+    // nothing else meanwhile. An invoice takes two answers of a wallet service, 8 s each.
+    const tooLong = new AbortController();
+    const timer = setTimeout(() => tooLong.abort(), action === 'invoice' ? 20_000 : 10_000);
+    try {
+      const res = await fetch(`${BASE}/${kindPath}/paywall/${action}`, {
+        method: 'POST',
+        headers: this.headers(),
+        body: JSON.stringify(body),
+        signal: tooLong.signal,
+      });
+      if (!res.ok) {
+        let msg = `Paywall request failed: ${res.statusText}`;
+        let code: string | undefined;
+        try {
+          const errBody = await res.json();
+          if (errBody?.message) msg = errBody.message;
+          code = errBody?.error;
+        } catch {
+          /* ignore */
+        }
+        throw new ApiError(msg, res.status, { code });
       }
-      throw new ApiError(msg, res.status);
+      return (await res.json()) as T;
+    } finally {
+      clearTimeout(timer);
     }
-    return res.json() as Promise<T>;
   }
 
   private static streamPaywallPath(streamId: string): string {
@@ -308,27 +319,29 @@ export class ViewerApiClient {
     return `recordings/${encodeURIComponent(recordingId)}`;
   }
 
-  /** Create a paywall invoice + claim for a priced stream. */
+  /** An invoice for a priced stream. `accessToken` is made here and opens it once paid. */
   async createStreamPaywallInvoice(
     streamId: string,
     grantId: string,
+    accessToken: string,
   ): Promise<PaywallInvoiceResponse> {
     return this.paywallPost(
       ViewerApiClient.streamPaywallPath(streamId),
       'invoice',
-      { grant_id: grantId },
+      { grant_id: grantId, access_token: accessToken },
     );
   }
 
-  /** Create a paywall invoice + claim for a priced recording. */
+  /** An invoice for a priced recording. `accessToken` is made here and opens it once paid. */
   async createRecordingPaywallInvoice(
     recordingId: string,
     grantId: string,
+    accessToken: string,
   ): Promise<PaywallInvoiceResponse> {
     return this.paywallPost(
       ViewerApiClient.recordingPaywallPath(recordingId),
       'invoice',
-      { grant_id: grantId },
+      { grant_id: grantId, access_token: accessToken },
     );
   }
 
@@ -360,7 +373,7 @@ export class ViewerApiClient {
     );
   }
 
-  /** Poll a stream paywall claim (settles LNBits invoices server-side). */
+  /** Ask whether a stream paywall invoice is paid. */
   async pollStreamPaywallStatus(
     streamId: string,
     grantId: string,

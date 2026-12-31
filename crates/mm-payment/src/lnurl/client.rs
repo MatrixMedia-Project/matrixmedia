@@ -12,7 +12,7 @@ use url::{Host, Url};
 
 use super::types::{
     LightningAddress, LnurlError, LnurlErrorPayload, LnurlPayInvoice, LnurlPayMetadata,
-    is_local_host, parse_lightning_address,
+    LnurlVerifyAnswer, is_local_host, parse_lightning_address,
 };
 
 /// Default timeout for both the metadata fetch and the invoice request.
@@ -21,6 +21,9 @@ use super::types::{
 /// nodes can be slow when the incoming-channel router needs to find a route.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the question whether an invoice is paid may take: somebody waits in front of the
+/// page, and it is asked again in a moment.
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// The largest metadata document we read. Most are under 1 KB, but LUD-06
 /// allows a picture of up to 136,536 characters in it.
@@ -117,8 +120,9 @@ impl LnurlPayClient {
     ) -> Result<LnurlPayMetadata, LnurlError> {
         let url = Url::parse(&address.well_known_url())
             .map_err(|e| LnurlError::InvalidAddress(format!("{}: {e}", address.domain)))?;
+        let local_ok = self.allow_local && address.is_local_domain();
         let bytes = self
-            .get(address, url, "metadata", MAX_METADATA_BYTES)
+            .get(local_ok, url, "metadata", MAX_METADATA_BYTES, REQUEST_TIMEOUT)
             .await?;
 
         let metadata: LnurlPayMetadata = serde_json::from_slice(&bytes)
@@ -175,8 +179,9 @@ impl LnurlPayClient {
             }
         }
 
+        let local_ok = self.allow_local && address.is_local_domain();
         let bytes = self
-            .get(address, url, "callback", MAX_INVOICE_BYTES)
+            .get(local_ok, url, "callback", MAX_INVOICE_BYTES, REQUEST_TIMEOUT)
             .await?;
 
         if let Ok(err) = serde_json::from_slice::<LnurlErrorPayload>(&bytes) {
@@ -185,7 +190,7 @@ impl LnurlPayClient {
             }
         }
 
-        let invoice: LnurlPayInvoice = serde_json::from_slice(&bytes)
+        let mut invoice: LnurlPayInvoice = serde_json::from_slice(&bytes)
             .map_err(|e| LnurlError::Remote(format!("invoice payload malformed: {e}")))?;
 
         if !invoice.pr.starts_with("ln") {
@@ -195,20 +200,55 @@ impl LnurlPayClient {
             )));
         }
 
+        invoice.verify = invoice.verify.and_then(|url| self.askable(address, &url));
         Ok(invoice)
     }
 
-    /// The one place that sends a request: `url` is where `address` lives, or what its wallet
-    /// named as callback. An answer of more than `max_bytes` is an error.
+    /// The address the wallet of `address` named for asking whether an invoice is paid, when
+    /// this server may call it. Only a wallet that is local itself may name a local one, and
+    /// that can be judged only here, while the wallet is known.
+    fn askable(&self, address: &LightningAddress, url: &str) -> Option<String> {
+        let local_ok = self.allow_local && address.is_local_domain();
+        let parsed = Url::parse(url).ok()?;
+        check_url(&parsed, local_ok).ok()?;
+        Some(url.to_owned())
+    }
+
+    /// Ask the wallet service whether an invoice is paid (LUD-21). `verify_url` is what
+    /// [`Self::request_invoice`] handed out with it. Yes needs the preimage of `payment_hash`;
+    /// a yes without it is an error, because nothing proves it.
+    pub async fn is_paid(&self, verify_url: &str, payment_hash: &str) -> Result<bool, LnurlError> {
+        let url = Url::parse(verify_url)
+            .map_err(|e| LnurlError::ForbiddenUrl(format!("address to ask at: {e}")))?;
+        let bytes = self
+            .get(self.allow_local, url, "verify", MAX_INVOICE_BYTES, VERIFY_TIMEOUT)
+            .await?;
+        let answer: LnurlVerifyAnswer = serde_json::from_slice(&bytes)
+            .map_err(|e| LnurlError::Remote(format!("verify answer malformed: {e}")))?;
+        match (answer.settled, answer.preimage) {
+            (Some(true), Some(preimage)) => crate::bolt11::verify_preimage(&preimage, payment_hash)
+                .map(|()| true)
+                .map_err(|e| LnurlError::Remote(format!("says paid, but its proof is wrong: {e}"))),
+            (Some(true), None) => Err(LnurlError::Remote("says paid, but sends no proof".into())),
+            (Some(false), _) => Ok(false),
+            // Its words go to the log, so not all of them.
+            (None, _) => Err(LnurlError::Remote(
+                answer.reason.unwrap_or_default().chars().take(200).collect(),
+            )),
+        }
+    }
+
+    /// The one place that sends a request: to where a Lightning Address lives, or to what its
+    /// wallet named. `local_ok` is whether that may be on this computer: only a wallet that is
+    /// local itself may name a local address. An answer of more than `max_bytes` is an error.
     async fn get(
         &self,
-        address: &LightningAddress,
+        local_ok: bool,
         url: Url,
         what: &str,
         max_bytes: usize,
+        within: Duration,
     ) -> Result<Vec<u8>, LnurlError> {
-        // Only a wallet that is local itself may name a local callback.
-        let local_ok = self.allow_local && address.is_local_domain();
         check_url(&url, local_ok).map_err(|why| {
             LnurlError::ForbiddenUrl(format!(
                 "{what} at {}: {why}",
@@ -219,6 +259,7 @@ impl LnurlPayClient {
         let resp = self
             .http
             .get(url)
+            .timeout(within)
             .send()
             .await
             .map_err(|e| {
@@ -541,6 +582,81 @@ mod tests {
 
     fn local_wallet(server: &LocalServer) -> LightningAddress {
         parse_lightning_address(&format!("alice@127.0.0.1:{}", server.port)).unwrap()
+    }
+
+    // ── Whether an invoice is paid (LUD-21) ─────────────────────────────
+
+    /// The wallet names where to ask. Only an address this server may call is handed on: the
+    /// wallet is chosen by the creator, so it can name anything.
+    #[tokio::test]
+    async fn only_a_callable_address_to_ask_at_is_handed_on() {
+        let local = |port: u16| format!("http://127.0.0.1:{port}/verify/1");
+        for (named, usable) in [
+            (serde_json::json!("https://wallet.example/verify/1"), true),
+            (serde_json::json!("https://10.0.0.1/verify/1"), false),
+            (serde_json::json!("http://wallet.example/verify/1"), false),
+            (serde_json::json!("https://me:secret@wallet.example/1"), false),
+            (serde_json::json!("ftp://wallet.example/1"), false),
+            (serde_json::json!("not a url"), false),
+            (serde_json::json!(""), false),
+            (serde_json::json!(7), false),
+            (serde_json::Value::Null, false),
+        ] {
+            let answer = serde_json::json!({ "pr": "lnbc1", "verify": named });
+            let server = LocalServer::answering(json_answer(&answer)).await;
+            let mut m = meta(1_000, 100_000_000, 0);
+            m.callback = format!("http://127.0.0.1:{}/cb", server.port);
+            let invoice = LnurlPayClient::new_allowing_local()
+                .request_invoice_with_metadata(&local_wallet(&server), &m, 5_000, None)
+                .await
+                .expect("the invoice itself is good");
+            assert_eq!(invoice.verify.is_some(), usable, "{named}");
+        }
+        // A wallet on this computer may name one there; a public one may not.
+        let client = LnurlPayClient::new_allowing_local();
+        let here = parse_lightning_address("alice@127.0.0.1:9").unwrap();
+        assert!(client.askable(&here, &local(9)).is_some());
+        assert!(client.askable(&public_wallet(), &local(9)).is_none());
+        assert!(LnurlPayClient::new().askable(&here, &local(9)).is_none());
+    }
+
+    #[tokio::test]
+    async fn an_invoice_is_paid_only_with_the_right_proof() {
+        use sha2::{Digest, Sha256};
+        let preimage = [0xCDu8; 32];
+        let hash = hex::encode(Sha256::digest(preimage));
+        let right = hex::encode(preimage);
+        let wrong = "ab".repeat(32);
+        for (answer, paid) in [
+            (serde_json::json!({ "status": "OK", "settled": true, "preimage": right, "pr": "lnbc1" }), Some(true)),
+            // Not every service sends the status.
+            (serde_json::json!({ "settled": true, "preimage": right }), Some(true)),
+            (serde_json::json!({ "status": "OK", "settled": false, "preimage": null, "pr": "lnbc1" }), Some(false)),
+            (serde_json::json!({ "status": "OK", "settled": true, "preimage": wrong }), None),
+            (serde_json::json!({ "status": "OK", "settled": true, "preimage": null }), None),
+            (serde_json::json!({ "status": "OK", "settled": true }), None),
+            (serde_json::json!({ "status": "ERROR", "reason": "Not found" }), None),
+            (serde_json::json!("paid"), None),
+        ] {
+            let server = LocalServer::answering(json_answer(&answer)).await;
+            let url = format!("http://127.0.0.1:{}/verify/1", server.port);
+            let said = LnurlPayClient::new_allowing_local().is_paid(&url, &hash).await;
+            assert_eq!(said.as_ref().ok().copied(), paid, "{answer}: {said:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn asking_whether_an_invoice_is_paid_keeps_the_rules_for_addresses() {
+        let server = LocalServer::answering(json_answer(&serde_json::json!({}))).await;
+        for url in [
+            format!("http://127.0.0.1:{}/verify/1", server.port),
+            format!("https://127.0.0.1:{}/verify/1", server.port),
+            "https://169.254.169.254/latest".to_string(),
+        ] {
+            let err = LnurlPayClient::new().is_paid(&url, "00").await.expect_err(&url);
+            assert!(matches!(err, LnurlError::ForbiddenUrl(_)), "{url}: {err}");
+        }
+        assert_eq!(server.seen(), Vec::<String>::new());
     }
 
     #[tokio::test]

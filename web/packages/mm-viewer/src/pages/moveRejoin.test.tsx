@@ -48,6 +48,12 @@ vi.mock('../hooks/useStream', () => ({
   }),
 }));
 
+/** Whoever has paid asks again after this long. */
+vi.mock('../api/paidButOutside', async (original) => ({
+  ...(await original<typeof import('../api/paidButOutside')>()),
+  JOIN_AGAIN_MS: 40,
+}));
+
 vi.mock('../api/mmClient', () => ({
   mmClient: {
     joinStream: vi.fn(),
@@ -528,6 +534,71 @@ describe.each([
     expect(connections).toHaveLength(1);
   });
 
+  describe('and they have paid', () => {
+    /** Time for several tries; the page is drawn between the steps. */
+    const several = async () => {
+      for (let i = 0; i < 5; i++) {
+        await act(async () => void (await new Promise((r) => setTimeout(r, 60))));
+      }
+    };
+    const joins = () => vi.mocked(mmClient.publicJoinStream).mock.calls.length;
+    const pay = () => {
+      live.stream.paywall_price_sats = 21;
+      window.localStorage.setItem('mm-paywall-token:stream:s1:g1', 'paid-token');
+    };
+
+    it.each([
+      ['full', () => refusal(409, 'MM_ROOM_FULL', 'full'), /you have paid. all places are taken/i],
+      ['no network', () => new MMError('network', 0, 'Failed to fetch'), /you have paid. the video does not start/i],
+    ])('they are told that it counts, and come back by themselves: %s', async (_what, error, words) => {
+      pay();
+      const refused = async () => {
+        throw error();
+      };
+      vi.mocked(mmClient.publicJoinStream).mockImplementation(refused);
+      const container = await cutOff(refused);
+      expect(await screen.findByText(words)).toBeTruthy();
+      await several();
+      expect(joins()).toBeGreaterThan(3);
+
+      vi.mocked(mmClient.publicJoinStream).mockResolvedValue(JOIN_B);
+      await waitFor(() => expect(connections).toHaveLength(2));
+      await waitFor(() =>
+        expect(container.querySelector('video')?.srcObject).toBe(connections[1]?.video),
+      );
+      expect(container.textContent).not.toMatch(/you have paid/i);
+      const after = joins();
+      await several();
+      expect(joins()).toBe(after);
+    });
+
+    it('a link that has ended says so, once', async () => {
+      pay();
+      await cutOff(() => Promise.reject(LINK_REVOKED));
+      expect(await screen.findByText(/you have paid for this link, but it has ended/i)).toBeTruthy();
+      await several();
+      expect(joins()).toBe(2);
+    });
+
+    it('a node that hangs up again and again is not joined in a loop', async () => {
+      pay();
+      await cutOff(() => Promise.resolve(JOIN_B));
+      await waitFor(() => expect(connections).toHaveLength(2));
+      vi.mocked(mmClient.publicJoinStream).mockResolvedValue(JOIN_B);
+      await act(async () => connections[1]!.hangUp());
+      await several();
+      expect(joins()).toBe(2);
+      expect(screen.getByText('The connection was lost.')).toBeTruthy();
+    });
+
+    it('nobody else asks again by themselves', async () => {
+      await cutOff(() => Promise.reject(refusal(409, 'MM_ROOM_FULL', 'full')));
+      expect(await screen.findByText('The connection was lost.')).toBeTruthy();
+      await several();
+      expect(joins()).toBe(2);
+    });
+  });
+
   it('a paid link whose payment no longer counts leads to the paywall', async () => {
     live.stream.paywall_price_sats = 21;
     window.localStorage.setItem('mm-paywall-token:stream:s1:g1', 'paid-token');
@@ -542,7 +613,7 @@ describe.each([
     // Paid again, and then the broadcast is full: the page speaks of that, not of the old payment.
     vi.mocked(mmClient.publicJoinStream).mockRejectedValue(refusal(409, 'MM_ROOM_FULL', 'every seat is taken'));
     await act(async () => paid.with!('new-token'));
-    await waitFor(() => expect(container.textContent).toMatch(/every seat is taken/));
+    await waitFor(() => expect(container.textContent).toMatch(/all places are taken/i));
     expect(mmClient.publicJoinStream).toHaveBeenLastCalledWith('s1', 'g1', 'new-token');
     expect(container.textContent).not.toMatch(/connection was lost/);
   });

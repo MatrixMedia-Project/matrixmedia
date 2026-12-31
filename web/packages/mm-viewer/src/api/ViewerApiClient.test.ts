@@ -178,3 +178,32 @@ describe('ViewerApiClient and the Lightning rate', () => {
     ).rejects.toMatchObject({ status: 503, code: 'MM_RATE_UNAVAILABLE' });
   });
 });
+
+describe('paying for a share link', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('gives up a request that never ends, so that the page can ask again', async () => {
+    vi.useFakeTimers();
+    // Older browsers do not have it.
+    vi.stubGlobal('AbortSignal', { ...AbortSignal, timeout: undefined });
+    vi.stubGlobal('fetch', vi.fn((_url: string, init: RequestInit) =>
+      new Promise((_, reject) => init.signal!.addEventListener('abort', () => reject(new Error('gave up')))),
+    ));
+    const answer = new ViewerApiClient().pollStreamPaywallStatus('s', 'g', 'c').catch((e: Error) => e.message);
+    await vi.advanceTimersByTimeAsync(9_000);
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(await answer).toBe('gave up');
+    vi.useRealTimers();
+  });
+
+  it('sends the secret of this browser with the invoice, and passes the code of a refusal on', async () => {
+    mockFetch({ error: 'MM_ROOM_FULL', message: 'full' }, 409);
+    const asked = new ViewerApiClient().createStreamPaywallInvoice('s', 'g', 'my secret');
+    await expect(asked).rejects.toMatchObject({ status: 409, code: 'MM_ROOM_FULL', message: 'full' });
+    const body = vi.mocked(globalThis.fetch).mock.calls[0]?.[1]?.body as string;
+    expect(JSON.parse(body)).toEqual({ grant_id: 'g', access_token: 'my secret' });
+  });
+});

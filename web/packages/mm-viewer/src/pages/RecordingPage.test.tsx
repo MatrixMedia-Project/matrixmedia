@@ -76,10 +76,14 @@ function serve(view: (accessToken: unknown) => unknown) {
           payment_hash: 'h',
           amount_sats: 250,
           expires_at: '2026-12-01T10:30:00Z',
+          payable_for_secs: 600,
+          link_ends_at: '2026-12-02T10:00:00Z',
+          single_use: false,
+          wallet_confirms: true,
           is_mock: false,
         };
-      } else if (url.endsWith('/paywall/proof')) {
-        answer = { claim_id: 'c1', status: 'succeeded', access_token: 'paid-token' };
+      } else if (url.endsWith('/paywall/status')) {
+        answer = { claim_id: 'c1', status: 'succeeded' };
       } else {
         answer = view(body.access_token);
       }
@@ -111,6 +115,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -150,13 +155,11 @@ describe('RecordingPage', () => {
   });
 
   it('asks for payment once, then plays', async () => {
-    serve((token) => (token === 'paid-token' ? PAID : WITHHELD));
+    // The page makes the secret that opens the recording, and gives it with the invoice.
+    const secret = () => calls.find((c) => c.url.endsWith('/paywall/invoice'))?.body.access_token;
+    serve((token) => (token && token === secret() ? PAID : WITHHELD));
     const { container } = open();
     fireEvent.click(await screen.findByRole('button', { name: /^Pay 250 sats/ }));
-    fireEvent.change(await screen.findByPlaceholderText(/preimage/), {
-      target: { value: 'ab'.repeat(32) },
-    });
-    fireEvent.click(screen.getByRole('button', { name: 'Confirm payment' }));
 
     await playerReady(container);
     expect(container.querySelector('video')!.getAttribute('src')).toBe(MP4);
@@ -498,6 +501,42 @@ describe('RecordingPage', () => {
     open();
     expect(await screen.findByText('This recording is for subscribers.')).toBeTruthy();
     expect(payButton()).toBeNull();
+  });
+
+  it('tries again for whoever has paid when the recording cannot be fetched', async () => {
+    vi.useFakeTimers();
+    const wait = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
+    const broken = vi.fn(async () => new Response('{}', { status: 503, statusText: 'Service Unavailable' }));
+    vi.stubGlobal('fetch', broken);
+    open();
+    await wait(60_000);
+    expect(broken).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/^Error:/)).toBeTruthy();
+    cleanup();
+
+    window.localStorage.setItem('mm-paywall-token:recording:s1_rec1:g1', 'paid');
+    broken.mockClear();
+    open();
+    await wait(0);
+    expect(screen.getByText(/you have paid. the video does not start at the moment/i)).toBeTruthy();
+    await wait(16_000);
+    expect(broken).toHaveBeenCalledTimes(2);
+    serve(() => FREE);
+    await wait(16_000);
+    expect(screen.queryByText(/you have paid/i)).toBeNull();
+    expect(document.querySelector('video')).not.toBeNull();
+  });
+
+  it('says why a link does not work any more to whoever has paid for it', async () => {
+    const gone = () => vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 404 })));
+    gone();
+    open();
+    expect(await screen.findByText(/does not exist/)).toBeTruthy();
+    cleanup();
+    window.localStorage.setItem('mm-paywall-token:recording:s1_rec1:g1', 'paid');
+    open();
+    expect(await screen.findByText(/you have paid.*only for one viewing/i)).toBeTruthy();
+    expect(screen.queryByText(/does not exist/)).toBeNull();
   });
 
   it('shows a recording without title or length', async () => {

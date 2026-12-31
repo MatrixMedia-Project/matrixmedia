@@ -204,8 +204,16 @@ export interface PaywallInvoiceResponse {
   bolt11: string;
   payment_hash: string;
   amount_sats: number;
-  /** Claim expiry, RFC 3339. */
+  /** Until when it can be paid, RFC 3339. */
   expires_at: string;
+  /** The same in seconds from now. This and the next two are missing on older servers. */
+  payable_for_secs?: number;
+  /** When the link ends, RFC 3339; afterwards it opens nothing, paid or not. */
+  link_ends_at?: string;
+  /** The link is for one viewer and opens once. */
+  single_use?: boolean;
+  /** The server can find out whether it is paid; if not, only the preimage helps. */
+  wallet_confirms: boolean;
   /** Sandbox invoice from a mock provider; badge it, never show as real. */
   is_mock: boolean;
 }
@@ -215,9 +223,8 @@ export interface PaywallProofResponse {
   claim_id: string;
   status: string;
   /**
-   * Bearer access token — present exactly once, on the proof (or status
-   * poll) that settles the claim. Only its hash is stored server-side,
-   * so persist it immediately; it cannot be re-issued.
+   * Only when the invoice was asked for without a token of our own: the
+   * one the server made, sent once.
    */
   access_token?: string;
 }
@@ -229,6 +236,6 @@ export interface PaywallStatusResponse {
   status: string;
   amount_sats: number;
   expires_at: string;
-  /** Present only on the poll that settles the claim. */
+  /** As in the proof's answer. */
   access_token?: string;
 }

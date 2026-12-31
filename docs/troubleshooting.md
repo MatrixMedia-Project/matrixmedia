@@ -70,7 +70,18 @@ This guide covers common operational issues, their symptoms, diagnosis steps, li
 - **503 MM_HOMESERVER_UNREACHABLE** on joining or on the list of a channel's broadcasts: Synapse does not say who is
   in the channel. The log of mm-core has what it answered (`joined-rooms lookup failed`): Synapse is down or slow,
   or `MM_SYNAPSE_ADMIN_TOKEN` is not valid any more. Whoever is watching goes on watching.
-- **429 MM_RATE_LIMITED** on a share link: more than 60 new viewers over this link in the last minute.
+- **429 MM_RATE_LIMITED** on a share link: more than 60 new viewers over this link in the last minute, or more
+  than 120 new invoices (10 for one address).
+- **Somebody paid for a share link and the video stays closed**: only the creator's wallet service knows whether an
+  invoice is paid. Look for `no answer whether a share link is paid` in the log of mm-core. No such line, and
+  `wallet_confirms` is false in the answer to `…/paywall/invoice`: this service cannot be asked, and the viewer has
+  to paste the preimage from their own wallet into the page. mm-core asks for as long as the viewer has the page open
+  and the link works, but after a day only every 10 minutes. No such line, and `wallet_confirms` is true: the wallet
+  service says that the invoice is not paid, or the link is for one viewer and somebody else paid first. Then the
+  page says so and mm-core does not ask; only the creator sees in their wallet whether a second payment came.
+- **A paid share link opens once and then says that it has ended**: it is for one viewer, and the first view uses it
+  up, also for whoever has paid. The page says so before the payment. `a share link for one viewer was paid twice` in
+  the log of mm-core: two people paid at the same moment; only the creator can give the second payment back.
 - **403 MM_PERMISSION_DENIED**: User lacks required power level.
 - **503 MM_SFU_UNAVAILABLE**: LiveKit down or circuit breaker open.
 - **500 MM_DB_ERROR**: Database write failed (disk full, connection pool exhausted).

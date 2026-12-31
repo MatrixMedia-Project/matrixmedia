@@ -1,7 +1,9 @@
+import { PAID_BUT_GONE } from '../api/paidButOutside';
+
 /**
  * 404 state for when a stream ID does not exist.
  */
-export function StreamNotFound() {
+export function StreamNotFound({ paid }: { paid: boolean }) {
   return (
     <div className="mm-not-found">
       <div className="mm-not-found__icon">
@@ -13,7 +15,7 @@ export function StreamNotFound() {
       </div>
       <h2 className="mm-not-found__title">Stream not found</h2>
       <p className="mm-not-found__text">
-        This stream may have ended or the link may be incorrect.
+        {paid ? PAID_BUT_GONE : 'This stream may have ended or the link may be incorrect.'}
       </p>
     </div>
   );

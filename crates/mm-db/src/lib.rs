@@ -461,6 +461,10 @@ async fn run_pg_migrations_locked(
             include_str!("../migrations/V089__closed_accounts.sql"),
         ),
         (
+            "V090_paywall_checks",
+            include_str!("../migrations/V090__paywall_checks.sql"),
+        ),
+        (
             "V091_unfinished_ends",
             include_str!("../migrations/V091__unfinished_ends.sql"),
         ),

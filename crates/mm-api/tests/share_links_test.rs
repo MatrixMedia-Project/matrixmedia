@@ -382,16 +382,20 @@ impl Fixture {
         let payment_hash = mm_db::paywall_db::hash_access_token(&claim_id);
         mm_db::paywall_db::insert_claim(
             &self.pool,
-            &claim_id,
-            grant_id,
-            kind,
-            target_id,
-            &self.host.0,
-            amount_sats,
-            "lnbc-test-invoice",
-            &payment_hash,
-            chrono::Utc::now() + chrono::Duration::hours(1),
-            true,
+            &mm_db::paywall_db::NewClaim {
+                id: &claim_id,
+                share_grant_id: grant_id,
+                kind,
+                target_id,
+                recipient_user_id: &self.host.0,
+                amount_sats,
+                bolt11: "lnbc-test-invoice",
+                payment_hash: &payment_hash,
+                expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+                is_mock: true,
+                access_token_hash: None,
+                verify_url: None,
+            },
         )
         .await
         .expect("insert paywall claim");

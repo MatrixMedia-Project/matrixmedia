@@ -55,6 +55,20 @@ pub(crate) async fn lock_stream(
     .await
 }
 
+/// Whether a new viewer would find a seat right now. Nothing is held.
+pub async fn has_free_seat(pool: &PgPool, stream_id: &str) -> Result<bool, sqlx::Error> {
+    let free: Option<bool> = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM mm_participants
+                  WHERE stream_id = s.id AND left_at IS NULL) < r.max_participants
+           FROM mm_streams s JOIN mm_rooms r ON r.id = s.room_id
+          WHERE s.id = $1",
+    )
+    .bind(stream_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(free.unwrap_or(false))
+}
+
 /// Store how many seats are taken, and the most there ever were. Under [`lock_stream`].
 pub(crate) async fn recount(tx: &mut PgConnection, stream_id: &str) -> Result<(), sqlx::Error> {
     sqlx::query(

@@ -4049,20 +4049,73 @@ async fn public_view_recording(
 // Share-link Lightning paywall (slice 2, V059): the host prices a stream
 // or recording in sats; an anonymous share-link viewer pays a BOLT11
 // invoice (LNURL-pay to the host's own Lightning address; a host without
-// one is refused) and proves settlement with the invoice preimage —
-// SHA256(preimage) == payment_hash, the same cryptographic proof as
-// donations. Settlement mints a bearer
-// access token (only its hash is stored) that the public gates accept
-// via require_paywall_admission. Claims live in mm_paywall_claims on
-// the server's own pool, like share grants; invoice creation
-// needs the payment rails, so it (and setting a price) requires
-// monetization — clearing a price never does.
+// one is refused). The money never passes through this server. It learns
+// of a payment in two ways: it asks the creator's wallet service, when
+// that can be asked (LUD-21), or the viewer brings the invoice preimage.
+// Both count only with SHA256(preimage) == payment_hash, the same
+// cryptographic proof as donations. A settled claim opens the target for
+// whoever holds its secret (only the hash is stored), via
+// require_paywall_admission: the browser makes the secret before paying,
+// so it can ask again when an answer gets lost. (A link for one viewer
+// is used up by the first view all the same, also for whoever paid.)
+// Claims live in mm_paywall_claims on the server's own pool, like share
+// grants; invoice creation needs the payment rails, so it (and setting a
+// price) requires monetization — clearing a price never does.
 // ---------------------------------------------------------------------------
 
-/// How long a paywall claim stays payable. Wallets expire the BOLT11 on
-/// their own schedule; this bounds ours (and what the status endpoint
-/// reports) to the same order of magnitude.
-const PAYWALL_CLAIM_TTL_MINS: i64 = 30;
+/// How long the page waits for a payment at most. An invoice names its own end (minutes to 30
+/// days, by wallet service), and a claim ends with it, but not later than this. A payment that
+/// comes after it still counts.
+const PAYWALL_CLAIM_MAX_HOURS: i64 = 24;
+
+/// Nothing is sold over a link that ends sooner than this: the payment would open little or
+/// nothing.
+const PAYWALL_LINK_MIN_LEFT_MINS: i64 = 10;
+
+/// New invoices over one link in a minute, for one visitor and for all. Every invoice is two
+/// requests to the creator's wallet service, and later its status one more now and then. One
+/// visitor has less, so that a script does not take the invoices of everybody else.
+const PAYWALL_INVOICES_PER_VISITOR: u32 = 10;
+const PAYWALL_INVOICES_PER_LINK: u32 = 120;
+
+/// How many questions whether something is paid are open at the same time: for one creator, so
+/// that a wallet service that hangs holds up nobody else, and for all. Who finds no place asks
+/// again in a moment.
+const PAYWALL_QUESTIONS_PER_CREATOR: usize = 4;
+const PAYWALL_QUESTIONS_AT_ONCE: usize = 64;
+
+/// A place for one question to a creator's wallet service, given back when it is dropped.
+struct WalletQuestion(String);
+
+impl WalletQuestion {
+    fn open() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<String, usize>> {
+        static OPEN: std::sync::Mutex<std::collections::BTreeMap<String, usize>> =
+            std::sync::Mutex::new(std::collections::BTreeMap::new());
+        OPEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn start(creator: &str) -> Option<Self> {
+        let mut open = Self::open();
+        let theirs = open.get(creator).copied().unwrap_or_default();
+        if theirs >= PAYWALL_QUESTIONS_PER_CREATOR
+            || open.values().sum::<usize>() >= PAYWALL_QUESTIONS_AT_ONCE
+        {
+            return None;
+        }
+        open.insert(creator.to_owned(), theirs + 1);
+        Some(Self(creator.to_owned()))
+    }
+}
+
+impl Drop for WalletQuestion {
+    fn drop(&mut self) {
+        let mut open = Self::open();
+        match open.get_mut(&self.0) {
+            Some(more) if *more > 1 => *more -= 1,
+            _ => drop(open.remove(&self.0)),
+        }
+    }
+}
 
 /// Request body for `PUT /streams/{id}/paywall` and
 /// `PUT /recordings/{recording_id}/paywall`.
@@ -4094,6 +4147,11 @@ pub struct RecordingPaywallPriceResponse {
 pub struct PaywallInvoiceRequest {
     /// The share grant id from the share link.
     pub grant_id: String,
+    /// A secret the viewer's browser has just made and keeps: 32 to 128 letters, digits, `-`
+    /// or `_`. It becomes the access token as soon as the invoice is paid. Without it the
+    /// answer that settles the claim carries a token, once.
+    #[serde(default)]
+    pub access_token: Option<String>,
 }
 
 /// A fresh paywall claim and the invoice that settles it.
@@ -4105,8 +4163,18 @@ pub struct PaywallInvoiceResponse {
     pub bolt11: String,
     pub payment_hash: String,
     pub amount_sats: i64,
-    /// Claim expiry, RFC 3339.
+    /// Until when the invoice can be paid, RFC 3339.
     pub expires_at: String,
+    /// The same in seconds from now, for a viewer whose clock is wrong.
+    pub payable_for_secs: i64,
+    /// When the link ends, RFC 3339. Afterwards it opens nothing any more, paid or not.
+    pub link_ends_at: String,
+    /// The link is for one viewer: it opens once, and not again after that.
+    pub single_use: bool,
+    /// The creator's wallet service can be asked whether the invoice is paid, so the status
+    /// route will tell. When it cannot, only the preimage from the paying wallet proves the
+    /// payment: say so before the viewer pays.
+    pub wallet_confirms: bool,
     /// The invoice came from a mock provider (sandbox); clients must
     /// badge it, never present it as real money.
     pub is_mock: bool,
@@ -4127,10 +4195,9 @@ pub struct PaywallProofRequest {
 pub struct PaywallProofResponse {
     pub claim_id: String,
     pub status: String,
-    /// Bearer access token, present exactly once: on the proof that
-    /// settles the claim. The server stores only its
-    /// hash, so clients must persist it immediately — it cannot be
-    /// re-issued.
+    /// Bearer access token, for a claim whose invoice was asked for without
+    /// one: present exactly once, on the answer that settles the claim. The
+    /// server stores only its hash, so it cannot be re-issued.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access_token: Option<String>,
 }
@@ -4152,9 +4219,8 @@ pub struct PaywallStatusResponse {
     pub amount_sats: i64,
     /// Claim expiry, RFC 3339.
     pub expires_at: String,
-    /// Never set: a claim settles only through the proof, which carries
-    /// the token (see [`PaywallProofResponse::access_token`]). The field
-    /// stays so existing clients keep parsing this response.
+    /// As in [`PaywallProofResponse::access_token`], when this question
+    /// found the invoice paid.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access_token: Option<String>,
 }
@@ -4213,7 +4279,7 @@ async fn scoped_paywall_claim(
     target_id: &str,
     grant_id: &str,
     claim_id: &str,
-) -> Result<mm_db::paywall_db::PaywallClaim, ApiError> {
+) -> Result<(mm_db::paywall_db::PaywallClaim, mm_db::share_grants_db::ShareGrant), ApiError> {
     let not_found = || MMError::api(ErrorCode::NotFound, "paywall claim not found");
     let claim = mm_db::paywall_db::claim_by_id(&state.db_pool, claim_id)
         .await
@@ -4235,13 +4301,34 @@ async fn scoped_paywall_claim(
     {
         return Err(not_found().into());
     }
-    Ok(claim)
+    Ok((claim, grant))
 }
 
-/// Settle a pending claim and mint its bearer access token. `Ok(Some)`
-/// is the one true settlement; `Ok(None)` means the guarded update
-/// matched nothing (already settled by a racing proof — that
-/// caller's token is the only copy).
+/// Refuse when the link is for one viewer and somebody has paid through it: two people cannot
+/// use it, so it is not sold a second time. `claim` is the visitor's own, if they have one.
+async fn refuse_sold_link(
+    state: &SharedState,
+    grant: &mm_db::share_grants_db::ShareGrant,
+    claim: Option<&mm_db::paywall_db::PaywallClaim>,
+) -> Result<(), ApiError> {
+    let own = claim.map(|c| c.id);
+    if grant.share_type().is_single_use()
+        && mm_db::paywall_db::grant_is_paid(&state.db_pool, &grant.id.to_string(), own)
+            .await
+            .map_err(|e| MMError::Database(e.to_string()))?
+    {
+        return Err(MMError::api(
+            ErrorCode::PermissionDenied,
+            "This link is for one viewer, and it is already paid.",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Settle a claim that is proven paid. Returns the access token when this
+/// call minted it: the claim came without the browser's own secret, and no
+/// racing proof settled it before.
 async fn settle_paywall_claim(
     state: &SharedState,
     claim: &mm_db::paywall_db::PaywallClaim,
@@ -4265,10 +4352,8 @@ async fn settle_paywall_claim(
             is_mock = claim.is_mock,
             "share-link paywall claim settled"
         );
-        Ok(Some(token))
-    } else {
-        Ok(None)
     }
+    Ok((rows == 1 && claim.access_token_hash.is_none()).then_some(token))
 }
 
 /// Create the invoice + claim for one priced target: LNURL-pay to the
@@ -4281,10 +4366,21 @@ async fn create_paywall_invoice(
     state: &SharedState,
     kind: &str,
     target_id: &str,
-    grant_id: &str,
+    grant: &mm_db::share_grants_db::ShareGrant,
+    access_token: Option<&str>,
     recipient_user_id: &str,
     price_sats: i64,
 ) -> Result<PaywallInvoiceResponse, ApiError> {
+    let secret = access_token.map(browser_secret_hash).transpose()?;
+    refuse_sold_link(state, grant, None).await?;
+    let link_left = grant.expires_at - chrono::Utc::now();
+    if link_left < chrono::Duration::minutes(PAYWALL_LINK_MIN_LEFT_MINS) {
+        return Err(MMError::api(
+            ErrorCode::PermissionDenied,
+            "This link ends in a few minutes. Ask the creator for a new one before you pay.",
+        )
+        .into());
+    }
     let claim_id = mm_db::paywall_db::new_claim_id();
     let creator = state.db.get_creator_profile(recipient_user_id).await?;
     let lnurl_address = creator
@@ -4311,7 +4407,7 @@ async fn create_paywall_invoice(
         )
         .await
         .map_err(|e| unusable(e.to_string()))?;
-    let bolt11 = invoice.pr;
+    let bolt11 = invoice.pr.clone();
     // Invoices come from the host's wallet, never from a mock rail.
     let is_mock = false;
 
@@ -4324,19 +4420,31 @@ async fn create_paywall_invoice(
     let payment_hash = mm_payment::bolt11::extract_payment_hash(&bolt11)
         .map_err(|e| unusable(format!("invoice we could not parse: {e}")))?;
 
-    let expires_at = chrono::Utc::now() + chrono::Duration::minutes(PAYWALL_CLAIM_TTL_MINS);
+    let now = chrono::Utc::now();
+    // Not longer than the link lives either: afterwards the payment opens nothing.
+    let latest = grant.expires_at.min(now + chrono::Duration::hours(PAYWALL_CLAIM_MAX_HOURS));
+    let expires_at = mm_payment::bolt11::payable_until(&bolt11)
+        .map_err(|e| unusable(format!("invoice we could not parse: {e}")))?
+        .map_or(latest, |end| end.min(latest));
+    if expires_at <= now {
+        return Err(unusable("invoice that is over already".into()).into());
+    }
     mm_db::paywall_db::insert_claim(
         &state.db_pool,
-        &claim_id,
-        grant_id,
-        kind,
-        target_id,
-        recipient_user_id,
-        price_sats,
-        &bolt11,
-        &payment_hash,
-        expires_at,
-        is_mock,
+        &mm_db::paywall_db::NewClaim {
+            id: &claim_id,
+            share_grant_id: &grant.id.to_string(),
+            kind,
+            target_id,
+            recipient_user_id,
+            amount_sats: price_sats,
+            bolt11: &bolt11,
+            payment_hash: &payment_hash,
+            expires_at,
+            is_mock,
+            access_token_hash: secret.as_deref(),
+            verify_url: invoice.verify.as_deref(),
+        },
     )
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
@@ -4347,8 +4455,66 @@ async fn create_paywall_invoice(
         payment_hash,
         amount_sats: price_sats,
         expires_at: expires_at.to_rfc3339(),
+        payable_for_secs: (expires_at - now).num_seconds(),
+        link_ends_at: grant.expires_at.to_rfc3339(),
+        single_use: grant.share_type().is_single_use(),
+        wallet_confirms: invoice.verify.is_some(),
         is_mock,
     })
+}
+
+/// One more invoice over the share link `grant_id`: 429 past [`PAYWALL_INVOICES_PER_VISITOR`]
+/// and [`PAYWALL_INVOICES_PER_LINK`]. Without a proxy that names the visitor's address only the
+/// second one counts.
+fn invoice_allowed(grant_id: &str, headers: &axum::http::HeaderMap) -> Result<(), ApiError> {
+    use crate::rate_limit::SignupRateLimiter;
+    static VISITOR: std::sync::OnceLock<SignupRateLimiter> = std::sync::OnceLock::new();
+    static LINK: std::sync::OnceLock<SignupRateLimiter> = std::sync::OnceLock::new();
+    let refused = |retry_after_ms| MMError::rate_limited(retry_after_ms);
+    let address = crate::client_ip::extract_client_ip(headers);
+    if address != "unknown" {
+        VISITOR
+            .get_or_init(|| SignupRateLimiter::per_minute(PAYWALL_INVOICES_PER_VISITOR))
+            .allow(&format!("{grant_id} {address}"))
+            .map_err(refused)?;
+    }
+    LINK.get_or_init(|| SignupRateLimiter::per_minute(PAYWALL_INVOICES_PER_LINK))
+        .allow(grant_id)
+        .map_err(refused)?;
+    Ok(())
+}
+
+/// Refuse when the stream or recording is not given out over this link any more, by the rules of
+/// the invoice: nobody should go on looking at an invoice for something that is gone.
+async fn refuse_withdrawn(
+    state: &SharedState,
+    kind: &str,
+    target_id: &str,
+    grant_id: &str,
+) -> Result<(), ApiError> {
+    let cfg = state.config();
+    let gate = ViewerGate::from_state(state, &cfg);
+    if kind == "stream" {
+        let (stream, _) = public_stream_or_404(&gate, target_id, grant_id).await?;
+        reject_public_stream_tier_gate(&gate, &stream).await
+    } else {
+        let (recording, _) = public_recording_or_404(&gate, target_id, grant_id).await?;
+        reject_public_recording_tier_gate(&gate, &recording).await
+    }
+}
+
+/// The hash of a secret made by the viewer's browser, when it is long enough to be one.
+fn browser_secret_hash(secret: &str) -> Result<String, ApiError> {
+    let good = (32..=128).contains(&secret.len())
+        && secret.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !good {
+        return Err(MMError::api(
+            ErrorCode::InvalidRequest,
+            "access_token must be 32 to 128 letters, digits, '-' or '_'",
+        )
+        .into());
+    }
+    Ok(mm_db::paywall_db::hash_access_token(secret))
 }
 
 /// Shared proof core for both kinds: verify the preimage against the
@@ -4362,7 +4528,7 @@ async fn submit_paywall_proof(
     target_id: &str,
     body: &PaywallProofRequest,
 ) -> Result<PaywallProofResponse, ApiError> {
-    let claim =
+    let (claim, grant) =
         scoped_paywall_claim(state, kind, target_id, &body.grant_id, &body.claim_id).await?;
 
     if claim.status == "succeeded" {
@@ -4372,16 +4538,8 @@ async fn submit_paywall_proof(
             access_token: None,
         });
     }
-    if claim.status == "expired" {
-        return Err(MMError::api(
-            ErrorCode::InvalidRequest,
-            "this paywall claim has expired; request a new invoice",
-        )
-        .into());
-    }
-
-    // A pending claim past its expiry can still settle: the sweep had
-    // not run, and a preimage proves the payment itself happened.
+    // A claim past its expiry settles too: a preimage proves the payment itself, whenever
+    // the proof arrives.
     mm_payment::bolt11::verify_preimage(&body.preimage, &claim.payment_hash).map_err(|e| {
         match e {
             mm_payment::bolt11::Bolt11Error::PreimageMismatch => MMError::api(
@@ -4396,6 +4554,12 @@ async fn submit_paywall_proof(
         }
     })?;
 
+    if let Err(sold) = refuse_sold_link(state, &grant, Some(&claim)).await {
+        // Two invoices were out, and both are paid. Only the creator can give the money back.
+        tracing::warn!(claim_id = %claim.id, target_id = %claim.target_id,
+            amount_sats = claim.amount_sats, "a share link for one viewer was paid twice");
+        return Err(sold);
+    }
     let access_token = settle_paywall_claim(state, &claim).await?;
     Ok(PaywallProofResponse {
         claim_id: claim.id.to_string(),
@@ -4404,19 +4568,31 @@ async fn submit_paywall_proof(
     })
 }
 
-/// Shared status core for both kinds. A claim settles only through the
-/// preimage proof, so this reports what is stored, plus expiry as soon
-/// as it is true.
+/// Shared status core for both kinds. A claim that is not settled yet is
+/// a question to the creator's wallet service, now and then, where that
+/// can be asked. An answer that does not come is no answer: the caller
+/// asks again in a moment. Expiry is reported as soon as it is true, and
+/// ends nothing.
 async fn paywall_claim_status(
     state: &SharedState,
     kind: &str,
     target_id: &str,
     body: &PaywallStatusRequest,
 ) -> Result<PaywallStatusResponse, ApiError> {
-    let claim =
+    let (claim, grant) =
         scoped_paywall_claim(state, kind, target_id, &body.grant_id, &body.claim_id).await?;
 
     let mut status = claim.status.clone();
+    let mut access_token = None;
+    if status != "succeeded" {
+        // Somebody else was faster: whoever still has an invoice should not pay it.
+        refuse_sold_link(state, &grant, Some(&claim)).await?;
+        refuse_withdrawn(state, kind, target_id, &body.grant_id).await?;
+        if wallet_says_paid(state, &claim).await? {
+            access_token = settle_paywall_claim(state, &claim).await?;
+            status = "succeeded".to_string();
+        }
+    }
     if status == "pending" && claim.expires_at <= chrono::Utc::now() {
         // The sweep persists this; report it as soon as it is true.
         status = "expired".to_string();
@@ -4427,9 +4603,35 @@ async fn paywall_claim_status(
         status,
         amount_sats: claim.amount_sats,
         expires_at: claim.expires_at.to_rfc3339(),
-        // Only the proof that settles a claim carries its token.
-        access_token: None,
+        access_token,
     })
+}
+
+/// Ask the creator's wallet service whether the invoice is paid, when it is time to ask.
+async fn wallet_says_paid(
+    state: &SharedState,
+    claim: &mm_db::paywall_db::PaywallClaim,
+) -> Result<bool, ApiError> {
+    let Some(_place) = WalletQuestion::start(&claim.recipient_user_id) else {
+        // The questions that are open say "no answer" themselves when it is the service's fault.
+        tracing::debug!(claim_id = %claim.id, creator = %claim.recipient_user_id,
+            "too many questions are open whether a share link is paid");
+        return Ok(false);
+    };
+    let ask_at = mm_db::paywall_db::whom_to_ask(&state.db_pool, &claim.id.to_string())
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?;
+    let Some(url) = ask_at else { return Ok(false) };
+    match state.lnurl_client.is_paid(&url, &claim.payment_hash).await {
+        Ok(paid) => Ok(paid),
+        Err(e) => {
+            tracing::warn!(claim_id = %claim.id, error = %e, "no answer whether a share link is paid");
+            mm_db::paywall_db::ask_later(&state.db_pool, claim.id)
+                .await
+                .map_err(|e| MMError::Database(e.to_string()))?;
+            Ok(false)
+        }
+    }
 }
 
 /// PUT /streams/{id}/paywall -- Set (or clear) a stream's anonymous
@@ -4485,23 +4687,28 @@ async fn put_stream_paywall_price(
     request_body = PaywallInvoiceRequest,
     responses(
         (status = 200, description = "Paywall claim and BOLT11 invoice", body = PaywallInvoiceResponse),
-        (status = 400, description = "Stream has no Lightning paywall price", body = ErrorResponse),
+        (status = 400, description = "Stream has no Lightning paywall price, or the access token is malformed", body = ErrorResponse),
         (status = 402, description = "Stream is subscription-gated, or the Lightning rail refused", body = ErrorResponse),
+        (status = 403, description = "The link is for one viewer and already paid, or it ends in a few minutes", body = ErrorResponse),
         (status = 404, description = "Stream not found, not public, or the grant is unknown, revoked, expired, or for another stream", body = ErrorResponse),
+        (status = 409, description = "No free place", body = ErrorResponse),
         (status = 410, description = "Stream already ended", body = ErrorResponse),
         (status = 412, description = "The host has not added a Lightning Address", body = ErrorResponse),
+        (status = 429, description = "Too many invoices over this link in the last minute, for this visitor or for all", body = ErrorResponse),
         (status = 501, description = "Monetization is not enabled", body = ErrorResponse),
     ),
 )]
 async fn create_stream_paywall_invoice(
     State(state): State<SharedState>,
     Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
     Json(body): Json<PaywallInvoiceRequest>,
 ) -> Result<Json<PaywallInvoiceResponse>, ApiError> {
     crate::guards::require_monetization(&state)?;
     let cfg = state.config();
     let gate = ViewerGate::from_state(&state, &cfg);
     let (stream, grant) = public_stream_or_404(&gate, &id, &body.grant_id).await?;
+    invoice_allowed(&grant.id.to_string(), &headers)?;
     if stream.status == "ended" {
         return Err(MMError::api(ErrorCode::StreamEnded, "stream has ended").into());
     }
@@ -4513,11 +4720,20 @@ async fn create_stream_paywall_invoice(
         "stream",
         effective_paywall_price(&grant, stream.paywall_price_sats),
     )?;
+    // Nobody pays for a place that is not there. It is not held: then unpaid invoices could
+    // fill a broadcast. Who has paid keeps the access and gets in when a place is free.
+    if !mm_db::seats_db::has_free_seat(&state.db_pool, &stream.id)
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?
+    {
+        return Err(MMError::api(ErrorCode::RoomFull, "room has reached maximum capacity").into());
+    }
     let resp = create_paywall_invoice(
         &state,
         "stream",
         &stream.id,
-        &body.grant_id,
+        &grant,
+        body.access_token.as_deref(),
         &stream.host_user_id,
         price,
     )
@@ -4536,7 +4752,8 @@ async fn create_stream_paywall_invoice(
     request_body = PaywallProofRequest,
     responses(
         (status = 200, description = "Claim settled (or already settled)", body = PaywallProofResponse),
-        (status = 400, description = "Preimage malformed or mismatched, or the claim expired", body = ErrorResponse),
+        (status = 403, description = "The link is for one viewer, and somebody else has paid", body = ErrorResponse),
+        (status = 400, description = "Preimage malformed or mismatched", body = ErrorResponse),
         (status = 404, description = "No such paywall claim for this grant and stream", body = ErrorResponse),
     ),
 )]
@@ -4551,8 +4768,8 @@ async fn submit_stream_paywall_proof(
 }
 
 /// POST /streams/{id}/paywall/status -- Read a stream paywall claim's
-/// state (`pending`, `succeeded` or `expired`). It never settles a
-/// claim; only the preimage proof does.
+/// state (`pending`, `succeeded` or `expired`), after asking the creator's
+/// wallet service where that can be asked.
 #[utoipa::path(
     post,
     path = "/streams/{id}/paywall/status",
@@ -4561,6 +4778,8 @@ async fn submit_stream_paywall_proof(
     request_body = PaywallStatusRequest,
     responses(
         (status = 200, description = "Claim status", body = PaywallStatusResponse),
+        (status = 402, description = "For subscribers of a tier since the invoice was made", body = ErrorResponse),
+        (status = 403, description = "The link is for one viewer, and somebody else has paid", body = ErrorResponse),
         (status = 404, description = "No such paywall claim for this grant and stream", body = ErrorResponse),
     ),
 )]
@@ -4634,22 +4853,26 @@ async fn put_recording_paywall_price(
     request_body = PaywallInvoiceRequest,
     responses(
         (status = 200, description = "Paywall claim and BOLT11 invoice", body = PaywallInvoiceResponse),
-        (status = 400, description = "Recording has no Lightning paywall price", body = ErrorResponse),
+        (status = 400, description = "Recording has no Lightning paywall price, or the access token is malformed", body = ErrorResponse),
         (status = 402, description = "Recording is subscription-gated, or the Lightning rail refused", body = ErrorResponse),
+        (status = 403, description = "The link is for one viewer and already paid, or it ends in a few minutes", body = ErrorResponse),
         (status = 404, description = "Recording not found, not public, or the grant is unknown, revoked, expired, or for another recording", body = ErrorResponse),
         (status = 412, description = "The host has not added a Lightning Address", body = ErrorResponse),
+        (status = 429, description = "Too many invoices over this link in the last minute, for this visitor or for all", body = ErrorResponse),
         (status = 501, description = "Monetization is not enabled", body = ErrorResponse),
     ),
 )]
 async fn create_recording_paywall_invoice(
     State(state): State<SharedState>,
     Path(recording_id): Path<String>,
+    headers: axum::http::HeaderMap,
     Json(body): Json<PaywallInvoiceRequest>,
 ) -> Result<Json<PaywallInvoiceResponse>, ApiError> {
     crate::guards::require_monetization(&state)?;
     let cfg = state.config();
     let gate = ViewerGate::from_state(&state, &cfg);
     let (recording, grant) = public_recording_or_404(&gate, &recording_id, &body.grant_id).await?;
+    invoice_allowed(&grant.id.to_string(), &headers)?;
     reject_public_recording_tier_gate(&gate, &recording).await?;
     // Effective price, like the stream invoice: free links 400 here,
     // and invoicing never consumes a single-use grant.
@@ -4661,7 +4884,8 @@ async fn create_recording_paywall_invoice(
         &state,
         "recording",
         &recording.id,
-        &body.grant_id,
+        &grant,
+        body.access_token.as_deref(),
         &recording.host_user_id,
         price,
     )
@@ -4680,7 +4904,8 @@ async fn create_recording_paywall_invoice(
     request_body = PaywallProofRequest,
     responses(
         (status = 200, description = "Claim settled (or already settled)", body = PaywallProofResponse),
-        (status = 400, description = "Preimage malformed or mismatched, or the claim expired", body = ErrorResponse),
+        (status = 403, description = "The link is for one viewer, and somebody else has paid", body = ErrorResponse),
+        (status = 400, description = "Preimage malformed or mismatched", body = ErrorResponse),
         (status = 404, description = "No such paywall claim for this grant and recording", body = ErrorResponse),
     ),
 )]
@@ -4705,6 +4930,8 @@ async fn submit_recording_paywall_proof(
     request_body = PaywallStatusRequest,
     responses(
         (status = 200, description = "Claim status", body = PaywallStatusResponse),
+        (status = 402, description = "For subscribers of a tier since the invoice was made", body = ErrorResponse),
+        (status = 403, description = "The link is for one viewer, and somebody else has paid", body = ErrorResponse),
         (status = 404, description = "No such paywall claim for this grant and recording", body = ErrorResponse),
     ),
 )]

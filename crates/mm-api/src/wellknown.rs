@@ -76,6 +76,9 @@ pub struct PaymentManifest {
     /// Versions of the cross-server tip protocol this server speaks.
     /// Empty = no Lightning tipping support.
     pub tip_protocol_versions: Vec<u32>,
+    /// Whether subscriptions and paid links are also sold to people whose app was installed from
+    /// Google Play (`docs/google-play-payments.md`). A server that does not say it does not.
+    pub google_play: bool,
 }
 
 /// Custody posture declaration — the operator's stance on user-fund handling.
@@ -231,6 +234,7 @@ fn build_payment_manifest(state: &SharedState) -> PaymentManifest {
         },
         providers,
         tip_protocol_versions,
+        google_play: state.config().monetization.google_play_payments,
     }
 }
 
@@ -298,6 +302,7 @@ mod tests {
             custody,
             providers: vec![],
             tip_protocol_versions: vec![],
+            google_play: false,
         };
         let json = serde_json::to_value(&manifest).unwrap();
         assert_eq!(json["schema_version"], 1);

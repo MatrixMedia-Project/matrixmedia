@@ -45,6 +45,7 @@ pub mod room_marker;
 pub mod rooms;
 pub mod settings_checks;
 pub mod settings_service;
+mod google_play;
 mod guards;
 pub mod membership;
 pub mod metrics;

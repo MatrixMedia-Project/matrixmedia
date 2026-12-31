@@ -16,6 +16,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::{ApiError, status_for_code};
+use crate::google_play::{FromGooglePlay, require_subscription_sale, sells_to};
 use crate::guards::{
     db, entitlement_service, payment_registry, payments_pool, require_donations, require_monetization,
     require_subscriptions,
@@ -3747,12 +3748,18 @@ pub struct TierListResponse {
 ///
 /// One caller still gets the defaults: a room id in place of a creator. The
 /// contract does not allow it, but released Android apps ask that way to name
-/// the levels in the host's "Who can watch" picker, and a room sells nothing.
+/// the levels in the host's "Who can watch" picker, and a room sells nothing (also
+/// not to an app from Google Play).
 pub async fn list_creator_tiers(
+    from: FromGooglePlay,
     State(state): State<SharedState>,
     Path(creator_id): Path<String>,
 ) -> Result<Json<TierListResponse>, ApiError> {
-    require_subscriptions(&state)?;
+    if creator_id.starts_with('!') {
+        require_subscriptions(&state)?;
+    } else {
+        require_subscription_sale(&state, from)?;
+    }
     let pool = payments_pool(&state)?;
 
     let rows = sqlx::query_as::<_, TierRow>(
@@ -4009,20 +4016,22 @@ async fn close_previous_checkout(state: &SharedState, row: &ExistingSubRow) -> R
 /// activation is on the way).
 pub async fn create_subscription(
     auth: AuthUser,
+    from: FromGooglePlay,
     State(state): State<SharedState>,
     Json(req): Json<CreateSubscriptionRequest>,
 ) -> Result<Json<CreateSubscriptionResponse>, ApiError> {
-    subscribe(auth, state, req.tier_id, None).await
+    subscribe(auth, from, state, req.tier_id, None).await
 }
 
 /// [`create_subscription`] to `tier_id`; with `resumes`, on that ended row.
 async fn subscribe(
     auth: AuthUser,
+    from: FromGooglePlay,
     state: SharedState,
     tier_id: Uuid,
     resumes: Option<Uuid>,
 ) -> Result<Json<CreateSubscriptionResponse>, ApiError> {
-    require_subscriptions(&state)?;
+    require_subscription_sale(&state, from)?;
     let pool = payments_pool(&state)?;
     let user_id = auth.user_id.0.as_str();
 
@@ -4707,6 +4716,7 @@ pub struct ResumeSubscriptionResponse {
 /// fresh subscription to the same tier through the normal web checkout.
 pub async fn resume_subscription(
     auth: AuthUser,
+    from: FromGooglePlay,
     State(state): State<SharedState>,
     Path(subscription_id): Path<Uuid>,
 ) -> Result<Json<ResumeSubscriptionResponse>, ApiError> {
@@ -4774,7 +4784,7 @@ pub async fn resume_subscription(
     // Ended: start again on the same tier via the standard create path —
     // a new checkout on this very row, so the subscription id the client
     // holds stays valid.
-    let created = subscribe(auth, state, sub.tier_id, Some(subscription_id)).await?;
+    let created = subscribe(auth, from, state, sub.tier_id, Some(subscription_id)).await?;
     Ok(Json(ResumeSubscriptionResponse {
         subscription_id: created.0.subscription_id,
         checkout_url: Some(created.0.checkout_url),
@@ -4794,11 +4804,12 @@ pub struct ChangeTierRequest {
 /// subscription.
 pub async fn change_subscription_tier(
     auth: AuthUser,
+    from: FromGooglePlay,
     State(state): State<SharedState>,
     Path(subscription_id): Path<Uuid>,
     Json(req): Json<ChangeTierRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    require_subscriptions(&state)?;
+    require_subscription_sale(&state, from)?;
     let pool = payments_pool(&state)?;
     let user_id = auth.user_id.0.as_str();
     let sub = load_owned_sub(&state, pool, subscription_id, user_id).await?;
@@ -4955,11 +4966,15 @@ pub struct SubscriptionListResponse {
 /// List the authenticated user's subscriptions.
 pub async fn list_subscriptions(
     auth: AuthUser,
+    from: FromGooglePlay,
     State(state): State<SharedState>,
 ) -> Result<Json<SubscriptionListResponse>, ApiError> {
     require_subscriptions(&state)?;
     let pool = payments_pool(&state)?;
     let user_id = auth.user_id.0.as_str();
+    // The page of an invoice that is not paid asks for the money: no receipt, a sale. Only while
+    // the subscription is active the newest one is paid; an ended one can have ended for that.
+    let pays_here = sells_to(&state.config(), from);
 
     // A pending cancel past its period end reads `cancelled`, not `active`.
     end_lapsed_cancellations(&state, pool, Some(user_id)).await?;
@@ -4988,6 +5003,7 @@ pub async fn list_subscriptions(
             tier_id: r.tier_id,
             tier_name: r.tier_name,
             tier_level: r.tier_level,
+            receipt_url: r.last_invoice_url.filter(|_| pays_here || r.status == "active"),
             status: r.status,
             current_period_end: r.current_period_end.map(|dt| dt.to_rfc3339()),
             created_at: r.created_at.to_rfc3339(),
@@ -4996,7 +5012,6 @@ pub async fn list_subscriptions(
             cancel_at_period_end: r.cancel_at_period_end,
             creator_payments_disconnected: r.disconnected,
             cancelled_at: r.cancelled_at.map(|dt| dt.to_rfc3339()),
-            receipt_url: r.last_invoice_url,
         })
         .collect();
 

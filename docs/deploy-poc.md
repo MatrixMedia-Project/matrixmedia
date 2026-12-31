@@ -358,6 +358,7 @@ See [deploy/docs/settings.md](../deploy/docs/settings.md).
 | Monetization | `monetization.enabled` (restart) | `MM_MONETIZATION_ENABLED=true` | Stripe account (`monetization.stripe_secret_key`, etc.) |
 | Donations | `monetization.donations_enabled` (Save) | `MM_MONETIZATION_DONATIONS_ENABLED=true` | Monetization enabled |
 | Subscriptions | `monetization.subscriptions_enabled` (restart) | `MM_MONETIZATION_SUBSCRIPTIONS_ENABLED=true` | Monetization enabled |
+| Selling to people with the app from Google Play | `monetization.google_play_payments` (Save); read [google-play-payments.md](google-play-payments.md) first | none | Subscriptions |
 | Lightning | none: a creator sets their own Lightning Address (tips and paywalls are paid wallet to wallet) | n/a | The creator's Lightning Address. The `monetization.lnbits_*` settings no longer drive creator payments |
 | Advertising | `advertising.enabled` (restart) | `MM_ADVERTISING_ENABLED=true` | mm-switch running |
 | Recording | `recording.enabled` (Save) | `MM_RECORDING_ENABLED=true` | LiveKit with egress support |

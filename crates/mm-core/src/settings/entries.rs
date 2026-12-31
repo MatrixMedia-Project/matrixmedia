@@ -333,6 +333,8 @@ pub(super) fn all() -> Vec<SettingDef> {
             "Accept donations."),
         setting!(monetization.subscriptions_enabled; Monetization, Bool, RESTART, secret: false, env: Some("MM_MONETIZATION_SUBSCRIPTIONS_ENABLED"),
             "Offer subscriptions."),
+        setting!(monetization.google_play_payments; Monetization, Bool, LIVE, secret: false, env: None,
+            "Sell subscriptions and paid share links to people who installed the app from Google Play. Google wants a share of digital sales in apps from its store. When this is on, you are responsible for everything Google asks for, including reports and fees. Where it is blocked while this is off: https://github.com/MatrixMedia-Project/matrixmedia/blob/main/docs/google-play-payments.md"),
         setting!(monetization.min_donation_cents; Monetization, int(100, 100_000_000), LIVE, secret: false, env: None,
             "Smallest donation, in cents."),
         setting!(monetization.max_donation_cents; Monetization, int(100, 100_000_000), LIVE, secret: false, env: None,

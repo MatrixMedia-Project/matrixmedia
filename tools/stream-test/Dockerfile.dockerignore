@@ -1,0 +1,3 @@
+# The repository-wide .dockerignore lets only the Rust sources in.
+*
+!examples/plugin-whip-gateway

@@ -10,7 +10,7 @@
 
 <!-- TODO: Replace with actual screenshot of the widget in an Element Web room -->
 
-Live audio, video, and screen sharing in any Matrix room -- with VoD recordings, E2EE, federation, and creator monetization. Deploys as a sidecar next to your existing homeserver. No protocol changes required.
+Live audio, video, and screen sharing in any Matrix room -- with VoD recordings, E2EE, federation, and creator monetization. One command sets up a complete Matrix server with it. No protocol changes required.
 
 ---
 
@@ -26,7 +26,7 @@ Live audio, video, and screen sharing in any Matrix room -- with VoD recordings,
   any host, sourced from mm-core's authoritative stream list (see [ADR-0009](docs/adr/0009-stream-timeline-source-of-truth.md))
 
 **Recording and VoD**
-- Automatic recording pipeline with HLS playback
+- Recording, started by the host, with MP4 copies
 - S3-compatible storage (AWS S3, Cloudflare R2, MinIO)
 - CDN delivery for scaled audiences
 
@@ -89,6 +89,8 @@ curl -fsSL https://raw.githubusercontent.com/MatrixMedia-Project/matrixmedia/mai
 curl -fsSL https://raw.githubusercontent.com/MatrixMedia-Project/matrixmedia/main/deploy/install.sh | sudo bash -s -- --domain <domain> --email you@example.com
 ```
 
+> **Release 0.13.0:** on a server of your own, chat and calls work, but nobody can go live yet. The apps in the stores stream only on the project's own server, and OBS is refused.
+
 - **Step by step, no AI needed:** [Install MatrixMedia on your own server](docs/install.md). It covers the requirements, firewall ports, DNS, how to read the installer before running it, signing in, backups, upgrades and troubleshooting.
 - **For AI agents:** [docs/install-agent.md](docs/install-agent.md) has the same install as exact commands, with expected output and a failure table.
 
@@ -121,7 +123,7 @@ The health endpoint returns component status for the database, homeserver, and S
 
 ## Architecture
 
-MatrixMedia runs as a **single-process Rust monolith** deployed alongside your Matrix homeserver. It communicates with the homeserver via the CS API and Appservice API, delegates real-time media transport to a pluggable SFU (LiveKit by default), and stores metadata in SQLite (default) or PostgreSQL.
+MatrixMedia runs as a **single-process Rust monolith** beside a Matrix homeserver, which the installer sets up with it. (There is no installer for a homeserver you already run: see [Install on your own server](docs/install.md#before-you-start).) It communicates with the homeserver via the CS API and Appservice API, delegates real-time media transport to a pluggable SFU (LiveKit by default), and stores metadata in SQLite (default) or PostgreSQL.
 
 ```
 Matrix Client  -->  MatrixMedia API (:6167)  -->  LiveKit SFU

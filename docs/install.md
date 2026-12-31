@@ -10,6 +10,14 @@ Using an AI agent instead? Point it at [install-agent.md](install-agent.md).
 
 ---
 
+## Before you start
+
+- **Nobody can go live on a server of their own in release 0.13.0.** The MatrixMedia apps in the stores stream only on the project's own server, whatever server you sign in to, and OBS is refused with error 502. Chat, calls and the consoles work. If you want the server for streaming, wait for a release whose changelog says that this is repaired.
+- **This sets up a new Matrix server.** It can't be added to a Matrix server you already run, and it needs a machine of its own. If you have one, give MatrixMedia a name of its own, for example `live.example.org`: with *Your domain*, people can join its rooms with the accounts they have, through Matrix federation.
+- **Anybody can create an account on it.** The server's sign-up is open to everybody who can reach it: 5 accounts per IP address and hour (Operator Console → System → Settings → Security), without an email check. This release has no switch to close it.
+- **One stream has 50 seats, the host's included.** In this release somebody who closes the page keeps the seat until the stream ends. Every viewer needs up to 2.5 Mbit/s of your server's upload.
+- **Everything the release can do** is in the table [What this release can do](install-agent.md#what-this-release-can-do), with what is on after an install and what isn't.
+
 ## What you get
 
 | Address | What it is |
@@ -92,6 +100,7 @@ Pick the domain that becomes your **Matrix server name**: people will be `@name:
 | `call.<domain>` | A | `<server-ip>` |
 
 - **Already have a website on that domain?** Use a subdomain as the server name instead, for example `chat.example.org`. The records are then `chat.example.org`, `matrix.chat.example.org` and `call.chat.example.org`, and people are `@name:chat.example.org`. The installer serves Matrix's discovery files at the bare server name, so that name has to point at this server.
+- **Using Cloudflare?** Set the three records to "DNS only". Behind its proxy they show another address, and the installer stops.
 - **Don't add AAAA (IPv6) records** unless the server has a public IPv6 address. Phone apps and other Matrix servers that prefer IPv6 would reach nothing, while your own browser might still work. The installer warns if it finds one.
 
 Check the records before you continue. Changes can take a few minutes to show up. If `dig` is missing, install it with `apt install dnsutils`.
@@ -155,7 +164,7 @@ On the test server this took 3 to 4 minutes. The guided setup ends with a summar
 
 Some yellow `WARN` lines are normal. In *Try it* mode the installer reminds you that the identity is throwaway and the certificate self-signed. It may also report that matrix.org's federation tester couldn't confirm federation (that check is advisory). What matters is that the run ends with `self-smoke passed` and `DONE`.
 
-The one-liner installs the latest release (`main`). To install a specific [release](https://github.com/MatrixMedia-Project/matrixmedia/releases), add `MM_DEPLOY_REF=<tag>` after `sudo`: `| sudo MM_DEPLOY_REF=<tag> bash -s -- …`.
+The one-liner installs the latest release (`main`). To install a specific [release](https://github.com/MatrixMedia-Project/matrixmedia/tags), add `MM_DEPLOY_REF=<tag>` after `sudo`: `| sudo MM_DEPLOY_REF=<tag> bash -s -- …`.
 
 ### Prefer to read the installer first?
 
@@ -203,6 +212,10 @@ To show your own site instead, put its files in `/opt/mm/web/landing/`. The inst
 
 3. To chat, use any Matrix app (Element, FluffyChat, or the MatrixMedia apps). Choose a custom homeserver, enter `<domain>`, and sign in with the same account.
 
+4. You make the accounts of other people in Operator Console → People → Users. You reset a forgotten password there too, because the server sends no email.
+
+5. Try a call before you invite anybody: open `https://call.<domain>` on two phones, one of them on mobile data. The installer's own test only loads web addresses; it doesn't notice closed UDP ports.
+
 Some things that look wrong but aren't:
 
 - **In *Try it* mode, the browser warns about the certificate.** It's self-signed. Continue past the warning.
@@ -213,9 +226,9 @@ You'll also find an account named `@mm-core:<domain>`. It's the server's own adm
 
 ## Payments
 
-Without Stripe keys, payments start **off**. Everything else works.
+Without Stripe keys, payments start **off**. Following creators, trending, recommendations and likes are off with them. Everything else works.
 
-To take payments, go to Operator Console → System → Settings → Monetization. Enter your Stripe secret key and webhook signing secret, turn payments on, then press **Apply & restart**. Details are in [deploy/docs/settings.md](../deploy/docs/settings.md).
+To take payments, go to Operator Console → System → Settings → Monetization. Enter your Stripe secret key and the two webhook signing secrets (one for your own account, one for the creators' connected accounts), turn payments on, then press **Apply & restart**. Details are in [deploy/docs/settings.md](../deploy/docs/settings.md).
 
 To demonstrate payments without real money, install with `--demo`. It adds a fake Stripe and a Lightning test wallet. **Never use `--demo` with real money.**
 
@@ -236,7 +249,7 @@ The installer adds the `mmctl` command. Run it as root.
 | `mmctl upgrade --to <tag>` | Moves to another release. See [Upgrading to a new release](#upgrading-to-a-new-release). |
 | `mmctl restore [archive]` | Rolls back to a backup (replaces current data; asks first) |
 | `mmctl secrets` | Lists which secrets exist (never prints a value) |
-| `mmctl version` | Shows which version is installed |
+| `grep '^MM_VERSION=' /opt/mm/versions.env` | Shows which release is installed (`mmctl version` only names what was downloaded: `main` on a normal install) |
 
 Don't use `mmctl update`: it pulls and restarts without taking a backup first.
 
@@ -254,7 +267,7 @@ Don't use `mmctl update`: it pulls and restarts without taking a backup first.
 
 The database only moves forward: a newer version can change it in ways an older one can't read. So **the backup is your only way back.**
 
-1. Pick the release's tag from the [releases page](https://github.com/MatrixMedia-Project/matrixmedia/releases) (`main` means the newest), and run:
+1. Pick the release's tag from the [tags page](https://github.com/MatrixMedia-Project/matrixmedia/tags) (`main` means the newest), read its "Upgrade notes" in the [changelog](../CHANGELOG.md), and run:
 
    ```bash
    mmctl upgrade --to <tag>
@@ -288,7 +301,7 @@ A server installed before mmctl kept a record of its own files can't tell an edi
 Running the installer again (to repair or reconfigure) keeps your secrets and your data, and leaves the owner account and its password alone. Three things to know:
 
 - **It replaces configuration files you edited** and keeps yours beside them: see [above](#configuration-files-you-edited).
-- **Without `MM_DEPLOY_REF`, it also moves you to the newest release.** To stay on yours, pin `MM_DEPLOY_REF` to the release you have (`mmctl version` shows it).
+- **Without `MM_DEPLOY_REF`, it also moves you to the newest release.** To stay on yours, pin `MM_DEPLOY_REF` to the release you have (`grep '^MM_VERSION=' /opt/mm/versions.env` shows it; the tag has a `v` in front).
 - **If an install already finished here, it takes a backup first** and stops if that fails, before changing anything. The databases have to be running for that: start the stack with `mmctl start` and run it again. `MM_SKIP_BACKUP=1` skips the backup, which leaves you no way back if the release changed.
 
 ## Start over or remove it
@@ -320,7 +333,7 @@ Run `mmctl status` and `mmctl logs <service>` first. Common messages:
 | `the owner account @<name>:<domain> cannot sign in` | The account already exists with another password. Run the installer again with `--admin-pass` and its current password. |
 | `smoke: certificate for matrix.<domain> does not validate`, then `self-smoke failed` | Let's Encrypt didn't issue a certificate. Check that DNS points here and port 80 is open from the internet, read `mmctl logs traefik`, then `mmctl renew-certs` and `mmctl doctor`. |
 | `self-smoke failed` (other warnings above it) | Each `smoke:` warning names an address and the code it returned. Run `mmctl doctor` again after a minute. |
-| Calls connect but there's no audio or video | Open the UDP ranges from [Firewall ports](#firewall-ports). |
+| Calls or streams connect but there's no audio or video | Open the UDP ranges from [Firewall ports](#firewall-ports). If only some viewers of a stream see nothing, their network blocks UDP (some offices and hotels do); streams have no relay for that yet. |
 | Browser works, phone apps or other servers can't connect | Check for an AAAA record pointing nowhere (`dig +short AAAA <domain>`). |
 
 ## What this doesn't set up (yet)

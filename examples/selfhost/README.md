@@ -34,7 +34,6 @@ the full set (monetization / Stripe / Lightning, federation, advertising, feed,
 recordings, signup rate-limiting, etc.). Every value is a plain env var with a
 sensible default where one exists — nothing is hardcoded to a particular host.
 
-> Want a fully-automated, one-command installer with TLS, DNS gating, secret
-> generation, backups, and day-2 tooling? That's a separately-maintained,
-> supported offering — see the project website. The engine here works
-> standalone with the bring-your-own approach above.
+> Want a one-command installer with TLS, a DNS check, secret generation, backups
+> and tools for later? It is in this repository: [docs/install.md](../../docs/install.md).
+> It sets up a complete new server, homeserver included.

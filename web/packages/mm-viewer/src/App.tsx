@@ -18,6 +18,9 @@ const RecordingPage = lazy(() =>
 const OverlayPage = lazy(() =>
   import('./pages/OverlayPage').then((m) => ({ default: m.OverlayPage })),
 );
+const CreatorPage = lazy(() =>
+  import('./pages/CreatorPage').then((m) => ({ default: m.CreatorPage })),
+);
 
 function PageFallback() {
   return <div className="mm-page-fallback">Loading...</div>;
@@ -33,6 +36,7 @@ export function App() {
             <Route path="/embed/:streamId" element={<EmbedPage />} />
             <Route path="/recording/:recordingId" element={<RecordingPage />} />
             <Route path="/overlay/:token" element={<OverlayPage />} />
+            <Route path="/creator/:name" element={<CreatorPage />} />
             <Route path="*" element={<NotFound />} />
           </Routes>
         </Suspense>

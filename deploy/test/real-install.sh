@@ -28,8 +28,15 @@ export MM_PUBLIC_IP="${1:?the address of this machine}" MM_ALLOW_PRIVATE_IP=1
 shift
 install=(bash "$here/install.sh" --no-domain --non-interactive "$@")
 
+# On some of GitHub's machines a program of theirs has port 443 on 127.0.0.2.
+if [ -n "$(ss -ltnH '( sport = :80 or sport = :443 )')" ]; then
+  export MM_BIND_IP="$MM_PUBLIC_IP"
+  step "port 80 or 443 is taken on another address: MM_BIND_IP=$MM_BIND_IP"
+fi
+
 step "install"
 "${install[@]}"
+unset MM_BIND_IP   # .env has it now
 step "mmctl doctor"
 mmctl doctor
 step "mmctl backup"

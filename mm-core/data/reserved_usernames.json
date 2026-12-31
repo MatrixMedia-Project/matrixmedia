@@ -6,7 +6,7 @@
   "anonymous", "guest", "null", "undefined", "false", "true",
   "abuse", "security", "privacy", "legal", "billing",
   "test", "tester", "demo", "example", "sample",
-  "bot", "automation", "service",
+  "bot", "mmbot", "mm-bot", "automation", "service",
   "owner", "creator", "host", "viewer",
   "steegler", "argi", "argiad"
 ]

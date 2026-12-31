@@ -42,6 +42,14 @@ mod tests {
         assert!(is_reserved("aDmIn"));
     }
 
+    /// Apps and people take what the bot says for the server's word.
+    #[test]
+    fn nobody_signs_up_as_the_bot() {
+        assert!(is_reserved("mmbot"));
+        assert!(is_reserved("mm-bot"));
+        assert!(is_reserved("MMBot"));
+    }
+
     #[test]
     fn alice_is_not_reserved() {
         assert!(!is_reserved("alice"));

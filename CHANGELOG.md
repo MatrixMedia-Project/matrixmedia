@@ -99,6 +99,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   viewers.
 - **mm-core asks mm-switch who is watching on a server without payments too** (the pool sync). Until now it did
   so only where payments are set up.
+- **`mmbot` and `mm-bot` are reserved at sign-up.** `mmbot` was offered as free and then refused with a server error,
+  because it belongs to the bot; `mm-bot` looks like it. An account that already has the name `mm-bot` stays.
 
 ### Fixed
 - **A new tier at a level whose tier was removed** ended in an error of the server (500). Now the answer says why it

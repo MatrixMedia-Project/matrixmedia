@@ -174,6 +174,18 @@ groups:
           summary: "Matrix event writes under the current name are failing"
           description: "{{ $value }} dev.matrixmedia.* state write(s) failed in the last hour (the legacy writes decided the outcome)."
 
+      - alert: MMBotInvitesRefused
+        # Synapse takes 5 invitations of one account in a row, then one in 5.5 minutes, for the
+        # whole server. mm-core waits and tries again, so nothing is lost, but with many new
+        # channels the wait grows by 5.5 minutes for each.
+        expr: increase(mm_bot_invites_refused_total[15m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "First broadcasts in new channels are announced late"
+          description: "The homeserver refused {{ $value }} invitation(s) of the bot in the last 15m. Take mm-core's Synapse account off its limits: re-run install.sh, or see docs/troubleshooting.md."
+
       - alert: MMStripeWebhookFailures
         # Money path: a dropped webhook means a payment that Stripe considers
         # settled and MM does not.

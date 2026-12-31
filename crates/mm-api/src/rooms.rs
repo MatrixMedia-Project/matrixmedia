@@ -1,6 +1,8 @@
 //! Per-room MM controls: stream-host permissions and "enable MM" (invite the
 //! appservice bot into a room so MM features start working there).
 
+use std::time::Duration;
+
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -240,10 +242,15 @@ pub enum BotInviteOutcome {
 /// Reusable helper: make sure `@mmbot` is a power-level-100 member of
 /// `room_id`. Idempotent — safe to call on every `POST /streams`.
 ///
-/// Three-step sequence:
+/// Sequence:
+///   0. Ask, as the bot, whether it is in the room. Then steps 2 and 3 are left out: the
+///      homeserver counts every invitation of the bot, also a needless one, and takes only so
+///      many (Synapse: 5 in a row, then one in 5.5 minutes, for the whole server).
 ///   1. Mint a short-lived access token for `user_mxid` via Synapse admin
 ///      shared-secret login (`/_synapse/admin/v1/users/{user}/login`).
-///   2. Have that user invite `@mmbot` (skipped silently if already joined).
+///   2. Have that user invite `@mmbot` (skipped silently if already joined). When the
+///      homeserver takes no more invitations, step 3 is tried all the same: a public room lets
+///      the bot in without one.
 ///   3. Have `@mmbot` accept via the AS token + `?user_id=` (skipped if
 ///      already joined). This eliminates the dependency on the AS
 ///      `/transactions` round-trip — Synapse never has to push the
@@ -258,10 +265,12 @@ pub enum BotInviteOutcome {
 ///      `additional_creators`) already outranks everyone and is never written
 ///      into `users`; the homeserver refuses a creator there.
 ///
-/// Returns [`BotInviteOutcome::AlreadyMember`] only when steps 2 *and* 3
-/// both reported "already" — i.e. nothing changed.
+/// Returns [`BotInviteOutcome::AlreadyMember`] only when step 0 said so, or
+/// steps 2 *and* 3 both reported "already" — i.e. nothing changed.
 ///
 /// Errors propagate as [`ApiError`] when:
+///   - the homeserver takes no more invitations of the bot for now
+///     ([`ErrorCode::RateLimited`] with the wait, see [`invites_refused_for`]);
 ///   - `synapse_admin_token` is not configured ([`ErrorCode::FeatureDisabled`]);
 ///   - The Synapse admin login, invite, or join request fails for any other
 ///     reason.
@@ -314,6 +323,9 @@ pub async fn ensure_bot_in_room_cfg(
     let room_enc = urlencoding::encode(room_id);
     let bot_enc = urlencoding::encode(&bot_user_id);
 
+    // 0) Anything but a clear yes is a no: then the invitation decides.
+    let is_in = bot_is_in(&client, base, &cfg.as_token, &room_enc, &bot_enc).await;
+
     // 1) Mint a short-lived access token impersonating the user.
     let login_url = format!(
         "{base}/_synapse/admin/v1/users/{}/login",
@@ -341,17 +353,82 @@ pub async fn ensure_bot_in_room_cfg(
         .ok_or_else(|| MMError::Internal("missing access_token in login response".into()))?
         .to_owned();
 
+    // 2) and 3)
+    let outcome = if is_in {
+        BotInviteOutcome::AlreadyMember
+    } else {
+        bring_bot_in(&client, base, cfg, &user_token, &room_enc, &bot_user_id).await?
+    };
+
+    // 4) List the bot at PL 100 (step 4 above, including the room-v12 limits). Best-effort.
+    if let Err(e) = promote_bot_to_pl100(&client, base, &user_token, &room_enc, &bot_user_id).await
+    {
+        tracing::warn!(
+            room_id = %room_id,
+            bot_user_id = %bot_user_id,
+            error = %e,
+            "Failed to promote bot to PL=100 (continuing; bot remains kickable)"
+        );
+    }
+    Ok(outcome)
+}
+
+/// How long the homeserver takes no invitation of the bot, when that is why
+/// [`ensure_bot_in_room`] failed.
+pub(crate) fn invites_refused_for(e: &ApiError) -> Option<Duration> {
+    match &e.0 {
+        MMError::Api { code: ErrorCode::RateLimited, retry_after_ms: Some(ms), .. } => {
+            Some(Duration::from_millis(*ms))
+        }
+        _ => None,
+    }
+}
+
+/// Whether the bot can read its own membership in the room, and it says `join`. Outside a room
+/// Synapse answers 403, and after a kick `leave`.
+async fn bot_is_in(
+    client: &reqwest::Client,
+    base: &str,
+    as_token: &str,
+    room_enc: &str,
+    bot_enc: &str,
+) -> bool {
+    let url = format!(
+        "{base}/_matrix/client/v3/rooms/{room_enc}/state/m.room.member/{bot_enc}?user_id={bot_enc}"
+    );
+    let Ok(resp) = client.get(&url).bearer_auth(as_token).send().await else {
+        return false;
+    };
+    resp.status().is_success()
+        && resp.json::<Value>().await.is_ok_and(|member| member["membership"] == "join")
+}
+
+/// Steps 2 and 3 of [`ensure_bot_in_room`]: the user invites the bot, and the bot joins.
+async fn bring_bot_in(
+    client: &reqwest::Client,
+    base: &str,
+    cfg: &mm_core::config::MatrixConfig,
+    user_token: &str,
+    room_enc: &str,
+    bot_user_id: &str,
+) -> Result<BotInviteOutcome, ApiError> {
     // 2) Invite the bot as the user.
     let invite_resp = client
         .post(&format!("{base}/_matrix/client/v3/rooms/{room_enc}/invite"))
-        .bearer_auth(&user_token)
+        .bearer_auth(user_token)
         .json(&json!({ "user_id": bot_user_id }))
         .send()
         .await
         .map_err(|e| MMError::Internal(format!("invite request failed: {e}")))?;
 
     let invite_status = invite_resp.status();
+    let mut refused_for_ms = None;
     let invite_already = if invite_status.is_success() {
+        false
+    } else if invite_status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        mm_core::metrics_global::BOT_INVITES_REFUSED.inc();
+        let body: Value = invite_resp.json().await.unwrap_or(json!({}));
+        refused_for_ms = Some(body["retry_after_ms"].as_u64().unwrap_or(60_000));
         false
     } else {
         let body: Value = invite_resp.json().await.unwrap_or(json!({}));
@@ -371,6 +448,7 @@ pub async fn ensure_bot_in_room_cfg(
     //    impersonation. Idempotent — Synapse returns 200 with the room_id
     //    when the bot is already joined, or M_FORBIDDEN/M_UNKNOWN with
     //    "already in the room" on some versions.
+    let bot_enc = urlencoding::encode(bot_user_id);
     let join_resp = client
         .post(&format!(
             "{base}/_matrix/client/v3/rooms/{room_enc}/join?user_id={bot_enc}"
@@ -389,23 +467,22 @@ pub async fn ensure_bot_in_room_cfg(
         let err_text = body.get("error").and_then(|v| v.as_str()).unwrap_or("");
         if err_text.contains("already") {
             true
+        } else if let Some(ms) = refused_for_ms {
+            return Err(MMError::Api {
+                code: ErrorCode::RateLimited,
+                message: format!(
+                    "The Matrix server takes no invitation of the bot right now. Try again in about {} min.",
+                    ms.div_ceil(60_000)
+                ),
+                retry_after_ms: Some(ms),
+            }
+            .into());
         } else {
             return Err(
                 MMError::Internal(format!("AS join returned {join_status}: {err_text}")).into(),
             );
         }
     };
-
-    // 4) List the bot at PL 100 (step 4 above, including the room-v12 limits). Best-effort.
-    if let Err(e) = promote_bot_to_pl100(&client, base, &user_token, &room_enc, &bot_user_id).await
-    {
-        tracing::warn!(
-            room_id = %room_id,
-            bot_user_id = %bot_user_id,
-            error = %e,
-            "Failed to promote bot to PL=100 (continuing; bot remains kickable)"
-        );
-    }
 
     if invite_already && join_already {
         Ok(BotInviteOutcome::AlreadyMember)

@@ -731,6 +731,8 @@ pub(crate) struct CreatedStreamRecord {
     pub stream: mm_db::models::Stream,
     pub sfu_room: mm_sfu::SfuRoom,
     pub has_video: bool,
+    /// The bot is not in the room, and for so long the homeserver takes no invitation of it.
+    pub bot_refused_for: Option<std::time::Duration>,
 }
 
 /// The media path state a stream starting now is fixed in, stored on its row:
@@ -761,6 +763,7 @@ pub(crate) async fn create_stream_record(
     crate::rooms::check_can_host(state, matrix_room_id, &host_user_id.0).await?;
 
     // Ensure @mmbot is a room member before any Matrix work below.
+    let mut bot_refused_for = None;
     if let Err(e) =
         crate::rooms::ensure_bot_in_room(state, &host_user_id.0, matrix_room_id).await
     {
@@ -770,10 +773,13 @@ pub(crate) async fn create_stream_record(
             error = %e.0,
             "Failed to ensure bot in room (continuing; downstream Matrix sends may 403)"
         );
+        bot_refused_for = crate::rooms::invites_refused_for(&e);
     }
     // ADR-0011: write the MM-room marker if it is missing or out of date
     // (best-effort; repairs any room the backfill missed).
-    crate::room_marker::ensure_room_marker_for(state, matrix_room_id).await;
+    if bot_refused_for.is_none() {
+        crate::room_marker::ensure_room_marker_for(state, matrix_room_id).await;
+    }
 
     let room = state
         .db
@@ -926,6 +932,7 @@ pub(crate) async fn create_stream_record(
         stream,
         sfu_room,
         has_video,
+        bot_refused_for,
     })
 }
 
@@ -935,8 +942,49 @@ pub(crate) async fn create_stream_record(
 /// on the stream row best-effort. Returns the state-event id ("" on
 /// failure, exactly like the original inline flow). `source` marks
 /// non-app publishers (`Some("whip")` for ingest); `None` keeps the
-/// app-published payload unchanged.
+/// app-published payload unchanged. With `bot_refused_for` nothing is sent into
+/// the channel now: [`crate::late_announcement`] does it when the bot may come.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn publish_stream_started(
+    state: &SharedState,
+    stream: &mm_db::models::Stream,
+    matrix_room_id: &str,
+    title: Option<&str>,
+    media_type: &str,
+    has_video: bool,
+    e2ee_info: &Option<E2eeStreamInfo>,
+    source: Option<&str>,
+    bot_refused_for: Option<std::time::Duration>,
+) -> String {
+    let state_event_id = match bot_refused_for {
+        Some(wait) => {
+            crate::late_announcement::spawn(state, stream, matrix_room_id, has_video, source, wait);
+            String::new()
+        }
+        None => {
+            announce_in_channel(
+                state,
+                stream,
+                matrix_room_id,
+                title,
+                media_type,
+                has_video,
+                e2ee_info,
+                source,
+            )
+            .await
+        }
+    };
+    // Go-live follow fan-out (V065): best-effort, spawned so stream
+    // creation never waits on followers' rooms.
+    crate::follow_rooms::spawn_notify_go_live(state, stream, title.map(str::to_string));
+    state_event_id
+}
+
+/// The part of [`publish_stream_started`] that needs the bot in the channel: its marker and its
+/// feed event, and the lists that take only a channel the bot can read.
+#[allow(clippy::too_many_arguments)]
+async fn announce_in_channel(
     state: &SharedState,
     stream: &mm_db::models::Stream,
     matrix_room_id: &str,
@@ -960,9 +1008,6 @@ pub(crate) async fn publish_stream_started(
         source,
     )
     .await;
-    // Go-live follow fan-out (V065): best-effort, spawned so stream
-    // creation never waits on followers' rooms.
-    crate::follow_rooms::spawn_notify_go_live(state, stream, title.map(str::to_string));
     crate::directory_announce::announce_started(
         state,
         stream,
@@ -970,7 +1015,7 @@ pub(crate) async fn publish_stream_started(
         title.map(str::to_string),
     );
     // Public catalogue (V070, C1): live entry for discoverable streams.
-    // Spawned/best-effort like the fan-out above.
+    // Spawned/best-effort like the follow fan-out.
     {
         let stream = stream.clone();
         let matrix_room_id = matrix_room_id.to_string();
@@ -980,6 +1025,93 @@ pub(crate) async fn publish_stream_started(
         });
     }
     state_event_id
+}
+
+/// The announcement of a start that had to wait for the bot, from the stream as it is stored now,
+/// with the key of an encrypted broadcast.
+pub(crate) async fn announce_late(
+    state: &SharedState,
+    stream: &mm_db::models::Stream,
+    matrix_room_id: &str,
+    has_video: bool,
+    source: Option<&str>,
+) {
+    let e2ee_info = if stream.e2ee_enabled {
+        stored_e2ee_info(state, &stream.id).await.unwrap_or_else(|e| {
+            tracing::warn!(stream_id = %stream.id, error = %e, "late announcement: no E2EE key");
+            None
+        })
+    } else {
+        None
+    };
+    announce_in_channel(
+        state,
+        stream,
+        matrix_room_id,
+        stream.title.as_deref(),
+        &stream.media_type,
+        has_video,
+        &e2ee_info,
+        source,
+    )
+    .await;
+    if let Some(info) = &e2ee_info {
+        publish_e2ee_key(state, &stream.id, matrix_room_id, info).await;
+    }
+}
+
+/// The current key of an encrypted broadcast.
+async fn stored_e2ee_info(
+    state: &SharedState,
+    stream_id: &str,
+) -> Result<Option<E2eeStreamInfo>, MMError> {
+    Ok(state.db.get_stream_e2ee_key(stream_id).await?.map(
+        |(key_id, generation, key_b64, algorithm)| E2eeStreamInfo {
+            enabled: true,
+            algorithm,
+            key_id,
+            key_generation: generation,
+            key_b64,
+        },
+    ))
+}
+
+/// Publish the E2EE key state event of a start (best-effort).
+async fn publish_e2ee_key(
+    state: &SharedState,
+    stream_id: &str,
+    matrix_room_id: &str,
+    info: &E2eeStreamInfo,
+) {
+    let cfg = state.config();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let rotates_next_ms = if cfg.e2ee.key_rotation_interval_secs > 0 {
+        Some(now_ms + (cfg.e2ee.key_rotation_interval_secs as i64) * 1000)
+    } else {
+        None
+    };
+    let key_event = E2eeKeyEvent {
+        stream_id: stream_id.to_string(),
+        algorithm: info.algorithm.clone(),
+        key_id: info.key_id.clone(),
+        key_generation: info.key_generation,
+        key_b64: info.key_b64.clone(),
+        rotated_at_ms: now_ms,
+        rotates_next_ms,
+    };
+    let marker_ctx = crate::stream_lifecycle::MarkerContext::from_state(state, &cfg);
+    if let Err(e) =
+        crate::matrix_writes::publish_stream_e2ee_key(&marker_ctx, matrix_room_id, &key_event).await
+    {
+        tracing::warn!(
+            stream_id = %stream_id,
+            room_id = %matrix_room_id,
+            key_id = %info.key_id,
+            key_generation = info.key_generation,
+            error = %e,
+            "Failed to publish E2EE key event"
+        );
+    }
 }
 
 /// [`publish_stream_started`] over the slice of state it actually uses (the
@@ -1284,40 +1416,15 @@ async fn create_stream(
         has_video,
         &e2ee_info,
         None,
+        record.bot_refused_for,
     )
     .await;
 
-    // Publish the E2EE key state event (if applicable).
-    if let Some(ref info) = e2ee_info {
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        let rotates_next_ms = if e2ee_cfg.key_rotation_interval_secs > 0 {
-            Some(now_ms + (e2ee_cfg.key_rotation_interval_secs as i64) * 1000)
-        } else {
-            None
-        };
-        let key_event = E2eeKeyEvent {
-            stream_id: stream.id.clone(),
-            algorithm: info.algorithm.clone(),
-            key_id: info.key_id.clone(),
-            key_generation: info.key_generation,
-            key_b64: info.key_b64.clone(),
-            rotated_at_ms: now_ms,
-            rotates_next_ms,
-        };
-        let marker_ctx = crate::stream_lifecycle::MarkerContext::from_state(&state, &cfg);
-        if let Err(e) =
-            crate::matrix_writes::publish_stream_e2ee_key(&marker_ctx, &body.room_id, &key_event)
-                .await
-        {
-            tracing::warn!(
-                stream_id = %stream.id,
-                room_id = %body.room_id,
-                key_id = %info.key_id,
-                key_generation = info.key_generation,
-                error = %e,
-                "Failed to publish E2EE key event"
-            );
-        }
+    // Publish the E2EE key state event (if applicable). A late announcement brings it along.
+    if let Some(info) = &e2ee_info
+        && record.bot_refused_for.is_none()
+    {
+        publish_e2ee_key(&state, &stream.id, &body.room_id, info).await;
     }
 
     // Generate SFU token for host with media-type-appropriate permissions.
@@ -3034,15 +3141,7 @@ async fn resume_stream(
     // E2EE: hand back the current key so the resuming host re-encrypts with
     // the same generation (viewers keep decrypting without a rotation).
     let e2ee_info = if stream.e2ee_enabled {
-        state.db.get_stream_e2ee_key(&stream.id).await?.map(
-            |(key_id, generation, key_b64, algorithm)| E2eeStreamInfo {
-                enabled: true,
-                algorithm,
-                key_id,
-                key_generation: generation,
-                key_b64,
-            },
-        )
+        stored_e2ee_info(&state, &stream.id).await?
     } else {
         None
     };

@@ -348,6 +348,7 @@ async fn ensure_ingest_stream(
         record.has_video,
         &None,
         Some("whip"),
+        record.bot_refused_for,
     )
     .await;
     Ok(stream_id)
@@ -451,22 +452,24 @@ async fn end_ingest(
     // started after it was retired has only the current name).
     let current_type = mm_matrix::events::WriteNames::from_config(&state.config().matrix)
         .current(mm_core::event_namespace::EventSuffix::Stream);
+    let waiting_source = crate::late_announcement::source_of(&stream.id);
     let marker = match state
         .hs_client
         .get_stream_state_of(&room.matrix_room_id, &current_type)
         .await
     {
         Ok(Some(m)) if m.stream_id == stream.id => Some(m),
+        // Not announced yet: the bot is not in the room and could read nothing there.
+        _ if waiting_source.is_some() => None,
         _ => state.hs_client.get_stream_state(&room.matrix_room_id).await?,
     };
-    let marker_source = marker.as_ref().and_then(|m| m.source.as_deref());
     // The marker must name THIS stream: a room's marker could already
     // belong to a newer broadcast.
-    let marker_source = match &marker {
-        Some(m) if m.stream_id == stream.id => marker_source,
-        _ => None,
+    let marker_source = match marker {
+        Some(m) if m.stream_id == stream.id => m.source,
+        _ => waiting_source.flatten(),
     };
-    match ingest_end_decision(&stream.status, stream.ended_at.is_some(), marker_source) {
+    match ingest_end_decision(&stream.status, stream.ended_at.is_some(), marker_source.as_deref()) {
         IngestEndDecision::End => {}
         IngestEndDecision::AlreadyEnded => {
             return Ok(Json(EndIngestResponse { ended: false }));

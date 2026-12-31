@@ -141,6 +141,40 @@ service_admin_token() {
   fi
 }
 
+# Take an account off Synapse's rate limits (its admin API, override_ratelimit). Run by
+# unlimit_service_account with Synapse's own Python, in its container: the admin API is not
+# reachable from outside. argv: USER URL; the admin token on stdin.
+MM_UNLIMIT_PY='
+import json, sys, urllib.error, urllib.parse, urllib.request
+user, url = sys.argv[1:3]
+req = urllib.request.Request(
+    url + "/_synapse/admin/v1/users/" + urllib.parse.quote(user, safe="") + "/override_ratelimit",
+    data=json.dumps({"messages_per_second": 0, "burst_count": 0}).encode(),
+    headers={"Content-Type": "application/json", "Authorization": "Bearer " + sys.stdin.read().strip()})
+try:
+    urllib.request.urlopen(req, timeout=30).read()
+except urllib.error.HTTPError as e:
+    sys.exit("Synapse answered %d: %s" % (e.code, e.read().decode("utf-8", "replace")[:300]))
+except OSError as e:
+    sys.exit("Synapse at %s did not answer: %s" % (url, e))
+'
+
+# unlimit_service_account DOMAIN -- Synapse takes 5 invitations of one account in a row, then
+# one in 5.5 minutes, counted for the whole server. Every new channel needs one, of the bot: at
+# the sixth new channel in a short time the broadcast was not announced. mm-core sends these
+# invitations with tokens of its own account, and Synapse does not count what an account
+# without limits asks for. Everybody else stays limited. Kept in Synapse's database, no
+# restart. Without it mm-core still works, and announces such broadcasts later.
+unlimit_service_account() {
+  local svc="@$MM_SERVICE_USER:$1" said
+  if said="$(read_secret MM_SYNAPSE_ADMIN_TOKEN | docker exec -i matrixmedia-synapse-1 \
+      python3 -c "$MM_UNLIMIT_PY" "$svc" http://localhost:8008 2>&1)"; then
+    log "Synapse does not limit $svc: the bot can come into any number of new channels"
+  else
+    warn "could not take $svc off Synapse's limits: $said. After 5 new channels in a short time, first broadcasts are announced late; re-run install.sh to try again."
+  fi
+}
+
 # retire_old_admin_token DOMAIN -- sign out the owner session service_admin_token replaced:
 # it is a live admin token, and backups taken before still hold it. Only call this once
 # mm-core runs on the new token: until then the running mm-core still uses the old one, and

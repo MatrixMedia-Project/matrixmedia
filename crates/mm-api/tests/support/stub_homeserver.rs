@@ -9,7 +9,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -60,6 +60,65 @@ impl Recorded {
     }
 }
 
+/// The bot at the door of the rooms, as Synapse 1.163 lets it in (measured): outside a room it
+/// can read and write nothing there, and only so many invitations of it count.
+struct Doors {
+    bot: String,
+    inside: HashSet<String>,
+    invited: HashSet<String>,
+    public: HashSet<String>,
+    invites_left: usize,
+    retry_after_ms: u64,
+}
+
+impl Doors {
+    /// The answer, where the bot's place decides it. An invitation counts also when it is
+    /// needless; one that is refused by the limit does not count.
+    fn answer(&mut self, rec: &Recorded) -> Option<(StatusCode, Value)> {
+        let forbidden = |error: String| {
+            Some((StatusCode::FORBIDDEN, json!({ "errcode": "M_FORBIDDEN", "error": error })))
+        };
+        let (room, rest) = rec.path.split("/rooms/").nth(1)?.split_once('/')?;
+        let inside = self.inside.contains(room);
+        if rec.method == "POST" && rest == "invite" && rec.body["user_id"] == self.bot.as_str() {
+            if self.invites_left == 0 {
+                return Some((
+                    StatusCode::TOO_MANY_REQUESTS,
+                    json!({
+                        "errcode": "M_LIMIT_EXCEEDED",
+                        "error": "Too Many Requests",
+                        "retry_after_ms": self.retry_after_ms,
+                    }),
+                ));
+            }
+            self.invites_left -= 1;
+            if inside {
+                return forbidden(format!("{} is already in the room.", self.bot));
+            }
+            self.invited.insert(room.to_string());
+            return Some((StatusCode::OK, json!({})));
+        }
+        if rec.as_user().as_deref() != Some(self.bot.as_str()) {
+            return None;
+        }
+        if rest == "join" {
+            if !inside && !self.invited.contains(room) && !self.public.contains(room) {
+                return forbidden("You are not invited to this room.".into());
+            }
+            self.inside.insert(room.to_string());
+            return Some((StatusCode::OK, json!({ "room_id": room })));
+        }
+        if !inside {
+            return forbidden(format!(
+                "User {} not in room {room}, and room previews are disabled",
+                self.bot
+            ));
+        }
+        (rest == format!("state/m.room.member/{}", self.bot))
+            .then(|| (StatusCode::OK, json!({ "membership": "join" })))
+    }
+}
+
 #[derive(Default)]
 pub struct StubHomeserver {
     records: Mutex<Vec<Recorded>>,
@@ -77,6 +136,8 @@ pub struct StubHomeserver {
     post_answers: Mutex<Vec<(String, StatusCode, Value)>>,
     /// Requests whose path contains the text wait until the sender says `true` (`hold`).
     held: Mutex<Vec<(String, tokio::sync::watch::Receiver<bool>)>>,
+    /// `None`: the bot is in every room (`close_doors`).
+    doors: Mutex<Option<Doors>>,
 }
 
 impl StubHomeserver {
@@ -143,6 +204,40 @@ impl StubHomeserver {
         release
     }
 
+    /// From now on `bot` is in no room, and `invites_left` more invitations of it are taken. The
+    /// next ones are refused with `retry_after_ms`.
+    pub fn close_doors(&self, bot: &str, invites_left: usize, retry_after_ms: u64) {
+        *self.doors.lock().unwrap() = Some(Doors {
+            bot: bot.to_string(),
+            inside: HashSet::new(),
+            invited: HashSet::new(),
+            public: HashSet::new(),
+            invites_left,
+            retry_after_ms,
+        });
+    }
+
+    fn with_doors<T>(&self, f: impl FnOnce(&mut Doors) -> T) -> T {
+        f(self.doors.lock().unwrap().as_mut().expect("close_doors was called"))
+    }
+
+    pub fn take_invites(&self, count: usize) {
+        self.with_doors(|d| d.invites_left = count);
+    }
+
+    pub fn put_bot_into(&self, room: &str) {
+        self.with_doors(|d| d.inside.insert(room.to_string()));
+    }
+
+    pub fn make_public(&self, room: &str) {
+        self.with_doors(|d| d.public.insert(room.to_string()));
+    }
+
+    /// The invitations sent into `room`, taken or refused.
+    pub fn invites_into(&self, room: &str) -> usize {
+        self.recorded().iter().filter(|r| r.path.ends_with(&format!("{room}/invite"))).count()
+    }
+
     fn should_fail(&self, path: &str) -> bool {
         if self
             .fail_always
@@ -194,6 +289,10 @@ async fn handle(State(stub): State<Arc<StubHomeserver>>, req: Request<Body>) -> 
             axum::Json(json!({ "errcode": "M_UNKNOWN", "error": "stub failure" })),
         )
             .into_response()
+    } else if let Some((status, body)) =
+        stub.doors.lock().unwrap().as_mut().and_then(|doors| doors.answer(&rec))
+    {
+        (status, axum::Json(body)).into_response()
     } else if method == "POST"
         && path.contains("/_synapse/admin/v1/users/")
         && path.ends_with("/login")

@@ -136,6 +136,28 @@ export function updateCreatorProfile(
   });
 }
 
+// ---- Web page ----
+
+/** The page a person names for themselves. `site` is its name as people see it. */
+export interface WebPage {
+  url: string;
+  site: string;
+}
+
+/** Null when there is none. Works on a server without payments, too. */
+export async function getMyWebPage(): Promise<WebPage | null> {
+  return (await clientRequest<{ web_page: WebPage | null }>('/me/web-page')).web_page;
+}
+
+/** An empty address removes the page. 400 with a reason for people when it is refused. */
+export async function putMyWebPage(url: string): Promise<WebPage | null> {
+  const saved = await clientRequest<{ web_page: WebPage | null }>('/me/web-page', {
+    method: 'PUT',
+    body: JSON.stringify({ url }),
+  });
+  return saved.web_page;
+}
+
 // ---- Defaults ----
 
 export interface CreatorDefaults {

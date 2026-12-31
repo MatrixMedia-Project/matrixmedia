@@ -54,6 +54,7 @@ pub mod readyz;
 pub mod monetization;
 pub mod overlay;
 pub mod badges;
+mod web_page;
 pub mod badge_image;
 pub mod badge_media;
 pub mod subs_reconcile;
@@ -153,6 +154,8 @@ pub fn client_router(state: SharedState) -> Router {
         .nest("/_mm/client/v1", overlay::routes(state.clone()))
         // Twitch P0 #6: chat badges (derived) + tier-badge opt-out.
         .nest("/_mm/client/v1", badges::routes(state.clone()))
+        // The web page a person names for themselves, on whatever site it is.
+        .nest("/_mm/client/v1", web_page::routes(state.clone()))
         // Tier badge images: the creator's upload, and the public GET the apps load (they
         // accept a badge image only from this server's host, so it lives under the client
         // prefix every edge already routes to mm-core).

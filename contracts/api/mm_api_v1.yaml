@@ -132,6 +132,22 @@ components:
   # Schemas
   # -------------------------------------------------------------------------
   schemas:
+    WebPageAnswer:
+      type: object
+      required: [web_page]
+      properties:
+        web_page:
+          type: object
+          nullable: true
+          required: [url, site]
+          properties:
+            url:
+              type: string
+              description: The address, starting with `https://`.
+            site:
+              type: string
+              description: The name of the site, to be shown for the link.
+
     # -- Primitives & enums ------------------------------------------------
 
     MatrixUserId:
@@ -3371,6 +3387,79 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+
+  /_mm/client/v1/me/web-page:
+    get:
+      operationId: getMyWebPage
+      tags: [creator]
+      summary: Read my own web page
+      security:
+        - mm_jwt: []
+      responses:
+        "200":
+          description: The page, or null.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebPageAnswer"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    put:
+      operationId: putMyWebPage
+      tags: [creator]
+      summary: Name, change or remove my own web page
+      description: |
+        A page on whatever site. Only `https://` addresses with the name of a
+        site, without a user name or password, at most 200 characters. An empty
+        `url` removes it. Needs neither payments nor a creator profile. The 400
+        says in `message` what is wrong with the address.
+      security:
+        - mm_jwt: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [url]
+              properties:
+                url:
+                  type: string
+      responses:
+        "200":
+          description: The page as it is stored, or null.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebPageAnswer"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /_mm/client/v1/creators/{user_id}/web-page:
+    get:
+      operationId: getWebPage
+      tags: [creator]
+      summary: Read somebody's web page
+      description: |
+        Without a login. Null when there is none, when there is no such person,
+        and while the person is suspended.
+      security: []
+      parameters:
+        - name: user_id
+          in: path
+          required: true
+          description: Matrix user ID (URL-encoded).
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The page, or null.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WebPageAnswer"
 
   /_mm/client/v1/me/badge-prefs:
     get:

@@ -19,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the Stripe key, if anything was sold before.
 
 ### Added
+- **A web page in the profile.** Everybody can name a page of their own, on whatever site it is (Creator Studio →
+  Profile; `GET/PUT /me/web-page`). Apps read it without a sign-in (`GET /creators/{user_id}/web-page`: the
+  address, and the name of the site to show for it). Only `https://` addresses, without a name or password in them,
+  at most 200 characters. It needs neither payments nor a creator profile, and is not shown for somebody who is
+  suspended. When the Matrix account is closed it goes with the other personal data (`closed_accounts.mode`, below).
 - **Closing the Matrix account ends what it has here** (`closed_accounts.mode`, off at first). Until now somebody
   who closed their account in the app, in another Matrix app or through an administrator went on paying for their
   subscriptions, and their subscribers went on paying them. Switched on, the server asks Synapse every 15 minutes

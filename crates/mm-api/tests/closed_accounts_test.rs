@@ -102,6 +102,20 @@ fn asked_about(s: &ApiServer, who: &str) -> bool {
 
 // ---- who is closed ------------------------------------------------------------------------
 
+/// Whoever has nothing here but a web page is asked about too, or it would stay for good.
+#[tokio::test]
+async fn a_web_page_is_enough_to_be_asked_about() {
+    let s = server!();
+    let who = user("page");
+    sqlx::query("INSERT INTO mm_web_pages (user_id, url) VALUES ($1, 'https://nova.example/')")
+        .bind(&who)
+        .execute(&s.pool)
+        .await
+        .expect("web page");
+    says(&s, &who, true);
+    assert_eq!(check_only(&s, &[&who]).await.closed, [who]);
+}
+
 #[tokio::test]
 async fn a_closed_account_is_found_and_remembered() {
     let s = server!();
@@ -1048,6 +1062,7 @@ async fn personal_data_goes_after_a_day_and_payment_records_stay() {
         "INSERT INTO mm_creator_follows (user_id, creator_user_id) VALUES ($1, '@x:hs')",
         "INSERT INTO mm_follow_rooms (follower_user_id, creator_user_id, room_id) VALUES ($1, '@x:hs', '!f:hs')",
         "INSERT INTO mm_creator_defaults (creator_user_id) VALUES ($1)",
+        "INSERT INTO mm_web_pages (user_id, url) VALUES ($1, 'https://nova.example/')",
         "INSERT INTO mm_creator_blocks (creator_user_id, blocked_user_id) VALUES ($1, '@x:hs')",
         "INSERT INTO mm_creator_blocks (creator_user_id, blocked_user_id) VALUES ('@x:hs', $1)",
         "INSERT INTO mm_account_rooms (user_id, room_id) VALUES ($1, '!a:hs')",
@@ -1075,12 +1090,13 @@ async fn personal_data_goes_after_a_day_and_payment_records_stay() {
         .execute(&s.pool)
         .await
         .expect("which is over");
-    const PERSONAL: [&str; 9] = [
+    const PERSONAL: [&str; 10] = [
         "SELECT count(*) FROM mm_participants WHERE user_id = $1",
         "SELECT count(*) FROM mm_ad_impressions WHERE viewer_user_id = $1",
         "SELECT count(*) FROM mm_creator_follows WHERE user_id = $1",
         "SELECT count(*) FROM mm_follow_rooms WHERE follower_user_id = $1",
         "SELECT count(*) FROM mm_creator_defaults WHERE creator_user_id = $1",
+        "SELECT count(*) FROM mm_web_pages WHERE user_id = $1",
         "SELECT count(*) FROM mm_creator_blocks WHERE creator_user_id = $1",
         "SELECT count(*) FROM mm_account_rooms WHERE user_id = $1",
         "SELECT count(*) FROM mm_ingest_recording WHERE creator_user_id = $1",

@@ -142,6 +142,24 @@ jobs:
         if: always()
         run: docker logs mm-smoke 2>&1 | tail -n 200 || true
 
+      # A pull request plays a real stream through the image it has just built. After a merge the
+      # job `stream-test` below does that with the published image.
+      - name: A real stream
+        if: github.event_name == 'pull_request' && matrix.platform == 'linux/amd64'
+        env:
+          BUILDX_BUILDER: default   # the one that knows the image built above
+        run: |
+          docker rm -f mm-smoke
+          node tools/stream-test/stream-test.mjs --image matrixmedia-allinone:ci --out "$RUNNER_TEMP/stream-test"
+      - name: Pictures and logs of the stream
+        if: failure() && matrix.platform == 'linux/amd64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: stream-test-allinone
+          path: ${{ runner.temp }}/stream-test
+          if-no-files-found: ignore
+          retention-days: 14
+
       - name: Login to ghcr.io
         if: env.PUBLISH == 'true'
         uses: docker/login-action@v3
@@ -185,6 +203,8 @@ jobs:
     needs: build
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/development'
     runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
     permissions:
       contents: read
       packages: write
@@ -215,6 +235,11 @@ jobs:
             type=raw,value=dev
             type=sha,format=short,prefix=sha-
 
+      # The tag of this commit, for the stream test: `:dev` may already be a newer one by then.
+      - name: Tag of this commit
+        id: tag
+        run: echo "tag=sha-${GITHUB_SHA::7}" >>"$GITHUB_OUTPUT"
+
       - name: Create the multi-platform tags
         working-directory: ${{ runner.temp }}/digests
         run: |
@@ -225,3 +250,11 @@ jobs:
 
       - name: Inspect
         run: docker buildx imagetools inspect "$IMAGE:dev"
+
+  # A real stream through the image that was just published: tools/stream-test. It does not hold
+  # the image back yet; it says whether this commit can stream.
+  stream-test:
+    needs: publish
+    uses: ./.github/workflows/stream-test.yml
+    with:
+      image: ghcr.io/matrixmedia-project/matrixmedia-allinone:${{ needs.publish.outputs.tag }}

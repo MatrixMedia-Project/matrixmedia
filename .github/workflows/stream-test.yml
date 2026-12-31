@@ -1,0 +1,72 @@
+name: stream-test
+
+# Plays real streams through a real server and watches them in real browsers
+# (tools/stream-test). It starts the ready-made all-in-one image, goes live once like a phone
+# and once like OBS, opens both in Chrome and Firefox, records them and plays the recordings.
+#
+# Triggers:
+#   - after a merge: allinone-image.yml calls this with the image it has just published
+#   - a pull request that changes the test itself: 20 runs in a row have to be good, because
+#     a stream test that fails now and then would soon be ignored
+#   - workflow_dispatch
+#
+# A failure is not repeated here in silence: it is either a fault of the server or of the
+# test, and both have to be looked at. The pictures of the pages and the logs are kept.
+#
+# Runs on GitHub's own machines and needs no secret: the image is public.
+
+on:
+  workflow_call:
+    inputs:
+      image: { type: string, required: true }
+  pull_request:
+    branches: [main, development]
+    paths:
+      - tools/stream-test/**
+      - examples/plugin-whip-gateway/**
+      - .github/workflows/stream-test.yml
+  workflow_dispatch:
+    inputs:
+      image: { type: string, default: 'ghcr.io/matrixmedia-project/matrixmedia-allinone:dev' }
+
+concurrency:
+  group: stream-test-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  stream:
+    name: real stream (${{ matrix.machine }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # Four machines with five runs each for a change of the test, else one run.
+        machine: ${{ fromJSON(github.event_name == 'pull_request' && '[1, 2, 3, 4]' || '[1]') }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: play and watch
+        env:
+          IMAGE: ${{ inputs.image || 'ghcr.io/matrixmedia-project/matrixmedia-allinone:dev' }}
+          REPEAT: ${{ github.event_name == 'pull_request' && 5 || 1 }}
+        run: |
+          google-chrome --version; firefox --version
+          set -o pipefail
+          node tools/stream-test/stream-test.mjs --image "$IMAGE" --repeat "$REPEAT" --out "$RUNNER_TEMP/stream-test" | tee "$RUNNER_TEMP/result.txt"
+      - name: summary
+        if: always()
+        run: |
+          { echo "### Real stream"; echo '```'; cat "$RUNNER_TEMP/result.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: keep pictures and logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stream-test-${{ matrix.machine }}
+          path: ${{ runner.temp }}/stream-test
+          retention-days: 14

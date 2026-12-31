@@ -1,0 +1,265 @@
+// Plays real streams through a real MatrixMedia server and watches them in real browsers.
+//
+//   node tools/stream-test/stream-test.mjs [--image IMAGE] [--viewer DIR] [--repeat N] [--out DIR]
+//
+// It starts the all-in-one image, makes two accounts and goes live twice: like a phone (Chrome's
+// test camera, VP8, published the way the apps do) and like OBS (ffmpeg, H.264, with a stream key
+// over WHIP). Chrome and Firefox open the viewer page of both through a share link. Then both
+// streams are recorded and ended, and the MP4s are played.
+//
+// Needs Node 22, Docker, Chrome and Firefox. Exit code 0: everything was seen and heard.
+import { spawn, spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { networkInterfaces } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+import { chrome, firefox, hasH264, sleep } from './browsers.mjs';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const root = resolve(here, '../..');
+const { values: opt } = parseArgs({ options: {
+  image: { type: 'string', default: 'ghcr.io/matrixmedia-project/matrixmedia-allinone:dev' },
+  viewer: { type: 'string' },                 // a built mm-viewer to use instead of the image's own
+  repeat: { type: 'string', default: '1' },   // so many times, each on a new server; stops at the first failure
+  out: { type: 'string', default: 'stream-test-out' },
+} });
+const PORT = 18008;
+const BASE = `http://127.0.0.1:${PORT}`;
+// The media goes to an address of the network, as for a real viewer: browsers leave 127.0.0.1 out
+// of their own accord. The pages stay on 127.0.0.1, where a camera is allowed without HTTPS.
+const MEDIA = Object.entries(networkInterfaces()).filter(([name]) => /^(en|eth|wl)/.test(name)).flatMap(([, a]) => a).find((a) => a.family === 'IPv4' && !a.internal)?.address ?? '127.0.0.1';
+const VIEW_WITHIN = 15;   // seconds until a viewer has to see and hear the stream
+const RECORD_FOR = 10;    // seconds
+const LONGEST_HOLE = 2;   // seconds a recording may stand still. Up to 1.3 s was seen in good runs; it is printed
+const NAME = `mm-stream-test-${process.pid}`;
+const secrets = new Set();
+const hide = (s) => [...secrets].reduce((t, k) => t.replaceAll(k, '<secret>'), String(s)).replace(/([?&]sig=)[^&\s"]+/g, '$1<secret>');
+
+const began = Date.now();
+let failures = 0;
+const say = (s) => console.log(`${((Date.now() - began) / 1000).toFixed(0).padStart(4)}s  ${hide(s)}`);
+/** One line of the result. A failure does not stop the others, so that one run shows all that is broken. */
+async function check(what, f) {
+  const t = Date.now();
+  try { const r = await f(); say(`ok      ${what}${r ? `: ${r}` : ''} (${((Date.now() - t) / 1000).toFixed(1)} s)`); return true; }
+  catch (e) { failures++; say(`FAILED  ${what}: ${e.message}`); return false; }
+}
+const fail = (m) => { throw new Error(m); };
+const docker = (...a) => { const r = spawnSync('docker', a, { encoding: 'utf8', maxBuffer: 1e8 }); if (r.status) fail(`docker ${a[0]}: ${(r.stderr || r.stdout).trim().split('\n').slice(-3).join(' ')}`); return r.stdout.trim(); };
+
+async function call(method, path, body, token) {
+  const r = await fetch(BASE + path, { method, signal: AbortSignal.timeout(20_000), body: body && JSON.stringify(body),
+    headers: { 'content-type': 'application/json', ...(token && { authorization: `Bearer ${token}` }) } });
+  const text = await r.text();
+  if (!r.ok) fail(`${method} ${path.split('?')[0]} answered ${r.status} ${text.slice(0, 200)}`);
+  return text ? JSON.parse(text) : {};
+}
+const client = (method, path, body, who) => call(method, `/_mm/client/v1${path}`, body, who.token);
+async function until(what, seconds, look) {
+  let last;
+  for (const end = Date.now() + seconds * 1000; Date.now() < end; await sleep(500)) { last = await look(); if (last?.done) return last.done; }
+  fail(`${what} not within ${seconds} s${last?.state ? ` (${last.state})` : ''}`);
+}
+
+async function account(username) {
+  const password = randomBytes(12).toString('hex');
+  secrets.add(password);
+  const a = await call('POST', '/mm/v1/register', { username, password, tos_version: 'v1', website: '' });
+  secrets.add(a.access_token);
+  const room = await call('POST', '/_matrix/client/v3/createRoom', { preset: 'private_chat', name: username }, a.access_token);
+  return { name: username, token: a.access_token, room: room.room_id };
+}
+
+// Runs in the page: Chrome publishes its test camera as the apps do, in one offer, VP8 and Opus.
+const publish = async ({ url, id, token }) => {
+  const media = await navigator.mediaDevices.getUserMedia({ audio: true, video: { width: 1280, height: 720, frameRate: 25 } });
+  const pc = (window.publisher = new RTCPeerConnection());
+  for (const track of media.getTracks()) {
+    const t = pc.addTransceiver(track, { direction: 'sendonly' });
+    const want = track.kind === 'video' ? 'video/vp8' : 'audio/opus';
+    t.setCodecPreferences(RTCRtpSender.getCapabilities(track.kind).codecs.filter((c) => c.mimeType.toLowerCase() === want));
+  }
+  await pc.setLocalDescription();
+  if (pc.iceGatheringState !== 'complete') await new Promise((r) => { pc.onicegatheringstatechange = () => pc.iceGatheringState === 'complete' && r(); setTimeout(r, 3000); });
+  const r = await fetch(`${url}/api/publish/offer`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+    body: JSON.stringify({ id, offer: { type: 'offer', sdp: pc.localDescription.sdp } }) });
+  if (!r.ok) return `the media server answered ${r.status} ${(await r.text()).slice(0, 200)}`;
+  await pc.setRemoteDescription((await r.json()).answer);
+  for (let i = 0; i < 50 && pc.connectionState !== 'connected'; i++) await new Promise((x) => setTimeout(x, 200));
+  // What the camera sends, so that a hole in the recording can be told from a pause of the sender.
+  window.sent = [];
+  let count = -1;
+  setInterval(async () => {
+    for (const s of (await pc.getStats()).values()) if (s.type === 'outbound-rtp' && s.kind === 'video' && s.framesSent !== count) { count = s.framesSent; window.sent.push([Date.now(), count]); }
+  }, 50);
+  return pc.connectionState;
+};
+
+// Runs in the page: what the viewer has decoded so far, and a small fingerprint of the picture it shows.
+const look = async () => {
+  const o = { frames: 0, sound: 0, codec: '', size: '', light: 0, print: 0 };
+  for (const pc of window.__pcs ?? []) {
+    if (pc.connectionState === 'closed') continue;
+    const all = [...(await pc.getStats()).values()];
+    for (const s of all) {
+      if (s.type !== 'inbound-rtp') continue;
+      if (s.kind === 'video' && s.framesDecoded) { o.frames += s.framesDecoded; o.codec = all.find((c) => c.id === s.codecId)?.mimeType ?? ''; }
+      if (s.kind === 'audio') o.sound += s.totalAudioEnergy ?? s.audioLevel ?? 0;
+    }
+  }
+  const v = [...document.querySelectorAll('video')].find((x) => x.videoWidth);
+  if (v) {
+    const c = document.createElement('canvas'); c.width = 64; c.height = 36;
+    const g = c.getContext('2d'); g.drawImage(v, 0, 0, 64, 36);
+    const d = g.getImageData(0, 0, 64, 36).data;
+    for (let i = 0; i < d.length; i += 4) { o.print = (o.print * 31 + d[i] + d[i + 1] * 3 + d[i + 2] * 7) >>> 0; o.light += (d[i] + d[i + 1] + d[i + 2]) / 3; }
+    o.light = Math.round(o.light / (64 * 36)); o.size = `${v.videoWidth}x${v.videoHeight}`;
+  }
+  return JSON.stringify(o);
+};
+const inPage = (f, arg) => `(${f})(${arg === undefined ? '' : JSON.stringify(arg)})`;
+
+/** Passes only when pictures are decoded, the picture on the page really changes, and there is sound. */
+async function watches(page) {
+  const now = async () => JSON.parse(await page.run(inPage(look)));
+  let a, b, why = 'nothing arrived';
+  for (const end = Date.now() + VIEW_WITHIN * 1000; Date.now() < end;) {
+    a = await now(); await sleep(2000); b = await now();
+    const n = b.frames - a.frames;
+    why = n < 15 ? `only ${n} pictures in 2 s` : !b.size || b.light < 5 ? `${n} pictures decoded, but the page is black` : b.print === a.print ? 'the picture stands still' : b.sound <= a.sound ? 'no sound' : '';
+    if (!why) return `${n} pictures in 2 s, ${b.size} ${b.codec}, with sound`;
+  }
+  const page_says = (await page.run('document.body.innerText')).replace(/\s+/g, ' ').slice(0, 160);
+  fail(`${why}. The page says: ${page_says}`);
+}
+
+// Runs in the page: plays a recording's MP4.
+const play = async (url) => {
+  const v = document.createElement('video'); v.muted = true; v.src = url; document.body.append(v);
+  await Promise.race([v.play().catch((e) => { throw new Error(`cannot be played: ${e.message}`); }), new Promise((_, no) => setTimeout(() => no(new Error('did not start within 10 s')), 10_000))]);
+  await new Promise((r) => setTimeout(r, 2000));
+  return JSON.stringify({ at: v.currentTime, long: v.duration, wide: v.videoWidth, sound: v.webkitAudioDecodedByteCount, pictures: v.getVideoPlaybackQuality().totalVideoFrames });
+};
+
+/** How many pictures a recording has, and the longest time between two of them. */
+function pictureTimes(id) {
+  const t = docker('exec', NAME, 'ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'packet=pts_time', '-of', 'csv=p=0', `/data/recordings/${id}.mp4`)
+    .split('\n').map(parseFloat).filter(Number.isFinite).sort((a, b) => a - b);
+  return { pictures: t.length, hole: Math.max(0, ...t.slice(1).map((x, i) => x - t[i])) };
+}
+
+async function once(image, n, browsers) {
+  const out = join(resolve(opt.out), String(n));
+  mkdirSync(out, { recursive: true });
+  const before = failures, views = [], pages = [];
+  const page_of = async (b) => { const p = await b.page(); pages.push(p); return p; };
+  docker('run', '-d', '--name', NAME, '-p', `127.0.0.1:${PORT}:8008`, '-p', `${MEDIA}:50100:50100/udp`,
+    '-e', `MM_PUBLIC_HOST=${MEDIA}`, '-e', `MM_PUBLIC_URL=${BASE}`,
+    ...(opt.viewer ? ['-v', `${resolve(opt.viewer)}:/usr/share/matrixmedia/web/viewer:ro`] : []), image);
+  try {
+    const up = await check('the server starts', async () => { await until('healthy', 90, () => { const s = docker('inspect', '-f', '{{.State.Health.Status}}', NAME); return { done: s === 'healthy', state: s }; }); });
+    if (!up) return;
+    const [c] = browsers;
+    const [phone, obs] = await Promise.all([account('phone'), account('obs')]);
+
+    await check('go live like a phone', async () => {
+      const s = await client('POST', '/streams', { room_id: phone.room, media_type: 'video', title: 'Like a phone' }, phone);
+      secrets.add(s.switch_publisher_token);
+      const page = await page_of(c);
+      await page.open(`${BASE}/_mm/viewer/`); await sleep(500);
+      const state = await page.run(inPage(publish, { url: s.switch_url, id: s.switch_source_id, token: s.switch_publisher_token }));
+      if (state !== 'connected') fail(`the connection is "${state}"`);
+      phone.stream = s.stream_id; phone.page = page;
+    });
+    await check('go live like OBS', async () => {
+      const key = Object.values(await client('POST', '/creator/me/ingest-key', { default_room_id: obs.room }, obs)).find((v) => /^mm_live_[0-9a-f]{64}$/.test(v)) ?? fail('no stream key in the answer');
+      secrets.add(key);
+      docker('exec', '-d', '-e', `MM_KEY=${key}`, '-e', 'MM_WHIP_URL=http://127.0.0.1:8008/_mm/switch/whip', '-e', 'IDLE_TIMEOUT=5', NAME, 'sh', '-c', 'plugin-whip-gateway >/tmp/gateway.log 2>&1');
+      docker('exec', '-d', NAME, 'sh', '-c', 'whip-feed test >/tmp/feed.log 2>&1');
+      obs.stream = await until('live', 20, async () => {
+        const r = await client('GET', `/rooms/${encodeURIComponent(obs.room)}/streams`, undefined, obs);
+        return { done: (Array.isArray(r) ? r : r.streams ?? []).find((s) => s.status === 'active')?.id, state: `the encoder says: ${docker('exec', NAME, 'tail', '-n', '1', '/tmp/gateway.log')}` };
+      });
+    });
+
+    const live = [phone, obs].filter((h) => h.stream);
+    await Promise.all(live.map(async (h) => {
+      const g = await client('POST', `/streams/${h.stream}/share-grants`, { link_access: 'public', share_type: 'SHARE_FOR_ALL_FREE' }, h);
+      h.grant = g.grant_id ?? g.id;
+    }));
+    await Promise.all(live.flatMap((h) => browsers.map(async (b) => {
+      const page = await page_of(b), v = { page, name: `${b.name.toLowerCase()}-${h.name}` };
+      views.push(v);
+      await check(`${b.name} shows the ${h.name} stream`, async () => { await page.open(`${BASE}/_mm/viewer/watch/${h.stream}?grant=${h.grant}`); return watches(page); });
+      writeFileSync(join(out, `${v.name}.png`), await page.picture());
+    })));
+
+    const recorded = [];
+    await Promise.all(live.map((h) => check(`record the ${h.name} stream`, async () => { await client('POST', `/streams/${h.stream}/record`, {}, h); recorded.push(h); })));
+    const from = Date.now();
+    if (recorded.length) await sleep(RECORD_FOR * 1000);
+    if (phone.stream) {
+      const sent = JSON.parse(await phone.page.run('JSON.stringify(window.sent)')).filter(([t]) => t >= from);
+      const pause = Math.max(0, ...sent.slice(1).map(([t], i) => t - sent[i][0])) / 1000;
+      say(`        the camera sent ${sent.length ? sent.at(-1)[1] - sent[0][1] : 0} pictures meanwhile, longest pause ${pause.toFixed(2)} s`);
+    }
+    await Promise.all(live.map((h) => check(`end the ${h.name} stream`, () => client('POST', `/streams/${h.stream}/end`, {}, h).then(() => ''))));
+    await Promise.all(views.map((v) => check(`${v.name}: the page says that it ended`, () => until('"ended"', 20, async () => { const t = await v.page.run('document.body.innerText'); return { done: /ended/i.test(t) && ' ', state: t.replace(/\s+/g, ' ').slice(0, 80) }; }).then(() => ''))));
+    await Promise.all(recorded.map((h) => check(`the recording of the ${h.name} stream plays`, async () => {
+      const link = await until('MP4', 60, async () => {
+        const r = await client('GET', `/rooms/${encodeURIComponent(h.room)}/recordings`, undefined, h);
+        const x = (Array.isArray(r) ? r : r.recordings ?? [])[0];
+        h.recording = x?.id;
+        return { done: x?.status === 'ready' && x.mp4_url, state: x ? `${x.status}, MP4 ${x.mp4_url ? 'there' : 'missing'}` : 'no recording' };
+      });
+      const file = await fetch(new URL(link, BASE));
+      writeFileSync(join(out, `${h.name}.mp4`), Buffer.from(await file.arrayBuffer()));
+      const page = await page_of(c);
+      await page.open(`${BASE}/_mm/viewer/`); await sleep(500);
+      const p = JSON.parse(await page.run(inPage(play, link)));
+      if (!(p.at > 1 && p.wide && p.sound && p.pictures > 5)) fail(`plays badly: ${JSON.stringify(p)}`);
+      if (p.long < RECORD_FOR - 3) fail(`is only ${p.long.toFixed(1)} s long`);
+      const { pictures, hole } = pictureTimes(h.recording);
+      if (pictures < RECORD_FOR * 10) fail(`has only ${pictures} pictures`);
+      if (hole > LONGEST_HOLE) fail(`stands still for ${hole.toFixed(1)} s`);
+      const bare = (await fetch(new URL(link, BASE).href.split('?')[0])).status;
+      if (bare !== 403) fail(`the file without its signed link answers ${bare}, not 403`);
+      return `${p.long.toFixed(1)} s, ${p.wide} wide, ${pictures} pictures, longest hole ${hole.toFixed(2)} s, with sound; refused without its link`;
+    })));
+  } catch (e) {
+    failures++; say(`FAILED  ${e.message}`);
+  } finally {
+    if (failures > before) {
+      for (const v of views) try { writeFileSync(join(out, `${v.name}-at-the-end.png`), await v.page.picture()); } catch { /* the page is gone */ }
+      const logs = spawnSync('docker', ['logs', NAME], { encoding: 'utf8', maxBuffer: 1e8 });
+      const inside = spawnSync('docker', ['exec', NAME, 'tail', '-n', '40', '/tmp/gateway.log', '/tmp/feed.log'], { encoding: 'utf8' });
+      writeFileSync(join(out, 'server.log'), hide(logs.stdout + logs.stderr)); writeFileSync(join(out, 'encoder.log'), hide(inside.stdout + inside.stderr));
+      say(`pictures and logs: ${out}`);
+    }
+    await Promise.all(pages.map((p) => p.close().catch(() => {})));
+    spawnSync('docker', ['rm', '-fv', NAME]);
+  }
+}
+
+const browsers = [];
+for (const s of ['SIGINT', 'SIGTERM']) process.on(s, async () => { spawnSync('docker', ['rm', '-fv', NAME]); await Promise.all(browsers.map((b) => b.close())); process.exit(130); });
+const tag = 'mm-stream-test:local';
+const [built, ready] = await Promise.all([check('prepare the server image', () => new Promise((ok, no) => {
+  const b = spawn('docker', ['build', '-q', '-f', join(here, 'Dockerfile'), '--build-arg', `IMAGE=${opt.image}`, '-t', tag, root], { stdio: ['ignore', 'ignore', 'pipe'] });
+  let err = ''; b.stderr.on('data', (d) => (err += d));
+  b.on('exit', (code) => (code ? no(new Error(err.trim().split('\n').slice(-4).join(' '))) : ok(opt.image)));
+})), check('both browsers start and can receive H.264', async () => {
+  // One after the other into the list, so that Chrome is the first.
+  const [c, f] = [chrome(), firefox()];
+  f.catch(() => {});
+  browsers.push(await c); browsers.push(await f);
+  await Promise.all(browsers.map((b) => hasH264(b, 180)));
+})]);
+const times = Number(opt.repeat);
+let n = 0;
+while (built && ready && !failures && n < times) { n++; if (times > 1) say(`---- ${n} of ${times}`); await once(tag, n, browsers); }
+await Promise.all(browsers.map((b) => b.close()));
+say(failures ? `NOT GOOD: ${failures} failed` : `ALL GOOD, ${n} time${n === 1 ? '' : 's'}`);
+process.exit(failures ? 1 : 0);

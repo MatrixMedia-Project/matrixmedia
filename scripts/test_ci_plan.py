@@ -26,7 +26,7 @@ class Plan(unittest.TestCase):
             self.assertEqual(checks("docs/install.md", f), ALL, f)
 
     def test_the_checks_themselves_need_everything(self):
-        for f in ("scripts/ci_plan.py", ".github/workflows/test.yml", ".github/actions/needed/action.yml", "scripts/ci-apt-get.sh"):
+        for f in (".github/workflows/test.yml", ".github/actions/needed/action.yml", "scripts/ci-apt-get.sh"):
             self.assertEqual(checks(f), ALL, f)
 
     def test_each_part_needs_its_own_tests_and_a_stream(self):

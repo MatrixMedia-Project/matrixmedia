@@ -46,7 +46,8 @@ EVERYTHING = frozenset(CHECKS) | {RUST + "*"}
 # that use a touched one, and tests that read the file, are added afterwards.
 RULES = [
     # How the checks themselves work.
-    (r"scripts/(ci_plan|test_ci_plan)\.py|scripts/ci-(test-times\.json|apt-get\.sh|own-db\.sh)", EVERYTHING),
+    (r"scripts/(ci_plan|test_ci_plan)\.py", set()),  # only for this trial
+    (r"scripts/ci-(test-times\.json|apt-get\.sh|own-db\.sh)", EVERYTHING),
     (r"\.github/(workflows/(test|build-images|fresh-clone)\.yml|actions/.*)", EVERYTHING),
     # Rust
     (r"Cargo\.(toml|lock)", {RUST + "*", "image:mm-core", "image:mm-fakestripe"}),

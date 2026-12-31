@@ -348,3 +348,5 @@ Run `mmctl status` and `mmctl logs <service>` first. Common messages:
 - [deploy/docs/settings.md](../deploy/docs/settings.md): which settings live in the Operator Console and which in `.env`
 - [try-it-docker.md](try-it-docker.md): try MatrixMedia on your own computer, in one container
 - [install-agent.md](install-agent.md): the same install, written for an AI agent
+
+<!-- trial -->

@@ -3477,6 +3477,50 @@ async fn locked_result_carries_min_tier_level() {
     drop_tagged(pool, &tag).await;
 }
 
+/// Hosts have no subscription to themselves: their own tier-gated live and vod rows are
+/// open to them and still name the tier. For somebody without one both stay locked.
+#[tokio::test]
+async fn own_gated_results_are_not_locked_for_their_host() {
+    let _serial = SYNC_LOCK.lock().await;
+    let Some(server) = start().await else { return };
+    let pool = &server.pool;
+    let tag = Uuid::new_v4().simple().to_string();
+    let channel = format!("!ownlock_{tag}:test");
+    seed_channel(pool, &channel).await;
+    let host = format!("@ownhost_{tag}:s");
+    let live = format!("lown_{tag}");
+    let vod = format!("vown_{tag}");
+    insert_live_stream(pool, &live, &channel, &host).await;
+    insert_vod_recording(pool, &vod, &host).await;
+    for (kind, id) in [("live", &live), ("vod", &vod)] {
+        let mut row = local_row(kind, id, Some(&channel), &host, "Own gated");
+        row.min_tier_level = Some(3);
+        mm_db::catalog_db::upsert_entry(pool, &row).await.unwrap();
+    }
+
+    let stranger = format!("@stranger_{tag}:s");
+    for (who, locked, room) in [
+        (&stranger, true, Value::Null),
+        (&host, false, Value::from(channel.as_str())),
+    ] {
+        let path = format!("/discover/search?q={tag}&limit=50");
+        let (status, body) = get(&server, &path, who).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for (kind, id) in [("live", &live), ("vod", &vod)] {
+            let r = body["results"]
+                .as_array()
+                .expect("results")
+                .iter()
+                .find(|r| r["kind"] == kind && r["id"] == id.as_str())
+                .unwrap_or_else(|| panic!("{kind} {id} missing for {who}: {body}"));
+            assert_eq!(r["locked"], locked, "{kind} for {who}: {r}");
+            assert_eq!(r["room_id"], room, "{kind} for {who}: {r}");
+            assert_eq!(r["min_tier_level"], 3, "{kind} for {who}: {r}");
+        }
+    }
+    drop_tagged(pool, &tag).await;
+}
+
 /// A stream that went live unlisted and is relisted mid-broadcast gets what a listed
 /// start gives: its live row and, for a host with no creator profile, a creator row.
 #[tokio::test]

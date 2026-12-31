@@ -3568,7 +3568,9 @@ components:
           type: boolean
         locked:
           type: boolean
-          description: 'The requester is below the result''s tier gate: no room id, show a paywall.'
+          description: |-
+            The requester is below the result's tier gate: no room id, show a paywall.
+            Never for the host's own broadcasts and recordings.
         min_tier_level:
           type:
           - integer

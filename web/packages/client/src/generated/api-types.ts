@@ -1576,6 +1576,11 @@ export interface paths {
          *     for all of their rooms. Platform default tiers are not listed, because they
          *     cannot be bought until the creator adopts them. The list is empty when the
          *     creator sells no tier.
+         *
+         *     An app that names Google Play as its source (`X-MM-Client: ... (...;
+         *     source google-play)`) gets 501 `MM_SUBSCRIPTIONS_DISABLED`, here and
+         *     wherever something is sold, unless the operator has switched
+         *     `monetization.google_play_payments` on.
          */
         get: operations["getCreatorTiers"];
         put?: never;

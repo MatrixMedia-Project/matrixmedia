@@ -217,6 +217,20 @@ impl ApiServer {
         send(method, &format!("{}{path}", self.client_base), token, body).await
     }
 
+    /// [`Self::call`] from an app that names itself `client` (`X-MM-Client`).
+    pub async fn call_from(
+        &self,
+        client: &str,
+        method: &str,
+        path: &str,
+        who: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let token = who.map(|u| mm_core::auth::issue_session_token(u, JWT_KEY).unwrap().0);
+        let url = format!("{}{path}", self.client_base);
+        answer(request(method, &url, token, body).header("X-MM-Client", client)).await
+    }
+
     /// An admin API `GET` with the admin token.
     pub async fn admin_get(&self, path: &str) -> (StatusCode, Value) {
         send("GET", &format!("{}{path}", self.admin_base), Some(ADMIN_TOKEN.into()), None).await
@@ -345,6 +359,15 @@ async fn send(
     token: Option<String>,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
+    answer(request(method, url, token, body)).await
+}
+
+fn request(
+    method: &str,
+    url: &str,
+    token: Option<String>,
+    body: Option<Value>,
+) -> reqwest::RequestBuilder {
     let mut req = reqwest::Client::new().request(method.parse().unwrap(), url);
     if let Some(token) = token {
         req = req.bearer_auth(token);
@@ -352,6 +375,10 @@ async fn send(
     if let Some(body) = body {
         req = req.json(&body);
     }
+    req
+}
+
+async fn answer(req: reqwest::RequestBuilder) -> (StatusCode, Value) {
     let res = req.send().await.expect("request");
     let status = res.status();
     (status, res.json().await.unwrap_or(Value::Null))

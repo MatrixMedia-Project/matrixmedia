@@ -26,6 +26,7 @@ use mm_sfu::{
 };
 
 use crate::error::ApiError;
+use crate::google_play::{FromGooglePlay, require_link_sale};
 use crate::middleware::{AdminAuth, AuthUser};
 use crate::rate_limit::{AD_REQUESTS_PER_MINUTE, SignupRateLimiter};
 use crate::recording_format;
@@ -4699,12 +4700,13 @@ async fn put_stream_paywall_price(
     ),
 )]
 async fn create_stream_paywall_invoice(
+    from: FromGooglePlay,
     State(state): State<SharedState>,
     Path(id): Path<String>,
     headers: axum::http::HeaderMap,
     Json(body): Json<PaywallInvoiceRequest>,
 ) -> Result<Json<PaywallInvoiceResponse>, ApiError> {
-    crate::guards::require_monetization(&state)?;
+    require_link_sale(&state, from)?;
     let cfg = state.config();
     let gate = ViewerGate::from_state(&state, &cfg);
     let (stream, grant) = public_stream_or_404(&gate, &id, &body.grant_id).await?;
@@ -4863,12 +4865,13 @@ async fn put_recording_paywall_price(
     ),
 )]
 async fn create_recording_paywall_invoice(
+    from: FromGooglePlay,
     State(state): State<SharedState>,
     Path(recording_id): Path<String>,
     headers: axum::http::HeaderMap,
     Json(body): Json<PaywallInvoiceRequest>,
 ) -> Result<Json<PaywallInvoiceResponse>, ApiError> {
-    crate::guards::require_monetization(&state)?;
+    require_link_sale(&state, from)?;
     let cfg = state.config();
     let gate = ViewerGate::from_state(&state, &cfg);
     let (recording, grant) = public_recording_or_404(&gate, &recording_id, &body.grant_id).await?;

@@ -30,6 +30,22 @@ function display(v: SettingValue | undefined): string {
   return String(v);
 }
 
+/** A page of this project named in a description becomes a link. The other addresses there are
+ *  examples of what to enter. */
+function withOurLinks(description: string) {
+  return description
+    .split(/(https:\/\/github\.com\/MatrixMedia-Project\/\S+)/)
+    .map((part, i) =>
+      i % 2 === 1 ? (
+        <a key={i} href={part} target="_blank" rel="noreferrer noopener">
+          {part}
+        </a>
+      ) : (
+        part
+      ),
+    );
+}
+
 /** The "nothing entered" draft for `kind`'s own Input. Used only when the input starts on
  *  its placeholder (a withheld value, or a choice whose saved value is not an option): the
  *  saved value is then no real value to compare against, and a kind's own "no selection"
@@ -198,7 +214,7 @@ export function SettingField({ schema, view, state, draft, serverError, onChange
           History
         </button>
       </div>
-      <p className="setting-description">{schema.description}</p>
+      <p className="setting-description">{withOurLinks(schema.description)}</p>
       {notInUse.length > 0 && <p className="setting-problem">Not in use: {notInUse.join('; ')}</p>}
       {schema.secret ? (
         <SecretField

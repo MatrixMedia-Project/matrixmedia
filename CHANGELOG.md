@@ -19,6 +19,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the Stripe key, if anything was sold before.
 
 ### Added
+- **Nothing is sold to people whose app was installed from Google Play, until you allow it**
+  (`monetization.google_play_payments`, off at first, counts at once). Google wants a share of digital sales in
+  apps from its store. An app that says in its `X-MM-Client` line that it comes from there (`source google-play`)
+  gets the answers of a server without subscriptions: no price list, no new subscription, no other tier, no invoice
+  for a paid share link, and a link to an invoice only while the subscription runs. Watching, the own subscriptions
+  with cancelling, tips and the tools of creators go on. No released app sends that note yet, so nothing changes for
+  them. The public file `/.well-known/matrixmedia/operator.json` says how a server stands
+  (`mm_server.payment.google_play`). What switching it on means for you: `docs/google-play-payments.md`.
 - **A web page in the profile.** Everybody can name a page of their own, on whatever site it is (Creator Studio →
   Profile; `GET/PUT /me/web-page`). Apps read it without a sign-in (`GET /creators/{user_id}/web-page`: the
   address, and the name of the site to show for it). Only `https://` addresses, without a name or password in them,

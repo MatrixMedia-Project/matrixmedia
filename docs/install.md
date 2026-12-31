@@ -230,6 +230,8 @@ Without Stripe keys, payments start **off**. Following creators, trending, recom
 
 To take payments, go to Operator Console → System → Settings → Monetization. Enter your Stripe secret key and the two webhook signing secrets (one for your own account, one for the creators' connected accounts), turn payments on, then press **Apply & restart**. Details are in [deploy/docs/settings.md](../deploy/docs/settings.md).
 
+People whose app was installed from Google Play are sold nothing until you switch that on: Google wants a share of such sales. What that means for you: [google-play-payments.md](google-play-payments.md).
+
 To demonstrate payments without real money, install with `--demo`. It adds a fake Stripe and a Lightning test wallet. **Never use `--demo` with real money.**
 
 ---

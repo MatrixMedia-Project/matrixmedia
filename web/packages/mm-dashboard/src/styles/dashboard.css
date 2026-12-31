@@ -708,6 +708,7 @@ a.link:hover {
 .setting-badge-pending { border-color: var(--mm-color-warning); color: var(--mm-color-warning); }
 .setting-source { font-size: 0.75rem; color: var(--mm-color-text-secondary); }
 .setting-description { margin: 4px 0 8px; color: var(--mm-color-text-secondary); }
+.setting-description a { color: inherit; overflow-wrap: anywhere; }
 .cc-card.web-page-card { max-width: 560px; margin: 0 0 var(--mm-space-md); }
 .web-page-card form { display: grid; gap: var(--mm-space-sm); }
 .setting-row input[type='text'], .setting-row input[type='number'], .setting-row input[type='password'],

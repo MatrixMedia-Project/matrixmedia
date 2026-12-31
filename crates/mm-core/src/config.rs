@@ -992,6 +992,12 @@ pub struct MonetizationConfig {
     #[serde(default)]
     pub subscriptions_enabled: bool,
 
+    /// Whether subscriptions and paid share links are also sold to people whose app was
+    /// installed from Google Play. Google wants a share of such sales, so it is off until the
+    /// operator decides otherwise (mm-api's `google_play`).
+    #[serde(default)]
+    pub google_play_payments: bool,
+
     /// Minimum donation in cents (default 100 = $1.00).
     #[serde(default = "default_min_donation_cents")]
     pub min_donation_cents: i64,
@@ -1095,7 +1101,7 @@ pub struct MonetizationConfig {
 }
 
 redacting_debug!(MonetizationConfig {
-    enabled, donations_enabled, subscriptions_enabled, min_donation_cents, max_donation_cents,
+    enabled, donations_enabled, subscriptions_enabled, google_play_payments, min_donation_cents, max_donation_cents,
     lightning_sats_per_usd, platform_fee_pct, creator_terms_url, subscriber_terms_url, #[secret] postgres_url, #[secret] stripe_secret_key,
     #[secret] stripe_publishable_key, #[secret] webhook_signing_secret,
     #[secret] connect_webhook_signing_secret, stripe_connect_mode, stripe_api_base,
@@ -1109,6 +1115,7 @@ impl Default for MonetizationConfig {
             enabled: false,
             donations_enabled: false,
             subscriptions_enabled: false,
+            google_play_payments: false,
             min_donation_cents: 100,
             max_donation_cents: 10000,
             lightning_sats_per_usd: None,
@@ -3577,6 +3584,7 @@ max_bitrate = 1000000
             enabled: true,
             donations_enabled: true,
             subscriptions_enabled: false,
+            google_play_payments: false,
             min_donation_cents: 100,
             max_donation_cents: 10000,
             lightning_sats_per_usd: Some(2037),

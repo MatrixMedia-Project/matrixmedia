@@ -43,6 +43,14 @@ function renderStateful(s: SettingSchema, v: SettingValueView): Array<[string, D
 const ttl = schema({ key: 'turn.ttl_secs', kind: { type: 'int', min: 60, max: 604800 } });
 
 describe('SettingField', () => {
+  it('links a page of this project in the description, and no example', () => {
+    const page = 'https://github.com/MatrixMedia-Project/matrixmedia/blob/main/docs/google-play-payments.md';
+    const description = `Sell there (e.g. https://matrix.example.org). Where it is blocked: ${page}`;
+    setup(schema({ key: 'monetization.google_play_payments', kind: { type: 'bool' }, description }), view({ value: false }));
+    expect(screen.getAllByRole('link').map((a) => a.getAttribute('href'))).toEqual([page]);
+    expect(screen.getByText(/e\.g\. https:\/\/matrix\.example\.org/).textContent).toBe(description);
+  });
+
   it('edits a live number and reports the new value', () => {
     const { onChange } = setup(ttl, view({ value: 86400 }));
     expect(screen.getByText(/live/)).toBeDefined();

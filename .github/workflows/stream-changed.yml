@@ -1,0 +1,110 @@
+name: stream-changed
+
+# A real stream (tools/stream-test) with the parts that a pull request changes. The newest
+# all-in-one image from `development` is ready-made; only what differs from it is built here
+# and put into it: mm-server, mm-switch or the viewer page. What differs is found by comparing
+# with the commit of the image, so a change that was merged minutes ago is not missing.
+#
+# Runs on GitHub's own machines and needs no secret: the image is public. After a merge it runs
+# too, so that the next pull requests find the built dependencies in the cache.
+
+on:
+  pull_request:
+    branches: [development]
+  push:
+    branches: [development]
+
+concurrency:
+  group: stream-changed-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  stream:
+    name: real stream with the changed parts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      IMAGE: ghcr.io/matrixmedia-project/matrixmedia-allinone:dev
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # to compare with the commit of the image
+      - uses: ./.github/actions/needed
+        id: need
+        with:
+          check: stream
+      - name: what differs from the ready-made server
+        id: differs
+        if: steps.need.outputs.run == 'true'
+        run: |
+          docker pull -q "$IMAGE"
+          commit="$(docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$IMAGE" | sed -n 's/^MM_BUILD_COMMIT=//p')"
+          parts="$(python3 scripts/ci_plan.py image-parts "$commit")"
+          echo "The image is of $commit. Built here: ${parts:-nothing}." | tee -a "$GITHUB_STEP_SUMMARY"
+          for p in $parts; do echo "$p=true" >> "$GITHUB_OUTPUT"; done
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.differs.outputs.core == 'true'
+      - uses: Swatinem/rust-cache@v2
+        if: steps.differs.outputs.core == 'true'
+        with:
+          shared-key: stream-changed
+          save-if: ${{ github.ref == 'refs/heads/development' }}
+      - name: build mm-server
+        if: steps.differs.outputs.core == 'true'
+        run: |
+          bash scripts/ci-apt-get.sh update -qq
+          bash scripts/ci-apt-get.sh install -y -qq --no-install-recommends build-essential pkg-config libssl-dev
+          cargo build --locked -p mm-server -p mm-fakestripe --features mm-server/s3   # as in infra/docker/Dockerfile
+
+      - uses: actions/setup-go@v5
+        if: steps.differs.outputs.switch == 'true'
+        with:
+          go-version-file: services/mm-switch/go.mod
+          cache-dependency-path: services/mm-switch/go.sum
+      - name: build mm-switch
+        if: steps.differs.outputs.switch == 'true'
+        working-directory: services/mm-switch
+        run: CGO_ENABLED=0 go build -o "$RUNNER_TEMP/mm-switch" .
+
+      - uses: actions/setup-node@v4
+        if: steps.need.outputs.run == 'true'
+        with:
+          node-version: 22
+      - name: build the viewer page
+        if: steps.differs.outputs.viewer == 'true'
+        working-directory: web
+        run: |
+          npm ci
+          npm run build --workspace=packages/client
+          npm run build --workspace=packages/mm-viewer -- --base=/_mm/viewer/
+
+      - name: play and watch
+        if: steps.need.outputs.run == 'true'
+        env:
+          CORE: ${{ steps.differs.outputs.core }}
+          SWITCH: ${{ steps.differs.outputs.switch }}
+          VIEWER: ${{ steps.differs.outputs.viewer }}
+        run: |
+          set -o pipefail
+          with=()
+          [ "$CORE" != true ] || with+=(--core target/debug/mm-server --fakestripe target/debug/mm-fakestripe)
+          [ "$SWITCH" != true ] || with+=(--switch "$RUNNER_TEMP/mm-switch")
+          [ "$VIEWER" != true ] || with+=(--viewer web/packages/mm-viewer/dist)
+          node tools/stream-test/stream-test.mjs --image "$IMAGE" "${with[@]}" --out "$RUNNER_TEMP/stream-test" | tee "$RUNNER_TEMP/result.txt"
+      - name: summary
+        if: always() && steps.need.outputs.run == 'true'
+        run: |
+          { echo "### Real stream"; echo '```'; cat "$RUNNER_TEMP/result.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: keep pictures and logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stream-changed
+          path: ${{ runner.temp }}/stream-test
+          if-no-files-found: ignore
+          retention-days: 14

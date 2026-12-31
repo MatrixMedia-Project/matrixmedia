@@ -1,6 +1,7 @@
 // Plays real streams through a real MatrixMedia server and watches them in real browsers.
 //
-//   node tools/stream-test/stream-test.mjs [--image IMAGE] [--viewer DIR] [--repeat N] [--out DIR]
+//   node tools/stream-test/stream-test.mjs [--image IMAGE] [--viewer DIR] [--core FILE] [--fakestripe FILE]
+//     [--switch FILE] [--repeat N] [--out DIR]
 //
 // It starts the all-in-one image, makes two accounts and goes live twice: like a phone (Chrome's
 // test camera, VP8, published the way the apps do) and like OBS (ffmpeg, H.264, with a stream key
@@ -22,6 +23,9 @@ const root = resolve(here, '../..');
 const { values: opt } = parseArgs({ options: {
   image: { type: 'string', default: 'ghcr.io/matrixmedia-project/matrixmedia-allinone:dev' },
   viewer: { type: 'string' },                 // a built mm-viewer to use instead of the image's own
+  core: { type: 'string' },                   // the same for the programs: mm-server,
+  fakestripe: { type: 'string' },             // mm-fakestripe
+  switch: { type: 'string' },                 // and mm-switch, built for Linux
   repeat: { type: 'string', default: '1' },   // so many times, each on a new server; stops at the first failure
   out: { type: 'string', default: 'stream-test-out' },
 } });
@@ -157,7 +161,8 @@ async function once(image, n, browsers) {
   const page_of = async (b) => { const p = await b.page(); pages.push(p); return p; };
   docker('run', '-d', '--name', NAME, '-p', `127.0.0.1:${PORT}:8008`, '-p', `${MEDIA}:50100:50100/udp`,
     '-e', `MM_PUBLIC_HOST=${MEDIA}`, '-e', `MM_PUBLIC_URL=${BASE}`,
-    ...(opt.viewer ? ['-v', `${resolve(opt.viewer)}:/usr/share/matrixmedia/web/viewer:ro`] : []), image);
+    ...Object.entries({ viewer: '/usr/share/matrixmedia/web/viewer', core: '/usr/local/bin/matrixmedia', fakestripe: '/usr/local/bin/mm-fakestripe', switch: '/usr/local/bin/mm-switch' })
+      .flatMap(([part, place]) => (opt[part] ? ['-v', `${resolve(opt[part])}:${place}:ro`] : [])), image);
   try {
     const up = await check('the server starts', async () => { await until('healthy', 90, () => { const s = docker('inspect', '-f', '{{.State.Health.Status}}', NAME); return { done: s === 'healthy', state: s }; }); });
     if (!up) return;

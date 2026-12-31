@@ -37,6 +37,7 @@ async function connect(url) {
   };
 }
 
+const START_WITHIN = 90;   // seconds. A busy machine once needed more than 20 for Chrome
 async function until(what, seconds, look) {
   for (let i = 0; i < seconds * 5; i++) { const v = await look(); if (v) return v; await sleep(200); }
   throw new Error(`${what} did not come within ${seconds} s`);
@@ -62,7 +63,7 @@ export async function chrome() {
   const close = closer(child, dir);
   try {
     const port = join(dir, 'DevToolsActivePort');
-    const [p, path] = (await until('Chrome', 20, () => existsSync(port) && readFileSync(port, 'utf8').includes('/') && readFileSync(port, 'utf8'))).trim().split('\n');
+    const [p, path] = (await until('Chrome', START_WITHIN, () => existsSync(port) && readFileSync(port, 'utf8').includes('/') && readFileSync(port, 'utf8'))).trim().split('\n');
     const c = await connect(`ws://127.0.0.1:${p}${path}`);
     // Each page in a window of its own: Chrome does not load a video in a tab that is not in front.
     const page = async () => {
@@ -99,7 +100,7 @@ export async function firefox() {
   child.stderr.on('data', (d) => (said += d));
   const close = closer(child, dir);
   try {
-    const [, url] = await until('Firefox', 40, () => said.match(/WebDriver BiDi listening on (ws:\/\/\S+)/));
+    const [, url] = await until('Firefox', START_WITHIN, () => said.match(/WebDriver BiDi listening on (ws:\/\/\S+)/));
     const c = await connect(`${url}/session`);
     await c.send('session.new', { capabilities: {} });
     await c.send('script.addPreloadScript', { functionDeclaration: `() => { ${KEEP_CONNECTIONS} }` });

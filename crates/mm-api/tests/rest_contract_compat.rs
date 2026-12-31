@@ -39,6 +39,15 @@ const CONTRACTS: &[&str] = &[
     "contracts/api/generated/mm_api_gen.yaml",
 ];
 
+/// Changes against the letter of the baseline that break no app: each was looked up in every
+/// released version of the apps. One that no longer applies fails the test, too.
+const ACCEPTED: &[&str] = &[
+    // Null only for a tier that costs nothing, which no server of the baseline had. The Android app
+    // (from 0.1.0) and the iPhone app (from 1.0) read the field as optional.
+    "contracts/api/mm_api_v1.yaml: type changed: response POST /_mm/client/v1/subscriptions 201 \
+     application/json body.checkout_url: type=string -> type=null|string",
+];
+
 /// How deep `$ref`s are followed. Deeper nesting is cut, which only makes the
 /// check less strict for recursive schemas; none of today's schemas get close.
 const MAX_DEPTH: usize = 12;
@@ -464,6 +473,11 @@ fn the_rest_contracts_keep_everything_the_baseline_promised() {
         for p in breaking_changes(base, cur) {
             problems.push(format!("{contract}: {p}"));
         }
+    }
+    for accepted in ACCEPTED {
+        let before = problems.len();
+        problems.retain(|p| p != accepted);
+        assert!(problems.len() < before, "no such change any more, take it out of ACCEPTED: {accepted}");
     }
     assert!(
         problems.is_empty(),

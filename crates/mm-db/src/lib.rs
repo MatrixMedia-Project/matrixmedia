@@ -473,6 +473,10 @@ async fn run_pg_migrations_locked(
             "V092_web_pages",
             include_str!("../migrations/V092__web_pages.sql"),
         ),
+        (
+            "V093_free_tiers",
+            include_str!("../migrations/V093__free_tiers.sql"),
+        ),
     ];
 
     // ── Apply-once bookkeeping ───────────────────────────────────────────────
@@ -525,15 +529,15 @@ async fn run_pg_migrations_locked(
         // DDL), each is recorded as it goes, and the database heals itself — which is what
         // the old always-rerun runner did well and this must not lose.
         //
-        // UPDATE THIS PROBE when adding a migration past V092. (V092's last statement
-        // creates the mm_web_pages table; it did not exist before, so
+        // UPDATE THIS PROBE when adding a migration past V093. (V093's last statement
+        // creates the mm_free_tiers_migrated table; it did not exist before, so
         // its presence alone proves the migration ran to completion.)
         //
         let fully_migrated: Option<String> = sqlx::query_scalar(
             "SELECT tablename::text
                FROM pg_tables
               WHERE schemaname = 'public'
-                AND tablename  = 'mm_web_pages'",
+                AND tablename  = 'mm_free_tiers_migrated'",
         )
         .fetch_optional(pool)
         .await

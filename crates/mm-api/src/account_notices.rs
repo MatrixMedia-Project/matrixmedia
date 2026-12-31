@@ -150,6 +150,7 @@ pub fn closed_account_notice(
     display_name: Option<&str>,
     creator_mxid: &str,
     ends: Option<DateTime<Utc>>,
+    has_paid: bool,
 ) -> String {
     let creator = display_name
         .filter(|name| !name.trim().is_empty())
@@ -163,7 +164,8 @@ pub fn closed_account_notice(
     };
     format!(
         "{creator}'s account is closed, and their broadcasts and recordings are no longer \
-         available. {subscription} For payments already made, use the link in your Stripe receipt."
+         available. {subscription}{}",
+        if has_paid { " For payments already made, use the link in your Stripe receipt." } else { "" }
     )
 }
 
@@ -223,6 +225,15 @@ impl CreditNotifier for BotNotifier {
 
 #[cfg(test)]
 mod tests {
+    /// Whoever never paid has no receipt to look for.
+    #[test]
+    fn a_closed_account_notice_speaks_of_payments_only_to_who_paid() {
+        let notice = |has_paid| super::closed_account_notice(Some("Ada"), "@ada:hs", None, has_paid);
+        assert!(notice(true).contains("Stripe receipt"));
+        assert!(!notice(false).contains("Stripe"));
+        assert!(notice(false).ends_with("Your subscription has ended."));
+    }
+
     #[test]
     fn the_account_room_body_leaves_power_levels_to_the_homeserver() {
         let body = super::account_room_body("@s:x");

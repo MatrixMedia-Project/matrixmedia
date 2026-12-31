@@ -969,8 +969,8 @@ pub async fn remove_follower(
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
-/// Block a user: drops their follow and bans them from my follow room,
-/// so they cannot re-follow until unblocked.
+/// Block a user: drops their follow, bans them from my follow room, so they
+/// cannot re-follow until unblocked, and ends the free tier they have with me.
 pub async fn block_user(
     auth: AuthUser,
     State(state): State<SharedState>,
@@ -982,6 +982,7 @@ pub async fn block_user(
         .db
         .block_user(auth.user_id.0.as_str(), &user_id)
         .await?;
+    crate::monetization::end_free_of_blocked(&state, auth.user_id.0.as_str(), &user_id).await?;
     state
         .db
         .unfollow_creator(&user_id, auth.user_id.0.as_str())

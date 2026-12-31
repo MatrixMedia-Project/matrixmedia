@@ -3420,8 +3420,9 @@ pub struct TierResponse {
 
 /// Create a subscription tier for the authenticated creator.
 ///
-/// Validates: creator onboarded, tier_level 1-5, price 99-4999, max 5 tiers.
-/// Creates a Stripe Price via mm-payment and saves to DB.
+/// Validates: tier_level 1-5, price 0 or 99-4999, max 5 tiers, and for a tier
+/// that costs something that the creator is onboarded. Such a tier gets a Stripe
+/// Price ([`price_at_stripe`]).
 pub async fn create_tier(
     auth: AuthUser,
     State(state): State<SharedState>,
@@ -3433,30 +3434,29 @@ pub async fn create_tier(
     }
     let db = db(&state);
     let user_id = auth.user_id.0.as_str();
+    let is_free = req.price_cents == 0;
 
-    // Verify creator is onboarded.
-    let creator = db
-        .get_creator_profile(user_id)
-        .await?
-        .ok_or_else(|| MMError::api(ErrorCode::CreatorNotOnboarded, "Creator profile not found"))?;
-
-    if !creator.onboarding_complete {
-        return Err(MMError::api(
-            ErrorCode::CreatorNotOnboarded,
-            "Complete Stripe onboarding first",
-        )
-        .into());
+    // Whoever takes money has to be set up for it.
+    if !is_free {
+        let creator = db.get_creator_profile(user_id).await?.ok_or_else(|| {
+            MMError::api(ErrorCode::CreatorNotOnboarded, "Creator profile not found")
+        })?;
+        if !creator.onboarding_complete {
+            return Err(MMError::api(
+                ErrorCode::CreatorNotOnboarded,
+                "Complete Stripe onboarding first",
+            )
+            .into());
+        }
+        if creator.stripe_account_id.is_none() {
+            return Err(MMError::api(ErrorCode::CreatorNotOnboarded, "No Stripe account").into());
+        }
     }
 
-    let _stripe_account_id = creator
-        .stripe_account_id
-        .as_deref()
-        .ok_or_else(|| MMError::api(ErrorCode::CreatorNotOnboarded, "No Stripe account"))?;
-
-    // Count the active paid tiers of this very scope: the creator-wide ones, or
+    // Count the active tiers of this very scope: the creator-wide ones, or
     // the room's own. The 5-tier limit is per scope, so each room can have its
-    // own full ladder. The free Spectator level (0) is no tier the creator
-    // sells. (`list_tiers_for_room` would not do: for a room without tiers of
+    // own full ladder. The Spectator level (0) is no tier the creator
+    // offers. (`list_tiers_for_room` would not do: for a room without tiers of
     // its own it answers the creator-wide ones.)
     let existing_tier_count = db
         .get_creator_tiers(user_id)
@@ -3468,6 +3468,29 @@ pub async fn create_tier(
     // Validate tier parameters.
     subscriptions::validate_tier(req.tier_level, req.price_cents, existing_tier_count)
         .map_err(|msg| MMError::api(ErrorCode::InvalidAmount, msg))?;
+
+    // A removed tier keeps its level (V025), so that nobody who still has it finds themselves on
+    // another one with another price.
+    if let Ok(pool) = payments_pool(&state) {
+        let is_used: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM mm_subscription_tiers
+              WHERE creator_user_id = $1 AND COALESCE(room_id, '') = COALESCE($2, '')
+                AND tier_level = $3)",
+        )
+        .bind(user_id)
+        .bind(req.room_id.as_deref())
+        .bind(req.tier_level)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?;
+        if is_used {
+            return Err(MMError::api(
+                ErrorCode::TierLimitReached,
+                "This level has a tier already, or had one that was removed; choose another level",
+            )
+            .into());
+        }
+    }
 
     let perks = req.perks.unwrap_or_default();
     let perks_value = serde_json::to_value(&perks)
@@ -3492,28 +3515,8 @@ pub async fn create_tier(
     // fails, and the tier is withdrawn, when Stripe refuses it); in destination
     // mode on the platform account, falling back to a synthetic `price_<tier_id>`
     // when the Stripe client is unavailable or the call fails.
-    let direct_account = match payments_pool(&state) {
-        Ok(pool) => match crate::stripe_accounts::creator_payment_account(pool, user_id).await? {
-            Some(acct) if acct.mode == ChargeMode::Direct => acct.account_id,
-            _ => None,
-        },
-        Err(_) => None,
-    };
-    let stripe_price_id =
-        match crate::stripe_accounts::ensure_tier_price(&state, &tier, direct_account.as_deref())
-            .await
-        {
-            Ok(id) => id,
-            Err(e) => {
-                if let Ok(pool) = payments_pool(&state) {
-                    let _ = sqlx::query("DELETE FROM mm_subscription_tiers WHERE id = $1")
-                        .bind(tier.id)
-                        .execute(pool)
-                        .await;
-                }
-                return Err(e.into());
-            }
-        };
+    // A tier that costs nothing has no price at Stripe.
+    let stripe_price_id = if is_free { None } else { Some(price_at_stripe(&state, &tier).await?) };
 
     let result_perks: Vec<String> =
         serde_json::from_value(tier.perks_json.clone()).unwrap_or_default();
@@ -3560,13 +3563,38 @@ pub async fn create_tier(
         tier_level: tier.tier_level,
         price_cents: tier.price_cents,
         currency: tier.currency,
-        stripe_price_id: Some(stripe_price_id),
+        stripe_price_id,
         badge_url: tier.badge_url,
         perks: result_perks,
         permissions,
         active: tier.is_active,
         created_at: tier.created_at.to_rfc3339(),
     }))
+}
+
+/// The Stripe price of a new tier. When it cannot be made, the tier is withdrawn.
+async fn price_at_stripe(
+    state: &SharedState,
+    tier: &mm_db::models::SubscriptionTier,
+) -> Result<String, MMError> {
+    let creator = tier.creator_user_id.as_deref().unwrap_or_default();
+    let direct_account = match payments_pool(state) {
+        Ok(pool) => match stripe_accounts::creator_payment_account(pool, creator).await? {
+            Some(acct) if acct.mode == ChargeMode::Direct => acct.account_id,
+            _ => None,
+        },
+        Err(_) => None,
+    };
+    let made = stripe_accounts::ensure_tier_price(state, tier, direct_account.as_deref()).await;
+    if made.is_err()
+        && let Ok(pool) = payments_pool(state)
+    {
+        let _ = sqlx::query("DELETE FROM mm_subscription_tiers WHERE id = $1")
+            .bind(tier.id)
+            .execute(pool)
+            .await;
+    }
+    made
 }
 
 // ---------------------------------------------------------------------------
@@ -3688,7 +3716,8 @@ pub async fn update_tier(
 
 /// Deactivate a subscription tier (soft delete).
 ///
-/// Existing subscribers remain active until their current period ends.
+/// Existing subscribers remain active until their current period ends. Whoever
+/// pays nothing has no paid period: these subscriptions end now.
 pub async fn delete_tier(
     auth: AuthUser,
     State(state): State<SharedState>,
@@ -3719,13 +3748,28 @@ pub async fn delete_tier(
         .into());
     }
 
+    // Together, see `hold_tier`.
+    let mut tx = pool.begin().await.map_err(|e| MMError::Database(e.to_string()))?;
     sqlx::query(
         "UPDATE mm_subscription_tiers SET is_active = false, updated_at = now() WHERE id = $1",
     )
     .bind(tier_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
+    let ended = sqlx::query_as::<_, SubscriptionChangeRow>(
+        "UPDATE mm_subscriptions SET status = 'cancelled', cancelled_at = now(), updated_at = now()
+         WHERE tier_id = $1 AND is_free AND status = 'active'
+         RETURNING id, subscriber_user_id, creator_user_id",
+    )
+    .bind(tier_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
+    tx.commit().await.map_err(|e| MMError::Database(e.to_string()))?;
+    for row in &ended {
+        subscription_changed(&state, row).await;
+    }
 
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
@@ -3755,14 +3799,10 @@ pub async fn list_creator_tiers(
     State(state): State<SharedState>,
     Path(creator_id): Path<String>,
 ) -> Result<Json<TierListResponse>, ApiError> {
-    if creator_id.starts_with('!') {
-        require_subscriptions(&state)?;
-    } else {
-        require_subscription_sale(&state, from)?;
-    }
+    require_subscriptions(&state)?;
     let pool = payments_pool(&state)?;
 
-    let rows = sqlx::query_as::<_, TierRow>(
+    let mut rows = sqlx::query_as::<_, TierRow>(
         "SELECT id, creator_user_id, room_id, name, description, tier_level, price_cents,
                 currency, stripe_price_id, perks_json, permissions, badge_url, is_active, created_at
          FROM mm_subscription_tiers
@@ -3774,6 +3814,14 @@ pub async fn list_creator_tiers(
     .fetch_all(pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
+
+    // An app from Google Play, where that is not allowed: only what costs nothing.
+    if !creator_id.starts_with('!') && !sells_to(&state.config(), from) {
+        rows.retain(|tier| tier.price_cents == 0);
+        if rows.is_empty() {
+            require_subscription_sale(&state, from)?;
+        }
+    }
 
     let tiers = rows
         .into_iter()
@@ -3822,7 +3870,8 @@ pub struct CreateSubscriptionRequest {
 #[derive(Debug, Serialize)]
 pub struct CreateSubscriptionResponse {
     pub subscription_id: Uuid,
-    pub checkout_url: String,
+    /// `None` for a tier that costs nothing: it is active already.
+    pub checkout_url: Option<String>,
     /// V047 sandbox marker: true when the subscriber is allowlisted and this
     /// checkout is simulated. Clients MUST badge it (banner/chip).
     #[serde(default)]
@@ -3847,6 +3896,8 @@ struct ExistingSubRow {
     account_deauthorized: bool,
     /// The row is stored under the scope asked for, not only its tier.
     in_scope: bool,
+    /// Its last checkout is older than any checkout can be paid.
+    checkout_is_over: bool,
 }
 
 /// A condition on a subscription row aliased `s`: the creator disconnected
@@ -3958,19 +4009,25 @@ pub async fn sweep_lapsed_cancellations(state: &SharedState) {
 /// the way, so the subscribe is a 409 `MM_ALREADY_SUBSCRIBED`; an ended row
 /// never gets that activation, so the subscription the payment started is
 /// cancelled at Stripe now (also best effort).
-async fn close_previous_checkout(state: &SharedState, row: &ExistingSubRow) -> Result<(), MMError> {
+///
+/// `true` when surely nothing can be paid or charged for it any more.
+async fn close_previous_checkout(
+    state: &SharedState,
+    row: &ExistingSubRow,
+) -> Result<bool, MMError> {
     let Some(session_id) = row.stripe_subscription_id.as_deref() else {
-        return Ok(());
+        return Ok(true);
     };
     if row.is_mock || row.disconnected || row.account_deauthorized {
-        return Ok(());
+        return Ok(row.is_mock || row.checkout_is_over || !session_id.starts_with("cs_"));
     }
     let account = row.stripe_account_id.as_deref();
     match expire_open_checkout(state, session_id, account).await {
-        Ok(OpenCheckout::Closed) => Ok(()),
+        Ok(OpenCheckout::Closed) => Ok(true),
         Ok(OpenCheckout::Paid(_)) if row.status == "incomplete" => Err(already_subscribed(false)),
         Ok(OpenCheckout::Paid(Some(stripe_sub_id))) => {
-            if let Err(e) = cancel_at_stripe_now(state, &stripe_sub_id, account).await {
+            let cancelled = cancel_at_stripe_now(state, &stripe_sub_id, account).await;
+            if let Err(e) = &cancelled {
                 tracing::warn!(
                     subscription_id = %row.id,
                     stripe_subscription_id = %stripe_sub_id,
@@ -3978,7 +4035,7 @@ async fn close_previous_checkout(state: &SharedState, row: &ExistingSubRow) -> R
                     "Could not cancel the subscription an ended row's old checkout started"
                 );
             }
-            Ok(())
+            Ok(cancelled.is_ok())
         }
         Ok(OpenCheckout::Paid(None)) => {
             tracing::warn!(
@@ -3986,7 +4043,7 @@ async fn close_previous_checkout(state: &SharedState, row: &ExistingSubRow) -> R
                 checkout_session_id = %session_id,
                 "An ended row's old checkout was paid but names no subscription"
             );
-            Ok(())
+            Ok(false)
         }
         Err(e) => {
             tracing::warn!(
@@ -3995,13 +4052,14 @@ async fn close_previous_checkout(state: &SharedState, row: &ExistingSubRow) -> R
                 error = %e,
                 "Could not close the previous checkout; creating the new one anyway"
             );
-            Ok(())
+            Ok(row.checkout_is_over)
         }
     }
 }
 
 /// Subscribe to a creator's tier. Creates a Stripe Checkout session in
-/// subscription mode and returns the checkout URL.
+/// subscription mode and returns the checkout URL. A tier that costs nothing
+/// starts at once, without Stripe ([`start_free`]).
 ///
 /// A viewer has at most one subscription row per (creator, room scope), and
 /// the scope is the tier's: its room, or all of the creator's rooms for a
@@ -4031,22 +4089,26 @@ async fn subscribe(
     tier_id: Uuid,
     resumes: Option<Uuid>,
 ) -> Result<Json<CreateSubscriptionResponse>, ApiError> {
-    require_subscription_sale(&state, from)?;
+    require_subscriptions(&state)?;
     let pool = payments_pool(&state)?;
     let user_id = auth.user_id.0.as_str();
 
-    // Fetch the tier.
+    // Fetch the tier. The Spectator level (0) says what everybody may do.
     let tier = sqlx::query_as::<_, TierRow>(
         "SELECT id, creator_user_id, room_id, name, description, tier_level, price_cents, currency,
                 stripe_price_id, perks_json, is_active, created_at
          FROM mm_subscription_tiers
-         WHERE id = $1 AND is_active = true",
+         WHERE id = $1 AND is_active = true AND tier_level > 0",
     )
     .bind(tier_id)
     .fetch_optional(pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?
     .ok_or_else(|| MMError::api(ErrorCode::NotFound, "Tier not found or inactive"))?;
+    let is_free = tier.price_cents == 0;
+    if !is_free {
+        require_subscription_sale(&state, from)?;
+    }
 
     // Platform-default tiers must be adopted by a creator before they can be
     // subscribed to. Use POST /creator/tiers/adopt/{platform_tier_id}.
@@ -4059,32 +4121,11 @@ async fn subscribe(
 
     refuse_closed_creator(&state, creator_user_id).await?;
 
-    // Ensure the creator is onboarded.
     let db = db(&state);
-    let creator = db
-        .get_creator_profile(creator_user_id)
-        .await?
-        .ok_or_else(|| {
-            MMError::api(
-                ErrorCode::CreatorNotOnboarded,
-                "Creator has not completed onboarding",
-            )
-        })?;
-
-    if !creator.onboarding_complete {
-        return Err(MMError::api(
-            ErrorCode::CreatorNotOnboarded,
-            "Creator has not completed Stripe onboarding",
-        )
-        .into());
+    let paid_to = if is_free { None } else { Some(who_is_paid(db, creator_user_id).await?) };
+    if is_free && db.is_blocked_by(creator_user_id, user_id).await? {
+        return Err(MMError::api(ErrorCode::PermissionDenied, "blocked by creator").into());
     }
-
-    let stripe_account_id = creator.stripe_account_id.as_deref().ok_or_else(|| {
-        MMError::api(
-            ErrorCode::CreatorNotOnboarded,
-            "Creator has no Stripe account",
-        )
-    })?;
 
     // V047 sandbox: allowlisted users run against the mock provider on this
     // same server (real entitlement path, simulated money). Flag-read
@@ -4115,7 +4156,8 @@ async fn subscribe(
                 s.stripe_account_id, s.is_mock,
                 s.disconnect_notice_sent_at IS NOT NULL AS disconnected,
                 {ACCOUNT_DEAUTHORIZED_SQL} AS account_deauthorized,
-                COALESCE(s.room_id, '') = COALESCE($3, '') AS in_scope
+                COALESCE(s.room_id, '') = COALESCE($3, '') AS in_scope,
+                s.updated_at < now() - make_interval(secs => {CHECKOUT_SESSION_MAX_AGE_SECS}) AS checkout_is_over
          FROM mm_subscriptions s
          JOIN mm_subscription_tiers t ON t.id = s.tier_id
          WHERE s.subscriber_user_id = $1
@@ -4144,8 +4186,27 @@ async fn subscribe(
     if let Some(row) = held.iter().find(|row| is_live_subscription_status(&row.status)) {
         return Err(already_subscribed(row.cancel_at_period_end).into());
     }
+    let mut all_closed = true;
     for row in &held {
-        close_previous_checkout(&state, row).await?;
+        all_closed &= close_previous_checkout(&state, row).await?;
+    }
+    // A free tier needs no checkout, and leaves no trace of the last one: paid afterwards, Stripe
+    // would charge for something nothing here knows of. A new checkout goes ahead: its payment, or
+    // that of the old one, still finds the row.
+    if is_free {
+        if !all_closed {
+            return Err(MMError::api(
+                ErrorCode::PaymentFailed,
+                "An earlier payment for this creator is still open and could not be closed; try again",
+            )
+            .into());
+        }
+        // The same for a subscription that has ended here, and that Stripe may still know.
+        for row in held.iter().filter(|r| !(r.is_mock || r.disconnected || r.account_deauthorized)) {
+            if let Some(id) = &row.stripe_subscription_id {
+                cancel_at_stripe_now(&state, id, row.stripe_account_id.as_deref()).await?;
+            }
+        }
     }
     let existing = held.first();
     // The reused row moves to the tier's scope, unless another ended row has
@@ -4157,6 +4218,13 @@ async fn subscribe(
     // metadata, the return pages and the mock settle path all name the row
     // the viewer already has.
     let subscription_id = existing.map_or_else(Uuid::new_v4, |row| row.id);
+    let Some((creator, stripe_account_id)) = paid_to else {
+        let on = existing.map(|row| Reuse {
+            moves: scope_is_free,
+            closed_checkout: row.stripe_subscription_id.as_deref(),
+        });
+        return Ok(start_free(&state, pool, &tier, user_id, subscription_id, on).await?);
+    };
     let mut metadata = std::collections::HashMap::with_capacity(5);
     metadata.insert("subscription_id".to_owned(), subscription_id.to_string());
     metadata.insert("subscriber_user_id".to_owned(), user_id.to_owned());
@@ -4220,7 +4288,7 @@ async fn subscribe(
                 mode: CheckoutMode::Subscription,
                 amount_cents: Some(tier.price_cents),
                 currency: tier.currency.clone(),
-                creator_account_id: stripe_account_id.to_string(),
+                creator_account_id: stripe_account_id,
                 platform_fee_cents: Some(fees.platform_fee_cents),
                 success_url: return_pages::checkout_success_url(
                     base_url,
@@ -4268,6 +4336,7 @@ async fn subscribe(
                  stripe_subscription_id = $3,
                  current_period_end = $4,
                  is_mock = $5,
+                 is_free = false,
                  stripe_account_id = $6,
                  cancelled_at = NULL,
                  cancel_at_period_end = false,
@@ -4343,10 +4412,186 @@ async fn subscribe(
 
     Ok(Json(CreateSubscriptionResponse {
         subscription_id,
-        checkout_url: checkout_resp.checkout_url,
+        checkout_url: Some(checkout_resp.checkout_url),
         // V047 client visibility: sandboxed users MUST badge this.
         is_mock: mock_user,
     }))
+}
+
+/// Whom a payment for a tier goes to: a creator who is set up to take money, with their Stripe
+/// account.
+async fn who_is_paid(
+    db: &dyn Database,
+    creator: &str,
+) -> Result<(mm_db::models::CreatorProfile, String), MMError> {
+    let refused = |why| MMError::api(ErrorCode::CreatorNotOnboarded, why);
+    let profile = db
+        .get_creator_profile(creator)
+        .await?
+        .ok_or_else(|| refused("Creator has not completed onboarding"))?;
+    if !profile.onboarding_complete {
+        return Err(refused("Creator has not completed Stripe onboarding"));
+    }
+    let account = profile
+        .stripe_account_id
+        .clone()
+        .ok_or_else(|| refused("Creator has no Stripe account"))?;
+    Ok((profile, account))
+}
+
+/// How far ahead the end of a free subscription stands, as if it were paid every month: whoever
+/// asks about access looks at it.
+const FREE_PERIOD: chrono::Duration = chrono::Duration::days(30);
+
+/// The ended row a free subscription starts on.
+struct Reuse<'a> {
+    /// It moves to the rooms of the tier.
+    moves: bool,
+    /// What it held of Stripe when that was closed. With anything else in it, another subscribe
+    /// was faster and has given out a checkout.
+    closed_checkout: Option<&'a str>,
+}
+
+/// Holds the free tier until the end of `tx`, so that [`delete_tier`] either comes first, and
+/// then it is not found, or ends what starts here as well.
+async fn hold_tier(tx: &mut sqlx::PgConnection, tier_id: Uuid) -> Result<(), MMError> {
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM mm_subscription_tiers WHERE id = $1 AND is_active FOR SHARE",
+    )
+    .bind(tier_id)
+    .fetch_optional(tx)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?
+    .map(|_| ())
+    .ok_or_else(|| MMError::api(ErrorCode::NotFound, "Tier not found or inactive"))
+}
+
+/// Start a subscription to a tier that costs nothing. Nobody has to confirm it, so it is active
+/// with this answer. Without `reuse` it is a new row.
+async fn start_free(
+    state: &SharedState,
+    pool: &PgPool,
+    tier: &TierRow,
+    subscriber: &str,
+    subscription_id: Uuid,
+    reuse: Option<Reuse<'_>>,
+) -> Result<Json<CreateSubscriptionResponse>, MMError> {
+    let is_new = reuse.is_none();
+    let mut tx = pool.begin().await.map_err(|e| MMError::Database(e.to_string()))?;
+    hold_tier(&mut tx, tier.id).await?;
+    let period_end = chrono::Utc::now() + FREE_PERIOD;
+    let start = match reuse {
+        // As for a new checkout: nothing of the last attempt stays, or a late event of Stripe
+        // would find this row.
+        Some(Reuse { moves, closed_checkout }) => sqlx::query_as::<_, SubscriptionChangeRow>(
+            "UPDATE mm_subscriptions
+             SET tier_id = $2,
+                 room_id = CASE WHEN $5 THEN $3 ELSE room_id END,
+                 status = 'active',
+                 is_free = true,
+                 is_mock = false,
+                 current_period_end = $4,
+                 stripe_subscription_id = NULL,
+                 stripe_account_id = NULL,
+                 cancelled_at = NULL,
+                 cancel_at_period_end = false,
+                 disconnect_notice_sent_at = NULL,
+                 last_invoice_id = NULL,
+                 last_invoice_url = NULL,
+                 updated_at = now()
+             WHERE id = $1 AND status IN ('incomplete', 'cancelled', 'expired')
+               AND stripe_subscription_id IS NOT DISTINCT FROM $6::text
+             RETURNING id, subscriber_user_id, creator_user_id",
+        )
+        .bind(subscription_id)
+        .bind(tier.id)
+        .bind(tier.room_id.as_deref())
+        .bind(period_end)
+        .bind(moves)
+        .bind(closed_checkout),
+        None => sqlx::query_as::<_, SubscriptionChangeRow>(
+            "INSERT INTO mm_subscriptions
+                (id, subscriber_user_id, creator_user_id, room_id, tier_id, status, is_free,
+                 current_period_end)
+             VALUES ($1, $5, $6, $3, $2, 'active', true, $4)
+             RETURNING id, subscriber_user_id, creator_user_id",
+        )
+        .bind(subscription_id)
+        .bind(tier.id)
+        .bind(tier.room_id.as_deref())
+        .bind(period_end)
+        .bind(subscriber)
+        .bind(tier.creator_user_id.as_deref()),
+    };
+    let started = start.fetch_optional(&mut *tx).await.map_err(|e| {
+        // Another subscribe was faster.
+        if is_unique_violation(&e) { already_subscribed(false) } else { MMError::Database(e.to_string()) }
+    })?;
+    tx.commit().await.map_err(|e| MMError::Database(e.to_string()))?;
+    let Some(row) = started else {
+        let status: Option<String> = sqlx::query_scalar("SELECT status FROM mm_subscriptions WHERE id = $1")
+            .bind(subscription_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| MMError::Database(e.to_string()))?;
+        return Err(match status.as_deref() {
+            Some(status) if is_live_subscription_status(status) => already_subscribed(false),
+            _ => MMError::api(ErrorCode::InvalidRequest, "Subscription changed meanwhile; try again"),
+        });
+    };
+    state.metrics.subscriptions_active.inc();
+    subscription_changed(state, &row).await;
+    // Only the first time: leaving and coming back costs nothing and would ring on the
+    // creator's screen again and again.
+    if is_new {
+        crate::overlay::queue_subscription_event(state, &row.creator_user_id, &row.subscriber_user_id)
+            .await;
+    }
+    Ok(Json(CreateSubscriptionResponse { subscription_id, checkout_url: None, is_mock: false }))
+}
+
+/// The creator has blocked `who`: what they have for nothing ends. What is paid for stays theirs;
+/// the block itself keeps them out of the broadcasts.
+pub(crate) async fn end_free_of_blocked(
+    state: &SharedState,
+    creator: &str,
+    who: &str,
+) -> Result<(), MMError> {
+    let ended = sqlx::query_as::<_, SubscriptionChangeRow>(
+        "UPDATE mm_subscriptions SET status = 'cancelled', cancelled_at = now(), updated_at = now()
+         WHERE creator_user_id = $1 AND subscriber_user_id = $2 AND is_free AND status = 'active'
+         RETURNING id, subscriber_user_id, creator_user_id",
+    )
+    .bind(creator)
+    .bind(who)
+    .fetch_all(&state.db_pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
+    for row in &ended {
+        subscription_changed(state, row).await;
+    }
+    Ok(())
+}
+
+/// The next month of every free subscription begins by itself, a day before the last one is over;
+/// mm-server calls it every 5 minutes. A failed pass is logged and the next one tries again.
+pub async fn renew_free_subscriptions(state: &SharedState) {
+    let Some(pool) = state.payments_pool() else {
+        return;
+    };
+    let renewed = sqlx::query(
+        "UPDATE mm_subscriptions SET current_period_end = $1, updated_at = now()
+         WHERE is_free AND status = 'active' AND NOT cancel_at_period_end
+           AND current_period_end < now() + interval '1 day'",
+    )
+    .bind(chrono::Utc::now() + FREE_PERIOD)
+    .execute(pool)
+    .await;
+    match renewed.map(|done| done.rows_affected()) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(renewed = n, "free subscriptions go on"),
+        Err(e) => tracing::warn!(error = %e, "free subscriptions could not be renewed"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4363,6 +4608,7 @@ async fn subscribe(
 ///   undoes it. If Stripe has already ended the subscription (404, or
 ///   `canceled`), no event will come to end the row, so it ends now
 ///   locally, like `past_due`.
+///   A free one ends now: nothing was paid for the days that are left.
 /// - `past_due`: ends now, at Stripe and locally (`cancelled`).
 /// - `incomplete` (never paid): its Checkout Session is expired at Stripe
 ///   first, so it can no longer be paid; if it was paid a moment earlier,
@@ -4474,6 +4720,9 @@ async fn cancel(
     sub: &OwnedSubRow,
 ) -> Result<(), MMError> {
     match sub.status.as_str() {
+        "active" if sub.is_free => {
+            end_subscription_now(state, pool, subscription_id, "active", None).await?;
+        }
         "active" if sub.cancel_at_period_end => {}
         "active" => {
             if !sub.disconnected
@@ -4646,6 +4895,8 @@ struct OwnedSubRow {
     disconnected: bool,
     /// A sandbox row: no Stripe call is ever made about it.
     is_mock: bool,
+    /// Nobody pays for it.
+    is_free: bool,
     /// See [`ACCOUNT_DEAUTHORIZED_SQL`].
     account_deauthorized: bool,
 }
@@ -4655,7 +4906,7 @@ async fn read_sub(pool: &sqlx::PgPool, subscription_id: Uuid) -> Result<Option<O
         "SELECT s.subscriber_user_id, s.creator_user_id, s.tier_id,
                 t.room_id AS tier_room_id, s.status,
                 s.cancel_at_period_end, s.stripe_subscription_id, s.stripe_account_id,
-                s.disconnect_notice_sent_at IS NOT NULL AS disconnected, s.is_mock,
+                s.disconnect_notice_sent_at IS NOT NULL AS disconnected, s.is_mock, s.is_free,
                 {ACCOUNT_DEAUTHORIZED_SQL} AS account_deauthorized
          FROM mm_subscriptions s
          JOIN mm_subscription_tiers t ON t.id = s.tier_id
@@ -4787,7 +5038,7 @@ pub async fn resume_subscription(
     let created = subscribe(auth, from, state, sub.tier_id, Some(subscription_id)).await?;
     Ok(Json(ResumeSubscriptionResponse {
         subscription_id: created.0.subscription_id,
-        checkout_url: Some(created.0.checkout_url),
+        checkout_url: created.0.checkout_url,
         resumed: true,
     }))
 }
@@ -4801,7 +5052,8 @@ pub struct ChangeTierRequest {
 /// (the subscription.updated webhook re-syncs the same value). The new
 /// tier must be the same creator's, active, and for the same rooms: moving
 /// between a room's own tiers and the creator-wide ones is another
-/// subscription.
+/// subscription. So is moving between a tier for money and a free one: a free
+/// subscription has nothing at Stripe, where the difference would be charged.
 pub async fn change_subscription_tier(
     auth: AuthUser,
     from: FromGooglePlay,
@@ -4809,10 +5061,13 @@ pub async fn change_subscription_tier(
     Path(subscription_id): Path<Uuid>,
     Json(req): Json<ChangeTierRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    require_subscription_sale(&state, from)?;
+    require_subscriptions(&state)?;
     let pool = payments_pool(&state)?;
     let user_id = auth.user_id.0.as_str();
     let sub = load_owned_sub(&state, pool, subscription_id, user_id).await?;
+    if !sub.is_free {
+        require_subscription_sale(&state, from)?;
+    }
     if !matches!(sub.status.as_str(), "active" | "past_due") {
         return Err(MMError::api(
             ErrorCode::InvalidRequest,
@@ -4832,13 +5087,16 @@ pub async fn change_subscription_tier(
         "SELECT id, creator_user_id, room_id, name, description, tier_level, price_cents, currency,
                 stripe_price_id, perks_json, is_active, created_at
          FROM mm_subscription_tiers
-         WHERE id = $1 AND is_active = true",
+         WHERE id = $1 AND is_active = true AND tier_level > 0",
     )
     .bind(req.tier_id)
     .fetch_optional(pool)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?
     .ok_or_else(|| MMError::api(ErrorCode::NotFound, "Tier not found or inactive"))?;
+    if tier.price_cents > 0 {
+        require_subscription_sale(&state, from)?;
+    }
     if tier.creator_user_id.as_deref() != Some(sub.creator_user_id.as_str()) {
         return Err(MMError::api(
             ErrorCode::InvalidRequest,
@@ -4857,6 +5115,13 @@ pub async fn change_subscription_tier(
         return Err(MMError::api(
             ErrorCode::InvalidRequest,
             "that tier is for other rooms than this subscription; subscribe to it instead",
+        )
+        .into());
+    }
+    if sub.is_free != (tier.price_cents == 0) {
+        return Err(MMError::api(
+            ErrorCode::InvalidRequest,
+            "one of the two tiers is free and the other is not; cancel this subscription and subscribe to the other tier",
         )
         .into());
     }
@@ -4907,16 +5172,25 @@ pub async fn change_subscription_tier(
             .map_err(|e| MMError::Stripe(e.to_string()))?;
     }
 
+    let mut tx = pool.begin().await.map_err(|e| MMError::Database(e.to_string()))?;
+    if sub.is_free {
+        hold_tier(&mut tx, tier.id).await?;
+    }
     let row = sqlx::query_as::<_, SubscriptionChangeRow>(
         "UPDATE mm_subscriptions SET tier_id = $2, updated_at = now()
-         WHERE id = $1
+         WHERE id = $1 AND is_free = $3 AND (NOT is_free OR status = 'active')
          RETURNING id, subscriber_user_id, creator_user_id",
     )
     .bind(subscription_id)
     .bind(tier.id)
-    .fetch_one(pool)
+    .bind(sub.is_free)
+    .fetch_optional(&mut *tx)
     .await
-    .map_err(|e| MMError::Database(e.to_string()))?;
+    .map_err(|e| MMError::Database(e.to_string()))?
+    .ok_or_else(|| {
+        MMError::api(ErrorCode::InvalidRequest, "Subscription changed meanwhile; try again")
+    })?;
+    tx.commit().await.map_err(|e| MMError::Database(e.to_string()))?;
     subscription_changed(&state, &row).await;
     Ok(Json(json!({
         "subscription_id": subscription_id,
@@ -5954,7 +6228,7 @@ mod tests {
     fn subscription_response_real_path_defaults_to_not_mock() {
         let resp = CreateSubscriptionResponse {
             subscription_id: Uuid::new_v4(),
-            checkout_url: "https://checkout.stripe.com/pay/cs_test_sub".to_owned(),
+            checkout_url: Some("https://checkout.stripe.com/pay/cs_test_sub".to_owned()),
             is_mock: false,
         };
         let value = serde_json::to_value(&resp).unwrap();

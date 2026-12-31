@@ -5,8 +5,9 @@ import { DataTable } from '../components/studio/DataTable';
 import { StatusPill } from '../components/studio/StatusPill';
 
 function formatPrice(cents: number, currency: string): string {
+  if (cents === 0) return 'Free';
   const symbol = currency.toLowerCase() === 'usd' ? '$' : currency;
-  return `${symbol}${(cents / 100).toFixed(2)}`;
+  return `${symbol}${(cents / 100).toFixed(2)}/mo`;
 }
 
 function fmtTime(iso: string): string {
@@ -57,7 +58,7 @@ export function MySubscribers() {
             <td>
               {s.tier_name} (L{s.tier_level})
             </td>
-            <td>{formatPrice(s.price_cents, s.currency)}/mo</td>
+            <td>{formatPrice(s.price_cents, s.currency)}</td>
             <td><StatusPill status={s.status} /></td>
             <td>{fmtTime(s.current_period_end)}</td>
             <td>{fmtTime(s.created_at)}</td>

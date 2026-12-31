@@ -337,6 +337,21 @@ async fn creator_wide_tier(pool: &PgPool, f: &Fixture, level: i32) -> Uuid {
     .expect("creator-wide tier")
 }
 
+/// A tier that costs nothing in the same room.
+async fn free_tier(pool: &PgPool, f: &Fixture) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO mm_subscription_tiers
+            (creator_user_id, room_id, tier_level, name, price_cents, currency, perks_json, is_active)
+         VALUES ($1, $2, 3, 'Free', 0, 'usd', '[]'::jsonb, true)
+         RETURNING id",
+    )
+    .bind(&f.creator)
+    .bind(&f.room)
+    .fetch_one(pool)
+    .await
+    .expect("free tier")
+}
+
 /// Pays the `n`th checkout, as Stripe reports it.
 async fn pay(s: &Server, session_id: &str, n: usize) {
     let stripe_id = format!("sub_test_{}", Uuid::new_v4().simple());
@@ -1863,5 +1878,138 @@ async fn resume_starts_again_on_the_very_row_it_names() {
             .unwrap();
     }
     assert_eq!(rows(&s.pool, &f).await.len(), 2, "no third row");
+    cleanup(&s.pool, &f).await;
+}
+
+// ---- a free tier after an attempt to pay ----------------------------------
+//
+// The row keeps nothing of Stripe then. So whatever could still be paid or
+// charged has to be over before: nothing here would know of it.
+
+#[tokio::test]
+async fn a_free_tier_closes_the_open_checkout_first() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start_with(None, Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("free_open");
+    let paid = onboarded_creator_with_tier(&s.pool, &f).await;
+    let free = free_tier(&s.pool, &f).await;
+    let cs = session_id("open");
+    stub.put_checkout_session_in(Some(ROW_ACCOUNT), &cs, "open", None);
+    let id = seed_checkout_row(&s.pool, &f, paid, "incomplete", &cs, false).await;
+
+    let (code, body) = subscribe(&s, &f, free).await;
+
+    assert_eq!((code, sub_id(&body)), (StatusCode::OK, id), "{body}");
+    assert_eq!(stub.checkout_session_status(&cs), "expired", "it can no longer be paid");
+    let row = only_row(&s.pool, &f).await;
+    assert_eq!((row.status.as_str(), row.stripe_subscription_id), ("active", None));
+    cleanup(&s.pool, &f).await;
+}
+
+/// Taken all the same, the old page could be paid afterwards, and Stripe would charge every month
+/// for a subscription nobody finds.
+#[tokio::test]
+async fn no_free_tier_while_the_old_checkout_cannot_be_closed() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start_with(None, Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("free_down");
+    let paid = onboarded_creator_with_tier(&s.pool, &f).await;
+    let free = free_tier(&s.pool, &f).await;
+    let cs = session_id("down");
+    stub.put_checkout_session_in(Some(ROW_ACCOUNT), &cs, "open", None);
+    seed_checkout_row(&s.pool, &f, paid, "incomplete", &cs, false).await;
+    stub.fail_next_on("POST", 1);
+
+    let (code, body) = subscribe(&s, &f, free).await;
+
+    assert_eq!((code, &body["error"]), (StatusCode::PAYMENT_REQUIRED, &json!("MM_PAYMENT_FAILED")), "{body}");
+    let row = only_row(&s.pool, &f).await;
+    assert_eq!(
+        (row.status.as_str(), row.stripe_subscription_id.as_deref()),
+        ("incomplete", Some(cs.as_str())),
+        "a payment of the old checkout still finds the row"
+    );
+
+    // A day later nobody can pay it any more, whether Stripe answers or not.
+    sqlx::query("UPDATE mm_subscriptions SET updated_at = now() - interval '25 hours' WHERE id = $1")
+        .bind(row.id)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    stub.fail_next_on("POST", 1);
+    let (code, body) = subscribe(&s, &f, free).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    cleanup(&s.pool, &f).await;
+}
+
+#[tokio::test]
+async fn a_free_tier_never_writes_over_a_checkout_made_meanwhile() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start_with(None, Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("free_race");
+    let paid = onboarded_creator_with_tier(&s.pool, &f).await;
+    let free = free_tier(&s.pool, &f).await;
+    let cs_a = session_id("a");
+    stub.put_checkout_session_in(Some(ROW_ACCOUNT), &cs_a, "open", None);
+    let id = seed_checkout_row(&s.pool, &f, paid, "incomplete", &cs_a, false).await;
+    let mut expire = stub.hold_next("POST", &format!("/v1/checkout/sessions/{cs_a}/expire"));
+
+    let cs_b = session_id("b");
+    let meanwhile = async {
+        expire.reached().await;
+        sqlx::query("UPDATE mm_subscriptions SET stripe_subscription_id = $2, updated_at = now() WHERE id = $1")
+            .bind(id)
+            .bind(&cs_b)
+            .execute(&s.pool)
+            .await
+            .expect("another subscribe gives out checkout B");
+        expire.release();
+    };
+    let ((code, body), ()) = tokio::join!(subscribe(&s, &f, free), meanwhile);
+
+    assert_eq!((code, &body["error"]), (StatusCode::BAD_REQUEST, &json!("MM_INVALID_REQUEST")), "{body}");
+    let row = only_row(&s.pool, &f).await;
+    assert_eq!(
+        (row.status.as_str(), row.stripe_subscription_id.as_deref()),
+        ("incomplete", Some(cs_b.as_str())),
+        "the row keeps the checkout that can still be paid"
+    );
+    cleanup(&s.pool, &f).await;
+}
+
+/// `expired` is what Stripe calls unpaid: its last invoice can still be paid, and then it goes on.
+#[tokio::test]
+async fn a_free_tier_ends_what_stripe_still_has_of_an_unpaid_one() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start_with(None, Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("free_unpaid");
+    let paid = onboarded_creator_with_tier(&s.pool, &f).await;
+    let free = free_tier(&s.pool, &f).await;
+    let sub = format!("sub_test_{}", Uuid::new_v4().simple());
+    let period_end = chrono::Utc::now().timestamp() - 86400;
+    stub.put_subscription_in(Some(ROW_ACCOUNT), &sub, "unpaid", false, period_end, "price_test");
+    seed_checkout_row(&s.pool, &f, paid, "expired", &sub, false).await;
+
+    stub.fail_next_on("DELETE", 1);
+    let (code, body) = subscribe(&s, &f, free).await;
+    assert_eq!(code, StatusCode::PAYMENT_REQUIRED, "Stripe did not answer: {body}");
+    assert_eq!(only_row(&s.pool, &f).await.stripe_subscription_id.as_deref(), Some(sub.as_str()));
+
+    let (code, body) = subscribe(&s, &f, free).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(stub.subscription_status(&sub), "canceled");
+    assert_eq!(only_row(&s.pool, &f).await.status, "active");
     cleanup(&s.pool, &f).await;
 }

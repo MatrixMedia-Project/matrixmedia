@@ -540,7 +540,7 @@ pub async fn run(
                 async move { mm_api::subs_reconcile::scheduled_run(&state).await }
             })
         });
-        // Every 5 minutes: pending cancels whose period is over.
+        // Every 5 minutes: pending cancels whose period is over, and the next month of the free ones.
         let (state, lapsed_cancel) = (shared_state.clone(), cancel.clone());
         supervise("lapsed_cancellations", cancel.clone(), move || {
             let state = state.clone();
@@ -548,7 +548,10 @@ pub async fn run(
             due.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             paced("lapsed_cancellations", due, lapsed_cancel.clone(), move || {
                 let state = state.clone();
-                async move { mm_api::monetization::sweep_lapsed_cancellations(&state).await }
+                async move {
+                    mm_api::monetization::sweep_lapsed_cancellations(&state).await;
+                    mm_api::monetization::renew_free_subscriptions(&state).await;
+                }
             })
         });
     }

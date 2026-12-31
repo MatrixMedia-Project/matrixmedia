@@ -34,6 +34,7 @@ export function MyEarnings() {
     { label: 'Total donations', value: dollars(e.donations_total_cents) },
     { label: 'Donation count', value: String(e.donations_count) },
     { label: 'Active subscribers', value: String(e.subscribers_active) },
+    ...(e.subscribers_free ? [{ label: 'Of them free', value: String(e.subscribers_free) }] : []),
     { label: 'Estimated MRR', value: dollars(e.mrr_cents) },
   ];
 

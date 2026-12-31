@@ -186,6 +186,8 @@ async fn try_resolve_with_pool(
     //    then a creator-wide one. The tier says what is creator-wide: rows from
     //    before `create_subscription` took the scope from the tier name the room
     //    a creator-wide tier was bought in, and are paid for every room.
+    //    What is paid for counts before what is free: a free tier of the room
+    //    must not take away what somebody pays for in all of them.
     //    The status/period predicate mirrors the EntitlementService contract
     //    exactly, including the past_due grace (TWITCH-70): keep the two in
     //    lockstep or the gate and the entitlement check will disagree.
@@ -199,7 +201,7 @@ async fn try_resolve_with_pool(
             AND ((s.status = 'active' AND s.current_period_end > now())
               OR (s.status = 'past_due'
                   AND s.past_due_since + ($4 || ' days')::interval > now()))
-          ORDER BY (COALESCE(s.room_id, '') = $3) DESC, t.tier_level DESC
+          ORDER BY s.is_free, (COALESCE(s.room_id, '') = $3) DESC, t.tier_level DESC
           LIMIT 1",
     )
     .bind(subscriber_user_id)

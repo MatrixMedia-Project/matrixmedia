@@ -754,13 +754,12 @@ pub fn format_subscription_tiers_notice(content: &SubscriptionTiersContent) -> S
             "gbp" => "\u{00a3}",
             _ => "$",
         };
-        let dollars = tier.price_cents / 100;
-        let cents = (tier.price_cents % 100).unsigned_abs();
+        let price = match tier.price_cents {
+            0 => "free".to_owned(),
+            price => format!("{symbol}{}.{:02}/mo", price / 100, (price % 100).unsigned_abs()),
+        };
         let perks_str = tier.perks.join(", ");
-        lines.push(format!(
-            "  Tier {} - {} ({symbol}{dollars}.{cents:02}/mo): {perks_str}",
-            tier.tier_level, tier.name
-        ));
+        lines.push(format!("  Tier {} - {} ({price}): {perks_str}", tier.tier_level, tier.name));
     }
     lines.join("\n")
 }

@@ -12,10 +12,12 @@ import { PageHeader } from '../components/PageHeader';
 import { DataTable } from '../components/studio/DataTable';
 import { StatusPill } from '../components/studio/StatusPill';
 import { TermsLinks } from '../components/TermsLinks';
+import { NewFreeTier } from '../components/NewFreeTier';
 
 function formatPrice(cents: number, currency: string): string {
+  if (cents === 0) return 'Free';
   const symbol = currency.toLowerCase() === 'usd' ? '$' : currency;
-  return `${symbol}${(cents / 100).toFixed(2)}`;
+  return `${symbol}${(cents / 100).toFixed(2)}/mo`;
 }
 
 export function platformFeeLabel(feePct: number): string {
@@ -156,7 +158,7 @@ export function MyTiers() {
                 </div>
               )}
             </td>
-            <td>{formatPrice(t.price_cents, t.currency)}/mo</td>
+            <td>{formatPrice(t.price_cents, t.currency)}</td>
             <td>
               {t.badge_url ? (
                 <img src={t.badge_url} alt={`${t.name} badge`} className="tier-badge-img" />
@@ -222,6 +224,7 @@ export function MyTiers() {
           </tr>
         ))}
       </DataTable>
+      <NewFreeTier tiers={tiers} onAdded={refresh} />
     </div>
   );
 }

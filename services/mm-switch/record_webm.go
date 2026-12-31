@@ -49,8 +49,6 @@ import (
 	"github.com/at-wat/ebml-go/mkvcore"
 	"github.com/at-wat/ebml-go/webm"
 	"github.com/pion/rtp"
-	"github.com/pion/webrtc/v4/pkg/media"
-	"github.com/pion/webrtc/v4/pkg/media/samplebuilder"
 )
 
 // RecordingState is the externally-visible state of a recorder.
@@ -104,7 +102,7 @@ const (
 	recorderDrainTimeout = 5 * time.Second
 	// recorderMaxTrackLag is how far one track may fall behind the other
 	// before the file goes on without it. It must exceed
-	// recorderVideoMaxDelay, for which the sample builder holds pictures back.
+	// recorderVideoMaxDelay, for which a picture waits for a repair.
 	recorderMaxTrackLag = time.Second
 	// recorderSorterBlocks is how many blocks of one track may wait for the other. With more,
 	// the oldest is written. recorderMaxTrackLag comes first in every normal stream: the
@@ -165,6 +163,9 @@ func (c *trackClock) place(ts uint32) int64 {
 	c.rtp = ts
 	return c.ticks / c.rate
 }
+
+// at is the timestamp for the place ms in the file.
+func (c *trackClock) at(ms int64) uint32 { return c.rtp + uint32(ms*c.rate-c.ticks) }
 
 // lateOf is how long after its place in the file (ms) a packet arrives.
 func (c *trackClock) lateOf(ts uint32, ms int64) int64 {
@@ -272,16 +273,14 @@ type WebMRecorder struct {
 	// mode flips the recording to RecordingFailed.
 	writeErrStreak int
 
-	// Frame assembler. pion's sample builder puts packets back in
-	// sequence order, lets a late repair (RTX) fill its gap, and drops a
-	// frame that is still incomplete once it is too old to be repaired. The
-	// hand-rolled assembler this replaces appended payloads in ARRIVAL order,
-	// so every duplicate or late packet was glued into whatever frame was
-	// being built (the 2026-10-08 corrupt recordings). nil once finalised.
-	builder *samplebuilder.SampleBuilder
-	// lastSeq and lastTS are of the latest packet the builder got (see finishPictures).
-	lastSeq uint16
-	lastTS  uint32
+	// builder puts the packets in the order of their numbers, lets a late repair (RTX)
+	// fill its gap, and drops a picture that is still incomplete once it is too old to be
+	// repaired. nil once finalised. An assembler that went by the order of ARRIVAL glued
+	// every duplicate or late packet into whatever picture was being built (the corrupt
+	// recordings of 2026-10-08). pion's sample builder (v4.2.14) gives a picture out only
+	// when the next packet comes, and throws good ones away behind filler and gaps.
+	builder *pictureBuilder
+	lastTS  uint32 // of the latest picture that has begun
 	// format is the codec of the file's video. It never changes.
 	format   recordedVideo
 	wroteKey bool // a keyframe has begun the track; until then we drop
@@ -535,10 +534,16 @@ func (r *WebMRecorder) writeLoop(queue <-chan recorderItem) {
 func (r *WebMRecorder) process(item recorderItem) {
 	r.mu.Lock()
 	over := r.over
+	var pictures []received
+	if r.builder != nil && r.atSection != item.section {
+		// What is whole behind a gap belongs to the section that ends.
+		pictures = r.builder.take(0, true)
+	}
 	r.mu.Unlock()
 	if over {
 		return
 	}
+	r.writePictures(pictures)
 	switch item.kind {
 	case "video":
 		if r.holdsCodecOf(item) {
@@ -974,12 +979,11 @@ func (r *WebMRecorder) closeFile(src *WebRTCSource) bool {
 	}
 	r.waitInline()
 
-	// Write out the frames still waiting in the sample builder (it holds
-	// each frame until the next packet confirms it complete).
+	// Write out the pictures behind a packet that will not come any more.
 	r.mu.Lock()
-	var tail []*media.Sample
+	var tail []received
 	if b := r.builder; b != nil {
-		tail = finishPictures(b, r.lastSeq, r.lastTS)
+		tail = b.take(0, true)
 		r.builder = nil
 	}
 	r.mu.Unlock()
@@ -1128,7 +1132,7 @@ func (r *WebMRecorder) onPacket(kind string, pkt *rtp.Packet) {
 	r.mu.Unlock()
 
 	// Inline (legacy) path: assemble + write on the fan-out goroutine.
-	// Cloned like the async path: the sample builder keeps packets past
+	// Cloned like the async path: the builder keeps packets past
 	// this call, and the source reuses the buffer they alias.
 	r.process(item)
 }
@@ -1136,28 +1140,6 @@ func (r *WebMRecorder) onPacket(kind string, pkt *rtp.Packet) {
 // recorderKeyframeRequestInterval rate-limits the keyframe requests the
 // recorder sends while it waits out a broken reference chain.
 const recorderKeyframeRequestInterval = time.Second
-
-func popSamples(b *samplebuilder.SampleBuilder) []*media.Sample {
-	var out []*media.Sample
-	for s := b.Pop(); s != nil; s = b.Pop() {
-		out = append(out, s)
-	}
-	return out
-}
-
-// finishPictures returns the frames b still has: the last one, which waits for the packet after
-// it, and those behind a packet that has not come. An empty packet from later than any repair
-// makes b give them out in its ordinary way. Its number leaves room for one more packet: were it
-// the very next, a last frame whose end is missing would seem to be complete.
-//
-// pion's Flush is meant for this. But when the last frame has two packets it (v4.2.14) counts past
-// the end, and then looks through all 65,536 places again and again: a second of a whole
-// processor for every recording that ends, with the recorder's lock held.
-func finishPictures(b *samplebuilder.SampleBuilder, lastSeq uint16, lastTS uint32) []*media.Sample {
-	const later = uint32(recorderVideoMaxDelay/time.Millisecond+1) * 90
-	b.Push(&rtp.Packet{Header: rtp.Header{Version: 2, SequenceNumber: lastSeq + 2, Timestamp: lastTS + later}})
-	return popSamples(b)
-}
 
 // anchorLocked puts track c on the file's timeline if item is its first packet of a
 // section, and reports whether it was. Caller holds r.mu.
@@ -1241,53 +1223,43 @@ func (r *WebMRecorder) writeSound(sound []soundFrame) {
 	}
 }
 
-// handleVideo feeds one RTP packet to the sample builder and writes every frame
-// it completes. The packet must not be shared: the builder keeps it.
+// handleVideo feeds one RTP packet to the builder and writes every picture it completes. The
+// packet must not be shared: the builder keeps it.
 func (r *WebMRecorder) handleVideo(item recorderItem) {
 	r.mu.Lock()
-	if r.builder == nil {
+	filler := len(item.pkt.Payload) == 0
+	if r.builder == nil || filler && r.video.section != item.section {
+		// Filler has the time of a picture that may be long gone: no section begins with it.
 		r.mu.Unlock()
 		return
 	}
-	seq, ts := item.pkt.SequenceNumber, item.pkt.Timestamp
+	ts := item.pkt.Timestamp
 	first := r.anchorLocked(&r.video, item)
 	if first {
-		r.lastSeq, r.lastTS = seq, ts
-		// The frames buffered before a pause or from another source can never complete,
+		// The pictures begun before a pause or from another source can never complete,
 		// and what follows needs a keyframe.
 		r.builder = r.format.newBuilder()
 		r.format.newSection()
 		r.awaitKey = r.wroteKey
 	}
-	if len(item.pkt.Payload) > 0 && (first || int32(ts-r.lastTS) > 0) {
+	if !filler && (first || int32(ts-r.lastTS) > 0) {
 		// Only the first packet of a new picture tells how late the pictures are: the others,
 		// repairs and filler carry the time of one that was sent before.
+		r.lastTS = ts
 		r.watch.pictures.saw(item.at, r.video.lateOf(ts, item.at.Sub(r.zero).Milliseconds()))
 	}
 	r.lookLocked(item.at)
-	if int16(seq-r.lastSeq) > 0 {
-		r.lastSeq, r.lastTS = seq, ts
-	}
-	if len(item.pkt.Payload) == 0 {
-		// Filler: padding with which the sender measures the line. The builder goes through the
-		// packets up to the next marker before it looks at their times, so it would take filler
-		// and the picture after it for one, and throw both away. Marked, it goes alone. It is
-		// not left out, because its sequence numbers would then be missing.
-		item.pkt.Marker = true
-	}
-	b := r.builder
-	b.Push(item.pkt)
-	samples := popSamples(b)
+	pictures := r.builder.push(item.pkt)
 	r.mu.Unlock()
-	r.writePictures(samples)
+	r.writePictures(pictures)
 }
 
 // writePictures writes completed frames in order, each through the gates in
 // admitLocked.
-func (r *WebMRecorder) writePictures(samples []*media.Sample) {
-	for _, smp := range samples {
+func (r *WebMRecorder) writePictures(pictures []received) {
+	for _, in := range pictures {
 		r.mu.Lock()
-		p, tsMs, write, askKey := r.admitLocked(smp)
+		p, tsMs, write, askKey := r.admitLocked(in)
 		if write && r.soundOnly {
 			r.mu.Unlock()
 			r.end("the file began without a picture, and now there is one")
@@ -1331,13 +1303,13 @@ func (r *WebMRecorder) writePictures(samples []*media.Sample) {
 
 // admitLocked decides whether a completed frame is written, and at which
 // file time. Caller holds r.mu.
-func (r *WebMRecorder) admitLocked(smp *media.Sample) (p picture, tsMs int64, write, askKey bool) {
-	if len(smp.Data) == 0 {
+func (r *WebMRecorder) admitLocked(in received) (p picture, tsMs int64, write, askKey bool) {
+	if len(in.data) == 0 {
 		return p, 0, false, false
 	}
 	// Before anything else, so that pictures out of order are refused and not taken for late.
-	p = r.format.inspect(smp)
-	tsMs = r.video.place(smp.PacketTimestamp)
+	p = r.format.inspect(in)
+	tsMs = r.video.place(in.ts)
 	if len(p.data) == 0 {
 		return p, 0, false, false
 	}
@@ -1349,7 +1321,7 @@ func (r *WebMRecorder) admitLocked(smp *media.Sample) (p picture, tsMs int64, wr
 	}
 
 	// Did a frame go missing before this one?
-	broken := r.format.lost(smp)
+	broken := r.format.lost(in)
 	if p.keyframe {
 		r.awaitKey = false
 	} else if broken && r.wroteKey {
@@ -1431,7 +1403,13 @@ func (r *WebMRecorder) handleOpus(item recorderItem) {
 	}
 	sound := r.takeSoundLocked()
 	begin := len(sound) > 0 && !r.opened
+	var pictures []received
+	if r.builder != nil && r.video.section == item.section {
+		// While no picture comes, the sound tells when to go on without a lost one.
+		pictures = r.builder.take(r.video.at(r.audio.ticks/r.audio.rate), false)
+	}
 	r.mu.Unlock()
+	defer r.writePictures(pictures)
 	if begin && !r.openFile(nil) {
 		return
 	}

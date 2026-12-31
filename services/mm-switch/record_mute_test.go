@@ -8,11 +8,8 @@ package main
 
 import (
 	"fmt"
-	"os"
+	"slices"
 	"testing"
-
-	"github.com/at-wat/ebml-go"
-	"github.com/at-wat/ebml-go/webm"
 )
 
 // muted takes the sound captured in each [from, to) out, as a muted microphone does: the numbers
@@ -68,7 +65,7 @@ func TestSoundAfterAMuteStaysWithThePicture(t *testing.T) {
 		{{2_000, 5_000}, {6_000, 6_400}, {6_500, 9_000}, {20_000, 30_000}},
 	} {
 		t.Run(fmt.Sprint(mutes), func(t *testing.T) {
-			r := newRecordingRig(t, "video/VP8")
+			r := newLongRecordingRig(t, "video/VP8")
 			h := &host{videoRTP: 5_000, audioRTP: 0xFFFFF000}
 			video, audio := h.video(0, 36_000, 0), muted(h.audio(0, 36_000), mutes...)
 			r.deliver(video, audio)
@@ -85,7 +82,7 @@ func TestSoundAfterAMuteStaysWithThePicture(t *testing.T) {
 func TestWhatFollowsRightAfterAMute(t *testing.T) {
 	for _, after := range []int{80, 200, 400} {
 		t.Run(fmt.Sprint("end ", after), func(t *testing.T) {
-			r := newRecordingRig(t, "video/VP8")
+			r := newLongRecordingRig(t, "video/VP8")
 			h := &host{}
 			end := 12_000 + after
 			video, audio := h.video(0, end, 0), muted(h.audio(0, end), [2]int{2_000, 12_000})
@@ -95,7 +92,7 @@ func TestWhatFollowsRightAfterAMute(t *testing.T) {
 			expectTogether(t, pictures, sounds, 12_000, end)
 		})
 		t.Run(fmt.Sprint("pause ", after), func(t *testing.T) {
-			r := newRecordingRig(t, "video/VP8")
+			r := newLongRecordingRig(t, "video/VP8")
 			h := &host{}
 			end := 12_000 + after
 			video, audio := h.video(0, end, 0), muted(h.audio(0, end), [2]int{2_000, 12_000})
@@ -114,7 +111,7 @@ func TestWhatFollowsRightAfterAMute(t *testing.T) {
 			}
 		})
 		t.Run(fmt.Sprint("new connection ", after), func(t *testing.T) {
-			r := newRecordingRig(t, "video/VP8")
+			r := newLongRecordingRig(t, "video/VP8")
 			h := &host{}
 			end := 12_000 + after
 			video, audio := h.video(0, end, 0), muted(h.audio(0, end), [2]int{2_000, 12_000})
@@ -135,7 +132,7 @@ func TestWhatFollowsRightAfterAMute(t *testing.T) {
 }
 
 func TestAMuteBeforeTheFirstPicture(t *testing.T) {
-	r := newRecordingRig(t, "video/VP8")
+	r := newLongRecordingRig(t, "video/VP8")
 	h := &host{}
 	video, audio := h.video(0, 6_000, 1_600), muted(h.audio(0, 6_000), [2]int{400, 1_400})
 	r.deliver(video, audio)
@@ -145,7 +142,7 @@ func TestAMuteBeforeTheFirstPicture(t *testing.T) {
 }
 
 func TestAMuteInARecordingWithoutPictures(t *testing.T) {
-	r := newRecordingRig(t, "")
+	r := newLongRecordingRig(t, "")
 	audio := muted((&host{}).audio(0, 20_000), [2]int{5_000, 15_000})
 	r.deliver(audio)
 	_, sounds := r.finish()
@@ -160,7 +157,7 @@ func TestAStallIsNoMute(t *testing.T) {
 	for _, ms := range []int{250, 600, 1_500, 3_000} {
 		for _, speed := range []float64{1.1, 1.2, 1.3, 1.7, 3, 50} {
 			t.Run(fmt.Sprint(ms, " ", speed), func(t *testing.T) {
-				r := newRecordingRig(t, "video/VP8")
+				r := newLongRecordingRig(t, "video/VP8")
 				h := &host{audioRTP: 99}
 				video, audio := h.video(0, 40_000, 0), h.audio(0, 40_000)
 				stall(2_000, 2_000+ms, speed).then(stall(36_000, 36_000+ms, speed)).carry(video, audio)
@@ -177,33 +174,14 @@ func TestAStallIsNoMute(t *testing.T) {
 func TestAfterAStallTheFileStaysInOrder(t *testing.T) {
 	for _, speed := range []float64{1.2, 3, 6, 50} {
 		t.Run(fmt.Sprint(speed), func(t *testing.T) {
-			r := newRecordingRig(t, "video/VP8")
+			r := newLongRecordingRig(t, "video/VP8")
 			h := &host{}
 			video, audio := h.video(0, 20_000, 0), h.audio(0, 20_000)
 			stall(2_000, 5_000, speed).carry(video, audio)
 			r.deliver(video, audio)
 			r.rec.Finalise()
-			f, err := os.Open(r.rec.Path())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer f.Close()
-			var file struct {
-				Header  webm.EBMLHeader `ebml:"EBML"`
-				Segment webm.Segment    `ebml:"Segment"`
-			}
-			if err := ebml.Unmarshal(f, &file); err != nil {
-				t.Fatal(err)
-			}
-			last := 0
-			for _, c := range file.Segment.Cluster {
-				for _, b := range c.SimpleBlock {
-					at := int(c.Timecode) + int(b.Timecode)
-					if at < last {
-						t.Fatalf("a block of %d ms comes after one of %d ms", at, last)
-					}
-					last = at
-				}
+			if _, times := blocksOf(t, r.rec.Path()); !slices.IsSorted(times) {
+				t.Fatal("the blocks are not in the order of their times")
 			}
 		})
 	}
@@ -213,7 +191,7 @@ func TestAfterAStallTheFileStaysInOrder(t *testing.T) {
 func TestStallsCloseTogetherAreNoMute(t *testing.T) {
 	for _, between := range []int{20, 100, 160, 300} {
 		t.Run(fmt.Sprint(between), func(t *testing.T) {
-			r := newRecordingRig(t, "video/VP8")
+			r := newLongRecordingRig(t, "video/VP8")
 			h := &host{}
 			video, audio := h.video(0, 10_000, 0), h.audio(0, 10_000)
 			stall(2_000, 2_600, 1).then(stall(2_600+between, 3_000+between, 50)).carry(video, audio)
@@ -228,7 +206,7 @@ func TestStallsCloseTogetherAreNoMute(t *testing.T) {
 func TestALongerWayIsNoMute(t *testing.T) {
 	for _, ms := range []int{210, 400, 1_000} {
 		t.Run(fmt.Sprint(ms), func(t *testing.T) {
-			r := newRecordingRig(t, "video/VP8")
+			r := newLongRecordingRig(t, "video/VP8")
 			h := &host{}
 			video, audio := h.video(0, 10_000, 0), h.audio(0, 10_000)
 			stall(3_000, 3_000+ms, 1).carry(video, audio)
@@ -241,7 +219,7 @@ func TestALongerWayIsNoMute(t *testing.T) {
 
 // The line fills up quickly, and then a quarter of a second of sound is lost: its clock ran on.
 func TestALossOnALineThatFillsUpIsNoMute(t *testing.T) {
-	r := newRecordingRig(t, "video/VP8")
+	r := newLongRecordingRig(t, "video/VP8")
 	h := &host{}
 	video, audio := h.video(0, 10_000, 0), h.audio(0, 10_000)
 	line(func(ms int) int { return ms + min(max(ms-3_000, 0)*8/10, 800) }).carry(video, audio)
@@ -254,7 +232,7 @@ func TestALossOnALineThatFillsUpIsNoMute(t *testing.T) {
 func TestTheEndRightAfterAStall(t *testing.T) {
 	for _, more := range []int{20, 80, 200} {
 		t.Run(fmt.Sprint(more), func(t *testing.T) {
-			r := newRecordingRig(t, "video/VP8")
+			r := newLongRecordingRig(t, "video/VP8")
 			h := &host{}
 			video, audio := h.video(0, 5_200, 0), h.audio(0, 5_200)
 			stall(2_000, 5_000, 1.2).carry(video, audio)
@@ -286,7 +264,7 @@ func TestAMuteOnABadLine(t *testing.T) {
 		"slower and slower":         func(ms int) int { return ms + min(max(ms-3_000, 0)/5, 400) },
 	} {
 		t.Run(name, func(t *testing.T) {
-			r := newRecordingRig(t, "video/VP8")
+			r := newLongRecordingRig(t, "video/VP8")
 			h := &host{}
 			video, audio := h.video(0, 20_000, 0), muted(h.audio(0, 20_000), [2]int{5_000, 9_000})
 			l.carry(video, audio)
@@ -300,7 +278,7 @@ func TestAMuteOnABadLine(t *testing.T) {
 
 // One word between two long mutes: nothing but pictures arrives after it.
 func TestAWordBetweenTwoMutes(t *testing.T) {
-	r := newRecordingRig(t, "video/VP8")
+	r := newLongRecordingRig(t, "video/VP8")
 	h := &host{}
 	video, audio := h.video(0, 230_000, 0), muted(h.audio(0, 230_000), [2]int{5_000, 110_000}, [2]int{110_200, 220_000})
 	r.deliver(video, audio)
@@ -323,7 +301,7 @@ func every(ms, off, on int, video []arrival) (out []arrival) {
 // A word between two mutes with the camera off: too short to decide about, but the second mute
 // makes good for both.
 func TestAWordBetweenTwoMutesWithoutPictures(t *testing.T) {
-	r := newRecordingRig(t, "video/VP8")
+	r := newLongRecordingRig(t, "video/VP8")
 	h := &host{}
 	video := every(40, 4_000, 28_000, h.video(0, 40_000, 0, 28_000))
 	audio := muted(h.audio(0, 40_000), [2]int{5_000, 24_200}, [2]int{24_400, 24_700})
@@ -336,7 +314,7 @@ func TestAWordBetweenTwoMutesWithoutPictures(t *testing.T) {
 func TestAMuteWithFewPictures(t *testing.T) {
 	for _, ms := range []int{1_000, 3_000} {
 		t.Run(fmt.Sprint(ms), func(t *testing.T) {
-			r := newRecordingRig(t, "video/VP8")
+			r := newLongRecordingRig(t, "video/VP8")
 			h := &host{}
 			video, audio := every(ms, 0, 0, h.video(0, 20_000, 0)), muted(h.audio(0, 20_000), [2]int{5_000, 9_020})
 			r.deliver(video, audio)
@@ -357,7 +335,7 @@ func TestAStallWithFewPicturesIsNoMute(t *testing.T) {
 	} {
 		for _, slides := range []bool{true, false} {
 			t.Run(fmt.Sprint(name, ", slides ", slides), func(t *testing.T) {
-				r := newRecordingRig(t, "video/VP8")
+				r := newLongRecordingRig(t, "video/VP8")
 				h := &host{}
 				video, audio := h.video(0, 60_000, 0, 30_000), h.audio(0, 60_000)
 				if slides {
@@ -378,7 +356,7 @@ func TestAStallWithFewPicturesIsNoMute(t *testing.T) {
 // an old picture, and a big one takes a while until its last packet is there.
 func TestPacketsOfOldPicturesDoNotCount(t *testing.T) {
 	t.Run("filler while the screen stands still", func(t *testing.T) {
-		r := newRecordingRig(t, "video/VP8")
+		r := newLongRecordingRig(t, "video/VP8")
 		h := &host{}
 		video, audio := h.video(0, 10_000, 0), h.audio(0, 40_000)
 		filler := h.video(20_000, 20_040)
@@ -392,7 +370,7 @@ func TestPacketsOfOldPicturesDoNotCount(t *testing.T) {
 		expectTogether(t, pictures, sounds, 0, 40_000)
 	})
 	t.Run("repair as the sound comes back", func(t *testing.T) {
-		r := newRecordingRig(t, "video/VP8")
+		r := newLongRecordingRig(t, "video/VP8")
 		h := &host{}
 		video, audio := h.video(0, 10_000, 0), muted(h.audio(0, 10_000), [2]int{5_020, 5_420})
 		video[125].atMs = 5_421 // captured at 5000
@@ -401,7 +379,7 @@ func TestPacketsOfOldPicturesDoNotCount(t *testing.T) {
 		expectTogether(t, pictures, sounds, 0, 10_000)
 	})
 	t.Run("a big slide", func(t *testing.T) {
-		r := newRecordingRig(t, "video/VP8")
+		r := newLongRecordingRig(t, "video/VP8")
 		h := &host{}
 		video, audio := every(3_000, 0, 0, h.video(0, 24_000, 0)), muted(h.audio(0, 24_000), [2]int{5_000, 9_400})
 		var packets []arrival
@@ -426,7 +404,7 @@ func TestPacketsOfOldPicturesDoNotCount(t *testing.T) {
 
 // Other senders let the clock run on while they are silent.
 func TestSilenceWithARunningClockStaysWhereItIs(t *testing.T) {
-	r := newRecordingRig(t, "video/VP8")
+	r := newLongRecordingRig(t, "video/VP8")
 	h := &host{}
 	video, before, after := h.video(0, 120_000, 0), h.audio(0, 2_060), h.audio(110_000, 120_000)
 	stall(2_000, 2_600, 1.2).carry(video, before, after)
@@ -439,7 +417,7 @@ func TestSilenceWithARunningClockStaysWhereItIs(t *testing.T) {
 // Packets never come evenly, and the clocks of two machines never agree: in a long broadcast they
 // drift half a second apart. Neither is a mute, and a mute then is still repaired.
 func TestAMuteAfterALongDrift(t *testing.T) {
-	r := newRecordingRig(t, "video/VP8")
+	r := newLongRecordingRig(t, "video/VP8")
 	h := &host{}
 	video, audio := h.video(0, 620_000, 0), muted(h.audio(0, 620_000), [2]int{600_000, 610_000})
 	line(func(ms int) int { return ms + ms*8/10_000 + ms*7919%60 }).carry(video, audio)

@@ -270,8 +270,7 @@ func TestTheMP4IsEncodedWhenThePicturesChange(t *testing.T) {
 				"stream=codec_name,width,height,pix_fmt", "-of", "csv=p=0", mp4))); got != want {
 				t.Errorf("the MP4 is %s, want %s", got, want)
 			}
-			// Whether the last picture before a re-publish was complete, nobody can tell any more.
-			if n, want := len(pictureHashes(t, mp4)), 60*len(tc.clips)-(len(tc.clips)-1); n != want {
+			if n, want := len(pictureHashes(t, mp4)), 60*len(tc.clips); n != want {
 				t.Errorf("%d pictures, want %d", n, want)
 			}
 			waitDeleted(t, dir, "S_rec1")

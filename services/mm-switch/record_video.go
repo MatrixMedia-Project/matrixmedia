@@ -11,22 +11,21 @@ import (
 	"time"
 
 	"github.com/at-wat/ebml-go/webm"
+	"github.com/pion/rtp"
 	"github.com/pion/rtp/codecs"
-	"github.com/pion/webrtc/v4/pkg/media"
-	"github.com/pion/webrtc/v4/pkg/media/samplebuilder"
 )
 
 // recordedVideo is one codec for one recording. The recorder calls it with its lock held.
 type recordedVideo interface {
 	codec() string
-	newBuilder() *samplebuilder.SampleBuilder
+	newBuilder() *pictureBuilder
 	// newSection: the pictures that follow come after a pause or from another source.
 	newSection()
 	// inspect looks at what the builder has put together.
-	inspect(smp *media.Sample) picture
-	// lost reports whether a picture before the one of smp went missing. Called once for every
+	inspect(in received) picture
+	// lost reports whether a picture before this one went missing. Called once for every
 	// picture that is in time.
-	lost(smp *media.Sample) bool
+	lost(in received) bool
 	// block is p as it goes into the file, and track describes the track. Called when p is
 	// written, and track only for the first one.
 	block(p picture) []byte
@@ -51,16 +50,6 @@ func recordedVideoFor(codec string) recordedVideo {
 	return &vp8Recording{}
 }
 
-// How long the sample builder waits for a missing packet before giving up on
-// its frame. The time limit is the one that binds at ordinary bitrates: 500 ms
-// of media is several round trips for an RTX repair, and a frame given up on
-// costs everything until the next keyframe, so a recording waits rather than
-// drops. The packet limit only caps memory on a very high-rate stream.
-const (
-	recorderVideoMaxDelay = 500 * time.Millisecond
-	recorderVideoMaxLate  = 1024
-)
-
 // ── VP8 ──────────────────────────────────────────────────────────────
 
 type vp8Recording struct {
@@ -68,43 +57,31 @@ type vp8Recording struct {
 	havePID bool
 }
 
-// vp8Head is what the sample builder records from a frame's first packet.
-type vp8Head struct {
-	hasPID bool
-	pid    uint16
-}
-
 func (v *vp8Recording) codec() string       { return VideoCodecVP8 }
 func (v *vp8Recording) wait() time.Duration { return recorderPictureWait }
 func (v *vp8Recording) newSection()         { v.havePID = false }
 
-func (v *vp8Recording) newBuilder() *samplebuilder.SampleBuilder {
-	return samplebuilder.New(recorderVideoMaxLate, &codecs.VP8Packet{}, 90000,
-		samplebuilder.WithMaxTimeDelay(recorderVideoMaxDelay),
-		samplebuilder.WithPacketHeadHandler(func(head any) any {
-			p, ok := head.(*codecs.VP8Packet)
-			if !ok {
-				return vp8Head{}
-			}
-			return vp8Head{hasPID: p.I == 1, pid: p.PictureID}
-		}))
+func (v *vp8Recording) newBuilder() *pictureBuilder {
+	return newPictureBuilder(func() rtp.Depacketizer { return &codecs.VP8Packet{} }, func(payload []byte) bool {
+		return payload[0]&0x17 == 0x10 // the start of partition 0 (RFC 7741 §4.2)
+	})
 }
 
-func (v *vp8Recording) inspect(smp *media.Sample) picture {
+func (v *vp8Recording) inspect(in received) picture {
 	// VP8 keyframe iff the frame tag's P-bit (byte 0, bit 0) is clear.
-	return picture{data: smp.Data, keyframe: smp.Data[0]&0x01 == 0}
+	return picture{data: in.data, keyframe: in.data[0]&0x01 == 0}
 }
 
 // lost: PictureIDs say exactly; a stream without them falls back to the builder's
 // dropped-packet count (which also counts padding, hence only as the fallback).
-func (v *vp8Recording) lost(smp *media.Sample) bool {
-	head, _ := smp.Metadata.(vp8Head)
-	if !head.hasPID {
+func (v *vp8Recording) lost(in received) bool {
+	var head codecs.VP8Packet
+	if _, err := head.Unmarshal(in.head.Payload); err != nil || head.I == 0 {
 		v.havePID = false
-		return smp.PrevDroppedPackets > 0
+		return in.gap
 	}
-	lost := v.havePID && !pictureIDFollows(v.lastPID, head.pid)
-	v.lastPID, v.havePID = head.pid, true
+	lost := v.havePID && !pictureIDFollows(v.lastPID, head.PictureID)
+	v.lastPID, v.havePID = head.PictureID, true
 	return lost
 }
 
@@ -160,17 +137,16 @@ func (h *h264Recording) codec() string       { return VideoCodecH264 }
 func (h *h264Recording) wait() time.Duration { return recorderH264PictureWait }
 func (h *h264Recording) newSection()         { h.gap = false }
 
-func (h *h264Recording) newBuilder() *samplebuilder.SampleBuilder {
-	return samplebuilder.New(recorderVideoMaxLate, &codecs.H264Packet{IsAVC: true}, 90000,
-		samplebuilder.WithMaxTimeDelay(recorderVideoMaxDelay))
+func (h *h264Recording) newBuilder() *pictureBuilder {
+	return newPictureBuilder(func() rtp.Depacketizer { return &codecs.H264Packet{IsAVC: true} }, (&codecs.H264Packet{}).IsPartitionHead)
 }
 
-func (h *h264Recording) inspect(smp *media.Sample) picture {
-	h.gap = h.gap || smp.PrevDroppedPackets > 0
+func (h *h264Recording) inspect(in received) picture {
+	h.gap = h.gap || in.gap
 	var p picture
-	body := make([]byte, 0, len(smp.Data))
+	body := make([]byte, 0, len(in.data))
 	slices := 0
-	for _, nal := range h264NALs(smp.Data) {
+	for _, nal := range h264NALs(in.data) {
 		switch kind := nal[0] & 0x1F; kind {
 		case h264NALTypeSPS, h264NALTypePPS:
 			h.now = h.now.with(nal)
@@ -201,9 +177,8 @@ func (h *h264Recording) inspect(smp *media.Sample) picture {
 	return p
 }
 
-// lost goes by the builder's count, which also counts padding. Encoders do not send any over
-// WHIP, and a browser sends it on a track of its own.
-func (h *h264Recording) lost(*media.Sample) bool {
+// lost goes by the packet numbers: H.264 pictures have none of their own.
+func (h *h264Recording) lost(received) bool {
 	lost := h.gap
 	h.gap = false
 	return lost

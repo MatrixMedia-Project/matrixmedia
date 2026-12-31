@@ -7,6 +7,7 @@ import {
 import { MyDefaults } from './MyDefaults';
 import { PageHeader } from '../components/PageHeader';
 import { StripeConnectCard } from '../components/StripeConnectCard';
+import { WebPageCard } from '../components/WebPageCard';
 
 /**
  * Creator self-service profile page (M1.LN.8).
@@ -127,6 +128,8 @@ export function MyProfile() {
           {profile?.stripe && profile.server_mode && (
             <StripeConnectCard stripe={profile.stripe} serverMode={profile.server_mode} />
           )}
+
+          <WebPageCard />
 
           <form
             className="card"

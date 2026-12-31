@@ -639,6 +639,51 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/_mm/client/v1/me/web-page": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read my own web page */
+        get: operations["getMyWebPage"];
+        /**
+         * Name, change or remove my own web page
+         * @description A page on whatever site. Only `https://` addresses with the name of a
+         *     site, without a user name or password, at most 200 characters. An empty
+         *     `url` removes it. Needs neither payments nor a creator profile. The 400
+         *     says in `message` what is wrong with the address.
+         */
+        put: operations["putMyWebPage"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/creators/{user_id}/web-page": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read somebody's web page
+         * @description Without a login. Null when there is none, when there is no such person,
+         *     and while the person is suspended.
+         */
+        get: operations["getWebPage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/_mm/client/v1/me/badge-prefs": {
         parameters: {
             query?: never;
@@ -1891,6 +1936,14 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        WebPageAnswer: {
+            web_page: {
+                /** @description The address, starting with `https://`. */
+                url: string;
+                /** @description The name of the site, to be shown for the link. */
+                site: string;
+            } | null;
+        };
         /**
          * @description Fully-qualified Matrix user ID (e.g. `@alice:example.com`).
          * @example @alice:example.com
@@ -4287,6 +4340,78 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
+        };
+    };
+    getMyWebPage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The page, or null. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WebPageAnswer"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    putMyWebPage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    url: string;
+                };
+            };
+        };
+        responses: {
+            /** @description The page as it is stored, or null. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WebPageAnswer"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    getWebPage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Matrix user ID (URL-encoded). */
+                user_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The page, or null. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WebPageAnswer"];
+                };
+            };
         };
     };
     getBadgePrefs: {

@@ -20,6 +20,7 @@ pub mod ingest_recording_db;
 pub mod creator_keys;
 pub mod overlay_db;
 pub mod badge_db;
+pub mod web_page_db;
 pub mod transcode_db;
 pub mod turn_db;
 pub mod wallet_db;
@@ -468,6 +469,10 @@ async fn run_pg_migrations_locked(
             "V091_unfinished_ends",
             include_str!("../migrations/V091__unfinished_ends.sql"),
         ),
+        (
+            "V092_web_pages",
+            include_str!("../migrations/V092__web_pages.sql"),
+        ),
     ];
 
     // ── Apply-once bookkeeping ───────────────────────────────────────────────
@@ -520,15 +525,15 @@ async fn run_pg_migrations_locked(
         // DDL), each is recorded as it goes, and the database heals itself — which is what
         // the old always-rerun runner did well and this must not lose.
         //
-        // UPDATE THIS PROBE when adding a migration past V091. (V091's last statement
-        // creates the mm_unfinished_ends table; it did not exist before, so
+        // UPDATE THIS PROBE when adding a migration past V092. (V092's last statement
+        // creates the mm_web_pages table; it did not exist before, so
         // its presence alone proves the migration ran to completion.)
         //
         let fully_migrated: Option<String> = sqlx::query_scalar(
             "SELECT tablename::text
                FROM pg_tables
               WHERE schemaname = 'public'
-                AND tablename  = 'mm_unfinished_ends'",
+                AND tablename  = 'mm_web_pages'",
         )
         .fetch_optional(pool)
         .await

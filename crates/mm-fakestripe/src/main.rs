@@ -257,6 +257,7 @@ async fn main() {
         // local demos / integration tests, with no real Lightning node.
         .route("/.well-known/lnurlp/{name}", get(fake_lnurl_metadata))
         .route("/_mm/fakeln/cb/{name}", get(fake_lnurl_callback))
+        .route("/_mm/fakeln/verify/{invoice}", get(fake_lnurl_verify))
         .fallback(errors::unrecognized_url)
         // axum 0.8's `fallback` does not cover a known path hit with the wrong
         // method (it would be an empty 405).
@@ -1274,6 +1275,12 @@ async fn send_signed_webhook(
 // Demo/test flows "pay" by pasting that preimage into the proof field —
 // mm-core's amount assertion, payment-hash extraction, and preimage
 // verification all run for real. No actual Lightning settlement occurs.
+//
+// Two names behave like the wallet services a paid share link meets, with
+// another preimage for each invoice (mm-core takes an invoice only once):
+//   autopay@…  pays its invoices itself after 8 seconds and can be asked
+//              whether one is paid (LUD-21);
+//   silent@…   cannot be asked; the preimage of each invoice is in our log.
 
 #[derive(serde::Deserialize)]
 struct CallbackQuery {
@@ -1320,18 +1327,27 @@ async fn fake_lnurl_metadata(
     (StatusCode::OK, axum::Json(body))
 }
 
-/// Build a real signed BOLT11 for `amount_msat`, committed to the
-/// well-known test preimage SHA256("mm-fakeln-preimage") (see the
-/// section comment above). Amounts below the advertised 1_000 msat
+/// The preimage of invoices for every name but `autopay` and `silent`.
+fn well_known_preimage() -> [u8; 32] {
+    use sha2::Digest;
+    Sha256::digest(b"mm-fakeln-preimage").into()
+}
+
+/// The preimage of one invoice of `autopay` or `silent`; `invoice` is `{made at}-{random}`.
+fn preimage_of(invoice: &str) -> [u8; 32] {
+    use sha2::Digest;
+    Sha256::digest(format!("mm-fakeln-preimage:{invoice}")).into()
+}
+
+/// Build a real signed BOLT11 for `amount_msat`, committed to `preimage`. Amounts below the advertised 1_000 msat
 /// minimum are clamped, mirroring what a real wallet service would do
 /// at its own floor rather than issuing an unpayable invoice.
-fn fake_bolt11(amount_msat: u64) -> String {
+fn fake_bolt11(amount_msat: u64, preimage: [u8; 32]) -> String {
     use bitcoin::hashes::Hash as _;
     use bitcoin::secp256k1::{Secp256k1, SecretKey};
     use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
     use sha2::Digest;
 
-    let preimage: [u8; 32] = Sha256::digest(b"mm-fakeln-preimage").into();
     let payment_hash_bytes: [u8; 32] = Sha256::digest(preimage).into();
     let payment_hash =
         bitcoin::hashes::sha256::Hash::from_slice(&payment_hash_bytes).expect("32-byte slice");
@@ -1352,21 +1368,46 @@ fn fake_bolt11(amount_msat: u64) -> String {
 
 async fn fake_lnurl_callback(
     Path(name): Path<String>,
+    headers: axum::http::HeaderMap,
     axum::extract::Query(q): axum::extract::Query<CallbackQuery>,
 ) -> impl IntoResponse {
     // A real signed BOLT11 for the requested amount. "Pay" it in demos
-    // by pasting the well-known test preimage into the proof field.
-    let pr = fake_bolt11(q.amount);
-    let body = json!({
-        "pr": pr,
+    // by pasting its test preimage into the proof field.
+    let invoice = format!("{}-{}", chrono::Utc::now().timestamp(), uuid::Uuid::new_v4().simple());
+    let preimage = match name.as_str() {
+        "autopay" | "silent" => preimage_of(&invoice),
+        _ => well_known_preimage(),
+    };
+    let mut body = json!({
+        "pr": fake_bolt11(q.amount, preimage),
         "routes": [],
         "successAction": {
             "tag": "message",
             "message": format!("Thanks for the sats, {name}!")
         }
     });
-    info!(name = %name, amount_msat = q.amount, comment = ?q.comment, "fakeln: returned signed BOLT11");
+    if name == "autopay" {
+        let host = headers
+            .get(axum::http::header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("localhost:8787");
+        let scheme = lnurl_callback_scheme(host);
+        body["verify"] = json!(format!("{scheme}://{host}/_mm/fakeln/verify/{invoice}"));
+    }
+    info!(name = %name, amount_msat = q.amount, comment = ?q.comment,
+        preimage = %hex::encode(preimage), "fakeln: returned signed BOLT11");
     (StatusCode::OK, axum::Json(body))
+}
+
+/// LUD-21 for `autopay`: its invoices are paid 8 seconds after they were made.
+async fn fake_lnurl_verify(Path(invoice): Path<String>) -> impl IntoResponse {
+    let made_at = invoice.split('-').next().and_then(|t| t.parse::<i64>().ok());
+    let Some(made_at) = made_at else {
+        return axum::Json(json!({ "status": "ERROR", "reason": "Not found" }));
+    };
+    let settled = chrono::Utc::now().timestamp() >= made_at.saturating_add(8);
+    let preimage = settled.then(|| hex::encode(preimage_of(&invoice)));
+    axum::Json(json!({ "status": "OK", "settled": settled, "preimage": preimage }))
 }
 
 /// Scheme for the LNURL-pay callback URL for a given Host header value.

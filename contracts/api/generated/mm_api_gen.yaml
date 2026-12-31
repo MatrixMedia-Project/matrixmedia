@@ -541,13 +541,19 @@ paths:
               schema:
                 $ref: '#/components/schemas/PaywallInvoiceResponse'
         '400':
-          description: Recording has no Lightning paywall price
+          description: Recording has no Lightning paywall price, or the access token is malformed
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '402':
           description: Recording is subscription-gated, or the Lightning rail refused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: The link is for one viewer and already paid, or it ends in a few minutes
           content:
             application/json:
               schema:
@@ -560,6 +566,12 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '412':
           description: The host has not added a Lightning Address
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Too many invoices over this link in the last minute, for this visitor or for all
           content:
             application/json:
               schema:
@@ -600,7 +612,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/PaywallProofResponse'
         '400':
-          description: Preimage malformed or mismatched, or the claim expired
+          description: Preimage malformed or mismatched
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: The link is for one viewer, and somebody else has paid
           content:
             application/json:
               schema:
@@ -640,6 +658,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/PaywallStatusResponse'
+        '402':
+          description: For subscribers of a tier since the invoice was made
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: The link is for one viewer, and somebody else has paid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '404':
           description: No such paywall claim for this grant and recording
           content:
@@ -1554,7 +1584,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/PaywallInvoiceResponse'
         '400':
-          description: Stream has no Lightning paywall price
+          description: Stream has no Lightning paywall price, or the access token is malformed
           content:
             application/json:
               schema:
@@ -1565,8 +1595,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: The link is for one viewer and already paid, or it ends in a few minutes
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '404':
           description: Stream not found, not public, or the grant is unknown, revoked, expired, or for another stream
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: No free place
           content:
             application/json:
               schema:
@@ -1579,6 +1621,12 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '412':
           description: The host has not added a Lightning Address
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Too many invoices over this link in the last minute, for this visitor or for all
           content:
             application/json:
               schema:
@@ -1619,7 +1667,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/PaywallProofResponse'
         '400':
-          description: Preimage malformed or mismatched, or the claim expired
+          description: Preimage malformed or mismatched
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: The link is for one viewer, and somebody else has paid
           content:
             application/json:
               schema:
@@ -1636,8 +1690,8 @@ paths:
       - streams
       summary: |-
         POST /streams/{id}/paywall/status -- Read a stream paywall claim's
-        state (`pending`, `succeeded` or `expired`). It never settles a
-        claim; only the preimage proof does.
+        state (`pending`, `succeeded` or `expired`), after asking the creator's
+        wallet service where that can be asked.
       operationId: get_stream_paywall_status
       parameters:
       - name: id
@@ -1659,6 +1713,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/PaywallStatusResponse'
+        '402':
+          description: For subscribers of a tier since the invoice was made
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: The link is for one viewer, and somebody else has paid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '404':
           description: No such paywall claim for this grant and stream
           content:
@@ -2993,6 +3059,14 @@ components:
       required:
       - grant_id
       properties:
+        access_token:
+          type:
+          - string
+          - 'null'
+          description: |-
+            A secret the viewer's browser has just made and keeps: 32 to 128 letters, digits, `-`
+            or `_`. It becomes the access token as soon as the invoice is paid. Without it the
+            answer that settles the claim carries a token, once.
         grant_id:
           type: string
           description: The share grant id from the share link.
@@ -3005,6 +3079,10 @@ components:
       - payment_hash
       - amount_sats
       - expires_at
+      - payable_for_secs
+      - link_ends_at
+      - single_use
+      - wallet_confirms
       - is_mock
       properties:
         amount_sats:
@@ -3019,14 +3097,30 @@ components:
           type: string
         expires_at:
           type: string
-          description: Claim expiry, RFC 3339.
+          description: Until when the invoice can be paid, RFC 3339.
         is_mock:
           type: boolean
           description: |-
             The invoice came from a mock provider (sandbox); clients must
             badge it, never present it as real money.
+        link_ends_at:
+          type: string
+          description: When the link ends, RFC 3339. Afterwards it opens nothing any more, paid or not.
+        payable_for_secs:
+          type: integer
+          format: int64
+          description: The same in seconds from now, for a viewer whose clock is wrong.
         payment_hash:
           type: string
+        single_use:
+          type: boolean
+          description: 'The link is for one viewer: it opens once, and not again after that.'
+        wallet_confirms:
+          type: boolean
+          description: |-
+            The creator's wallet service can be asked whether the invoice is paid, so the status
+            route will tell. When it cannot, only the preimage from the paying wallet proves the
+            payment: say so before the viewer pays.
     PaywallProofRequest:
       type: object
       description: Request body for the paywall proof endpoints.
@@ -3056,10 +3150,9 @@ components:
           - string
           - 'null'
           description: |-
-            Bearer access token, present exactly once: on the proof that
-            settles the claim. The server stores only its
-            hash, so clients must persist it immediately — it cannot be
-            re-issued.
+            Bearer access token, for a claim whose invoice was asked for without
+            one: present exactly once, on the answer that settles the claim. The
+            server stores only its hash, so it cannot be re-issued.
         claim_id:
           type: string
         status:
@@ -3089,9 +3182,8 @@ components:
           - string
           - 'null'
           description: |-
-            Never set: a claim settles only through the proof, which carries
-            the token (see [`PaywallProofResponse::access_token`]). The field
-            stays so existing clients keep parsing this response.
+            As in [`PaywallProofResponse::access_token`], when this question
+            found the invoice paid.
         amount_sats:
           type: integer
           format: int64

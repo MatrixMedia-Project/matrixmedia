@@ -102,16 +102,20 @@ impl Scene {
         let payment_hash = hash_access_token(&claim);
         insert_claim(
             &s.pool,
-            &claim,
-            grant,
-            "recording",
-            &self.recording.id,
-            &self.host,
-            100,
-            "lnbc-test-invoice",
-            &payment_hash,
-            chrono::Utc::now() + chrono::Duration::hours(1),
-            true,
+            &NewClaim {
+                id: &claim,
+                share_grant_id: grant,
+                kind: "recording",
+                target_id: &self.recording.id,
+                recipient_user_id: &self.host,
+                amount_sats: 100,
+                bolt11: "lnbc-test-invoice",
+                payment_hash: &payment_hash,
+                expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+                is_mock: true,
+                access_token_hash: None,
+                verify_url: None,
+            },
         )
         .await
         .expect("claim");

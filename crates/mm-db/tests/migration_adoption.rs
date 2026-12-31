@@ -128,6 +128,33 @@ async fn a_partially_migrated_database_is_not_adopted_and_heals() {
     assert!(newest.is_some(), "V091 was skipped: {newest:?}");
 }
 
+/// Two changes are made at the same time and the one with the higher number is merged first. The
+/// lower one still runs on a server that has the higher one: they go by name, not by number.
+#[tokio::test]
+async fn a_migration_that_is_merged_late_still_runs() {
+    let Some(pool) = pool().await else {
+        eprintln!("MM_DATABASE_URL not set — skipping");
+        return;
+    };
+    let _guard = file_lock().lock().await;
+    mm_db::run_pg_migrations(&pool).await.expect("migrate");
+
+    pool.execute(
+        "DROP TABLE mm_paywall_checks;
+         DELETE FROM mm_schema_migrations WHERE name = 'V090_paywall_checks'",
+    )
+    .await
+    .expect("a server from before V090 with V091");
+    mm_db::run_pg_migrations(&pool).await.expect("migrate again");
+
+    let table: Option<String> =
+        sqlx::query_scalar("SELECT to_regclass('public.mm_paywall_checks')::text")
+            .fetch_one(&pool)
+            .await
+            .expect("probe");
+    assert!(table.is_some(), "V090 was skipped because V091 is there");
+}
+
 /// V087 fills the peak of the streams there are from their last number of seats, which is what
 /// the statistics showed until then, and never lowers a peak.
 #[tokio::test]

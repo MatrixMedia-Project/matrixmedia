@@ -61,20 +61,30 @@ async fn insert(
     payment_hash: &str,
     expires_at: chrono::DateTime<chrono::Utc>,
 ) -> sqlx::Result<()> {
-    claims::insert_claim(
-        pool,
+    claims::insert_claim(pool, &claim(id, grant_id, target, payment_hash, expires_at)).await
+}
+
+fn claim<'a>(
+    id: &'a str,
+    share_grant_id: &'a str,
+    target_id: &'a str,
+    payment_hash: &'a str,
+    expires_at: chrono::DateTime<chrono::Utc>,
+) -> claims::NewClaim<'a> {
+    claims::NewClaim {
         id,
-        grant_id,
-        "stream",
-        target,
-        "@host:hs",
-        100,
-        "lntbs-test-invoice",
+        share_grant_id,
+        kind: "stream",
+        target_id,
+        recipient_user_id: "@host:hs",
+        amount_sats: 100,
+        bolt11: "lntbs-test-invoice",
         payment_hash,
         expires_at,
-        false,
-    )
-    .await
+        is_mock: false,
+        access_token_hash: None,
+        verify_url: None,
+    }
 }
 
 #[tokio::test]
@@ -249,12 +259,13 @@ async fn test_paywall_claim_round_trip() {
         .expect("settled claim exists");
     assert_eq!(settled.status, "succeeded", "settled claim survives the sweep");
 
-    // An expired claim can no longer settle.
+    // An expired claim still settles: the money may have come in time, and the proof or the
+    // answer of the wallet late.
     assert_eq!(
         claims::settle_claim_with_token(&pool, &stale_id, &"cc".repeat(32), &token_hash)
             .await
             .expect("settle expired"),
-        0
+        1
     );
 
     // Unknown and malformed ids resolve to nothing, never an error.
@@ -280,4 +291,103 @@ async fn test_paywall_claim_round_trip() {
     );
 
     cleanup_target(&pool, target).await;
+}
+
+/// The browser makes its secret before it pays, so an answer that gets lost costs nothing.
+#[tokio::test]
+async fn a_secret_given_with_the_claim_opens_it_only_once_it_is_paid() {
+    let Some(pool) = try_pool().await else {
+        eprintln!("MM_DATABASE_URL not set — skipping a_secret_given_with_the_claim_opens_it_only_once_it_is_paid");
+        return;
+    };
+    let _guard = claims_lock().lock().await;
+    ensure_migrations(&pool).await;
+    let target = "paywall-test-secret";
+    cleanup_target(&pool, target).await;
+    let (id, grant) = (claims::new_claim_id(), claims::new_claim_id());
+    let hash = "a1".repeat(32);
+    let secret = claims::hash_access_token("made by the browser");
+    let new = claims::NewClaim {
+        access_token_hash: Some(&secret),
+        ..claim(&id, &grant, target, &hash, in_one_hour())
+    };
+    claims::insert_claim(&pool, &new).await.expect("insert");
+
+    let opens = async || {
+        claims::claim_by_token(&pool, &grant, "stream", target, &secret)
+            .await
+            .expect("by token")
+            .is_some()
+    };
+    assert!(!opens().await, "not paid yet");
+    let other = claims::hash_access_token("made by the server");
+    let settled = claims::settle_claim_with_token(&pool, &id, &hash, &other).await;
+    assert_eq!(settled.expect("settle"), 1);
+    assert!(opens().await, "the browser's own secret stays the one that opens");
+    cleanup_target(&pool, target).await;
+}
+
+/// Every visitor with the link can make the server ask, so it asks less and less often.
+#[tokio::test]
+async fn the_wallet_is_asked_less_and_less_often() {
+    let Some(pool) = try_pool().await else {
+        eprintln!("MM_DATABASE_URL not set — skipping the_wallet_is_asked_less_and_less_often");
+        return;
+    };
+    let _guard = claims_lock().lock().await;
+    ensure_migrations(&pool).await;
+    let target = "paywall-test-asking";
+    cleanup_target(&pool, target).await;
+    let grant = claims::new_claim_id();
+    let (askable, silent) = (claims::new_claim_id(), claims::new_claim_id());
+    let (h1, h2) = ("b1".repeat(32), "b2".repeat(32));
+    let url = "https://wallet.example/verify/1";
+    let new = claims::NewClaim {
+        verify_url: Some(url),
+        ..claim(&askable, &grant, target, &h1, in_one_hour())
+    };
+    claims::insert_claim(&pool, &new).await.expect("insert");
+    insert(&pool, &silent, &grant, target, &h2, in_one_hour()).await.expect("insert");
+
+    let ask = async |id: &str| claims::whom_to_ask(&pool, id).await.expect("whom to ask");
+    assert_eq!(ask(&silent).await, None, "this wallet cannot be asked");
+    assert_eq!(ask(&askable).await.as_deref(), Some(url));
+    assert_eq!(ask(&askable).await, None, "just asked");
+    let ago = async |column: &str, table: &str, key: &str, age: &str| {
+        sqlx::query(&format!("UPDATE {table} SET {column} = now() - interval '{age}' WHERE {key} = $1::uuid"))
+            .bind(&askable)
+            .execute(&pool)
+            .await
+            .expect("time passes");
+    };
+    ago("asked_at", "mm_paywall_checks", "claim_id", "4 seconds").await;
+    assert_eq!(ask(&askable).await.as_deref(), Some(url), "a moment later");
+
+    // An invoice whose time is over may have been paid at the last moment.
+    ago("asked_at", "mm_paywall_checks", "claim_id", "4 seconds").await;
+    sqlx::query("UPDATE mm_paywall_claims SET status = 'expired' WHERE id = $1::uuid")
+        .bind(&askable)
+        .execute(&pool)
+        .await
+        .expect("sweep");
+    assert_eq!(ask(&askable).await.as_deref(), Some(url), "expired");
+
+    ago("created_at", "mm_paywall_claims", "id", "31 minutes").await;
+    ago("asked_at", "mm_paywall_checks", "claim_id", "14 seconds").await;
+    assert_eq!(ask(&askable).await, None, "less often after half an hour");
+    ago("asked_at", "mm_paywall_checks", "claim_id", "16 seconds").await;
+    assert_eq!(ask(&askable).await.as_deref(), Some(url));
+
+    ago("created_at", "mm_paywall_claims", "id", "3 days").await;
+    ago("asked_at", "mm_paywall_checks", "claim_id", "9 minutes").await;
+    assert_eq!(ask(&askable).await, None, "seldom after a day");
+    ago("asked_at", "mm_paywall_checks", "claim_id", "2 days").await;
+    assert_eq!(ask(&askable).await.as_deref(), Some(url), "somebody comes back days later");
+    cleanup_target(&pool, target).await;
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM mm_paywall_checks WHERE claim_id = $1::uuid")
+        .bind(&askable)
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!(left, 0, "goes with its claim");
 }

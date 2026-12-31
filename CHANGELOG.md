@@ -109,6 +109,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`MM_SWITCH_AUTH_SECRET`) and the Synapse admin token. Broadcasts published through LiveKit are not checked. The
   token of a join opens mm-switch for five minutes; whoever comes back with it is disconnected again in the next
   round. mm-core opens up to four more database connections for this, beside `MM_PG_MAX_CONNS`.
+- **A share link that costs sats opens after paying, with an ordinary wallet too.** The page waited for a
+  confirmation that the server could not give any more since it stopped taking creators' payments through its own
+  wallet. Only a wallet in the browser or a pasted preimage helped, and after 30 minutes the page said "expired
+  without payment", also to people who had paid. Now:
+  - mm-core asks the creator's wallet service whether the invoice is paid (LUD-21), and the video opens by itself.
+    Alby, Blink, Coinos and Breez can be asked, for example; Wallet of Satoshi, ZBD and Fountain cannot. The money
+    still goes from wallet to wallet, and only the right preimage counts as a yes.
+  - For the others the page warns before it shows the invoice: the viewer needs the preimage from their own wallet.
+    When no answer comes within a minute, the field for it opens in any case.
+  - The browser keeps the invoice, and a secret it made before paying. A page that was closed or loaded anew, an
+    answer that got lost, or a payment that comes late still opens the video, as long as the link works. A single-use
+    link that was opened once stays closed.
+  - The page shows a QR code, and says until when the link works and that a single-use link opens only once. It asks
+    on for as long as it is open, also when the time to pay the invoice is over.
+  - No new invoice for a live broadcast without a free place, for a single-use link that is already paid, or for a
+    link that ends within ten minutes. Whoever has paid and finds the broadcast full gets in as soon as a place
+    is free.
+  - One link gives at most 120 invoices a minute, 10 of them to one address (429 `MM_RATE_LIMITED`).
+
+  `POST …/paywall/invoice` takes an optional `access_token` and answers with `wallet_confirms`, `payable_for_secs`,
+  `link_ends_at` and `single_use`; migration V090. For demos, mm-fakestripe has the addresses `autopay@…`, which pays
+  its invoices itself, and `silent@…`. Update mm-core before the web pages, or together with them.
 - **Suspended accounts and people the host blocked cannot join a broadcast** (401 `MM_FORBIDDEN`). Until now
   neither stopped anybody from watching.
 - **A silent Synapse no longer ends broadcasts on the screen.** While Synapse did not answer, the list of a

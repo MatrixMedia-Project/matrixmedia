@@ -1060,14 +1060,43 @@ body {
 
 .mm-paywall__actions {
   display: flex;
+  flex-wrap: wrap;
   gap: var(--mm-space-sm);
   margin-bottom: var(--mm-space-md);
 }
 
-.mm-paywall__proof summary {
-  cursor: pointer;
-  font-size: 0.9rem;
-  color: var(--mm-color-text-secondary);
+.mm-qr {
+  display: block;
+  width: 100%;
+  max-width: 16rem;
+  margin: 0 auto var(--mm-space-md);
+  border-radius: var(--mm-radius);
+}
+
+.mm-paywall__warning {
+  padding: var(--mm-space-md);
+  margin-top: var(--mm-space-md);
+  border: 1px solid var(--mm-color-error);
+  border-radius: var(--mm-radius);
+  line-height: 1.5;
+}
+
+.mm-paywall h3 {
+  margin: 0 0 var(--mm-space-sm);
+  font-size: 1rem;
+}
+
+.mm-paywall h3:focus {
+  outline: none;
+}
+
+.mm-paywall__warning p {
+  margin: 0 0 var(--mm-space-md);
+  font-size: 0.95rem;
+}
+
+.mm-paywall__proof {
+  margin: var(--mm-space-md) 0;
 }
 
 .mm-paywall__hint {

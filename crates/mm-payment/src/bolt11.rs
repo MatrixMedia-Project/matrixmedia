@@ -75,19 +75,24 @@ pub fn assert_invoice_amount_sats(bolt11: &str, expected_sats: u64) -> Result<()
     }
 }
 
-/// Whether a wallet still pays an invoice at `now`: until its timestamp plus its expiry,
-/// which is an hour for an invoice that names none (BOLT 11). An end too far away to be
-/// counted is no end anybody can rely on, so the answer is no.
+/// Until when a wallet pays an invoice: its timestamp plus its expiry, which is an hour for an
+/// invoice that names none (BOLT 11). `None` for an end too far away to be counted.
+pub fn payable_until(bolt11: &str) -> Result<Option<chrono::DateTime<chrono::Utc>>, Bolt11Error> {
+    let invoice = Bolt11Invoice::from_str(bolt11.trim())
+        .map_err(|e| Bolt11Error::ParseError(e.to_string()))?;
+    Ok(invoice
+        .expires_at()
+        .and_then(|end| i64::try_from(end.as_secs()).ok())
+        .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0)))
+}
+
+/// Whether a wallet still pays an invoice at `now`. An end too far away to be counted is no
+/// end anybody can rely on, so the answer is no.
 pub fn can_be_paid_at(
     bolt11: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<bool, Bolt11Error> {
-    let invoice = Bolt11Invoice::from_str(bolt11.trim())
-        .map_err(|e| Bolt11Error::ParseError(e.to_string()))?;
-    let end = invoice
-        .expires_at()
-        .and_then(|end| i64::try_from(end.as_secs()).ok());
-    Ok(end.is_some_and(|end| now.timestamp() < end))
+    Ok(payable_until(bolt11)?.is_some_and(|end| now.timestamp() < end.timestamp()))
 }
 
 /// Verify a donor-supplied preimage against the stored `payment_hash`.
@@ -168,6 +173,18 @@ mod tests {
 
     fn build_test_invoice(payment_hash_bytes: [u8; 32]) -> String {
         build_test_invoice_with_amount(payment_hash_bytes, Some(1_000))
+    }
+
+    #[test]
+    fn an_invoice_names_its_own_end() {
+        let made = 1_798_000_000;
+        let end = |secs| {
+            let invoice = build_test_invoice_of([1; 32], Some(1_000), Some(made), secs);
+            payable_until(&invoice).unwrap().map(|t| t.timestamp())
+        };
+        assert_eq!(end(Some(300)), Some(made as i64 + 300));
+        assert_eq!(end(None), Some(made as i64 + 3_600), "an hour when it names none");
+        assert!(payable_until("lnmock1sandbox500h").is_err());
     }
 
     #[test]

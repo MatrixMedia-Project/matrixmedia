@@ -1,8 +1,9 @@
 import { useParams, useSearchParams } from 'react-router-dom';
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useRecording } from '../hooks/useRecording';
 import { RecordingPlayer } from '../components/RecordingPlayer';
 import { PaywallSheet } from '../components/PaywallSheet';
+import { JOIN_AGAIN_MS, PAID_BUT_GONE, PAID_BUT_TROUBLE } from '../api/paidButOutside';
 import { getPaywallToken } from '../api/paywallToken';
 import type { RecordingInfo } from '../types';
 
@@ -64,6 +65,14 @@ export function RecordingPage() {
   } = useRecording(recordingId, grant, paywallToken);
   const [copied, setCopied] = useState(false);
 
+  // Whoever has paid does not have to find out that loading the page again helps.
+  const paidButTrouble = !!paywallToken && error !== null;
+  useEffect(() => {
+    if (!paidButTrouble) return;
+    const timer = window.setTimeout(reload, JOIN_AGAIN_MS);
+    return () => window.clearTimeout(timer);
+  }, [paidButTrouble, reload]);
+
   const playbackUrl = useMemo(
     () => (recording ? playableUrl(recording) : null),
     [recording],
@@ -117,7 +126,13 @@ export function RecordingPage() {
           </div>
           <h2 className="mm-not-found__title">Recording not found</h2>
           <p className="mm-not-found__text">
-            The recording <code>{recordingId}</code> does not exist.
+            {paywallToken ? (
+              PAID_BUT_GONE
+            ) : (
+              <>
+                The recording <code>{recordingId}</code> does not exist.
+              </>
+            )}
           </p>
         </div>
       </div>
@@ -138,7 +153,7 @@ export function RecordingPage() {
     return (
       <div className="mm-watch">
         <div className="mm-watch__error">
-          <p>Error: {error}</p>
+          <p>{paidButTrouble ? PAID_BUT_TROUBLE : `Error: ${error}`}</p>
         </div>
       </div>
     );

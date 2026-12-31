@@ -4,11 +4,13 @@ import { needsPayment, whyRefused, WhyStopped } from '../components/WhyStopped';
 import { useStream } from '../hooks/useStream';
 import { useGuestSeat } from '../hooks/useGuestSeat';
 import { useLiveKitViewer } from '../hooks/useLiveKitViewer';
+import { usePaidReturn } from '../hooks/usePaidReturn';
 import { mmClient } from '../api/mmClient';
 import {
   clearPaywallToken,
   getPaywallToken,
 } from '../api/paywallToken';
+import { JOIN_AGAIN_MS, PAID_BUT_GONE, whyGone, willPass } from '../api/paidButOutside';
 import { PaywallSheet } from '../components/PaywallSheet';
 import { AudioVisualizer } from '../components/AudioVisualizer';
 import { VideoPlayer } from '../components/VideoPlayer';
@@ -56,12 +58,15 @@ export function EmbedPage() {
 
   const [joinError, setJoinError] = useState<unknown>(null);
   const [attempt, setAttempt] = useState(0);
+  /** They have paid, and the join is tried again by itself. */
+  const [waiting, setWaiting] = useState<string | null>(null);
 
   // Connect to LiveKit when stream is active
   useEffect(() => {
     if (!stream?.active || !streamId || lk.connected || needsPaywall) return;
 
     let cancelled = false;
+    let again: number | undefined;
 
     // One join call for the first join and for every rejoin: when mm-switch
     // moves this viewer off its node while the stream is still live, the
@@ -86,8 +91,10 @@ export function EmbedPage() {
 
     async function joinStream() {
       setJoinError(null);
+      let joined = false;
       try {
         const joinResp = await fetchJoin();
+        joined = true;
         if (!cancelled) {
           // As in WatchPage: anonymous joins authenticate the offer by
           // grant, for the fleet viewer proxy.
@@ -101,10 +108,15 @@ export function EmbedPage() {
               : undefined,
             fetchJoin,
           );
+          setWaiting(null);
         }
       } catch (err) {
+        const passing = !joined && paywallToken ? willPass(err) : null;
+        if (cancelled) return;
+        setWaiting(passing);
+        if (passing) again = window.setTimeout(() => setAttempt((n) => n + 1), JOIN_AGAIN_MS);
         // Surface the failure instead of the silent idle screen.
-        if (!cancelled && !needsPayment(err)) setJoinError(err);
+        else if (!needsPayment(err)) setJoinError(err);
       }
     }
 
@@ -112,6 +124,7 @@ export function EmbedPage() {
 
     return () => {
       cancelled = true;
+      window.clearTimeout(again);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stream?.active, streamId, grant, paywallToken, needsPaywall, attempt]);
@@ -136,6 +149,7 @@ export function EmbedPage() {
 
   // A link whose payment no longer counts has led to the paywall instead.
   const lost = needsPayment(lk.lost) ? null : lk.lost;
+  const paidReturn = usePaidReturn(lost, !!paywallToken, () => lk.comeBack());
   const tryAgain = () => (lost ? lk.comeBack() : setAttempt((n) => n + 1));
 
   if (loading) {
@@ -151,7 +165,7 @@ export function EmbedPage() {
   if (notFound || !stream) {
     return (
       <div className="mm-embed mm-embed--empty">
-        <p>Stream not available</p>
+        <p>{notFound && paywallToken ? PAID_BUT_GONE : 'Stream not available'}</p>
       </div>
     );
   }
@@ -165,7 +179,8 @@ export function EmbedPage() {
   }
 
   // The first join was refused, or the picture stopped and coming back was.
-  const refusal = whyRefused(lost ?? joinError, !!grant);
+  const refused = lost ?? joinError;
+  const refusal = (paywallToken && whyGone(refused)) || whyRefused(refused, !!grant);
   if (refusal) {
     return (
       <div className="mm-embed mm-embed--ended">
@@ -194,7 +209,7 @@ export function EmbedPage() {
   if (lost) {
     return (
       <div className="mm-embed mm-embed--ended">
-        <WhyStopped text="The connection was lost." onRetry={tryAgain} />
+        <WhyStopped text={paidReturn ?? 'The connection was lost.'} onRetry={tryAgain} />
       </div>
     );
   }
@@ -207,6 +222,11 @@ export function EmbedPage() {
         <AudioVisualizer analyserNode={lk.analyserNode} active={stream.active && lk.connected} />
       )}
       {lk.reconnecting && <p className="mm-embed__error">Reconnecting...</p>}
+      {waiting && (
+        <p className="mm-embed__error" role="status">
+          {waiting}
+        </p>
+      )}
       {joinError != null && (
         <p className="mm-embed__error">
           Could not join stream: {joinError instanceof Error ? joinError.message : 'unknown error'}

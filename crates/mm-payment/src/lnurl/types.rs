@@ -102,6 +102,35 @@ pub struct LnurlPayInvoice {
     /// Some implementations also include `routes`. We don't use it but accept it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<serde_json::Value>,
+
+    /// Where anybody can ask whether the invoice is paid (LUD-21). Not every wallet service
+    /// names one. What `LnurlPayClient` hands out is an address this server may call.
+    #[serde(
+        default,
+        deserialize_with = "text_or_nothing",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub verify: Option<String>,
+}
+
+/// A field that is no text is no reason to lose the invoice.
+fn text_or_nothing<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(match Option::<serde_json::Value>::deserialize(d)? {
+        Some(serde_json::Value::String(text)) if !text.is_empty() => Some(text),
+        _ => None,
+    })
+}
+
+/// The answer to whether an invoice is paid (LUD-21). `status` is not read: not every service
+/// sends it, and an error has no `settled`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct LnurlVerifyAnswer {
+    #[serde(default)]
+    pub settled: Option<bool>,
+    #[serde(default)]
+    pub preimage: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 /// Some LNURL endpoints return `{"status":"ERROR","reason":"..."}` instead

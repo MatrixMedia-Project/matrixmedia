@@ -654,6 +654,8 @@ pub async fn list_since(
 /// - our live rows only while their stream exists, is discoverable and is not
 ///   E2EE (no stream row: hidden, fail closed). The stream's status is not read:
 ///   a paused stream stays, and an ended one's live row is the end path's to remove;
+/// - our live and vod rows not when they are only for people whom their creator has
+///   let in (`monetization_db::only_let_in_sql`): the title is not for others either;
 /// - a `provenance = 'feed'` row never (a NULL provenance fails closed): feed
 ///   events carry no privacy flags, so rows the feed mirror wrote before it
 ///   stopped writing are never trusted.
@@ -663,6 +665,9 @@ pub async fn list_since(
 /// into the SQL as they are: pass string literals only, never input.
 pub fn visibility_gate_sql(alias: &str, origin_param: &str) -> String {
     let (a, o) = (alias, origin_param);
+    let vod_only_let_in =
+        crate::monetization_db::only_let_in_sql("vg_r.host_user_id", "vg_r.min_tier_level");
+    let live_only_let_in = crate::monetization_db::stream_only_let_in_sql("vg_s");
     format!(
         "
            AND NOT EXISTS (
@@ -685,6 +690,7 @@ pub fn visibility_gate_sql(alias: &str, origin_param: &str) -> String {
                    WHERE vg_r.id = {a}.resource_id
                      AND vg_r.status = 'ready' AND NOT vg_r.hidden
                      AND vg_rs.discoverable AND NOT vg_rs.e2ee_enabled
+                     AND NOT {vod_only_let_in}
                )
            )
            AND NOT (
@@ -693,6 +699,7 @@ pub fn visibility_gate_sql(alias: &str, origin_param: &str) -> String {
                    SELECT 1 FROM mm_streams vg_s
                    WHERE vg_s.id = {a}.resource_id
                      AND vg_s.discoverable AND NOT vg_s.e2ee_enabled
+                     AND NOT {live_only_let_in}
                )
            )
            AND COALESCE({a}.provenance, 'feed') <> 'feed'"

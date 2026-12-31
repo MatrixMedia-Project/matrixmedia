@@ -524,6 +524,32 @@ async fn a_content_gated_public_stream_refuses_anonymous_viewers_with_402() {
     assert_eq!(refused(&answer), (StatusCode::PAYMENT_REQUIRED, "MM_CONTENT_GATED"));
 }
 
+/// With payments switched off a level beside the stream asks nobody for money, and a link opens it.
+/// Not when it is a level that the host lets people into.
+#[tokio::test]
+async fn a_link_does_not_open_what_is_for_people_let_in_while_payments_are_off() {
+    let pool = pool_or_skip!("a_link_does_not_open_what_is_for_people_let_in_while_payments_are_off");
+    let f = fixture(&pool, "let-in").await;
+    let stream = f.public_stream(None).await;
+    f.db.create_content_gate("stream", &stream.id, &f.host.0, 2, 0).await.expect("content gate");
+    let grant_id = f.grant(&stream, chrono::Duration::hours(1)).await;
+    let gate = ViewerGate { entitlements: None, monetization_enabled: false, payments_pool: None, ..f.gate() };
+    let open = async || {
+        let answer = authorize_public_viewer(&gate, &stream.id, &grant_id, None).await;
+        outcome(answer.map(|(stream, _seat)| stream)).await
+    };
+    assert_eq!(open().await, Outcome::Admitted(stream.id.clone()));
+    sqlx::query(
+        "INSERT INTO mm_subscription_tiers (creator_user_id, tier_level, name, price_cents, needs_approval)
+         VALUES ($1, 2, 'Family', 0, true)",
+    )
+    .bind(&f.host.0)
+    .execute(&pool)
+    .await
+    .expect("a tier people are let into");
+    assert_eq!(refused(&open().await), (StatusCode::PAYMENT_REQUIRED, "MM_CONTENT_GATED"));
+}
+
 // ---------------------------------------------------------------------------
 // Stream info: `authorize_public_stream_info`, behind
 // `POST /streams/{id}/public-view`. Same 404/402 sets as the watch gate,

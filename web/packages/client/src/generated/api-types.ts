@@ -639,6 +639,131 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/_mm/client/v1/tiers/{tier_id}/request": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ask to be let into a free tier
+         * @description For a tier with `needs_approval`. The request waits until its creator
+         *     answers; asking again changes the note. At most 10 times an hour. 403 for
+         *     somebody the creator has blocked, 409 for somebody who has the tier or one
+         *     above it.
+         */
+        post: operations["askForTier"];
+        /** Take my request back */
+        delete: operations["takeBackTierRequest"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/me/tier-requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The free tiers I have asked for
+         * @description Only those that wait for an answer. A no is not told; the request is gone.
+         */
+        get: operations["listMyTierRequests"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/creator/me/tier-requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Who asks to be let into my free tiers */
+        get: operations["listTierRequestsToMe"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/creator/me/tier-requests/{id}/accept": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Let somebody in
+         * @description They have the tier at once, and the bot tells them. Whoever has a free tier of
+         *     mine below this one is moved to it. 409 for somebody who pays for one of my
+         *     tiers: a free one would take that away. When it does not work the request
+         *     stays.
+         */
+        post: operations["acceptTierRequest"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/creator/me/tier-requests/{id}/decline": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Do not let somebody in
+         * @description The request is gone. Nobody is told, and it can be made again.
+         */
+        post: operations["declineTierRequest"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/creator/me/subscribers/{id}/remove": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Take somebody out of a free tier
+         * @description Ends their free subscription to me at once. 404 for one that is paid for:
+         *     that is not ended like this.
+         */
+        post: operations["removeFreeSubscriber"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/_mm/client/v1/me/web-page": {
         parameters: {
             query?: never;
@@ -1500,8 +1625,9 @@ export interface paths {
         get?: never;
         /**
          * Update a subscription tier
-         * @description Updates name, description, or perks of an existing tier. Price and tier level
-         *     cannot be changed after creation (create a new tier instead).
+         * @description Updates name, description, or perks of an existing tier, and who can join one
+         *     that costs nothing. Price and tier level cannot be changed after creation
+         *     (create a new tier instead).
          */
         put: operations["updateTier"];
         post?: never;
@@ -1636,7 +1762,9 @@ export interface paths {
          *
          *     **A tier that costs nothing** starts at once, without Stripe, and goes on
          *     until it is cancelled; the cancel ends it at once. Somebody the creator
-         *     has blocked is refused with 403 `MM_PERMISSION_DENIED`. A free
+         *     has blocked is refused with 403 `MM_PERMISSION_DENIED`, and so is
+         *     everybody when the tier has `needs_approval`: ask with
+         *     POST /tiers/{tier_id}/request. A free
          *     subscription and one for money are not changed into each other: cancel
          *     the one and take the other.
          *
@@ -1703,7 +1831,8 @@ export interface paths {
          *     subscription already ended, starts a fresh checkout on the same tier
          *     through the standard web checkout and returns its `checkout_url`
          *     (purchases are web-checkout only; there is no store billing). One to a
-         *     tier that costs nothing starts again at once, with `checkout_url` null.
+         *     tier that costs nothing starts again at once, with `checkout_url` null,
+         *     unless the tier has `needs_approval`: 403, ask again.
          *     The subscription keeps its `subscription_id`.
          */
         post: operations["resumeSubscription"];
@@ -1728,7 +1857,8 @@ export interface paths {
          *     same rooms: a tier for all of the creator's rooms and a room's own tier are
          *     two subscriptions, so a change between them is refused with 400.
          *     Stripe prorates the change; the local tier follows immediately and
-         *     the `customer.subscription.updated` webhook re-syncs it.
+         *     the `customer.subscription.updated` webhook re-syncs it. 403 for a tier with
+         *     `needs_approval`: ask for it, and the creator's yes moves the subscription.
          */
         post: operations["changeSubscriptionTier"];
         delete?: never;
@@ -2726,6 +2856,8 @@ export interface components {
             perks?: string[];
             /** @description Chat badge image: an https URL, or an empty string when cleared. Apps show it only when its host is this server's host. Rows written before this rule may hold other values. */
             badge_url?: string | null;
+            /** @description It costs nothing and its creator lets people in: subscribing to it is refused with 403, ask with POST /tiers/{tier_id}/request. */
+            needs_approval?: boolean;
             is_active: boolean;
         };
         CreateTierRequest: {
@@ -2737,6 +2869,11 @@ export interface components {
              */
             price_cents: number;
             tier_level: number;
+            /**
+             * @description I let people in. Only for a tier that costs nothing. It has to stand above every tier that does not ask, free or for money, in all rooms, and above everybody whom I have not let in, because whoever has a level has everything below it; 400 with the reason otherwise. Nobody else sees who has it, and what is made for it is not in search.
+             * @default false
+             */
+            needs_approval: boolean;
             perks?: string[];
             /** @description A URL starting with a lowercase `https://`, at most 2048 characters. Anything else is refused with 400 MM_INVALID_REQUEST. On this server's own host (any port) only an uploaded badge image is accepted: the path `/_mm/client/v1/media/badges/{name}` under `server.public_url`, with no query or fragment; any other URL there is refused with 400 MM_INVALID_REQUEST. Upload an image with POST /creator/tiers/{tier_id}/badge to get one on this server. */
             badge_url?: string;
@@ -4368,6 +4505,239 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
         };
     };
+    askForTier: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tier_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Who I am, for the creator. Cut off after 200 characters. */
+                    note?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description The request waits. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        waiting: boolean;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /** @description Has the tier already (`MM_ALREADY_SUBSCRIBED`). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            429: components["responses"]["RateLimited"];
+        };
+    };
+    takeBackTierRequest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tier_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description There is no such request any more. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    listMyTierRequests: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The newest first. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        requests: {
+                            /** Format: uuid */
+                            tier_id: string;
+                            tier_name: string;
+                            creator_user_id: string;
+                            note?: string | null;
+                            /**
+                             * Format: int64
+                             * @description Unix seconds.
+                             */
+                            asked_at: number;
+                        }[];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    listTierRequestsToMe: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The oldest first, at most 200. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        requests: {
+                            /** Format: uuid */
+                            id: string;
+                            user_id: string;
+                            /** Format: uuid */
+                            tier_id: string;
+                            tier_name: string;
+                            tier_level: number;
+                            /** @description As it was typed, not escaped. */
+                            note?: string | null;
+                            /**
+                             * Format: int64
+                             * @description Unix seconds.
+                             */
+                            asked_at: number;
+                        }[];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    acceptTierRequest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description They are in. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            /** @description They have an unfinished payment for another tier of mine that could not be closed (`MM_PAYMENT_FAILED`); try again. */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description I have blocked them (`MM_PERMISSION_DENIED`). */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            404: components["responses"]["NotFound"];
+            /** @description Pays for another tier, or has one that opens as much (`MM_ALREADY_SUBSCRIBED`). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    declineTierRequest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The request is gone. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    removeFreeSubscriber: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The id of the subscription. */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description They are out. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
     getMyWebPage: {
         parameters: {
             query?: never;
@@ -5671,6 +6041,8 @@ export interface operations {
                     perks?: string[];
                     /** @description A URL starting with a lowercase `https://`, at most 2048 characters. Empty string clears the badge; omit to leave it unchanged. Anything else is refused with 400 MM_INVALID_REQUEST. On this server's own host (any port) only an uploaded badge image is accepted: the path `/_mm/client/v1/media/badges/{name}` under `server.public_url`, with no query or fragment; any other URL there is refused with 400 MM_INVALID_REQUEST. Upload an image with POST /creator/tiers/{tier_id}/badge to get one on this server. */
                     badge_url?: string;
+                    /** @description As in CreateTierRequest. Omit to leave it as it is. Whoever has the tier keeps it. */
+                    needs_approval?: boolean;
                 };
             };
         };
@@ -5847,6 +6219,7 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
             /**
              * @description `MM_ALREADY_SUBSCRIBED`: the viewer already has a live (`active` or
              *     `past_due`) subscription to this creator in the tier's room scope, or an
@@ -5954,6 +6327,7 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
         };
     };
@@ -5993,6 +6367,7 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
         };
     };

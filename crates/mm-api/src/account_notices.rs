@@ -169,6 +169,21 @@ pub fn closed_account_notice(
     )
 }
 
+/// The bot's message to a creator when people ask to be let into a free tier (`tier_requests`).
+/// It names nobody: there may be more of them by the time it is read.
+pub fn asked_notice(tier: &str) -> String {
+    format!("Somebody asks to join “{tier}”. You find everybody who asks in the creator studio, under My Tiers.")
+}
+
+/// The bot's message to somebody whom the creator has let in. The creator is named as in
+/// [`disconnect_notice`].
+pub fn let_in_notice(display_name: Option<&str>, creator_mxid: &str, tier: &str) -> String {
+    let creator = display_name
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(creator_mxid);
+    format!("{creator} has let you into “{tier}”. It costs nothing, and you can leave whenever you like.")
+}
+
 /// How the server tells subscribers things (a creator's Stripe disconnect, a closed account).
 #[derive(Clone)]
 pub struct SubscriberNotifier {

@@ -33,7 +33,7 @@ describe('NewFreeTier', () => {
     type('What it is for', 'For everybody who asks');
     add();
     await waitFor(() => expect(screen.getByText(/Added “Night watch”/)).toBeTruthy());
-    expect(m.createFreeTier).toHaveBeenCalledWith({ level: 2, name: 'Night watch', description: 'For everybody who asks' });
+    expect(m.createFreeTier).toHaveBeenCalledWith({ level: 2, name: 'Night watch', description: 'For everybody who asks', needsApproval: false });
     expect(added).toHaveBeenCalledTimes(1);
     expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('');
   });
@@ -46,7 +46,7 @@ describe('NewFreeTier', () => {
     type('Name', 'Friends');
     type('Level', '4');
     add();
-    await waitFor(() => expect(m.createFreeTier).toHaveBeenCalledWith({ level: 4, name: 'Friends', description: '' }));
+    await waitFor(() => expect(m.createFreeTier).toHaveBeenCalledWith({ level: 4, name: 'Friends', description: '', needsApproval: false }));
   });
 
   it('says why the server refused, and keeps what was typed', async () => {
@@ -57,6 +57,33 @@ describe('NewFreeTier', () => {
     await waitFor(() => expect(screen.getByRole('alert').textContent).toBe('This level has a tier already'));
     expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('Friends');
     expect(added).not.toHaveBeenCalled();
+  });
+
+  const closed = (level: number): CreatorTier => ({ ...tier(level), name: `Closed ${level}`, price_cents: 0, needs_approval: true });
+  const letIn = () => fireEvent.click(screen.getByLabelText(/People I let in/));
+
+  it('puts a tier people are let into above all others, and an open one below it', async () => {
+    m.createFreeTier.mockResolvedValue({});
+    render(<NewFreeTier tiers={[tier(2), closed(4)]} onAdded={added} />);
+    expect(levels()).toEqual(['1', '3']);
+    letIn();
+    expect(levels()).toEqual(['3', '5']);
+    expect(screen.getByText('Whoever has it gets “T” for nothing, too.')).toBeTruthy();
+    type('Name', 'Family');
+    add();
+    await waitFor(() =>
+      expect(m.createFreeTier).toHaveBeenCalledWith({ level: 5, name: 'Family', description: '', needsApproval: true }),
+    );
+    expect(screen.getByText('Added “Family”. Whoever wants in asks you, on this page.')).toBeTruthy();
+  });
+
+  it('says why no level is left', () => {
+    render(<NewFreeTier tiers={[closed(1), tier(5)]} onAdded={added} />);
+    expect(screen.getByText(/No level is left below the tiers you let people into/)).toBeTruthy();
+    letIn();
+    expect(screen.getByText(/No level is left above your other tiers/)).toBeTruthy();
+    type('Name', 'Family');
+    expect((screen.getByRole('button', { name: 'Add free tier' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it('has nothing to add when every level has a tier', () => {

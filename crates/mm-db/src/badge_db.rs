@@ -22,7 +22,8 @@ pub struct TierBadge {
 /// practice; ORDER BY keeps the answer deterministic if data says else).
 /// Cancelled/expired/incomplete rows confer no badge: the badge drops when
 /// the entitlement ends (status leaves `active`, or the period has run out
-/// while still marked active past its end).
+/// while still marked active past its end). A tier that the creator lets people
+/// into gives none: who is in it is nobody else's business.
 pub async fn active_tier_badges(
     pool: &PgPool,
     creator_user_id: &str,
@@ -37,6 +38,7 @@ pub async fn active_tier_badges(
          JOIN mm_subscription_tiers t ON t.id = s.tier_id
          WHERE s.creator_user_id = $1
            AND s.subscriber_user_id = ANY($2)
+           AND NOT t.needs_approval
            AND ((s.status = 'active' AND s.current_period_end > now())
              OR (s.status = 'past_due'
                  AND s.past_due_since + interval '3 days' > now()))

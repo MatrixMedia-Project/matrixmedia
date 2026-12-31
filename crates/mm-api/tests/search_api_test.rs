@@ -2233,6 +2233,32 @@ async fn reconcile_rewrites_a_feed_row_with_the_writers_provenance() {
     reconcile_cleanup(&server, &f).await;
 }
 
+/// A free tier of `host` that they let people into. What is for its level, or above, is theirs.
+async fn lets_people_in(pool: &PgPool, host: &str, level: i32) {
+    sqlx::query(
+        "INSERT INTO mm_subscription_tiers (creator_user_id, tier_level, name, price_cents, needs_approval)
+         VALUES ($1, $2, 'Family', 0, true)",
+    )
+    .bind(host)
+    .bind(level)
+    .execute(pool)
+    .await
+    .expect("a tier people are let into");
+}
+
+/// As the creator's default level is stored: beside the stream.
+async fn set_stream_tier(pool: &PgPool, stream: &str, level: i32) {
+    sqlx::query(
+        "INSERT INTO mm_content_gates (content_type, content_id, creator_user_id, min_tier_level)
+         SELECT 'stream', id, host_user_id, $2 FROM mm_streams WHERE id = $1",
+    )
+    .bind(stream)
+    .bind(level)
+    .execute(pool)
+    .await
+    .expect("a stream for a level");
+}
+
 /// Directory-room sends (`PUT …/rooms/{dir}/send/…feed.broadcast.{kind}…`) for `stream`.
 fn directory_sends(server: &Server, dir: &str, kind: &str, stream: &str) -> usize {
     server
@@ -2271,7 +2297,17 @@ async fn directory_announces_only_streams_in_listed_channels() {
     insert_stream(pool, &listed, channel_pk, &host, "active", true, false).await;
     insert_stream(pool, &private, unlisted_pk, &host, "active", true, false).await;
 
-    for (id, room) in [(&listed, &channel), (&private, &unlisted)] {
+    // For a level that costs money it is announced, for people the host lets in it is not.
+    lets_people_in(pool, &host, 3).await;
+    let (gold, family) = (format!("gold-{tag}"), format!("family-{tag}"));
+    for (id, level) in [(&gold, 2), (&family, 3)] {
+        insert_stream(pool, id, channel_pk, &host, "active", true, false).await;
+        set_stream_tier(pool, id, level).await;
+    }
+
+    for (id, room) in
+        [(&listed, &channel), (&private, &unlisted), (&gold, &channel), (&family, &channel)]
+    {
         let stream = load_stream(pool, id).await;
         mm_api::directory_announce::announce_started(&server.state, &stream, room, None)
             .expect("spawned")
@@ -2286,11 +2322,14 @@ async fn directory_announces_only_streams_in_listed_channels() {
     assert_eq!(directory_sends(&server, &dir, "ended", &listed), 1);
     assert_eq!(directory_sends(&server, &dir, "started", &private), 0);
     assert_eq!(directory_sends(&server, &dir, "ended", &private), 0);
+    assert_eq!(directory_sends(&server, &dir, "started", &gold), 1);
+    assert_eq!(directory_sends(&server, &dir, "started", &family), 0);
+    assert_eq!(directory_sends(&server, &dir, "ended", &family), 0);
     drop_tagged(pool, &tag).await;
 }
 
 /// F4: related's same-creator streams pass the live-row rule: in a listed channel,
-/// discoverable, not E2EE, host not suspended.
+/// discoverable, not E2EE, host not suspended, and not only for people the host lets in.
 #[tokio::test]
 async fn related_same_creator_returns_only_catalogable_streams() {
     let _serial = SYNC_LOCK.lock().await;
@@ -2328,6 +2367,9 @@ async fn related_same_creator_returns_only_catalogable_streams() {
         false,
     )
     .await;
+    lets_people_in(pool, &host, 3).await;
+    insert_stream(pool, &id("family"), channel_pk, &host, "active", true, false).await;
+    set_stream_tier(pool, &id("family"), 4).await;
 
     let ids = related_ids(pool, &id("seed"), &tag).await;
     assert_eq!(

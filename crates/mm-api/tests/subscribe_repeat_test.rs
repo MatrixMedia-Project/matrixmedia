@@ -1986,6 +1986,91 @@ async fn a_free_tier_never_writes_over_a_checkout_made_meanwhile() {
     cleanup(&s.pool, &f).await;
 }
 
+/// The creator lets people into the free tier `free`.
+async fn people_ask(pool: &PgPool, free: Uuid) {
+    sqlx::query("UPDATE mm_subscription_tiers SET needs_approval = true WHERE id = $1")
+        .bind(free)
+        .execute(pool)
+        .await
+        .expect("a tier people are let into");
+}
+
+#[tokio::test]
+async fn a_tier_that_refuses_leaves_the_open_checkout_alone() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start_with(None, Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("ask_first");
+    let paid = onboarded_creator_with_tier(&s.pool, &f).await;
+    let free = free_tier(&s.pool, &f).await;
+    people_ask(&s.pool, free).await;
+    let cs = session_id("kept");
+    stub.put_checkout_session_in(Some(ROW_ACCOUNT), &cs, "open", None);
+    seed_checkout_row(&s.pool, &f, paid, "incomplete", &cs, false).await;
+
+    let (code, body) = subscribe(&s, &f, free).await;
+
+    assert_eq!((code, &body["error"]), (StatusCode::FORBIDDEN, &json!("MM_PERMISSION_DENIED")), "{body}");
+    assert_eq!(stub.checkout_session_status(&cs), "open", "it can still be paid");
+    cleanup(&s.pool, &f).await;
+}
+
+/// The creator says yes just when the other one goes to pay after all.
+#[tokio::test]
+async fn a_yes_that_comes_to_nothing_leaves_the_request() {
+    let _file = file_lock().lock().await;
+    let stub = StubStripeApi::start().await;
+    let Some(s) = start_with(None, Some(&stub)).await else {
+        return;
+    };
+    let f = fixture("ask_race");
+    let paid = onboarded_creator_with_tier(&s.pool, &f).await;
+    let free = free_tier(&s.pool, &f).await;
+    people_ask(&s.pool, free).await;
+    let cs_a = session_id("a");
+    stub.put_checkout_session_in(Some(ROW_ACCOUNT), &cs_a, "open", None);
+    let id = seed_checkout_row(&s.pool, &f, paid, "incomplete", &cs_a, false).await;
+    let request: Uuid = sqlx::query_scalar(
+        "INSERT INTO mm_tier_requests (creator_user_id, subscriber_user_id, tier_id)
+         VALUES ($1, $2, $3) RETURNING id",
+    )
+    .bind(&f.creator)
+    .bind(&f.subscriber)
+    .bind(free)
+    .fetch_one(&s.pool)
+    .await
+    .expect("a request");
+    let mut expire = stub.hold_next("POST", &format!("/v1/checkout/sessions/{cs_a}/expire"));
+
+    let meanwhile = async {
+        expire.reached().await;
+        sqlx::query("UPDATE mm_subscriptions SET stripe_subscription_id = $2, updated_at = now() WHERE id = $1")
+            .bind(id)
+            .bind(session_id("b"))
+            .execute(&s.pool)
+            .await
+            .expect("another subscribe gives out checkout B");
+        expire.release();
+    };
+    let yes = reqwest::Client::new()
+        .post(format!("{}/_mm/client/v1/creator/me/tier-requests/{request}/accept", s.base))
+        .bearer_auth(token(&f.creator))
+        .send();
+    let (answer, ()) = tokio::join!(yes, meanwhile);
+
+    assert_eq!(answer.unwrap().status(), StatusCode::BAD_REQUEST);
+    assert_eq!(only_row(&s.pool, &f).await.status, "incomplete");
+    let waits: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM mm_tier_requests WHERE id = $1)")
+        .bind(request)
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+    assert!(waits, "it was not answered");
+    cleanup(&s.pool, &f).await;
+}
+
 /// `expired` is what Stripe calls unpaid: its last invoice can still be paid, and then it goes on.
 #[tokio::test]
 async fn a_free_tier_ends_what_stripe_still_has_of_an_unpaid_one() {

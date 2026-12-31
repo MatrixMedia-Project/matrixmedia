@@ -1360,6 +1360,11 @@ components:
             Chat badge image: an https URL, or an empty string when cleared. Apps show
             it only when its host is this server's host. Rows written before this rule
             may hold other values.
+        needs_approval:
+          type: boolean
+          description: >-
+            It costs nothing and its creator lets people in: subscribing to it is
+            refused with 403, ask with POST /tiers/{tier_id}/request.
         is_active:
           type: boolean
 
@@ -1386,6 +1391,15 @@ components:
           type: integer
           minimum: 1
           maximum: 5
+        needs_approval:
+          type: boolean
+          default: false
+          description: >-
+            I let people in. Only for a tier that costs nothing. It has to stand
+            above every tier that does not ask, free or for money, in all rooms, and
+            above everybody whom I have not let in, because whoever has a level has
+            everything below it; 400 with the reason otherwise. Nobody else sees who
+            has it, and what is made for it is not in search.
         perks:
           type: array
           items:
@@ -3393,6 +3407,266 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
 
+  /_mm/client/v1/tiers/{tier_id}/request:
+    post:
+      operationId: askForTier
+      tags: [monetization-viewer]
+      summary: Ask to be let into a free tier
+      description: |
+        For a tier with `needs_approval`. The request waits until its creator
+        answers; asking again changes the note. At most 10 times an hour. 403 for
+        somebody the creator has blocked, 409 for somebody who has the tier or one
+        above it.
+      security:
+        - mm_jwt: []
+      parameters:
+        - name: tier_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                note:
+                  type: string
+                  description: Who I am, for the creator. Cut off after 200 characters.
+      responses:
+        "200":
+          description: The request waits.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [waiting]
+                properties:
+                  waiting:
+                    type: boolean
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Has the tier already (`MM_ALREADY_SUBSCRIBED`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+    delete:
+      operationId: takeBackTierRequest
+      tags: [monetization-viewer]
+      summary: Take my request back
+      security:
+        - mm_jwt: []
+      parameters:
+        - name: tier_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: There is no such request any more.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /_mm/client/v1/me/tier-requests:
+    get:
+      operationId: listMyTierRequests
+      tags: [monetization-viewer]
+      summary: The free tiers I have asked for
+      description: Only those that wait for an answer. A no is not told; the request is gone.
+      security:
+        - mm_jwt: []
+      responses:
+        "200":
+          description: The newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [requests]
+                properties:
+                  requests:
+                    type: array
+                    items:
+                      type: object
+                      required: [tier_id, tier_name, creator_user_id, asked_at]
+                      properties:
+                        tier_id:
+                          type: string
+                          format: uuid
+                        tier_name:
+                          type: string
+                        creator_user_id:
+                          type: string
+                        note:
+                          type: string
+                          nullable: true
+                        asked_at:
+                          type: integer
+                          format: int64
+                          description: Unix seconds.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /_mm/client/v1/creator/me/tier-requests:
+    get:
+      operationId: listTierRequestsToMe
+      tags: [monetization-creator]
+      summary: Who asks to be let into my free tiers
+      security:
+        - mm_jwt: []
+      responses:
+        "200":
+          description: The oldest first, at most 200.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [requests]
+                properties:
+                  requests:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, user_id, tier_id, tier_name, tier_level, asked_at]
+                      properties:
+                        id:
+                          type: string
+                          format: uuid
+                        user_id:
+                          type: string
+                        tier_id:
+                          type: string
+                          format: uuid
+                        tier_name:
+                          type: string
+                        tier_level:
+                          type: integer
+                        note:
+                          type: string
+                          nullable: true
+                          description: As it was typed, not escaped.
+                        asked_at:
+                          type: integer
+                          format: int64
+                          description: Unix seconds.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /_mm/client/v1/creator/me/tier-requests/{id}/accept:
+    post:
+      operationId: acceptTierRequest
+      tags: [monetization-creator]
+      summary: Let somebody in
+      description: |
+        They have the tier at once, and the bot tells them. Whoever has a free tier of
+        mine below this one is moved to it. 409 for somebody who pays for one of my
+        tiers: a free one would take that away. When it does not work the request
+        stays.
+      security:
+        - mm_jwt: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: They are in.
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "402":
+          description: >-
+            They have an unfinished payment for another tier of mine that could not
+            be closed (`MM_PAYMENT_FAILED`); try again.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: I have blocked them (`MM_PERMISSION_DENIED`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: >-
+            Pays for another tier, or has one that opens as much
+            (`MM_ALREADY_SUBSCRIBED`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /_mm/client/v1/creator/me/tier-requests/{id}/decline:
+    post:
+      operationId: declineTierRequest
+      tags: [monetization-creator]
+      summary: Do not let somebody in
+      description: The request is gone. Nobody is told, and it can be made again.
+      security:
+        - mm_jwt: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: The request is gone.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /_mm/client/v1/creator/me/subscribers/{id}/remove:
+    post:
+      operationId: removeFreeSubscriber
+      tags: [monetization-creator]
+      summary: Take somebody out of a free tier
+      description: |
+        Ends their free subscription to me at once. 404 for one that is paid for:
+        that is not ended like this.
+      security:
+        - mm_jwt: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The id of the subscription.
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: They are out.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
   /_mm/client/v1/me/web-page:
     get:
       operationId: getMyWebPage
@@ -4763,8 +5037,9 @@ paths:
       tags: [monetization-creator]
       summary: Update a subscription tier
       description: |
-        Updates name, description, or perks of an existing tier. Price and tier level
-        cannot be changed after creation (create a new tier instead).
+        Updates name, description, or perks of an existing tier, and who can join one
+        that costs nothing. Price and tier level cannot be changed after creation
+        (create a new tier instead).
       security:
         - mm_jwt: []
       parameters:
@@ -4803,6 +5078,11 @@ paths:
                     no query or fragment; any other URL there is refused with 400
                     MM_INVALID_REQUEST. Upload an image with
                     POST /creator/tiers/{tier_id}/badge to get one on this server.
+                needs_approval:
+                  type: boolean
+                  description: >-
+                    As in CreateTierRequest. Omit to leave it as it is. Whoever has
+                    the tier keeps it.
       responses:
         "200":
           description: Tier updated.
@@ -5017,7 +5297,9 @@ paths:
 
         **A tier that costs nothing** starts at once, without Stripe, and goes on
         until it is cancelled; the cancel ends it at once. Somebody the creator
-        has blocked is refused with 403 `MM_PERMISSION_DENIED`. A free
+        has blocked is refused with 403 `MM_PERMISSION_DENIED`, and so is
+        everybody when the tier has `needs_approval`: ask with
+        POST /tiers/{tier_id}/request. A free
         subscription and one for money are not changed into each other: cancel
         the one and take the other.
 
@@ -5041,6 +5323,8 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "409":
           description: |
             `MM_ALREADY_SUBSCRIBED`: the viewer already has a live (`active` or
@@ -5152,7 +5436,8 @@ paths:
         subscription already ended, starts a fresh checkout on the same tier
         through the standard web checkout and returns its `checkout_url`
         (purchases are web-checkout only; there is no store billing). One to a
-        tier that costs nothing starts again at once, with `checkout_url` null.
+        tier that costs nothing starts again at once, with `checkout_url` null,
+        unless the tier has `needs_approval`: 403, ask again.
         The subscription keeps its `subscription_id`.
       security:
         - mm_jwt: []
@@ -5183,6 +5468,8 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
 
@@ -5196,7 +5483,8 @@ paths:
         same rooms: a tier for all of the creator's rooms and a room's own tier are
         two subscriptions, so a change between them is refused with 400.
         Stripe prorates the change; the local tier follows immediately and
-        the `customer.subscription.updated` webhook re-syncs it.
+        the `customer.subscription.updated` webhook re-syncs it. 403 for a tier with
+        `needs_approval`: ask for it, and the creator's yes moves the subscription.
       security:
         - mm_jwt: []
       parameters:
@@ -5239,6 +5527,8 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
 

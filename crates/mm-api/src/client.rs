@@ -1709,8 +1709,27 @@ pub(crate) async fn stream_content_gate(
     gate.db.get_content_gate("stream", &stream.id).await
 }
 
+/// Without subscriptions nobody is asked for a tier: what costs money elsewhere is free here. Not
+/// what a creator has made only for people they let in. It was never about money, and nobody can
+/// show now that they were let in.
+fn closed_without_tiers() -> MMError {
+    MMError::api(
+        ErrorCode::TierTooLow,
+        "This is only for people whom its creator has let in, and tiers are switched off on this server",
+    )
+}
+
+/// [`closed_without_tiers`] for a recording. Its own tier is the whole answer, it includes the
+/// stream's from the start.
+async fn refuse_if_closed(pool: &sqlx::PgPool, recording: &Recording) -> Result<(), MMError> {
+    let (host, tier) = (&recording.host_user_id, recording.min_tier_level);
+    let closed = mm_db::monetization_db::only_let_in(pool, host, tier).await?;
+    if closed { Err(closed_without_tiers()) } else { Ok(()) }
+}
+
 /// Does `caller`, not the host, have what the stream asks for? A server that sells nothing asks
-/// for nothing. An error that is not one of these refusals means that it could not be found out:
+/// for nothing, but see [`closed_without_tiers`]. An error that is not one of these refusals means
+/// that it could not be found out:
 ///
 /// * The [`stream_content_gate`]: 402 `MM_CONTENT_GATED` without a subscription to the creator,
 ///   403 `MM_INSUFFICIENT_TIER` below its level.
@@ -1726,7 +1745,8 @@ pub(crate) async fn require_tier(
     caller: &str,
 ) -> Result<(), MMError> {
     let Some(entitlements) = gate.entitlements else {
-        return Ok(());
+        let closed = mm_db::monetization_db::stream_only_let_in(gate.share_pool, &stream.id).await?;
+        return if closed { Err(closed_without_tiers()) } else { Ok(()) };
     };
     let subscription = async |creator: &str| {
         entitlements
@@ -1896,7 +1916,8 @@ async fn redeem_share_grant(
 /// anonymous viewer has no account to subscribe with, so a stream with
 /// `min_tier_level > 0`, or a legacy `mm_content_gates` row while
 /// monetization is on, is 402 `MM_CONTENT_GATED` — paying the Lightning
-/// paywall price (slice 2) does not lift a subscription gate either.
+/// paywall price (slice 2) does not lift a subscription gate either. The
+/// same for one that is only for people its host lets in, monetization or not.
 /// The sats price is checked separately ([`require_paywall_admission`]).
 pub(crate) async fn reject_public_stream_tier_gate(
     gate: &ViewerGate<'_>,
@@ -1920,6 +1941,15 @@ pub(crate) async fn reject_public_stream_tier_gate(
                 "This stream requires a tier {} subscription to the creator",
                 content_gate.min_tier_level
             ),
+        )
+        .into());
+    }
+    if !gate.monetization_enabled
+        && mm_db::monetization_db::stream_only_let_in(gate.share_pool, &stream.id).await?
+    {
+        return Err(MMError::api(
+            ErrorCode::ContentGated,
+            "This stream is only for people whom its creator has let in",
         )
         .into());
     }
@@ -6484,7 +6514,8 @@ async fn is_entitled_to_recording(
         return true;
     }
     let Some(entitlement_service) = state.entitlement_service.as_ref() else {
-        return true; // monetization disabled — fail open
+        // Monetization disabled: open, but for what is only for people let in.
+        return refuse_if_closed(&state.db_pool, recording).await.is_ok();
     };
     // FREE recordings (min_tier_level NULL or 0) are watchable by anyone in the
     // room — a "for all" broadcast yields a "for all" recording, mirroring the
@@ -6729,6 +6760,9 @@ async fn get_recording(
     // to free content wrongly blocked plain channel members whose Spectator
     // tier grants can_join_live but not can_watch_recordings.
     // Unmonetized rooms fail open to spectator perms.
+    if state.entitlement_service.is_none() && auth.user_id.0 != recording.host_user_id {
+        refuse_if_closed(&state.db_pool, &recording).await?;
+    }
     if recording_is_tier_gated(recording.min_tier_level)
         && let Some(min) = recording.min_tier_level
         && state.entitlement_service.is_some()

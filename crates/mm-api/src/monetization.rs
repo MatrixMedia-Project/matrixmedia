@@ -26,6 +26,7 @@ use crate::middleware::{AuthUser, tier_gate};
 use crate::return_pages::{self, CheckoutKind};
 use crate::state::SharedState;
 use crate::stripe_accounts;
+use crate::tier_requests::{check_ladder, hold_ladder, only_free_tiers_ask, set_needs_approval};
 use mm_core::error::{ErrorCode, MMError};
 use mm_core::permissions::TierPermissions;
 use mm_core::types::{StreamId, UserId};
@@ -3384,6 +3385,9 @@ pub struct CreateTierRequest {
     pub description: Option<String>,
     pub tier_level: i32,
     pub price_cents: i64,
+    /// The creator lets people in. Only for a tier that costs nothing.
+    #[serde(default)]
+    pub needs_approval: bool,
     pub currency: Option<String>,
     pub perks: Option<Vec<String>>,
     /// Per-tier capability permissions (V027). Omitted = all-false
@@ -3413,6 +3417,8 @@ pub struct TierResponse {
     pub stripe_price_id: Option<String>,
     pub badge_url: Option<String>,
     pub perks: Vec<String>,
+    /// Free, and the creator lets people in: ask with `POST /tiers/{id}/request`.
+    pub needs_approval: bool,
     pub permissions: TierPermissions,
     pub active: bool,
     pub created_at: String,
@@ -3492,24 +3498,35 @@ pub async fn create_tier(
         }
     }
 
+    if req.needs_approval && !is_free {
+        return Err(only_free_tiers_ask().into());
+    }
     let perks = req.perks.unwrap_or_default();
+    // Default = all-false (deny) when omitted.
+    let permissions = req.permissions.unwrap_or_default();
+    let permissions_value = serde_json::to_value(permissions)
+        .map_err(|e| MMError::Internal(format!("Failed to serialize permissions: {e}")))?;
     let perks_value = serde_json::to_value(&perks)
         .map_err(|e| MMError::Internal(format!("Failed to serialize perks: {e}")))?;
 
-    // Insert tier via unified Database trait (room-scoped).
-    let tier = state
-        .db
-        .create_subscription_tier(
-            user_id,
-            req.room_id.as_deref(),
-            req.tier_level,
-            &req.name,
-            req.price_cents,
-            Some(&perks_value),
-            req.description.as_deref(),
-            req.badge_url.as_deref(),
-        )
-        .await?;
+    let pool = payments_pool(&state)?;
+    let mut tx = pool.begin().await.map_err(|e| MMError::Database(e.to_string()))?;
+    hold_ladder(&mut tx, user_id).await?;
+    check_ladder(&mut tx, user_id, req.tier_level, req.needs_approval, None).await?;
+    let new = mm_db::monetization_db::NewTier {
+        creator_user_id: user_id,
+        room_id: req.room_id.as_deref(),
+        tier_level: req.tier_level,
+        name: &req.name,
+        price_cents: req.price_cents,
+        perks: perks_value,
+        description: req.description.as_deref(),
+        badge_url: req.badge_url.as_deref(),
+        permissions: permissions_value,
+        needs_approval: req.needs_approval,
+    };
+    let tier = mm_db::monetization_db::insert_tier(&mut tx, &new).await?;
+    tx.commit().await.map_err(|e| MMError::Database(e.to_string()))?;
 
     // A real Stripe Price on the creator's account in direct mode (the request
     // fails, and the tier is withdrawn, when Stripe refuses it); in destination
@@ -3520,39 +3537,6 @@ pub async fn create_tier(
 
     let result_perks: Vec<String> =
         serde_json::from_value(tier.perks_json.clone()).unwrap_or_default();
-
-    // Persist the tier's permission blob when the creator supplied one
-    // (V027). Default = all-false (deny) when omitted.
-    //
-    // This write used to be `let _ = ...`: a failure left the row at the column
-    // default '{}', which deserializes to deny-all. That was masked because
-    // V027's backfill re-flipped every '{}' row to permissive on the next reboot.
-    // With migrations now apply-once (mm_schema_migrations) that masking is gone,
-    // so a silent failure here would leave a genuinely broken tier. Fail loudly:
-    // the tier row already exists, so we surface the error rather than returning a
-    // success that describes permissions the database does not actually hold.
-    let permissions = req.permissions.unwrap_or_default();
-    if let Ok(pool) = payments_pool(&state) {
-        let perm_json = serde_json::to_value(&permissions).map_err(|e| {
-            tracing::error!(tier_id = %tier.id, error = %e, "serializing tier permissions failed");
-            MMError::api(ErrorCode::Internal, "failed to serialize tier permissions")
-        })?;
-
-        sqlx::query("UPDATE mm_subscription_tiers SET permissions = $1 WHERE id = $2")
-            .bind(perm_json)
-            .bind(tier.id)
-            .execute(pool)
-            .await
-            .map_err(|e| {
-                tracing::error!(
-                    tier_id = %tier.id,
-                    error = %e,
-                    "persisting tier permissions failed — tier exists but its permissions are \
-                     still at the '{{}}' default (deny-all); it must be updated explicitly"
-                );
-                MMError::api(ErrorCode::Internal, "failed to persist tier permissions")
-            })?;
-    }
 
     Ok(Json(TierResponse {
         id: tier.id,
@@ -3566,6 +3550,7 @@ pub async fn create_tier(
         stripe_price_id,
         badge_url: tier.badge_url,
         perks: result_perks,
+        needs_approval: req.needs_approval,
         permissions,
         active: tier.is_active,
         created_at: tier.created_at.to_rfc3339(),
@@ -3612,9 +3597,13 @@ pub struct UpdateTierRequest {
     /// Replace the chat badge image URL: an https:// URL, or "" to clear. Omitted = leave untouched.
     /// On this server's own host only an uploaded badge image's URL is accepted.
     pub badge_url: Option<String>,
+    /// Whether the creator lets people in, for a tier that costs nothing. Omitted = as it is.
+    /// Whoever has the tier keeps it.
+    pub needs_approval: Option<bool>,
 }
 
-/// Update a subscription tier's display fields (name, description, perks).
+/// Update a subscription tier's display fields (name, description, perks), and
+/// who can join a free one.
 ///
 /// Price and tier_level are immutable after creation (Stripe constraint).
 pub async fn update_tier(
@@ -3633,7 +3622,7 @@ pub async fn update_tier(
     // Fetch existing tier and verify ownership.
     let tier = sqlx::query_as::<_, TierRow>(
         "SELECT id, creator_user_id, room_id, name, description, tier_level, price_cents, currency,
-                stripe_price_id, perks_json, badge_url, is_active, created_at
+                stripe_price_id, perks_json, badge_url, needs_approval, is_active, created_at
          FROM mm_subscription_tiers
          WHERE id = $1",
     )
@@ -3664,6 +3653,10 @@ pub async fn update_tier(
         None => None,
     };
 
+    let mut tx = pool.begin().await.map_err(|e| MMError::Database(e.to_string()))?;
+    if let Some(needs_approval) = req.needs_approval {
+        set_needs_approval(&mut tx, user_id, tier_id, needs_approval).await?;
+    }
     sqlx::query(
         "UPDATE mm_subscription_tiers
          SET name = $1, description = $2, perks_json = $3,
@@ -3677,9 +3670,10 @@ pub async fn update_tier(
     .bind(tier_id)
     .bind(&new_permissions_json)
     .bind(req.badge_url.as_deref())
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
+    tx.commit().await.map_err(|e| MMError::Database(e.to_string()))?;
 
     let perks: Vec<String> = serde_json::from_value(new_perks_json).unwrap_or_default();
 
@@ -3704,6 +3698,7 @@ pub async fn update_tier(
         stripe_price_id: tier.stripe_price_id,
         badge_url: req.badge_url.clone().or(tier.badge_url),
         perks,
+        needs_approval: req.needs_approval.unwrap_or(tier.needs_approval),
         permissions,
         active: tier.is_active,
         created_at: tier.created_at.to_rfc3339(),
@@ -3730,7 +3725,7 @@ pub async fn delete_tier(
     // Verify ownership.
     let tier = sqlx::query_as::<_, TierRow>(
         "SELECT id, creator_user_id, room_id, name, description, tier_level, price_cents, currency,
-                stripe_price_id, perks_json, is_active, created_at
+                stripe_price_id, perks_json, needs_approval, is_active, created_at
          FROM mm_subscription_tiers
          WHERE id = $1",
     )
@@ -3748,7 +3743,7 @@ pub async fn delete_tier(
         .into());
     }
 
-    // Together, see `hold_tier`.
+    // Together, see `enter_free`.
     let mut tx = pool.begin().await.map_err(|e| MMError::Database(e.to_string()))?;
     sqlx::query(
         "UPDATE mm_subscription_tiers SET is_active = false, updated_at = now() WHERE id = $1",
@@ -3766,6 +3761,11 @@ pub async fn delete_tier(
     .fetch_all(&mut *tx)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?;
+    sqlx::query("DELETE FROM mm_tier_requests WHERE tier_id = $1")
+        .bind(tier_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?;
     tx.commit().await.map_err(|e| MMError::Database(e.to_string()))?;
     for row in &ended {
         subscription_changed(&state, row).await;
@@ -3804,7 +3804,8 @@ pub async fn list_creator_tiers(
 
     let mut rows = sqlx::query_as::<_, TierRow>(
         "SELECT id, creator_user_id, room_id, name, description, tier_level, price_cents,
-                currency, stripe_price_id, perks_json, permissions, badge_url, is_active, created_at
+                currency, stripe_price_id, perks_json, permissions, badge_url, needs_approval,
+                is_active, created_at
          FROM mm_subscription_tiers
          WHERE (creator_user_id = $1 OR (creator_user_id IS NULL AND starts_with($1, '!')))
            AND room_id IS NULL AND is_active = true
@@ -3845,6 +3846,7 @@ pub async fn list_creator_tiers(
                 stripe_price_id: r.stripe_price_id,
                 badge_url: r.badge_url,
                 perks,
+                needs_approval: r.needs_approval,
                 permissions,
                 active: r.is_active,
                 created_at: r.created_at.to_rfc3339(),
@@ -3898,6 +3900,8 @@ struct ExistingSubRow {
     in_scope: bool,
     /// Its last checkout is older than any checkout can be paid.
     checkout_is_over: bool,
+    is_free: bool,
+    tier_level: i32,
 }
 
 /// A condition on a subscription row aliased `s`: the creator disconnected
@@ -4059,7 +4063,8 @@ async fn close_previous_checkout(
 
 /// Subscribe to a creator's tier. Creates a Stripe Checkout session in
 /// subscription mode and returns the checkout URL. A tier that costs nothing
-/// starts at once, without Stripe ([`start_free`]).
+/// starts at once, without Stripe ([`start_free`]); 403 when its creator lets
+/// people in, who ask first (`tier_requests`).
 ///
 /// A viewer has at most one subscription row per (creator, room scope), and
 /// the scope is the tier's: its room, or all of the creator's rooms for a
@@ -4093,18 +4098,7 @@ async fn subscribe(
     let pool = payments_pool(&state)?;
     let user_id = auth.user_id.0.as_str();
 
-    // Fetch the tier. The Spectator level (0) says what everybody may do.
-    let tier = sqlx::query_as::<_, TierRow>(
-        "SELECT id, creator_user_id, room_id, name, description, tier_level, price_cents, currency,
-                stripe_price_id, perks_json, is_active, created_at
-         FROM mm_subscription_tiers
-         WHERE id = $1 AND is_active = true AND tier_level > 0",
-    )
-    .bind(tier_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| MMError::Database(e.to_string()))?
-    .ok_or_else(|| MMError::api(ErrorCode::NotFound, "Tier not found or inactive"))?;
+    let tier = offered_tier(pool, tier_id).await?;
     let is_free = tier.price_cents == 0;
     if !is_free {
         require_subscription_sale(&state, from)?;
@@ -4122,10 +4116,21 @@ async fn subscribe(
     refuse_closed_creator(&state, creator_user_id).await?;
 
     let db = db(&state);
-    let paid_to = if is_free { None } else { Some(who_is_paid(db, creator_user_id).await?) };
-    if is_free && db.is_blocked_by(creator_user_id, user_id).await? {
-        return Err(MMError::api(ErrorCode::PermissionDenied, "blocked by creator").into());
+    if is_free {
+        if db.is_blocked_by(creator_user_id, user_id).await? {
+            return Err(MMError::api(ErrorCode::PermissionDenied, "blocked by creator").into());
+        }
+        let held = held_rows(&state, pool, &tier, creator_user_id, user_id, resumes).await?;
+        if let Some(row) = held.iter().find(|row| is_live_subscription_status(&row.status)) {
+            return Err(already_subscribed(row.cancel_at_period_end).into());
+        }
+        // `enter_free` says so for certain. Here it is said before anything is closed at Stripe.
+        if tier.needs_approval {
+            return Err(ask_first().into());
+        }
+        return Ok(Json(join_free(&state, pool, &tier, user_id, &held, Door::Open).await?));
     }
+    let (creator, stripe_account_id) = who_is_paid(db, creator_user_id).await?;
 
     // V047 sandbox: allowlisted users run against the mock provider on this
     // same server (real entitlement path, simulated money). Flag-read
@@ -4144,69 +4149,12 @@ async fn subscribe(
     // locked stream) and once without (Android's subscribe sheet).
     let scope = tier.room_id.as_deref();
 
-    // One row per (subscriber, creator, room scope): V025's unique index
-    // covers EVERY status, so a repeat subscribe must never INSERT blindly.
-    // Looked up BEFORE the provider call, so a refusal leaves no checkout
-    // session behind. Older rows count by their tier's scope too: they can hold
-    // a creator-wide tier under the room it was bought in, or a room's tier
-    // under none. A new checkout reuses the first: the row a resume names, then
-    // the row of this very scope.
-    let mut held = sqlx::query_as::<_, ExistingSubRow>(&format!(
-        "SELECT s.id, s.status, s.cancel_at_period_end, s.stripe_subscription_id,
-                s.stripe_account_id, s.is_mock,
-                s.disconnect_notice_sent_at IS NOT NULL AS disconnected,
-                {ACCOUNT_DEAUTHORIZED_SQL} AS account_deauthorized,
-                COALESCE(s.room_id, '') = COALESCE($3, '') AS in_scope,
-                s.updated_at < now() - make_interval(secs => {CHECKOUT_SESSION_MAX_AGE_SECS}) AS checkout_is_over
-         FROM mm_subscriptions s
-         JOIN mm_subscription_tiers t ON t.id = s.tier_id
-         WHERE s.subscriber_user_id = $1
-           AND s.creator_user_id = $2
-           AND COALESCE($3, '') IN (COALESCE(s.room_id, ''), COALESCE(t.room_id, ''))
-         ORDER BY (s.id = $4) IS TRUE DESC,
-                  (COALESCE(s.room_id, '') = COALESCE($3, '')) DESC, s.updated_at DESC"
-    ))
-    .bind(user_id)
-    .bind(creator_user_id)
-    .bind(scope)
-    .bind(resumes)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| MMError::Database(e.to_string()))?;
-    for row in &mut held {
-        // A pending cancel past its period end has ended, so it no longer
-        // blocks a new subscribe.
-        end_lapsed_cancellation(&state, pool, row.id).await?;
-        row.status = sqlx::query_scalar("SELECT status FROM mm_subscriptions WHERE id = $1")
-            .bind(row.id)
-            .fetch_one(pool)
-            .await
-            .map_err(|e| MMError::Database(e.to_string()))?;
-    }
+    let held = held_rows(&state, pool, &tier, creator_user_id, user_id, resumes).await?;
     if let Some(row) = held.iter().find(|row| is_live_subscription_status(&row.status)) {
         return Err(already_subscribed(row.cancel_at_period_end).into());
     }
-    let mut all_closed = true;
     for row in &held {
-        all_closed &= close_previous_checkout(&state, row).await?;
-    }
-    // A free tier needs no checkout, and leaves no trace of the last one: paid afterwards, Stripe
-    // would charge for something nothing here knows of. A new checkout goes ahead: its payment, or
-    // that of the old one, still finds the row.
-    if is_free {
-        if !all_closed {
-            return Err(MMError::api(
-                ErrorCode::PaymentFailed,
-                "An earlier payment for this creator is still open and could not be closed; try again",
-            )
-            .into());
-        }
-        // The same for a subscription that has ended here, and that Stripe may still know.
-        for row in held.iter().filter(|r| !(r.is_mock || r.disconnected || r.account_deauthorized)) {
-            if let Some(id) = &row.stripe_subscription_id {
-                cancel_at_stripe_now(&state, id, row.stripe_account_id.as_deref()).await?;
-            }
-        }
+        close_previous_checkout(&state, row).await?;
     }
     let existing = held.first();
     // The reused row moves to the tier's scope, unless another ended row has
@@ -4218,13 +4166,6 @@ async fn subscribe(
     // metadata, the return pages and the mock settle path all name the row
     // the viewer already has.
     let subscription_id = existing.map_or_else(Uuid::new_v4, |row| row.id);
-    let Some((creator, stripe_account_id)) = paid_to else {
-        let on = existing.map(|row| Reuse {
-            moves: scope_is_free,
-            closed_checkout: row.stripe_subscription_id.as_deref(),
-        });
-        return Ok(start_free(&state, pool, &tier, user_id, subscription_id, on).await?);
-    };
     let mut metadata = std::collections::HashMap::with_capacity(5);
     metadata.insert("subscription_id".to_owned(), subscription_id.to_string());
     metadata.insert("subscriber_user_id".to_owned(), user_id.to_owned());
@@ -4439,12 +4380,177 @@ async fn who_is_paid(
     Ok((profile, account))
 }
 
+/// A tier that somebody can subscribe to. The Spectator level (0) says what everybody may do.
+async fn offered_tier(pool: &PgPool, tier_id: Uuid) -> Result<TierRow, MMError> {
+    sqlx::query_as::<_, TierRow>(
+        "SELECT id, creator_user_id, room_id, name, description, tier_level, price_cents, currency,
+                stripe_price_id, perks_json, needs_approval, is_active, created_at
+         FROM mm_subscription_tiers
+         WHERE id = $1 AND is_active = true AND tier_level > 0",
+    )
+    .bind(tier_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?
+    .ok_or_else(|| MMError::api(ErrorCode::NotFound, "Tier not found or inactive"))
+}
+
+/// What somebody has or had where `tier` counts.
+///
+/// One row per (subscriber, creator, room scope): V025's unique index covers EVERY status, so a
+/// repeat subscribe must never INSERT blindly. Looked up BEFORE the provider call, so a refusal
+/// leaves no checkout session behind. Older rows count by their tier's scope too: they can hold
+/// a creator-wide tier under the room it was bought in, or a room's tier under none. A new
+/// subscription reuses the first: the row a resume names, then the row of this very scope.
+async fn held_rows(
+    state: &SharedState,
+    pool: &PgPool,
+    tier: &TierRow,
+    creator_user_id: &str,
+    user_id: &str,
+    resumes: Option<Uuid>,
+) -> Result<Vec<ExistingSubRow>, MMError> {
+    let mut held = sqlx::query_as::<_, ExistingSubRow>(&format!(
+        "SELECT s.id, s.status, s.cancel_at_period_end, s.stripe_subscription_id,
+                s.stripe_account_id, s.is_mock,
+                s.disconnect_notice_sent_at IS NOT NULL AS disconnected,
+                {ACCOUNT_DEAUTHORIZED_SQL} AS account_deauthorized,
+                COALESCE(s.room_id, '') = COALESCE($3, '') AS in_scope,
+                s.updated_at < now() - make_interval(secs => {CHECKOUT_SESSION_MAX_AGE_SECS}) AS checkout_is_over,
+                s.is_free, t.tier_level
+         FROM mm_subscriptions s
+         JOIN mm_subscription_tiers t ON t.id = s.tier_id
+         WHERE s.subscriber_user_id = $1
+           AND s.creator_user_id = $2
+           AND COALESCE($3, '') IN (COALESCE(s.room_id, ''), COALESCE(t.room_id, ''))
+         ORDER BY (s.id = $4) IS TRUE DESC,
+                  (COALESCE(s.room_id, '') = COALESCE($3, '')) DESC, s.updated_at DESC"
+    ))
+    .bind(user_id)
+    .bind(creator_user_id)
+    .bind(tier.room_id.as_deref())
+    .bind(resumes)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
+    for row in &mut held {
+        // A pending cancel past its period end has ended, so it no longer
+        // blocks a new subscribe.
+        end_lapsed_cancellation(state, pool, row.id).await?;
+        row.status = sqlx::query_scalar("SELECT status FROM mm_subscriptions WHERE id = $1")
+            .bind(row.id)
+            .fetch_one(pool)
+            .await
+            .map_err(|e| MMError::Database(e.to_string()))?;
+    }
+    Ok(held)
+}
+
+/// Gives `who` the free `tier`, on the first of the ended rows they have there, or on a new one.
+async fn join_free(
+    state: &SharedState,
+    pool: &PgPool,
+    tier: &TierRow,
+    who: &str,
+    held: &[ExistingSubRow],
+    door: Door,
+) -> Result<CreateSubscriptionResponse, MMError> {
+    // It needs no checkout, and leaves no trace of the last one: paid afterwards, Stripe would
+    // charge for something nothing here knows of.
+    let mut all_closed = true;
+    for row in held {
+        all_closed &= close_previous_checkout(state, row).await?;
+    }
+    if !all_closed {
+        return Err(MMError::api(
+            ErrorCode::PaymentFailed,
+            "An earlier payment for this creator is still open and could not be closed; try again",
+        ));
+    }
+    // The same for a subscription that has ended here, and that Stripe may still know.
+    for row in held.iter().filter(|r| !(r.is_mock || r.disconnected || r.account_deauthorized)) {
+        if let Some(id) = &row.stripe_subscription_id {
+            cancel_at_stripe_now(state, id, row.stripe_account_id.as_deref()).await?;
+        }
+    }
+    let on = held.first().map(|row| Reuse {
+        id: row.id,
+        moves: !held.iter().skip(1).any(|row| row.in_scope),
+        closed_checkout: row.stripe_subscription_id.as_deref(),
+    });
+    start_free(state, pool, tier, who, on, door).await
+}
+
+/// The creator of the free tier has said yes to `who`. Whoever has another free tier of theirs is
+/// moved to it. The name of the tier.
+pub(crate) async fn let_in(
+    state: &SharedState,
+    tier_id: Uuid,
+    who: &str,
+) -> Result<String, MMError> {
+    let pool = payments_pool(state)?;
+    let tier = offered_tier(pool, tier_id).await?;
+    let creator = tier
+        .creator_user_id
+        .as_deref()
+        .ok_or_else(|| MMError::api(ErrorCode::NotFound, "Tier not found or inactive"))?;
+    refuse_closed_creator(state, creator).await?;
+    if crate::closed_accounts::is_closed(pool, who).await? {
+        return Err(MMError::api(ErrorCode::NotFound, "Their account is closed"));
+    }
+    let held = held_rows(state, pool, &tier, creator, who, None).await?;
+    match held.iter().find(|row| is_live_subscription_status(&row.status)) {
+        None => {
+            join_free(state, pool, &tier, who, &held, Door::LetIn).await?;
+        }
+        Some(row) if row.is_free && row.tier_level >= tier.tier_level => {
+            return Err(MMError::api(
+                ErrorCode::AlreadySubscribed,
+                "They have a tier of yours already that opens as much or more",
+            ));
+        }
+        Some(row) if row.is_free => {
+            move_free(state, pool, row.id, tier.id, who, Door::LetIn).await?;
+        }
+        Some(_) => {
+            return Err(MMError::api(
+                ErrorCode::AlreadySubscribed,
+                "They pay for another tier of yours; a free one would take that away",
+            ));
+        }
+    }
+    Ok(tier.name)
+}
+
+/// The creator ends a free subscription to them. `false`: there is none with this id.
+pub(crate) async fn take_out(
+    state: &SharedState,
+    creator: &str,
+    subscription_id: Uuid,
+) -> Result<bool, MMError> {
+    let ended = sqlx::query_as::<_, SubscriptionChangeRow>(
+        "UPDATE mm_subscriptions SET status = 'cancelled', cancelled_at = now(), updated_at = now()
+         WHERE id = $1 AND creator_user_id = $2 AND is_free AND status = 'active'
+         RETURNING id, subscriber_user_id, creator_user_id",
+    )
+    .bind(subscription_id)
+    .bind(creator)
+    .fetch_optional(payments_pool(state)?)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
+    if let Some(row) = &ended {
+        subscription_changed(state, row).await;
+    }
+    Ok(ended.is_some())
+}
+
 /// How far ahead the end of a free subscription stands, as if it were paid every month: whoever
 /// asks about access looks at it.
 const FREE_PERIOD: chrono::Duration = chrono::Duration::days(30);
 
 /// The ended row a free subscription starts on.
 struct Reuse<'a> {
+    id: Uuid,
     /// It moves to the rooms of the tier.
     moves: bool,
     /// What it held of Stripe when that was closed. With anything else in it, another subscribe
@@ -4452,18 +4558,105 @@ struct Reuse<'a> {
     closed_checkout: Option<&'a str>,
 }
 
-/// Holds the free tier until the end of `tx`, so that [`delete_tier`] either comes first, and
-/// then it is not found, or ends what starts here as well.
-async fn hold_tier(tx: &mut sqlx::PgConnection, tier_id: Uuid) -> Result<(), MMError> {
-    sqlx::query_scalar::<_, Uuid>(
-        "SELECT id FROM mm_subscription_tiers WHERE id = $1 AND is_active FOR SHARE",
+/// How somebody comes into a free tier.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Door {
+    /// By themselves: only when it is open to anybody.
+    Open,
+    /// The creator has said yes to their request.
+    LetIn,
+}
+
+/// The one door into a free tier, for whatever subscription is written in `tx`. It holds the tier
+/// until then: [`delete_tier`] either comes first, and then the tier is not found, or ends what
+/// starts here as well. The request is used up here, with those for tiers below. Somebody who took
+/// it back, or whom the creator blocked meanwhile, has none, and is not let in.
+async fn enter_free(
+    tx: &mut sqlx::PgConnection,
+    tier_id: Uuid,
+    who: &str,
+    door: Door,
+) -> Result<(), MMError> {
+    let (creator, level, needs_approval): (String, i32, bool) = sqlx::query_as(
+        "SELECT creator_user_id, tier_level, needs_approval FROM mm_subscription_tiers
+          WHERE id = $1 AND is_active AND creator_user_id IS NOT NULL FOR SHARE",
     )
     .bind(tier_id)
-    .fetch_optional(tx)
+    .fetch_optional(&mut *tx)
     .await
     .map_err(|e| MMError::Database(e.to_string()))?
-    .map(|_| ())
-    .ok_or_else(|| MMError::api(ErrorCode::NotFound, "Tier not found or inactive"))
+    .ok_or_else(|| MMError::api(ErrorCode::NotFound, "Tier not found or inactive"))?;
+    if needs_approval && door == Door::Open {
+        return Err(ask_first());
+    }
+    let asked: Vec<Uuid> = sqlx::query_scalar(
+        "DELETE FROM mm_tier_requests r USING mm_subscription_tiers t
+          WHERE t.id = r.tier_id AND r.subscriber_user_id = $1 AND r.creator_user_id = $2
+            AND t.tier_level <= $3
+          RETURNING r.tier_id",
+    )
+    .bind(who)
+    .bind(&creator)
+    .bind(level)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
+    if door == Door::Open {
+        return Ok(());
+    }
+    if !asked.contains(&tier_id) {
+        return Err(MMError::api(ErrorCode::NotFound, "There is no such request"));
+    }
+    // Somebody can ask at the very moment they are blocked, and then the request stays.
+    let is_blocked: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM mm_creator_blocks
+                         WHERE creator_user_id = $1 AND blocked_user_id = $2)",
+    )
+    .bind(&creator)
+    .bind(who)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?;
+    if is_blocked {
+        return Err(MMError::api(ErrorCode::PermissionDenied, "You have blocked them"));
+    }
+    Ok(())
+}
+
+fn ask_first() -> MMError {
+    MMError::api(ErrorCode::PermissionDenied, "The creator lets people into this tier; ask to join")
+}
+
+/// Moves a running free subscription of `who` to another free tier.
+async fn move_free(
+    state: &SharedState,
+    pool: &PgPool,
+    subscription_id: Uuid,
+    tier_id: Uuid,
+    who: &str,
+    door: Door,
+) -> Result<(), MMError> {
+    let mut tx = pool.begin().await.map_err(|e| MMError::Database(e.to_string()))?;
+    enter_free(&mut tx, tier_id, who, door).await?;
+    let row = sqlx::query_as::<_, SubscriptionChangeRow>(
+        "UPDATE mm_subscriptions SET tier_id = $2, let_in = $3, updated_at = now()
+         WHERE id = $1 AND is_free AND status = 'active'
+         RETURNING id, subscriber_user_id, creator_user_id",
+    )
+    .bind(subscription_id)
+    .bind(tier_id)
+    .bind(door == Door::LetIn)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| MMError::Database(e.to_string()))?
+    .ok_or_else(changed_meanwhile)?;
+    tx.commit().await.map_err(|e| MMError::Database(e.to_string()))?;
+    subscription_changed(state, &row).await;
+    Ok(())
+}
+
+fn changed_meanwhile() -> MMError {
+    MMError::api(ErrorCode::InvalidRequest, "Subscription changed meanwhile; try again")
 }
 
 /// Start a subscription to a tier that costs nothing. Nobody has to confirm it, so it is active
@@ -4473,22 +4666,24 @@ async fn start_free(
     pool: &PgPool,
     tier: &TierRow,
     subscriber: &str,
-    subscription_id: Uuid,
     reuse: Option<Reuse<'_>>,
-) -> Result<Json<CreateSubscriptionResponse>, MMError> {
+    door: Door,
+) -> Result<CreateSubscriptionResponse, MMError> {
     let is_new = reuse.is_none();
+    let subscription_id = reuse.as_ref().map_or_else(Uuid::new_v4, |row| row.id);
     let mut tx = pool.begin().await.map_err(|e| MMError::Database(e.to_string()))?;
-    hold_tier(&mut tx, tier.id).await?;
+    enter_free(&mut tx, tier.id, subscriber, door).await?;
     let period_end = chrono::Utc::now() + FREE_PERIOD;
     let start = match reuse {
         // As for a new checkout: nothing of the last attempt stays, or a late event of Stripe
         // would find this row.
-        Some(Reuse { moves, closed_checkout }) => sqlx::query_as::<_, SubscriptionChangeRow>(
+        Some(Reuse { moves, closed_checkout, .. }) => sqlx::query_as::<_, SubscriptionChangeRow>(
             "UPDATE mm_subscriptions
              SET tier_id = $2,
                  room_id = CASE WHEN $5 THEN $3 ELSE room_id END,
                  status = 'active',
                  is_free = true,
+                 let_in = $7,
                  is_mock = false,
                  current_period_end = $4,
                  stripe_subscription_id = NULL,
@@ -4508,12 +4703,13 @@ async fn start_free(
         .bind(tier.room_id.as_deref())
         .bind(period_end)
         .bind(moves)
-        .bind(closed_checkout),
+        .bind(closed_checkout)
+        .bind(door == Door::LetIn),
         None => sqlx::query_as::<_, SubscriptionChangeRow>(
             "INSERT INTO mm_subscriptions
                 (id, subscriber_user_id, creator_user_id, room_id, tier_id, status, is_free,
-                 current_period_end)
-             VALUES ($1, $5, $6, $3, $2, 'active', true, $4)
+                 current_period_end, let_in)
+             VALUES ($1, $5, $6, $3, $2, 'active', true, $4, $7)
              RETURNING id, subscriber_user_id, creator_user_id",
         )
         .bind(subscription_id)
@@ -4521,13 +4717,14 @@ async fn start_free(
         .bind(tier.room_id.as_deref())
         .bind(period_end)
         .bind(subscriber)
-        .bind(tier.creator_user_id.as_deref()),
+        .bind(tier.creator_user_id.as_deref())
+        .bind(door == Door::LetIn),
     };
     let started = start.fetch_optional(&mut *tx).await.map_err(|e| {
         // Another subscribe was faster.
         if is_unique_violation(&e) { already_subscribed(false) } else { MMError::Database(e.to_string()) }
     })?;
-    tx.commit().await.map_err(|e| MMError::Database(e.to_string()))?;
+    // Nothing is written then, and a request still waits.
     let Some(row) = started else {
         let status: Option<String> = sqlx::query_scalar("SELECT status FROM mm_subscriptions WHERE id = $1")
             .bind(subscription_id)
@@ -4536,27 +4733,36 @@ async fn start_free(
             .map_err(|e| MMError::Database(e.to_string()))?;
         return Err(match status.as_deref() {
             Some(status) if is_live_subscription_status(status) => already_subscribed(false),
-            _ => MMError::api(ErrorCode::InvalidRequest, "Subscription changed meanwhile; try again"),
+            _ => changed_meanwhile(),
         });
     };
+    tx.commit().await.map_err(|e| MMError::Database(e.to_string()))?;
     state.metrics.subscriptions_active.inc();
     subscription_changed(state, &row).await;
     // Only the first time: leaving and coming back costs nothing and would ring on the
-    // creator's screen again and again.
-    if is_new {
+    // creator's screen again and again. That screen is in the broadcast: whom the creator has let
+    // in is nobody else's business.
+    if is_new && door == Door::Open {
         crate::overlay::queue_subscription_event(state, &row.creator_user_id, &row.subscriber_user_id)
             .await;
     }
-    Ok(Json(CreateSubscriptionResponse { subscription_id, checkout_url: None, is_mock: false }))
+    Ok(CreateSubscriptionResponse { subscription_id, checkout_url: None, is_mock: false })
 }
 
-/// The creator has blocked `who`: what they have for nothing ends. What is paid for stays theirs;
-/// the block itself keeps them out of the broadcasts.
+/// The creator has blocked `who`: what they have for nothing, or ask for, ends. What is paid for
+/// stays theirs; the block itself keeps them out of the broadcasts.
 pub(crate) async fn end_free_of_blocked(
     state: &SharedState,
     creator: &str,
     who: &str,
 ) -> Result<(), MMError> {
+    // The request first: whoever is let in at this moment is in the list below.
+    sqlx::query("DELETE FROM mm_tier_requests WHERE creator_user_id = $1 AND subscriber_user_id = $2")
+        .bind(creator)
+        .bind(who)
+        .execute(&state.db_pool)
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?;
     let ended = sqlx::query_as::<_, SubscriptionChangeRow>(
         "UPDATE mm_subscriptions SET status = 'cancelled', cancelled_at = now(), updated_at = now()
          WHERE creator_user_id = $1 AND subscriber_user_id = $2 AND is_free AND status = 'active'
@@ -4920,7 +5126,7 @@ async fn read_sub(pool: &sqlx::PgPool, subscription_id: Uuid) -> Result<Option<O
 
 /// No new payment to a creator whose Matrix account is closed. `onboarding_complete` cannot
 /// say it: Stripe's events set that one.
-async fn refuse_closed_creator(state: &SharedState, creator: &str) -> Result<(), MMError> {
+pub(crate) async fn refuse_closed_creator(state: &SharedState, creator: &str) -> Result<(), MMError> {
     if crate::closed_accounts::is_closed(&state.db_pool, creator).await? {
         return Err(MMError::api(
             ErrorCode::CreatorNotOnboarded,
@@ -5085,7 +5291,7 @@ pub async fn change_subscription_tier(
     refuse_closed_creator(&state, &sub.creator_user_id).await?;
     let tier = sqlx::query_as::<_, TierRow>(
         "SELECT id, creator_user_id, room_id, name, description, tier_level, price_cents, currency,
-                stripe_price_id, perks_json, is_active, created_at
+                stripe_price_id, perks_json, needs_approval, is_active, created_at
          FROM mm_subscription_tiers
          WHERE id = $1 AND is_active = true AND tier_level > 0",
     )
@@ -5172,26 +5378,22 @@ pub async fn change_subscription_tier(
             .map_err(|e| MMError::Stripe(e.to_string()))?;
     }
 
-    let mut tx = pool.begin().await.map_err(|e| MMError::Database(e.to_string()))?;
     if sub.is_free {
-        hold_tier(&mut tx, tier.id).await?;
+        move_free(&state, pool, subscription_id, tier.id, user_id, Door::Open).await?;
+    } else {
+        let row = sqlx::query_as::<_, SubscriptionChangeRow>(
+            "UPDATE mm_subscriptions SET tier_id = $2, updated_at = now()
+             WHERE id = $1 AND NOT is_free
+             RETURNING id, subscriber_user_id, creator_user_id",
+        )
+        .bind(subscription_id)
+        .bind(tier.id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?
+        .ok_or_else(changed_meanwhile)?;
+        subscription_changed(&state, &row).await;
     }
-    let row = sqlx::query_as::<_, SubscriptionChangeRow>(
-        "UPDATE mm_subscriptions SET tier_id = $2, updated_at = now()
-         WHERE id = $1 AND is_free = $3 AND (NOT is_free OR status = 'active')
-         RETURNING id, subscriber_user_id, creator_user_id",
-    )
-    .bind(subscription_id)
-    .bind(tier.id)
-    .bind(sub.is_free)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|e| MMError::Database(e.to_string()))?
-    .ok_or_else(|| {
-        MMError::api(ErrorCode::InvalidRequest, "Subscription changed meanwhile; try again")
-    })?;
-    tx.commit().await.map_err(|e| MMError::Database(e.to_string()))?;
-    subscription_changed(&state, &row).await;
     Ok(Json(json!({
         "subscription_id": subscription_id,
         "tier_id": tier.id,
@@ -5364,6 +5566,9 @@ struct TierRow {
     permissions: Option<serde_json::Value>,
     #[sqlx(default)]
     badge_url: Option<String>,
+    /// The creator lets people in (`tier_requests`). Never left out of a SELECT: a read without it
+    /// fails, and does not take a private tier for an open one.
+    needs_approval: bool,
     is_active: bool,
     created_at: chrono::DateTime<chrono::Utc>,
 }

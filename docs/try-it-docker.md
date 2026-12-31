@@ -96,6 +96,7 @@ docker rm -f matrixmedia && docker volume rm matrixmedia-data   # wipes everythi
 docker pull ghcr.io/matrixmedia-project/matrixmedia-allinone:dev  # newest development build
 ```
 
+A build is published only after it has streamed to Chrome and Firefox and recorded the streams.
 Each build is also tagged `sha-<commit>` if you need to stay on one.
 
 ## What it does not do

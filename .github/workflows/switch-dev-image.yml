@@ -148,3 +148,10 @@ jobs:
       - name: Inspect
         if: env.PUBLISH == 'true'
         run: docker buildx imagetools inspect "$IMAGE:dev"
+
+  report:
+    name: report a red development
+    needs: [build]
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/development' }}
+    permissions: { contents: read, actions: read, issues: write }
+    uses: ./.github/workflows/development-state.yml

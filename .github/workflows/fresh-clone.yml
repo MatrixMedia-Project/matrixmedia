@@ -124,3 +124,10 @@ jobs:
       - name: tear down
         if: always() && (steps.install-just.outcome == 'success' || steps.just-pypi.outcome == 'success') && steps.need.outputs.run == 'true'
         run: just dev-reset
+
+  report:
+    name: report a red development
+    needs: [cold-start]
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/development' }}
+    permissions: { contents: read, actions: read, issues: write }
+    uses: ./.github/workflows/development-state.yml

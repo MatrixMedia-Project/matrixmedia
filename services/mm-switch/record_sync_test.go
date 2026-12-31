@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"testing"
 	"time"
@@ -198,6 +199,63 @@ func TestPicturesThatArriveLateAreKept(t *testing.T) {
 	pictures, sounds := r.finish()
 	expectAll(t, "pictures", pictures, video)
 	expectTogether(t, pictures, sounds, 0, 4000)
+}
+
+// numbered gives every picture a PictureID, as browsers and the apps do, and puts n packets of
+// filler behind the pictures captured at after. A sender measures the line with it: packets
+// with nothing but padding, with the next sequence numbers and the last picture's time.
+func numbered(video []arrival, n int, after ...int) []arrival {
+	var out []arrival
+	added := uint16(0)
+	for i, a := range video {
+		pid := uint16(0x7FFA + i) // so that it wraps on the way
+		a.pkt.Payload = append([]byte{0x90, 0x80, 0x80 | byte(pid>>8), byte(pid)}, a.pkt.Payload[1:]...)
+		a.pkt.SequenceNumber += added
+		out = append(out, a)
+		if !slices.Contains(after, a.captured) {
+			continue
+		}
+		for j := range n {
+			h := a.pkt.Header
+			h.SequenceNumber, h.Marker, h.Padding = h.SequenceNumber+uint16(j)+1, false, true
+			out = append(out, arrival{atMs: a.atMs + 1, kind: "video", pkt: &rtp.Packet{Header: h, PaddingSize: 255}})
+		}
+		added += uint16(n)
+	}
+	return out
+}
+
+// Chrome and the apps send filler while they find out how much the line carries. The sample
+// builder took it for the beginning of the next picture and threw that away with it; without
+// that one the recorder dropped everything up to the next keyframe, for a second or more.
+func TestFillerCostsNoPictures(t *testing.T) {
+	for _, n := range []int{1, 2, 25} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			r := newRecordingRig(t, "video/VP8")
+			h := &host{videoSeq: 65_500, videoRTP: 9_000}
+			video, audio := h.video(0, 4000, 0), h.audio(0, 4000)
+			r.deliver(numbered(video, n, 0, 1000, 1040, 2000, 3960), audio)
+			pictures, sounds := r.finish()
+			expectAll(t, "pictures", pictures, video)
+			expectTogether(t, pictures, sounds, 0, 4000)
+		})
+	}
+}
+
+// Filler does not hide a loss: without its reference a picture must not be written.
+func TestALostPictureBetweenFillerIsStillNoticed(t *testing.T) {
+	r := newRecordingRig(t, "video/VP8")
+	h := &host{}
+	video, audio := h.video(0, 4000, 0, 2000), h.audio(0, 4000)
+	sent := numbered(video, 3, 960, 1000)
+	r.deliver(slices.DeleteFunc(sent, func(a arrival) bool { return a.captured == 1000 && len(a.pkt.Payload) > 0 }), audio)
+	pictures, _ := r.finish()
+	expectAll(t, "pictures", pictures, append(slices.Clone(video[:25]), video[50:]...))
+	for ms := 1000; ms < 2000; ms += 40 {
+		if _, ok := pictures[ms]; ok {
+			t.Fatalf("the picture of %d ms is in the file, but it needs the lost one of 1000 ms", ms)
+		}
+	}
 }
 
 // The picture comes back later than the sound after each pause (it waits for a keyframe),

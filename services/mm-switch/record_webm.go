@@ -1189,6 +1189,13 @@ func (r *WebMRecorder) handleVideo(item recorderItem) {
 	if int16(seq-r.lastSeq) > 0 {
 		r.lastSeq, r.lastTS = seq, ts
 	}
+	if len(item.pkt.Payload) == 0 {
+		// Filler: padding with which the sender measures the line. The builder goes through the
+		// packets up to the next marker before it looks at their times, so it would take filler
+		// and the picture after it for one, and throw both away. Marked, it goes alone. It is
+		// not left out, because its sequence numbers would then be missing.
+		item.pkt.Marker = true
+	}
 	b := r.builder
 	b.Push(item.pkt)
 	samples := popSamples(b)

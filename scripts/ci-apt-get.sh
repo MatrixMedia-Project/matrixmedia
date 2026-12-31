@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Run apt-get in a CI job and wait, instead of failing, while another process holds an apt lock.
+# Run apt-get in a CI job: wait, instead of failing, while another process holds an apt lock, and
+# go on from the next package server when the first one is slow.
 #
 # Usage: bash scripts/ci-apt-get.sh update -qq
 #        bash scripts/ci-apt-get.sh install -y -qq --no-install-recommends build-essential
@@ -38,6 +39,16 @@
 # that text ever changes, a held lock is handled like any other failure: the step fails at
 # once with apt's message, as it did before this script. An error is never hidden.
 #
+# A slow package server. GitHub's machines ask azure.archive.ubuntu.com first. In December 2026
+# that server gave 0.2 to 0.35 MB/s in the region westcentralus, where archive.ubuntu.com gave 50:
+# ffmpeg (66 MB) took 1.5 to 15 minutes in 6 of 73 runs, and one of them ran into the job's time
+# limit. apt goes to the next server only when one is silent for 15 s, never because it is slow.
+# So `update`, and the download of an `install`, get slow_s seconds; then the server moves to the
+# end of apt-mirrors.txt and apt goes on from the next one, with the packages it already has. The
+# last server gets all the time it needs, and so does the installing: stopping apt while it unpacks
+# would leave half-installed packages. Only on GitHub's own machines, which are thrown away after
+# the job: the list is a file of the system.
+#
 # It waits on apt's own locks and does not put a lock of its own (flock) around the apt
 # steps: that would only queue the jobs that call this script, and a job would still fail
 # when the host itself runs apt (apt-daily, unattended-upgrades, someone at a shell).
@@ -70,31 +81,66 @@ held='E: (Could not get lock |Unable to (acquire the dpkg frontend lock|lock the
 out="$(mktemp)" || { echo "::error::ci-apt-get.sh: mktemp failed"; exit 1; }
 trap 'rm -f "$out"' EXIT
 
-deadline=$((SECONDS + wait_s))
-attempt=0
-while :; do
-  attempt=$((attempt + 1))
-  left=$((deadline - SECONDS))
-  [ "$left" -ge 1 ] || left=1
+mirrors=/etc/apt/apt-mirrors.txt   # lines "<address><tab>priority:<n>"; apt asks the lowest number first
+slow_s=30   # the slowest of 890 downloads of ffmpeg from a server in order took 26 s
 
-  sudo apt-get -o "DPkg::Lock::Timeout=$left" "$@" 2>&1 | tee "$out"
-  rc="${PIPESTATUS[0]}"
+# run <seconds, or 0 for no limit> <apt-get arguments>. Returns apt's exit code, or 124 or 137 when
+# the time was up.
+run() {
+  local limit="$1" attempt=0 deadline=$((SECONDS + wait_s)) left rc
+  shift
+  while :; do
+    attempt=$((attempt + 1))
+    left=$((deadline - SECONDS))
+    [ "$left" -ge 1 ] || left=1
 
-  if [ "$rc" -eq 0 ]; then
-    if [ "$attempt" -gt 1 ]; then
-      echo "::notice::apt-get $1: another process held an apt lock; succeeded on attempt $attempt after ${SECONDS}s"
+    if [ "$limit" -gt 0 ]; then
+      # Here apt does not wait for a dpkg lock itself: that would count as a slow server.
+      sudo timeout -k 5 "$limit" apt-get -o DPkg::Lock::Timeout=0 "$@" 2>&1 | tee "$out"
+    else
+      sudo apt-get -o "DPkg::Lock::Timeout=$left" "$@" 2>&1 | tee "$out"
     fi
-    exit 0
-  fi
+    rc="${PIPESTATUS[0]}"
 
-  # Not a held lock: a real apt failure. Its message is in the log above. Do not retry.
-  grep -Eq "$held" "$out" || exit "$rc"
+    if [ "$rc" -eq 0 ]; then
+      if [ "$attempt" -gt 1 ]; then
+        echo "::notice::apt-get $1: another process held an apt lock; succeeded on attempt $attempt after ${SECONDS}s"
+      fi
+      return 0
+    fi
 
-  if [ "$SECONDS" -ge "$deadline" ]; then
-    echo "::error::apt-get $1: another process still held an apt lock after ${wait_s}s (attempts: $attempt); giving up. apt's own message is above."
-    exit "$rc"
-  fi
+    # Not a held lock: a real apt failure, or the time was up. apt's message is in the log above.
+    grep -Eq "$held" "$out" || return "$rc"
 
-  echo "apt-get $1: another process holds an apt lock (attempt $attempt); trying again in ${pause_s}s, giving up in $((deadline - SECONDS))s"
-  sleep "$pause_s"
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      echo "::error::apt-get $1: another process still held an apt lock after ${wait_s}s (attempts: $attempt); giving up. apt's own message is above."
+      exit "$rc"
+    fi
+
+    echo "apt-get $1: another process holds an apt lock (attempt $attempt); trying again in ${pause_s}s, giving up in $((deadline - SECONDS))s"
+    sleep "$pause_s"
+  done
+}
+
+download=("$@")
+servers=0
+if [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] && [ -f "$mirrors" ]; then
+  case "$1" in update | install) servers="$(grep -c 'priority:[0-9]' "$mirrors")" ;; esac
+  [ "$1" != install ] || download+=(--download-only)
+fi
+while [ "$servers" -gt 1 ]; do
+  run "$slow_s" "${download[@]}"
+  rc=$?
+  case "$rc" in
+    0) [ "$1" = install ] || exit 0; break ;;
+    124 | 137) ;;
+    *) exit "$rc" ;;
+  esac
+  list="$(sed -n 's/^\([^[:space:]]*\).*priority:\([0-9]*\).*/\2 \1/p' "$mirrors" | sort -n)"
+  slow="$(head -1 <<<"$list" | cut -d' ' -f2)"
+  last="$(tail -1 <<<"$list" | cut -d' ' -f1)"
+  sudo sed -i "s|^$slow\([[:space:]]*priority:\).*|$slow\1$((last + 1))|" "$mirrors"
+  echo "::notice::apt-get $1: $slow was not done after ${slow_s}s; going on from the next server"
+  servers=$((servers - 1))
 done
+run 0 "$@"

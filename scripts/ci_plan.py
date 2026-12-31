@@ -49,7 +49,7 @@ RULES = [
     (r"scripts/(ci_plan|test_ci_plan)\.py|scripts/ci-(test-times\.json|apt-get\.sh|own-db\.sh)", EVERYTHING),
     (r"\.github/(workflows/(test|build-images|fresh-clone)\.yml|actions/.*)", EVERYTHING),
     # Tested in the job that shows the plan, which always runs
-    (r"scripts/(test_)?development_state\.py|\.github/workflows/development-state\.yml", set()),
+    (r"scripts/((test_)?development_state|test_ci_apt_get)\.py|\.github/workflows/development-state\.yml", set()),
     # Rust
     (r"Cargo\.(toml|lock)", {RUST + "*", "image:mm-core", "image:mm-fakestripe"}),
     (r"rust-toolchain\.toml", {RUST + "*"}),

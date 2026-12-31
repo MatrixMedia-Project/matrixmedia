@@ -47,6 +47,8 @@ jobs:
         run: python3 scripts/test_ci_plan.py
       - name: tests of the report about development
         run: python3 scripts/test_development_state.py
+      - name: tests of the package install
+        run: python3 scripts/test_ci_apt_get.py
 
   # The Rust tests on three machines, evenly by time. The first also runs the unit tests of all
   # crates, the third those with the `s3` feature. `cargo-test` below gives the one answer.

@@ -4,7 +4,10 @@ on:
   # fails until deploy/versions.env pins the same tag. .github/workflows: ci_runners.bats
   # checks where each job runs, so it must see every workflow change. infra/docker: the nginx
   # tests run the all-in-one image's nginx.conf, and mm-web's in the nginx of its Dockerfile.
-  pull_request: { paths: ['deploy/**', 'Cargo.toml', '.github/workflows/**', 'infra/docker/allinone/nginx.conf', 'infra/docker/Dockerfile.web'] }
+  # docs/install-agent.md: agent_guide.bats compares it with the release and the compose file.
+  # The Dockerfiles: roll_check.bats compares what they copy with the list of files whose
+  # change rolls the stage server.
+  pull_request: { paths: ['deploy/**', 'docs/install-agent.md', 'Cargo.toml', '.github/workflows/**', 'infra/docker/allinone/nginx.conf', 'infra/docker/Dockerfile', 'infra/docker/Dockerfile.web', 'infra/docker/Dockerfile.fakestripe', 'services/mm-switch/Dockerfile'] }
   push: { branches: [main], paths: ['deploy/**', 'Cargo.toml', 'infra/docker/allinone/nginx.conf', 'infra/docker/Dockerfile.web'] }
 # A new push to a pull request cancels that PR's older, now-superseded run of
 # this workflow. The group carries the workflow name and the PR number, so other

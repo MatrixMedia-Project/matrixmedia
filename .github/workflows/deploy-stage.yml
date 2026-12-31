@@ -6,8 +6,13 @@ name: deploy-stage
 # registry round-trip, no secrets.
 #
 # Triggers:
-#   - push to development (every merged PR) → build + roll + smoke
-#   - workflow_dispatch (manual rebuild/roll of development)
+#   - push to development (every merged PR) → build + roll + smoke, but only if something
+#     the server runs has changed. A merge of documents, workflows or tests alone builds
+#     and restarts nothing (deploy/lib/roll-check.sh has the list).
+#   - workflow_dispatch (manual rebuild/roll of development) → always rolls. Use it for a
+#     change of this workflow or of deploy/ that should take effect at once.
+#
+# So the commit the server reports can be older than development.
 #
 # Concurrency: deploys queue (never cancel a roll mid-way).
 
@@ -25,8 +30,30 @@ jobs:
     runs-on: mm-runners
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # the next step compares with the commit the server runs
+
+      - name: does the server need this?
+        id: need
+        # Exit code 10 is the only "no". Everything else, a broken check included, rolls.
+        run: |
+          rc=0
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            echo "started by hand: roll"
+          else
+            sudo -n env MM_ROOT=/opt/mm "MM_SRC=${GITHUB_WORKSPACE}" bash -c '
+              source "$MM_SRC/deploy/lib/common.sh" && source "$MM_SRC/deploy/lib/roll-check.sh" && roll_needed "$MM_SRC"
+            ' || rc=$?
+          fi
+          if [ "$rc" -eq 10 ]; then
+            echo "roll=false" >> "$GITHUB_OUTPUT"
+            echo "No restart: nothing the server runs has changed." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "roll=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: native first-party build
+        if: steps.need.outputs.roll == 'true'
         run: |
           sudo -n env MM_ROOT=/opt/mm bash "${GITHUB_WORKSPACE}/deploy/mmctl" build "${GITHUB_WORKSPACE}"
 
@@ -37,6 +64,7 @@ jobs:
       # New services land on stage as surgical server-side additions; template
       # refreshes go through install.sh, which warns about exactly this drift.
       - name: roll first-party services
+        if: steps.need.outputs.roll == 'true'
         # Load the stage env exactly the way mmctl does (deploy/lib/common.sh
         # → compose_env_files: versions.env, then .env, then .env.secrets). A
         # bare `docker compose -f …` leaves MM_REGISTRY / MM_VERSION and every
@@ -46,12 +74,15 @@ jobs:
         run: |
           sudo -n env MM_ROOT=/opt/mm MM_LIB="${GITHUB_WORKSPACE}/deploy/lib" bash -c '
             source "$MM_LIB/common.sh"
+            source "$MM_LIB/roll-check.sh"
+            roll_started
             compose_env_files
             docker compose "${MM_ENV_FILES[@]}" -f "$MM_ROOT/docker-compose.yml" -p matrixmedia up -d \
               mm-core mm-switch mm-fleet-runner mm-media-worker mm-web mm-fakestripe mm-caption-worker mm-live-engine
           '
 
       - name: re-attach edge shared network
+        if: steps.need.outputs.roll == 'true'
         # OpenPTT Traefik reaches first-party backends by container name over
         # the external `shared_network`, which compose does not manage — every
         # recreate drops the attachment (chat/dashboard 502 until re-added).
@@ -61,6 +92,7 @@ jobs:
           sudo -n env "MM_LIB=${GITHUB_WORKSPACE}/deploy/lib" bash -c 'source "$MM_LIB/common.sh" && source "$MM_LIB/edge-attach.sh" && edge_attach'
 
       - name: smoke — containers
+        if: steps.need.outputs.roll == 'true'
         run: |
           sudo -n env MM_ROOT=/opt/mm MM_LIB="${GITHUB_WORKSPACE}/deploy/lib" bash -c '
             source "$MM_LIB/common.sh"
@@ -69,12 +101,14 @@ jobs:
           ' | python3 -c "import json,sys; rows=[json.loads(l) for l in sys.stdin]; bad=[r for r in rows if r.get('State')!='running']; print('\n'.join(r['Name']+': '+r['State'] for r in rows)); sys.exit(1 if bad else 0)"
 
       - name: smoke — chat bundle serves
+        if: steps.need.outputs.roll == 'true'
         run: |
           CODE=$(curl -s -o /dev/null -w "%{http_code}" https://matrix.steegler.com/_mm/chat/)
           test "$CODE" = "200" || (echo "chat smoke: $CODE" && exit 1)
           echo "chat smoke: 200"
 
       - name: smoke — matrix root serves
+        if: steps.need.outputs.roll == 'true'
         # The public face: matrix / 500'd for weeks (missing landing/ mount)
         # while every other smoke probe passed.
         run: |
@@ -83,7 +117,14 @@ jobs:
           echo "root smoke: 200"
 
       - name: smoke — edge fleet route reachable
+        if: steps.need.outputs.roll == 'true'
         run: |
           CODE=$(curl -s -o /dev/null -w "%{http_code}" https://matrix.steegler.com/_mm/fleet/v1/streams/nonexistent/api/viewers -H "Authorization: Bearer ci-smoke-bogus")
           test "$CODE" = "401" || (echo "fleet smoke: $CODE (want 401: route live, auth enforced)" && exit 1)
           echo "fleet smoke: route live (401 on bogus token, as expected)"
+
+      - name: the roll is finished
+        # Last on purpose: after a failure above, the next merge rolls again.
+        if: steps.need.outputs.roll == 'true'
+        run: |
+          sudo -n env MM_ROOT=/opt/mm MM_LIB="${GITHUB_WORKSPACE}/deploy/lib" bash -c 'source "$MM_LIB/common.sh" && source "$MM_LIB/roll-check.sh" && roll_finished'

@@ -177,7 +177,7 @@ Scanned all `crates/**/*.rs` for hardcoded secrets. All matches for `password|se
 
 ## CI Integration
 
-`.github/workflows/dependency-audit.yml` runs every week and when a lock file changes: `cargo deny --all-features check advisories`, `npm audit --audit-level=high` in `web/`, and `govulncheck` in `services/mm-switch`. The findings are in the summary of each run. So far it only reports; it does not block a pull request.
+`.github/workflows/dependency-audit.yml` runs every week and when a lock file changes: `cargo deny --all-features check advisories`, `npm audit --audit-level=high` in `web/`, and `govulncheck` in `services/mm-switch`. A pull request is checked only for the lock file it changes. The findings are in the summary of each run. So far it only reports; it does not block a pull request.
 
 Image builds use the versions in `Cargo.lock` and `web/package-lock.json`, and the speech models are checked against a checksum.
 

@@ -2,7 +2,8 @@ name: dependency-audit
 
 # Compares the dependencies in the lock files with the public lists of known weaknesses:
 # every week, because the lists grow while the lock files stay the same, and when a lock file
-# changes.
+# changes. A pull request is checked only for the lock file it changes: one for the web pages
+# says nothing about the Rust crates.
 #
 # It only reports so far: a job with findings is red, but the workflow passes. Once the known
 # findings are fixed or accepted (for Rust in deny.toml, with the reason), remove
@@ -34,7 +35,37 @@ defaults:
     shell: bash      # with pipefail: a finding must not be hidden by the `tee` after it
 
 jobs:
+  changed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.files.outputs.rust }}
+      web: ${{ steps.files.outputs.web }}
+      go: ${{ steps.files.outputs.go }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2
+      - name: Which lock files does the pull request change?
+        id: files
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          # HEAD is the pull request merged into its base, HEAD^1 the base. Every week, by hand,
+          # and when git cannot tell, everything is checked.
+          differs() {
+            if [ "$EVENT" = pull_request ] && git diff --quiet HEAD^1 HEAD -- "$@" 2>/dev/null
+            then echo false; else echo true; fi
+          }
+          {
+            echo "rust=$(differs Cargo.lock deny.toml)"
+            echo "web=$(differs web/package-lock.json)"
+            echo "go=$(differs services/mm-switch/go.mod services/mm-switch/go.sum)"
+          } | tee -a "$GITHUB_OUTPUT"
+
   rust:
+    needs: changed
+    if: needs.changed.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     continue-on-error: true
@@ -53,6 +84,8 @@ jobs:
               || echo 'No findings.'; } >> "$GITHUB_STEP_SUMMARY"
 
   web:
+    needs: changed
+    if: needs.changed.outputs.web == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     continue-on-error: true
@@ -70,6 +103,8 @@ jobs:
           { echo '### Web'; echo '```'; tail -n 12 audit.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
   go:
+    needs: changed
+    if: needs.changed.outputs.go == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     continue-on-error: true

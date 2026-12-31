@@ -4,8 +4,7 @@ name: notify-ops
 # secrets. On every push to development it notifies the PRIVATE ops repo
 # (MatrixMedia-Project/matrixmedia-ops), which owns the CD pipeline to NEW.
 # Requires repo secret OPS_DISPATCH_TOKEN (fine-grained PAT: Actions
-# read+write on matrixmedia-ops ONLY). Absent token (forks) → clean no-op,
-# same guard pattern as deploy-e2e.yml.
+# read+write on matrixmedia-ops ONLY). Absent token (forks) → clean no-op.
 on:
   push:
     branches: [development]

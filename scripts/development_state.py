@@ -22,7 +22,8 @@ import subprocess
 
 # What tests development after a merge. Not deploy-stage.yml, which has an alarm of its own, and
 # not secret-scan.yml: a public issue is the wrong place for what that finds.
-WORKFLOWS = ["test.yml", "fresh-clone.yml", "stream-changed.yml", "allinone-image.yml", "switch-dev-image.yml"]
+WORKFLOWS = ["test.yml", "fresh-clone.yml", "stream-changed.yml", "allinone-image.yml", "switch-dev-image.yml",
+             "real-install.yml"]
 TITLE = "development is red"
 REPORT = "report a red development"  # the name of the job that calls this
 BAD = ("failure", "timed_out", "startup_failure")

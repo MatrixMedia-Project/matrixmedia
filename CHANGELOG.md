@@ -27,6 +27,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with cancelling, tips and the tools of creators go on. No released app sends that note yet, so nothing changes for
   them. The public file `/.well-known/matrixmedia/operator.json` says how a server stands
   (`mm_server.payment.google_play`). What switching it on means for you: `docs/google-play-payments.md`.
+- **Tiers that cost nothing.** A creator can offer a tier for the price 0 (Creator Studio → My Tiers, or
+  `POST /creator/tiers` with `price_cents: 0`), without a Stripe account. Whoever takes it (`POST /subscriptions`)
+  has it at once: the answer has no payment address (`checkout_url: null`), which released apps take for "nothing to
+  pay". It goes on until it is cancelled, and then ends at once, as it does when the creator removes the tier or
+  blocks the person. Nobody gets from a free tier into one for money without paying: the two are not changed into
+  each other, whoever wants the other one cancels first. After an attempt to pay, a free tier is only given when
+  nothing can be paid or charged for that any more. `GET /creator/me/earnings` says how many subscribers pay nothing
+  (`subscribers_free`). People with the app from Google Play see and take free tiers also while nothing is sold to
+  them.
 - **A web page in the profile.** Everybody can name a page of their own, on whatever site it is (Creator Studio →
   Profile; `GET/PUT /me/web-page`). Apps read it without a sign-in (`GET /creators/{user_id}/web-page`: the
   address, and the name of the site to show for it). Only `https://` addresses, without a name or password in them,
@@ -92,6 +101,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so only where payments are set up.
 
 ### Fixed
+- **A new tier at a level whose tier was removed** ended in an error of the server (500). Now the answer says why it
+  is refused (409 `MM_TIER_LIMIT_REACHED`): a level keeps its tier, so that nobody who still has it finds
+  themselves on another one with another price.
 - **Recordings of phone broadcasts no longer stand still for a second.** While a sender finds out how much the line
   carries, it sends packets of nothing but padding. mm-switch took them for the beginning of the next picture and
   lost that one, and with it everything up to the next full picture. 0.13.0 has this fault too. Recordings made

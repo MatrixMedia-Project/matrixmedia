@@ -9,7 +9,7 @@ pub const MAX_TIERS_PER_CREATOR: usize = 5;
 pub const MIN_TIER_LEVEL: i32 = 1;
 pub const MAX_TIER_LEVEL: i32 = 5;
 
-/// Price bounds in cents.
+/// Price bounds in cents, for a tier that costs something. A price of 0 is the other choice.
 pub const MIN_PRICE_CENTS: i64 = 99;
 pub const MAX_PRICE_CENTS: i64 = 4999;
 
@@ -59,9 +59,9 @@ pub fn validate_tier(
             "tier_level must be between {MIN_TIER_LEVEL} and {MAX_TIER_LEVEL}"
         ));
     }
-    if !(MIN_PRICE_CENTS..=MAX_PRICE_CENTS).contains(&price_cents) {
+    if price_cents != 0 && !(MIN_PRICE_CENTS..=MAX_PRICE_CENTS).contains(&price_cents) {
         return Err(format!(
-            "price must be between {MIN_PRICE_CENTS} and {MAX_PRICE_CENTS} cents"
+            "price must be 0, or between {MIN_PRICE_CENTS} and {MAX_PRICE_CENTS} cents"
         ));
     }
     if existing_tier_count >= MAX_TIERS_PER_CREATOR {
@@ -112,6 +112,9 @@ mod tests {
 
     #[test]
     fn test_validate_tier_price_bounds() {
+        assert!(validate_tier(1, 0, 0).is_ok(), "free");
+        assert!(validate_tier(1, -1, 0).is_err());
+        assert!(validate_tier(1, 1, 0).is_err());
         assert!(validate_tier(1, 98, 0).is_err());
         assert!(validate_tier(1, 5000, 0).is_err());
         assert!(validate_tier(1, 99, 0).is_ok());

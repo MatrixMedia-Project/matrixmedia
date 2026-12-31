@@ -642,7 +642,7 @@ async fn get_my_earnings(
     let lightning_gross = lightning.try_get::<i64, _>("gross").unwrap_or(0);
 
     let subs = sqlx::query(
-        "SELECT COUNT(*)::bigint AS active
+        "SELECT COUNT(*)::bigint AS active, COUNT(*) FILTER (WHERE is_free)::bigint AS free
          FROM mm_subscriptions
          WHERE creator_user_id = $1 AND status IN ('active','trialing')",
     )
@@ -666,6 +666,7 @@ async fn get_my_earnings(
         "donations_total_cents": don.try_get::<i64, _>("gross").unwrap_or(0),
         "donations_count": don.try_get::<i64, _>("count").unwrap_or(0),
         "subscribers_active": subs.try_get::<i64, _>("active").unwrap_or(0),
+        "subscribers_free": subs.try_get::<i64, _>("free").unwrap_or(0),
         "mrr_cents": mrr.try_get::<i64, _>("mrr_cents").unwrap_or(0),
         "lightning_invoices_count": lightning_count,
         "lightning_invoices_total_cents": lightning_gross,

@@ -24,14 +24,14 @@ X-MM-Client: matrixmedia-android/0.3.0 (android; build 18; source google-play)
 ```
 
 With exactly the words `source google-play` between the brackets, and the setting off, the server refuses to
-sell, as if it sold nothing at all:
+sell. Tiers that cost nothing are no sale: they are listed and can be taken.
 
 | Request (under `/_mm/client/v1`) | Answer |
 |---|---|
-| `GET /creators/{id}/tiers`: the price list | 501 `MM_SUBSCRIPTIONS_DISABLED` |
-| `POST /subscriptions` | 501 `MM_SUBSCRIPTIONS_DISABLED` |
-| `POST /subscriptions/{id}/resume`, when the subscription has ended | 501 `MM_SUBSCRIPTIONS_DISABLED` |
-| `POST /subscriptions/{id}/change-tier` | 501 `MM_SUBSCRIPTIONS_DISABLED` |
+| `GET /creators/{id}/tiers`: the price list | only the free tiers; without any, 501 `MM_SUBSCRIPTIONS_DISABLED` |
+| `POST /subscriptions`, for a tier that costs something | 501 `MM_SUBSCRIPTIONS_DISABLED` |
+| `POST /subscriptions/{id}/resume`, when a subscription for money has ended | 501 `MM_SUBSCRIPTIONS_DISABLED` |
+| `POST /subscriptions/{id}/change-tier`, from or to a tier for money | 501 `MM_SUBSCRIPTIONS_DISABLED` |
 | `POST /streams/{id}/paywall/invoice`, `POST /recordings/{id}/paywall/invoice`: a paid share link | 501 `MM_MONETIZATION_DISABLED` |
 
 `GET /subscriptions` goes on, but names a `receipt_url` only for an `active` subscription. After a payment has

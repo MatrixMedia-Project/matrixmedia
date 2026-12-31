@@ -537,6 +537,33 @@ export async function listMyTiers(): Promise<CreatorTier[]> {
   return r.tiers;
 }
 
+/**
+ * A tier that costs nothing, for all rooms. Whoever takes it can do everything a member can.
+ * 409 with a reason when the level has, or had, a tier.
+ */
+export function createFreeTier(tier: { level: number; name: string; description: string }): Promise<unknown> {
+  const { level, name, description } = tier;
+  return clientRequest('/creator/tiers', {
+    method: 'POST',
+    body: JSON.stringify({
+      tier_level: level,
+      name,
+      price_cents: 0,
+      ...(description ? { description } : {}),
+      permissions: {
+        can_read: true,
+        can_send: true,
+        can_react: true,
+        can_comment: true,
+        can_watch_recordings: true,
+        can_join_live: true,
+        can_tip: true,
+        can_manage_room: false,
+      },
+    }),
+  });
+}
+
 export function adoptPlatformTier(
   platformTierId: string,
 ): Promise<{ ok: boolean; id: string; tier_level: number }> {
@@ -551,6 +578,8 @@ export interface CreatorEarnings {
   donations_total_cents: number;
   donations_count: number;
   subscribers_active: number;
+  /** Those among them who pay nothing. Missing on an older server. */
+  subscribers_free?: number;
   mrr_cents: number;
   /** Lightning donation invoices created on this creator's streams. */
   lightning_invoices_count?: number;

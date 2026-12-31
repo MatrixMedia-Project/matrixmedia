@@ -597,11 +597,12 @@ async fn tell_subscribers(state: &SharedState, who: &str) -> Result<bool, MMErro
             .fetch_optional(&state.db_pool)
             .await
             .map_err(db)?;
-    type Subscriber = (String, Option<chrono::DateTime<chrono::Utc>>, Vec<uuid::Uuid>);
+    type Subscriber = (String, Option<chrono::DateTime<chrono::Utc>>, Vec<uuid::Uuid>, bool);
     let subscribers: Vec<Subscriber> = sqlx::query_as(&format!(
         "SELECT s.subscriber_user_id,
                 max(s.current_period_end) FILTER (WHERE s.status = 'active' AND s.current_period_end > now()),
-                array_agg(i.subscription_id)
+                array_agg(i.subscription_id),
+                bool_or(NOT s.is_free)
            FROM {TO_TELL} GROUP BY s.subscriber_user_id ORDER BY s.subscriber_user_id"
     ))
     .bind(who)
@@ -610,8 +611,8 @@ async fn tell_subscribers(state: &SharedState, who: &str) -> Result<bool, MMErro
     .map_err(db)?;
     let mut all = true;
     let mut failed_in_a_row = 0;
-    for (subscriber, ends, subscriptions) in subscribers {
-        let text = crate::account_notices::closed_account_notice(name.as_deref(), who, ends);
+    for (subscriber, ends, subscriptions, has_paid) in subscribers {
+        let text = crate::account_notices::closed_account_notice(name.as_deref(), who, ends, has_paid);
         let sent = tokio::time::timeout(TELL_WITHIN, bot.sender.send(&subscriber, &text))
             .await
             .unwrap_or_else(|_| Err("no answer in time".into()));

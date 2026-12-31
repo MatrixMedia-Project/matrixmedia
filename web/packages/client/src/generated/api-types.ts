@@ -1477,7 +1477,11 @@ export interface paths {
          *     a corresponding Stripe Price on the creator's connected account. Maximum 5
          *     tiers per creator.
          *
-         *     **Requires:** Creator onboarding complete.
+         *     **Requires:** Creator onboarding complete. A tier with the price 0 costs
+         *     nothing and requires no onboarding and no Stripe account.
+         *
+         *     A level that has, or had, a tier is refused with 409
+         *     `MM_TIER_LIMIT_REACHED`.
          */
         post: operations["createTier"];
         delete?: never;
@@ -1504,7 +1508,8 @@ export interface paths {
         /**
          * Deactivate a subscription tier
          * @description Soft-deactivates the tier. Existing subscribers are honored until their
-         *     current period ends. No new subscriptions can be created for this tier.
+         *     current period ends. Free subscriptions, for which nothing is paid, end
+         *     at once. No new subscriptions can be created for this tier.
          */
         delete: operations["deactivateTier"];
         options?: never;
@@ -1578,9 +1583,10 @@ export interface paths {
          *     creator sells no tier.
          *
          *     An app that names Google Play as its source (`X-MM-Client: ... (...;
-         *     source google-play)`) gets 501 `MM_SUBSCRIPTIONS_DISABLED`, here and
-         *     wherever something is sold, unless the operator has switched
-         *     `monetization.google_play_payments` on.
+         *     source google-play)`) is sold nothing, unless the operator has switched
+         *     `monetization.google_play_payments` on: 501 `MM_SUBSCRIPTIONS_DISABLED`
+         *     wherever something is sold. Here it gets the tiers that cost nothing,
+         *     and the 501 when there are none.
          */
         get: operations["getCreatorTiers"];
         put?: never;
@@ -1628,6 +1634,12 @@ export interface paths {
          *     409 `MM_ALREADY_SUBSCRIBED`: the subscription is about to become
          *     `active`.
          *
+         *     **A tier that costs nothing** starts at once, without Stripe, and goes on
+         *     until it is cancelled; the cancel ends it at once. Somebody the creator
+         *     has blocked is refused with 403 `MM_PERMISSION_DENIED`. A free
+         *     subscription and one for money are not changed into each other: cancel
+         *     the one and take the other.
+         *
          *     **Rate limit:** 5 requests per minute per user.
          */
         post: operations["createSubscription"];
@@ -1654,6 +1666,7 @@ export interface paths {
          *     - `active`: ends at the end of the current billing period. Stripe is told
          *       to stop renewing, and access continues until `current_period_end`.
          *       If Stripe has already ended the subscription, it ends at once.
+         *       A free subscription ends at once: nothing is paid for the days left.
          *     - `active` with a cancel already pending: a no-op.
          *     - `past_due` (a renewal payment failed): ends at once, at Stripe too.
          *     - `incomplete` (never paid): its checkout is closed at Stripe so it can
@@ -1689,8 +1702,9 @@ export interface paths {
          *     flag at Stripe and locally — access never lapses. When the
          *     subscription already ended, starts a fresh checkout on the same tier
          *     through the standard web checkout and returns its `checkout_url`
-         *     (purchases are web-checkout only; there is no store billing). The
-         *     subscription keeps its `subscription_id`.
+         *     (purchases are web-checkout only; there is no store billing). One to a
+         *     tier that costs nothing starts again at once, with `checkout_url` null.
+         *     The subscription keeps its `subscription_id`.
          */
         post: operations["resumeSubscription"];
         delete?: never;
@@ -2702,7 +2716,10 @@ export interface components {
             id: string;
             name: string;
             description?: string | null;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description 0 for a tier that costs nothing, else 99 to 4999.
+             */
             price_cents: number;
             currency: string;
             tier_level: number;
@@ -2714,7 +2731,10 @@ export interface components {
         CreateTierRequest: {
             name: string;
             description?: string;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description 0 for a tier that costs nothing, else 99 to 4999.
+             */
             price_cents: number;
             tier_level: number;
             perks?: string[];
@@ -2731,9 +2751,10 @@ export interface components {
         CreateSubscriptionResponse: {
             /**
              * Format: uri
-             * @description Stripe Checkout URL for subscription payment.
+             * @description Stripe Checkout URL for subscription payment. Null when the tier
+             *     costs nothing: the subscription is active with this answer.
              */
-            checkout_url: string;
+            checkout_url: string | null;
         };
         SubscriptionDetails: {
             /** Format: uuid */
@@ -5863,7 +5884,10 @@ export interface operations {
                     "application/json": components["schemas"]["SubscriptionDetails"];
                 };
             };
-            /** @description Cancellation recorded; access continues to `current_period_end`. */
+            /**
+             * @description Cancellation recorded; access continues to `current_period_end`, except
+             *     for what ended at once.
+             */
             204: {
                 headers: {
                     [name: string]: unknown;

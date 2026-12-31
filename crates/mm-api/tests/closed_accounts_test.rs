@@ -1043,6 +1043,39 @@ async fn keys_and_links_stop_working_at_once() {
     }
 }
 
+/// Without a Stripe key a subscription for money cannot be stopped. A free one can: Stripe knows
+/// nothing of it, and no month is left to run out.
+#[tokio::test]
+async fn a_free_subscription_ends_with_either_account() {
+    let s = server!();
+    for closes in ["creator", "subscriber"] {
+        let (creator, fan) = (user("creator"), user("fan"));
+        let id: uuid::Uuid = sqlx::query_scalar(
+            "WITH tier AS (
+                 INSERT INTO mm_subscription_tiers
+                     (creator_user_id, tier_level, name, price_cents, currency, perks_json, is_active)
+                 VALUES ($1, 1, 'Free', 0, 'usd', '[]'::jsonb, true) RETURNING id)
+             INSERT INTO mm_subscriptions
+                 (subscriber_user_id, creator_user_id, tier_id, status, is_free, current_period_end)
+             SELECT $2, $1, id, 'active', true, now() + interval '20 days' FROM tier RETURNING id",
+        )
+        .bind(&creator)
+        .bind(&fan)
+        .fetch_one(&s.pool)
+        .await
+        .expect("a free subscription");
+        let gone = if closes == "creator" { &creator } else { &fan };
+        says(&s, gone, true);
+        assert!(check_only(&s, &[gone]).await.complete, "{closes}: nothing is left to try again");
+        let status: String = sqlx::query_scalar("SELECT status FROM mm_subscriptions WHERE id = $1")
+            .bind(id)
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "cancelled", "{closes}");
+    }
+}
+
 #[tokio::test]
 async fn personal_data_goes_after_a_day_and_payment_records_stay() {
     let shop = shop!();

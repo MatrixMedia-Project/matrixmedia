@@ -58,6 +58,9 @@ pub mod overlay;
 pub mod badges;
 mod tier_requests;
 mod web_page;
+mod creator_page;
+pub mod password_sign_in;
+pub mod support;
 pub mod badge_image;
 pub mod badge_media;
 pub mod subs_reconcile;
@@ -159,6 +162,10 @@ pub fn client_router(state: SharedState) -> Router {
         .nest("/_mm/client/v1", badges::routes(state.clone()))
         // The web page a person names for themselves, on whatever site it is.
         .nest("/_mm/client/v1", web_page::routes(state.clone()))
+        // The page of a creator that anybody can open, signing in there, and supporting them.
+        .nest("/_mm/client/v1", creator_page::routes(state.clone()))
+        .nest("/_mm/client/v1", password_sign_in::routes(state.clone()))
+        .nest("/_mm/client/v1", support::routes(state.clone()))
         .nest("/_mm/client/v1", tier_requests::routes(state.clone()))
         // Tier badge images: the creator's upload, and the public GET the apps load (they
         // accept a badge image only from this server's host, so it lives under the client

@@ -99,6 +99,13 @@ components:
   # Parameters
   # -------------------------------------------------------------------------
   parameters:
+    CreatorName:
+      name: name
+      in: path
+      required: true
+      description: "`nova`, or the whole Matrix name (URL-encoded). Only people of this server."
+      schema:
+        type: string
     stream_id:
       name: stream_id
       in: path
@@ -132,6 +139,88 @@ components:
   # Schemas
   # -------------------------------------------------------------------------
   schemas:
+    MyPage:
+      type: object
+      required: [shown, watch_links, about, address]
+      properties:
+        shown:
+          type: boolean
+          description: Everybody can open the page.
+        watch_links:
+          type: boolean
+          description: Whoever opens it may also watch what I have shared with a link for everybody.
+        about:
+          type: string
+        address:
+          type: [string, "null"]
+          description: Null when the server does not know its public address.
+    CreatorPage:
+      type: object
+      required: [user_id, server, name, about, web_page, picture, live, recording, support]
+      properties:
+        user_id:
+          type: string
+        server:
+          type: string
+        name:
+          type: string
+        about:
+          type: string
+        web_page:
+          type: [object, "null"]
+          required: [url, site]
+          properties:
+            url:
+              type: string
+            site:
+              type: string
+        picture:
+          type: [string, "null"]
+          description: Its path on this server.
+        live:
+          oneOf:
+            - $ref: "#/components/schemas/OnCreatorPage"
+            - type: "null"
+        recording:
+          oneOf:
+            - $ref: "#/components/schemas/OnCreatorPage"
+            - type: "null"
+        support:
+          type: [object, "null"]
+          description: How much somebody can give. Null when this creator cannot be supported here.
+          required: [min_cents, max_cents]
+          properties:
+            min_cents:
+              type: integer
+              format: int64
+            max_cents:
+              type: integer
+              format: int64
+    OnCreatorPage:
+      type: object
+      required: [title, channel, started_at, duration_secs, tier_level, picture, watch]
+      properties:
+        title:
+          type: [string, "null"]
+        channel:
+          type: [string, "null"]
+          description: The name of its channel.
+        started_at:
+          type: integer
+          format: int64
+          description: Seconds since 1970.
+        duration_secs:
+          type: [integer, "null"]
+          format: int64
+        tier_level:
+          type: [integer, "null"]
+          description: The tier somebody needs for it. Null for everybody in the channel.
+        picture:
+          type: [string, "null"]
+          description: A picture from it, not from what needs a tier.
+        watch:
+          type: [string, "null"]
+          description: The path where it can be watched without an account.
     WebPageAnswer:
       type: object
       required: [web_page]
@@ -3689,7 +3778,8 @@ paths:
       summary: Name, change or remove my own web page
       description: |
         A page on whatever site. Only `https://` addresses with the name of a
-        site, without a user name or password, at most 200 characters. An empty
+        site, without a user name or password, at most 200 characters, and no page
+        of this server (`/_mm/…`). An empty
         `url` removes it. Needs neither payments nor a creator profile. The 400
         says in `message` what is wrong with the address.
       security:
@@ -3739,6 +3829,236 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/WebPageAnswer"
+
+  /_mm/client/v1/me/page:
+    get:
+      operationId: getMyPage
+      tags: [creator]
+      summary: Read my own page
+      security:
+        - mm_jwt: []
+      responses:
+        "200":
+          description: My page, whether it is shown or not.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MyPage"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    put:
+      operationId: putMyPage
+      tags: [creator]
+      summary: Show, change or hide my own page
+      description: |
+        The page is `/_mm/viewer/creator/{name}`, for everybody to open, and is not
+        there before `shown` is set. What is left out stays as it is. `about` has at
+        most 300 characters. 403 for people of another server.
+      security:
+        - mm_jwt: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                shown:
+                  type: boolean
+                watch_links:
+                  type: boolean
+                about:
+                  type: string
+      responses:
+        "200":
+          description: The page as it is stored.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MyPage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /_mm/client/v1/creators/{name}/page:
+    get:
+      operationId: getCreatorPage
+      tags: [creator]
+      summary: What the page of a creator shows
+      description: |
+        Without a login. 404 for everything that is not there: no such person, a page
+        that is not shown, somebody who is suspended or whose Matrix account is closed.
+        A name, picture or closed account is noticed within five minutes.
+        `live` and `recording` are what the public search may show, without anything
+        rated for adults, and never what is only for people let in.
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/CreatorName"
+      responses:
+        "200":
+          description: The page.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreatorPage"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /_mm/client/v1/creators/{name}/page/picture:
+    get:
+      operationId: getCreatorPicture
+      tags: [creator]
+      summary: The picture of a creator with a page
+      description: The profile picture of the Matrix account, in small. Without a login.
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/CreatorName"
+      responses:
+        "200":
+          description: The picture.
+          content:
+            image/png: {}
+            image/jpeg: {}
+            image/webp: {}
+            image/gif: {}
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /_mm/client/v1/creators/{name}/support:
+    post:
+      operationId: supportCreator
+      tags: [creator]
+      summary: An invoice for supporting a creator
+      description: |
+        Without a login, for a creator whose page is shown and has `support`. The
+        server asks the wallet behind the creator's Lightning address for an invoice
+        over what `amount_cents` is worth now, and passes it on. It keeps nothing of
+        it, and it opens nothing. At most 6 a minute for one address and 30 for one
+        creator.
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/CreatorName"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [amount_cents]
+              properties:
+                amount_cents:
+                  type: integer
+                  format: int64
+                message:
+                  type: string
+                  description: For the creator, at most 150 characters.
+      responses:
+        "200":
+          description: The invoice of the creator's wallet.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [invoice, amount_cents, amount_sats]
+                properties:
+                  invoice:
+                    type: string
+                    description: BOLT 11.
+                  amount_cents:
+                    type: integer
+                    format: int64
+                  amount_sats:
+                    type: integer
+                    format: int64
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "402":
+          description: The wallet gave no usable invoice (`MM_PAYMENT_FAILED`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "412":
+          description: The creator has no Lightning address (`MM_CREATOR_NOT_ONBOARDED`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "501":
+          description: The server takes no tips (`MM_MONETIZATION_DISABLED`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: The price is not known at the moment (`MM_RATE_UNAVAILABLE`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /_mm/client/v1/auth/password:
+    post:
+      operationId: signInWithPassword
+      tags: [auth]
+      summary: Sign in with a name and a password
+      description: |
+        For pages of this server that are no Matrix client. Gives the key an app gets
+        from `POST /auth/token`. Only for accounts of this server: 400 for any other,
+        and the password goes nowhere. At most 30 tries an hour from one address and
+        60 for one name.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, password]
+              properties:
+                name:
+                  type: string
+                  description: "`nova` or `@nova:example.org`"
+                password:
+                  type: string
+                  format: password
+      responses:
+        "200":
+          description: Signed in.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [mm_token, refresh_token, user_id, expires_in]
+                properties:
+                  mm_token:
+                    type: string
+                  refresh_token:
+                    type: string
+                  user_id:
+                    type: string
+                  expires_in:
+                    type: integer
+                    description: Seconds.
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          description: The Matrix server does not answer (`MM_HOMESERVER_UNREACHABLE`). It says nothing about the password.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /_mm/client/v1/me/badge-prefs:
     get:

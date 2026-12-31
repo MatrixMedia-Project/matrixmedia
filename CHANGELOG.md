@@ -54,10 +54,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as for every tier. With subscriptions switched off for the server, what is for sale opens to everybody in the room,
   as before; what is for people let in stays closed for all but its creator. New as well: a creator can take somebody out of a free tier
   (`POST /creator/me/subscribers/{id}/remove`). Requests go with a closed Matrix account.
+- **A page for each creator.** Off until its creator switches it on (Creator Studio → Profile → My page), then
+  everybody can open `/_mm/viewer/creator/{name}`: name, picture, a few words, the web page, what is live, the last
+  recording, the tiers, and "Support". Broadcasts and recordings stand there by the rule of the public search: from
+  public channels, in search, not encrypted, never what is only for people let in, and nothing rated for adults.
+  Watching without an account needs a second choice of the creator, and then a link for everybody that they have
+  made and not taken back. For a tier people sign in there with the name and password of an account of this server
+  (`POST /auth/password`: the key an app gets, never the one of the dashboard; at most 30 tries an hour for an
+  address and 60 for a name). Support goes from wallet to wallet, at any time and without an account
+  (`POST /creators/{name}/support`): the server asks the creator's Lightning address for an invoice, passes it on
+  and keeps nothing of it, so it is not among the earnings. New routes: `GET/PUT /me/page`,
+  `GET /creators/{name}/page` and `…/page/picture`. The page goes with a closed Matrix account.
 - **A web page in the profile.** Everybody can name a page of their own, on whatever site it is (Creator Studio →
   Profile; `GET/PUT /me/web-page`). Apps read it without a sign-in (`GET /creators/{user_id}/web-page`: the
   address, and the name of the site to show for it). Only `https://` addresses, without a name or password in them,
-  at most 200 characters. It needs neither payments nor a creator profile, and is not shown for somebody who is
+  at most 200 characters, and no page of this server itself. It needs neither payments nor a creator profile, and is not shown for somebody who is
   suspended. When the Matrix account is closed it goes with the other personal data (`closed_accounts.mode`, below).
 - **Closing the Matrix account ends what it has here** (`closed_accounts.mode`, off at first). Until now somebody
   who closed their account in the app, in another Matrix app or through an administrator went on paying for their

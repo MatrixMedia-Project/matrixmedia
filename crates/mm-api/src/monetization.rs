@@ -704,6 +704,29 @@ async fn repeated_tip(
     }
 }
 
+/// An invoice over exactly `sats` from the wallet behind `address`, and its payment hash. The money
+/// goes from the payer's wallet to that one; this server only passes the invoice on.
+pub(crate) async fn wallet_invoice(
+    state: &SharedState,
+    address: &str,
+    sats: u64,
+    message: Option<&str>,
+) -> Result<(String, String), MMError> {
+    let invoice = state
+        .lnurl_client
+        .request_invoice(address, sats.saturating_mul(1_000), message)
+        .await
+        .map_err(|e| lightning_invoice_error(address, e))?
+        .pr;
+    // Whoever pays it pays what it says, so it must ask for exactly the number asked for.
+    mm_payment::bolt11::assert_invoice_amount_sats(&invoice, sats)
+        .map_err(|e| lightning_wallet_failed(address, format!("not the invoice we asked for: {e}")))?;
+    // Parsed at once: an invoice nobody can verify later is refused now.
+    let hash = mm_payment::bolt11::extract_payment_hash(&invoice)
+        .map_err(|e| lightning_wallet_failed(address, format!("invoice we could not parse: {e}")))?;
+    Ok((invoice, hash))
+}
+
 /// Create a donation to the host of the specified stream.
 ///
 /// Returns a Stripe Checkout URL. The viewer is redirected there to complete payment.
@@ -937,28 +960,11 @@ pub async fn create_donation(
                 MMError::Lightning("amount converts to <= 0 sats".to_owned()).into(),
             );
         }
-        let amount_msat = (amount_sats as u64).saturating_mul(1_000);
-
-        let invoice = state
-            .lnurl_client
-            .request_invoice(addr, amount_msat, message.as_deref())
-            .await
-            .map_err(|e| lightning_invoice_error(addr, e))?;
-
-        // Whoever pays it pays what it says, and the proof then counts as the whole tip. So
-        // it must ask for exactly the number asked for, which is also the one the donor has
-        // seen: released apps, which send no `amount_sats`, show the same 1,500 for a dollar.
-        mm_payment::bolt11::assert_invoice_amount_sats(&invoice.pr, amount_sats as u64).map_err(
-            |e| lightning_wallet_failed(addr, format!("not the invoice we asked for: {e}")),
-        )?;
-
-        // Parse payment_hash up-front; if the BOLT11 we got back is
-        // malformed, we want to fail FAST with a clean error rather than
-        // silently storing an invoice we can never verify.
-        let payment_hash = mm_payment::bolt11::extract_payment_hash(&invoice.pr).map_err(|e| {
-            lightning_wallet_failed(addr, format!("invoice we could not parse: {e}"))
-        })?;
-        bolt11_for_storage = Some(invoice.pr.clone());
+        // The amount is also the one the donor has seen: released apps, which send no
+        // `amount_sats`, show the same 1,500 for a dollar.
+        let (invoice, payment_hash) =
+            wallet_invoice(&state, addr, amount_sats as u64, message.as_deref()).await?;
+        bolt11_for_storage = Some(invoice.clone());
         payment_hash_for_storage = Some(payment_hash);
 
         // session_id is the donation_id (our local correlation key) — the
@@ -968,7 +974,7 @@ pub async fn create_donation(
         // payment_hash.
         CheckoutResponse {
             session_id: donation_id.to_string(),
-            checkout_url: invoice.pr,
+            checkout_url: invoice,
         }
     } else {
         let creator_account = direct_account

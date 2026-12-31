@@ -21,6 +21,7 @@ pub mod creator_keys;
 pub mod overlay_db;
 pub mod badge_db;
 pub mod web_page_db;
+pub mod creator_page_db;
 pub mod transcode_db;
 pub mod turn_db;
 pub mod wallet_db;
@@ -481,6 +482,10 @@ async fn run_pg_migrations_locked(
             "V094_tier_requests",
             include_str!("../migrations/V094__tier_requests.sql"),
         ),
+        (
+            "V095_creator_pages",
+            include_str!("../migrations/V095__creator_pages.sql"),
+        ),
     ];
 
     // ── Apply-once bookkeeping ───────────────────────────────────────────────
@@ -533,15 +538,15 @@ async fn run_pg_migrations_locked(
         // DDL), each is recorded as it goes, and the database heals itself — which is what
         // the old always-rerun runner did well and this must not lose.
         //
-        // UPDATE THIS PROBE when adding a migration past V094. (V094's last statement
-        // creates the mm_tier_requests table; it did not exist before, so
+        // UPDATE THIS PROBE when adding a migration past V095. (V095's last statement
+        // creates the mm_creator_pages table; it did not exist before, so
         // its presence alone proves the migration ran to completion.)
         //
         let fully_migrated: Option<String> = sqlx::query_scalar(
             "SELECT tablename::text
                FROM pg_tables
               WHERE schemaname = 'public'
-                AND tablename  = 'mm_tier_requests'",
+                AND tablename  = 'mm_creator_pages'",
         )
         .fetch_optional(pool)
         .await

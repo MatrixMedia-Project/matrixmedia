@@ -128,3 +128,25 @@ _aaaa_host() {   # _aaaa_host "GETENT OUTPUT" V6_REACHABLE(0|1)
   run check_aaaa example.com
   [[ "$output" != *"AAAA record"* ]] || false
 }
+
+# On some machines something has 443 on a loopback address only (seen on GitHub's: 127.0.0.2).
+@test "port_taken: any listener counts, but with MM_BIND_IP only one that is in the way" {
+  here=""; ss() { [ -z "$here" ] || printf 'State Recv-Q Send-Q Local Peer\nLISTEN 0 4096 %s 0.0.0.0:*\n' "$here"; }
+  run port_taken 443; [ "$status" -ne 0 ]
+  here=127.0.0.2:443
+  run port_taken 443; [ "$status" -eq 0 ]
+  MM_BIND_IP=10.1.0.5
+  run port_taken 443; [ "$status" -ne 0 ]
+  for here in 0.0.0.0:443 '*:443' '[::]:443' 10.1.0.5:443; do
+    run port_taken 443; [ "$status" -eq 0 ] || { echo "$here does not count"; false; }
+  done
+  here=10.1.0.50:443; run port_taken 443; [ "$status" -ne 0 ]
+  here=10.110.0.5:443; run port_taken 443; [ "$status" -ne 0 ]
+}
+
+@test "MM_BIND_IP: kept in .env, and the compose file takes 80 and 443 only there" {
+  [ "$(grep -c 'MM_FLEET_RUNNER MM_BIND_IP' "$DEPLOY_ROOT/install.sh")" -eq 2 ]
+  for p in 80 443; do
+    grep -qF -- "- \"\${MM_BIND_IP:+\${MM_BIND_IP}:}$p:$p\"" "$DEPLOY_ROOT/docker-compose.tmpl.yml"
+  done
+}

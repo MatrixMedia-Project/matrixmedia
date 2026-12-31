@@ -28,9 +28,10 @@ services:
     image: ${TRAEFIK_IMAGE:-traefik:v3.7}
     restart: unless-stopped
     logging: *default-logging
+    # On all addresses of the server, or with MM_BIND_IP only on that one (deploy/README.md).
     ports:
-      - "80:80"
-      - "443:443"
+      - "${MM_BIND_IP:+${MM_BIND_IP}:}80:80"
+      - "${MM_BIND_IP:+${MM_BIND_IP}:}443:443"
     command:
       # Every public route is in templates/traefik-dynamic.tmpl.yaml, and only there. Traefik
       # does not read container labels: for that it needs the Docker socket, and with the

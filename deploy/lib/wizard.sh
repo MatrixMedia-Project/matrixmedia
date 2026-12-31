@@ -269,7 +269,7 @@ wz_server_checks() {
   else wz_check_line bad "Disk" "${disk_gb} GB free on /opt: needs 20 GB"; fi
 
   for p in 80 443; do
-    if ss -ltn "( sport = :$p )" 2>/dev/null | grep -q LISTEN && ! port_is_ours "$p"; then busy="$busy $p"; fi
+    if port_taken "$p" && ! port_is_ours "$p"; then busy="$busy $p"; fi
   done
   if [ -z "$busy" ]; then wz_check_line ok "Web ports" "80 and 443 are free"
   else wz_check_line bad "Web ports" "in use by another program:$busy (stop it, then run setup again)"; fi

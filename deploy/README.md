@@ -104,6 +104,10 @@ is passed.
   `mmctl upgrade`, or a `--no-domain` install re-derives its name from the address
   ifconfig.me sees and becomes a different server (the guided setup refuses that case).
 
+- `MM_BIND_IP=<ipv4>`: the only address of the server that takes ports 80 and 443. Without it
+  they are taken on all addresses, which fails when another program has one of them on
+  another address. Kept in `.env`, so a re-run and `mmctl upgrade` need it no more.
+
 ### Re-running the installer
 
 A re-run converges: it keeps secrets, data and the owner account. If an install

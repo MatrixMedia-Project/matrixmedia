@@ -145,6 +145,16 @@ port_is_ours() {
   docker ps --filter 'label=com.docker.compose.project=matrixmedia' --format '{{.Ports}}' 2>/dev/null     | grep -q ":${port}->"
 }
 
+# port_taken PORT -- 0 if something listens where our Traefik is going to: on any address, since
+# Docker cannot publish a port on all of them then, or with MM_BIND_IP on that one or on all.
+port_taken() {
+  local at
+  at="$(ss -ltn "( sport = :$1 )" 2>/dev/null | sed -nE 's/^LISTEN +[0-9]+ +[0-9]+ +([^ ]+).*/\1/p')"
+  [ -n "$at" ] || return 1
+  [ -n "${MM_BIND_IP:-}" ] || return 0
+  printf '%s\n' "$at" | grep -qE "^(0\.0\.0\.0|\*|\[::\]|${MM_BIND_IP//./\\.}):$1\$"
+}
+
 # docker_install_needed -- 0 when docker or the compose v2 plugin is absent.
 docker_install_needed() {
   command -v docker >/dev/null 2>&1 || return 0
@@ -197,15 +207,17 @@ preflight() {
   public_ip_usable "$PUBLIC_IP" || die "host has no public IPv4 ($PUBLIC_IP); calls need a public IP"
   check_public_ip "$PUBLIC_IP" || warn "LAN install on private address $PUBLIC_IP (MM_ALLOW_PRIVATE_IP=1): calls and streams work only for devices on this network"
   export PUBLIC_IP
+  [ -z "${MM_BIND_IP:-}" ] || [[ "$MM_BIND_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] \
+    || die "MM_BIND_IP='$MM_BIND_IP' is not an IPv4 address"
   local p
   for p in 80 443; do
-    if ss -ltn "( sport = :$p )" 2>/dev/null | grep -q LISTEN; then
+    if port_taken "$p"; then
       # Converge, don't abort: our own Traefik holding :80 is the expected state on a
       # re-run (repairing a half-finished install), not a conflict.
       if port_is_ours "$p"; then
         log "port $p is held by our own stack — converging"
       else
-        die "port $p already in use by something that is not MatrixMedia"
+        die "port $p already in use by something that is not MatrixMedia. If that only listens on another address of this server, set MM_BIND_IP to the address MatrixMedia is to use (deploy/README.md)"
       fi
     fi
   done

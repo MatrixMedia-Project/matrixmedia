@@ -731,6 +731,10 @@ func handleViewerOffer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 500)
 		return
 	}
+	if err := viewer.leaveOutUnplayable(); err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
 
 	// Create answer
 	answer, err := pc.CreateAnswer(nil)
@@ -741,6 +745,7 @@ func handleViewerOffer(w http.ResponseWriter, r *http.Request) {
 
 	gatherComplete := webrtc.GatheringCompletePromise(pc)
 	if err := pc.SetLocalDescription(answer); err != nil {
+		log.Printf("[viewer:%s] refused: %v", req.ID, err)
 		http.Error(w, err.Error(), 500)
 		return
 	}

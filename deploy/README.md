@@ -241,7 +241,9 @@ LiveKit, coturn and mm-switch publish their media ports (see the port table belo
 | `matrix.example.com` | Synapse, mm-core API, mm-switch, web SPAs, LiveKit, lk-jwt |
 | `call.example.com` | Element Call (file-based router in `config/traefik-dynamic.yaml`) |
 | `:80` / `:443` | Traefik (HTTP→HTTPS redirect; ACME) |
-| `3478`, `5349`, UDP relay range | coturn (TURN/STUN) |
+| `3478` TCP and UDP, `5349` TCP, `50021`–`50040` UDP | coturn (TURN/STUN) |
+| `7881` TCP, `50000`–`50020` UDP | LiveKit (calls) |
+| `50100`–`50300` UDP | mm-switch (streams) |
 
 ## BYO-domain vs vendor subdomain
 

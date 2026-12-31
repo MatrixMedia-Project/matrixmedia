@@ -101,9 +101,9 @@ Items are grouped by area. Each limitation notes the planned resolution where ap
     10% discovery. A new user with no follows receives only trending and discovery
     content until they follow at least one creator.
 
-18. **No full-text search.**
-    There is no search endpoint for streams, creators, or categories by keyword.
-    Discovery relies on the trending, for-you, and category browsing endpoints.
+18. **Search doesn't look inside recordings.**
+    Search finds streams, recordings, creators and public channels by title, host,
+    category and tags, not by what is said in them.
 
 ---
 

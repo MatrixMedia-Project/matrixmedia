@@ -158,6 +158,24 @@ export async function putMyWebPage(url: string): Promise<WebPage | null> {
   return saved.web_page;
 }
 
+/** My page that everybody can open. `address` is null when the server does not know its own. */
+export interface MyPage {
+  shown: boolean;
+  /** Whoever opens it may also watch what I have shared with a link for everybody. */
+  watch_links: boolean;
+  about: string;
+  address: string | null;
+}
+
+export async function getMyPage(): Promise<MyPage> {
+  return clientRequest<MyPage>('/me/page');
+}
+
+/** What is left out stays as it is. */
+export async function putMyPage(change: Partial<Omit<MyPage, 'address'>>): Promise<MyPage> {
+  return clientRequest<MyPage>('/me/page', { method: 'PUT', body: JSON.stringify(change) });
+}
+
 // ---- Defaults ----
 
 export interface CreatorDefaults {

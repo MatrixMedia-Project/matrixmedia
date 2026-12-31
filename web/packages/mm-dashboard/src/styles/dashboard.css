@@ -709,9 +709,13 @@ a.link:hover {
 .setting-source { font-size: 0.75rem; color: var(--mm-color-text-secondary); }
 .setting-description { margin: 4px 0 8px; color: var(--mm-color-text-secondary); }
 .setting-description a { color: inherit; overflow-wrap: anywhere; }
-.cc-card.web-page-card { max-width: 560px; margin: 0 0 var(--mm-space-md); }
+.cc-card.web-page-card, .cc-card.my-page-card { max-width: 560px; margin: 0 0 var(--mm-space-md); }
 .cc-card.form-card { max-width: 560px; }
-.web-page-card form, .form-card form { display: grid; gap: var(--mm-space-sm); }
+.web-page-card form, .my-page-card form, .form-card form { display: grid; gap: var(--mm-space-sm); }
+.my-page-card .checkbox-row { display: flex; gap: 0.6rem; align-items: center; min-height: 1.8rem; font-weight: 600; }
+.my-page-card .checkbox-row + .cc-desc { margin-bottom: var(--mm-space-sm); }
+.my-page-address { flex-wrap: wrap; margin-bottom: var(--mm-space-sm); }
+.my-page-address code { overflow-wrap: anywhere; }
 .form-choices { display: grid; gap: 0.35rem; margin: 0; padding: 0; border: 0; }
 .form-choices label { display: flex; gap: 0.5rem; align-items: baseline; }
 .cc-card.ask-card { max-width: 720px; margin: var(--mm-space-md) 0; }

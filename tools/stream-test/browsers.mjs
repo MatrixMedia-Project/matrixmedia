@@ -58,7 +58,7 @@ export async function chrome() {
   const dir = mkdtempSync(join(tmpdir(), 'stream-test-chrome-'));
   const child = spawn(program, ['--headless=new', `--user-data-dir=${dir}`, '--remote-debugging-port=0', '--no-first-run', '--mute-audio',
     '--autoplay-policy=no-user-gesture-required', '--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream',
-    '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows',
+    '--ignore-certificate-errors', '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows',
     '--window-size=1000,700', ...(process.env.CI ? ['--no-sandbox'] : []), 'about:blank'], { stdio: 'ignore' });
   const close = closer(child, dir);
   try {
@@ -102,7 +102,7 @@ export async function firefox() {
   try {
     const [, url] = await until('Firefox', START_WITHIN, () => said.match(/WebDriver BiDi listening on (ws:\/\/\S+)/));
     const c = await connect(`${url}/session`);
-    await c.send('session.new', { capabilities: {} });
+    await c.send('session.new', { capabilities: { alwaysMatch: { acceptInsecureCerts: true } } });
     await c.send('script.addPreloadScript', { functionDeclaration: `() => { ${KEEP_CONNECTIONS} }` });
     const page = async () => {
       const { context } = await c.send('browsingContext.create', { type: 'tab' });

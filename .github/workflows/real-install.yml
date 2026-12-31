@@ -1,0 +1,128 @@
+name: real-install
+
+# Sets up a real server with our installer on an empty machine and uses it: the self-tests that
+# docs/install-agent.md tells people to run, a backup, a second run of the installer, and then
+# real streams through it, watched in Chrome and Firefox (tools/stream-test).
+#
+# The machine that GitHub gives us is an Ubuntu server with nothing of ours on it. Nobody can
+# reach it from outside, so the server gets a throwaway name for its private address
+# (`--no-domain`) and a self-signed certificate. What that leaves out: DNS, Let's Encrypt and
+# federation.
+#
+#   - a pull request that changes the installer: with the images of the last release, which takes
+#     minutes. If that fails, everything again with images built from the branch, and that answer
+#     counts, because a change of the installer may need server code that is not released yet.
+#     With the release only the going live is tried, like a phone and like OBS. Watching and
+#     recording are not: the last release may have faults that are repaired here.
+#   - after a merge into development: always with images built from it
+#   - workflow_dispatch: the same
+
+on:
+  push:
+    branches: [development]
+  pull_request:
+    branches: [main, development]
+    paths:
+      - deploy/install.sh
+      - deploy/mmctl
+      - deploy/lib/**
+      - deploy/templates/**
+      - deploy/landing/**
+      - deploy/sql/**
+      - deploy/docker-compose.tmpl.yml
+      - deploy/versions.env
+      - deploy/test/real-install.sh
+      - .github/workflows/real-install.yml
+  workflow_dispatch:
+
+# A newer push cancels the older run: what counts is whether the newest state can be installed.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    name: real install
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+
+      # The installer wants 20 GB free, and building the images takes 30 more. GitHub's machines had
+      # 85 GB free in December 2026. Should that change, tools for other projects make room.
+      - name: the machine
+        run: |
+          free="$(df --output=avail -BG / | tail -1 | tr -dc 0-9)"
+          echo "$free GB free"
+          [ "$free" -ge 60 ] || sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
+          df -h / | tail -1
+          ip="$(ip -4 route get 1.1.1.1 | grep -oP 'src \K\S+')"
+          echo "IP=$ip" >> "$GITHUB_ENV"
+          # What tools/stream-test needs to know about the installed server. OBS streams straight to
+          # mm-switch, because its encoder does not accept the self-signed certificate.
+          echo "SERVER=--server https://matrix.${ip//./-}.sslip.io --whip http://127.0.0.1:7890/whip --network container:matrixmedia-mm-switch-1" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: install with the images of the last release, and go live
+        id: release
+        if: github.event_name == 'pull_request'
+        continue-on-error: true   # the next step decides
+        timeout-minutes: 20
+        run: |
+          sudo bash deploy/test/real-install.sh "$IP"
+          # shellcheck disable=SC2086
+          node tools/stream-test/stream-test.mjs --live-only $SERVER --out "$RUNNER_TEMP/live" | tee "$RUNNER_TEMP/result.txt"
+        shell: bash
+      - name: what went wrong
+        if: steps.release.outcome == 'failure'
+        run: |
+          echo "::notice title=The images of the last release do not do::Trying again with images built from this branch."
+          sudo mmctl status || true
+          sudo mmctl logs 2>&1 | tail -n 100 || true
+          sudo bash deploy/test/real-install.sh --remove
+
+      - name: install with images built from this commit
+        id: built
+        if: steps.release.outcome != 'success'
+        run: sudo bash deploy/test/real-install.sh "$IP" --build
+
+      - name: real streams through the installed server
+        if: steps.built.outcome == 'success'
+        run: |
+          # shellcheck disable=SC2086
+          node tools/stream-test/stream-test.mjs $SERVER --out "$RUNNER_TEMP/stream-test" | tee "$RUNNER_TEMP/result.txt"
+        shell: bash
+
+      - name: summary
+        if: always()
+        run: |
+          { echo "### Real install"
+            echo "- images of the last release: ${{ steps.release.outcome }}"
+            echo "- images built from this commit: ${{ steps.built.outcome }}"
+            if [ -f "$RUNNER_TEMP/result.txt" ]; then echo '```'; cat "$RUNNER_TEMP/result.txt"; echo '```'; fi; } >> "$GITHUB_STEP_SUMMARY"
+      - name: logs of the server
+        if: failure()
+        run: |
+          df -h / | tail -1
+          sudo mmctl status || true
+          sudo mmctl logs 2>&1 | tail -n 300 || true
+      - name: keep pictures and logs of the streams
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: real-install
+          path: ${{ runner.temp }}/stream-test
+          if-no-files-found: ignore
+          retention-days: 14
+
+  report:
+    name: report a red development
+    needs: [install]
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/development' }}
+    permissions: { contents: read, actions: read, issues: write }
+    uses: ./.github/workflows/development-state.yml

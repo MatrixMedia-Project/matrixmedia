@@ -172,11 +172,7 @@ inode() { stat -c '%i' "$1" 2>/dev/null || stat -f '%i' "$1"; }
   [[ "$output" == *"--support-email"* ]] || false
 }
 
-# The e2e harness copies only deploy/ to the test server, so the page must live there.
-@test "the front page ships inside deploy/, which the e2e harness copies" {
-  run bash "$DEPLOY_ROOT/test/e2e-vps.sh" --dry-run
-  [ "$status" -eq 0 ]
-  [[ "$output" == *"root@<vm-ip>:/root/deploy"* ]] || false
-  [[ "$output" != *"web/landing"* ]] || false
+# The installer needs nothing of the repository but deploy/ (without --build).
+@test "the front page ships inside deploy/" {
   [ -f "$DEPLOY_ROOT/landing/index.html" ]
 }

@@ -26,6 +26,8 @@ node tools/stream-test/stream-test.mjs
 | `--image IMAGE` | the all-in-one image to test (default: `:dev`, the newest from `development`) |
 | `--viewer DIR` | use this built viewer page (`web/packages/mm-viewer/dist`, built with `--base=/_mm/viewer/`) instead of the image's own |
 | `--core FILE`, `--fakestripe FILE`, `--switch FILE` | the same for the programs `mm-server`, `mm-fakestripe` and `mm-switch`, built for Linux |
+| `--server URL`, `--whip URL`, `--network NAME` | use the server at this address, set up by the installer on this machine, instead of starting the image. Its certificate may be self-signed, and sign-up has to be open. OBS streams from a container in the Docker network `NAME` to the `--whip` address, which has to be `https` or this very container (`container:…` and `127.0.0.1`) |
+| `--live-only` | go live like a phone and like OBS and end it, without watching or recording |
 | `--repeat N` | so many times, each on a new server; stops at the first failure |
 | `--out DIR` | where pictures, recordings and logs go (default `stream-test-out`) |
 
@@ -33,10 +35,10 @@ It uses the ports 18008 (TCP) and 50100 (UDP), so only one can run on a machine 
 server, its data and both browser profiles are removed at the end.
 
 In CI it runs after each merge into `development`: `allinone-image.yml` publishes the `:dev` image
-only after it has played these streams. `stream-test.yml` runs it 20 times for a pull request that
-changes the test. For a pull request that
-changes the server or the viewer page, `stream-changed.yml` puts the changed parts into the newest
-image and plays a stream through that.
+only after it has played these streams, and `real-install.yml` plays them through a server that the
+installer has just set up. `stream-test.yml` runs the test 20 times for a pull request that changes
+it. For a pull request that changes the server or the viewer page, `stream-changed.yml` puts the
+changed parts into the newest image and plays a stream through that.
 
 ## What it does not cover
 

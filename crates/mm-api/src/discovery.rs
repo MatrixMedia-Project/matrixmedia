@@ -412,6 +412,7 @@ pub struct SearchResultResponse {
     pub content_rating: String,
     pub live: bool,
     /// The requester is below the result's tier gate: no room id, show a paywall.
+    /// Never for the host's own broadcasts and recordings.
     pub locked: bool,
     /// The row's tier gate (`None` = free), whether or not the requester is
     /// below it, so a locked card can name the tier that opens it.
@@ -504,9 +505,10 @@ pub async fn search_catalogue(
     let has_more = entries.len() as i64 > limit;
     let mut results = Vec::new();
     for entry in entries.into_iter().take(limit as usize) {
-        // Locked = tier gate above the requester's tier for that creator.
+        // Locked = tier gate above the requester's tier for that creator. Hosts have no
+        // subscription to themselves, so what they made is never locked for them.
         let locked = match (entry.min_tier_level, &entry.host_user_id) {
-            (Some(gate), Some(host)) if gate > 0 => {
+            (Some(gate), Some(host)) if gate > 0 && *host != auth.user_id.0 => {
                 let tier = crate::follow_rooms::follower_tier_level(
                     state.db.as_ref(),
                     auth.user_id.0.as_str(),

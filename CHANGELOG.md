@@ -132,6 +132,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   because it belongs to the bot; `mm-bot` looks like it. An account that already has the name `mm-bot` stays.
 
 ### Fixed
+- **The search no longer locks creators out of their own broadcasts and recordings.** `GET /discover/search` marked
+  what is for a subscriber tier as `locked`, without its room, for the creator who made it too, because nobody has a
+  subscription to themselves. For everybody else nothing changes.
 - **The first broadcast of a new channel is announced, also when many start at the same time.** The bot has to be in
   the channel to announce a broadcast there. Synapse takes 5 invitations of one account in a row and then one in 5.5
   minutes, counted for the whole server, and mm-core sent one at every start and every end, also where the bot was

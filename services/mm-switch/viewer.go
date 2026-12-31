@@ -2,8 +2,11 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"log"
 	"os"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -655,6 +658,26 @@ func advanceLastTS(last *uint32, set *bool, ts uint32, preserve bool) {
 	}
 	*last = ts
 	*set = true
+}
+
+// leaveOutUnplayable takes back the video tracks whose format the viewer's offer does not have.
+// Call it between the offer and the answer. pion refuses the whole connection otherwise, also
+// for a programme in the other format: an offer with a video line for each track gets each of
+// them bound to a line, whether or not that line can carry it.
+func (v *Viewer) leaveOutUnplayable() error {
+	for _, out := range []*videoOut{&v.videoVP8, &v.videoH264} {
+		mime := out.track.Codec().MimeType
+		if slices.ContainsFunc(out.sender.GetParameters().Codecs, func(c webrtc.RTPCodecParameters) bool {
+			return strings.EqualFold(c.MimeType, mime)
+		}) {
+			continue
+		}
+		if err := v.pc.RemoveTrack(out.sender); err != nil {
+			return fmt.Errorf("leaving out %s: %w", mime, err)
+		}
+		log.Printf("[viewer:%s] cannot play %s, which is left out", v.id, mime)
+	}
+	return nil
 }
 
 // readRTCP drains the RTCP the phone sends for one of this viewer's tracks until the

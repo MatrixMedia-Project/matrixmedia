@@ -83,6 +83,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   carries, it sends packets of nothing but padding. mm-switch took them for the beginning of the next picture and
   lost that one, and with it everything up to the next full picture. 0.13.0 has this fault too. Recordings made
   before are not repaired.
+- **A browser without H.264 can watch again.** The web viewer asks for two video formats since broadcasts from OBS
+  have a picture there. mm-switch refused a browser that has only one of them with 500, also for broadcasts from
+  phones. It now leaves the other one out. Firefox is in that state right after it is installed. A broadcast from
+  OBS still has no picture there, only sound.
 - **OBS and other encoders can stream to a server set up with the installer.** Every such stream was refused with
   502: mm-switch was not told where to ask whose stream key it is. The installer, the all-in-one image, the
   example and the manual guide now set `MM_CORE_INTERNAL_URL`, and `MM_CORE_INTERNAL_TOKEN` where mm-core wants a

@@ -551,19 +551,33 @@ async fn one_visitor_cannot_use_up_the_invoices_of_a_link() {
             .status()
             .as_u16()
     };
-    let mut script = Vec::new();
-    for _ in 0..12 {
-        script.push(ask("203.0.113.1".into()).await);
-    }
-    assert_eq!(script, [vec![200; 10], vec![429; 2]].concat());
-    let mut others = Vec::new();
-    for n in 0..130 {
-        others.push(ask(format!("198.51.100.{n}")).await);
-    }
-    // 120 in all, and two more in every second that this takes.
-    let sold = others.iter().filter(|s| **s == 200).count();
-    assert!((110..125).contains(&sold), "{sold}: {others:?}");
-    assert_eq!(others[129], 429);
+    // Asks until somebody is refused, a few at a time, and says how many got an invoice.
+    let sold = async |visitor: Option<&str>| {
+        let mut sold = 0;
+        for round in 0..100 {
+            let answers = futures::future::join_all((0..8).map(|n| {
+                ask(visitor.map_or_else(|| format!("198.51.{round}.{n}"), str::to_owned))
+            }))
+            .await;
+            assert!(answers.iter().all(|s| [200, 429].contains(s)), "{answers:?}");
+            sold += answers.iter().filter(|s| **s == 200).count();
+            if answers.contains(&429) {
+                return sold;
+            }
+        }
+        panic!("{sold} invoices and nobody was refused");
+    };
+    // Both limits refill while the test runs, on a slow machine by a lot: one more in 6 s for
+    // the visitor, two more in every second for the link.
+    let began = std::time::Instant::now();
+    let script = sold(Some("203.0.113.1")).await;
+    let most = 10 + began.elapsed().as_secs() as usize / 6;
+    assert!((10..=most).contains(&script), "{script} for one visitor, not 10 to {most}");
+
+    // 120 for the link, and the script has some of them.
+    let all = script + sold(None).await;
+    let most = 120 + (began.elapsed().as_secs_f64() * 2.0) as usize;
+    assert!((120..=most).contains(&all), "{all} over the link, not 120 to {most}");
 }
 
 /// The creator takes the video back while somebody has the invoice on the screen.

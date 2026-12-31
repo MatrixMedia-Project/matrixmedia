@@ -243,7 +243,9 @@ func TestAddCascadeSourceRequiresServerAuth(t *testing.T) {
 		t.Fatalf("missing server bearer: status = %d, want %d", rec.Code, http.StatusUnauthorized)
 	}
 
-	// A valid server-role bearer succeeds.
+	// A valid server-role bearer succeeds. The source it makes has to go with this test:
+	// otherwise it tries to reconnect while later tests run, and reads what they change.
+	defer mediaSwitch.RemoveSource("stream-b2-test-auth")
 	req2 := httptest.NewRequest("POST", "/api/sources/cascade", bytes.NewReader(bodyFor("stream-b2-test-auth")))
 	req2.Header.Set("Authorization", "Bearer "+generateToken(secret, roleServer, "mm-core", 60))
 	rec2 := httptest.NewRecorder()

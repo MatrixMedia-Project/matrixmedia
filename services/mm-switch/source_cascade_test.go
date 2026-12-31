@@ -189,6 +189,8 @@ func TestCascadeHandlerRejectsDuplicateID(t *testing.T) {
 		"relay_node_id": "relay-1",
 	}
 
+	// Otherwise it tries to reconnect while later tests run, and reads what they change.
+	defer mediaSwitch.RemoveSource("cascade-dup")
 	code1 := postOffer(t, handleAddCascadeSource, "/api/sources/cascade", body)
 	if code1 != http.StatusCreated {
 		t.Fatalf("first request: status = %d, want %d", code1, http.StatusCreated)

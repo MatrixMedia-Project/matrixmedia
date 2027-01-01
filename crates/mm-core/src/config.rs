@@ -72,6 +72,9 @@ pub struct Config {
     pub streaming: StreamingConfig,
 
     #[serde(default)]
+    pub tv: TvConfig,
+
+    #[serde(default)]
     pub closed_accounts: ClosedAccountsConfig,
 
     #[serde(default)]
@@ -104,7 +107,7 @@ pub struct Config {
 }
 
 redacting_debug!(Config {
-    server, matrix, sfu, database, media, video, storage, cdn, recording, streaming, closed_accounts, reports,
+    server, matrix, sfu, database, media, video, storage, cdn, recording, streaming, tv, closed_accounts, reports,
     email, e2ee,
     federation, monetization, advertising, turn, fleet, #[secret] jwt_signing_key,
 });
@@ -657,6 +660,17 @@ impl Default for StreamingConfig {
             max_broadcast_secs: default_max_broadcast_secs(),
         }
     }
+}
+
+/// Watching a broadcast on a TV with Google Cast. See `mm_api::tv`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TvConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// The number Google has given to the TV page of this server; empty: none. One number belongs
+    /// to one web address, so each server needs its own, and apps that were built with it.
+    #[serde(default)]
+    pub cast_app_id: String,
 }
 
 /// Who is told when somebody reports something. See `mm_api::reports`.

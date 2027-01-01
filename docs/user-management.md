@@ -67,7 +67,7 @@ what it would do, then set it to `on`. It needs `MM_SYNAPSE_ADMIN_TOKEN`. Then a
 | When | What |
 |---|---|
 | At once | The subscriptions of this account, and those to it, renew no more. A running broadcast ends, stream keys and links stop working, recordings are hidden. |
-| After 24 hours | Subscribers get a message from the bot. The personal data in MatrixMedia is removed: follows, feed, preferences, keys, and the name on what they watched. Records of payments stay, and so do the terms they accepted at sign-up. |
+| After 24 hours | Subscribers get a message from the bot. The personal data in MatrixMedia is removed: follows, feed, preferences, keys, and the name on what they watched (on a broadcast that is still running, once it is over). Records of payments stay, and so do the terms they accepted at sign-up, their broadcasts as entries (title, time and account), reports, and what others follow or block. |
 | After 30 days | The recordings are deleted. |
 
 If the account is opened again in time, its recordings are shown again and it can be paid again. Stream keys and

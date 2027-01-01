@@ -320,6 +320,10 @@ pub async fn check(state: &SharedState, whom: Whom<'_>) -> Report {
     for who in &closed {
         report.complete &= finish(state, &synapse, who, &config.closed_accounts).await;
     }
+    if let Err(e) = take_names_off_views(pool, &closed).await {
+        tracing::warn!(error = %e, "closed accounts: could not take the names off what they watched; trying again");
+        report.complete = false;
+    }
     report
 }
 
@@ -640,10 +644,11 @@ async fn tell_subscribers(state: &SharedState, who: &str) -> Result<bool, MMErro
     Ok(all)
 }
 
-/// Remove what is stored about the person. Views and ads that were counted stay counted, without
-/// a name. What stays: records of payments, the profile's Stripe account (its events still
-/// come), other people's blocks of them, the mark that keeps the account out, and the terms they
-/// accepted when they signed up.
+/// Remove what is stored about the person; their name on what they watched goes in
+/// [`take_names_off_views`]. Ads that were counted stay counted, without a name. What stays:
+/// records of payments, the profile's Stripe account (its events still come), other people's
+/// blocks of them, the mark that keeps the account out, and the terms they accepted when they
+/// signed up.
 async fn remove_data(pool: &PgPool, who: &str) -> Result<(), MMError> {
     let mut tx = pool.begin().await.map_err(db)?;
     for remove in [
@@ -666,9 +671,6 @@ async fn remove_data(pool: &PgPool, who: &str) -> Result<(), MMError> {
         "DELETE FROM mm_creator_keys WHERE creator_user_id = $1",
         "DELETE FROM mm_overlay_tokens WHERE creator_user_id = $1",
         "DELETE FROM mm_overlay_events WHERE creator_user_id = $1",
-        // Not in a running broadcast: there the row says who still has to be cut off.
-        "UPDATE mm_participants p SET user_id = 'closed-' || p.id FROM mm_streams s
-          WHERE s.id = p.stream_id AND s.status <> 'active' AND p.user_id = $1 AND p.left_at IS NOT NULL",
         "UPDATE mm_ad_impressions SET viewer_user_id = 'closed-' || id WHERE viewer_user_id = $1",
         "UPDATE mm_room_stream_hosts
             SET allowed_user_ids = array_remove(allowed_user_ids, $1), updated_at = now()
@@ -683,6 +685,25 @@ async fn remove_data(pool: &PgPool, who: &str) -> Result<(), MMError> {
     tx.commit().await.map_err(db)?;
     tracing::info!(user_id = who, "closed accounts: personal data removed");
     Ok(())
+}
+
+/// Take the names of those in `closed` whose data was removed off the broadcasts they watched.
+/// The views still count. A broadcast has to be over: while it runs, the name says who still has
+/// to be cut off. So this comes again in every check, and for all of them at once, because no
+/// index of the table starts with the person.
+async fn take_names_off_views(pool: &PgPool, closed: &[&String]) -> Result<(), MMError> {
+    sqlx::query(
+        "UPDATE mm_participants p SET user_id = 'closed-' || p.id
+           FROM mm_closed_accounts c, mm_streams s
+          WHERE p.user_id = ANY($1) AND c.user_id = p.user_id
+            AND c.data_removed_at IS NOT NULL AND c.reopened_at IS NULL
+            AND s.id = p.stream_id AND s.status <> 'active'",
+    )
+    .bind(closed)
+    .execute(pool)
+    .await
+    .map(|_| ())
+    .map_err(db)
 }
 
 /// False when some are left for the next check.

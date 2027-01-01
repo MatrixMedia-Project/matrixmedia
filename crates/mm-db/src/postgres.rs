@@ -2089,6 +2089,28 @@ impl Database for PgDatabase {
         .map_err(db_err)
     }
 
+    async fn keep_follow_room(
+        &self,
+        follower_user_id: &str,
+        creator_user_id: &str,
+        room_id: &str,
+    ) -> Result<FollowRoom, MMError> {
+        // `DO NOTHING` would return no row; this writes the stored room over itself.
+        sqlx::query_as::<_, FollowRoom>(
+            "INSERT INTO mm_follow_rooms AS stored (follower_user_id, creator_user_id, room_id)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (follower_user_id, creator_user_id)
+             DO UPDATE SET room_id = stored.room_id
+             RETURNING follower_user_id, creator_user_id, room_id, created_at",
+        )
+        .bind(follower_user_id)
+        .bind(creator_user_id)
+        .bind(room_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(db_err)
+    }
+
     async fn get_follow_room(
         &self,
         follower_user_id: &str,

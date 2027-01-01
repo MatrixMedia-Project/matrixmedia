@@ -109,7 +109,7 @@ describe('the page of a creator', () => {
     expect(screen.queryByText('Who may see what')).toBeNull();
     expect(screen.queryByText(/^Support/)).toBeNull();
     expect(asked.every((a) => a.token === null)).toBe(true);
-    expect(document.title).toBe('Nova Lindqvist');
+    await waitFor(() => expect(document.title).toBe('Nova Lindqvist'));
   });
 
   it('has one answer for every page that is not there', async () => {
@@ -417,7 +417,7 @@ describe('support', () => {
     type('A few words, if you like', 'Thank you!');
     press('Support with $5');
     await waitFor(() => expect(screen.getByRole('dialog', { name: 'Pay with your Lightning wallet' })).toBeTruthy());
-    expect(document.activeElement).toBe(screen.getByRole('dialog'));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('dialog')));
     expect(times('POST /creators/nova/support')).toEqual([
       { what: 'POST /creators/nova/support', body: { amount_cents: 500, message: 'Thank you!' }, token: null },
     ]);

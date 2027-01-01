@@ -957,7 +957,10 @@ impl Database for PgDatabase {
     }
 
     async fn get_recording(&self, recording_id: &str) -> Result<Option<Recording>, MMError> {
-        let maybe_row = sqlx::query("SELECT * FROM mm_recordings WHERE id = $1 AND hidden = false")
+        let maybe_row = sqlx::query(&format!(
+            "SELECT * FROM mm_recordings WHERE id = $1 AND hidden = false AND {}",
+            crate::blocked_channels::not_blocked_sql("mm_recordings")
+        ))
             .bind(recording_id)
             .fetch_optional(&self.pool)
             .await
@@ -984,9 +987,11 @@ impl Database for PgDatabase {
     }
 
     async fn get_recordings_for_room(&self, room_id: i64) -> Result<Vec<Recording>, MMError> {
-        let rows = sqlx::query(
-            "SELECT * FROM mm_recordings WHERE room_id = $1 AND hidden = false ORDER BY created_at DESC LIMIT 100",
-        )
+        let rows = sqlx::query(&format!(
+            "SELECT * FROM mm_recordings WHERE room_id = $1 AND hidden = false AND {}
+              ORDER BY created_at DESC LIMIT 100",
+            crate::blocked_channels::not_blocked_sql("mm_recordings")
+        ))
         .bind(room_id)
         .fetch_all(&self.pool)
         .await
@@ -1122,17 +1127,19 @@ impl Database for PgDatabase {
         before_id: Option<&str>,
         hosted_by: Option<&str>,
     ) -> Result<Vec<Recording>, MMError> {
+        let not_blocked = crate::blocked_channels::not_blocked_sql("mm_recordings");
         let rows = match before_id {
-            Some(before) => sqlx::query(
+            Some(before) => sqlx::query(&format!(
                 "SELECT * FROM mm_recordings
                    WHERE room_id = $1
                      AND status = 'ready'
                      AND hidden = false
+                     AND {not_blocked}
                      AND created_at < (SELECT created_at FROM mm_recordings WHERE id = $2)
                      AND ($4 IS NULL OR host_user_id = $4)
                    ORDER BY created_at DESC
                    LIMIT $3",
-            )
+            ))
             .bind(room_id)
             .bind(before)
             .bind(limit as i64)
@@ -1140,13 +1147,13 @@ impl Database for PgDatabase {
             .fetch_all(&self.pool)
             .await
             .map_err(db_err)?,
-            None => sqlx::query(
+            None => sqlx::query(&format!(
                 "SELECT * FROM mm_recordings
-                   WHERE room_id = $1 AND status = 'ready' AND hidden = false
+                   WHERE room_id = $1 AND status = 'ready' AND hidden = false AND {not_blocked}
                      AND ($3 IS NULL OR host_user_id = $3)
                    ORDER BY created_at DESC
                    LIMIT $2",
-            )
+            ))
             .bind(room_id)
             .bind(limit as i64)
             .bind(hosted_by)

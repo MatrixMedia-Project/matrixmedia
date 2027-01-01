@@ -624,7 +624,7 @@ pub async fn continue_watching(
     let limit = query.limit.unwrap_or(20).clamp(1, 100) as i64;
 
     let rows: Vec<(String, String, String, Option<String>, Option<i32>, Option<i64>)> =
-        sqlx::query_as(
+        sqlx::query_as(&format!(
             "SELECT r.id, r.stream_id, r.host_user_id, r.title,
                     v.duration_secs, r.duration_ms
              FROM mm_recordings r
@@ -637,9 +637,11 @@ pub async fn continue_watching(
              ) v ON v.stream_id = r.stream_id
              WHERE (r.duration_ms IS NULL
                     OR COALESCE(v.duration_secs, 0) * 1000 < r.duration_ms)
+               AND {}
              ORDER BY v.last_view DESC
              LIMIT $2",
-        )
+            mm_db::blocked_channels::not_blocked_sql("r")
+        ))
         .bind(auth.user_id.0.as_str())
         .bind(limit)
         .fetch_all(pool)

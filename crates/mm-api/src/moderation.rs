@@ -2,7 +2,7 @@
 //! append-only audit. New tables via `mm_db::moderation_db` (raw PgPool on
 //! `state.db_pool`); Synapse admin calls reuse the Bearer-token pattern.
 //! What comes in through Matrix, and who is told, is in [`crate::reports`]. How a message and its
-//! files are taken away is in [`crate::takedown`].
+//! files are taken away is in [`crate::takedown`], what becomes of a channel in [`crate::channels`].
 
 use axum::{
     extract::{Path, Query, State},
@@ -187,20 +187,25 @@ pub(crate) async fn actuate_force_stop_stream(
     Ok(outcome.withheld_recordings)
 }
 
+/// A recording that an operator wants to delete: also one that is hidden, or in a blocked channel.
+pub(crate) async fn recording_to_delete(
+    state: &SharedState,
+    id: &str,
+) -> Result<mm_db::models::Recording, MMError> {
+    let found = match state.db.get_recording(id).await? {
+        None => mm_db::moderation_db::any_recording(&state.db_pool, id)
+            .await
+            .map_err(|e| MMError::Database(e.to_string()))?,
+        shown => shown,
+    };
+    found
+        .filter(|r| r.status != mm_db::models::RecordingStatus::Deleted.as_str())
+        .ok_or_else(|| MMError::api(ErrorCode::NotFound, "recording not found"))
+}
+
 /// Force-delete a recording. One that is still being made is stopped first.
 async fn actuate_delete_recording(state: &SharedState, recording_id: &str) -> Result<(), ApiError> {
-    use mm_db::models::RecordingStatus;
-
-    let recording = state
-        .db
-        .get_recording(recording_id)
-        .await?
-        .ok_or_else(|| MMError::api(ErrorCode::NotFound, "recording not found"))?;
-
-    if recording.status == RecordingStatus::Deleted.as_str() {
-        return Err(MMError::api(ErrorCode::NotFound, "recording not found").into());
-    }
-
+    let recording = recording_to_delete(state, recording_id).await?;
     crate::recording_files::delete_recording(
         state,
         &recording,
@@ -340,7 +345,7 @@ async fn get_report(
 }
 
 /// `GET /moderation/reports/{id}/content` — what a reported message says, what kind of files came
-/// with it, and whether it can be deleted from here.
+/// with it, and whether it can be deleted from here; or what channel was reported.
 async fn report_content(
     admin: AdminAuth,
     State(state): State<SharedState>,
@@ -348,7 +353,10 @@ async fn report_content(
 ) -> Result<Json<Value>, ApiError> {
     require_operator(&admin)?;
     let report = known_report(&state, id).await?;
-    Ok(Json(crate::takedown::describe(&state, &report).await?))
+    Ok(Json(match report.target_type.as_str() {
+        "room" => crate::channels::describe(&state, &report).await?,
+        _ => crate::takedown::describe(&state, &report).await?,
+    }))
 }
 
 async fn known_report(
@@ -467,16 +475,19 @@ async fn apply_action(
         .map_err(|e| MMError::Internal(format!("moderation action: {e}")))?
 }
 
-/// The report of the message that `req` is about. Nothing else can be taken away.
-async fn reported_message(
+/// The report of the message or the channel (`kind`) that `req` is about. Nothing else can be taken
+/// away.
+async fn report_about(
     state: &SharedState,
     req: &ApplyActionRequest,
+    kind: &str,
 ) -> Result<mm_db::moderation_db::ModerationReport, ApiError> {
     let no = |why: &str| MMError::api(ErrorCode::InvalidRequest, why.to_owned());
     let id = req.report_id.ok_or_else(|| no("report_id required"))?;
     let report = known_report(state, id).await?;
-    if (report.target_type.as_str(), &report.target_id) != ("event", &req.target_id) {
-        return Err(no("the report is not about this message").into());
+    let asked = (req.target_type.as_str(), &req.target_id);
+    if asked != (kind, &req.target_id) || asked != (report.target_type.as_str(), &report.target_id) {
+        return Err(no("the report is not about this").into());
     }
     Ok(report)
 }
@@ -586,18 +597,18 @@ async fn carry_out(
             use crate::takedown;
             let done = match req.action_type.as_str() {
                 "delete_message" => {
-                    let report = reported_message(&state, &req).await?;
+                    let report = report_about(&state, &req, "event").await?;
                     let keep = must_be_kept(&state, &req).await?;
                     takedown::delete_message(&state, &report, keep).await?
                 }
                 "lock_files" => {
-                    let report = reported_message(&state, &req).await?;
+                    let report = report_about(&state, &req, "event").await?;
                     let keep = must_be_kept(&state, &req).await?;
                     takedown::lock_files(&state, &report, keep).await?
                 }
                 "unlock_files" => {
                     closes = false;
-                    takedown::unlock_files(&state, &reported_message(&state, &req).await?).await?
+                    takedown::unlock_files(&state, &report_about(&state, &req, "event").await?).await?
                 }
                 _ => {
                     // A message that was reported is still there.
@@ -606,6 +617,28 @@ async fn carry_out(
                         None => false,
                     };
                     takedown::lock_user_files(&state, &req.target_id).await?
+                }
+            };
+            metadata = done.metadata;
+            unfinished = done.unfinished;
+            note = done.note;
+        }
+        "block_channel" | "unblock_channel" | "close_channel" | "lock_channel_files" => {
+            use crate::channels;
+            let report = report_about(&state, &req, "room").await?;
+            let done = match req.action_type.as_str() {
+                "block_channel" => channels::block(&state, &report, &op).await?,
+                "close_channel" => channels::close(&state, &report, &op).await?,
+                // The channel that was reported is still there.
+                other => {
+                    closes = false;
+                    match other {
+                        "unblock_channel" => channels::unblock(&state, &report).await?,
+                        _ => {
+                            let room = channels::channel_of(&state, &report).await?;
+                            crate::takedown::lock_channel_files(&state, room).await?
+                        }
+                    }
                 }
             };
             metadata = done.metadata;

@@ -570,6 +570,19 @@ pub async fn run(
         });
     }
 
+    // What still runs in a channel that an operator has blocked.
+    {
+        let (state, blocked_cancel) = (shared_state.clone(), cancel.clone());
+        supervise("blocked_channels", cancel.clone(), move || {
+            let state = state.clone();
+            let due = mm_api::channels::schedule();
+            paced("blocked_channels", due, blocked_cancel.clone(), move || {
+                let state = state.clone();
+                async move { mm_api::channels::keep_blocked(&state).await }
+            })
+        });
+    }
+
     // Re-attach MP4 transcode pollers to rows orphaned by a restart
     // (one-shot sweep; see mm_api::mp4_tracker).
     // Recordings live on the origin, so the tracker polls the origin.

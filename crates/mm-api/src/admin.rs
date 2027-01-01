@@ -14,7 +14,6 @@ use mm_ads::creative::{AdSlot, AdStatus};
 use mm_core::auth::issue_admin_session_token;
 use mm_core::error::{ErrorCode, MMError};
 use mm_core::types::StreamId;
-use mm_db::models::RecordingStatus;
 
 use crate::client::RecordingResponse;
 use crate::error::ApiError;
@@ -508,15 +507,7 @@ async fn delete_recording(
     id: String,
 ) -> Result<Json<Value>, ApiError> {
     admin.require_admin()?;
-    let recording = state
-        .db
-        .get_recording(&id)
-        .await?
-        .ok_or_else(|| MMError::api(ErrorCode::NotFound, "recording not found"))?;
-
-    if recording.status == RecordingStatus::Deleted.as_str() {
-        return Err(MMError::api(ErrorCode::NotFound, "recording not found").into());
-    }
+    let recording = crate::moderation::recording_to_delete(&state, &id).await?;
 
     crate::recording_files::delete_recording(&state, &recording, Deletion::Finished).await?;
     crate::moderation::write_down(

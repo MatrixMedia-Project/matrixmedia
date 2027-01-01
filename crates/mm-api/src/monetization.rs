@@ -3447,6 +3447,7 @@ pub async fn create_tier(
     let db = db(&state);
     let user_id = auth.user_id.0.as_str();
     let is_free = req.price_cents == 0;
+    crate::channels::refuse_if_blocked(&state.db_pool, req.room_id.as_deref()).await?;
 
     // Whoever takes money has to be set up for it.
     if !is_free {
@@ -4106,6 +4107,7 @@ async fn subscribe(
     crate::creator::refuse_if_suspended(&state, user_id).await?;
 
     let tier = offered_tier(pool, tier_id).await?;
+    crate::channels::refuse_if_blocked(pool, tier.room_id.as_deref()).await?;
     let is_free = tier.price_cents == 0;
     if !is_free {
         require_subscription_sale(&state, from)?;
@@ -4347,6 +4349,13 @@ async fn subscribe(
         })?;
     }
 
+    // Asked at the beginning as well. But a block stops the subscriptions it finds, and while this
+    // one was being prepared there was none to find. Nobody is to pay for it now.
+    if let Err(blocked) = crate::channels::refuse_if_blocked(pool, tier.room_id.as_deref()).await {
+        stop_for_closed_account(&state, subscription_id).await?;
+        return Err(blocked.into());
+    }
+
     // Sandbox auto_settle (V047+settle): same instant-completion path as
     // donations. Flag-read failure → manual settle only (fail closed).
     if mock_user
@@ -4502,6 +4511,7 @@ pub(crate) async fn let_in(
         .as_deref()
         .ok_or_else(|| MMError::api(ErrorCode::NotFound, "Tier not found or inactive"))?;
     refuse_closed_creator(state, creator).await?;
+    crate::channels::refuse_if_blocked(pool, tier.room_id.as_deref()).await?;
     if crate::closed_accounts::is_closed(pool, who).await? {
         return Err(MMError::api(ErrorCode::NotFound, "Their account is closed"));
     }
@@ -4906,6 +4916,50 @@ pub(crate) async fn stop_for_closed_account(
     }
 }
 
+/// Stop a subscription because its channel was blocked, as [`stop_for_closed_account`] does, but nobody
+/// loses what they have paid for. `None`: it has just been paid, and Stripe's word that says so is still
+/// on its way. It does not renew, and it has to be stopped here as well when that word is in.
+pub(crate) async fn stop_for_blocked_channel(
+    state: &SharedState,
+    subscription_id: Uuid,
+) -> Result<Option<Stopped>, MMError> {
+    let sub = read_sub(&state.db_pool, subscription_id).await?;
+    if let Some(sub) = sub.filter(|s| s.status == "incomplete" && !s.is_mock && !s.disconnected && !s.account_deauthorized)
+        && let Some(session) = sub.stripe_subscription_id.as_deref().filter(|id| id.starts_with("cs_"))
+    {
+        let account = sub.stripe_account_id.as_deref();
+        match expire_open_checkout(state, session, account).await {
+            Ok(OpenCheckout::Paid(Some(paid))) => {
+                if renew_no_more(state, &paid, account).await? {
+                    return Ok(None);
+                }
+            }
+            Ok(_) => {}
+            Err(_) if stripe_account_is_lost(state, account).await => {}
+            Err(e) => return Err(e),
+        }
+    }
+    stop_for_closed_account(state, subscription_id).await.map(Some)
+}
+
+/// Ends the subscription at Stripe with the period that is paid. `false`: it has ended there already.
+async fn renew_no_more(state: &SharedState, stripe_sub_id: &str, account: Option<&str>) -> Result<bool, MMError> {
+    let Some(client) = client_for_account(state, account)? else { return Ok(false) };
+    let id: stripe::SubscriptionId = stripe_sub_id
+        .parse()
+        .map_err(|_| MMError::Internal(format!("Invalid subscription id {stripe_sub_id}")))?;
+    match stripe::Subscription::retrieve(&client, &id, &[]).await {
+        Ok(now) if now.status == stripe::SubscriptionStatus::Canceled => return Ok(false),
+        Ok(now) if now.cancel_at_period_end => return Ok(true),
+        Ok(_) => {}
+        Err(e) if stripe_not_found(&e) => return Ok(false),
+        Err(e) => return Err(stripe_call_error(e)),
+    }
+    let params = stripe::UpdateSubscription { cancel_at_period_end: Some(true), ..Default::default() };
+    stripe::Subscription::update(&client, &id, params).await.map_err(stripe_call_error)?;
+    Ok(true)
+}
+
 /// How [`stop_for_closed_account`] went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Stopped {
@@ -5212,6 +5266,7 @@ pub async fn resume_subscription(
         }
         refuse_closed_creator(&state, &sub.creator_user_id).await?;
         crate::creator::refuse_if_suspended(&state, user_id).await?;
+        crate::channels::refuse_if_blocked(pool, sub.tier_room_id.as_deref()).await?;
         // Clear the pending cancel at Stripe too, when we can reach it.
         if let (Some(stripe_id), Some(client)) = (
             &sub.stripe_subscription_id,
@@ -5304,6 +5359,7 @@ pub async fn change_subscription_tier(
         .into());
     }
     refuse_closed_creator(&state, &sub.creator_user_id).await?;
+    crate::channels::refuse_if_blocked(pool, sub.tier_room_id.as_deref()).await?;
     let tier = sqlx::query_as::<_, TierRow>(
         "SELECT id, creator_user_id, room_id, name, description, tier_level, price_cents, currency,
                 stripe_price_id, perks_json, needs_approval, is_active, created_at

@@ -100,7 +100,7 @@ it for them, too. The page warns of that.
 
 **Unlock its files** gives back what was locked because of this message. Synapse unlocks the same file everywhere. So a file
 stays locked when it was locked before, when it is also part of another message that was reported for the safety of a child, or
-when all files of its owner were locked.
+when all files of its owner or of a channel were locked.
 
 **When the author has written very much** in the channel after the message (more than 10,000 messages, or 1,000 deleted ones),
 older edits can be missed. The page and the answer say so, and the report stays open until you choose *Done*.
@@ -122,7 +122,60 @@ message is about the safety of a child, or the reason you type says so, a copy o
 table `mm_moderation_kept_messages`. Nothing deletes it by itself. **How long you must or may keep it, and who may see it, is
 for a lawyer.** For the same reason no button deletes a file for good.
 
-**Done or Dismiss?** *Dismiss*: there was nothing wrong. *Done*: the report was right, and it is dealt with in another way, for
+## Blocking and closing a channel
+
+A report of a channel shows its name and topic, who made it, how many people are in it, whether a broadcast is running, its
+recordings and its subscribers.
+
+| | **Block channel** | **Close channel** |
+|---|---|---|
+| Can it be undone? | yes, by an operator: **Unblock channel**. Not by the channel's owner | **no, never** |
+| Writing in it | goes on | over for everybody of your server; they are taken out and cannot enter again |
+| Broadcasts, recordings | the running one ends, nobody can start one; recordings are not shown | the same |
+| Search, Feed | it leaves both | the same |
+| Subscriptions to this channel | do not renew; what is paid stays paid, and the bot tells the subscribers. Subscriptions to its creator as a whole go on | the same |
+| People of other Matrix servers | stay in it, without MatrixMedia | stay in it and can go on among themselves |
+
+Closing is final because Matrix has no way back: a channel in which nobody is left can never be entered again. So block first
+when you are not sure. The people who are taken out find a chat "Channel closed" with one message of the bot. It says which
+channel it was, not why. They can leave it like any other.
+
+**A big channel takes a while.** In a test 300 people were out after 26 seconds, and on a busy computer after two minutes. After
+about two minutes the page stops waiting and says that the channel is still being closed. The server finishes it by itself when
+everybody is out, and that is on the report, too. If people are still in it after an hour, choose **Close channel** again.
+
+**What ends a little later.** Somebody can be paying in the very moment of the block, Stripe does not answer, or there are more
+subscribers than can be dealt with in a minute. The server looks every few minutes for what still runs in a blocked channel and
+ends it, and it tells whoever was not told yet. Until then the page says how much still runs. What was ended this way is on
+the same report, done by `mm-core`.
+
+**Recordings in a blocked channel** are shown to nobody, also not to their owner, who cannot delete them either. You can, on the
+page Recordings. Unblocking shows them again, except those that are hidden for another reason. The recording of a broadcast that
+the block has ended stays hidden, as after **Force-stop**.
+
+Blocking and closing delete no recording. But when its owner closes their Matrix account, their recordings go after the usual time,
+also those in a blocked channel (setting `closed_accounts.keep_recordings_days`). If you must keep one, save it before.
+
+**Nothing is deleted.** What was written stays in your Synapse, and somebody who was in the channel can still read it with the
+right tools. That is on purpose, see "What is kept" above.
+
+**Lock all its files** is a button of its own, because it reaches further than the channel: a file is locked wherever it was
+sent. Only files that apps show are locked, and only those that their sender has uploaded: anybody can send the address of
+somebody else's picture. So forwarded files and stickers stay open; the answer says how many, and **Lock its files** on a
+reported message reaches them. Of encrypted messages none are locked, because the server cannot read them. No button undoes it.
+
+**Payments.** The channel's own tiers stay, but nobody can take one while it is blocked. After unblocking, subscribers have to
+start again themselves. If a creator has disconnected Stripe, a subscription can only be ended here. The answer says so, and the
+bot tells the subscriber to cancel it with Stripe.
+
+**What cannot be blocked or closed:** the rooms that the server itself uses, such as the one for alerts and the private ones in
+which the bot tells people something. Anybody could report one of them.
+
+Needs Synapse 1.50 or newer.
+
+## Done or Dismiss?
+
+*Dismiss*: there was nothing wrong. *Done*: the report was right, and it is dealt with in another way, for
 example by the team of the channel. Both are in the list of actions with your reason.
 
 ## Good to know

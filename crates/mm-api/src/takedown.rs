@@ -56,17 +56,17 @@ pub(crate) struct Outcome {
 }
 
 impl Outcome {
-    fn tell(&mut self, what: impl Into<String>) {
+    pub(crate) fn tell(&mut self, what: impl Into<String>) {
         let what = what.into();
         self.note = Some(self.note.take().map_or(what.clone(), |before| format!("{before} {what}")));
     }
 
-    fn left(&mut self, what: impl Into<String>) {
+    pub(crate) fn left(&mut self, what: impl Into<String>) {
         self.unfinished.push(what.into());
     }
 }
 
-fn refused(why: impl Into<String>) -> MMError {
+pub(crate) fn refused(why: impl Into<String>) -> MMError {
     MMError::api(ErrorCode::InvalidRequest, why.into())
 }
 
@@ -74,7 +74,7 @@ fn refused(why: impl Into<String>) -> MMError {
 
 /// One call, `path` below `/_synapse/admin`. `None`: there is no such thing. A call that this
 /// Synapse does not know is an error, and not a thing that is not there.
-async fn ask(
+pub(crate) async fn ask(
     state: &SharedState,
     method: Method,
     path: &str,
@@ -109,7 +109,7 @@ async fn ask(
     Ok(Some(body))
 }
 
-async fn get(state: &SharedState, path: &str) -> Result<Option<Value>, MMError> {
+pub(crate) async fn get(state: &SharedState, path: &str) -> Result<Option<Value>, MMError> {
     ask(state, Method::GET, path, None).await
 }
 
@@ -998,7 +998,7 @@ async fn locked_here(state: &SharedState, message: &str) -> Result<BTreeSet<Stri
 
 /// Takes the lock off the files that were locked because of this message. What is deleted stays
 /// deleted. Synapse unlocks the same file everywhere, so one stays locked when it is also part of
-/// another message about the safety of a child, or when all files of its owner were locked.
+/// another message about the safety of a child, or when all files of its owner or of a channel were locked.
 pub(crate) async fn unlock_files(state: &SharedState, report: &ModerationReport) -> Result<Outcome, MMError> {
     let files = locked_here(state, &report.target_id).await?;
     if files.is_empty() {
@@ -1024,7 +1024,7 @@ pub(crate) async fn unlock_files(state: &SharedState, report: &ModerationReport)
         }
     }
     let why = "the same file is part of another message that was reported for the safety of a child, or all \
-               files of its owner were locked";
+               files of its owner or of a channel were locked";
     if stay > 0 && unlocked.is_empty() && outcome.unfinished.is_empty() {
         return Err(refused(format!("They stay locked: {why}.")));
     }
@@ -1061,6 +1061,143 @@ pub(crate) async fn lock_user_files(state: &SharedState, who: &str) -> Result<Ou
         Err(e) => outcome.left(format!("How many files are locked is not known: {e}.")),
     }
     Ok(outcome)
+}
+
+/// Where the messages of a channel are read: so many pages of them, the newest first.
+const CHANNEL_PAGES: usize = 200;
+
+/// Locks the files of all messages in a reported channel, and its own picture. Like those of one
+/// message, only what apps show. And only what its sender has uploaded: no button undoes this, and
+/// anybody can send the address of somebody else's picture. The server cannot read encrypted messages.
+pub(crate) async fn lock_channel_files(state: &SharedState, room: &str) -> Result<Outcome, MMError> {
+    let at = urlencoding::encode(room);
+    if get(state, &format!("v1/rooms/{at}")).await?.is_none() {
+        return Err(MMError::api(ErrorCode::NotFound, "The Matrix server does not know this channel."));
+    }
+    let mut outcome = Outcome { metadata: json!({}), ..Outcome::default() };
+    let (mut files, mut read, mut encrypted, mut forgotten) = (Files::default(), 0, 0, 0);
+    let mut of_others = BTreeSet::new();
+    let mut from = Some(String::new());
+    for _ in 0..CHANNEL_PAGES {
+        let Some(place) = from.take() else { break };
+        let start = if place.is_empty() { String::new() } else { format!("&from={}", urlencoding::encode(&place)) };
+        let page = get(state, &format!("v1/rooms/{at}/messages?dir=b&limit={PAGE}{start}")).await;
+        let mut page = match page {
+            Ok(page) => page.unwrap_or_default(),
+            // What was found before is locked already.
+            Err(e) => {
+                outcome.left(format!("Not all messages could be read: {e}."));
+                break;
+            }
+        };
+        from = page["end"].as_str().filter(|end| *end != place).map(str::to_owned);
+        let events = page["chunk"].as_array_mut().map(std::mem::take).unwrap_or_default();
+        let as_they_were = futures::stream::iter(events)
+            .map(|event| async move {
+                let id = event["event_id"].as_str().unwrap_or_default().to_owned();
+                if !is_deleted(&event) {
+                    return Some(version(&id, false, event));
+                }
+                as_sent(state, &id, event).await.ok().map(|whole| version(&id, true, whole))
+            })
+            .buffer_unordered(AT_ONCE)
+            .collect::<Vec<_>>()
+            .await;
+        let mut sent: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for message in as_they_were {
+            let Some(message) = message else {
+                forgotten += 1;
+                continue;
+            };
+            read += 1;
+            encrypted += usize::from(message.whole["type"] == "m.room.encrypted");
+            // An edit of whatever it says it is one of.
+            let of = message.whole["content"]["m.relates_to"]["event_id"].as_str().unwrap_or_default().to_owned();
+            let mut shown = Shown::default();
+            add_files_in(&message, &of, &mut shown);
+            files.odd.extend(shown.odd);
+            let sender = message.whole["sender"].as_str().unwrap_or_default();
+            for uri in shown.files {
+                sent.entry(uri).or_default().insert(sender.to_owned());
+            }
+        }
+        let mut theirs = Shown::default();
+        for (uri, senders) in sent {
+            match sent_by_its_owner(state, &uri, &senders).await {
+                Ok(true) => _ = theirs.files.insert(uri),
+                Ok(false) => _ = of_others.insert(uri),
+                Err(e) => _ = files.all.entry(uri).or_insert(Locking::Unclear(e.to_string())),
+            }
+        }
+        files.lock(state, theirs).await;
+        // At once, so that an interrupted try is remembered, too.
+        let hashes: Vec<String> = files.hashes.iter().cloned().collect();
+        if let Err(e) = mm_db::blocked_channels::remember_locked_files(&state.db_pool, room, &hashes).await {
+            outcome.left(format!("Which files were locked could not be written down: {e}."));
+            break;
+        }
+    }
+    if from.is_some() {
+        outcome.left("The channel has more messages than could be read: the oldest files may not be locked.");
+    }
+    if forgotten > 0 {
+        outcome.left(format!("{forgotten} deleted messages could not be looked up."));
+    }
+    // Another message of the channel may be by the one who uploaded it.
+    of_others.retain(|uri| !files.all.contains_key(uri));
+    let count = |is: fn(&Locking) -> bool| files.that(is).len();
+    let (locked, not_here) = (count(|l| matches!(l, Locking::Done | Locking::Before)), files.not_here());
+    let (protected, unclear) = (
+        count(|l| matches!(l, Locking::Not(s) if *s != FileState::NotHere)),
+        count(|l| matches!(l, Locking::Unclear(_))),
+    );
+    outcome.metadata = json!({
+        "messages": read, "encrypted": encrypted, "files": locked, "files_not_here": not_here,
+        "files_not_locked": protected, "files_unclear": unclear, "files_not_readable": files.odd.len(),
+        "files_of_others": of_others.len(),
+    });
+    outcome.tell(format!("Files of this channel that are locked: {locked}."));
+    for (n, what) in [
+        (protected, "files are not locked. An admin of the Matrix server may have protected them."),
+        (unclear, "files may not be locked: the Matrix server did not answer."),
+        (files.odd.len(), "files have an address that cannot be read, so they are not locked."),
+    ] {
+        if n > 0 {
+            outcome.left(format!("{n} {what}"));
+        }
+    }
+    if !of_others.is_empty() {
+        outcome.tell(format!(
+            "Not locked, because somebody else than the sender has uploaded them: {}. These are forwarded files, \
+             stickers, or the picture of somebody who has nothing to do with it. Report such a message to lock its files.",
+            of_others.len()
+        ));
+    }
+    if not_here > 0 {
+        outcome.tell(format!("Not on this server: {not_here}. Nobody here has loaded them, or they are gone."));
+    }
+    if encrypted > 0 {
+        outcome.tell(format!(
+            "{encrypted} messages are encrypted. Which files belong to them is not known here; \"Lock all their files\" \
+             on a person reaches them."
+        ));
+    }
+    Ok(outcome)
+}
+
+/// Has one of those who sent this file also uploaded it? Of a file of another server only the server is
+/// known, and only the copy that is here gets locked.
+async fn sent_by_its_owner(state: &SharedState, uri: &str, senders: &BTreeSet<String>) -> Result<bool, MMError> {
+    let config = state.config();
+    let here = config.matrix.server_name.as_str();
+    if let Some((server, _)) = parts(uri)
+        && !here.is_empty()
+        && server != here
+    {
+        return Ok(senders.iter().any(|who| crate::catalogue::server_part(who) == Some(server)));
+    }
+    let (found, info) = look_up(state, uri).await?;
+    Ok(found == FileState::NotHere || info["user_id"].as_str().is_some_and(|owner| senders.contains(owner)))
 }
 
 /// How many files of an account are locked, and how many are not.

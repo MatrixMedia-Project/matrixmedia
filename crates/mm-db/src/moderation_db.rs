@@ -220,7 +220,8 @@ pub async fn is_child_safety_target(
 
 /// Must a file stay locked, whatever becomes of the message `but_not`? Yes, when the same file (by its
 /// content or its address) is part of another message that was about the safety of a child, or when
-/// all files of its `owner` were locked. Both are in the list of actions.
+/// all files of its `owner` were locked; both are in the list of actions. And when the same content
+/// was locked as a file of a channel.
 pub async fn must_stay_locked(
     pool: &PgPool, uri: &str, hash: Option<&str>, owner: Option<&str>, but_not: &str,
 ) -> sqlx::Result<bool> {
@@ -234,7 +235,9 @@ pub async fn must_stay_locked(
                      OR metadata @> jsonb_build_object('files_locked_before', jsonb_build_array($1::text)))
              UNION ALL
              SELECT 1 FROM mm_moderation_actions
-              WHERE target_type = 'user' AND target_id = $3 AND action_type = 'lock_user_files')",
+              WHERE target_type = 'user' AND target_id = $3 AND action_type = 'lock_user_files'
+             UNION ALL
+             SELECT 1 FROM mm_locked_channel_files WHERE hash = $2)",
     ).bind(uri).bind(hash).bind(owner).bind(but_not).fetch_one(pool).await
 }
 
@@ -271,6 +274,12 @@ pub struct NewAction<'a> {
     pub operator_id: &'a str,
     pub reason: &'a str,
     pub metadata: serde_json::Value,
+}
+
+/// A recording as an operator may delete it: also one that is hidden, or of a blocked channel.
+pub async fn any_recording(pool: &PgPool, id: &str) -> sqlx::Result<Option<crate::models::Recording>> {
+    let row = sqlx::query("SELECT * FROM mm_recordings WHERE id = $1").bind(id).fetch_optional(pool).await?;
+    row.map(|row| crate::models::Recording::from_pg_row(&row)).transpose()
 }
 
 /// Append an immutable audit row. There is intentionally no update/delete fn.

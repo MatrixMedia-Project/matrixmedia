@@ -1205,6 +1205,17 @@ async fn on_moderation_rows(state: &SharedState, action: &str, target_id: &str) 
                 tracing::warn!(action, target_id, error = %e, "catalogue: moderation reconcile failed");
             }
         }
+        "block_channel" | "close_channel" => {
+            if let Err(e) = mm_db::catalog_db::tombstone_room(pool, &origin, target_id).await {
+                tracing::warn!(action, target_id, error = %e, "catalogue: moderation tombstone failed");
+            }
+        }
+        // The channel, then what is in it: that is listed only in a listed channel.
+        "unblock_channel" => {
+            if let Err(e) = reconcile(state, ReconcileScope::All, false).await {
+                tracing::warn!(action, target_id, error = %e, "catalogue: moderation reconcile failed");
+            }
+        }
         // The stream-end path already tombstones the live row.
         "force_stop_stream" => {}
         _ => {}

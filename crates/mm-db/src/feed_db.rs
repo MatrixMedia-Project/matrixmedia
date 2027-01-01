@@ -541,6 +541,9 @@ pub async fn get_feed_items(
     // would offer a broadcast the reader is refused. Only this direction: people
     // the reader has blocked are hidden by the apps, which say so and can show
     // them again. An old `broadcast.ended` names no host; its stream does.
+    //
+    // A channel that an operator has blocked is left out. The copies of its cards
+    // in the followers' own rooms name another room; their stream does not.
     let mut sql = String::from(
         "SELECT f.id, f.user_id, f.room_id, f.event_id, f.kind, f.ts, f.origin, \
                 f.payload, f.seen_at, f.hidden, f.reactions_count, f.comments_count, \
@@ -555,7 +558,13 @@ pub async fn get_feed_items(
                  AND b.creator_user_id = COALESCE( \
                      f.payload->>'host', f.payload->>'author', f.payload->>'author_user_id', \
                      (SELECT s.host_user_id FROM mm_streams s \
-                      WHERE s.id = f.payload->>'stream_id')))",
+                      WHERE s.id = f.payload->>'stream_id'))) \
+           AND NOT EXISTS (SELECT 1 FROM mm_blocked_channels c WHERE c.room_id = f.room_id) \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM mm_streams s \
+                 JOIN mm_rooms m ON m.id = s.room_id \
+                 JOIN mm_blocked_channels c ON c.room_id = m.matrix_room_id \
+               WHERE s.id = f.payload->>'stream_id')",
     );
     let mut idx = 2;
 

@@ -220,6 +220,42 @@ pub fn closed_account_notice(
     )
 }
 
+/// The bot's message to a subscriber of a channel that the operators have blocked or closed, or had
+/// `blocked` and have opened again before the subscriber was told. `channel`: its name, ready to be written.
+/// `ends`: the end of what is paid, which stays theirs; `None` when the subscription has ended already.
+/// `may_go_on`: it could be ended here only.
+pub fn blocked_channel_notice(
+    channel: &str,
+    blocked: bool,
+    ends: Option<DateTime<Utc>>,
+    has_paid: bool,
+    may_go_on: bool,
+) -> String {
+    let subscription = match ends {
+        Some(ends) => format!("Your subscription to it will not renew; it ends on {}.", ends.format("%Y-%m-%d")),
+        None => "Your subscription to it has ended.".to_owned(),
+    };
+    let receipt = if may_go_on {
+        " Its creator's payment account is not connected to this server any more, so Stripe may go on charging \
+         you: cancel it there, with the link in your Stripe receipt."
+    } else if has_paid {
+        " For payments already made, use the link in your Stripe receipt."
+    } else {
+        ""
+    };
+    if blocked {
+        format!(
+            "The operators of this server have taken {channel} out of MatrixMedia. There are no broadcasts and no \
+             recordings in it any more. {subscription}{receipt}"
+        )
+    } else {
+        format!(
+            "The operators of this server had blocked {channel} for a while, and it is open again. {subscription} \
+             If you want to go on, start it again.{receipt}"
+        )
+    }
+}
+
 /// The bot's message to a creator when people ask to be let into a free tier (`tier_requests`).
 /// It names nobody: there may be more of them by the time it is read.
 pub fn asked_notice(tier: &str) -> String {

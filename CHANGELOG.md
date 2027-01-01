@@ -50,6 +50,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   server is back and then opens the address that was asked for. After five minutes it says that it takes longer than usual.
   Apps and programs get the same answers as before, and the error code stays, so monitoring still sees that the server is
   away. Not covered: a restart of the proxy or of the whole machine, and the frame for other websites.
+- **A reported channel can be blocked, and closed**, in Operator Console → Moderation. The report shows what channel it is and who is in it.
+  *Block* keeps MatrixMedia out: no broadcasts, no recordings, out of the search and the Feed, no new subscriptions, and those
+  to this channel do not renew (the bot tells the subscribers; what is paid stays paid). An operator can undo it, the channel's
+  owner cannot. *Close* is for good: Synapse also takes everybody of this server out and lets nobody in again, and they find a
+  chat that says so. People of other Matrix servers go on without us. Nothing that was written is deleted. A third button locks
+  all files of the channel. Migration V099 only adds. `docs/moderation/reports.md`.
 - **A reported message can be deleted, and its pictures and files locked**, in Operator Console → Moderation. The page shows what was
   written and which files came with it, never a picture. Deleting takes the edits along and works for everybody in the channel,
   on other Matrix servers too. Nobody can load locked files from this server any more, nor the same file sent again; they are

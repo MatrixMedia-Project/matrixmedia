@@ -108,6 +108,11 @@ GET /_mm/client/v1/overlay/{token}/events
 GET /_mm/client/v1/rooms/{room_id}/badges
 GET /_mm/client/v1/me/badge-prefs
 PUT /_mm/client/v1/me/badge-prefs
+POST /_mm/client/v1/tv/approve
+POST /_mm/client/v1/tv/stop
+GET /_mm/client/v1/tv/mine
+POST /_mm/client/v1/tv/now
+POST /_mm/client/v1/tv/offer
 GET /_mm/client/v1/me/web-page
 PUT /_mm/client/v1/me/web-page
 GET /_mm/client/v1/creators/{user_id}/web-page

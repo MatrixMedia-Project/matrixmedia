@@ -1111,6 +1111,8 @@ async fn personal_data_goes_after_a_day_and_payment_records_stay() {
         "INSERT INTO mm_creator_blocks (creator_user_id, blocked_user_id) VALUES ('@x:hs', $1)",
         "INSERT INTO mm_account_rooms (user_id, room_id) VALUES ($1, '!a:hs')",
         "INSERT INTO mm_ingest_recording (creator_user_id, enabled) VALUES ($1, true)",
+        "INSERT INTO mm_tvs (user_id, stream_id, viewer_id, secret_hash, name, host_name)
+         SELECT $1, id, 'v' || $1, sha256(convert_to($1, 'UTF8')), 'Den', 'Nova' FROM mm_streams LIMIT 1",
         "INSERT INTO mm_donations (stream_id, donor_user_id, recipient_user_id, amount_cents, tier,
                                    pin_duration_secs, status, idempotency_key)
          VALUES ('s', $1, '@x:hs', 500, 'blue', 0, 'succeeded', 'closed-' || $1)",
@@ -1125,7 +1127,7 @@ async fn personal_data_goes_after_a_day_and_payment_records_stay() {
     let watched = s.stream(room, "@x:hs", None).await;
     watches(s, who, &watched.id).await;
     is_over(s, &watched.id).await;
-    const PERSONAL: [&str; 13] = [
+    const PERSONAL: [&str; 14] = [
         WATCHED,
         "SELECT count(*) FROM mm_ad_impressions WHERE viewer_user_id = $1",
         "SELECT count(*) FROM mm_creator_follows WHERE user_id = $1",
@@ -1138,6 +1140,7 @@ async fn personal_data_goes_after_a_day_and_payment_records_stay() {
         "SELECT count(*) FROM mm_creator_blocks WHERE creator_user_id = $1",
         "SELECT count(*) FROM mm_account_rooms WHERE user_id = $1",
         "SELECT count(*) FROM mm_ingest_recording WHERE creator_user_id = $1",
+        "SELECT count(*) FROM mm_tvs WHERE user_id = $1",
         "SELECT count(*) FROM mm_room_stream_hosts WHERE $1 = ANY(allowed_user_ids)",
     ];
     says(s, who, true);

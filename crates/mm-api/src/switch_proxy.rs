@@ -50,7 +50,7 @@ use crate::switch_pool::SwitchPool;
 
 /// Token lifetime for one proxied offer. Short because it is used immediately and
 /// once — the offer is forwarded within the same request.
-const VIEWER_TOKEN_TTL_SECS: u64 = 60;
+pub(crate) const VIEWER_TOKEN_TTL_SECS: u64 = 60;
 
 /// Is the S1 proxy (FR-346) in effect for every stream? Its flag, or a media path that is
 /// not `core` (relays are reached only through the proxy, so a relay path turns it on),

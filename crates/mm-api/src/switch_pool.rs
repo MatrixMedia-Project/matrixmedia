@@ -25,9 +25,12 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
 use mm_core::fleet::{FleetNode, NodeId, ViewerId};
-use mm_core::switch_client::SwitchClient;
+use mm_core::switch_client::{SwitchClient, switch_source_id};
 use mm_core::types::StreamId;
 use tokio::sync::RwLock;
+use tokio::time::Instant;
+
+use crate::stream_pause::SourceState;
 
 /// Resolves which mm-switch instance a call belongs to.
 pub struct SwitchPool {
@@ -41,8 +44,13 @@ pub struct SwitchPool {
     carried: RwLock<HashMap<NodeId, HashSet<String>>>,
     /// People watching each live stream at the last census; `None` before the first.
     stream_viewers: RwLock<Option<HashMap<String, u32>>>,
+    /// What the origin last listed as its sources, by source id, and when.
+    sources: RwLock<Option<(Instant, HashMap<String, SourceState>)>>,
     origin: Arc<SwitchClient>,
 }
+
+/// So long the last list of sources counts. The pause watcher reads it every five seconds.
+const SOURCES_COUNT_FOR: std::time::Duration = std::time::Duration::from_secs(20);
 
 struct Entry {
     node: FleetNode,
@@ -79,6 +87,7 @@ impl SwitchPool {
             viewers: RwLock::new(HashMap::new()),
             carried: RwLock::new(HashMap::new()),
             stream_viewers: RwLock::new(None),
+            sources: RwLock::new(None),
             origin,
         }
     }
@@ -165,6 +174,22 @@ impl SwitchPool {
             .as_ref()?
             .get(&stream.0)
             .copied()
+    }
+
+    /// Keep what the origin has just listed.
+    pub async fn set_sources(&self, sources: HashMap<String, SourceState>) {
+        *self.sources.write().await = Some((Instant::now(), sources));
+    }
+
+    /// The programme of `stream` on the origin. `None` is "unknown": it is not listed, or nobody
+    /// could read the list lately.
+    pub async fn source_of(&self, stream: &str) -> Option<SourceState> {
+        let sources = self.sources.read().await;
+        let (read_at, sources) = sources.as_ref()?;
+        if read_at.elapsed() > SOURCES_COUNT_FOR {
+            return None;
+        }
+        sources.get(&switch_source_id(stream)).cloned()
     }
 
     /// Remove a node, and with it every viewer binding that pointed at it.

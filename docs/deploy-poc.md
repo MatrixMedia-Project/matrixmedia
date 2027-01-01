@@ -363,6 +363,7 @@ See [deploy/docs/settings.md](../deploy/docs/settings.md).
 | "Subscribe" on the card of a running broadcast in the Feed of the iPhone app | `monetization.feed_subscriptions` (Save) | none | Subscriptions |
 | Lightning | none: a creator sets their own Lightning Address (tips and paywalls are paid wallet to wallet) | n/a | The creator's Lightning Address. The `monetization.lnbits_*` settings no longer drive creator payments |
 | Advertising | `advertising.enabled` (restart) | `MM_ADVERTISING_ENABLED=true` | mm-switch running |
+| Watching on a TV with Google Cast | `tv.enabled` and `tv.cast_app_id` (Save); read [watch-on-tv.md](watch-on-tv.md) first | none | A number of your own in Google's Cast console, and an app built with it |
 | Recording | `recording.enabled` (Save) | `MM_RECORDING_ENABLED=true` | LiveKit with egress support |
 | E2EE | `e2ee.enabled` (Save) | `MM_E2EE_ENABLED=true` | None |
 | Federation | `federation.enabled` (Save) | `MM_FEDERATION_ENABLED=true` | Public domain, well-known config |

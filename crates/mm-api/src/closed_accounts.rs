@@ -72,6 +72,7 @@ fn candidates() -> String {
          UNION SELECT follower_user_id FROM mm_follow_rooms
          UNION SELECT user_id FROM mm_user_discovery_prefs
          UNION SELECT user_id FROM mm_badge_prefs
+         UNION SELECT user_id FROM mm_tvs
          UNION SELECT user_id FROM mm_web_pages
          UNION SELECT user_id FROM mm_creator_pages
          UNION SELECT creator_user_id FROM mm_tier_requests
@@ -653,6 +654,7 @@ async fn remove_data(pool: &PgPool, who: &str) -> Result<(), MMError> {
         "DELETE FROM mm_user_interactions WHERE user_id = $1",
         "DELETE FROM mm_user_discovery_prefs WHERE user_id = $1",
         "DELETE FROM mm_badge_prefs WHERE user_id = $1",
+        "DELETE FROM mm_tvs WHERE user_id = $1",
         "DELETE FROM mm_web_pages WHERE user_id = $1",
         "DELETE FROM mm_creator_pages WHERE user_id = $1",
         "DELETE FROM mm_tier_requests WHERE creator_user_id = $1 OR subscriber_user_id = $1",

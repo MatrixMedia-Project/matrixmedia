@@ -102,6 +102,10 @@ const FROM_SERVER: Record<ServerErrorCode, ErrorCode> = {
   // A repeated tip: it is paid, or a new one is needed. Never pay again without asking.
   MM_TIP_ALREADY_PAID: "unknown",
   MM_TIP_NOT_PAYABLE: "unknown",
+  MM_TV_STOPPED: "unknown",
+  MM_TV_NO_ACCESS: "unknown",
+  MM_TV_ENDED: "unknown",
+  MM_TV_CANNOT_SHOW: "unknown",
   M_USERNAME_RESERVED: "unknown",
   M_USERNAME_TAKEN: "unknown",
   MM_SFU_UNAVAILABLE: "unknown",
@@ -369,6 +373,7 @@ export interface StreamSummaryWire {
   min_tier_level?: number | null;
   paywall_price_sats?: number | null;
   allow_lightning_tips?: boolean;
+  tv_way?: "live" | "none";
   category_id?: string | null;
   tags?: string[];
   language?: string | null;
@@ -877,6 +882,7 @@ export interface ActiveStreamWire {
   host_user_id: string;
   participant_count: number;
   started_at: string;
+  tv_way?: "live" | "none";
 }
 
 export function mapActiveStream(w: ActiveStreamWire): ActiveStream {

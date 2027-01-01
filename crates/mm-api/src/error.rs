@@ -52,6 +52,8 @@ pub(crate) fn status_for_code(code: ErrorCode) -> StatusCode {
         ErrorCode::RateChanged => StatusCode::CONFLICT,
         ErrorCode::RateUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         ErrorCode::TipAlreadyPaid | ErrorCode::TipNotPayable => StatusCode::CONFLICT,
+        ErrorCode::TvStopped | ErrorCode::TvNoAccess | ErrorCode::TvEnded => StatusCode::FORBIDDEN,
+        ErrorCode::TvCannotShow => StatusCode::CONFLICT,
         ErrorCode::InvalidRequest => StatusCode::BAD_REQUEST,
         ErrorCode::AdConflict => StatusCode::CONFLICT,
         ErrorCode::HoneypotFilled => StatusCode::UNPROCESSABLE_ENTITY,   // 422

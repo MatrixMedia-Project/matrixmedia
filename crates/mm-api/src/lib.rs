@@ -81,6 +81,7 @@ pub mod stream_pause;
 pub mod stripe_accounts;
 pub mod switch_pool;
 pub mod switch_proxy;
+pub mod tv;
 pub mod viewer_access;
 pub mod channels;
 mod takedown;
@@ -173,6 +174,8 @@ pub fn client_router(state: SharedState) -> Router {
         .nest("/_mm/client/v1", password_sign_in::routes(state.clone()))
         .nest("/_mm/client/v1", support::routes(state.clone()))
         .nest("/_mm/client/v1", tier_requests::routes(state.clone()))
+        // A broadcast on a person's TV.
+        .nest("/_mm/client/v1", tv::routes(state.clone()))
         // Tier badge images: the creator's upload, and the public GET the apps load (they
         // accept a badge image only from this server's host, so it lives under the client
         // prefix every edge already routes to mm-core).

@@ -323,6 +323,28 @@ mod tests {
     }
 
     #[test]
+    fn watching_on_a_tv_is_a_live_switch_that_is_off_at_first() {
+        for (key, kind, at_first) in
+            [("tv.enabled", ValueKind::Bool, json!(false)), ("tv.cast_app_id", ValueKind::Text, json!(""))]
+        {
+            let def = find(key).unwrap_or_else(|| panic!("{key} is not registered"));
+            assert_eq!((def.kind, def.class, def.secret), (kind, ApplyClass::Live, false), "{key}");
+            assert_eq!((def.get)(&Config::default()), at_first, "{key}");
+        }
+    }
+
+    #[test]
+    fn the_number_of_the_tv_page_is_one_of_googles_or_none() {
+        let def = find("tv.cast_app_id").unwrap();
+        for good in ["", "0F1E2D3C", "00000000"] {
+            assert!(def.validate(&json!(good)).is_ok(), "{good:?}");
+        }
+        for bad in ["0f1e2d3c", "0F1E2D3", "0F1E2D3C0", "0F1E2D3G", " 0F1E2D3C", "https://example.org"] {
+            assert!(def.validate(&json!(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn keys_are_unique() {
         let mut seen = std::collections::BTreeSet::new();
         for d in registry() {

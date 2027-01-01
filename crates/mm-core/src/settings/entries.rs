@@ -57,6 +57,14 @@ macro_rules! setting {
 // value: they reach the boot log and the API's `problems`, and a value can be a secret or
 // carry one.
 
+fn check_cast_app_id(v: &Value) -> Result<(), String> {
+    let id = v.as_str().unwrap_or_default();
+    if id.is_empty() || (id.len() == 8 && id.bytes().all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))) {
+        return Ok(());
+    }
+    Err("must be the 8 characters (0-9, A-F) that Google's Cast console shows, or empty".to_string())
+}
+
 fn check_accounts(v: &Value) -> Result<(), String> {
     for (i, item) in v.as_array().into_iter().flatten().enumerate() {
         let account = item.as_str().unwrap_or_default();
@@ -270,6 +278,11 @@ pub(super) fn all() -> Vec<SettingDef> {
             "End a stream this many seconds after it stops being live — no active mm-switch publisher and no LiveKit participants (0 = never)."),
         setting!(streaming.max_broadcast_secs; Streaming, int(0, 604_800), LIVE, secret: false, env: Some("MM_STREAMING_MAX_BROADCAST_SECS"),
             "End a broadcast this many seconds after it started, live or not, and finalise its recording (0 = no limit)."),
+        setting!(tv.enabled; Streaming, Bool, LIVE, secret: false, env: None,
+            "Let people watch a broadcast on a TV with Google Cast. Needs tv.cast_app_id, and an app that was built with the same number. Switching it off stops every TV that plays. More: https://github.com/MatrixMedia-Project/matrixmedia/blob/main/docs/watch-on-tv.md"),
+        setting!(tv.cast_app_id; Streaming, Text, LIVE, secret: false, env: None,
+            "The number of this server's TV page in Google's Cast console, such as 1A2B3C4D. Google ties it to one web address, so the number of another server does not work here.",
+            check: check_cast_app_id),
         setting!(closed_accounts.mode; General, ValueKind::Choice { options: &["off", "report", "on"] }, LIVE, secret: false, env: Some("MM_CLOSED_ACCOUNTS_MODE"),
             "After somebody closed their Matrix account. on: stop their subscriptions and those to them, hide and later delete their recordings, remove their personal data. report: only log what would happen. off (default): never look; whoever closes their account goes on paying."),
         setting!(closed_accounts.keep_recordings_days; General, int(0, 3_650), LIVE, secret: false, env: Some("MM_CLOSED_ACCOUNTS_KEEP_RECORDINGS_DAYS"),

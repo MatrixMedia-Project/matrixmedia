@@ -25,6 +25,7 @@ pub mod web_page_db;
 pub mod creator_page_db;
 pub mod transcode_db;
 pub mod turn_db;
+pub mod tvs_db;
 pub mod wallet_db;
 pub mod sqlite;
 #[cfg(feature = "test-support")]
@@ -503,6 +504,10 @@ async fn run_pg_migrations_locked(
             "V099_blocked_channels",
             include_str!("../migrations/V099__blocked_channels.sql"),
         ),
+        (
+            "V100_tvs",
+            include_str!("../migrations/V100__tvs.sql"),
+        ),
     ];
 
     // ── Apply-once bookkeeping ───────────────────────────────────────────────
@@ -555,15 +560,15 @@ async fn run_pg_migrations_locked(
         // DDL), each is recorded as it goes, and the database heals itself — which is what
         // the old always-rerun runner did well and this must not lose.
         //
-        // UPDATE THIS PROBE when adding a migration past V099. (V099's last statement
-        // creates the mm_locked_channel_files table; it did not exist before, so
-        // its presence alone proves the migration ran to completion.)
+        // UPDATE THIS PROBE when adding a migration past V100. (V100's last statement
+        // creates the mm_tvs table; it did not exist before, so its presence alone
+        // proves the migration ran to completion.)
         //
         let fully_migrated: Option<String> = sqlx::query_scalar(
             "SELECT tablename::text
                FROM pg_tables
               WHERE schemaname = 'public'
-                AND tablename  = 'mm_locked_channel_files'",
+                AND tablename  = 'mm_tvs'",
         )
         .fetch_optional(pool)
         .await

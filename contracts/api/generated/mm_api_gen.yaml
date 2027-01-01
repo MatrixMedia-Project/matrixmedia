@@ -2499,6 +2499,11 @@ components:
           type:
           - string
           - 'null'
+        tv_way:
+          type:
+          - string
+          - 'null'
+          description: 'As in the details of the stream: whether a TV can show it. Absent when not known.'
     ActiveStreamsResponse:
       type: object
       description: Response body for `GET /streams/active-mine`.
@@ -2890,6 +2895,10 @@ components:
       - MM_RATE_UNAVAILABLE
       - MM_TIP_ALREADY_PAID
       - MM_TIP_NOT_PAYABLE
+      - MM_TV_STOPPED
+      - MM_TV_NO_ACCESS
+      - MM_TV_ENDED
+      - MM_TV_CANNOT_SHOW
       - MM_INVALID_REQUEST
       - MM_AD_CONFLICT
       - M_HONEYPOT_FILLED
@@ -3825,6 +3834,14 @@ components:
           type:
           - string
           - 'null'
+        tv_way:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Whether a TV can show this live stream (`docs/watch-on-tv.md`): `"live"` when it can,
+            `"none"` when not. Absent while this server does not know yet, and when watching on a TV
+            is switched off. Only the routes that read a stream have it, not those that change one.
     StreamTranscodeResponse:
       type: object
       description: A broadcast's transcode (GPU ladder) setting and what it resolves to.

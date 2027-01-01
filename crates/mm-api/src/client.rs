@@ -211,6 +211,11 @@ pub struct StreamResponse {
     /// Whether viewers may tip this stream with Lightning (V079). `false` =
     /// the host turned it off at go-live: clients hide the Lightning option.
     pub allow_lightning_tips: bool,
+    /// Whether a TV can show this live stream (`docs/watch-on-tv.md`): `"live"` when it can,
+    /// `"none"` when not. Absent while this server does not know yet, and when watching on a TV
+    /// is switched off. Only the routes that read a stream have it, not those that change one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tv_way: Option<&'static str>,
     /// Whether the broadcast is paused (the stream stays `active`; no media flows).
     pub paused: bool,
     /// When the pause began (RFC 3339). `None` while not paused.
@@ -2538,7 +2543,16 @@ async fn get_stream(
 ) -> Result<Json<StreamResponse>, ApiError> {
     let stream = visible_stream_or_404(&state, &id, &auth.user_id).await?;
 
-    Ok(Json(stream_response(stream)))
+    Ok(Json(stream_response_for_members(&state, stream).await))
+}
+
+/// [`stream_response`] with what only members need to know.
+async fn stream_response_for_members(
+    state: &SharedState,
+    stream: mm_db::models::Stream,
+) -> StreamResponse {
+    let tv_way = crate::tv::way::for_the_apps(state, &stream).await;
+    StreamResponse { tv_way, ..stream_response(stream) }
 }
 
 /// The wire shape of a stream row, shared by the member GET above and
@@ -2563,6 +2577,7 @@ fn stream_response(stream: mm_db::models::Stream) -> StreamResponse {
         content_rating: stream.content_rating,
         discoverable: stream.discoverable,
         allow_lightning_tips: stream.allow_lightning_tips,
+        tv_way: None,
         paused: stream.paused_since.is_some(),
         paused_since: stream.paused_since.map(|t| t.to_rfc3339()),
         pause_reason: stream.pause_reason,
@@ -5120,6 +5135,12 @@ async fn leave_stream(
 ) -> Result<Json<OkResponse>, ApiError> {
     let stream_id = StreamId(id);
 
+    // Their TV sits on the same seat. Once it is stopped, the seat is freed like that of everybody
+    // who is gone.
+    if crate::tv::plays_for(&state, &auth.user_id.0, &stream_id.0).await {
+        return Ok(Json(OkResponse { ok: true }));
+    }
+
     // Find the participant by user_id in this stream.
     let participants = state.db.list_participants(&stream_id).await?;
     if let Some(p) = participants.iter().find(|p| p.user_id == auth.user_id.0) {
@@ -6277,7 +6298,10 @@ async fn list_room_streams(
     )
     .await?;
 
-    let entries = streams.into_iter().map(stream_response).collect();
+    let mut entries = Vec::with_capacity(streams.len());
+    for stream in streams {
+        entries.push(stream_response_for_members(&state, stream).await);
+    }
 
     Ok(Json(RoomStreamsResponse { streams: entries }))
 }
@@ -6436,6 +6460,9 @@ struct ActiveStreamEntry {
     host_user_id: String,
     participant_count: u32,
     started_at: String,
+    /// As in the details of the stream: whether a TV can show it. Absent when not known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tv_way: Option<&'static str>,
     paused: bool,
     paused_since: Option<String>,
     pause_reason: Option<String>,
@@ -6483,9 +6510,11 @@ async fn list_active_mine(
         .list_active_streams_visible_to(&auth.user_id, &joined, ACTIVE_MINE_LIMIT)
         .await?;
 
-    let entries = visible
-        .into_iter()
-        .map(|(s, matrix_room_id)| ActiveStreamEntry {
+    let mut entries = Vec::with_capacity(visible.len());
+    for (s, matrix_room_id) in visible {
+        let tv_way = crate::tv::way::for_the_apps(&state, &s).await;
+        entries.push(ActiveStreamEntry {
+            tv_way,
             stream_id: s.id,
             room_id: matrix_room_id,
             title: s.title,
@@ -6495,8 +6524,8 @@ async fn list_active_mine(
             paused: s.paused_since.is_some(),
             paused_since: s.paused_since.map(|t| t.to_rfc3339()),
             pause_reason: s.pause_reason,
-        })
-        .collect();
+        });
+    }
     Ok(Json(ActiveStreamsResponse { active_streams: entries }))
 }
 

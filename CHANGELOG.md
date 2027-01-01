@@ -56,6 +56,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   owner cannot. *Close* is for good: Synapse also takes everybody of this server out and lets nobody in again, and they find a
   chat that says so. People of other Matrix servers go on without us. Nothing that was written is deleted. A third button locks
   all files of the channel. Migration V099 only adds. `docs/moderation/reports.md`.
+- **Watching on a TV with Google Cast**, off at first. A person who watches a broadcast from a phone approves a TV, and the
+  TV plays by itself from then on: the phone can be locked. One TV for each person, on the seat they have; whoever loses the
+  right to watch loses the TV too, and Stop works from each of their devices. New settings `tv.enabled` and `tv.cast_app_id`
+  (Streaming, both count at once), routes under `/_mm/client/v1/tv`, and `tv_way` in the details of a broadcast, which says
+  whether a TV can show it. Google ties each server to a number of its own, and the app is built with it, so the apps in the
+  stores do this only on the project's own server. No released app has the button yet. `docs/watch-on-tv.md`.
 - **A reported message can be deleted, and its pictures and files locked**, in Operator Console → Moderation. The page shows what was
   written and which files came with it, never a picture. Deleting takes the edits along and works for everybody in the channel,
   on other Matrix servers too. Nobody can load locked files from this server any more, nor the same file sent again; they are

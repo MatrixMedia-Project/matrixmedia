@@ -1451,7 +1451,8 @@ pub async fn run(
                     .as_deref()
                     .map(|public| format!("{public}/_mm/switch")),
             )
-            .with_viewer_access(mm_api::viewer_access::ViewerAccess::new(shared_state.clone()));
+            .with_viewer_access(mm_api::viewer_access::ViewerAccess::new(shared_state.clone()))
+            .with_tvs(mm_api::tv::keep::TvKeeper::new(shared_state.clone()));
             let pool_sync_cancel = cancel.clone();
             supervise("pool_sync", cancel.clone(), move || {
                 mm_api::pool_sync::run_pool_sync(

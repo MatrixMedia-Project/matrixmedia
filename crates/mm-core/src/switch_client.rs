@@ -1204,6 +1204,13 @@ pub fn switch_viewer_id(stream_id: &str, user_id: &str) -> String {
     )
 }
 
+/// Every viewer id of a TV somebody has approved for a broadcast starts with this. No person's id
+/// does: what follows the broadcast's prefix is made from a name, and begins with a dash (`@`) or
+/// with `guest-`.
+pub fn tv_viewer_prefix(stream_id: &str) -> String {
+    format!("{}tv-", switch_viewer_prefix(stream_id))
+}
+
 /// Whether a session a switch lists among its viewers is a relay node pulling a stream
 /// from it rather than a person. mm-switch's cascade source registers on the switch it
 /// feeds from as `cascade-{source id}-{relay node id}` (see `services/mm-switch/auth.go`),
@@ -1226,6 +1233,15 @@ mod id_tests {
             "viewer-3f2a1c9e-0000-4000-8000-00000000000a--alice-example.org"
         );
         assert_eq!(switch_viewer_id("s", "@a!b:c"), "viewer-s--a-b-c");
+    }
+
+    #[test]
+    fn no_person_has_the_viewer_id_of_a_tv() {
+        assert_eq!(tv_viewer_prefix("s"), "viewer-s-tv-");
+        for person in ["@tv-fan:hs", "@tv:tv", "@-tv-:hs", "guest:tv-1:2"] {
+            let id = switch_viewer_id("s", person);
+            assert!(!id.starts_with(&tv_viewer_prefix("s")), "{id}");
+        }
     }
 
     #[test]

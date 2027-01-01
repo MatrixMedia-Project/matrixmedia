@@ -10,6 +10,7 @@
 //!
 //! * While a media server that can have the viewer does not answer, their clock stands still.
 //! * While the broadcast is paused there is no clock: everybody gets the full time afterwards.
+//! * Somebody whose TV is there is listed too: [`crate::tv::keep`] sees to that.
 //! * A seat is freed only when the main media server carries the broadcast. Viewers of one that is
 //!   published another way (LiveKit) are on no list.
 //!

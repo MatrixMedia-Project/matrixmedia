@@ -179,7 +179,8 @@ pub async fn pause_watch_tick(
     report
 }
 
-/// Read the switch's list and run one round.
+/// Read the switch's list, run one round, and keep the list for those who ask about a broadcast
+/// ([`SwitchPool::source_of`](crate::switch_pool::SwitchPool::source_of)).
 pub async fn run_pause_watch(state: &SharedState) -> PauseWatchReport {
     let states = switch_source_states_within(
         state.origin_switch_ref().map(|c| c.as_ref()),
@@ -187,5 +188,9 @@ pub async fn run_pause_watch(state: &SharedState) -> PauseWatchReport {
         "this round changes nothing",
     )
     .await;
-    pause_watch_tick(state.db.as_ref(), states.as_ref(), Utc::now()).await
+    let report = pause_watch_tick(state.db.as_ref(), states.as_ref(), Utc::now()).await;
+    if let (Some(pool), Some(states)) = (&state.switch_pool, states) {
+        pool.set_sources(states).await;
+    }
+    report
 }

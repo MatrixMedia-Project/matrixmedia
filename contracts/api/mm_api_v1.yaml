@@ -49,6 +49,8 @@ tags:
     description: Viewer monetization -- donations, subscriptions, entitlement
   - name: monetization-webhook
     description: Stripe webhook handler
+  - name: tv
+    description: A live stream on a person's TV, with Google Cast
 
 # ---------------------------------------------------------------------------
 # Security schemes
@@ -71,6 +73,15 @@ components:
       description: |
         Shared secret configured via `MM_ADMIN_TOKEN` env var.
         Admin API listens on a separate port (default 6168) and is localhost-only by default.
+
+    tv_secret:
+      type: apiKey
+      in: header
+      name: Authorization
+      description: |
+        `TV ` and the secret that the page on a TV has made for itself, 64 lower-case
+        hexadecimal digits. It counts once a person has approved its SHA-256 with
+        `POST /tv/approve`, and no longer than that.
 
     hs_token:
       type: http
@@ -304,6 +315,10 @@ components:
         - MM_RATE_UNAVAILABLE
         - MM_TIP_ALREADY_PAID
         - MM_TIP_NOT_PAYABLE
+        - MM_TV_STOPPED
+        - MM_TV_NO_ACCESS
+        - MM_TV_ENDED
+        - MM_TV_CANNOT_SHOW
         - MM_INVALID_REQUEST
         - MM_AD_CONFLICT
         - M_HONEYPOT_FILLED
@@ -668,6 +683,14 @@ components:
             Whether viewers may tip this stream with Lightning (V079). `false` =
             the host turned it off at go-live: clients hide the Lightning
             option. Absent from older servers, which means `true`.
+        tv_way:
+          type: string
+          enum: [live, none]
+          description: |
+            Whether a TV can show this live stream. Absent while the server does not
+            know yet, when watching on a TV is switched off, and from older servers:
+            then clients show no TV button. Only in `GET /streams/{stream_id}` and
+            `GET /rooms/{room_id}/streams`.
         category_id:
           type: ["string", "null"]
           format: uuid
@@ -1710,6 +1733,79 @@ components:
           type: string
           format: date-time
           description: RFC 3339 timestamp the stream started.
+        tv_way:
+          type: string
+          enum: [live, none]
+          description: Whether a TV can show it, as in StreamDetails. Absent when not known.
+
+    MyTvAnswer:
+      type: object
+      required: [cast_app_id, tv]
+      properties:
+        cast_app_id:
+          type: string
+          description: |
+            The number of this server's TV page in Google's Cast console. An app that
+            was built with another one cannot open it, and shows no TV button.
+        tv:
+          oneOf:
+            - $ref: "#/components/schemas/MyTv"
+            - type: "null"
+
+    MyTv:
+      type: object
+      required: [name, stream_id, room_id, title, host_name, state, since]
+      properties:
+        name:
+          type: string
+          description: The name of the TV, as it was approved.
+        stream_id:
+          type: string
+        room_id:
+          type: string
+          description: Matrix room ID of the stream's channel.
+        title:
+          type: ["string", "null"]
+        host_name:
+          type: string
+          description: The name of the host, as it was approved. May be empty.
+        state:
+          type: string
+          enum: [connecting, playing, paused, cannot, away, no_access, silent, over]
+          description: |
+            `connecting`, `playing`, `paused`, `cannot` (it cannot show this stream) and
+            `away` (switched off, or on another input) are the TV's own words.
+            `no_access`: it was refused, because the person may not watch any more.
+            `silent`: nobody has heard of it for 35 seconds. `over`: the stream is.
+        since:
+          type: string
+          format: date-time
+
+    TvNow:
+      type: object
+      required: [stream_id, state, way, sound_only, title, host_name, ask_again_ms]
+      properties:
+        stream_id:
+          type: string
+          description: Another one than before means that the person has sent another stream.
+        state:
+          type: string
+          enum: [live, paused]
+        way:
+          type: ["string", "null"]
+          enum: [live, none, null]
+          description: |
+            `none`: a TV cannot show this stream. `null`: not known now; a TV that plays
+            goes on, one that does not waits.
+        sound_only:
+          type: boolean
+        title:
+          type: ["string", "null"]
+        host_name:
+          type: string
+        ask_again_ms:
+          type: integer
+          minimum: 0
 
     ActiveStreamsResponse:
       type: object
@@ -2266,6 +2362,31 @@ components:
           $ref: "#/components/schemas/CaptionsOptIn"
 
   responses:
+    TvRefused:
+      description: |
+        Final, the TV closes. `MM_TV_STOPPED`: nobody has approved it, or not any more.
+        `MM_TV_NO_ACCESS`: its person may not watch any more. `MM_TV_ENDED`: the stream
+        is over.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error: MM_TV_STOPPED
+            message: "nobody has approved this TV"
+            retry_after_ms: null
+
+    TvAskAgain:
+      description: It could not be found out, or came too often. The TV asks again.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error: MM_SFU_UNAVAILABLE
+            message: "not now, ask again"
+            retry_after_ms: null
+
     BadRequest:
       description: The request body is malformed or missing required fields.
       content:
@@ -3755,6 +3876,252 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+
+  # -- A broadcast on a TV -----------------------------------------------------
+
+  /_mm/client/v1/tv/approve:
+    post:
+      operationId: approveTv
+      tags: [tv]
+      summary: This TV may show this stream
+      description: |
+        The TV's page (`/_mm/tv/`) makes a secret and gives its SHA-256 to the
+        phone over Google Cast. Approving it lets the TV connect by itself from
+        then on, for this stream. One TV for each person: another one takes over,
+        and the first is stopped. The TV sits on the person's seat.
+
+        Without `hash` the person's TV goes on to this stream. That works from any
+        of their devices.
+
+        It hands out the stream, so it is refused like `POST
+        /streams/{stream_id}/join`, with the same codes. Asking the same again
+        changes nothing. At most 20 a minute.
+      security:
+        - mm_jwt: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [stream_id]
+              properties:
+                stream_id:
+                  type: string
+                hash:
+                  type: string
+                  description: SHA-256 of the text of the TV's secret, in hexadecimal.
+                name:
+                  type: string
+                  description: What the phone calls the TV. 80 characters are kept.
+                host_name:
+                  type: string
+                  description: |
+                    The name of the host as the phone shows it, for the TV to show. 80
+                    characters are kept.
+      responses:
+        "200":
+          description: Approved.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [approved]
+                properties:
+                  approved:
+                    type: boolean
+        "400":
+          description: Not a SHA-256, or somebody else has approved this TV.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "402":
+          description: The stream costs something, as a join says it.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: |
+            `MM_TV_STOPPED`, only without `hash`: the person has no TV, or none that
+            could go on to this stream. The phone has to open it again. The other
+            codes are those of a join.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          $ref: "#/components/responses/StreamNotFound"
+        "409":
+          description: |
+            `MM_TV_CANNOT_SHOW`: a TV cannot show this stream, for example one from
+            OBS. `MM_ROOM_FULL`: every seat is taken.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "410":
+          description: "`MM_STREAM_ENDED`: the stream is over."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "501":
+          description: Watching on a TV is switched off on this server.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: |
+            `MM_SFU_UNAVAILABLE`: the stored settings of this server do not count at
+            the moment. Ask again.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /_mm/client/v1/tv/stop:
+    post:
+      operationId: stopTv
+      tags: [tv]
+      summary: Stop my TV
+      description: |
+        From any device of the person, also while TVs are switched off. No error
+        when there is none.
+      security:
+        - mm_jwt: []
+      responses:
+        "200":
+          description: No TV plays for the person.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  ok:
+                    type: boolean
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /_mm/client/v1/tv/mine:
+    get:
+      operationId: getMyTv
+      tags: [tv]
+      summary: What plays on my TV
+      security:
+        - mm_jwt: []
+      responses:
+        "200":
+          description: The person's TV, or null.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MyTvAnswer"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "501":
+          description: Watching on a TV is switched off on this server.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: This is not known at the moment. Ask again.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /_mm/client/v1/tv/now:
+    post:
+      operationId: askTvNow
+      tags: [tv]
+      summary: How things stand, for the TV
+      description: |
+        The TV asks about every ten seconds, and says what it shows. `closed` is its
+        last word: then it is forgotten.
+
+        A 403 is final and the TV closes: `MM_TV_STOPPED`, `MM_TV_ENDED`. Everything
+        else means "ask again". Unknown secrets: 30 a minute from one address.
+      security:
+        - tv_secret: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [shows]
+              properties:
+                shows:
+                  type: string
+                  enum: [connecting, playing, paused, cannot, away, closed]
+                stream_id:
+                  type: string
+                  description: The stream it shows that of. `shows` counts only for this one.
+      responses:
+        "200":
+          description: How things stand.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TvNow"
+        "403":
+          $ref: "#/components/responses/TvRefused"
+        "429":
+          $ref: "#/components/responses/TvAskAgain"
+        "503":
+          $ref: "#/components/responses/TvAskAgain"
+
+  /_mm/client/v1/tv/offer:
+    post:
+      operationId: offerFromTv
+      tags: [tv]
+      summary: The TV connects
+      description: |
+        For the first time, or again after a cut. Whether the person may still watch
+        is asked each time, by the rules that also end running connections: only a
+        clear "no" counts. At most 20 a minute.
+      security:
+        - tv_secret: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [offer]
+              properties:
+                offer:
+                  type: object
+                  description: The SDP offer, for one sound and one picture.
+      responses:
+        "200":
+          description: The media server's answer.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [stream_id, answer]
+                properties:
+                  stream_id:
+                    type: string
+                  answer:
+                    type: object
+                    description: The SDP answer.
+        "403":
+          $ref: "#/components/responses/TvRefused"
+        "429":
+          $ref: "#/components/responses/TvAskAgain"
+        "503":
+          $ref: "#/components/responses/TvAskAgain"
 
   /_mm/client/v1/me/web-page:
     get:

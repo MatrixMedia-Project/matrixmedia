@@ -562,6 +562,7 @@ impl Drop for AbandonedAdGuard {
 /// - `stream_paused`, `creator_opt_out`.
 /// - `not_watching`: a live stream the caller has not joined, or hosts. A share-link guest
 ///   never gets this far: they have no login, so no ad.
+/// - `watching_on_tv`: their TV plays this stream.
 /// - `ad_break_active`: they are being shown one already.
 async fn ad_decision(
     auth: AuthUser,
@@ -612,6 +613,11 @@ async fn ad_decision(
             || !is_seated(engine.creative_service().pool(), &stream.id, &auth.user_id.0).await?)
     {
         return Ok(no_ad("not_watching"));
+    }
+    // An ad goes to the person's own connection. Their TV would play on without it, and it would
+    // count as seen.
+    if is_live && crate::tv::plays_for(&state, &auth.user_id.0, &stream.id).await {
+        return Ok(no_ad("watching_on_tv"));
     }
     let in_ad_break = engine.impression_service()
         .has_active_ad_break(&stream.id, &auth.user_id.0)

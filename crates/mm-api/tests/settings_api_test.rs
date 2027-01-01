@@ -528,6 +528,7 @@ fn different(key: &str, kind: ValueKind, current: &Value) -> Value {
         ("reports.notify_emails", _) => json!(["s@s.example"]),
         ("email.smtp_url", _) => json!("smtps://s.example"),
         ("email.from", _) => json!("s@s.example"),
+        ("tv.cast_app_id", _) => json!("0F1E2D3C"),
         (_, ValueKind::List) => json!(["s.example"]),
         (_, ValueKind::Bool) => json!(!current.as_bool().unwrap()),
         (_, ValueKind::Int { min, max } | ValueKind::OptInt { min, max }) => json!(if current.as_i64() == Some(min) { max } else { min }),

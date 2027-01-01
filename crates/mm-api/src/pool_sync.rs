@@ -2,8 +2,9 @@
 //! `mm_fleet_nodes`, and keeps the relay tree: which relay carries which stream,
 //! and which node feeds it.
 //!
-//! From the same census it gives back the seats of viewers who are gone ([`crate::seats`]) and
-//! disconnects those who may not watch any more ([`crate::viewer_access`]).
+//! From the same census it forgets TVs that are gone ([`crate::tv`]), gives back the seats of
+//! viewers who are gone ([`crate::seats`]) and disconnects those who may not watch any more
+//! ([`crate::viewer_access`]).
 //!
 //! The pure decisions, kept apart from the I/O on purpose:
 //!
@@ -36,6 +37,7 @@ use tokio_util::sync::CancellationToken;
 use crate::fleet_census::{CensusPass, SwitchCensus};
 use crate::seats::{self, Look, SEAT_LIMIT, SeatWatch};
 use crate::switch_pool::SwitchPool;
+use crate::tv::keep::TvKeeper;
 use crate::viewer_access::{Round, ViewerAccess};
 use mm_fleet::nodes_db;
 
@@ -998,6 +1000,8 @@ pub struct PoolSyncContext {
     seat_watch: Arc<AsyncMutex<SeatWatch>>,
     /// Who may still watch ([`Self::with_viewer_access`]).
     access: Option<ViewerAccess>,
+    /// The TVs people have approved ([`Self::with_tvs`]).
+    tvs: Option<TvKeeper>,
 }
 
 impl PoolSyncContext {
@@ -1017,7 +1021,14 @@ impl PoolSyncContext {
             seat_limit: SEAT_LIMIT,
             seat_watch: Arc::default(),
             access: None,
+            tvs: None,
         }
+    }
+
+    /// Forget the TVs that are gone.
+    pub fn with_tvs(mut self, tvs: TvKeeper) -> Self {
+        self.tvs = Some(tvs);
+        self
     }
 
     /// Disconnect viewers who may not watch any more.
@@ -1219,7 +1230,13 @@ pub async fn sync_once(pool: &Arc<SwitchPool>, db: &PgPool, ctx: &PoolSyncContex
         relays_answered: every_relay_answered(&db_nodes, &pass),
     };
     let live = pass.live.iter().map(|b| b.broadcast_id.as_str());
-    seats::run_once(&ctx.seat_watch, pool, db, &look, live, ctx.seat_limit).await;
+    let seen = match &ctx.tvs {
+        Some(tvs) => tvs.run_once(pool, look).await,
+        None => Some(look),
+    };
+    if let Some(look) = seen {
+        seats::run_once(&ctx.seat_watch, pool, db, &look, live, ctx.seat_limit).await;
+    }
     if let Some(access) = &ctx.access {
         let leaving = rows
             .iter()

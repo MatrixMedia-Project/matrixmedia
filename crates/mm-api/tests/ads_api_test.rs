@@ -37,6 +37,7 @@ use axum::extract::{Path, State};
 use axum::routing::{delete, post};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
+use sha2::Digest;
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -2795,6 +2796,45 @@ async fn assert_not_served(server: &Server, body: &Value, viewer: &str, nodes: &
         !server.state.ad_switches.lock().await.contains_key(&token),
         "no switch-back is remembered"
     );
+}
+
+/// The ad would go to the phone, which plays nothing then, and count as seen. Once the TV is
+/// stopped the person gets one again.
+#[tokio::test]
+async fn somebody_who_watches_on_their_tv_gets_no_ad() {
+    let Some(server) = start_for_relay_ads(None).await else {
+        return;
+    };
+    let mut config = (*server.state.config()).clone();
+    config.tv.enabled = true;
+    config.advertising.switch_auth_secret = "switch-secret".into();
+    server.state.config_handle.store(config);
+    let (stream_id, ad_id, _) = live_stream_with_ad(&server, AdFile::Converted).await;
+    let viewer = user("viewer");
+    watch(&server, &stream_id, &viewer).await;
+    let tv = mm_db::tvs_db::NewTv {
+        user_id: &viewer,
+        stream_id: &stream_id,
+        viewer_id: &format!("viewer-{stream_id}-tv-1"),
+        secret_hash: Some(&sha2::Sha256::digest(&viewer).into()),
+        silent: Duration::from_secs(35),
+        name: "Living Room",
+        host_name: "",
+    };
+    mm_db::tvs_db::approve(&server.pool, &tv).await.expect("approve a TV");
+    let body = ad_decision(&server, &viewer, &stream_id).await;
+    assert_eq!((&body["type"], &body["reason"]), (&json!("no_ad"), &json!("watching_on_tv")));
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM mm_ad_impressions WHERE viewer_user_id = $1")
+        .bind(&viewer)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0, "nothing was decided or counted");
+
+    mm_db::tvs_db::stop(&server.pool, &viewer).await.expect("stop it");
+    let body = ad_decision(&server, &viewer, &stream_id).await;
+    assert_served(&server, &body, &viewer, &server.switch_calls).await;
+    cleanup(&server.pool, &ad_id).await;
 }
 
 /// Main server x converted (public URL set and unset): the internal address with the file's own

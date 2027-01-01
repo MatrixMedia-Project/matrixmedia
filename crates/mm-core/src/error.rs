@@ -91,6 +91,19 @@ pub enum ErrorCode {
     /// The next one needs a new key. The answer names the tip.
     #[serde(rename = "MM_TIP_NOT_PAYABLE")]
     TipNotPayable,
+    /// Nobody has approved this TV, or not any more: somebody has pressed Stop, or another TV of
+    /// the same person took over. The TV closes for good.
+    #[serde(rename = "MM_TV_STOPPED")]
+    TvStopped,
+    /// The person who approved this TV may not watch the broadcast any more. The TV closes.
+    #[serde(rename = "MM_TV_NO_ACCESS")]
+    TvNoAccess,
+    /// The broadcast on this TV is over. The TV closes.
+    #[serde(rename = "MM_TV_ENDED")]
+    TvEnded,
+    /// A TV cannot show this broadcast, for example one from OBS.
+    #[serde(rename = "MM_TV_CANNOT_SHOW")]
+    TvCannotShow,
     #[serde(rename = "MM_INVALID_REQUEST")]
     InvalidRequest,
     /// The ad creative's lifecycle forbids the request (for example, it was deleted). The

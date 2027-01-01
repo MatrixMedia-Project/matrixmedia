@@ -764,6 +764,120 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/_mm/client/v1/tv/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * This TV may show this stream
+         * @description The TV's page (`/_mm/tv/`) makes a secret and gives its SHA-256 to the
+         *     phone over Google Cast. Approving it lets the TV connect by itself from
+         *     then on, for this stream. One TV for each person: another one takes over,
+         *     and the first is stopped. The TV sits on the person's seat.
+         *
+         *     Without `hash` the person's TV goes on to this stream. That works from any
+         *     of their devices.
+         *
+         *     It hands out the stream, so it is refused like `POST
+         *     /streams/{stream_id}/join`, with the same codes. Asking the same again
+         *     changes nothing. At most 20 a minute.
+         */
+        post: operations["approveTv"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/tv/stop": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Stop my TV
+         * @description From any device of the person, also while TVs are switched off. No error
+         *     when there is none.
+         */
+        post: operations["stopTv"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/tv/mine": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** What plays on my TV */
+        get: operations["getMyTv"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/tv/now": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * How things stand, for the TV
+         * @description The TV asks about every ten seconds, and says what it shows. `closed` is its
+         *     last word: then it is forgotten.
+         *
+         *     A 403 is final and the TV closes: `MM_TV_STOPPED`, `MM_TV_ENDED`. Everything
+         *     else means "ask again". Unknown secrets: 30 a minute from one address.
+         */
+        post: operations["askTvNow"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/_mm/client/v1/tv/offer": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * The TV connects
+         * @description For the first time, or again after a cut. Whether the person may still watch
+         *     is asked each time, by the rules that also end running connections: only a
+         *     clear "no" counts. At most 20 a minute.
+         */
+        post: operations["offerFromTv"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/_mm/client/v1/me/web-page": {
         parameters: {
             query?: never;
@@ -2281,7 +2395,7 @@ export interface components {
          * @description Machine-readable error code.
          * @enum {string}
          */
-        ErrorCode: "MM_NOT_FOUND" | "MM_STREAM_ACTIVE" | "MM_STREAM_ENDED" | "MM_ROOM_FULL" | "MM_RATE_LIMITED" | "MM_SFU_UNAVAILABLE" | "MM_HOMESERVER_UNREACHABLE" | "MM_FORBIDDEN" | "MM_FEATURE_DISABLED" | "MM_INTERNAL" | "MM_MONETIZATION_DISABLED" | "MM_CREATOR_NOT_ONBOARDED" | "MM_INVALID_AMOUNT" | "MM_PAYMENT_FAILED" | "MM_WEBHOOK_INVALID" | "MM_INVALID_TOKEN" | "MM_INSUFFICIENT_TIER" | "MM_CONTENT_GATED" | "MM_PAYMENT_REQUIRED" | "MM_PERMISSION_DENIED" | "MM_TIER_TOO_LOW" | "MM_SUBSCRIPTIONS_DISABLED" | "MM_TIER_LIMIT_REACHED" | "MM_ALREADY_SUBSCRIBED" | "MM_BALANCE_TOO_LOW" | "MM_INVALID_PAYMENT_PROVIDER" | "MM_INVALID_LIGHTNING_ADDRESS" | "MM_RATE_CHANGED" | "MM_RATE_UNAVAILABLE" | "MM_TIP_ALREADY_PAID" | "MM_TIP_NOT_PAYABLE" | "MM_INVALID_REQUEST" | "MM_AD_CONFLICT" | "M_HONEYPOT_FILLED" | "M_USERNAME_RESERVED" | "M_LIMIT_EXCEEDED" | "M_USERNAME_INVALID" | "M_USERNAME_TAKEN" | "MM_SETTINGS_READ_ONLY" | "MM_SETTINGS_NO_KEY" | "MM_SETTINGS_INVALID" | "MM_SETTINGS_CONFLICT" | "MM_SETTINGS_LOCKOUT" | "MM_SETTINGS_REENTER_SECRETS" | "MM_AD_UPLOAD_REJECTED" | "MM_AD_UPLOAD_TIMEOUT";
+        ErrorCode: "MM_NOT_FOUND" | "MM_STREAM_ACTIVE" | "MM_STREAM_ENDED" | "MM_ROOM_FULL" | "MM_RATE_LIMITED" | "MM_SFU_UNAVAILABLE" | "MM_HOMESERVER_UNREACHABLE" | "MM_FORBIDDEN" | "MM_FEATURE_DISABLED" | "MM_INTERNAL" | "MM_MONETIZATION_DISABLED" | "MM_CREATOR_NOT_ONBOARDED" | "MM_INVALID_AMOUNT" | "MM_PAYMENT_FAILED" | "MM_WEBHOOK_INVALID" | "MM_INVALID_TOKEN" | "MM_INSUFFICIENT_TIER" | "MM_CONTENT_GATED" | "MM_PAYMENT_REQUIRED" | "MM_PERMISSION_DENIED" | "MM_TIER_TOO_LOW" | "MM_SUBSCRIPTIONS_DISABLED" | "MM_TIER_LIMIT_REACHED" | "MM_ALREADY_SUBSCRIBED" | "MM_BALANCE_TOO_LOW" | "MM_INVALID_PAYMENT_PROVIDER" | "MM_INVALID_LIGHTNING_ADDRESS" | "MM_RATE_CHANGED" | "MM_RATE_UNAVAILABLE" | "MM_TIP_ALREADY_PAID" | "MM_TIP_NOT_PAYABLE" | "MM_TV_STOPPED" | "MM_TV_NO_ACCESS" | "MM_TV_ENDED" | "MM_TV_CANNOT_SHOW" | "MM_INVALID_REQUEST" | "MM_AD_CONFLICT" | "M_HONEYPOT_FILLED" | "M_USERNAME_RESERVED" | "M_LIMIT_EXCEEDED" | "M_USERNAME_INVALID" | "M_USERNAME_TAKEN" | "MM_SETTINGS_READ_ONLY" | "MM_SETTINGS_NO_KEY" | "MM_SETTINGS_INVALID" | "MM_SETTINGS_CONFLICT" | "MM_SETTINGS_LOCKOUT" | "MM_SETTINGS_REENTER_SECRETS" | "MM_AD_UPLOAD_REJECTED" | "MM_AD_UPLOAD_TIMEOUT";
         OpenIdToken: {
             /** @description OpenID access token issued by the Matrix homeserver. */
             access_token: string;
@@ -2531,6 +2645,14 @@ export interface components {
              *     option. Absent from older servers, which means `true`.
              */
             allow_lightning_tips?: boolean;
+            /**
+             * @description Whether a TV can show this live stream. Absent while the server does not
+             *     know yet, when watching on a TV is switched off, and from older servers:
+             *     then clients show no TV button. Only in `GET /streams/{stream_id}` and
+             *     `GET /rooms/{room_id}/streams`.
+             * @enum {string}
+             */
+            tv_way?: "live" | "none";
             /**
              * Format: uuid
              * @description Discovery category. `null` = none.
@@ -3146,6 +3268,55 @@ export interface components {
              * @description RFC 3339 timestamp the stream started.
              */
             started_at: string;
+            /**
+             * @description Whether a TV can show it, as in StreamDetails. Absent when not known.
+             * @enum {string}
+             */
+            tv_way?: "live" | "none";
+        };
+        MyTvAnswer: {
+            /**
+             * @description The number of this server's TV page in Google's Cast console. An app that
+             *     was built with another one cannot open it, and shows no TV button.
+             */
+            cast_app_id: string;
+            tv: components["schemas"]["MyTv"] | null;
+        };
+        MyTv: {
+            /** @description The name of the TV, as it was approved. */
+            name: string;
+            stream_id: string;
+            /** @description Matrix room ID of the stream's channel. */
+            room_id: string;
+            title: string | null;
+            /** @description The name of the host, as it was approved. May be empty. */
+            host_name: string;
+            /**
+             * @description `connecting`, `playing`, `paused`, `cannot` (it cannot show this stream) and
+             *     `away` (switched off, or on another input) are the TV's own words.
+             *     `no_access`: it was refused, because the person may not watch any more.
+             *     `silent`: nobody has heard of it for 35 seconds. `over`: the stream is.
+             * @enum {string}
+             */
+            state: "connecting" | "playing" | "paused" | "cannot" | "away" | "no_access" | "silent" | "over";
+            /** Format: date-time */
+            since: string;
+        };
+        TvNow: {
+            /** @description Another one than before means that the person has sent another stream. */
+            stream_id: string;
+            /** @enum {string} */
+            state: "live" | "paused";
+            /**
+             * @description `none`: a TV cannot show this stream. `null`: not known now; a TV that plays
+             *     goes on, one that does not waits.
+             * @enum {string|null}
+             */
+            way: "live" | "none" | null;
+            sound_only: boolean;
+            title: string | null;
+            host_name: string;
+            ask_again_ms: number;
         };
         /** @description Envelope for `GET /streams/active-mine`. */
         ActiveStreamsResponse: {
@@ -3505,6 +3676,42 @@ export interface components {
         };
     };
     responses: {
+        /**
+         * @description Final, the TV closes. `MM_TV_STOPPED`: nobody has approved it, or not any more.
+         *     `MM_TV_NO_ACCESS`: its person may not watch any more. `MM_TV_ENDED`: the stream
+         *     is over.
+         */
+        TvRefused: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                /**
+                 * @example {
+                 *       "error": "MM_TV_STOPPED",
+                 *       "message": "nobody has approved this TV",
+                 *       "retry_after_ms": null
+                 *     }
+                 */
+                "application/json": components["schemas"]["ErrorResponse"];
+            };
+        };
+        /** @description It could not be found out, or came too often. The TV asks again. */
+        TvAskAgain: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                /**
+                 * @example {
+                 *       "error": "MM_SFU_UNAVAILABLE",
+                 *       "message": "not now, ask again",
+                 *       "retry_after_ms": null
+                 *     }
+                 */
+                "application/json": components["schemas"]["ErrorResponse"];
+            };
+        };
         /** @description The request body is malformed or missing required fields. */
         BadRequest: {
             headers: {
@@ -4901,6 +5108,215 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["NotFound"];
+        };
+    };
+    approveTv: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    stream_id: string;
+                    /** @description SHA-256 of the text of the TV's secret, in hexadecimal. */
+                    hash?: string;
+                    /** @description What the phone calls the TV. 80 characters are kept. */
+                    name?: string;
+                    /**
+                     * @description The name of the host as the phone shows it, for the TV to show. 80
+                     *     characters are kept.
+                     */
+                    host_name?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Approved. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        approved: boolean;
+                    };
+                };
+            };
+            /** @description Not a SHA-256, or somebody else has approved this TV. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /**
+             * @description `MM_TV_STOPPED`, only without `hash`: the person has no TV, or nobody
+             *     has heard of it for a while. The phone has to open it again. The other
+             *     codes are those of a join.
+             */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description `MM_TV_CANNOT_SHOW`: a TV cannot show this stream, for example one from
+             *     OBS. `MM_ROOM_FULL`: every seat is taken.
+             */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Watching on a TV is switched off on this server. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    stopTv: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description No TV plays for the person. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        ok: boolean;
+                    };
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    getMyTv: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The person's TV, or null. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MyTvAnswer"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description Watching on a TV is switched off on this server. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description This is not known at the moment. Ask again. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    askTvNow: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @enum {string} */
+                    shows: "connecting" | "playing" | "paused" | "cannot" | "away" | "closed";
+                    /** @description The stream it shows that of. `shows` counts only for this one. */
+                    stream_id?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description How things stand. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TvNow"];
+                };
+            };
+            403: components["responses"]["TvRefused"];
+            429: components["responses"]["TvAskAgain"];
+            503: components["responses"]["TvAskAgain"];
+        };
+    };
+    offerFromTv: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @description The SDP offer, for one sound and one picture. */
+                    offer: Record<string, never>;
+                };
+            };
+        };
+        responses: {
+            /** @description The media server's answer. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        stream_id: string;
+                        /** @description The SDP answer. */
+                        answer: Record<string, never>;
+                    };
+                };
+            };
+            403: components["responses"]["TvRefused"];
+            429: components["responses"]["TvAskAgain"];
+            503: components["responses"]["TvAskAgain"];
         };
     };
     getMyWebPage: {

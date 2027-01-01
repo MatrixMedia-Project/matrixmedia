@@ -16,20 +16,26 @@
 //!   ([`mm_payment::entitlement::renewal_on_its_way`]).
 //! * The person behind a viewer id is found through the seats, given-back ones included. An id
 //!   nobody ever had a seat for is left alone: whoever hands out viewer ids seats their owner.
+//! * A TV ([`crate::tv`]) has an id of its own and may watch as long as its person may. One that
+//!   nobody has approved (any more) is hung up on in the second round that finds it: that is also
+//!   how a Stop is made good whose hang-up got lost.
+//!
+//! [`still_may_watch`] asks the same about one person, for a TV that connects again.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use futures::StreamExt;
 use mm_core::error::{ErrorCode, MMError};
 use mm_core::fleet::NodeId;
-use mm_core::switch_client::{SwitchClient, switch_viewer_id, switch_viewer_prefix};
+use mm_core::metrics_global::TV_CUTOFFS_TOTAL;
+use mm_core::switch_client::{SwitchClient, switch_viewer_id, switch_viewer_prefix, tv_viewer_prefix};
 use mm_core::types::StreamId;
 use mm_db::models::Stream;
 use mm_db::moderation_db::ShutOut;
-use mm_db::{PgDatabase, seats_db, share_grants_db};
+use mm_db::{PgDatabase, seats_db, share_grants_db, tvs_db};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
@@ -77,6 +83,31 @@ pub struct ViewerAccess {
     /// How many there were. Each begins with the next broadcast, so that those a round does not
     /// reach are not always the same ones.
     rounds: Arc<AtomicUsize>,
+    strays: Arc<Strays>,
+}
+
+/// The ids of TVs that are on a media server without anybody having approved them: the round that
+/// found each first, and the last one that did. One round is not enough to judge by, because its
+/// list is older than what the database says.
+#[derive(Default)]
+struct Strays(Mutex<HashMap<String, (usize, usize)>>);
+
+impl Strays {
+    /// Round `n` found `viewer`. Had the round before it found it too?
+    fn again(&self, viewer: &str, n: usize) -> bool {
+        let mut known = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (first, last) = known.entry(viewer.to_string()).or_insert((n, n));
+        if n > *last + 1 {
+            *first = n;
+        }
+        *last = n;
+        n > *first
+    }
+
+    /// Whom round `n` did not find starts over.
+    fn end_of(&self, n: usize) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).retain(|_, (_, last)| *last == n);
+    }
 }
 
 /// Who is watching, as one pass of the pool sync found it.
@@ -102,7 +133,13 @@ impl ViewerAccess {
                 })
             })
             .connect_lazy_with(state.db_pool.connect_options().as_ref().clone());
-        Self { state, db, running: Arc::default(), rounds: Arc::default() }
+        Self {
+            state,
+            db,
+            running: Arc::default(),
+            rounds: Arc::default(),
+            strays: Arc::default(),
+        }
     }
 
     /// Check everybody, in a task of its own: a slow Synapse must not hold up the pool sync. Does
@@ -117,11 +154,14 @@ impl ViewerAccess {
         round.live.sort_unstable();
         round.live.rotate_left(first);
         let (state, db, pool) = (self.state.clone(), self.db.clone(), pool.clone());
+        let strays = self.strays.clone();
         tokio::spawn(async move {
             let _turn = turn;
-            if tokio::time::timeout(ROUND_LIMIT, run(&state, &db, &pool, round)).await.is_err() {
+            let run = run(&state, &db, &pool, round, (&strays, n));
+            if tokio::time::timeout(ROUND_LIMIT, run).await.is_err() {
                 tracing::warn!("viewer access: the round took too long and was given up");
             }
+            strays.end_of(n);
         });
     }
 }
@@ -131,7 +171,13 @@ type Watching = Vec<(String, Arc<SwitchClient>)>;
 /// Who may not watch any more, by user id, and why, for the log.
 type Refused = HashMap<String, &'static str>;
 
-async fn run(state: &SharedState, db: &PgPool, pool: &SwitchPool, round: Round) {
+async fn run(
+    state: &SharedState,
+    db: &PgPool,
+    pool: &SwitchPool,
+    round: Round,
+    strays: (&Strays, usize),
+) {
     let Round { live, listed, leaving } = round;
     let cfg = state.config();
     // The gate of a join, on this check's own connections.
@@ -148,7 +194,7 @@ async fn run(state: &SharedState, db: &PgPool, pool: &SwitchPool, round: Round) 
     let look = async |watching: Watching| {
         let (gate, synapse, watching) = (&gate, &synapse, &watching);
         futures::stream::iter(&live)
-            .for_each_concurrent(AT_ONCE, |stream| check(gate, synapse, stream, watching))
+            .for_each_concurrent(AT_ONCE, |stream| check(gate, synapse, stream, watching, strays))
             .await;
     };
     let on_the_lists = async {
@@ -213,6 +259,7 @@ async fn check(
     synapse: &Synapse<'_>,
     stream_id: &str,
     watching: &Watching,
+    (strays, round): (&Strays, usize),
 ) {
     let prefix = switch_viewer_prefix(stream_id);
     let mut sessions: Vec<&(String, Arc<SwitchClient>)> =
@@ -227,6 +274,11 @@ async fn check(
     };
     let or_go_on = |part: Result<(), MMError>| part.unwrap_or_else(|e| unanswered(stream_id, &e));
     let mut why = Refused::new();
+    for tv in &audience.unknown_tvs {
+        if strays.again(tv, round) {
+            why.insert(tv.clone(), "a TV that nobody has approved");
+        }
+    }
     or_go_on(in_time(guests_out(gate, &audience, &mut why)).await);
     audience.hang_up(&mut sessions, &why).await;
     or_go_on(in_time(shut_out_members(gate, &audience, &mut why)).await);
@@ -263,12 +315,83 @@ fn database(e: sqlx::Error) -> MMError {
     MMError::Database(e.to_string())
 }
 
+/// The broadcast and its channel. `None` when it is over.
+async fn live_broadcast(
+    gate: &ViewerGate<'_>,
+    stream_id: &str,
+) -> Result<Option<(Stream, String)>, MMError> {
+    let stream = gate.db.get_stream(&StreamId(stream_id.to_string())).await?;
+    let Some(stream) = stream.filter(|s| s.status == "active") else {
+        return Ok(None);
+    };
+    let room = gate.db.get_room(stream.room_id).await?;
+    let matrix_room_id = room
+        .map(|r| r.matrix_room_id)
+        .ok_or_else(|| MMError::Internal("room not found for stream".to_string()))?;
+    Ok(Some((stream, matrix_room_id)))
+}
+
+/// What [`still_may_watch`] found out.
+#[derive(Debug)]
+pub(crate) enum Still {
+    May(Box<Stream>),
+    /// And why, for the log.
+    MayNot(&'static str),
+    Over,
+}
+
+/// Who is asked about a person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ask {
+    /// The database and Synapse.
+    Everybody,
+    /// Only the database: for the second look at somebody about whom Synapse has just answered.
+    OnlyTheDatabase,
+}
+
+/// May `person`, whom the gate of a join let in before, still watch? By the rules of the round,
+/// and with its patience: an error is no answer, never a "no".
+pub(crate) async fn still_may_watch(
+    state: &SharedState,
+    stream_id: &str,
+    person: &str,
+    ask: Ask,
+) -> Result<Still, MMError> {
+    let cfg = state.config();
+    let gate = ViewerGate::from_state(state, &cfg);
+    let Some(audience) = Audience::only(&gate, stream_id, person).await? else {
+        return Ok(Still::Over);
+    };
+    if audience.stream.host_user_id == person {
+        return Ok(Still::MayNot("the host"));
+    }
+    let mut why = Refused::new();
+    guests_out(&gate, &audience, &mut why).await?;
+    shut_out_members(&gate, &audience, &mut why).await?;
+    without_the_tier(&gate, &audience, &mut why).await?;
+    if ask == Ask::Everybody && !audience.members(&why).is_empty() {
+        if gate.synapse_admin_token.is_empty() {
+            return Err(MMError::Config("MM_SYNAPSE_ADMIN_TOKEN is not set".to_string()));
+        }
+        let synapse = Synapse { gate: &gate, silences: AtomicUsize::new(0) };
+        if is_out(&synapse, &audience, person).await? {
+            why.insert(person.to_string(), "not in the channel");
+        }
+    }
+    Ok(match why.get(person) {
+        Some(why) => Still::MayNot(why),
+        None => Still::May(Box::new(audience.stream)),
+    })
+}
+
 /// The people behind the viewer ids of one live broadcast.
 struct Audience {
     stream: Stream,
     matrix_room_id: String,
     /// The people a viewer id can stand for. Two names can make one id, almost never.
     people: HashMap<String, Vec<String>>,
+    /// The viewer ids of TVs that nobody has approved. Each stands for itself in `people`.
+    unknown_tvs: Vec<String>,
 }
 
 impl Audience {
@@ -278,14 +401,9 @@ impl Audience {
         stream_id: &str,
         sessions: &[&(String, Arc<SwitchClient>)],
     ) -> Result<Option<Self>, MMError> {
-        let stream = gate.db.get_stream(&StreamId(stream_id.to_string())).await?;
-        let Some(stream) = stream.filter(|s| s.status == "active") else {
+        let Some((stream, matrix_room_id)) = live_broadcast(gate, stream_id).await? else {
             return Ok(None);
         };
-        let room = gate.db.get_room(stream.room_id).await?;
-        let matrix_room_id = room
-            .map(|r| r.matrix_room_id)
-            .ok_or_else(|| MMError::Internal("room not found for stream".to_string()))?;
         let viewers: HashSet<&str> = sessions.iter().map(|(viewer, _)| viewer.as_str()).collect();
         let seated =
             seats_db::everybody_seated(gate.share_pool, stream_id).await.map_err(database)?;
@@ -297,11 +415,39 @@ impl Audience {
                 people.entry(viewer).or_default().push(user);
             }
         }
+        let ids: Vec<&str> = viewers.iter().copied().collect();
+        // Without an answer about the TVs only they are left alone: everybody else is checked.
+        let mut unknown_tvs = Vec::new();
+        match tvs_db::among(gate.share_pool, &ids).await {
+            Ok(tvs) => {
+                for tv in tvs {
+                    people.entry(tv.viewer_id).or_default().push(tv.user_id);
+                }
+                // No name makes such an id: those of Matrix begin with an @, which is a dash there.
+                let of_a_tv = tv_viewer_prefix(stream_id);
+                let unknown = |id: &&&str| id.starts_with(&of_a_tv) && !people.contains_key(**id);
+                unknown_tvs.extend(ids.iter().filter(unknown).map(|id| id.to_string()));
+                people.extend(unknown_tvs.iter().map(|tv| (tv.clone(), vec![tv.clone()])));
+            }
+            Err(error) => unanswered(stream_id, &database(error)),
+        }
         let strangers = viewers.len() - people.len();
         if strangers > 0 {
             tracing::warn!(stream_id, strangers, "viewer access: viewers who never had a seat are not checked");
         }
-        Ok(Some(Self { stream, matrix_room_id, people }))
+        Ok(Some(Self { stream, matrix_room_id, people, unknown_tvs }))
+    }
+
+    /// Only `person`. `None` when the broadcast is over.
+    async fn only(
+        gate: &ViewerGate<'_>,
+        stream_id: &str,
+        person: &str,
+    ) -> Result<Option<Self>, MMError> {
+        Ok(live_broadcast(gate, stream_id).await?.map(|(stream, matrix_room_id)| {
+            let people = HashMap::from([(person.to_string(), vec![person.to_string()])]);
+            Self { stream, matrix_room_id, people, unknown_tvs: Vec::new() }
+        }))
     }
 
     fn guests(&self) -> Vec<&str> {
@@ -312,6 +458,7 @@ impl Audience {
     fn members<'a>(&'a self, why: &Refused) -> Vec<&'a str> {
         self.everybody()
             .filter(|user| !user.starts_with("guest:") && !why.contains_key(*user))
+            .filter(|user| !self.unknown_tvs.iter().any(|tv| tv == user))
             .collect()
     }
 
@@ -338,6 +485,9 @@ impl Audience {
                 let why = reason(viewer);
                 async move {
                     if hang_up(client, viewer).await {
+                        if viewer.starts_with(&tv_viewer_prefix(&self.stream.id)) {
+                            TV_CUTOFFS_TOTAL.inc();
+                        }
                         tracing::info!(stream_id = %self.stream.id, why, "viewer access: a viewer who may not watch any more was disconnected");
                     }
                 }
@@ -512,4 +662,26 @@ async fn guests_out(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Strays;
+
+    #[test]
+    fn a_stray_tv_has_to_be_found_in_two_rounds_in_a_row() {
+        let strays = Strays::default();
+        // Twice in one round: also on a relay that is being shut down.
+        assert!(!strays.again("tv", 7));
+        assert!(!strays.again("tv", 7));
+        strays.end_of(7);
+        assert!(strays.again("tv", 8));
+
+        // Approved in round 9, or the database did not say: it starts over.
+        strays.end_of(9);
+        assert!(!strays.again("tv", 10));
+        // A round that was given up before its end.
+        assert!(!strays.again("tv", 12));
+        assert!(strays.again("tv", 13));
+    }
 }

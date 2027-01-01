@@ -471,6 +471,32 @@ pub static STREAMS_PAUSED: LazyLock<IntGauge> = LazyLock::new(|| {
         .expect("mm_streams_paused definition")
 });
 
+/// TVs that play a broadcast for somebody.
+pub static TVS_PLAYING: LazyLock<IntGauge> = LazyLock::new(|| {
+    IntGauge::with_opts(opts!("mm_tvs_playing", "TVs that play a broadcast for somebody"))
+        .expect("mm_tvs_playing definition")
+});
+
+/// A person has approved a TV, or sent another broadcast to theirs.
+pub static TV_APPROVALS_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+    IntCounter::with_opts(opts!("mm_tv_approvals_total", "Broadcasts sent to a TV"))
+        .expect("mm_tv_approvals_total definition")
+});
+
+/// A TV got nothing. `reason` is `stopped`, `no_access`, `ended`, `unsure` (it asks again) or
+/// `rate_limited`.
+pub static TV_REFUSALS_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    IntCounterVec::new(opts!("mm_tv_refusals_total", "Refusals to TVs, by reason"), &["reason"])
+        .expect("mm_tv_refusals_total definition")
+});
+
+/// TVs that were hung up on because their person may not watch any more, or because nobody has
+/// approved them.
+pub static TV_CUTOFFS_TOTAL: LazyLock<IntCounter> = LazyLock::new(|| {
+    IntCounter::with_opts(opts!("mm_tv_cutoffs_total", "TVs cut off by the check of who may watch"))
+        .expect("mm_tv_cutoffs_total definition")
+});
+
 /// Pauses begun, by cause. `reason` is `host` (the broadcaster asked) or
 /// `publisher_gone` (the feed dropped).
 pub static STREAM_PAUSES_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
@@ -602,11 +628,12 @@ pub static FEED_SENDER_CHECK: LazyLock<IntCounterVec> = LazyLock::new(|| {
 });
 
 /// App ids `X-MM-Client` may carry (brief 2.5).
-pub const KNOWN_CLIENT_IDS: [&str; 4] = [
+pub const KNOWN_CLIENT_IDS: [&str; 5] = [
     "matrixmedia-ios",
     "matrixmedia-android",
     "matrixmedia-fluffychat",
     "matrixmedia-web",
+    "matrixmedia-tv",
 ];
 
 /// Most distinct `(client, version)` pairs ever labelled; later new pairs are
@@ -726,6 +753,10 @@ pub fn register_all(registry: &Registry) -> prometheus::Result<()> {
     registry.register(Box::new(BROADCAST_DEMOTION.clone()))?;
     registry.register(Box::new(DEMOTION_STATEMENTS_UNDELIVERED.clone()))?;
     registry.register(Box::new(BROADCAST_VIEWERS.clone()))?;
+    registry.register(Box::new(TVS_PLAYING.clone()))?;
+    registry.register(Box::new(TV_APPROVALS_TOTAL.clone()))?;
+    registry.register(Box::new(TV_REFUSALS_TOTAL.clone()))?;
+    registry.register(Box::new(TV_CUTOFFS_TOTAL.clone()))?;
     registry.register(Box::new(STREAMS_PAUSED.clone()))?;
     registry.register(Box::new(STREAM_PAUSES_TOTAL.clone()))?;
     registry.register(Box::new(STREAM_PAUSE_SECONDS.clone()))?;
@@ -840,6 +871,19 @@ mod tests {
         assert!(r.gather().iter().any(|f| f.get_name() == name));
         let rules = include_str!("../../../infra/prometheus/matrixmedia-alerts.yml");
         assert!(rules.contains(&format!("increase({name}[15m]) > 0")));
+    }
+
+    #[test]
+    fn the_tv_metrics_are_registered() {
+        let r = Registry::new();
+        register_all(&r).expect("register");
+        TV_REFUSALS_TOTAL.with_label_values(&["stopped"]).inc();
+        let families = r.gather();
+        for want in ["mm_tvs_playing", "mm_tv_approvals_total", "mm_tv_cutoffs_total", "mm_tv_refusals_total"] {
+            assert!(families.iter().any(|f| f.get_name() == want), "{want}");
+        }
+        let refusals = families.iter().find(|f| f.get_name() == "mm_tv_refusals_total").unwrap();
+        assert_eq!(refusals.get_metric()[0].get_label()[0].get_name(), "reason");
     }
 
     /// The go-live refusal counter reaches the exposition once a series exists.
@@ -1199,6 +1243,7 @@ mod fleet_metric_tests {
         // Versions the clients may send (`[A-Za-z0-9._+-]`).
         assert_eq!(p("matrixmedia-android/1.0.3+13 (android; build 13)"), pair("matrixmedia-android", "1.0.3+13"));
         assert_eq!(p("matrixmedia-ios/1.0.3-beta-2"), pair("matrixmedia-ios", "1.0.3-beta-2"));
+        assert_eq!(p("matrixmedia-tv/0.13.0 (tv; build 0)"), pair("matrixmedia-tv", "0.13.0"));
         assert_eq!(p("matrixmedia-fluffychat/2.1.0-rc.1+build.7"), pair("matrixmedia-fluffychat", "2.1.0-rc.1+build.7"));
         // A known app whose version does not parse has updated: (id, other).
         let long = format!("matrixmedia-ios/1.0.0-{}", "x".repeat(60));

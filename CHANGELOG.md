@@ -58,6 +58,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with cancelling, tips and the tools of creators go on. No released app sends that note yet, so nothing changes for
   them. The public file `/.well-known/matrixmedia/operator.json` says how a server stands
   (`mm_server.payment.google_play`). What switching it on means for you: `docs/google-play-payments.md`.
+- **You decide whether the apps show "Tip" and "Subscribe" in the Feed**, on the card of a running broadcast
+  (`monetization.feed_tips` and `monetization.feed_subscriptions`, both off at first, both count at once). The apps
+  read it in the public file `/.well-known/matrixmedia/operator.json` (`mm_server.payment.feed_tips` and
+  `feed_subscriptions`); an older server does not say it, which means no. It is only about these two buttons: the
+  server refuses nothing because of them, and whether it takes tips and sells subscriptions at all is set as before.
+  "Subscribe" is only for the iPhone app, the Android app has no such button. No released app reads the two yet, and
+  the Android app as released shows its "Tip" there in any case.
 - **Tiers that cost nothing.** A creator can offer a tier for the price 0 (Creator Studio → My Tiers, or
   `POST /creator/tiers` with `price_cents: 0`), without a Stripe account. Whoever takes it (`POST /subscriptions`)
   has it at once: the answer has no payment address (`checkout_url: null`), which released apps take for "nothing to

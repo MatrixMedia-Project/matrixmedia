@@ -79,6 +79,11 @@ pub struct PaymentManifest {
     /// Whether subscriptions and paid links are also sold to people whose app was installed from
     /// Google Play (`docs/google-play-payments.md`). A server that does not say it does not.
     pub google_play: bool,
+    /// Whether the apps show "Tip" on the card of a running broadcast in the Feed. A server that
+    /// does not say it does not want it.
+    pub feed_tips: bool,
+    /// The same for "Subscribe" on these cards, which only the iPhone app has.
+    pub feed_subscriptions: bool,
 }
 
 /// Custody posture declaration — the operator's stance on user-fund handling.
@@ -177,6 +182,7 @@ pub fn build_response(state: &SharedState) -> WellKnownResponse {
 /// true-P2P pivot). Defaults to `non-custodial` posture — operators that
 /// want to declare a CASP license must override via config (M4 work).
 fn build_payment_manifest(state: &SharedState) -> PaymentManifest {
+    let config = state.config();
     let mut providers = state
         .payment_registry
         .as_ref()
@@ -234,7 +240,9 @@ fn build_payment_manifest(state: &SharedState) -> PaymentManifest {
         },
         providers,
         tip_protocol_versions,
-        google_play: state.config().monetization.google_play_payments,
+        google_play: config.monetization.google_play_payments,
+        feed_tips: config.monetization.feed_tips,
+        feed_subscriptions: config.monetization.feed_subscriptions,
     }
 }
 
@@ -303,6 +311,8 @@ mod tests {
             providers: vec![],
             tip_protocol_versions: vec![],
             google_play: false,
+            feed_tips: false,
+            feed_subscriptions: false,
         };
         let json = serde_json::to_value(&manifest).unwrap();
         assert_eq!(json["schema_version"], 1);

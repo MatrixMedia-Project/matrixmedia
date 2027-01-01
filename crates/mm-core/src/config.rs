@@ -1033,6 +1033,16 @@ pub struct MonetizationConfig {
     #[serde(default)]
     pub google_play_payments: bool,
 
+    /// Whether the apps show "Tip" on the card of a running broadcast in the Feed. They read that
+    /// in the public file of the server (mm-api's `wellknown`); nothing here is refused because
+    /// of it.
+    #[serde(default)]
+    pub feed_tips: bool,
+
+    /// The same for "Subscribe" on these cards, which only the iPhone app has.
+    #[serde(default)]
+    pub feed_subscriptions: bool,
+
     /// Minimum donation in cents (default 100 = $1.00).
     #[serde(default = "default_min_donation_cents")]
     pub min_donation_cents: i64,
@@ -1136,7 +1146,7 @@ pub struct MonetizationConfig {
 }
 
 redacting_debug!(MonetizationConfig {
-    enabled, donations_enabled, subscriptions_enabled, google_play_payments, min_donation_cents, max_donation_cents,
+    enabled, donations_enabled, subscriptions_enabled, google_play_payments, feed_tips, feed_subscriptions, min_donation_cents, max_donation_cents,
     lightning_sats_per_usd, platform_fee_pct, creator_terms_url, subscriber_terms_url, #[secret] postgres_url, #[secret] stripe_secret_key,
     #[secret] stripe_publishable_key, #[secret] webhook_signing_secret,
     #[secret] connect_webhook_signing_secret, stripe_connect_mode, stripe_api_base,
@@ -1151,6 +1161,8 @@ impl Default for MonetizationConfig {
             donations_enabled: false,
             subscriptions_enabled: false,
             google_play_payments: false,
+            feed_tips: false,
+            feed_subscriptions: false,
             min_donation_cents: 100,
             max_donation_cents: 10000,
             lightning_sats_per_usd: None,
@@ -3641,6 +3653,8 @@ max_bitrate = 1000000
             donations_enabled: true,
             subscriptions_enabled: false,
             google_play_payments: false,
+            feed_tips: false,
+            feed_subscriptions: false,
             min_donation_cents: 100,
             max_donation_cents: 10000,
             lightning_sats_per_usd: Some(2037),

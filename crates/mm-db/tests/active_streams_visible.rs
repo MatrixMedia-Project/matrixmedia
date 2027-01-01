@@ -193,3 +193,38 @@ async fn ended_streams_are_not_returned() {
         .expect("query");
     assert!(visible.is_empty(), "only live streams are listed");
 }
+
+/// The player refuses somebody the host has blocked, so the list does not offer them the broadcast.
+/// The other direction stays: whom the caller has blocked is for the apps to hide, and to show again.
+#[tokio::test]
+async fn a_host_who_has_blocked_the_caller_is_left_out() {
+    let Some(pool) = try_pool().await else {
+        eprintln!("MM_DATABASE_URL not set — skipping a_host_who_has_blocked_the_caller_is_left_out");
+        return;
+    };
+    ensure_migrations(&pool).await;
+    let _guard = visible_lock().lock().await;
+    let db = PgDatabase::from_pool(pool.clone());
+    let tag = run_tag("blocked");
+
+    let caller = UserId(format!("@caller-{tag}:hs"));
+    let rooms: Vec<String> = ["a", "b", "c"].iter().map(|r| format!("!{r}-{tag}:hs")).collect();
+    let hosts: Vec<String> = ["a", "b", "c"].iter().map(|h| format!("@host-{h}-{tag}:hs")).collect();
+    let has_blocked_them = live_stream(&db, &rooms[0], &hosts[0]).await;
+    let was_blocked_by_them = live_stream(&db, &rooms[1], &hosts[1]).await;
+    let blocks_somebody_else = live_stream(&db, &rooms[2], &hosts[2]).await;
+    db.block_user(&hosts[0], &caller.0).await.expect("block");
+    db.block_user(&caller.0, &hosts[1]).await.expect("block");
+    db.block_user(&hosts[2], &format!("@other-{tag}:hs")).await.expect("block");
+
+    let visible = db.list_active_streams_visible_to(&caller, &rooms, 100).await.expect("query");
+    let mut seen = ids(&visible);
+    seen.sort_unstable();
+    let mut wanted = vec![was_blocked_by_them.id.as_str(), blocks_somebody_else.id.as_str()];
+    wanted.sort_unstable();
+    assert_eq!(seen, wanted);
+
+    db.unblock_user(&hosts[0], &caller.0).await.expect("unblock");
+    let visible = db.list_active_streams_visible_to(&caller, &rooms, 100).await.expect("query");
+    assert!(ids(&visible).contains(&has_blocked_them.id.as_str()), "it is there again after the block");
+}

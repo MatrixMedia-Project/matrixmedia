@@ -146,6 +146,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   because it belongs to the bot; `mm-bot` looks like it. An account that already has the name `mm-bot` stays.
 
 ### Fixed
+- **The Feed no longer offers the broadcasts of somebody who has blocked you.** The player refused them already, and
+  the search left them out, but the card and the broadcast under "Live now" were there, with a button that led to a
+  refusal. `GET /feed` and `GET /streams/active-mine` leave them out now, and they are back after the block. People
+  you have blocked yourself are hidden by the apps, as before.
+- **Emojis sent in the player count on the card in the Feed.** The card counted only what was sent from the Feed
+  itself, so a broadcast with many reactions could stand there with none. Reactions from before the update are not
+  added.
 - **The search no longer locks creators out of their own broadcasts and recordings.** `GET /discover/search` marked
   what is for a subscriber tier as `locked`, without its room, for the creator who made it too, because nobody has a
   subscription to themselves. For everybody else nothing changes.

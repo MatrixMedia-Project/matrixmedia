@@ -501,13 +501,7 @@ async fn revoke_keys(pool: &PgPool, who: &str) -> Result<(), MMError> {
 
 /// End their running broadcasts as a moderator does: the recording is kept, but not shown.
 async fn end_broadcasts(state: &SharedState, who: &str) -> Result<(), MMError> {
-    let live: Vec<String> =
-        sqlx::query_scalar("SELECT id FROM mm_streams WHERE host_user_id = $1 AND status = 'active'")
-            .bind(who)
-            .fetch_all(&state.db_pool)
-            .await
-            .map_err(db)?;
-    for stream in live {
+    for stream in crate::moderation::running_broadcasts(&state.db_pool, who).await? {
         // The end answers with all it hides, also with what a moderator had hidden before.
         let before: Vec<String> =
             sqlx::query_scalar("SELECT id FROM mm_recordings WHERE stream_id = $1 AND hidden")

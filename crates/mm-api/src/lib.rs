@@ -69,6 +69,7 @@ pub mod mp4_tracker;
 pub mod openapi;
 pub mod pool_sync;
 pub mod rate_limit;
+pub mod reports;
 pub mod seats;
 pub mod signup_terms;
 pub mod state;
@@ -112,6 +113,8 @@ pub fn client_router(state: SharedState) -> Router {
         // `url: http://mm-core:6167` in the AS registration. The original
         // `/_mm/appservice` mount stays for backward compatibility.
         .nest("/_matrix/app/v1", appservice::routes(state.clone()))
+        // Matrix's own calls to report a channel or a person, which the proxy hands over.
+        .nest("/_matrix/client/v3", reports::matrix_routes(state.clone()))
         // Monetization: authenticated endpoints under /_mm/client/v1/,
         // unauthenticated webhook under /_mm/webhooks/.
         // Handlers guard on monetization.enabled (returns 501 when off).

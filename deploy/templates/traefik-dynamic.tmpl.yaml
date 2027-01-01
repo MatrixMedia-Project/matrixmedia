@@ -16,6 +16,23 @@ http:
       tls:
         certResolver: production
 
+    # ── Reports of channels and people ────────────────────────────────────────
+    # Matrix apps send them to these two addresses of the homeserver. Synapse keeps a report of a
+    # channel but cannot list it, and forgets one of a person from another server. So mm-core
+    # takes both, and they reach Operator Console → Moderation. Without this rule channel reports
+    # are lost without an error: `mmctl smoke` warns then. Reports of messages (.../report/$event)
+    # stay with Synapse, where mm-core fetches them.
+    mm-matrix-reports:
+      rule: "Host(`matrix.${MM_DOMAIN}`) && PathRegexp(`^/_matrix/client/v3/(rooms/[^/]+|users/.+)/report$`)"
+      priority: 300
+      entryPoints:
+      - websecure
+      service: mm-client
+      middlewares:
+      - security-headers
+      tls:
+        certResolver: production
+
     # ── Matrix well-known (apex domain → mm-web) ───────────────────────────────
     # Both files: clients find the homeserver from "@alice:${MM_DOMAIN}" through
     # /.well-known/matrix/client, which 404'd while only /server was routed here.

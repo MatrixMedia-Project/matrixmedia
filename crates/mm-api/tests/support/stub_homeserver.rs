@@ -140,6 +140,9 @@ pub struct StubHomeserver {
     held: Mutex<Vec<(String, tokio::sync::watch::Receiver<bool>)>>,
     /// `None`: the bot is in every room (`close_doors`).
     doors: Mutex<Option<Doors>>,
+    /// The reports in Synapse's admin lists (`event_reports`, `user_reports`), oldest first. A
+    /// list that is not here is not known, as in an older Synapse.
+    report_lists: Mutex<HashMap<String, Vec<Value>>>,
 }
 
 impl StubHomeserver {
@@ -222,6 +225,34 @@ impl StubHomeserver {
             invites_left,
             retry_after_ms,
         });
+    }
+
+    /// Adds to Synapse's admin list `list`, which exists from now on.
+    pub fn add_reports(&self, list: &str, reports: impl IntoIterator<Item = Value>) {
+        self.report_lists.lock().unwrap().entry(list.to_string()).or_default().extend(reports);
+    }
+
+    /// A page of an admin list as Synapse 1.163 cuts it: `from` is a place in the list, not an
+    /// id, and the newest come first unless `dir=f`.
+    fn report_page(&self, rec: &Recorded) -> Option<Value> {
+        let list = rec.path.strip_prefix("/_synapse/admin/v1/")?;
+        let mut reports = self.report_lists.lock().unwrap().get(list)?.clone();
+        let asked = |name: &str| {
+            rec.query.split('&').find_map(|kv| kv.strip_prefix(&format!("{name}=")).map(str::to_owned))
+        };
+        let number = |name: &str, default| asked(name).map_or(default, |n| n.parse().unwrap());
+        let (from, limit): (usize, usize) = (number("from", 0), number("limit", 100));
+        if asked("dir").as_deref() != Some("f") {
+            reports.reverse();
+        }
+        let total = reports.len();
+        let page: Vec<Value> = reports.into_iter().skip(from).take(limit).collect();
+        let mut answer = json!({ "total": total });
+        if from + limit < total {
+            answer["next_token"] = json!(from + page.len());
+        }
+        answer[list] = page.into();
+        Some(answer)
     }
 
     fn with_doors<T>(&self, f: impl FnOnce(&mut Doors) -> T) -> T {
@@ -332,6 +363,8 @@ async fn handle(State(stub): State<Arc<StubHomeserver>>, req: Request<Body>) -> 
         .flatten()
     {
         ([(axum::http::header::CONTENT_TYPE, content_type)], bytes).into_response()
+    } else if let Some(page) = (method == "GET").then(|| stub.report_page(&rec)).flatten() {
+        axum::Json(page).into_response()
     } else if method == "GET" {
         let answer = stub
             .get_answers

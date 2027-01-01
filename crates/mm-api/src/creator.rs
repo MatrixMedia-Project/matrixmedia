@@ -756,7 +756,7 @@ async fn list_my_subscribers(
 // is unreachable by construction. Uses `db_pool`, not
 // `payments_pool`: a broadcast credential must work with monetization off.
 
-async fn refuse_if_suspended(state: &SharedState, user_id: &str) -> Result<(), ApiError> {
+pub(crate) async fn refuse_if_suspended(state: &SharedState, user_id: &str) -> Result<(), ApiError> {
     let suspended = mm_db::moderation_db::is_user_suspended(&state.db_pool, user_id)
         .await
         .map_err(|e| MMError::Database(e.to_string()))?;

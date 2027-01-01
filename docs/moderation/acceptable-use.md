@@ -29,7 +29,9 @@ channels they host.
 ## How to report
 
 - **In the apps:** use the **Report** action on a message, user, room, live
-  stream, or recording. Reports go to the operator's moderation queue.
+  stream, or recording. Reports go to the operator's moderation queue. If your
+  account is on another Matrix server, your reports of messages, users, and
+  rooms go to the people who run that server.
 - **By email:** contact <a href="mailto:support@steegler.com">support@steegler.com</a>
   with a link or identifier (channel, stream, recording, or user ID) and a short
   description.
@@ -52,10 +54,11 @@ Operators can take graduated action depending on severity:
 
 - **Content removal** — force-stop a live stream, or hide / delete a recording.
 - **Account suspension** *(reversible)* — a suspended account can still sign in
-  and read, but cannot stream, broadcast, watch live broadcasts, or transact
-  (donations/subscriptions) until the suspension is lifted.
-- **Account deactivation** *(permanent)* — for severe or repeated violations,
-  the Matrix account is deactivated.
+  and read, but cannot broadcast, watch live broadcasts, tip, or take out a
+  subscription until the suspension is lifted. Its running broadcast ends. This
+  also works for accounts of other Matrix servers.
+- **Account deactivation** — for severe or repeated violations, the Matrix
+  account is closed. This is possible only for accounts of this server.
 
 ## Appeals
 

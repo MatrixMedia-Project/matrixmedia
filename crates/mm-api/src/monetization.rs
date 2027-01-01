@@ -4103,6 +4103,7 @@ async fn subscribe(
     require_subscriptions(&state)?;
     let pool = payments_pool(&state)?;
     let user_id = auth.user_id.0.as_str();
+    crate::creator::refuse_if_suspended(&state, user_id).await?;
 
     let tier = offered_tier(pool, tier_id).await?;
     let is_free = tier.price_cents == 0;
@@ -4503,6 +4504,12 @@ pub(crate) async fn let_in(
     refuse_closed_creator(state, creator).await?;
     if crate::closed_accounts::is_closed(pool, who).await? {
         return Err(MMError::api(ErrorCode::NotFound, "Their account is closed"));
+    }
+    if mm_db::moderation_db::is_user_suspended(pool, who)
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))?
+    {
+        return Err(MMError::api(ErrorCode::PermissionDenied, "Their account is suspended"));
     }
     let held = held_rows(state, pool, &tier, creator, who, None).await?;
     match held.iter().find(|row| is_live_subscription_status(&row.status)) {
@@ -5204,6 +5211,7 @@ pub async fn resume_subscription(
             .into());
         }
         refuse_closed_creator(&state, &sub.creator_user_id).await?;
+        crate::creator::refuse_if_suspended(&state, user_id).await?;
         // Clear the pending cancel at Stripe too, when we can reach it.
         if let (Some(stripe_id), Some(client)) = (
             &sub.stripe_subscription_id,
@@ -5287,6 +5295,7 @@ pub async fn change_subscription_tier(
         )
         .into());
     }
+    crate::creator::refuse_if_suspended(&state, user_id).await?;
     if sub.disconnected {
         return Err(MMError::api(
             ErrorCode::InvalidRequest,

@@ -178,6 +178,8 @@ body {
 }
 /* Right-aligned status pill in the moderation detail header. */
 .mm-detail-status { margin-left: auto; }
+/* A report about the safety of a child, in the queue and on the open report. */
+.mm-child-safety { color: var(--mm-color-error); margin-right: 0.5em; white-space: nowrap; }
 /* Stream detail header: back button + title on the left, Force Stop on the right. */
 .mm-detail-head {
   display: flex;

@@ -381,6 +381,11 @@ async fn force_stop(
     )
     .await?;
 
+    let withheld = json!({ "withheld_recordings": outcome.withheld_recordings });
+    crate::moderation::write_down(
+        &state, &admin, "force_stop_stream", "stream", &stream.id, withheld,
+    )
+    .await?;
     Ok(Json(json!({ "ok": true, "withheld_recordings": outcome.withheld_recordings })))
 }
 
@@ -494,6 +499,14 @@ async fn admin_delete_recording(
     State(state): State<SharedState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    crate::stream_lifecycle::run_to_its_end(delete_recording(admin, state, id)).await
+}
+
+async fn delete_recording(
+    admin: AdminAuth,
+    state: SharedState,
+    id: String,
+) -> Result<Json<Value>, ApiError> {
     admin.require_admin()?;
     let recording = state
         .db
@@ -506,6 +519,10 @@ async fn admin_delete_recording(
     }
 
     crate::recording_files::delete_recording(&state, &recording, Deletion::Finished).await?;
+    crate::moderation::write_down(
+        &state, &admin, "delete_recording", "recording", &recording.id, json!({}),
+    )
+    .await?;
 
     Ok(Json(json!({ "ok": true })))
 }
@@ -1390,6 +1407,14 @@ async fn synapse_deactivate_user(
     State(state): State<SharedState>,
     Path(user_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    crate::stream_lifecycle::run_to_its_end(deactivate_user(admin, state, user_id)).await
+}
+
+async fn deactivate_user(
+    admin: AdminAuth,
+    state: SharedState,
+    user_id: String,
+) -> Result<Json<Value>, ApiError> {
     admin.require_admin()?;
     let (client, base, token) = synapse_client(&state)?;
     let encoded = urlencoding::encode(&user_id);
@@ -1425,6 +1450,12 @@ async fn synapse_deactivate_user(
     )
     .await
     .map_err(|e| MMError::Internal(format!("set_user_suspended: {e}")))?;
+    let mut unfinished = Vec::new();
+    let mut metadata = crate::moderation::end_broadcasts(&state, &user_id, &mut unfinished).await;
+    metadata["erase"] = json!(true);
+    metadata["unfinished"] = json!(unfinished);
+    crate::moderation::write_down(&state, &admin, "deactivate_user", "user", &user_id, metadata)
+    .await?;
     crate::catalogue::on_moderation(&state, "deactivate_user", &user_id).await;
 
     Ok(Json(result))

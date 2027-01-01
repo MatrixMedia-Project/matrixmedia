@@ -19,11 +19,12 @@ vi.mock('../api/AdminApiClient', () => {
     created_at: '2026-06-06T12:00:00Z',
     resolved_by: null,
     resolved_at: null,
+    child_safety: false,
   };
   return {
     listReports: vi.fn(async () => [report]),
     getReport: vi.fn(async () => ({ report, actions: [] })),
-    syncReports: vi.fn(async () => ({ ok: true, ingested: 0 })),
+    syncReports: vi.fn(async () => ({ ok: true, inserted: 0 })),
     setReportStatus: vi.fn(async () => ({ ok: true })),
     applyAction: vi.fn(async () => ({ ok: true })),
     listAudit: vi.fn(async () => []),
@@ -32,7 +33,13 @@ vi.mock('../api/AdminApiClient', () => {
 });
 
 import * as api from '../api/AdminApiClient';
-import { buildQueueRow, actionsForReport, type ModerationActionDef } from './Moderation';
+import {
+  buildQueueRow,
+  actionsForReport,
+  byUrgency,
+  syncWords,
+  type ModerationActionDef,
+} from './Moderation';
 
 type ActionDef = Extract<ModerationActionDef, { kind: 'action' }>;
 const isAction = (a: ModerationActionDef): a is ActionDef => a.kind === 'action';
@@ -51,6 +58,7 @@ const openMmStreamReport: ModerationReport = {
   created_at: '2026-06-06T12:00:00Z',
   resolved_by: null,
   resolved_at: null,
+  child_safety: false,
 };
 
 describe('Moderation queue', () => {
@@ -74,6 +82,34 @@ describe('Moderation queue', () => {
     // subject falls back to target_id when there is no reported user
     expect(row.subject).toBe('stream_abc');
     expect(row.status).toBe('open');
+  });
+});
+
+describe('what is looked at first', () => {
+  const at = (id: string, day: number, more: Partial<ModerationReport> = {}): ModerationReport => ({
+    ...openMmStreamReport,
+    id,
+    created_at: `2026-12-${day}T12:00:00Z`,
+    ...more,
+  });
+
+  it('open reports about the safety of a child, then the newest', () => {
+    const reports = [
+      at('old', 10),
+      at('child', 11, { child_safety: true }),
+      at('new', 20),
+      at('dealt-with', 12, { child_safety: true, status: 'actioned' }),
+    ];
+    expect(reports.sort(byUrgency).map((r) => r.id)).toEqual(['child', 'new', 'dealt-with', 'old']);
+  });
+});
+
+describe('what a sync says', () => {
+  it('counts what the server calls "inserted"', async () => {
+    const { inserted } = await api.syncReports();
+    expect(syncWords(inserted)).toBe('Nothing new.');
+    expect(syncWords(1)).toBe('1 new report.');
+    expect(syncWords(3)).toBe('3 new reports.');
   });
 });
 

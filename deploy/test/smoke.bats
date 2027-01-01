@@ -67,3 +67,14 @@ EOF2
   RECORDINGS=404; run self_smoke example.test token; [ "$status" -ne 0 ]
   [[ "$output" == *"recordings are not checked"* ]] || false
 }
+
+@test "smoke warns when reports of channels and people do not arrive at mm-core" {
+  curl() { case "${!#}" in */users/smoke/report) printf '%s' "$USERS";; *) printf '%s' "$ROOMS";; esac; }
+  ours='{"errcode":"M_MISSING_TOKEN","error":"Sign in to report to MatrixMedia"}'
+  synapse='{"errcode":"M_MISSING_TOKEN","error":"Missing access token"}'
+  ROOMS=$ours USERS=$ours; run probe_reports example.test; [ "$status" -eq 0 ]; [ -z "$output" ]
+  ROOMS=$synapse USERS=$ours; run probe_reports example.test; [ "$status" -ne 0 ]; [[ "$output" == *"nobody will see them"* ]]
+  ROOMS=$ours USERS=; run probe_reports example.test; [ "$status" -ne 0 ]
+  # The words are those of the server.
+  grep -q "Sign in to report to MatrixMedia" "$DEPLOY_ROOT/../crates/mm-api/src/reports.rs"
+}

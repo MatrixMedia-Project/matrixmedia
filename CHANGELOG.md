@@ -31,7 +31,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it forbids frames for all of them, the player included. With a proxy of your own or the all-in-one image: if a site
   shows `/_mm/viewer/watch/…` or `/_mm/viewer/recording/…` in a frame, link to it instead.
 
+- **With a proxy of your own, or with the Helm charts: one more rule, for reports.** Two addresses of Matrix,
+  `/_matrix/client/v3/rooms/{id}/report` and `/_matrix/client/v3/users/{id}/report`, have to go to mm-core. Without it
+  nobody ever sees a report of a channel, as before. The rule for Traefik, nginx and Kubernetes, and how to check it, is in
+  `docs/moderation/reports.md`. The installer's own proxy gets it with the upgrade, and `mmctl smoke` checks it.
+- **Name a room for alerts if you have none** (`matrix.alert_matrix_room`, `MM_ALERT_MATRIX_ROOM`). New reports are told
+  there. The first time it also tells of reports of people that Synapse has kept until now.
+
 ### Added
+- **Somebody is told about a report.** Within about a minute one message about all new reports goes into the operators'
+  room (`matrix.alert_matrix_room`): what was reported and where to look, not who reported nor what they wrote. Reports
+  about the safety of a child come first and are marked, there and in Operator Console → Moderation. A message that does not
+  get through is sent again.
+- **Reports of channels and people reach the moderation page.** The apps always sent them, the Matrix way, to the
+  homeserver. Synapse lists those of its own people, which are fetched now; for channels and for people from other servers
+  the proxy hands Matrix's own two calls to this server. The apps need no change, and other Matrix apps work, too. Our own
+  route (`POST /moderation/report`) takes `room` as well.
 - **Nothing is sold to people whose app was installed from Google Play, until you allow it**
   (`monetization.google_play_payments`, off at first, counts at once). Google wants a share of digital sales in
   apps from its store. An app that says in its `X-MM-Client` line that it comes from there (`source google-play`)
@@ -153,6 +168,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Emojis sent in the player count on the card in the Feed.** The card counted only what was sent from the Feed
   itself, so a broadcast with many reactions could stand there with none. Reactions from before the update are not
   added.
+- **New reports of messages no longer stop arriving after the first hundred.** mm-core always fetched the 100 oldest that
+  Synapse has. Now it fetches from the newest back to the first one it knows, so those that were missed come in, too.
+- **People from other Matrix servers can be kept out.** "Suspend" and "Unsuspend" asked Synapse first, which refuses
+  accounts of other servers, and then did nothing here either. Now they take effect in MatrixMedia first. When Synapse
+  does not play along for an account of this server, the answer says so and the report stays open. Closing an account
+  of another server is refused with the reason.
+- **A suspension ends the running broadcast** and keeps its recording back; closing an account does, too. A suspended
+  account can no longer take out, change or renew a subscription, nor be let into a free tier. What it pays for already
+  goes on until it is cancelled.
+- **Ending a broadcast, deleting a recording and closing an account are written into the list of moderation actions**
+  also when it is done outside of the moderation page.
+- **No alert is lost after a restart of mm-core.** Messages to the operators' room were numbered from 0 after each start,
+  and Synapse takes a message with a number it has seen in the last half hour for the old one, without an error.
+- The moderation page says how many reports "Sync now" brought ("undefined" before).
 - **The search no longer locks creators out of their own broadcasts and recordings.** `GET /discover/search` marked
   what is for a subscriber tier as `locked`, without its room, for the creator who made it too, because nobody has a
   subscription to themselves. For everybody else nothing changes.

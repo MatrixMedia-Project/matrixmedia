@@ -710,10 +710,8 @@ pub async fn run(
         }
     });
 
-    // E3 moderation: pull Synapse event/room reports into the MM moderation
-    // queue every 60s so operators see Matrix-origin reports alongside
-    // MM-native ones. Skips cleanly when no Synapse admin token is configured;
-    // failures log and retry next tick (never crash the loop).
+    // Reports: every minute, fetch what is new in Synapse and tell the operators' room about
+    // everything that is new. Failures are logged and tried again in the next minute.
     let mod_sync_state = shared_state.clone();
     let mod_sync_cancel = cancel.clone();
     supervise("moderation_sync", cancel.clone(), move || {
@@ -726,14 +724,7 @@ pub async fn run(
             tokio::select! {
                 _ = mod_sync_cancel.cancelled() => break,
                 _ = ticker.tick() => {
-                    if mod_sync_state.config().matrix.synapse_admin_token.is_empty() {
-                        continue;
-                    }
-                    match mm_api::moderation::run_sync(&mod_sync_state).await {
-                        Ok(n) if n > 0 => info!(ingested = n, "moderation: synced Synapse reports"),
-                        Ok(_) => {}
-                        Err(e) => tracing::warn!(error = %e.0, "moderation: report sync failed"),
-                    }
+                    mm_api::reports::check_reports(&mod_sync_state).await;
                     // Beats on a failed sync too: the loop is alive and retrying, which is
                     // a different condition from the loop being gone. Sync failures have
                     // their own signal.

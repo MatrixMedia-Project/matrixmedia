@@ -99,6 +99,8 @@ ingress:
     - /_mm/admin                       # Operator Console; needs an administrator's login
     - /.well-known/matrixmedia
     - /.well-known/matrix/matrixmedia
+  # One more rule is needed that an Ingress cannot express: reports of channels and people. Without
+  # it nobody sees reports of channels. See docs/moderation/reports.md.
   tls:
     enabled: false           # cloudflared/Cloudflare edge handles TLS
 

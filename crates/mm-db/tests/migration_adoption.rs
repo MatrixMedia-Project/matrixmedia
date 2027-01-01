@@ -114,18 +114,18 @@ async fn a_partially_migrated_database_is_not_adopted_and_heals() {
     all_files.sort();
     let newest_file = all_files.last().expect("at least one migration").clone();
     assert!(
-        newest_file.starts_with("V095__"),
-        "this test's probe below is hard-coded to V095's artifact \
-         (mm_creator_pages); the newest migration on disk is now \
+        newest_file.starts_with("V096__"),
+        "this test's probe below is hard-coded to V096's artifact \
+         (mm_moderation_untold); the newest migration on disk is now \
          {newest_file} — update the probe alongside it"
     );
 
     let newest: Option<String> =
-        sqlx::query_scalar("SELECT to_regclass('public.mm_creator_pages')::text")
+        sqlx::query_scalar("SELECT to_regclass('public.mm_moderation_untold')::text")
             .fetch_one(&pool)
             .await
             .expect("probe newest");
-    assert!(newest.is_some(), "V095 was skipped: {newest:?}");
+    assert!(newest.is_some(), "V096 was skipped: {newest:?}");
 }
 
 /// Two changes are made at the same time and the one with the higher number is merged first. The
@@ -308,4 +308,42 @@ async fn the_migration_backfills_existing_past_due_rows() {
         .execute(&pool)
         .await
         .expect("cleanup tier");
+}
+
+/// Open reports about the safety of a child from before V096 stand on top, too.
+#[tokio::test]
+async fn open_reports_about_children_are_marked_by_the_migration() {
+    let Some(pool) = pool().await else {
+        eprintln!("MM_DATABASE_URL not set — skipping");
+        return;
+    };
+    let _guard = file_lock().lock().await;
+    mm_db::run_pg_migrations(&pool).await.expect("migrate");
+    pool.execute(
+        "DELETE FROM mm_moderation_reports;
+         INSERT INTO mm_moderation_reports (source, target_type, target_id, reason, details, status) VALUES
+            ('mm', 'stream', 'child', 'Child safety / CSAE', NULL, 'open'),
+            ('mm', 'stream', 'details', 'Other', 'looks underage', 'open'),
+            ('mm', 'stream', 'spam', 'Spam', 'childish', 'open'),
+            ('mm', 'stream', 'done', 'Child safety / CSAE', NULL, 'dismissed');
+         DROP TABLE mm_moderation_untold;
+         DELETE FROM mm_schema_migrations WHERE name = 'V096_reports_reach_somebody'",
+    )
+    .await
+    .expect("a server from before V096");
+    mm_db::run_pg_migrations(&pool).await.expect("migrate again");
+
+    let marked: Vec<String> = sqlx::query_scalar(
+        "SELECT target_id FROM mm_moderation_reports WHERE child_safety ORDER BY target_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("marked");
+    assert_eq!(marked, ["child", "details"]);
+    let untold: i64 = sqlx::query_scalar("SELECT count(*) FROM mm_moderation_untold")
+        .fetch_one(&pool)
+        .await
+        .expect("untold");
+    assert_eq!(untold, 0, "they are not news");
+    pool.execute("DELETE FROM mm_moderation_reports").await.expect("clean up");
 }

@@ -145,3 +145,6 @@ GET /mm/v1/announcements/active
 # Operator manifest
 GET /.well-known/matrix/matrixmedia
 GET /.well-known/matrixmedia/operator.json
+# Matrix's own calls, which the proxy hands to mm-core (both apps, and any Matrix app)
+POST /_matrix/client/v3/rooms/{room_id}/report
+POST /_matrix/client/v3/users/{user_id}/report

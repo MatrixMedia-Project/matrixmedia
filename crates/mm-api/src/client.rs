@@ -928,6 +928,16 @@ pub(crate) async fn create_stream_record(
     state.metrics.participant_joins_total.inc();
     state.metrics.participant_count.inc();
 
+    // Asked at the beginning as well. But a suspension ends the broadcasts it finds, and while
+    // this one was being prepared there was none to find.
+    if mm_db::moderation_db::is_user_suspended(&state.db_pool, &host_user_id.0)
+        .await
+        .unwrap_or(false)
+    {
+        crate::moderation::actuate_force_stop_stream(state, &stream.id).await?;
+        return Err(MMError::api(ErrorCode::Forbidden, "account suspended").into());
+    }
+
     Ok(CreatedStreamRecord {
         stream,
         sfu_room,

@@ -15,9 +15,9 @@
 //!
 //! Our own route for broadcasts and recordings is in [`crate::moderation`].
 //!
-//! [`tell`] posts what is new into the operators' room.
+//! [`tell`] tells the people who are named for it, in a private room and by email.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -29,6 +29,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use mm_core::config::Config;
 use mm_core::error::MMError;
 use mm_core::http::SendTimed as _;
 use mm_db::moderation_db::{self, NewReport, SynapseList, Untold};
@@ -43,6 +44,7 @@ const MAX_REASON: usize = 1000;
 const MAX_ID: usize = 255;
 /// So many reports are named in one message; the others are counted.
 const NAMED_AT_ONCE: usize = 10;
+const MAIL_AGAIN_AFTER_MINUTES: i32 = 10;
 
 /// Every minute: fetch what is new in Synapse, then tell about everything that is new.
 pub async fn check_reports(state: &SharedState) {
@@ -343,23 +345,189 @@ pub(crate) async fn keep(
 
 // ---- Telling somebody ------------------------------------------------------
 
-/// One message about all new reports into `matrix.alert_matrix_room`. They count as told when the
-/// homeserver has taken it; without a room they wait for one.
+/// Somebody who is told about new reports, and how.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Way {
+    /// By the bot, in a private room with this account.
+    Person(String),
+    Email(String),
+    /// In this room.
+    Room(String),
+}
+
+impl Way {
+    /// How it is kept in `mm_moderation_tellings`.
+    fn key(&self) -> String {
+        match self {
+            Self::Person(account) => format!("person:{account}"),
+            Self::Email(address) => format!("email:{address}"),
+            Self::Room(room) => format!("room:{room}"),
+        }
+    }
+
+    /// For the log, which should not hold addresses of people.
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Person(_) => "private room",
+            Self::Email(_) => "email",
+            Self::Room(_) => "room",
+        }
+    }
+}
+
+/// The people named in `reports.*`. While nobody is, the operators' room for alerts.
+fn ways(config: &Config) -> Vec<Way> {
+    let mut ways: Vec<Way> =
+        config.reports.notify_accounts.iter().cloned().map(Way::Person).collect();
+    if crate::mail::is_set_up(&config.email) {
+        ways.extend(config.reports.notify_emails.iter().cloned().map(Way::Email));
+    }
+    if ways.is_empty() {
+        let room = config.matrix.alert_matrix_room.iter().filter(|room| !room.is_empty());
+        ways.extend(room.cloned().map(Way::Room));
+    }
+    ways
+}
+
+/// One message about all new reports, each way. They count as told when the homeserver or the
+/// mail server has taken it. While there is no way at all they wait for one.
 async fn tell(state: &SharedState) -> Result<(), MMError> {
     let config = state.config();
-    let Some(room) = config.matrix.alert_matrix_room.as_deref().filter(|room| !room.is_empty())
-    else {
+    let ways = ways(&config);
+    if ways.is_empty() {
         return Ok(());
-    };
+    }
+    let keys: Vec<String> = ways.iter().map(Way::key).collect();
+    moderation_db::hand_out(&state.db_pool, &keys).await.map_err(db)?;
+    for way in &ways {
+        if let Err(e) = tell_by(state, &config, way).await {
+            tracing::error!(way = way.kind(), error = %e, "moderation: nobody was told this way about new reports; trying again");
+            // A mail server locks out who comes back every minute with a wrong password.
+            if let Way::Email(_) = way {
+                moderation_db::put_off(&state.db_pool, &way.key(), MAIL_AGAIN_AFTER_MINUTES)
+                    .await
+                    .map_err(db)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn tell_by(state: &SharedState, config: &Config, way: &Way) -> Result<(), MMError> {
     let mut tx = state.db_pool.begin().await.map_err(db)?;
-    let new = moderation_db::take_untold(&mut tx).await.map_err(db)?;
+    let new = moderation_db::take_for(&mut tx, &way.key()).await.map_err(db)?;
     if !new.is_empty() {
-        let text = words(&new, config.server.public_url.as_deref());
-        crate::internal::post_to_matrix_room(&config, room, &text)
-            .await
-            .map_err(MMError::Homeserver)?;
+        send(state, config, way, &Notice::about(&new, config)).await?;
     }
     tx.commit().await.map_err(db)
+}
+
+/// The same news in the words for a room and for a mail.
+struct Notice {
+    room: String,
+    subject: String,
+    mail: String,
+}
+
+impl Notice {
+    fn about(new: &[Untold], config: &Config) -> Self {
+        let public_url = config.server.public_url.as_deref();
+        let (subject, mail) = mail_words(new, &config.matrix.server_name, public_url);
+        Self { room: words(new, public_url), subject, mail }
+    }
+
+    fn test(config: &Config) -> Self {
+        let server = &config.matrix.server_name;
+        let text = format!(
+            "This is a test from {server}. Nobody has reported anything.\n\
+             New reports will arrive here."
+        );
+        Self { room: text.clone(), subject: format!("Test: reports on {server}"), mail: text }
+    }
+}
+
+async fn send(
+    state: &SharedState,
+    config: &Config,
+    way: &Way,
+    notice: &Notice,
+) -> Result<(), MMError> {
+    match way {
+        Way::Person(account) => {
+            let room = crate::account_notices::ensure_report_room(
+                &state.db_pool,
+                &state.hs_client,
+                account,
+            )
+            .await?;
+            state.hs_client.send_message(&room, "m.text", &notice.room).await.map(|_| ())
+        }
+        Way::Room(room) => crate::internal::post_to_matrix_room(config, room, &notice.room)
+            .await
+            .map_err(MMError::Homeserver),
+        Way::Email(address) => {
+            crate::mail::send(&config.email, address, &notice.subject, &notice.mail)
+                .await
+                .map_err(MMError::Internal)
+        }
+    }
+}
+
+/// A try by every way, and what became of each: an alarm counts as working only when it was seen.
+pub(crate) async fn tell_a_test(state: &SharedState) -> Vec<Value> {
+    let config = state.config();
+    let test = Notice::test(&config);
+    let mut answers = Vec::new();
+    for way in ways(&config) {
+        let sent = send(state, &config, &way, &test).await;
+        answers.push(json!({
+            "way": way.key(),
+            "sent": sent.is_ok(),
+            "error": sent.err().map(|e| e.to_string()),
+        }));
+    }
+    answers
+}
+
+fn count(n: usize) -> String {
+    if n == 1 { "1 new report".to_owned() } else { format!("{n} new reports") }
+}
+
+fn page(public_url: Option<&str>) -> String {
+    match public_url {
+        Some(url) => format!("{}/_mm/dashboard/moderation", url.trim_end_matches('/')),
+        None => "See Moderation in the Operator Console.".to_owned(),
+    }
+}
+
+/// Subject and text of a mail. It goes through servers of others, so it names nobody: what kind
+/// of thing was reported, and where to look.
+fn mail_words(new: &[Untold], server: &str, public_url: Option<&str>) -> (String, String) {
+    let urgent = new.iter().filter(|r| r.child_safety).count();
+    let mark = if urgent > 0 { "CHILD SAFETY: " } else { "" };
+    let subject = format!("{mark}{} on {server}", count(new.len()));
+    let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
+    for r in new {
+        *kinds.entry(kind_word(&r.target_type)).or_default() += 1;
+    }
+    let mut lines = vec![format!("{} on {server}.", count(new.len()))];
+    if urgent > 0 {
+        lines.push(format!("About the safety of a child: {urgent}. Look at this first."));
+    }
+    lines.push(String::new());
+    lines.extend(kinds.iter().map(|(kind, n)| format!("- {kind}: {n}")));
+    lines.extend([String::new(), page(public_url)]);
+    (subject, lines.join("\n"))
+}
+
+fn kind_word(target_type: &str) -> &str {
+    match target_type {
+        "event" => "message",
+        "room" => "channel",
+        "user" => "person",
+        "stream" => "broadcast",
+        kind => kind,
+    }
 }
 
 /// An id as it may stand in a message of the bot. Whoever reports chooses it, and apps make links
@@ -371,7 +539,6 @@ fn shown(id: &str) -> &str {
 
 /// What was reported and where to look. Who reported, and their words, stay on the page.
 fn words(new: &[Untold], public_url: Option<&str>) -> String {
-    let count = |n: usize| if n == 1 { "1 new report".to_owned() } else { format!("{n} new reports") };
     let urgent = new.iter().filter(|r| r.child_safety).count();
     let mut lines = vec![match urgent {
         0 => count(new.len()),
@@ -386,20 +553,14 @@ fn words(new: &[Untold], public_url: Option<&str>) -> String {
                 r.reported_user_id.as_deref().map_or("somebody", shown),
                 r.room_id.as_deref().map_or("a channel", shown),
             ),
-            "room" => format!("channel {id}"),
-            "user" => format!("person {id}"),
-            "stream" => format!("broadcast {id}"),
-            kind => format!("{kind} {id}"),
+            kind => format!("{} {id}", kind_word(kind)),
         };
         format!("- {mark}{what}")
     }));
     if new.len() > NAMED_AT_ONCE {
         lines.push(format!("- and {} more", new.len() - NAMED_AT_ONCE));
     }
-    lines.push(match public_url {
-        Some(url) => format!("{}/_mm/dashboard/moderation", url.trim_end_matches('/')),
-        None => "See Moderation in the Operator Console.".to_owned(),
-    });
+    lines.push(page(public_url));
     lines.join("\n")
 }
 
@@ -457,6 +618,17 @@ mod tests {
         assert_eq!(
             words(&one, Some("https://mm.example/")),
             "1 new report\n- recording r1\nhttps://mm.example/_mm/dashboard/moderation"
+        );
+        let mut two = vec![report("room", "!a:hs"), report("room", "!b:hs")];
+        two[0].child_safety = true;
+        assert_eq!(
+            mail_words(&two, "hs", Some("https://mm.example")),
+            (
+                "CHILD SAFETY: 2 new reports on hs".to_owned(),
+                "2 new reports on hs.\nAbout the safety of a child: 1. Look at this first.\n\n\
+                 - channel: 2\n\nhttps://mm.example/_mm/dashboard/moderation"
+                    .to_owned()
+            )
         );
         let many: Vec<_> = (0..12).map(|n| report("stream", &n.to_string())).collect();
         let text = words(&many, None);

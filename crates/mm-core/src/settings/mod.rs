@@ -553,6 +553,32 @@ mod tests {
     /// Applying a value of the wrong type (a stored row that bypassed validation) must not
     /// quote it either: the message ends up in the safe-mode reason.
     #[test]
+    fn who_is_told_about_reports_is_checked_and_the_mail_password_stays_secret() {
+        let says = |key: &str, v: Value| find(key).unwrap_or_else(|| panic!("{key}")).validate(&v);
+        assert!(says("reports.notify_accounts", json!(["@ana:example.org"])).is_ok());
+        assert!(says("reports.notify_emails", json!(["ana@example.org"])).is_ok());
+        assert!(says("email.from", json!("")).is_ok());
+        for (key, v) in [
+            ("reports.notify_accounts", json!(["ana@example.org"])),
+            ("reports.notify_accounts", json!(["@ana"])),
+            ("reports.notify_emails", json!(["@ana:example.org, x"])),
+            ("reports.notify_emails", json!(["ana"])),
+            ("email.from", json!("Ana <ana@example.org>")),
+        ] {
+            assert!(says(key, v.clone()).is_err(), "{key} {v}");
+        }
+        let smtp = |url: &str| says("email.smtp_url", json!(url));
+        for url in ["", "smtps://a:b@mail.example", "smtp://a:b@mail.example:587?tls=required", "smtp://10.0.0.1:25"] {
+            assert!(smtp(url).is_ok(), "{url}");
+        }
+        for url in ["smtp://ana:marker@mail.example:587", "https://ana:marker@mail.example", "mail.example"] {
+            let why = smtp(url).expect_err(url);
+            assert!(!why.contains("marker"), "{why}");
+        }
+        assert!(find("email.smtp_url").unwrap().secret);
+    }
+
+    #[test]
     fn a_value_that_does_not_fit_its_field_is_not_quoted() {
         const M: &str = "marker-7f3a";
         let mut refused = 0;

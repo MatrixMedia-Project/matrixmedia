@@ -75,6 +75,12 @@ pub struct Config {
     pub closed_accounts: ClosedAccountsConfig,
 
     #[serde(default)]
+    pub reports: ReportsConfig,
+
+    #[serde(default)]
+    pub email: EmailConfig,
+
+    #[serde(default)]
     pub e2ee: E2eeConfig,
 
     #[serde(default)]
@@ -98,7 +104,8 @@ pub struct Config {
 }
 
 redacting_debug!(Config {
-    server, matrix, sfu, database, media, video, storage, cdn, recording, streaming, closed_accounts, e2ee,
+    server, matrix, sfu, database, media, video, storage, cdn, recording, streaming, closed_accounts, reports,
+    email, e2ee,
     federation, monetization, advertising, turn, fleet, #[secret] jwt_signing_key,
 });
 
@@ -651,6 +658,34 @@ impl Default for StreamingConfig {
         }
     }
 }
+
+/// Who is told when somebody reports something. See `mm_api::reports`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReportsConfig {
+    /// Matrix accounts, each told by the bot in a private room of their own.
+    /// **Set via `MM_REPORTS_NOTIFY_ACCOUNTS` env var** (comma-separated).
+    #[serde(default)]
+    pub notify_accounts: Vec<String>,
+    /// Email addresses. Needs `email.smtp_url` and `email.from`.
+    /// **Set via `MM_REPORTS_NOTIFY_EMAILS` env var** (comma-separated).
+    #[serde(default)]
+    pub notify_emails: Vec<String>,
+}
+
+/// The mail server this server sends through.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct EmailConfig {
+    /// `smtps://user:password@mail.example.org` or
+    /// `smtp://user:password@mail.example.org:587?tls=required`; empty: no mail is sent.
+    /// **Set via `MM_EMAIL_SMTP_URL` env var** (or `MM_EMAIL_SMTP_URL_FROM_FILE`).
+    #[serde(default, skip_serializing)]
+    pub smtp_url: String,
+    /// Who the mails come from. **Set via `MM_EMAIL_FROM` env var.**
+    #[serde(default)]
+    pub from: String,
+}
+
+redacting_debug!(EmailConfig { #[secret] smtp_url, from });
 
 /// What happens here after somebody closed their Matrix account (Synapse says
 /// `deactivated`), in the app, in another Matrix app or by an administrator.
@@ -1791,6 +1826,27 @@ impl Config {
         {
             info!("Config override: MM_STREAMING_MAX_BROADCAST_SECS");
             self.streaming.max_broadcast_secs = n;
+        }
+
+        // Reports. An empty value, as compose files pass on an unset one, names nobody.
+        let names = |v: String| -> Vec<String> {
+            v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect()
+        };
+        if let Ok(v) = std::env::var("MM_REPORTS_NOTIFY_ACCOUNTS") {
+            info!("Config override: MM_REPORTS_NOTIFY_ACCOUNTS");
+            self.reports.notify_accounts = names(v);
+        }
+        if let Ok(v) = std::env::var("MM_REPORTS_NOTIFY_EMAILS") {
+            info!("Config override: MM_REPORTS_NOTIFY_EMAILS");
+            self.reports.notify_emails = names(v);
+        }
+        if let Some(v) = read_env_or_file("MM_EMAIL_SMTP_URL") {
+            info!("Config override: MM_EMAIL_SMTP_URL (loaded)");
+            self.email.smtp_url = v;
+        }
+        if let Ok(v) = std::env::var("MM_EMAIL_FROM") {
+            info!("Config override: MM_EMAIL_FROM");
+            self.email.from = v;
         }
 
         // Closed accounts. A typo must not delete anything: it only looks then.

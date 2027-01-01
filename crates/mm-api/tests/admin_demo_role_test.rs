@@ -306,6 +306,7 @@ fn denied_writes() -> Vec<Route> {
             Payload::Json(r#"{"status":"open"}"#),
         ),
         send("POST", "/moderation/reports/sync", Payload::None),
+        send("POST", "/moderation/reports/tell-test", Payload::None),
         send(
             "POST",
             "/moderation/actions",

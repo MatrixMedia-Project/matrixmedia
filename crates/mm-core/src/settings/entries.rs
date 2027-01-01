@@ -57,6 +57,58 @@ macro_rules! setting {
 // value: they reach the boot log and the API's `problems`, and a value can be a secret or
 // carry one.
 
+fn check_accounts(v: &Value) -> Result<(), String> {
+    for (i, item) in v.as_array().into_iter().flatten().enumerate() {
+        let account = item.as_str().unwrap_or_default();
+        let named = account.strip_prefix('@').and_then(|rest| rest.split_once(':'));
+        if account.contains(char::is_whitespace)
+            || !named.is_some_and(|(name, server)| !name.is_empty() && !server.is_empty())
+        {
+            return Err(format!("entry {} is not a Matrix account, such as @ana:example.org", i + 1));
+        }
+    }
+    Ok(())
+}
+
+fn is_email(s: &str) -> bool {
+    !s.contains(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | ','))
+        && s.rsplit_once('@').is_some_and(|(name, host)| !name.is_empty() && !host.is_empty())
+}
+
+fn check_emails(v: &Value) -> Result<(), String> {
+    for (i, item) in v.as_array().into_iter().flatten().enumerate() {
+        if !is_email(item.as_str().unwrap_or_default()) {
+            return Err(format!("entry {} is not an email address", i + 1));
+        }
+    }
+    Ok(())
+}
+
+fn check_sender(v: &Value) -> Result<(), String> {
+    match v.as_str().unwrap_or_default() {
+        s if s.is_empty() || is_email(s) => Ok(()),
+        _ => Err("must be an email address, such as matrixmedia@example.org".into()),
+    }
+}
+
+/// A password must not travel in the open.
+fn check_smtp_url(v: &Value) -> Result<(), String> {
+    let s = v.as_str().unwrap_or_default();
+    if s.is_empty() {
+        return Ok(());
+    }
+    let url = reqwest::Url::parse(s).map_err(|_| "is not an address such as smtps://mail.example.org")?;
+    if !matches!(url.scheme(), "smtp" | "smtps") || url.host_str().is_none_or(str::is_empty) {
+        return Err("must begin with smtps:// or smtp:// and name a mail server".into());
+    }
+    let encrypted = url.scheme() == "smtps"
+        || url.query_pairs().any(|(key, value)| key == "tls" && value == "required");
+    if url.password().is_some() && !encrypted {
+        return Err("with a password the connection must be encrypted: use smtps://, or add ?tls=required".into());
+    }
+    Ok(())
+}
+
 fn check_origins(v: &Value) -> Result<(), String> {
     for (i, item) in v.as_array().into_iter().flatten().enumerate() {
         let s = item.as_str().unwrap_or_default();
@@ -146,7 +198,19 @@ pub(super) fn all() -> Vec<SettingDef> {
         setting!(server.request_webhook_url; General, OptUrl, LIVE, secret: true, env: Some("MM_SERVER_REQUEST_WEBHOOK_URL"),
             "Webhook notified when someone requests a server (chat webhook URLs contain a token)."),
         setting!(matrix.alert_matrix_room; General, OptText, LIVE, secret: false, env: Some("MM_ALERT_MATRIX_ROOM"),
-            "Matrix room that receives operator alerts."),
+            "Matrix room that receives operator alerts. Also new reports, while nobody is named for them."),
+        setting!(reports.notify_accounts; General, List, LIVE, secret: false, env: Some("MM_REPORTS_NOTIFY_ACCOUNTS"),
+            "Matrix accounts that are told about every new report, each by the bot in a private room, e.g. @ana:example.org.",
+            check: check_accounts),
+        setting!(reports.notify_emails; General, List, LIVE, secret: false, env: Some("MM_REPORTS_NOTIFY_EMAILS"),
+            "Email addresses that are told about every new report. A mail says what kind of report it is and where to look, no names. Needs the mail server below.",
+            check: check_emails),
+        setting!(email.smtp_url; General, Text, LIVE, secret: true, env: Some("MM_EMAIL_SMTP_URL"),
+            "Mail server for what this server sends: smtps://NAME:KEY@mail.example.org, or smtp://NAME:KEY@mail.example.org:587?tls=required. Empty: no mail is sent.",
+            check: check_smtp_url),
+        setting!(email.from; General, Text, LIVE, secret: false, env: Some("MM_EMAIL_FROM"),
+            "Sender of these mails, e.g. matrixmedia@example.org. The mail server must allow it.",
+            check: check_sender),
         // ── Matrix event names (ADR-0011) ─────────────────────────────────
         setting!(matrix.event_namespace; General, Text, RESTART, secret: false, env: None,
             "Namespace of the custom Matrix event types this server writes (default dev.matrixmedia). \

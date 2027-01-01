@@ -216,6 +216,17 @@ All configuration uses environment variables with the `MM_` prefix. Secrets supp
 | `MM_MATRIX_HS_TOKEN` | (none) | **Yes** | Homeserver token (must match `mm_appservice.yaml`). Supports `_FROM_FILE`. |
 | `MM_MATRIX_BOT_LOCALPART` | `mmbot` | No | Bot user localpart |
 
+### Reports and mail
+
+| Variable | Default | Required | Description |
+|---|---|---|---|
+| `MM_REPORTS_NOTIFY_ACCOUNTS` | (none) | No | Matrix accounts told about new reports, comma-separated. Dashboard setting `reports.notify_accounts`. |
+| `MM_REPORTS_NOTIFY_EMAILS` | (none) | No | Email addresses told about new reports, comma-separated. Dashboard setting `reports.notify_emails`. |
+| `MM_EMAIL_SMTP_URL` | (none) | No | Mail server, e.g. `smtps://user:password@mail.example.org`. Dashboard setting `email.smtp_url`. Supports `_FROM_FILE`. |
+| `MM_EMAIL_FROM` | (none) | No | Sender of these mails. Dashboard setting `email.from`. |
+
+These only seed the dashboard's settings at the first start. What is sent, and how to try it: `docs/moderation/reports.md`.
+
 ### Sign-up
 
 | Variable | Default | Required | Description |

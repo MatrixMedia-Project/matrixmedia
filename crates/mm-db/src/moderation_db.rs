@@ -68,7 +68,7 @@ pub fn is_child_safety(reason: &str, details: Option<&str>) -> bool {
         .any(|word| WORDS.iter().any(|w| word.eq_ignore_ascii_case(w)))
 }
 
-/// Insert a report, and with it the note that somebody has to be told ([`take_untold`]). One that
+/// Insert a report, and with it the note that somebody has to be told ([`hand_out`]). One that
 /// was fetched from Synapse before is not inserted again. Returns the new row id, or None for such
 /// a one.
 pub async fn insert_report(pool: &PgPool, r: &NewReport<'_>) -> sqlx::Result<Option<Uuid>> {
@@ -120,14 +120,37 @@ pub struct Untold {
     pub child_safety: bool,
 }
 
-/// Takes the reports nobody was told about, child safety first. They count as told when the
-/// transaction is committed. What another server has taken meanwhile is left to it, and what a
-/// moderator has dealt with is no news any more.
-pub async fn take_untold(tx: &mut PgConnection) -> sqlx::Result<Vec<Untold>> {
-    sqlx::query_as(
-        "WITH taken AS (
+/// Hands every report nobody was told about to each of `ways`. What still waits for a way that is
+/// gone, such as a mistyped address, is handed out again: rather told twice than never.
+pub async fn hand_out(pool: &PgPool, ways: &[String]) -> sqlx::Result<()> {
+    sqlx::query(
+        "WITH new AS (
              DELETE FROM mm_moderation_untold WHERE report_id IN
                  (SELECT report_id FROM mm_moderation_untold FOR UPDATE SKIP LOCKED)
+             RETURNING report_id
+         ), again AS (
+             DELETE FROM mm_moderation_tellings WHERE way <> ALL($1) RETURNING report_id
+         )
+         INSERT INTO mm_moderation_tellings (report_id, way)
+         SELECT r.report_id, way
+           FROM (SELECT report_id FROM new UNION SELECT report_id FROM again) r, unnest($1) AS way
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(ways)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Takes what is to be told by `way` now, child safety first. It counts as told when the
+/// transaction is committed. What another server has taken meanwhile is left to it, and what a
+/// moderator has dealt with is no news any more.
+pub async fn take_for(tx: &mut PgConnection, way: &str) -> sqlx::Result<Vec<Untold>> {
+    sqlx::query_as(
+        "WITH taken AS (
+             DELETE FROM mm_moderation_tellings WHERE way = $1 AND report_id IN
+                 (SELECT report_id FROM mm_moderation_tellings
+                   WHERE way = $1 AND next_at <= now() FOR UPDATE SKIP LOCKED)
              RETURNING report_id
          )
          SELECT r.target_type, r.target_id, r.room_id, r.reported_user_id, r.child_safety
@@ -135,8 +158,22 @@ pub async fn take_untold(tx: &mut PgConnection) -> sqlx::Result<Vec<Untold>> {
           WHERE r.status = 'open'
           ORDER BY r.child_safety DESC, r.created_at, r.id",
     )
+    .bind(way)
     .fetch_all(tx)
     .await
+}
+
+/// `way` did not work: what waits for it is tried again after `minutes`.
+pub async fn put_off(pool: &PgPool, way: &str, minutes: i32) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE mm_moderation_tellings SET next_at = now() + make_interval(mins => $2)
+          WHERE way = $1 AND next_at <= now()",
+    )
+    .bind(way)
+    .bind(minutes)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// The queue: open reports about the safety of a child first, then the newest.

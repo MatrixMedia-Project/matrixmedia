@@ -1,10 +1,36 @@
-# Reports: how they come in, and what your proxy has to do
+# Reports: who is told, how they come in, and what your proxy has to do
 
 For operators. What is allowed, and what people are told: [acceptable-use.md](acceptable-use.md).
 
-All reports arrive in **Operator Console → Moderation**, and one message about what is new goes into the room named in
-`matrix.alert_matrix_room` (`MM_ALERT_MATRIX_ROOM`) within about a minute. Without that room nobody is told. The bot has to
-be a member of it. Reports about the safety of a child come first in both places.
+All reports arrive in **Operator Console → Moderation**, and whoever is named in the settings is told about new ones within
+about a minute. Reports about the safety of a child come first everywhere.
+
+## Who is told
+
+| Setting (Operator Console → System → Settings, General) | Environment | |
+|---|---|---|
+| `reports.notify_accounts` | `MM_REPORTS_NOTIFY_ACCOUNTS` | Matrix accounts. The bot opens a private room "MatrixMedia reports" with each and writes there; the phone rings as for any chat |
+| `reports.notify_emails` | `MM_REPORTS_NOTIFY_EMAILS` | Email addresses. Needs the two lines below |
+| `email.smtp_url` | `MM_EMAIL_SMTP_URL` | Your mail server: `smtps://user:password@mail.example.org`, or `smtp://user:password@mail.example.org:587?tls=required` |
+| `email.from` | `MM_EMAIL_FROM` | The sender, e.g. `matrixmedia@example.org`. The mail server must allow it |
+
+The environment only counts at the first start with this version. The installer names the owner it created and the email
+address it was given; for mail you still have to enter a mail server. The room for alerts (`matrix.alert_matrix_room`) is used
+only while nobody is named. Without any of these nobody is told, and the reports wait.
+
+The private room says what was reported, not who reported and not their words. A mail passes through servers of others, so it
+only says how many reports of which kind there are, and where to look. What does not get through is sent again: in Matrix after a
+minute, by mail after ten.
+
+**Try it.** This sends a test message every way and says which one works:
+
+```bash
+curl -X POST -H "Authorization: Bearer $MM_ADMIN_TOKEN" http://localhost:6168/_mm/admin/v1/moderation/reports/tell-test
+```
+
+`"sent": true` for a mail means that your mail server took it. Look whether it arrived, and not in the spam folder.
+
+## How reports come in
 
 | Report of | How it comes here |
 |---|---|

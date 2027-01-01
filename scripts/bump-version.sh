@@ -12,7 +12,7 @@ echo "Bumping to version $VERSION..."
 sed -i.bak "s/^version = \"[^\"]*\"/version = \"$VERSION\"/" Cargo.toml
 
 # Web packages
-for pkg in mm-widget mm-dashboard mm-viewer; do
+for pkg in mm-widget mm-dashboard mm-viewer mm-tv; do
     jq ".version = \"$VERSION\"" "web/packages/$pkg/package.json" > tmp.json
     mv tmp.json "web/packages/$pkg/package.json"
 done

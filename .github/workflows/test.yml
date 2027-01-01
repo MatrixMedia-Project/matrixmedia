@@ -320,6 +320,7 @@ jobs:
             --workspace=packages/mm-widget \
             --workspace=packages/react \
             --workspace=packages/mm-viewer \
+            --workspace=packages/mm-tv \
             --workspace=packages/mm-dashboard \
             --workspace=examples/react-app
       - name: test (all workspaces)

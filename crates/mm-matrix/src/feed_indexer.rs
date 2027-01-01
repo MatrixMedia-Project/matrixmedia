@@ -21,6 +21,8 @@
 //! - `m.reaction` events with `rel_type = "m.annotation"` increment
 //!   `reactions_count` on every fan-out row whose `event_id` matches the
 //!   reaction target.
+//! - A reaction to the START of a broadcast (the go-live state event, where
+//!   the player sends its reactions) counts on the cards of that broadcast.
 //! - `m.room.message` events with `rel_type = "m.thread"` increment
 //!   `comments_count` on every fan-out row whose `event_id` matches the
 //!   thread root.
@@ -557,6 +559,20 @@ impl FeedIndexer {
                         "decremented reactions_count for redacted reaction"
                     );
                 }
+                mm_db::feed_db::STREAM_REACTION => {
+                    let updated = mm_db::feed_db::uncount_stream_reaction(
+                        &self.pool,
+                        &eng.room_id,
+                        &eng.target_event_id,
+                    )
+                    .await
+                    .map_err(|e| mm_core::error::MMError::Database(e.to_string()))?;
+                    debug!(
+                        target_event_id = %eng.target_event_id,
+                        rows = updated,
+                        "decremented reactions_count for a redacted reaction to a broadcast"
+                    );
+                }
                 "thread_reply" => {
                     let updated = mm_db::feed_db::decrement_comments_count(
                         &self.pool,
@@ -588,9 +604,10 @@ impl FeedIndexer {
     }
 
     /// Increment `reactions_count` on every fan-out row whose `event_id`
-    /// matches the reaction target. No-op (and no error) when the target
-    /// isn't a known feed event — reactions in non-MM rooms or against
-    /// non-feed messages are common and silent.
+    /// matches the reaction target, or on the cards of the broadcast whose
+    /// start it is. No-op (and no error) when the target is neither —
+    /// reactions in non-MM rooms or against non-feed messages are common and
+    /// silent.
     async fn handle_reaction(
         &self,
         event: &serde_json::Value,
@@ -627,11 +644,21 @@ impl FeedIndexer {
         .map_err(|e| mm_core::error::MMError::Database(e.to_string()))?;
 
         if updated == 0 {
+            let on_broadcast = mm_db::feed_db::count_stream_reaction(
+                &self.pool,
+                room_id,
+                reaction_event_id,
+                target_event_id,
+            )
+            .await
+            .map_err(|e| mm_core::error::MMError::Database(e.to_string()))?;
             debug!(
                 target_event_id,
-                room_id, "reaction targets unknown feed event; no-op"
+                room_id,
+                rows = on_broadcast,
+                "reaction targets no feed event; counted where it is the start of a broadcast"
             );
-            return Ok(false);
+            return Ok(on_broadcast > 0);
         }
 
         // Persist a rev-lookup so a future redaction can decrement.
@@ -1443,6 +1470,71 @@ mod tests {
         );
         let evt = make_broadcast_started_event(room_id, event_id);
         indexer.handle_event(&evt).await.expect("seed insert");
+    }
+
+    /// The player sends its reactions to the go-live state event.
+    #[tokio::test]
+    async fn a_reaction_from_the_player_counts_on_the_card_and_is_taken_back() {
+        use mm_db::Database;
+        let Some(pool) = try_pool().await else {
+            eprintln!("MM_DATABASE_URL not set — skipping a_reaction_from_the_player_counts_on_the_card_and_is_taken_back");
+            return;
+        };
+        ensure_migrations(&pool).await;
+        let _guard = appservice_lock().lock().await;
+        truncate(&pool).await;
+
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let room_id = format!("!player-{tag}:localhost");
+        let db = mm_db::PgDatabase::from_pool(pool.clone());
+        let room = db
+            .get_or_create_room(&mm_core::types::RoomId(room_id.clone()))
+            .await
+            .expect("room");
+        let host = mm_core::types::UserId("@alice:localhost".to_string());
+        let stream = db
+            .create_stream(room.id, &host, Some("live"), "video", None, None, "core")
+            .await
+            .expect("stream");
+        let start = format!("$start-{tag}");
+        db.set_stream_state_event_id(&mm_core::types::StreamId(stream.id.clone()), &start).await.expect("start id");
+
+        set_mm_enabled(&pool, &room_id, true).await;
+        let members = vec!["@alice:localhost".to_string(), "@bob:localhost".to_string()];
+        let indexer = FeedIndexer::new(
+            pool.clone(),
+            Arc::new(StaticResolver(members)),
+            "localhost",
+            "@mmbot:localhost",
+        );
+        let card = format!("$card-{tag}");
+        let mut event = make_broadcast_started_event(&room_id, &card);
+        event["content"]["stream_id"] = serde_json::json!(stream.id);
+        assert!(indexer.handle_event(&event).await.expect("card"));
+
+        let counts = || async {
+            sqlx::query_scalar::<_, i32>("SELECT reactions_count FROM mm_feed_items WHERE event_id = $1 ORDER BY user_id")
+                .bind(&card)
+                .fetch_all(&pool)
+                .await
+                .expect("counts")
+        };
+        let (on_player, on_card) = (format!("$r1-{tag}"), format!("$r2-{tag}"));
+        let from_player = make_reaction_event(&room_id, &on_player, &start, "🔥");
+        assert!(indexer.handle_event(&from_player).await.expect("reaction"));
+        assert!(!indexer.handle_event(&from_player).await.expect("delivered twice"));
+        assert_eq!(counts().await, [1, 1]);
+        // Beside it one on the card itself, as before.
+        let from_feed = make_reaction_event(&room_id, &on_card, &card, "❤️");
+        assert!(indexer.handle_event(&from_feed).await.expect("reaction"));
+        assert_eq!(counts().await, [2, 2]);
+
+        let taken_back = make_redaction_event(&room_id, &format!("$x-{tag}"), &on_player);
+        assert!(indexer.handle_event(&taken_back).await.expect("redaction"));
+        assert_eq!(counts().await, [1, 1]);
+        // It is known no more, so nothing is taken twice.
+        assert!(!indexer.handle_event(&taken_back).await.expect("redaction again"));
+        assert_eq!(counts().await, [1, 1]);
     }
 
     #[tokio::test]

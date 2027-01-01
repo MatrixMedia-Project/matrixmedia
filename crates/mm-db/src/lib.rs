@@ -981,8 +981,8 @@ pub trait Database: Send + Sync + 'static {
     async fn list_all_active_streams(&self, limit: u32) -> Result<Vec<Stream>, MMError>;
 
     /// Active streams `user_id` may see: the ones they host, plus the ones in a
-    /// room whose Matrix id is in `joined_matrix_room_ids`. Each stream comes
-    /// with its room's Matrix id.
+    /// room whose Matrix id is in `joined_matrix_room_ids`, without those of a
+    /// host who has blocked them. Each stream comes with its room's Matrix id.
     ///
     /// The filter runs before `limit`, and the caller's own streams sort first,
     /// so the cap can never push out a stream the caller hosts.

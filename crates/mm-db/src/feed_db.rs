@@ -280,6 +280,98 @@ pub async fn decrement_reactions_count(
     Ok(res.rows_affected())
 }
 
+/// The kind of an engagement ref whose target is the start of a broadcast and
+/// not a feed event, see [`count_stream_reaction`].
+pub const STREAM_REACTION: &str = "stream_reaction";
+
+/// Count a reaction to the START of a broadcast on the cards of that broadcast.
+///
+/// The player sends its reactions to the go-live state event, the feed to its
+/// own `broadcast.started` event: without this the card misses everybody who
+/// reacted while watching. `target_event_id` is either id of that state event
+/// (it is written under two names, V063).
+///
+/// The ref is written in the same transaction, so a reaction the homeserver
+/// delivers twice counts once. Returns the number of cards updated; 0 when the
+/// target is no start of a broadcast in this room, or nobody has a card of it.
+pub async fn count_stream_reaction(
+    pool: &PgPool,
+    room_id: &str,
+    reaction_event_id: &str,
+    target_event_id: &str,
+) -> sqlx::Result<u64> {
+    let mut tx = pool.begin().await?;
+    let is_new = sqlx::query(
+        "INSERT INTO mm_feed_engagement_refs \
+            (event_id, target_event_id, room_id, kind, created_at) \
+         VALUES ($1, $2, $3, $4, $5) \
+         ON CONFLICT (event_id) DO NOTHING",
+    )
+    .bind(reaction_event_id)
+    .bind(target_event_id)
+    .bind(room_id)
+    .bind(STREAM_REACTION)
+    .bind(chrono::Utc::now().timestamp_millis())
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0;
+    let updated = if is_new {
+        change_stream_reactions(&mut tx, room_id, target_event_id, 1).await?
+    } else {
+        0
+    };
+    if updated > 0 {
+        tx.commit().await?;
+    } else {
+        // Without a card there is nothing to take back later: no ref stays.
+        tx.rollback().await?;
+    }
+    Ok(updated)
+}
+
+/// Take back what [`count_stream_reaction`] has counted, floored at 0. The
+/// caller removes the ref.
+pub async fn uncount_stream_reaction(
+    pool: &PgPool,
+    room_id: &str,
+    target_event_id: &str,
+) -> sqlx::Result<u64> {
+    let mut conn = pool.acquire().await?;
+    change_stream_reactions(&mut conn, room_id, target_event_id, -1).await
+}
+
+/// The cards are found as in [`update_stream_feed_items`]: by the stream id in
+/// the payload, and only in the stream's room and the host's follow rooms.
+async fn change_stream_reactions(
+    conn: &mut sqlx::PgConnection,
+    room_id: &str,
+    target_event_id: &str,
+    by: i32,
+) -> sqlx::Result<u64> {
+    let res = sqlx::query(
+        "WITH started AS ( \
+             SELECT s.id, s.host_user_id, r.matrix_room_id \
+             FROM mm_rooms r JOIN mm_streams s ON s.room_id = r.id \
+             WHERE r.matrix_room_id = $1 \
+               AND $2 IN (s.state_event_id, s.current_state_event_id)) \
+         UPDATE mm_feed_items f \
+         SET reactions_count = GREATEST(f.reactions_count + $3, 0) \
+         FROM started s \
+         WHERE f.kind = 'broadcast.started' \
+           AND f.payload->>'stream_id' = s.id \
+           AND (f.room_id = s.matrix_room_id \
+                OR f.room_id IN (SELECT fr.room_id FROM mm_follow_rooms fr \
+                                 WHERE fr.creator_user_id = s.host_user_id))",
+    )
+    .bind(room_id)
+    .bind(target_event_id)
+    .bind(by)
+    .execute(conn)
+    .await?;
+    Ok(res.rows_affected())
+}
+
 /// Atomically increment `comments_count` on every fan-out row for the
 /// target feed event.
 pub async fn increment_comments_count(
@@ -324,7 +416,7 @@ pub async fn decrement_comments_count(
 pub struct EngagementRef {
     pub target_event_id: String,
     pub room_id: String,
-    /// `"reaction"` or `"thread_reply"`.
+    /// `"reaction"`, `"thread_reply"` or [`STREAM_REACTION`].
     pub kind: String,
 }
 
@@ -444,6 +536,11 @@ pub async fn get_feed_items(
     // posts (`payload.author_user_id`). For non-post kinds the json path
     // returns NULL so the join is a no-op and the column stays NULL.
     // Indexed lookup on mm_creator_profiles.user_id makes this cheap.
+    //
+    // A host who has blocked the reader is left out, as in the search: the card
+    // would offer a broadcast the reader is refused. Only this direction: people
+    // the reader has blocked are hidden by the apps, which say so and can show
+    // them again. An old `broadcast.ended` names no host; its stream does.
     let mut sql = String::from(
         "SELECT f.id, f.user_id, f.room_id, f.event_id, f.kind, f.ts, f.origin, \
                 f.payload, f.seen_at, f.hidden, f.reactions_count, f.comments_count, \
@@ -451,7 +548,14 @@ pub async fn get_feed_items(
          FROM mm_feed_items f \
          LEFT JOIN mm_creator_profiles cp \
                 ON cp.user_id = f.payload->>'author_user_id' \
-         WHERE f.user_id = $1 AND f.hidden = FALSE",
+         WHERE f.user_id = $1 AND f.hidden = FALSE \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM mm_creator_blocks b \
+               WHERE b.blocked_user_id = $1 \
+                 AND b.creator_user_id = COALESCE( \
+                     f.payload->>'host', f.payload->>'author', f.payload->>'author_user_id', \
+                     (SELECT s.host_user_id FROM mm_streams s \
+                      WHERE s.id = f.payload->>'stream_id')))",
     );
     let mut idx = 2;
 

@@ -676,6 +676,9 @@ impl Database for PgDatabase {
              JOIN mm_rooms r ON r.id = s.room_id \
              WHERE s.status = 'active' \
                AND (s.host_user_id = $1 OR r.matrix_room_id = ANY($2)) \
+               AND NOT EXISTS (SELECT 1 FROM mm_creator_blocks b \
+                               WHERE b.creator_user_id = s.host_user_id \
+                                 AND b.blocked_user_id = $1) \
              ORDER BY (s.host_user_id = $1) DESC, s.started_at DESC \
              LIMIT $3",
         )

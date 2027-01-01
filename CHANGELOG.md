@@ -193,6 +193,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   because it belongs to the bot; `mm-bot` looks like it. An account that already has the name `mm-bot` stays.
 
 ### Fixed
+- **After a host comes back, the picture runs evenly at once.** When a phone lost its network for some seconds, or a
+  host went on after a pause, people in a browser saw the picture stutter and stand still for some seconds more,
+  although everything arrived. The media server told them that hardly any time had passed.
 - **Encrypted broadcasts stay out of search and the directory rooms**, as intended: until now a broadcast started with encryption could still be announced there with its title.
 - **The Feed no longer offers the broadcasts of somebody who has blocked you.** The player refused them already, and
   the search left them out, but the card and the broadcast under "Live now" were there, with a button that led to a

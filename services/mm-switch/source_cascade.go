@@ -473,12 +473,11 @@ type trackNumbers struct {
 	clockRate uint32
 	frame     uint32 // one frame in clock ticks
 
-	conn      uint64 // the connection whose packets count
-	seqs      seqMap
-	lastSeq   uint16
-	tsOffset  uint32
-	lastTS    uint32
-	lastTSSet bool // a packet was sent
+	conn     uint64 // the connection whose packets count
+	seqs     seqMap
+	lastSeq  uint16
+	tsOffset uint32
+	last     lastSent
 }
 
 // trackNumbersMaxPause is the longest step in timestamps that can be the pause of a
@@ -493,13 +492,13 @@ func (n *trackNumbers) apply(conn uint64, pkt *rtp.Packet) bool {
 	if conn > n.conn {
 		n.conn = conn
 		n.seqs = seqMap{}
-		if !n.lastTSSet {
+		if !n.last.isSet() {
 			n.lastSeq = pkt.SequenceNumber - 1
-		} else if step := int32(pkt.Timestamp + n.tsOffset - n.lastTS); step <= 0 ||
+		} else if step := int32(pkt.Timestamp + n.tsOffset - n.last.ts); step <= 0 ||
 			uint32(step) > trackNumbersMaxPause*n.clockRate {
 			// Timestamps are the publisher's own and normally just go on. These do not:
-			// the host has published again. Continue one frame after the last.
-			n.tsOffset = n.lastTS + n.frame - pkt.Timestamp
+			// the host has published again.
+			n.tsOffset = n.last.next(n.clockRate, n.frame) - pkt.Timestamp
 		}
 	}
 	seq, ok := n.seqs.next(&n.lastSeq, pkt.SequenceNumber, true)
@@ -508,7 +507,7 @@ func (n *trackNumbers) apply(conn uint64, pkt *rtp.Packet) bool {
 	}
 	pkt.SequenceNumber = seq
 	pkt.Timestamp += n.tsOffset
-	advanceLastTS(&n.lastTS, &n.lastTSSet, pkt.Timestamp, true)
+	n.last.advance(pkt.Timestamp, true)
 	return true
 }
 

@@ -31,6 +31,7 @@ in the table never matches.
 | `feed.post` | timeline | `dev.matrixmedia.feed.post.json` | `com.steegler.matrixmedia.feed.post` | clients |
 | `feed_muted` | global account data | `dev.matrixmedia.feed_muted.json` | `com.steegler.matrixmedia.feed_muted` | clients (server reads) |
 | `reaction_recents` | global account data | `dev.matrixmedia.reaction_recents.json` | `com.steegler.matrixmedia.reaction_recents` | clients only |
+| `archived_channels` | global account data | `dev.matrixmedia.archived_channels.json` | none | clients only |
 | `subscription_tiers`, `subscription_proof`, `content_gate` | state | `dev.matrixmedia.<suffix>.json` | none on the wire | defined, never sent |
 
 `im.vector.modular.widgets.mm.json` describes Element's widget event
@@ -135,7 +136,8 @@ written. Clients keep the built-in names whatever is announced, accept at most
 8 other valid entries, ignore an unknown `profile` or `version`, and honour an
 event under a name that is not built in only when `bot_user_id` sent it.
 Account data is written under both names; while the server announces
-`"legacy"`, the legacy copy is the one read first.
+`"legacy"`, the legacy copy is the one read first. `archived_channels` is newer
+than the old names and has only its own.
 
 ## Power levels
 

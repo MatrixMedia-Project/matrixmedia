@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://matrixmedia.dev/schemas/events/dev.matrixmedia.archived_channels.json",
+  "title": "dev.matrixmedia.archived_channels",
+  "description": "Global account data written and read by clients only (the server never touches it): the channels the user has archived. A channel stays archived while it is recorded here, the user is not invited to it, it is not pinned (m.favourite), and it is muted, or its newest message is unknown or not newer than last_ms. A newer message therefore brings it back on every device without a write; clients write only when the user archives or unarchives. Clients keep what they do not know. There is no legacy name.",
+  "type": "object",
+  "properties": {
+    "rooms": {
+      "type": "object",
+      "description": "By room ID.",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["last_ms"],
+        "properties": {
+          "last_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "origin_server_ts of the newest message when the channel was archived, in milliseconds."
+          }
+        },
+        "additionalProperties": true
+      }
+    }
+  },
+  "additionalProperties": true,
+  "examples": [
+    { "rooms": { "!abc:example.org": { "last_ms": 1767225600000 } } },
+    {}
+  ]
+}

@@ -24,6 +24,7 @@ Using an AI agent instead? Point it at [install-agent.md](install-agent.md).
 |---|---|
 | `https://matrix.<domain>/_mm/dashboard/` | **Operator Console** and Creator Studio. You sign in here as the server owner. |
 | `https://matrix.<domain>/_mm/viewer/` | Public stream viewer |
+| `https://matrix.<domain>/_mm/tv/` | The page a TV opens through Google Cast. Nothing to see in a browser; [off at first](watch-on-tv.md) |
 | `https://matrix.<domain>` | Your Matrix homeserver, for Element, FluffyChat or the MatrixMedia apps |
 | `https://call.<domain>` | Element Call (voice and video calls in the browser) |
 | `https://<domain>/.well-known/matrix/…` | Discovery files, so apps can find your server from `@you:<domain>` |

@@ -8,7 +8,7 @@ load helper
 
 WEB_IMAGE="$(sed -n 's/^FROM \(nginx:[^ ]*\).*/\1/p' "$DEPLOY_ROOT/../infra/docker/Dockerfile.web")"
 PROXY_IMAGE="${MM_TEST_TRAEFIK_IMAGE:-$(sed -n 's/^TRAEFIK_IMAGE=//p' "$DEPLOY_ROOT/versions.env")}"
-PAGES=(viewer dashboard studio chat hub live)
+PAGES=(viewer dashboard studio chat hub live tv)
 
 setup_file() {
   if ! docker info >/dev/null 2>&1; then
@@ -76,10 +76,20 @@ get() {
 
 @test "every other page stays forbidden in the pages of others" {
   for path in /_mm/viewer/ /_mm/viewer/creator/nova /_mm/viewer/watch/abc /_mm/viewer/embed/abc \
-              /_mm/dashboard/ /_mm/dashboard/login /_mm/studio/ /_mm/chat/ /_mm/hub/ /_mm/live/; do
+              /_mm/dashboard/ /_mm/dashboard/login /_mm/studio/ /_mm/chat/ /_mm/hub/ /_mm/live/ /_mm/tv/; do
     run get "$path"
     grep -qi '^x-frame-options: DENY$' <<< "$output" || { echo "$path: $output"; false; }
   done
+}
+
+@test "a TV gets its page, and nothing else is under that address" {
+  [ "$(get /_mm/tv/ | tail -1)" = tv ]
+  run get '/_mm/tv/?__castAppId__=0F1E2D3C'
+  [[ "$output" == *$'\n\ntv' ]] || { echo "$output"; false; }
+  run get /_mm/tv
+  grep -qi '^location: /_mm/tv/' <<< "$output" || { echo "$output"; false; }
+  run get /_mm/tv/nothing
+  [[ "$output" == *" 404"* && "$output" != *$'\n\ntv' ]] || { echo "$output"; false; }
 }
 
 @test "no spelling of the frame's address leads to a page that is not the frame" {

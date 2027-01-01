@@ -66,7 +66,8 @@ RUN npm ci
 RUN npm run build --workspace @matrixmedia/client
 ARG MM_BUILD_COMMIT=
 RUN npm run build --workspace @matrixmedia/dashboard -- --base=/_mm/dashboard/ && \
-    npm run build --workspace @matrixmedia/viewer -- --base=/_mm/viewer/
+    npm run build --workspace @matrixmedia/viewer -- --base=/_mm/viewer/ && \
+    npm run build --workspace @matrixmedia/tv -- --base=/_mm/tv/
 
 FROM ${LIVEKIT_IMAGE} AS livekit
 
@@ -92,6 +93,7 @@ COPY --from=switch-build /mm-switch /usr/local/bin/mm-switch
 COPY --from=rust-build /usr/local/bin/matrixmedia /usr/local/bin/mm-fakestripe /usr/local/bin/
 COPY --from=web-build /src/packages/mm-dashboard/dist /usr/share/matrixmedia/web/dashboard
 COPY --from=web-build /src/packages/mm-viewer/dist /usr/share/matrixmedia/web/viewer
+COPY --from=web-build /src/packages/mm-tv/dist /usr/share/matrixmedia/web/tv
 COPY infra/docker/allinone/supervisord.conf infra/docker/allinone/nginx.conf /etc/matrixmedia/
 COPY --chmod=0755 infra/docker/allinone/mm-allinone.sh /usr/local/bin/mm-allinone
 

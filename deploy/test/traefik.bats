@@ -202,6 +202,7 @@ EOF
 /_mm/viewer/frame/nova/x mm-web
 /_mm/viewer/frame/.. mm-web
 /_mm/viewer/creator/nova mm-web
+/_mm/tv/ mm-web
 /_mm/dashboard/ mm-web
 /_mm/studio/ mm-web
 EOT

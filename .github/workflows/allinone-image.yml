@@ -134,6 +134,9 @@ jobs:
           grep -qi '<html' <<<"$page"
           page=$(curl -fsS http://127.0.0.1:8008/_mm/viewer/)
           grep -qi '<html' <<<"$page"
+          page=$(curl -fsS http://127.0.0.1:8008/_mm/tv/)
+          grep -qi '<html' <<<"$page"
+          expect_status 404 /_mm/tv/nothing
           docker logs mm-smoke >"$RUNNER_TEMP/mm-smoke.log" 2>&1
           grep -q 'MatrixMedia is ready' "$RUNNER_TEMP/mm-smoke.log"
           echo "smoke test passed"

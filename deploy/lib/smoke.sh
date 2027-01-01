@@ -132,6 +132,10 @@ self_smoke() {
   # dashboard/viewer 404'd could pass smoke and be reported as a success.
   probe_spa "https://matrix.$domain/_mm/dashboard/" || fail=1
   probe_spa "https://matrix.$domain/_mm/viewer/"    || fail=1
+  # Only a warning: watching on a TV is off at first, and an upgrade should not fail over images of
+  # an older release or somebody's own web server file, which have no such page.
+  probe_spa "https://matrix.$domain/_mm/tv/" >/dev/null 2>&1 ||
+    warn "smoke: without that page nobody can watch on a TV. Everything else works. What it needs is in docs/watch-on-tv.md"
   # The Creator Studio was hidden behind an empty host mount on every self-host, and
   # nothing probed it. An older docker-compose.yml still has that mount: then this only
   # warns, so a plain `mmctl upgrade` does not fail after the database has migrated over

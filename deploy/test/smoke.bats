@@ -68,6 +68,16 @@ EOF2
   [[ "$output" == *"recordings are not checked"* ]] || false
 }
 
+@test "self_smoke only warns when a TV finds no page" {
+  probe_http() { return 0; }; probe_cert() { return 0; }; probe_gated() { return 0; }
+  probe_federation() { return 0; }; probe_reports() { return 0; }
+  probe_spa() { case "$1" in */_mm/tv/) echo "the web UI is not being served"; return 1;; *) return 0;; esac; }
+  run self_smoke example.test token
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"nobody can watch on a TV"* ]] || false
+  [[ "$output" != *"the web UI is not being served"* ]] || false
+}
+
 @test "smoke warns when reports of channels and people do not arrive at mm-core" {
   curl() { case "${!#}" in */users/smoke/report) printf '%s' "$USERS";; *) printf '%s' "$ROOMS";; esac; }
   ours='{"errcode":"M_MISSING_TOKEN","error":"Sign in to report to MatrixMedia"}'

@@ -14,6 +14,7 @@
 #   @matrixmedia/dashboard -> /_mm/dashboard/   (Creator Studio + Operator Console)
 #   @matrixmedia/dashboard -> /_mm/studio/      (studio-only build: Creator Studio only)
 #   @matrixmedia/viewer    -> /_mm/viewer/
+#   @matrixmedia/tv        -> /_mm/tv/         (the page Google Cast opens on a TV)
 #
 # NOT baked: nginx.conf. deploy/templates/nginx.tmpl.conf is a real template
 # (it interpolates ${MM_DOMAIN}); the installer renders it and mounts the result.
@@ -58,7 +59,8 @@ ARG MM_BUILD_COMMIT=
 # (Creator Studio routes only, mode `studio`) for /_mm/studio/.
 RUN npm run build --workspace @matrixmedia/dashboard -- --base=/_mm/dashboard/ \
  && npm run build:studio --workspace @matrixmedia/dashboard \
- && npm run build --workspace @matrixmedia/viewer    -- --base=/_mm/viewer/
+ && npm run build --workspace @matrixmedia/viewer    -- --base=/_mm/viewer/ \
+ && npm run build --workspace @matrixmedia/tv        -- --base=/_mm/tv/
 
 # ---- stage 2: serve ---------------------------------------------------------
 FROM nginx:alpine
@@ -68,4 +70,5 @@ RUN printf '%s\n' 1.27.3 "$NGINX_VERSION" | sort -V -c || { echo "nginx $NGINX_V
 COPY --from=build /src/packages/mm-dashboard/dist /usr/share/nginx/html/dashboard
 COPY --from=build /src/packages/mm-dashboard/dist-studio /usr/share/nginx/html/studio
 COPY --from=build /src/packages/mm-viewer/dist    /usr/share/nginx/html/viewer
+COPY --from=build /src/packages/mm-tv/dist        /usr/share/nginx/html/tv
 EXPOSE 80

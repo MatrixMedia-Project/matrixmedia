@@ -72,7 +72,7 @@ http:
 
     # ── mm-web static assets & SPAs ──────────────────────────────────────────
     mm-web:
-      rule: "Host(`matrix.${MM_DOMAIN}`) && (PathPrefix(`/_mm/dashboard`) || PathPrefix(`/_mm/viewer`) || PathPrefix(`/_mm/demo`) || PathPrefix(`/_mm/live`) || PathPrefix(`/_mm/studio`) || PathPrefix(`/_mm/operator`) || PathPrefix(`/_mm/playground`) || PathPrefix(`/_mm/federation`) || PathPrefix(`/_mm/mobile`) || PathPrefix(`/_mm/hub`) || PathPrefix(`/_mm/chat`) || PathPrefix(`/_mm/landing`) || PathPrefix(`/_mm/brand`) || PathPrefix(`/_mm/recordings`) || PathPrefix(`/_mm/ads`))"
+      rule: "Host(`matrix.${MM_DOMAIN}`) && (PathPrefix(`/_mm/dashboard`) || PathPrefix(`/_mm/viewer`) || PathPrefix(`/_mm/tv`) || PathPrefix(`/_mm/demo`) || PathPrefix(`/_mm/live`) || PathPrefix(`/_mm/studio`) || PathPrefix(`/_mm/operator`) || PathPrefix(`/_mm/playground`) || PathPrefix(`/_mm/federation`) || PathPrefix(`/_mm/mobile`) || PathPrefix(`/_mm/hub`) || PathPrefix(`/_mm/chat`) || PathPrefix(`/_mm/landing`) || PathPrefix(`/_mm/brand`) || PathPrefix(`/_mm/recordings`) || PathPrefix(`/_mm/ads`))"
       entryPoints:
       - websecure
       service: mm-web

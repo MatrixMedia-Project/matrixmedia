@@ -52,13 +52,28 @@ bad-faith or automated reporting may itself be treated as abuse.
 
 Operators can take graduated action depending on severity:
 
-- **Content removal** — force-stop a live stream, or hide / delete a recording.
+- **Content removal** — force-stop a live stream, hide / delete a recording, or
+  delete a message together with its edits. The pictures and files of the
+  message are locked: nobody can load them from this server any more, also when
+  the same file is sent again. Other Matrix servers delete the message too, but
+  keep a file that somebody there has loaded before.
+- **Locking all files of an account** — everything it has uploaded to this
+  server, also in encrypted chats.
 - **Account suspension** *(reversible)* — a suspended account can still sign in
   and read, but cannot broadcast, watch live broadcasts, tip, or take out a
   subscription until the suspension is lifted. Its running broadcast ends. This
   also works for accounts of other Matrix servers.
 - **Account deactivation** — for severe or repeated violations, the Matrix
   account is closed. This is possible only for accounts of this server.
+
+Some things are not possible. In a channel without the MatrixMedia bot, a
+message of somebody whose account is on another Matrix server can be deleted only
+by the team of that channel or by that server. Encrypted messages can be deleted,
+but not read: please describe in your report what they say.
+
+Locked files are not deleted. For reports about the safety of a child the
+operator also keeps a copy of the deleted message, because the authorities may
+ask for it.
 
 ## Appeals
 

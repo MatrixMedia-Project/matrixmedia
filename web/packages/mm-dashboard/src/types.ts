@@ -142,8 +142,12 @@ export type ModerationActionType =
   | 'hide_recording'
   | 'unhide_recording'
   | 'delete_recording'
+  | 'delete_message'
+  | 'lock_files'
+  | 'unlock_files'
   | 'suspend_user'
   | 'unsuspend_user'
+  | 'lock_user_files'
   | 'deactivate_user';
 
 export interface ModerationReport {
@@ -183,6 +187,40 @@ export interface ModerationReportListResponse {
 export interface ModerationReportDetailResponse {
   report: ModerationReport;
   actions: ModerationAction[];
+}
+
+/** A file that came with a reported message. */
+export interface ReportedFile {
+  uri: string;
+  name?: string | null;
+  media_type?: string | null;
+  size?: number | null;
+  /** Known only for files of this server. */
+  uploaded_by?: string | null;
+  state: 'open' | 'locked' | 'protected' | 'not_here' | 'unknown';
+}
+
+/** What a reported message says, and whether it can be deleted from here. */
+export interface ReportedContent {
+  state: 'shown' | 'encrypted' | 'deleted' | 'unknown';
+  kind: string | null;
+  /** As it was written, then as it was changed. Of each, every text that some app shows. */
+  versions: string[][];
+  /** Versions that are not in the list. */
+  more_versions: number;
+  /** There may be changes of it that the server did not find. */
+  maybe_more: boolean;
+  files: ReportedFile[];
+  more_files: number;
+  /** Files whose address cannot be read. They cannot be locked from here. */
+  odd_files: number;
+  can_delete: boolean;
+  why_not: string | null;
+}
+
+/** An action took effect. `note`: what the moderator should know about it. */
+export interface ModerationActionResponse extends OkResponse {
+  note?: string;
 }
 
 export interface ModerationSyncResponse {

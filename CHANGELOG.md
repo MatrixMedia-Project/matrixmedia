@@ -41,6 +41,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of reports of people that Synapse has kept until now. How to try it: `docs/moderation/reports.md`.
 
 ### Added
+- **A reported message can be deleted, and its pictures and files locked**, in Operator Console → Moderation. The page shows what was
+  written and which files came with it, never a picture. Deleting takes the edits along and works for everybody in the channel,
+  on other Matrix servers too. Nobody can load locked files from this server any more, nor the same file sent again; they are
+  not deleted and can be unlocked. What Synapse only says it did is looked up, and where something is not possible the page says
+  why. New beside it: **Lock all their files** on a person, the only way to a picture in an encrypted chat, and **Done** beside
+  "Dismiss". For reports about the safety of a child a copy of the message is kept first. Everything is in the list of actions.
+  Where the bot is not in the channel this needs Synapse 1.157 or newer. `docs/moderation/reports.md`.
 - **The admin is told about a report**, in a private room with the bot and by email. Within about a minute one message about
   all new reports goes to everybody named in the settings. In the room it says what was reported and where to look, not who
   reported nor what they wrote; a mail only says how many of which kind. Reports about the safety of a child come first and are

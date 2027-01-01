@@ -89,6 +89,9 @@ pub struct PowerLevelsContent {
     pub events_default: i64,
     #[serde(default, deserialize_with = "level_users_default")]
     pub users_default: i64,
+    /// To delete what somebody else has sent.
+    #[serde(default = "default_redact", deserialize_with = "level_redact")]
+    pub redact: i64,
 }
 
 /// A level as Synapse reads it: an integer, a number whose fraction is cut off
@@ -135,6 +138,10 @@ fn level_users_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D:
     lenient_level(d, 0)
 }
 
+fn level_redact<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+    lenient_level(d, default_redact())
+}
+
 /// A `users`/`events` map of levels; entries [`read_level`] does not know are
 /// dropped.
 fn level_map<'de, D: serde::Deserializer<'de>>(
@@ -156,6 +163,10 @@ fn default_state_default() -> i64 {
 
 fn default_events_default() -> i64 {
     0
+}
+
+fn default_redact() -> i64 {
+    50
 }
 
 /// What everybody may know of somebody ([`HomeserverClient::get_profile`]).
@@ -205,6 +216,13 @@ impl RoomPower {
                 .get(event_type)
                 .copied()
                 .unwrap_or(self.levels.state_default)
+    }
+
+    /// Whether `user_id` may delete what others have sent: it takes the level `redact`, and the
+    /// one for sending `m.room.redaction`.
+    pub fn can_redact(&self, user_id: &str) -> bool {
+        let sending = self.levels.events.get("m.room.redaction").unwrap_or(&self.levels.events_default);
+        self.level_of(user_id) >= self.levels.redact.max(*sending)
     }
 
     /// The user's effective power level: `i64::MAX` for a privileged
@@ -787,6 +805,35 @@ impl HomeserverClient {
         Ok(parsed.event_id)
     }
 
+    /// Delete an event for everybody in the room, as the bot, which needs the right
+    /// ([`RoomPower::can_redact`]). Everybody can read `reason`.
+    ///
+    /// `PUT /_matrix/client/v3/rooms/{room_id}/redact/{event_id}/{txn_id}`
+    pub async fn redact_event(
+        &self,
+        room_id: &str,
+        event_id: &str,
+        reason: &str,
+    ) -> Result<(), mm_core::error::MMError> {
+        let txn_id = uuid::Uuid::new_v4().to_string();
+        let url = self.client_url(&["rooms", room_id, "redact", event_id, &txn_id])?;
+        let failed = |e: String| mm_core::error::MMError::Homeserver(format!("redact failed: {e}"));
+        let resp = self
+            .http
+            .put(&url)
+            .bearer_auth(&self.as_token)
+            .query(&[("user_id", &self.bot_user_id)])
+            .json(&serde_json::json!({ "reason": reason }))
+            .send_timed(mm_core::http::DEP_SYNAPSE)
+            .await
+            .map_err(|e| failed(e.to_string()))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(failed(format!("{status}: {}", resp.text().await.unwrap_or_default())));
+        }
+        Ok(())
+    }
+
     // ---------------------------------------------------------------
     // send_notice
     // ---------------------------------------------------------------
@@ -1352,6 +1399,18 @@ mod tests {
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(json["msgtype"], "m.notice");
         assert_eq!(json["body"], "hello");
+    }
+
+    #[test]
+    fn who_may_delete_what_others_have_sent() {
+        let room = |v: serde_json::Value| RoomPower { levels: levels(v), privileged_creators: vec!["@creator:x".into()] };
+        let usual = room(serde_json::json!({ "users": { "@bot:x": 50, "@fan:x": 49 } }));
+        assert!(usual.can_redact("@bot:x") && !usual.can_redact("@fan:x"));
+        assert!(usual.can_redact("@creator:x"), "a creator outranks every level");
+        let strict = room(serde_json::json!({ "users": { "@bot:x": 50 }, "redact": "75" }));
+        assert!(!strict.can_redact("@bot:x"));
+        let silent = room(serde_json::json!({ "users": { "@bot:x": 50 }, "events": { "m.room.redaction": 60 } }));
+        assert!(!silent.can_redact("@bot:x"), "it cannot send the deletion");
     }
 
     #[test]

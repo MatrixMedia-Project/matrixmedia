@@ -313,6 +313,16 @@ mod tests {
     }
 
     #[test]
+    fn the_buttons_of_the_feed_are_live_switches_that_are_off_at_first() {
+        for key in ["monetization.feed_tips", "monetization.feed_subscriptions"] {
+            let def = find(key).unwrap_or_else(|| panic!("{key} is not registered"));
+            assert_eq!(def.kind, ValueKind::Bool, "{key}");
+            assert_eq!((def.class, def.group, def.secret), (ApplyClass::Live, Group::Monetization, false), "{key}");
+            assert_eq!((def.get)(&Config::default()), json!(false), "{key}");
+        }
+    }
+
+    #[test]
     fn keys_are_unique() {
         let mut seen = std::collections::BTreeSet::new();
         for d in registry() {

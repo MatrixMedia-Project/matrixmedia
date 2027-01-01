@@ -29,11 +29,10 @@ import (
 // starts decoding is detected per codec (a VP8 bit-test false-positives on
 // H264 and used to "start video" on garbage).
 type videoOut struct {
-	track     *webrtc.TrackLocalStaticRTP
-	sender    *webrtc.RTPSender
-	seq       uint16
-	lastTS    uint32
-	lastTSSet bool
+	track  *webrtc.TrackLocalStaticRTP
+	sender *webrtc.RTPSender
+	seq    uint16
+	last   lastSent
 }
 
 type Viewer struct {
@@ -57,8 +56,7 @@ type Viewer struct {
 	audioSeq         uint16
 
 	// Continuous timeline across source switches (audio; video keeps one per codec above)
-	audioLastTS    uint32
-	audioLastTSSet bool
+	audioLast lastSent
 
 	// The programme this viewer waits for: it had no source when the viewer joined (see
 	// MediaSwitch.SwitchViewerOrWait). Guarded by mu; cleared when the viewer moves on.
@@ -445,9 +443,8 @@ func (v *Viewer) activateSource(sourceID string, src Source) {
 			// each other when the source switches codecs.
 			v.mu.Lock()
 			if !videoOffsetReady {
-				if out.lastTSSet {
-					// Place this packet 1 frame (3000 ts) after the last one
-					videoTSOffset = out.lastTS + 3000 - pkt.Header.Timestamp
+				if out.last.isSet() {
+					videoTSOffset = out.last.next(90000, vp8FrameTicks) - pkt.Header.Timestamp
 				}
 				videoOffsetReady = true
 			}
@@ -484,7 +481,7 @@ func (v *Viewer) activateSource(sourceID string, src Source) {
 			clone.Header.Timestamp = pkt.Header.Timestamp + videoTSOffset
 
 			v.mu.Lock()
-			advanceLastTS(&out.lastTS, &out.lastTSSet, clone.Header.Timestamp, preserveSeq)
+			out.last.advance(clone.Header.Timestamp, preserveSeq)
 			v.mu.Unlock()
 
 			v.deliver("video", codec, clone)
@@ -495,9 +492,8 @@ func (v *Viewer) activateSource(sourceID string, src Source) {
 		case "audio":
 			v.mu.Lock()
 			if !audioOffsetReady {
-				if v.audioLastTSSet {
-					// Opus: 20ms @ 48kHz = 960 samples per packet
-					audioTSOffset = v.audioLastTS + 960 - pkt.Header.Timestamp
+				if v.audioLast.isSet() {
+					audioTSOffset = v.audioLast.next(48000, opusFrameTicks) - pkt.Header.Timestamp
 				}
 				audioOffsetReady = true
 			}
@@ -514,7 +510,7 @@ func (v *Viewer) activateSource(sourceID string, src Source) {
 			clone.Header.Timestamp = pkt.Header.Timestamp + audioTSOffset
 
 			v.mu.Lock()
-			advanceLastTS(&v.audioLastTS, &v.audioLastTSSet, clone.Header.Timestamp, preserveSeq)
+			v.audioLast.advance(clone.Header.Timestamp, preserveSeq)
 			v.mu.Unlock()
 
 			v.deliver("audio", "", clone)
@@ -649,15 +645,38 @@ func (m *seqMap) next(last *uint16, in uint16, preserve bool) (uint16, bool) {
 	return out, true
 }
 
-// advanceLastTS records the timestamp the next source switch continues from. A late packet
-// carries an older timestamp than one already sent, so with publisher sequencing only a
-// newer timestamp moves it.
-func advanceLastTS(last *uint32, set *bool, ts uint32, preserve bool) {
-	if preserve && *set && int32(ts-*last) <= 0 {
+// lastSent is the newest timestamp of a track and when it was sent: where the next source
+// goes on from.
+type lastSent struct {
+	ts uint32
+	at time.Time // zero: nothing was sent yet
+}
+
+// lastSentForgotten: after so long a gap the browser starts anew in any case, and the numbers
+// must not come near the half of their range, which would read as a step back.
+const lastSentForgotten = time.Hour
+
+func (l *lastSent) isSet() bool { return !l.at.IsZero() }
+
+// advance records a packet that is sent. A late one carries an older timestamp than one already
+// sent, so with publisher sequencing only a newer timestamp counts.
+func (l *lastSent) advance(ts uint32, preserve bool) {
+	if preserve && l.isSet() && int32(ts-l.ts) <= 0 {
 		return
 	}
-	*last = ts
-	*set = true
+	l.ts, l.at = ts, time.Now()
+}
+
+// next is the timestamp for the first packet of another source. The time that has passed
+// counts: a host who comes back after five seconds and goes on "one frame later" looks five
+// seconds late from then on, and browsers hold the pictures back to make up for it, unevenly and
+// for many seconds.
+func (l *lastSent) next(rate, frame uint32) uint32 {
+	passed := time.Since(l.at)
+	if passed > lastSentForgotten {
+		return l.ts + frame
+	}
+	return l.ts + max(frame, uint32(passed.Seconds()*float64(rate)))
 }
 
 // leaveOutUnplayable takes back the video tracks whose format the viewer's offer does not have.

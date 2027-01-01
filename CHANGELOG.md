@@ -178,6 +178,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   because it belongs to the bot; `mm-bot` looks like it. An account that already has the name `mm-bot` stays.
 
 ### Fixed
+- **Encrypted broadcasts stay out of search and the directory rooms**, as intended: until now a broadcast started with encryption could still be announced there with its title.
 - **The Feed no longer offers the broadcasts of somebody who has blocked you.** The player refused them already, and
   the search left them out, but the card and the broadcast under "Live now" were there, with a button that led to a
   refusal. `GET /feed` and `GET /streams/active-mine` leave them out now, and they are back after the block. People

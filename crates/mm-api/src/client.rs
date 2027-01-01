@@ -1403,6 +1403,9 @@ async fn create_stream(
                 &e2ee_cfg.algorithm,
             )
             .await?;
+        // The copy must say so too: the announcements below read it, and an
+        // encrypted broadcast is never announced or catalogued.
+        stream.e2ee_enabled = true;
         state.metrics.streams_e2ee_active.inc();
         state.metrics.e2ee_key_distributions_total.inc();
         Some(E2eeStreamInfo {

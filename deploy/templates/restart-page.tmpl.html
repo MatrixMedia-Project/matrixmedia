@@ -1,0 +1,168 @@
+<!doctype html>
+<!--
+  What people see instead of "Bad Gateway" while mm-web is away, for example during an update.
+  Traefik sends it (restart-page in traefik-dynamic.tmpl.yaml) from a container of its own, because
+  mm-web cannot show a page while it is the one that restarts.
+
+  Everything is in this one file: a picture or a script at another address would be asked of
+  the server that is away. The answer keeps its error code (502), so whoever watches the server
+  still sees that it is down, and the script below can tell when it is back.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The server is restarting</title>
+<link rel="icon" href="data:,">
+<noscript><meta http-equiv="refresh" content="15"></noscript>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f8fafc; --fg: #0f172a; --text: #334155; --muted: #526077; --line: #cbd5e1; --hover: #e2e8f0;
+    --wave-a: #7c3aed; --wave-b: #06b6d4;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f172a; --fg: #f8fafc; --text: #cbd5e1; --muted: #94a3b8; --line: #475569; --hover: #1e293b;
+      --wave-a: #a78bfa; --wave-b: #34d399;
+    }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body {
+    margin: 0; min-height: 100vh; min-height: 100dvh; padding: 2rem 1.25rem;
+    display: flex; align-items: center; justify-content: center;
+    background: var(--bg); color: var(--text); text-align: center;
+    font: 1.0625rem/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 26rem; }
+  svg { display: block; width: 11rem; height: 11rem; margin: 0 auto .75rem; }
+  h1 { margin: 0 0 .5rem; color: var(--fg); font-size: 1.625rem; line-height: 1.25; font-weight: 600; }
+  p { margin: 0; text-wrap: balance; }
+  .small { margin-top: 1.75rem; color: var(--muted); font-size: .875rem; }
+  button {
+    margin-top: 1.5rem; padding: .6rem 1.4rem; min-height: 2.75rem; font: inherit; color: var(--fg);
+    background: transparent; border: 1px solid var(--line); border-radius: .6rem; cursor: pointer;
+  }
+  button:hover { background: var(--hover); }
+  button:focus-visible { outline: 3px solid var(--wave-a); outline-offset: 2px; }
+</style>
+</head>
+<body>
+<main>
+  <!-- The MatrixMedia mark, from the brand folder (animated), without its background. -->
+  <svg id="mark" viewBox="30 30 140 140" aria-hidden="true" focusable="false">
+    <defs>
+      <linearGradient id="s" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#7C3AED"/><stop offset="100%" stop-color="#06B6D4"/>
+      </linearGradient>
+      <linearGradient id="w" x1="0%" y1="0%" x2="100%" y2="0%">
+        <stop offset="0%" style="stop-color:var(--wave-a);stop-opacity:0"/><stop offset="20%" style="stop-color:var(--wave-a)"/>
+        <stop offset="80%" style="stop-color:var(--wave-b)"/><stop offset="100%" style="stop-color:var(--wave-b);stop-opacity:0"/>
+      </linearGradient>
+    </defs>
+    <g transform="translate(100,100)" fill="none">
+      <g stroke="url(#s)">
+        <polygon points="0,-52 45,-26 45,26 0,52 -45,26 -45,-26" stroke-width="1.5" opacity=".15"/>
+        <polygon points="0,-52 45,-26 45,26 0,52 -45,26 -45,-26" stroke-width="2" opacity=".5" stroke-dasharray="40 272">
+          <animate attributeName="stroke-dashoffset" from="312" to="0" dur="4s" repeatCount="indefinite"/>
+        </polygon>
+        <polygon points="0,-52 45,-26 45,26 0,52 -45,26 -45,-26" stroke-width="1.5" opacity=".3" stroke-dasharray="25 287">
+          <animate attributeName="stroke-dashoffset" from="156" to="-156" dur="4s" repeatCount="indefinite"/>
+        </polygon>
+      </g>
+      <g stroke-width="1.5" opacity=".8">
+        <circle cy="-52" r="4.5" stroke="#C084FC"><animate attributeName="r" values="4.5;5.3;4.5" dur="3s" repeatCount="indefinite"/></circle>
+        <circle cx="45" cy="-26" r="4.5" stroke="#A78BFA"><animate attributeName="r" values="4.5;5.3;4.5" dur="3s" begin=".5s" repeatCount="indefinite"/></circle>
+        <circle cx="45" cy="26" r="4.5" stroke="#22D3EE"><animate attributeName="r" values="4.5;5.3;4.5" dur="3s" begin="1s" repeatCount="indefinite"/></circle>
+        <circle cy="52" r="4.5" stroke="#06B6D4"><animate attributeName="r" values="4.5;5.3;4.5" dur="3s" begin="1.5s" repeatCount="indefinite"/></circle>
+        <circle cx="-45" cy="26" r="4.5" stroke="#34D399"><animate attributeName="r" values="4.5;5.3;4.5" dur="3s" begin="2s" repeatCount="indefinite"/></circle>
+        <circle cx="-45" cy="-26" r="4.5" stroke="#F472B6"><animate attributeName="r" values="4.5;5.3;4.5" dur="3s" begin="2.5s" repeatCount="indefinite"/></circle>
+      </g>
+      <g opacity=".9">
+        <circle cy="-52" r="1.8" fill="#C084FC"/><circle cx="45" cy="-26" r="1.8" fill="#A78BFA"/>
+        <circle cx="45" cy="26" r="1.8" fill="#22D3EE"/><circle cy="52" r="1.8" fill="#06B6D4"/>
+        <circle cx="-45" cy="26" r="1.8" fill="#34D399"/><circle cx="-45" cy="-26" r="1.8" fill="#F472B6"/>
+      </g>
+      <g stroke="url(#w)" stroke-linecap="round">
+        <path d="M-58,0 C-38,-25 -15,25 0,0 C15,-25 38,25 58,0" stroke-width="2.5" opacity=".15"/>
+        <path d="M-58,0 C-38,-25 -15,25 0,0 C15,-25 38,25 58,0" stroke-width="3" opacity=".8" stroke-dasharray="30 120">
+          <animate attributeName="stroke-dashoffset" from="150" to="0" dur="2.5s" repeatCount="indefinite"/>
+        </path>
+        <path d="M-58,0 C-38,-25 -15,25 0,0 C15,-25 38,25 58,0" stroke-width="2.5" opacity=".4" stroke-dasharray="20 130">
+          <animate attributeName="stroke-dashoffset" from="75" to="-75" dur="2.5s" repeatCount="indefinite"/>
+        </path>
+      </g>
+    </g>
+  </svg>
+
+  <div role="status">
+    <div id="soon">
+      <h1>The server is restarting</h1>
+      <p>This usually takes a few minutes. The page opens by itself when the server is back.</p>
+    </div>
+    <div id="late" hidden>
+      <h1>Still restarting</h1>
+      <p>This is taking longer than usual. You can leave this page open, it keeps checking.</p>
+    </div>
+  </div>
+  <button id="now" type="button" hidden>Try now</button>
+  <p class="small" id="pace">Checking every few seconds</p>
+</main>
+<script>
+(function () {
+  'use strict';
+  var SOON = 4000;         // between two checks
+  var LATER = 15000;       // the same, once it takes long
+  var LATE = 5 * 60000;    // from then on it "takes longer than usual"
+  var ALONE = 60000;       // how long a page that is back waits for mm-core
+  var PATIENCE = 10000;    // for one answer
+  // Public, needs no sign-in, never from a cache. Any answer of mm-core will do.
+  var SERVER = '/mm/v1/register/terms';
+
+  var began = Date.now(), pageBack = 0, busy = false, timer;
+  function el(id) { return document.getElementById(id); }
+
+  // Does somebody answer there? 502 to 504 come from the proxy, in place of a server that is away.
+  function answers(url) {
+    var stop = new AbortController();
+    var clock = setTimeout(function () { stop.abort(); }, PATIENCE);
+    return fetch(url, { method: 'HEAD', cache: 'no-store', redirect: 'manual', signal: stop.signal })
+      .then(function (r) { return r.status < 502 || r.status > 504; }, function () { return false; })
+      .then(function (up) { clearTimeout(clock); return up; });
+  }
+
+  // The apps under /_mm/ are empty without mm-core, so they wait for it too, but not for ever:
+  // when only mm-core stays away, the app itself has more to say about it than this page.
+  function check() {
+    if (busy) return;
+    busy = true;
+    clearTimeout(timer);
+    var app = location.pathname.indexOf('/_mm/') === 0;
+    Promise.all([answers(location.href), app ? answers(SERVER) : true]).then(function (up) {
+      if (!up[0]) pageBack = 0;
+      else if (!pageBack) pageBack = Date.now();
+      if (up[0] && (up[1] || Date.now() - pageBack >= ALONE)) { location.reload(); return; }
+      busy = false;
+      var late = Date.now() - began >= LATE;
+      if (late && el('late').hidden) {
+        el('soon').hidden = true;
+        el('late').hidden = el('now').hidden = false;
+        el('pace').textContent = 'Checking every 15 seconds';
+        document.title = 'Still restarting';
+      }
+      // Not all at the same moment: everybody who waits comes back at once otherwise.
+      timer = setTimeout(check, (late ? LATER : SOON) * (0.75 + Math.random() / 2));
+    });
+  }
+
+  el('now').addEventListener('click', check);
+  // Browsers slow down the clock of a page nobody looks at.
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) check(); });
+  window.addEventListener('online', check);
+  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) el('mark').pauseAnimations();
+  timer = setTimeout(check, SOON * (0.75 + Math.random() / 2));
+})();
+</script>
+</body>
+</html>

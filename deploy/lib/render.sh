@@ -152,6 +152,8 @@ put_rendered() {
   esac
   # This one holds two passwords (lib/secrets.sh): never readable by others, not even briefly.
   case "$1" in */mm-postgres-init.sql) [ -e "$live" ] || ( umask 077; : > "$live" ) ;; esac
+  # And this one is read by nginx under a user of its own, also where root's umask is 077.
+  case "$1" in */restart-page.html) [ -e "$live" ] || ( umask 022; : > "$live" ) ;; esac
   if ! { cat "$2" > "$live" && cmp -s "$2" "$live"; }; then warn "could not write $live"; return 1; fi
   _note_sum .rendered "$1" "$(_sha256 "$2")"
 }

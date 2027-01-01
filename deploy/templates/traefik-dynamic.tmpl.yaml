@@ -78,6 +78,7 @@ http:
       service: mm-web
       middlewares:
       - security-headers
+      - restart-page
       tls:
         certResolver: production
       priority: 100
@@ -108,6 +109,7 @@ http:
       middlewares:
       - mm-landing-rewrite
       - security-headers
+      - restart-page
       tls:
         certResolver: production
       priority: 200
@@ -293,6 +295,18 @@ http:
           X-Frame-Options: ""
         contentSecurityPolicy: "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'"
 
+    # While mm-web is away, its pages answer with a page that says so and opens the right one when
+    # mm-web is back (restart-page.tmpl.html). The error code stays what it was. After
+    # security-headers in the list, so that this page gets those headers too.
+    # Only on routers of pages that people open. Apps ask the others, and they get the bare error
+    # as before. Not on mm-creator-frame: its headers forbid the style and the script of this page.
+    restart-page:
+      errors:
+        status:
+        - "502-504"
+        service: restart-page
+        query: /
+
     lnbits-strip:
       stripPrefix:
         prefixes:
@@ -371,6 +385,12 @@ http:
         servers:
         - url: http://mm-web:80
         passHostHeader: true
+
+    # A container of its own, so that it is there when mm-web is not.
+    restart-page:
+      loadBalancer:
+        servers:
+        - url: http://restart-page:80
 
     lnbits:
       loadBalancer:

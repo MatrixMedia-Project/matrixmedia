@@ -40,7 +40,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one that exists you do it. Until then new reports go into the room for alerts, if there is one. The first time it also tells
   of reports of people that Synapse has kept until now. How to try it: `docs/moderation/reports.md`.
 
+- **With a proxy of your own: the page shown during a restart** (below) has to be added there, otherwise people see your
+  proxy's bare error, as before. Serve `deploy/templates/restart-page.tmpl.html` for 502, 503 and 504 of mm-web's pages only,
+  keep the error code, and serve it from something that does not restart together with mm-web. The installer's own proxy
+  gets it with the upgrade, with one more small container (`restart-page`).
+
 ### Added
+- **While the server restarts, its web pages say so** instead of "Bad Gateway". The page looks every few seconds whether the
+  server is back and then opens the address that was asked for. After five minutes it says that it takes longer than usual.
+  Apps and programs get the same answers as before, and the error code stays, so monitoring still sees that the server is
+  away. Not covered: a restart of the proxy or of the whole machine, and the frame for other websites.
 - **A reported message can be deleted, and its pictures and files locked**, in Operator Console → Moderation. The page shows what was
   written and which files came with it, never a picture. Deleting takes the edits along and works for everybody in the channel,
   on other Matrix servers too. Nobody can load locked files from this server any more, nor the same file sent again; they are

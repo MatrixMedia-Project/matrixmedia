@@ -169,7 +169,7 @@ On the server:
 ```bash
 mmctl doctor; echo "doctor=$?"      # expect: "[mm] self-smoke passed" and doctor=0
 mmctl status                        # expect: every container "Up"; those with a health check "(healthy)"
-                                    #         (16 containers; 18 with --demo)
+                                    #         (17 containers; 19 with --demo)
 ls /etc/cron.d/matrixmedia-backup   # expect: the file (the nightly backup, 03:17)
 mmctl backup && mmctl check; echo "check=$?"   # expect: check=0 (it fails until a first backup exists)
 ```
@@ -319,7 +319,7 @@ After the human fixes something, run the **same** Step 2 command again (after a 
 | Back up | `mmctl backup` | Config, secrets, signing key and both databases → `/opt/mm/backups/`. `--media` adds uploads and recordings. Keeps 14 days. Runs every night by itself. |
 | Re-pull the installed release | `mmctl upgrade` | Backs up first, then pulls the **same** pinned images, brings the configuration files up to date, restarts and self-tests. `mmctl upgrade --dry-run` only says which files would change. If its last lines say files are NOT up to date, somebody edited them: show the human the names and ask, don't overwrite them. On a smoke failure it prints the restore command; ask the human before restoring. |
 | Move to a new release | `mmctl upgrade --to <tag>`, then `mmctl doctor` | Ask the human first, and read the "Upgrade notes" of every release in between ([changelog](../CHANGELOG.md)). Save a copy of `/opt/mm/.env`: lines the installer doesn't know are gone afterwards. `main` means the newest release. It downloads the tag (a wrong tag changes nothing), refuses an older release, backs up, then runs that release's installer with this install's settings. Configuration files the human edited are replaced; the installer names the copies it keeps (`<file>.mm-yours-<time>`), so pass those names on. On failure it prints the restore command; ask the human before restoring. |
-| Logs | `mmctl logs <service>` | Services: `traefik synapse postgres mm-postgres mm-core mm-switch mm-web mm-caption-worker mm-live-engine livekit livekit-egress livekit-ingress lk-jwt-service lk-redis coturn element-call`, with `--demo` also `mm-fakestripe lnbits` |
+| Logs | `mmctl logs <service>` | Services: `traefik synapse postgres mm-postgres mm-core mm-switch mm-web restart-page mm-caption-worker mm-live-engine livekit livekit-egress livekit-ingress lk-jwt-service lk-redis coturn element-call`, with `--demo` also `mm-fakestripe lnbits` |
 | Version | `grep '^MM_VERSION=' /opt/mm/versions.env` | `mmctl version` only names what was downloaded, which is `main` on a normal install. |
 | Stop / start | `mmctl stop`, `mmctl start` | Data is kept. |
 | Remove | `mmctl uninstall` keeps data; `--purge` deletes it | `--purge` asks for a typed `yes`. Needs the human's explicit consent. `/opt/mm` (including backups) stays until deleted. |

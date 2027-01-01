@@ -233,7 +233,7 @@ hint; `mmctl backup --nightly on` switches it on.
    matrix.example.com ◀───────┤ Synapse · mm-core · mm-switch · web SPAs · LiveKit
      call.example.com  ◀──────┤ Element Call
                               ▼
-        Postgres ×2 · Redis · coturn · lk-jwt · (fakestripe in demo)
+        Postgres ×2 · Redis · coturn · lk-jwt · restart-page · (fakestripe in demo)
 ```
 
 Everything runs on a private `mm_network`. Traefik publishes the web ports (80/443);
@@ -372,6 +372,8 @@ LiveKit key or secret at all, the route answers `503` and verifies nothing.
 
 - `mmctl doctor` — re-runs the health probes and points at the failing service.
 - `mmctl logs <svc>` — e.g. `mmctl logs synapse`, `mmctl logs traefik`.
+- "The server is restarting" on every web page, and it does not go away? That is the page Traefik
+  shows while `mm-web` does not answer: `mmctl logs mm-web`.
 - Certs not issuing? Check DNS resolves to this host and `:80`/`:443` are open,
   then `mmctl renew-certs`.
 - Admin credentials are written to `/opt/mm/admin.credentials` (mode 600).

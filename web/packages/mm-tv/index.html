@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!-- The page holds a secret. Its address has none, and no other site needs to know it. -->
+    <meta name="referrer" content="no-referrer" />
+    <title>MatrixMedia on TV</title>
+    <link rel="icon" href="data:," />
+    <!-- Google's library for pages on a TV. It has to come from there. -->
+    <script src="https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
+  </head>
+  <body>
+    <video id="picture" playsinline></video>
+    <canvas id="drawn" hidden></canvas>
+    <video id="unused" hidden></video>
+    <div id="screen"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

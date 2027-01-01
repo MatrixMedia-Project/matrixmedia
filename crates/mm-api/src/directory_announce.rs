@@ -39,6 +39,27 @@ async fn announceable(
     crate::catalogue::stream_catalogable(pool, &origin, matrix_room_id, &stream.host_user_id).await
 }
 
+/// The stream as stored now, or `None` when it may not be announced: gone,
+/// unreadable, or encrypted. A caller's copy can predate the encryption
+/// key, so the stored row decides (fail closed).
+async fn fresh_stream(
+    state: &SharedState,
+    stream: &mm_db::models::Stream,
+) -> Option<mm_db::models::Stream> {
+    match state
+        .db
+        .get_stream(&mm_core::types::StreamId(stream.id.clone()))
+        .await
+    {
+        Ok(Some(fresh)) if !fresh.e2ee_enabled => Some(fresh),
+        Ok(_) => None,
+        Err(e) => {
+            tracing::warn!(stream_id = %stream.id, error = %e, "directory announce skipped: stream lookup failed");
+            None
+        }
+    }
+}
+
 /// Announce a stream start into every configured directory room.
 /// `matrix_room_id` is the stream's own room. Returns the spawned task, if any
 /// (callers let it run; tests await it).
@@ -56,7 +77,10 @@ pub fn announce_started(
     let stream = stream.clone();
     let matrix_room_id = matrix_room_id.to_string();
     Some(tokio::spawn(async move {
-        if !announceable(&state, &stream, &matrix_room_id).await {
+        let Some(stream) = fresh_stream(&state, &stream).await else {
+            return;
+        };
+        if !stream.discoverable || !announceable(&state, &stream, &matrix_room_id).await {
             return;
         }
         let cfg = state.config();
@@ -127,6 +151,9 @@ fn announce_ended_regardless_of_switch(
                 tracing::warn!(stream_id = %stream.id, error = %e, "directory announce (ended) skipped: room lookup failed");
                 return;
             }
+        };
+        let Some(stream) = fresh_stream(&state, &stream).await else {
+            return;
         };
         if !announceable(&state, &stream, &matrix_room_id).await {
             return;

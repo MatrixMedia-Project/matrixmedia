@@ -1495,6 +1495,15 @@ pub trait Database: Send + Sync + 'static {
         room_id: &str,
     ) -> Result<FollowRoom, MMError>;
 
+    /// Record `room_id` as the follow room of a pair that has none. A room that is stored
+    /// already stays. Returns the one that is stored now.
+    async fn keep_follow_room(
+        &self,
+        follower_user_id: &str,
+        creator_user_id: &str,
+        room_id: &str,
+    ) -> Result<FollowRoom, MMError>;
+
     /// Look up the hidden personal follow room for a pair, if one exists.
     async fn get_follow_room(
         &self,

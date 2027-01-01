@@ -167,6 +167,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - the installer takes mm-core's own Synapse account off the limits, so that Synapse does not refuse. Everybody
     else stays limited. A new alert, `MMBotInvitesRefused`, says when it is missing;
   - "Enable MatrixMedia" in the dashboard answers 429 `MM_RATE_LIMITED` with the time to wait, not a server error.
+- **A follower has one room for the notices of a creator, never two.** Each follower is told of broadcasts and
+  recordings in a hidden room of their own, and the server makes it when it is needed first. When somebody followed
+  at the moment in which the creator's followers were being told, it made two, and the second took the place of the
+  first. Some notices went into the one, some into the other, and whoever unfollowed or was blocked stayed in one of
+  them. Now the first one counts, and the follower is taken out of the other. Second rooms from before stay as they
+  are.
 - **A new tier at a level whose tier was removed** ended in an error of the server (500). Now the answer says why it
   is refused (409 `MM_TIER_LIMIT_REACHED`): a level keeps its tier, so that nobody who still has it finds
   themselves on another one with another price.

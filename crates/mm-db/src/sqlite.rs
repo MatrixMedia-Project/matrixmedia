@@ -1656,6 +1656,17 @@ impl Database for SqliteDatabase {
         ))
     }
 
+    async fn keep_follow_room(
+        &self,
+        _follower_user_id: &str,
+        _creator_user_id: &str,
+        _room_id: &str,
+    ) -> Result<FollowRoom, MMError> {
+        Err(MMError::Internal(
+            "Follow rooms not available in SQLite mode".into(),
+        ))
+    }
+
     async fn get_follow_room(
         &self,
         _follower_user_id: &str,

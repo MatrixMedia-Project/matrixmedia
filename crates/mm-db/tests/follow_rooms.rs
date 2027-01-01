@@ -64,13 +64,18 @@ async fn follow_room_block_and_prefs_lifecycle() {
     assert_eq!(followers.len(), 1);
     assert_eq!(followers[0].user_id, fan);
 
-    // Room mapping: none yet, upsert, read back, replace, delete.
+    // Room mapping: none yet, upsert, read back, keep, replace, delete.
     assert!(db.get_follow_room(fan, creator).await.unwrap().is_none());
     let room = db
         .upsert_follow_room(fan, creator, "!room1:test")
         .await
         .expect("upsert room");
     assert_eq!(room.room_id, "!room1:test");
+    let room = db
+        .keep_follow_room(fan, creator, "!room2:test")
+        .await
+        .expect("keep room");
+    assert_eq!(room.room_id, "!room1:test", "the stored one stays");
     let room = db
         .upsert_follow_room(fan, creator, "!room2:test")
         .await
@@ -80,6 +85,11 @@ async fn follow_room_block_and_prefs_lifecycle() {
         .await
         .expect("delete room");
     assert!(db.get_follow_room(fan, creator).await.unwrap().is_none());
+    let room = db
+        .keep_follow_room(fan, creator, "!room3:test")
+        .await
+        .expect("first room");
+    assert_eq!(room.room_id, "!room3:test", "stored when there is none");
 
     // Blocks: not blocked, block, blocked, unblock.
     assert!(!db.is_blocked_by(creator, fan).await.unwrap());

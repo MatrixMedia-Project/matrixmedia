@@ -218,6 +218,38 @@ async fn the_end_of_a_stream_does_not_wait_for_the_followers() {
     release.send(true).unwrap();
 }
 
+/// Somebody follows while the followers are being told: both find no room of the follower yet,
+/// and both make one. The follower is told in one room, and stays in no other.
+#[tokio::test]
+async fn a_follower_has_one_room_also_when_two_are_made_at_the_same_time() {
+    let rig = rig_or_skip!();
+    let who = user("follower");
+    rig.s.db.follow_creator(&who, &rig.host).await.expect("follow");
+    let stream = rig.stream(None).await;
+    let recording = rig.s.recording(&stream, None).await;
+    let sent = |what: &str| -> Vec<String> {
+        let recorded = rig.s.homeserver.recorded();
+        recorded.into_iter().filter(|r| r.path.ends_with(what)).map(|r| r.path).collect()
+    };
+
+    let release = rig.s.homeserver.hold("/createRoom");
+    rig.end(&stream).await;
+    assert!(until(|| sent("/createRoom").len() == 1).await, "to tell the follower");
+    let follow = format!("/discover/follow/{}", urlencoding::encode(&rig.host));
+    let (status, body) = rig.s.call("POST", &follow, Some(&who), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(until(|| sent("/createRoom").len() == 2).await, "for the follow");
+    release.send(true).unwrap();
+
+    assert!(until(|| rig.videos("").len() == 2).await, "told in the channel and to the follower");
+    a_moment().await;
+    assert_eq!(rig.videos("").len(), 2, "and not once more");
+    let kept = rig.s.db.get_follow_room(&who, &rig.host).await.unwrap().expect("a room").room_id;
+    assert_eq!(rig.videos(&kept), [recording.id.clone()], "the follower in the room that is kept");
+    assert!(until(|| sent("/kick").len() == 1).await, "and taken out of one");
+    assert!(!sent("/kick")[0].contains(&kept), "which is the other");
+}
+
 /// The recording's own tier decides. It is stored with the strictest one when it starts, and
 /// the host may change it, so it can be above and below the stream's.
 #[tokio::test]

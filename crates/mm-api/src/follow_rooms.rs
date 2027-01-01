@@ -121,6 +121,10 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(10);
 /// Ensure the (follower, creator) follow room exists and the follower is
 /// invited into it. Returns the room id. Blocked followers are refused —
 /// this is also the follow-time block enforcement point.
+///
+/// The follow itself and the notices of a creator may get here at the same time and each make a
+/// room. The one that is stored first counts for all of them, and the follower is taken out of
+/// the other.
 pub async fn ensure_follow_room(
     db: &dyn Database,
     hs: &HomeserverClient,
@@ -147,9 +151,16 @@ pub async fn ensure_follow_room(
     let room_id = hs
         .create_room(&follow_room_body(follower_user_id, history_visible))
         .await?;
-    db.upsert_follow_room(follower_user_id, creator_user_id, &room_id)
-        .await?;
-    Ok(room_id)
+    let kept = db
+        .keep_follow_room(follower_user_id, creator_user_id, &room_id)
+        .await?
+        .room_id;
+    if kept != room_id {
+        let kick = hs.kick_user(&room_id, follower_user_id, Some("another room is used"));
+        let left = tokio::time::timeout(ANSWER_WITHIN, kick).await.is_ok_and(|kicked| kicked.is_ok());
+        tracing::info!(follower = %follower_user_id, creator = %creator_user_id, room_id = %room_id, kept = %kept, left, "follow room made twice, the first one is kept");
+    }
+    Ok(kept)
 }
 
 /// How a membership teardown should leave the follower in the room.

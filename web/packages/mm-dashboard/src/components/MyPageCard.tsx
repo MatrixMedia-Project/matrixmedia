@@ -8,11 +8,26 @@ export const MY_PAGE_COPY = {
   shown: 'Show my page to everybody',
   watch: 'Let people watch there without an account',
   about: 'A few words about you',
+  frame: 'Add to your web page',
   loadFailed: 'Could not load your page.',
   saveFailed: 'Could not save. Nothing has changed.',
   unavailable: 'This server has no pages for creators yet.',
 };
 const MAX_ABOUT = 300;
+
+/**
+ * The line of HTML that shows the tiers on a website of the creator's own. `null` for a name the
+ * proxy does not open to other sites (`mm-creator-frame` in deploy/templates/traefik-dynamic.tmpl.yaml).
+ */
+export function frameLine(address: string, isLight: boolean): string | null {
+  const url = new URL(address);
+  const name = decodeURIComponent(url.pathname.split('/').pop() ?? '');
+  if (!/^[.]*[\w=+-][\w.=+-]*$/.test(name)) return null;
+  // The name as it is: the proxy does not decode `=` and `+`, and an address may hold them.
+  const src = url.href.replace(/creator\/[^/]*$/, `frame/${name}`) + (isLight ? '?light' : '');
+  const style = 'width:100%;height:640px;border:0;border-radius:12px';
+  return `<iframe src="${src}" title="${name} on MatrixMedia" loading="lazy" style="${style}"></iframe>`;
+}
 
 /** A creator's own page on this server, on Profile: whether it is there, and what it says. */
 export function MyPageCard() {
@@ -22,6 +37,7 @@ export function MyPageCard() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
+  const [isLight, setLight] = useState(false);
 
   const load = useCallback(async () => {
     setPhase('loading');
@@ -56,15 +72,17 @@ export function MyPageCard() {
     }
   }
 
-  async function copy(address: string) {
+  async function copy(text: string) {
     setError('');
     try {
-      await navigator.clipboard.writeText(address);
+      await navigator.clipboard.writeText(text);
       setMessage('Copied.');
     } catch {
       setMessage('Your browser does not allow copying here.');
     }
   }
+
+  const line = page?.shown && page.address ? frameLine(page.address, isLight) : null;
 
   return (
     <section className="card cc-card my-page-card" aria-labelledby="my-page-title">
@@ -161,6 +179,28 @@ export function MyPageCard() {
               {saving ? 'Saving…' : 'Save'}
             </button>
           </div>
+
+          {line && (
+            <fieldset className="my-page-frame">
+              <legend>{MY_PAGE_COPY.frame}</legend>
+              <p className="cc-desc">
+                Put this line where your tiers should be. It works on every site where you can add HTML. Every button
+                there opens your page here. If it is too low for all your tiers, make 640 larger.
+              </p>
+              <code className="my-page-line">{line}</code>
+              <div className="cc-row">
+                <button type="button" className="btn btn-primary" onClick={() => void copy(line)}>
+                  Copy the line
+                </button>
+                {[false, true].map((light) => (
+                  <label key={String(light)} className="checkbox-row">
+                    <input type="radio" name="my-page-look" checked={isLight === light} onChange={() => setLight(light)} />
+                    <span>{light ? 'Light' : 'Dark'}</span>
+                  </label>
+                ))}
+              </div>
+            </fieldset>
+          )}
           <div aria-live="polite" className="cc-status">
             {message && <span>{message}</span>}
             {error && (

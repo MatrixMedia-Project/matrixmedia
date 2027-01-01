@@ -104,7 +104,7 @@ for svc_name, svc in (load(compose).get('services') or {}).items():
         service = labels.get(f'traefik.http.routers.{n}.service', default)
         routers.append((n + '@docker', rule, int(prio) if prio else None, service))
 
-TOKEN = re.compile(r'\s+|&&|\|\||!|\(|\)|(Host|PathPrefix|Path)\(`([^`]*)`\)')
+TOKEN = re.compile(r'\s+|&&|\|\||!|\(|\)|(Host|PathPrefix|PathRegexp|Path)\(`([^`]*)`\)')
 def to_py(rule):
     out, pos = [], 0
     while pos < len(rule):
@@ -119,13 +119,15 @@ def to_py(rule):
             out.append(f'(path == {arg!r})')
         elif kind == 'PathPrefix':
             out.append(f'path.startswith({arg!r})')
+        elif kind == 'PathRegexp':
+            out.append(f'bool(re.search({arg!r}, path))')
         else:
             out.append({'&&': ' and ', '||': ' or ', '!': ' not '}.get(tok, tok))
     return ''.join(out)
 
 hits = [(prio if prio is not None else len(rule), name, service)
         for name, rule, prio, service in routers
-        if eval(to_py(rule), {}, {'host': host, 'path': path})]
+        if eval(to_py(rule), {'re': re}, {'host': host, 'path': path})]
 if not hits:
     print('NONE')
 else:
@@ -187,6 +189,28 @@ EOF
 /_mm/switch/api/streams mm-switch mm-switch
 /_mm/lnbits/api lnbits lnbits
 EOF
+}
+
+@test "only the frame of a creator has the route without X-Frame-Options" {
+  python3 -c "import yaml" 2>/dev/null || skip "pyyaml not installed"
+  while read -r path want; do
+    run _route matrix.example.com "$path"
+    [ "$output" = "mm-web $want@file" ] || { echo "$path -> $output, expected $want"; return 1; }
+  done <<'EOT'
+/_mm/viewer/frame/nova mm-creator-frame
+/_mm/viewer/frame/ mm-web
+/_mm/viewer/frame/nova/x mm-web
+/_mm/viewer/frame/.. mm-web
+/_mm/viewer/creator/nova mm-web
+/_mm/dashboard/ mm-web
+/_mm/studio/ mm-web
+EOT
+  # No other route uses what takes the header away.
+  python3 - "$DEPLOY_ROOT/templates/traefik-dynamic.tmpl.yaml" <<'EOT'
+import sys, yaml
+http = yaml.safe_load(open(sys.argv[1]))['http']
+assert [n for n, r in http['routers'].items() if 'creator-frame' in r.get('middlewares', [])] == ['mm-creator-frame']
+EOT
 }
 
 @test "every service the proxy sends to is on the proxy's network" {

@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { signOut } from '../api/creatorPage';
-import { CreatorPage, forWhom, span } from './CreatorPage';
+import { forWhom, span } from '../components/creator/words';
+import { CreatorPage } from './CreatorPage';
 
 const NOVA = {
   user_id: '@nova:mm.example',

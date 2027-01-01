@@ -57,6 +57,13 @@ Operators can take graduated action depending on severity:
   message are locked: nobody can load them from this server any more, also when
   the same file is sent again. Other Matrix servers delete the message too, but
   keep a file that somebody there has loaded before.
+- **Blocking a channel** *(reversible)* — no broadcasts, recordings or
+  subscriptions in it any more, and it leaves the search and the Feed. People can
+  go on writing in it.
+- **Closing a channel** — everybody of this server is taken out of it, and nobody
+  of this server can enter it again. This cannot be undone. People of other
+  Matrix servers can go on in it without us. Subscriptions to the channel are not
+  renewed; what is paid stays with its creator.
 - **Locking all files of an account** — everything it has uploaded to this
   server, also in encrypted chats.
 - **Account suspension** *(reversible)* — a suspended account can still sign in

@@ -340,6 +340,7 @@ pub async fn eligible_recordings(
                            WHERE u.user_id = s.host_user_id AND u.suspended)
            AND NOT EXISTS (SELECT 1 FROM mm_room_config c
                            WHERE c.matrix_room_id = m.matrix_room_id AND NOT c.mm_enabled)
+           AND NOT EXISTS (SELECT 1 FROM mm_blocked_channels b WHERE b.room_id = m.matrix_room_id)
            AND EXISTS (SELECT 1 FROM mm_public_catalogue ch
                        WHERE ch.origin_server = $3 AND ch.kind = 'room'
                          AND ch.resource_id = m.matrix_room_id)
@@ -466,13 +467,16 @@ pub async fn local_matrix_room_ids(
     Ok(rows.into_iter().map(|r| r.0).collect())
 }
 
-/// Rooms whose MatrixMedia switch is off (`mm_room_config.mm_enabled = false`).
-/// A room without a config row counts as enabled.
+/// Rooms whose MatrixMedia switch is off (`mm_room_config.mm_enabled = false`), and
+/// those that an operator has blocked. A room without a config row counts as enabled.
 pub async fn mm_disabled_room_ids(
     pool: &PgPool,
 ) -> Result<std::collections::HashSet<String>, MMError> {
     let rows: Vec<(String,)> =
-        sqlx::query_as("SELECT matrix_room_id FROM mm_room_config WHERE NOT mm_enabled")
+        sqlx::query_as(
+            "SELECT matrix_room_id FROM mm_room_config WHERE NOT mm_enabled
+             UNION SELECT room_id FROM mm_blocked_channels",
+        )
             .fetch_all(pool)
             .await
             .map_err(db_err)?;
@@ -519,6 +523,23 @@ pub async fn tombstone_host(pool: &PgPool, origin: &str, user_id: &str) -> Resul
         n += 1;
     }
     Ok(n)
+}
+
+/// Tombstone a channel and everything in it: broadcasts and recordings.
+pub async fn tombstone_room(pool: &PgPool, origin: &str, matrix_room_id: &str) -> Result<(), MMError> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT kind, resource_id FROM mm_public_catalogue
+         WHERE origin_server = $1 AND (room_id = $2 OR (kind = 'room' AND resource_id = $2))",
+    )
+    .bind(origin)
+    .bind(matrix_room_id)
+    .fetch_all(pool)
+    .await
+    .map_err(db_err)?;
+    for (kind, resource_id) in &rows {
+        tombstone(pool, origin, kind, resource_id).await?;
+    }
+    Ok(())
 }
 
 /// Remove an entry (stream ended, hidden, suspended, unlisted) and

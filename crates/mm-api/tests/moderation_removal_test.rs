@@ -37,7 +37,7 @@ fn far_user() -> String {
 /// A channel of room version `version`, with the bot at `bot_level` in it (`None`: without it).
 fn channel(s: &ApiServer, version: &str, bot_level: Option<i64>) -> String {
     let id = format!("!{}:hs", Uuid::new_v4().simple());
-    let room = Room { version: version.into(), bot_level };
+    let room = Room { version: version.into(), bot_level, ..Room::default() };
     s.homeserver.with_chat(|c| c.rooms.insert(id.clone(), room));
     id
 }

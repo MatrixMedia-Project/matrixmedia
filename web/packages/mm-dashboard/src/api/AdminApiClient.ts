@@ -43,6 +43,7 @@ import type {
   ModerationActionListResponse,
   ModerationActionResponse,
   ReportedContent,
+  ReportedChannel,
   ApplyModerationActionBody,
   SettingsState,
   SettingsPatchBody,
@@ -740,9 +741,9 @@ export async function setReportStatus(
   );
 }
 
-/** What a reported message says and which files came with it. */
-export async function getReportedContent(id: string): Promise<ReportedContent> {
-  return request<ReportedContent>(
+/** What a reported message says and which files came with it, or what channel was reported. */
+export async function getReportedContent(id: string): Promise<ReportedContent | ReportedChannel> {
+  return request<ReportedContent | ReportedChannel>(
     `/moderation/reports/${encodeURIComponent(id)}/content`,
     {},
     MODERATION_TIMEOUT_MS,

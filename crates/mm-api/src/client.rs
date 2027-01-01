@@ -757,6 +757,8 @@ pub(crate) async fn create_stream_record(
 
     // Only a joined member of a real room goes live in it (SEARCH-18). Runs before
     // any Matrix call or write below.
+    // The block first: nobody is in a closed channel any more, and "not a member" would not say why.
+    crate::channels::refuse_if_blocked(&state.db_pool, Some(matrix_room_id)).await?;
     crate::access::require_joined_room(&cfg, &host_user_id.0, matrix_room_id).await?;
 
     // Per-room stream-host permission check (no-op when room is in 'open' mode).
@@ -936,6 +938,11 @@ pub(crate) async fn create_stream_record(
     {
         crate::moderation::actuate_force_stop_stream(state, &stream.id).await?;
         return Err(MMError::api(ErrorCode::Forbidden, "account suspended").into());
+    }
+    // The same with a channel that is blocked meanwhile.
+    if let Err(blocked) = crate::channels::refuse_if_blocked(&state.db_pool, Some(matrix_room_id)).await {
+        crate::moderation::actuate_force_stop_stream(state, &stream.id).await?;
+        return Err(blocked.into());
     }
 
     Ok(CreatedStreamRecord {
@@ -3123,6 +3130,9 @@ async fn resume_stream(
     if stream.status == "ended" {
         return Err(MMError::api(ErrorCode::StreamEnded, "stream has ended").into());
     }
+    let channel = state.db.get_room(stream.room_id).await?;
+    let channel = channel.as_ref().map(|room| room.matrix_room_id.as_str());
+    crate::channels::refuse_if_blocked(&state.db_pool, channel).await?;
 
     // Reconstruct the EXISTING SFU room (sfu_room_id stores the LiveKit room
     // NAME), so the re-issued host token references the same room viewers are

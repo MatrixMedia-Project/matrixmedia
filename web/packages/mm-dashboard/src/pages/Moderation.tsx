@@ -6,6 +6,7 @@ import type {
   ModerationActionType,
   ModerationTargetType,
   ReportedContent,
+  ReportedChannel as Channel,
 } from '../types';
 import {
   listReports,
@@ -18,6 +19,7 @@ import {
 import { PageHeader } from '../components/PageHeader';
 import { DataTable } from '../components/studio/DataTable';
 import { StatusPill } from '../components/studio/StatusPill';
+import { ReportedChannel } from './ReportedChannel';
 import { ReportedMessage } from './ReportedMessage';
 
 // ---------------------------------------------------------------------------
@@ -86,16 +88,18 @@ export type ModerationActionDef =
  *   - stream     → Force-stop
  *   - recording  → Hide / Unhide / Delete
  *   - event      → Delete message, Lock / Unlock its files: what `content` says is possible
+ *   - room       → Block / Unblock, Close, Lock all files: what `content` says is possible
  *   - user (or any report carrying a reported_user_id) → Suspend / Unsuspend / Lock files / Deactivate
  *   - any        → Done / Dismiss
  */
 export function actionsForReport(
   report: ModerationReport,
-  content?: ReportedContent | null,
+  content?: ReportedContent | Channel | null,
 ): ModerationActionDef[] {
   const defs: ModerationActionDef[] = [];
 
-  if (report.target_type === 'event' && content) {
+  if (content && 'can_act' in content) defs.push(...actionsForChannel(report.target_id, content));
+  if (report.target_type === 'event' && content && 'versions' in content) {
     const on = { kind: 'action', targetType: 'event', targetId: report.target_id } as const;
     const has = (state: string) => content.files.some((file) => file.state === state);
     const others = content.files.filter(
@@ -229,6 +233,65 @@ export function actionsForReport(
   return defs;
 }
 
+function actionsForChannel(id: string, channel: Channel): ModerationActionDef[] {
+  if (!channel.can_act) return [];
+  const on = { kind: 'action', targetType: 'room', targetId: id } as const;
+  const defs: ModerationActionDef[] = [];
+  const paid =
+    channel.subscribers > 0
+      ? ` ${channel.subscribers} subscription${channel.subscribers === 1 ? '' : 's'} to this channel will not renew. What is paid stays paid.`
+      : '';
+  if (channel.state === 'open') {
+    defs.push({
+      ...on,
+      label: 'Block channel',
+      actionType: 'block_channel',
+      danger: true,
+      hint:
+        'People can go on writing in it, but MatrixMedia is out of it: no broadcasts, its recordings are not shown, ' +
+        'it leaves the search and the Feed, and nobody can subscribe to it. This can be undone here, not by its owner.' +
+        paid,
+    });
+  }
+  if (channel.state === 'blocked') {
+    defs.push({
+      ...on,
+      label: 'Unblock channel',
+      actionType: 'unblock_channel',
+      hint:
+        'Broadcasts are possible again, and its recordings are shown again, except what is hidden for another ' +
+        'reason. Also the recording of a broadcast that the block has ended stays hidden. ' +
+        'Subscriptions have to be started again by those who pay.',
+    });
+  }
+  // For these the Matrix server has to answer.
+  if (channel.silent) return defs;
+  if (channel.state !== 'closed') {
+    defs.push({
+      ...on,
+      label: 'Close channel',
+      actionType: 'close_channel',
+      danger: true,
+      hint:
+        'FOR GOOD: nobody can open this channel again. Everybody of this server is taken out of it and told that ' +
+        'it is closed, not why. Nobody of this server can enter it any more. People of other servers can go on in ' +
+        'it. Nothing that was written is deleted.' +
+        (channel.state === 'open' ? paid : ''),
+    });
+  }
+  defs.push({
+    ...on,
+    label: 'Lock all its files',
+    actionType: 'lock_channel_files',
+    danger: true,
+    hint:
+      'Nobody can load the pictures and files of this channel from this server any more, also where the same file ' +
+      'was sent elsewhere. Only files that their sender has uploaded, so no forwarded ones. They are not deleted. ' +
+      'No button here undoes that.',
+  });
+  return defs;
+}
+
 // ---------------------------------------------------------------------------
 // Presentation helpers
 // ---------------------------------------------------------------------------
@@ -329,7 +392,7 @@ export function Moderation() {
   const [detailReport, setDetailReport] = useState<ModerationReport | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   // By report, so that a slow answer never stands at another one.
-  const [reported, setReported] = useState<Record<string, ReportedContent | Error>>({});
+  const [reported, setReported] = useState<Record<string, ReportedContent | Channel | Error>>({});
 
   // Action dialog
   const [pendingAction, setPendingAction] = useState<ModerationActionDef | null>(null);
@@ -359,7 +422,7 @@ export function Moderation() {
     setDetailActions([]);
     setReported(({ [report.id]: _, ...others }) => others);
     setDetailLoading(true);
-    if (report.target_type === 'event') {
+    if (report.target_type === 'event' || report.target_type === 'room') {
       getReportedContent(report.id)
         .catch((err: unknown) => (err instanceof Error ? err : new Error('no answer')))
         .then((content) => setReported((all) => ({ ...all, [report.id]: content })));
@@ -442,7 +505,7 @@ export function Moderation() {
     <div>
       <PageHeader
         title="Moderation"
-        description="Abuse reports from Matrix and MatrixMedia. Triage the queue, then act on the reported message, stream, recording, or user. Reports about the safety of a child come first. Every action records a reason."
+        description="Abuse reports from Matrix and MatrixMedia. Triage the queue, then act on the reported message, channel, stream, recording, or user. Reports about the safety of a child come first. Every action records a reason."
       />
 
       {/* Toolbar: status tabs + sync */}
@@ -624,7 +687,13 @@ export function Moderation() {
             </dl>
 
             {detailReport.target_type === 'event' && (
-              <ReportedMessage content={content} author={detailReport.reported_user_id} />
+              <ReportedMessage
+                content={content && 'can_act' in content ? null : content}
+                author={detailReport.reported_user_id}
+              />
+            )}
+            {detailReport.target_type === 'room' && (
+              <ReportedChannel channel={content && 'versions' in content ? null : content} />
             )}
 
             {/* The drawer covers the page, so what came of an action is said here. */}

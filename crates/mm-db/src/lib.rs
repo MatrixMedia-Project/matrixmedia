@@ -1,4 +1,5 @@
 pub mod announcements;
+pub mod blocked_channels;
 pub mod captions_db;
 pub mod catalog_db;
 pub mod ends_db;
@@ -498,6 +499,10 @@ async fn run_pg_migrations_locked(
             "V098_kept_messages",
             include_str!("../migrations/V098__kept_messages.sql"),
         ),
+        (
+            "V099_blocked_channels",
+            include_str!("../migrations/V099__blocked_channels.sql"),
+        ),
     ];
 
     // ── Apply-once bookkeeping ───────────────────────────────────────────────
@@ -550,15 +555,15 @@ async fn run_pg_migrations_locked(
         // DDL), each is recorded as it goes, and the database heals itself — which is what
         // the old always-rerun runner did well and this must not lose.
         //
-        // UPDATE THIS PROBE when adding a migration past V098. (V098's last statement
-        // creates the mm_moderation_kept_messages table; it did not exist before, so
+        // UPDATE THIS PROBE when adding a migration past V099. (V099's last statement
+        // creates the mm_locked_channel_files table; it did not exist before, so
         // its presence alone proves the migration ran to completion.)
         //
         let fully_migrated: Option<String> = sqlx::query_scalar(
             "SELECT tablename::text
                FROM pg_tables
               WHERE schemaname = 'public'
-                AND tablename  = 'mm_moderation_kept_messages'",
+                AND tablename  = 'mm_locked_channel_files'",
         )
         .fetch_optional(pool)
         .await

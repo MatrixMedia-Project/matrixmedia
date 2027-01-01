@@ -145,6 +145,10 @@ export type ModerationActionType =
   | 'delete_message'
   | 'lock_files'
   | 'unlock_files'
+  | 'block_channel'
+  | 'unblock_channel'
+  | 'close_channel'
+  | 'lock_channel_files'
   | 'suspend_user'
   | 'unsuspend_user'
   | 'lock_user_files'
@@ -215,6 +219,31 @@ export interface ReportedContent {
   /** Files whose address cannot be read. They cannot be locked from here. */
   odd_files: number;
   can_delete: boolean;
+  why_not: string | null;
+}
+
+/** What a reported channel is, and whether something can be done about it. */
+export interface ReportedChannel {
+  /** `closing`: the Matrix server has begun, and not everybody is out yet. */
+  state: 'open' | 'blocked' | 'closing' | 'closed' | 'unknown';
+  name: string | null;
+  topic: string | null;
+  creator: string | null;
+  /** Everybody in it, and those of this server. */
+  people: number | null;
+  people_here: number | null;
+  public: boolean | null;
+  encrypted: boolean | null;
+  /** Running now. */
+  broadcasts: number;
+  recordings: number;
+  /** Who pays for this channel, or has a free tier of it. */
+  subscribers: number;
+  /** Subscriptions to a blocked channel that could not be stopped yet. */
+  renewing: number;
+  /** Why the Matrix server says nothing about it. It can be blocked all the same. */
+  silent: string | null;
+  can_act: boolean;
   why_not: string | null;
 }
 

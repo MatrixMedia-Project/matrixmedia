@@ -38,10 +38,31 @@ pub struct File {
     pub hash: String,
 }
 
+#[derive(Default)]
 pub struct Room {
     pub version: String,
     /// The level of the bot there. `None`: it is not in the room.
     pub bot_level: Option<i64>,
+    pub name: Option<String>,
+    /// Who is in it, from this server and from others.
+    pub here: Vec<String>,
+    pub elsewhere: Vec<String>,
+    pub addresses: Vec<String>,
+    pub public: bool,
+    /// Nobody of this server gets in.
+    pub blocked: bool,
+    /// What was written in it when it was made as a notice.
+    pub notice: Option<String>,
+}
+
+/// A channel on its way out (`DELETE v2/rooms/{id}`).
+struct Closing {
+    room: String,
+    done: Value,
+    /// So often it says that it is not ready.
+    looks_left: usize,
+    /// It waits for its turn. Asked by the channel, Synapse does not name it then.
+    waits: bool,
 }
 
 pub struct Chat {
@@ -60,6 +81,15 @@ pub struct Chat {
     pub broken: Option<String>,
     /// Synapse before 1.140 cannot show a message as it was sent.
     pub knows_fetch_event: bool,
+    /// Closing a channel takes so many looks.
+    pub closing_takes: usize,
+    /// These stay in a channel that is closed.
+    pub stuck: HashSet<String>,
+    /// Synapse does not begin to close a channel.
+    pub refuses_to_close: bool,
+    /// It has other channels to close first.
+    pub closing_waits: bool,
+    closings: Vec<Closing>,
 }
 
 type Answer = (StatusCode, Value);
@@ -85,6 +115,11 @@ impl Chat {
             sent_meanwhile: Vec::new(),
             broken: None,
             knows_fetch_event: true,
+            closing_takes: 0,
+            stuck: HashSet::new(),
+            refuses_to_close: false,
+            closing_waits: false,
+            closings: Vec::new(),
         }
     }
 
@@ -110,7 +145,20 @@ impl Chat {
             }
             return self.admin(method, rest, rec);
         }
+        if let Some(address) = path.strip_prefix("/_matrix/client/v3/directory/room/").filter(|_| method == "DELETE") {
+            let room = self.rooms.values_mut().find(|r| r.addresses.iter().any(|a| a == address));
+            return Some(match room {
+                Some(room) => {
+                    room.addresses.retain(|a| a != address);
+                    (StatusCode::OK, json!({}))
+                }
+                None => not_found("Room alias not found"),
+            });
+        }
         let (room, rest) = path.strip_prefix("/_matrix/client/v3/rooms/")?.split_once('/')?;
+        if (method, rest) == ("GET", "aliases") {
+            return Some((StatusCode::OK, json!({ "aliases": self.rooms.get(room)?.addresses })));
+        }
         let bot_level = self.rooms.get(room)?.bot_level;
         if rec.as_user().as_deref() != Some(self.bot.as_str()) {
             return None;
@@ -129,6 +177,10 @@ impl Chat {
         match rest.strip_prefix("state/")? {
             state if state == format!("m.room.member/{}", self.bot) => {
                 Some((StatusCode::OK, json!({ "membership": "join" })))
+            }
+            "m.room.join_rules/" if method == "PUT" => {
+                self.rooms.get_mut(room)?.public = rec.body["join_rule"] == "public";
+                Some((StatusCode::OK, json!({ "event_id": "$rules" })))
             }
             "m.room.power_levels/" => {
                 Some((StatusCode::OK, json!({ "users": { self.bot.as_str(): level } })))
@@ -159,13 +211,53 @@ impl Chat {
             ("GET", ["server_version"]) => (StatusCode::OK, json!({ "server_version": self.synapse })),
             ("GET", ["rooms", room, "context", id]) => self.context(room, id),
             ("GET", ["rooms", room, "messages"]) => {
-                let from = asked("from").unwrap().parse().unwrap();
+                // Without a place it begins with the newest.
+                let from = asked("from").map_or(self.messages.len(), |f| f.parse().unwrap());
                 let limit = asked("limit").unwrap().parse().unwrap();
-                let wanted = serde_json::from_str(&asked("filter").unwrap()).unwrap();
-                self.page(room, asked("dir").unwrap() == "b", from, limit, &wanted)
+                let wanted = asked("filter").map(|f| serde_json::from_str(&f).unwrap());
+                self.page(room, asked("dir").unwrap() == "b", from, limit, wanted.as_ref())
             }
+            ("GET", ["rooms", "delete_status", id]) => self.look_at_closing(id),
+            ("GET", ["rooms", room, "delete_status"]) => {
+                let of_it = self.closings.iter().enumerate().filter(|(_, c)| c.room == *room && !c.waits);
+                let results: Vec<Value> = of_it.map(|(n, c)| status_of(n, c)).collect();
+                if results.is_empty() {
+                    return Some(not_found("No delete task for room_id found"));
+                }
+                (StatusCode::OK, json!({ "results": results }))
+            }
+            ("GET", ["rooms", room, "block"]) => {
+                let blocked = self.rooms.get(*room).is_some_and(|r| r.blocked);
+                (StatusCode::OK, json!({ "block": blocked }))
+            }
+            ("PUT", ["rooms", room, "block"]) => {
+                if let Some(room) = self.rooms.get_mut(*room) {
+                    room.blocked = rec.body["block"] == true;
+                }
+                (StatusCode::OK, rec.body.clone())
+            }
+            ("DELETE", ["rooms", _]) if self.refuses_to_close => {
+                (StatusCode::BAD_REQUEST, json!({ "errcode": "M_UNKNOWN", "error": "Not now" }))
+            }
+            ("DELETE", ["rooms", room]) => self.close(room, &rec.body),
+            ("GET", ["rooms", room, "members"]) => match self.rooms.get(*room) {
+                Some(found) => {
+                    let all = [found.here.as_slice(), found.elsewhere.as_slice()].concat();
+                    (StatusCode::OK, json!({ "total": all.len(), "members": all }))
+                }
+                None => not_found("Room not found"),
+            },
             ("GET", ["rooms", room]) => match self.rooms.get(*room) {
-                Some(found) => (StatusCode::OK, json!({ "room_id": room, "version": found.version })),
+                Some(found) => (
+                    StatusCode::OK,
+                    json!({
+                        "room_id": room, "version": found.version, "name": found.name, "topic": null,
+                        "creator": found.here.first(), "encryption": null,
+                        // Statistics. They come late, or never.
+                        "joined_members": 0, "joined_local_members": 0,
+                        "join_rules": if found.public { "public" } else { "invite" },
+                    }),
+                ),
                 None => not_found("Room not found"),
             },
             // As it was sent, also after it was deleted, and without a word about that.
@@ -268,9 +360,11 @@ impl Chat {
     }
 
     /// Two at a time, whatever was asked for, and after the last one an empty page.
-    fn page(&self, room: &str, back: bool, from: usize, limit: usize, wanted: &Value) -> Answer {
+    fn page(&self, room: &str, back: bool, from: usize, limit: usize, wanted: Option<&Value>) -> Answer {
         assert!(limit > 0);
-        let is_in = |list: &str, what: &str| wanted[list].as_array().unwrap().iter().any(|v| v == what);
+        let is_in = |list: &str, what: &str| {
+            wanted.is_none_or(|w| w[list].as_array().unwrap().iter().any(|v| v == what))
+        };
         let all = self.messages.iter().enumerate();
         let others: Box<dyn Iterator<Item = (usize, &Message)>> =
             if back { Box::new(all.take(from).rev()) } else { Box::new(all.skip(from)) };
@@ -285,6 +379,53 @@ impl Chat {
         }
         page["chunk"] = chunk.into_iter().map(|(_, m)| m).collect();
         (StatusCode::OK, page)
+    }
+
+    /// Takes everybody of this server out. Synapse says "complete" also of a channel that it does not
+    /// know, and it names a suspended member as one who could not be taken out, although they are.
+    fn close(&mut self, room: &str, order: &Value) -> Answer {
+        assert_eq!((&order["block"], &order["purge"]), (&json!(true), &json!(false)), "nothing is deleted");
+        let id = self.closings.len();
+        let mut done = json!({ "kicked_users": [], "failed_to_kick_users": [], "local_aliases": [], "new_room_id": null });
+        if let Some(found) = self.rooms.get_mut(room) {
+            found.blocked = true;
+            found.name = None;
+            let (stay, go): (Vec<String>, Vec<String>) =
+                std::mem::take(&mut found.here).into_iter().partition(|who| self.stuck.contains(who));
+            let (not_moved, moved): (Vec<String>, Vec<String>) =
+                go.into_iter().partition(|who| self.suspended.contains(who));
+            found.here = stay.clone();
+            let addresses = std::mem::take(&mut found.addresses);
+            let notice = format!("!notice-{id}-{}", room.trim_start_matches('!'));
+            done = json!({
+                "kicked_users": moved, "failed_to_kick_users": ([stay, not_moved].concat()),
+                "local_aliases": addresses, "new_room_id": notice,
+            });
+            let new = Room {
+                version: "12".into(),
+                bot_level: Some(100),
+                name: order["room_name"].as_str().map(str::to_owned),
+                here: moved,
+                addresses,
+                public: true,
+                notice: order["message"].as_str().map(str::to_owned),
+                ..Room::default()
+            };
+            assert_eq!(order["new_room_user_id"], json!(self.bot));
+            self.rooms.insert(notice, new);
+        }
+        self.closings.push(Closing { room: room.into(), done, looks_left: self.closing_takes, waits: self.closing_waits });
+        (StatusCode::OK, json!({ "delete_id": id.to_string() }))
+    }
+
+    fn look_at_closing(&mut self, id: &str) -> Answer {
+        let Some((n, closing)) = id.parse().ok().and_then(|n: usize| Some((n, self.closings.get_mut(n)?))) else {
+            return not_found("delete id not found");
+        };
+        let status = status_of(n, closing);
+        closing.looks_left = closing.looks_left.saturating_sub(1);
+        closing.waits = false;
+        (StatusCode::OK, status)
     }
 
     fn delete_as_author(&mut self, who: &str, body: &Value) -> Answer {
@@ -319,6 +460,17 @@ fn whole(m: &Message) -> Value {
     json!({
         "event_id": m.id, "room_id": m.room, "sender": m.author, "origin_server_ts": m.sent_at,
         "type": m.kind, "content": m.content,
+    })
+}
+
+fn status_of(id: usize, closing: &Closing) -> Value {
+    json!({
+        "delete_id": id.to_string(), "room_id": closing.room, "shutdown_room": closing.done,
+        "status": match closing {
+            Closing { waits: true, .. } => "scheduled",
+            Closing { looks_left: 0, .. } => "complete",
+            _ => "active",
+        },
     })
 }
 

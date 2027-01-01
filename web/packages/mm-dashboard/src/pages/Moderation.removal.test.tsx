@@ -158,8 +158,8 @@ describe('the open report', () => {
     expect(screen.queryByText('Delete message')).toBeNull();
   });
 
-  it('asks nothing about a report that is not about a message', async () => {
-    await show(content(), report({ target_type: 'room' }));
+  it('asks nothing about a report of a person', async () => {
+    await show(content(), report({ target_type: 'user' }));
     await screen.findByText('Done');
     expect(api.getReportedContent).not.toHaveBeenCalled();
   });
@@ -236,7 +236,7 @@ describe('the open report', () => {
   });
 
   it('"Done" is not "Dismiss"', async () => {
-    await show(content(), report({ target_type: 'room' }));
+    await show(content(), report({ target_type: 'user' }));
     await confirm('Done', 'told the team of the channel');
     await waitFor(() =>
       expect(api.setReportStatus).toHaveBeenCalledWith('rep_1', 'actioned', 'told the team of the channel'),

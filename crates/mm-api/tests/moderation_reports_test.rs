@@ -7,6 +7,8 @@
 mod api_server;
 #[path = "support/stub_homeserver.rs"]
 mod stub_homeserver;
+#[path = "support/stub_mail_server.rs"]
+mod stub_mail_server;
 #[path = "support/stub_sfu.rs"]
 mod stub_sfu;
 
@@ -404,16 +406,119 @@ async fn a_message_that_does_not_get_through_is_sent_again() {
 /// Two servers on one database look at the same moment: one of them tells it.
 #[tokio::test]
 async fn two_servers_do_not_tell_the_same() {
-    use mm_db::moderation_db::take_untold;
+    use mm_db::moderation_db::{hand_out, take_for};
     let (s, _turn) = server_or_skip!();
     s.homeserver.add_reports("event_reports", [message_report(1)]);
     s.admin_post("/moderation/reports/sync", json!({})).await;
+    let way = "person:@ana:hs".to_owned();
+    hand_out(&s.pool, std::slice::from_ref(&way)).await.unwrap();
     let (mut one, mut other) = (s.pool.begin().await.unwrap(), s.pool.begin().await.unwrap());
-    assert_eq!(take_untold(&mut one).await.unwrap().len(), 1);
-    assert_eq!(take_untold(&mut other).await.unwrap().len(), 0, "without waiting");
+    assert_eq!(take_for(&mut one, &way).await.unwrap().len(), 1);
+    assert_eq!(take_for(&mut other, &way).await.unwrap().len(), 0, "without waiting");
     // The first one did not get its message through.
     one.rollback().await.unwrap();
-    assert_eq!(take_untold(&mut other).await.unwrap().len(), 1);
+    assert_eq!(take_for(&mut other, &way).await.unwrap().len(), 1);
+}
+
+/// Names who is told from now on.
+fn tell_whom(s: &ApiServer, accounts: &[&str], mail: Option<(&str, &str)>) {
+    let mut config = (*s.state.config()).clone();
+    config.reports.notify_accounts = accounts.iter().map(|a| a.to_string()).collect();
+    let (server, address) = mail.unzip();
+    config.reports.notify_emails = address.into_iter().map(str::to_owned).collect();
+    config.email.smtp_url = server.unwrap_or_default().to_owned();
+    config.email.from = "matrixmedia@example.org".into();
+    s.state.config_handle.store(config);
+}
+
+/// What was sent into rooms, in order: room and text.
+fn posted(s: &ApiServer) -> Vec<(String, String)> {
+    let sends = s.homeserver.sends("m.room.message");
+    let taken = sends.iter().filter(|r| r.event_id.is_some());
+    taken
+        .map(|r| {
+            let room = r.path.split("/rooms/").nth(1).unwrap().split('/').next().unwrap();
+            (room.to_owned(), r.body["body"].as_str().unwrap().to_owned())
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_admin_is_told_in_a_private_room_and_by_email() {
+    let (s, _turn) = server_or_skip!();
+    let (mail, server) = stub_mail_server::spawn().await;
+    let admin = user("admin");
+    tell_whom(&s, &[admin.as_str()], Some((&server, "admin@example.org")));
+    signed_in(&s, &user("reporter"));
+    let reason = json!({ "reason": "Child safety / CSAE" });
+    matrix_report(&s, "rooms/%21bad%3Ahs/report", Some("syt_phone"), reason.clone()).await;
+    check_reports(&s.state).await;
+    matrix_report(&s, "rooms/%21worse%3Ahs/report", Some("syt_phone"), reason).await;
+    check_reports(&s.state).await;
+
+    let made: Vec<_> =
+        s.homeserver.recorded().into_iter().filter(|r| r.path.ends_with("/createRoom")).collect();
+    assert_eq!(made.len(), 1, "one room for all reports: {made:?}");
+    assert_eq!(made[0].body["invite"], json!([admin]));
+    assert_eq!(made[0].body["is_direct"], json!(true));
+    assert_eq!(made[0].body["name"], "MatrixMedia reports");
+    let posted = posted(&s);
+    assert_eq!(posted.len(), 2, "{posted:?}");
+    assert_eq!(posted[0].0, posted[1].0);
+    assert_ne!(posted[0].0, OPS, "the room for alerts is only for when nobody is named");
+    assert!(posted[0].1.contains("CHILD SAFETY") && posted[0].1.contains("!bad:hs"), "{posted:?}");
+
+    let mails = mail.taken();
+    assert_eq!(mails.len(), 2, "{mails:?}");
+    let (to, text) = &mails[0];
+    assert_eq!(to, "admin@example.org");
+    assert!(text.contains("Subject: CHILD SAFETY: 1 new report on hs"), "{text}");
+    assert!(text.contains("- channel: 1"), "{text}");
+    assert!(text.contains("Message-ID: <") && text.contains("@example.org>"), "{text}");
+    assert!(text.contains("https://mm.example/_mm/dashboard/moderation"), "{text}");
+    assert!(!text.contains("!bad:hs") && !text.contains("@reporter"), "no names: {text}");
+}
+
+/// One way that does not work holds up no other, and nothing is lost with it.
+#[tokio::test]
+async fn a_mail_server_that_refuses_is_asked_again_later_and_the_room_is_told_once() {
+    let (s, _turn) = server_or_skip!();
+    let (mail, server) = stub_mail_server::spawn().await;
+    let admin = user("admin");
+    tell_whom(&s, &[admin.as_str()], Some((&server, "typo@example.org")));
+    mail.refuse(true);
+    s.homeserver.add_reports("event_reports", [message_report(1)]);
+    for _ in 0..3 {
+        check_reports(&s.state).await;
+    }
+    assert_eq!(posted(&s).len(), 1);
+    assert_eq!(mail.visits(), 1, "not every minute");
+
+    // The address is corrected: what nobody got there goes to the new one, at once.
+    mail.refuse(false);
+    tell_whom(&s, &[admin.as_str()], Some((&server, "admin@example.org")));
+    check_reports(&s.state).await;
+    let mails = mail.taken();
+    assert_eq!(mails.len(), 1, "{mails:?}");
+    assert_eq!(mails[0].0, "admin@example.org");
+}
+
+#[tokio::test]
+async fn a_test_message_says_which_way_works() {
+    let (s, _turn) = server_or_skip!();
+    let (mail, server) = stub_mail_server::spawn().await;
+    let admin = user("admin");
+    tell_whom(&s, &[admin.as_str()], Some((&server, "admin@example.org")));
+    mail.refuse(true);
+    let (status, body) = s.admin_post("/moderation/reports/tell-test", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let told = body["told"].as_array().unwrap();
+    assert_eq!((&told[0]["way"], &told[0]["sent"]), (&json!(format!("person:{admin}")), &json!(true)));
+    assert_eq!((&told[1]["way"], &told[1]["sent"]), (&json!("email:admin@example.org"), &json!(false)));
+    assert!(told[1]["error"].as_str().unwrap().contains("no such person"), "{body}");
+    assert_eq!(queue(&s).await.len(), 0, "it is no report");
+    let posted = posted(&s);
+    assert!(posted[0].1.starts_with("This is a test from hs. Nobody has reported"), "{posted:?}");
 }
 
 #[tokio::test]

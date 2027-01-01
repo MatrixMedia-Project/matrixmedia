@@ -403,6 +403,17 @@ async fn sync_reports(
     Ok(Json(json!({ "ok": true, "inserted": inserted })))
 }
 
+/// `POST /moderation/reports/tell-test` — a test message to everybody who is told about reports.
+/// `{"told": [{"way": "person:@ana:example.org", "sent": true, "error": null}, ...]}`; empty when
+/// nobody is named and there is no room for alerts.
+async fn tell_test(
+    admin: AdminAuth,
+    State(state): State<SharedState>,
+) -> Result<Json<Value>, ApiError> {
+    require_operator(&admin)?;
+    Ok(Json(json!({ "told": crate::reports::tell_a_test(&state).await })))
+}
+
 // ===========================================================================
 // Task C4 — actions, audit, user views
 // ===========================================================================
@@ -617,6 +628,7 @@ pub fn admin_routes(state: SharedState) -> Router {
     Router::new()
         .route("/moderation/reports", get(list_reports))
         .route("/moderation/reports/sync", post(sync_reports))
+        .route("/moderation/reports/tell-test", post(tell_test))
         .route("/moderation/reports/{id}", get(get_report))
         .route("/moderation/reports/{id}/status", put(update_status))
         .route("/moderation/actions", post(apply_action))

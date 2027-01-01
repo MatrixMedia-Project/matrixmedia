@@ -47,8 +47,37 @@ pub fn account_room_body(user_id: &str) -> serde_json::Value {
     })
 }
 
-async fn stored_room(pool: &PgPool, user_id: &str) -> Result<Option<String>, MMError> {
-    sqlx::query_scalar("SELECT room_id FROM mm_account_rooms WHERE user_id = $1")
+/// The body of the room where somebody is told about reports ([`crate::reports`]): like the
+/// account room, under a name of its own.
+fn report_room_body(user_id: &str) -> serde_json::Value {
+    let mut body = account_room_body(user_id);
+    body["name"] = "MatrixMedia reports".into();
+    body["topic"] = "What people have reported on this server".into();
+    body
+}
+
+/// Which of the bot's private rooms with somebody.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Private {
+    Account,
+    Reports,
+}
+
+impl Private {
+    fn table(self) -> &'static str {
+        match self {
+            Self::Account => "mm_account_rooms",
+            Self::Reports => "mm_report_rooms",
+        }
+    }
+}
+
+async fn stored_room(
+    pool: &PgPool,
+    kind: Private,
+    user_id: &str,
+) -> Result<Option<String>, MMError> {
+    sqlx::query_scalar(&format!("SELECT room_id FROM {} WHERE user_id = $1", kind.table()))
         .bind(user_id)
         .fetch_optional(pool)
         .await
@@ -69,7 +98,25 @@ pub async fn ensure_account_room(
     hs: &HomeserverClient,
     user_id: &str,
 ) -> Result<String, MMError> {
-    if let Some(room_id) = stored_room(pool, user_id).await? {
+    ensure_room(pool, hs, Private::Account, user_id).await
+}
+
+/// The room where `user_id` is told about reports, like [`ensure_account_room`].
+pub(crate) async fn ensure_report_room(
+    pool: &PgPool,
+    hs: &HomeserverClient,
+    user_id: &str,
+) -> Result<String, MMError> {
+    ensure_room(pool, hs, Private::Reports, user_id).await
+}
+
+async fn ensure_room(
+    pool: &PgPool,
+    hs: &HomeserverClient,
+    kind: Private,
+    user_id: &str,
+) -> Result<String, MMError> {
+    if let Some(room_id) = stored_room(pool, kind, user_id).await? {
         if let Err(e) = hs.invite_user(&room_id, user_id).await {
             tracing::debug!(
                 user_id = %user_id,
@@ -81,18 +128,22 @@ pub async fn ensure_account_room(
         return Ok(room_id);
     }
 
-    let created = hs.create_room(&account_room_body(user_id)).await?;
-    sqlx::query(
-        "INSERT INTO mm_account_rooms (user_id, room_id) VALUES ($1, $2)
-         ON CONFLICT (user_id) DO NOTHING",
-    )
+    let body = match kind {
+        Private::Account => account_room_body(user_id),
+        Private::Reports => report_room_body(user_id),
+    };
+    let created = hs.create_room(&body).await?;
+    sqlx::query(&format!(
+        "INSERT INTO {} (user_id, room_id) VALUES ($1, $2) ON CONFLICT (user_id) DO NOTHING",
+        kind.table()
+    ))
     .bind(user_id)
     .bind(&created)
     .execute(pool)
     .await
     .map_err(|e| MMError::Database(format!("account room insert failed: {e}")))?;
 
-    stored_room(pool, user_id).await?.ok_or_else(|| {
+    stored_room(pool, kind, user_id).await?.ok_or_else(|| {
         MMError::Database("account room missing right after it was stored".to_owned())
     })
 }

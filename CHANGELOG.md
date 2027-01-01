@@ -35,14 +35,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `/_matrix/client/v3/rooms/{id}/report` and `/_matrix/client/v3/users/{id}/report`, have to go to mm-core. Without it
   nobody ever sees a report of a channel, as before. The rule for Traefik, nginx and Kubernetes, and how to check it, is in
   `docs/moderation/reports.md`. The installer's own proxy gets it with the upgrade, and `mmctl smoke` checks it.
-- **Name a room for alerts if you have none** (`matrix.alert_matrix_room`, `MM_ALERT_MATRIX_ROOM`). New reports are told
-  there. The first time it also tells of reports of people that Synapse has kept until now.
+- **Say who is told about reports** (Operator Console → System → Settings, General: `reports.notify_accounts`,
+  `reports.notify_emails`, and for mail `email.smtp_url` and `email.from`). The installer names the owner on a new server; on
+  one that exists you do it. Until then new reports go into the room for alerts, if there is one. The first time it also tells
+  of reports of people that Synapse has kept until now. How to try it: `docs/moderation/reports.md`.
 
 ### Added
-- **Somebody is told about a report.** Within about a minute one message about all new reports goes into the operators'
-  room (`matrix.alert_matrix_room`): what was reported and where to look, not who reported nor what they wrote. Reports
-  about the safety of a child come first and are marked, there and in Operator Console → Moderation. A message that does not
-  get through is sent again.
+- **The admin is told about a report**, in a private room with the bot and by email. Within about a minute one message about
+  all new reports goes to everybody named in the settings. In the room it says what was reported and where to look, not who
+  reported nor what they wrote; a mail only says how many of which kind. Reports about the safety of a child come first and are
+  marked, there and in Operator Console → Moderation. What does not get through is sent again, and one way that fails holds up
+  no other. `POST /moderation/reports/tell-test` sends a test message every way.
 - **Reports of channels and people reach the moderation page.** The apps always sent them, the Matrix way, to the
   homeserver. Synapse lists those of its own people, which are fetched now; for channels and for people from other servers
   the proxy hands Matrix's own two calls to this server. The apps need no change, and other Matrix apps work, too. Our own

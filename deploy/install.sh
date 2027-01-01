@@ -158,11 +158,20 @@ if [ "$DEMO" = true ]; then
   : "${MM_STRIPE_CONNECT_WEBHOOK_SECRET:=whsec_demo_$(openssl rand -hex 24)}"
 fi
 PAYMENTS="${MM_MONETIZATION_ENABLED:-$(payments_seed "${MM_STRIPE_SECRET_KEY:-}" "${MM_STRIPE_WEBHOOK_SECRET:-}" "${MM_STRIPE_CONNECT_WEBHOOK_SECRET:-}")}"
+# Who is told when somebody reports something: the owner of this server, by the bot in a private
+# room, and by email once a mail server is entered (Operator Console → System → Settings). Seeds for
+# the first start, like the Stripe lines. On a re-run the owner is the one on file.
+REPORTS_TO="${ADMIN_USER:-$(sed -n 's/^owner_user=//p' "$MM_ROOT/admin.credentials" 2>/dev/null | head -1 || true)}"
+REPORTS_TO="${MM_REPORTS_NOTIFY_ACCOUNTS:-${REPORTS_TO:+@$REPORTS_TO:$DOMAIN}}"
+REPORTS_MAIL="${MM_REPORTS_NOTIFY_EMAILS:-$EMAIL}"
+[ "$REPORTS_MAIL" != "temp@$DOMAIN" ] || REPORTS_MAIL=""   # no real address in temp mode
 cat > "$MM_ROOT/.env" <<EOF
 MM_ROOT=$MM_ROOT
 MM_DOMAIN=$DOMAIN
 MM_PUBLIC_IP=$PUBLIC_IP
 ACME_EMAIL=$EMAIL
+MM_REPORTS_NOTIFY_ACCOUNTS=$REPORTS_TO
+MM_REPORTS_NOTIFY_EMAILS=$REPORTS_MAIL
 MM_DEMO_MODE=$DEMO
 MM_TEMP_MODE=$MM_TEMP_MODE
 MM_ALLOW_MOCK=$DEMO

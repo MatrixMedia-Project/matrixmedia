@@ -65,6 +65,7 @@ pub mod badge_image;
 pub mod badge_media;
 pub mod subs_reconcile;
 pub mod caption_tracker;
+pub mod mail;
 pub mod mp4_tracker;
 pub mod openapi;
 pub mod pool_sync;

@@ -138,6 +138,10 @@ services:
       MM_SIGNUP_IP_HASH_PEPPER_FROM_FILE: /run/secrets/signup_ip_hash_pepper
       MM_SIGNUP_RATE_LIMIT_PER_IP_PER_HOUR: '5'
       MM_SIGNUP_TOS_CURRENT_VERSION: v1
+      # Who is told about reports: seeds for the first start, written by install.sh. After that
+      # change them in Operator Console → System → Settings (reports.notify_*).
+      MM_REPORTS_NOTIFY_ACCOUNTS: ${MM_REPORTS_NOTIFY_ACCOUNTS:-}
+      MM_REPORTS_NOTIFY_EMAILS: ${MM_REPORTS_NOTIFY_EMAILS:-}
       MM_MATRIX_PUBLIC_HOMESERVER_URL: https://matrix.${MM_DOMAIN}
       MM_DEMO_MODE: ${MM_DEMO_MODE}
       MM_SERVER_REQUEST_WEBHOOK_URL: ${MM_SERVER_REQUEST_WEBHOOK_URL:-}

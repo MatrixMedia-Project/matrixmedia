@@ -1123,19 +1123,10 @@ async fn personal_data_goes_after_a_day_and_payment_records_stay() {
     }
     let (_, room) = s.room().await;
     let watched = s.stream(room, "@x:hs", None).await;
-    sqlx::query("INSERT INTO mm_participants (id, stream_id, user_id, left_at) VALUES ('p' || $1, $2, $1, now())")
-        .bind(who)
-        .bind(&watched.id)
-        .execute(&s.pool)
-        .await
-        .expect("they watched a broadcast");
-    sqlx::query("UPDATE mm_streams SET status = 'ended', ended_at = now() WHERE id = $1")
-        .bind(&watched.id)
-        .execute(&s.pool)
-        .await
-        .expect("which is over");
+    watches(s, who, &watched.id).await;
+    is_over(s, &watched.id).await;
     const PERSONAL: [&str; 13] = [
-        "SELECT count(*) FROM mm_participants WHERE user_id = $1",
+        WATCHED,
         "SELECT count(*) FROM mm_ad_impressions WHERE viewer_user_id = $1",
         "SELECT count(*) FROM mm_creator_follows WHERE user_id = $1",
         "SELECT count(*) FROM mm_follow_rooms WHERE follower_user_id = $1",
@@ -1185,6 +1176,81 @@ async fn personal_data_goes_after_a_day_and_payment_records_stay() {
     }
     assert_eq!(shop.state(sub.id).await, ends_with_the_paid_period());
     assert!(shop.bot.told(&fan)[0].starts_with("Ada's account"), "told before the name went");
+}
+
+/// `who` has a seat in the broadcast. Most seats are never given back: when a broadcast ends,
+/// nobody writes down when each of its viewers left.
+async fn watches(s: &ApiServer, who: &str, stream_id: &str) {
+    sqlx::query("INSERT INTO mm_participants (id, stream_id, user_id) VALUES ('p' || $1, $2, $1)")
+        .bind(who)
+        .bind(stream_id)
+        .execute(&s.pool)
+        .await
+        .expect("a seat");
+}
+
+async fn is_over(s: &ApiServer, stream_id: &str) {
+    sqlx::query("UPDATE mm_streams SET status = 'ended', ended_at = now() WHERE id = $1")
+        .bind(stream_id)
+        .execute(&s.pool)
+        .await
+        .expect("end the broadcast");
+}
+
+const WATCHED: &str = "SELECT count(*) FROM mm_participants WHERE user_id = $1";
+
+/// Some broadcasts run for days. While one does, the name says who still has to be cut off.
+#[tokio::test]
+async fn the_name_on_a_running_broadcast_goes_when_it_is_over() {
+    let s = server!();
+    let who = follower(&s).await;
+    let (_, room) = s.room().await;
+    let runs = s.stream(room, "@x:hs", None).await;
+    watches(&s, &who, &runs.id).await;
+    says(&s, &who, true);
+    check_only(&s, &[&who]).await;
+    hours_pass(&s, &who, 25).await;
+
+    assert!(check_only(&s, &[&who]).await.complete, "there is nothing to do yet");
+    assert_eq!(rows(&s, WATCHED, &who).await, 1);
+
+    is_over(&s, &runs.id).await;
+    assert!(check_only(&s, &[&who]).await.complete);
+    assert_eq!(rows(&s, WATCHED, &who).await, 0);
+    let counted = "SELECT count(*) FROM mm_participants WHERE id = 'p' || $1";
+    assert_eq!(rows(&s, counted, &who).await, 1, "it still counts, without a name");
+}
+
+/// Their data went once. What they watch after that is theirs, until they have been gone for a day again.
+#[tokio::test]
+async fn an_account_that_is_open_again_keeps_its_name() {
+    let s = server!();
+    let who = follower(&s).await;
+    says(&s, &who, true);
+    check_only(&s, &[&who]).await;
+    hours_pass(&s, &who, 25).await;
+    assert!(check_only(&s, &[&who]).await.complete);
+    const FOLLOWS: &str = "SELECT count(*) FROM mm_creator_follows WHERE user_id = $1";
+    assert_eq!(rows(&s, FOLLOWS, &who).await, 0, "their data went");
+    says(&s, &who, false);
+    assert_eq!(check_only(&s, &[&who]).await.reopened, [who.clone()]);
+
+    sqlx::query("INSERT INTO mm_creator_follows (user_id, creator_user_id) VALUES ($1, '@x:hs')")
+        .bind(&who)
+        .execute(&s.pool)
+        .await
+        .expect("they follow somebody again");
+    let (_, room) = s.room().await;
+    let later = s.stream(room, "@x:hs", None).await;
+    watches(&s, &who, &later.id).await;
+    is_over(&s, &later.id).await;
+    assert!(check_only(&s, &[&who]).await.complete);
+    assert_eq!(rows(&s, WATCHED, &who).await, 1);
+
+    // Closed a second time: the day begins anew.
+    says(&s, &who, true);
+    check_only(&s, &[&who]).await;
+    assert_eq!(rows(&s, WATCHED, &who).await, 1, "too early");
 }
 
 /// While the subscribers of an account are told, it can be opened again.

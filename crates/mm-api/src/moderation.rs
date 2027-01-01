@@ -1,6 +1,7 @@
-//! Content moderation (E3): report intake, operator queue, takedown actions,
+//! Content moderation (E3): our own report route, operator queue, takedown actions,
 //! append-only audit. New tables via `mm_db::moderation_db` (raw PgPool on
 //! `state.db_pool`); Synapse admin calls reuse the Bearer-token pattern.
+//! What comes in through Matrix, and who is told, is in [`crate::reports`].
 
 use axum::{
     extract::{Path, Query, State},
@@ -17,21 +18,19 @@ use mm_core::error::{ErrorCode, MMError};
 
 #[derive(Debug, Deserialize)]
 pub struct ReportRequest {
-    pub target_type: String, // stream | recording | user
+    pub target_type: String, // stream | recording | user | room
     pub target_id: String,
     pub reason: String,
     #[serde(default)]
     pub details: Option<String>,
 }
 
-const MM_REPORT_TARGETS: [&str; 3] = ["stream", "recording", "user"];
+const MM_REPORT_TARGETS: [&str; 4] = ["stream", "recording", "user", "room"];
 
 /// `POST /_mm/client/v1/moderation/report`
 ///
-/// Authenticated reporter submits a report against a stream, recording, or
-/// user. Validation is local; persistence is via the raw-PgPool
-/// `moderation_db::insert_report`. Returns the new report id (or `null` when
-/// the insert was deduplicated by the DB layer).
+/// Authenticated reporter submits a report against a stream, recording, user or
+/// room. Returns the new report id.
 async fn submit_report(
     State(state): State<SharedState>,
     auth: AuthUser,
@@ -39,6 +38,9 @@ async fn submit_report(
 ) -> Result<Json<Value>, ApiError> {
     if !MM_REPORT_TARGETS.contains(&req.target_type.as_str()) {
         return Err(MMError::api(ErrorCode::InvalidRequest, "invalid target_type").into());
+    }
+    if !crate::reports::is_id(&req.target_type, &req.target_id) {
+        return Err(MMError::api(ErrorCode::InvalidRequest, "invalid target_id").into());
     }
     if req.reason.trim().is_empty() {
         return Err(MMError::api(ErrorCode::InvalidRequest, "reason required").into());
@@ -52,26 +54,16 @@ async fn submit_report(
         return Err(MMError::api(ErrorCode::RateLimited, "too many reports").into());
     }
 
-    let id = mm_db::moderation_db::insert_report(
-        &state.db_pool,
-        &mm_db::moderation_db::NewReport {
-            source: "mm",
-            target_type: &req.target_type,
-            target_id: &req.target_id,
-            room_id: None,
-            reported_user_id: if req.target_type == "user" {
-                Some(req.target_id.as_str())
-            } else {
-                None
-            },
-            reporter_id: Some(&reporter),
-            reason: &req.reason,
-            details: req.details.as_deref(),
-            synapse_report_id: None,
-        },
+    let id = crate::reports::keep(
+        &state,
+        "mm",
+        &req.target_type,
+        &req.target_id,
+        &reporter,
+        &req.reason,
+        req.details.as_deref(),
     )
-    .await
-    .map_err(|e| MMError::Internal(format!("insert_report: {e}")))?;
+    .await?;
 
     Ok(Json(json!({ "ok": true, "id": id })))
 }
@@ -120,84 +112,26 @@ pub async fn synapse_set_suspended(
         .json(&json!({ "suspend": suspend }))
         .send()
         .await
-        .map_err(|e| MMError::Internal(format!("Synapse suspend request failed: {e}")))?;
+        .map_err(|e| MMError::Homeserver(format!("the Matrix server does not answer: {e}")))?;
+    agreed(resp).await
+}
 
+/// Nothing, or what Synapse has against it. Only operators read this.
+async fn agreed(resp: reqwest::Response) -> Result<(), ApiError> {
     let status = resp.status();
-    if !status.is_success() {
-        let body: Value = resp.json().await.unwrap_or(json!({}));
-        return Err(MMError::Internal(format!(
-            "Synapse suspend failed {}: {}",
-            status,
-            body.get("error").and_then(|v| v.as_str()).unwrap_or("unknown")
-        ))
-        .into());
+    if status.is_success() {
+        return Ok(());
     }
-    Ok(())
+    let body: Value = resp.json().await.unwrap_or(json!({}));
+    let why = body["error"].as_str().unwrap_or("no reason given");
+    Err(MMError::Homeserver(format!("the Matrix server refused ({status}): {why}")).into())
 }
 
-/// One report row from Synapse's event-report listing. All fields are lenient
-/// (`#[serde(default)]`) so a Synapse-side field rename degrades to None/empty
-/// rather than a hard decode failure — runtime field names are verified in the
-/// deploy smoke test, not here.
-#[derive(Debug, Deserialize)]
-struct SynapseEventReport {
-    #[serde(default)]
-    id: i64,
-    #[serde(default)]
-    room_id: Option<String>,
-    #[serde(default)]
-    event_id: Option<String>,
-    /// Reporter MXID.
-    #[serde(default)]
-    user_id: Option<String>,
-    /// MXID of the sender of the reported content.
-    #[serde(default)]
-    sender: Option<String>,
-    #[serde(default)]
-    reason: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct SynapseEventReportPage {
-    #[serde(default)]
-    event_reports: Vec<SynapseEventReport>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    next_token: Option<i64>,
-}
-
-/// `GET /_synapse/admin/v1/event_reports?dir=f&limit={limit}` — fetch the most
-/// recent batch of Matrix-native event reports.
-async fn fetch_event_reports(
-    state: &SharedState,
-    limit: u32,
-) -> Result<Vec<SynapseEventReport>, ApiError> {
-    let (client, base, token) = synapse(state)?;
-    let url = format!("{base}/_synapse/admin/v1/event_reports?dir=f&limit={limit}");
-
-    let resp = client
-        .get(&url)
-        .header("Authorization", format!("Bearer {token}"))
-        .send()
-        .await
-        .map_err(|e| MMError::Internal(format!("Synapse event_reports request failed: {e}")))?;
-
-    let status = resp.status();
-    if !status.is_success() {
-        let body: Value = resp.json().await.unwrap_or(json!({}));
-        return Err(MMError::Internal(format!(
-            "Synapse event_reports failed {}: {}",
-            status,
-            body.get("error").and_then(|v| v.as_str()).unwrap_or("unknown")
-        ))
-        .into());
-    }
-
-    let page: SynapseEventReportPage = resp
-        .json()
-        .await
-        .map_err(|e| MMError::Internal(format!("Synapse event_reports parse failed: {e}")))?;
-    Ok(page.event_reports)
+/// Is this an account of another Matrix server? Synapse can neither suspend nor close it.
+fn is_from_elsewhere(state: &SharedState, user_id: &str) -> bool {
+    let config = state.config();
+    let here = config.matrix.server_name.as_str();
+    !here.is_empty() && crate::catalogue::server_part(user_id).is_some_and(|server| server != here)
 }
 
 // ===========================================================================
@@ -288,18 +222,70 @@ async fn actuate_deactivate_user(state: &SharedState, user_id: &str) -> Result<(
         .json(&json!({ "erase": true }))
         .send()
         .await
-        .map_err(|e| MMError::Internal(format!("Synapse deactivate request failed: {e}")))?;
+        .map_err(|e| MMError::Homeserver(format!("the Matrix server does not answer: {e}")))?;
+    agreed(resp).await
+}
 
-    let status = resp.status();
-    if !status.is_success() {
-        let body: Value = resp.json().await.unwrap_or(json!({}));
-        return Err(MMError::Internal(format!(
-            "Synapse deactivation failed {}: {}",
-            status,
-            body.get("error").and_then(|v| v.as_str()).unwrap_or("unknown")
-        ))
-        .into());
+/// The running broadcasts of `who`.
+pub(crate) async fn running_broadcasts(
+    pool: &sqlx::PgPool,
+    who: &str,
+) -> Result<Vec<String>, MMError> {
+    sqlx::query_scalar("SELECT id FROM mm_streams WHERE host_user_id = $1 AND status = 'active'")
+        .bind(who)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| MMError::Database(e.to_string()))
+}
+
+/// Ends the running broadcasts of somebody who is kept out from now on, each as a force-stop
+/// does. Returns what goes into the audit log; what did not work is added to `unfinished`.
+pub(crate) async fn end_broadcasts(state: &SharedState, who: &str, unfinished: &mut Vec<String>) -> Value {
+    let running = running_broadcasts(&state.db_pool, who).await.unwrap_or_else(|e| {
+        tracing::error!(error = %e, "moderation: the running broadcasts were not found");
+        unfinished.push("Whether a broadcast is running is not known.".into());
+        Vec::new()
+    });
+    let (mut ended, mut withheld) = (Vec::new(), Vec::new());
+    for stream in running {
+        match actuate_force_stop_stream(state, &stream).await {
+            Ok(recordings) => {
+                withheld.extend(recordings);
+                ended.push(stream);
+            }
+            Err(e) => {
+                tracing::error!(%stream, error = %e.0, "moderation: a broadcast was not ended");
+                unfinished.push(format!("Broadcast {stream} could not be ended."));
+            }
+        }
     }
+    json!({ "ended_streams": ended, "withheld_recordings": withheld })
+}
+
+/// Writes an operator's action into the append-only log. What was done outside of a report, by a
+/// button that asks for no reason, says so.
+pub(crate) async fn write_down(
+    state: &SharedState,
+    admin: &AdminAuth,
+    action_type: &str,
+    target_type: &str,
+    target_id: &str,
+    metadata: Value,
+) -> Result<(), ApiError> {
+    mm_db::moderation_db::append_action(
+        &state.db_pool,
+        &mm_db::moderation_db::NewAction {
+            report_id: None,
+            action_type,
+            target_type,
+            target_id,
+            operator_id: &operator_id(admin, state),
+            reason: "Done in the Operator Console, which asked for no reason",
+            metadata,
+        },
+    )
+    .await
+    .map_err(|e| MMError::Internal(format!("append_action: {e}")))?;
     Ok(())
 }
 
@@ -407,51 +393,13 @@ async fn update_status(
     Ok(Json(json!({ "ok": true })))
 }
 
-/// Shared sync routine: pull Synapse event reports and persist new ones.
-///
-/// Returns the number of rows actually inserted (deduplicated rows return
-/// `None` from `insert_report` and are not counted). Kept `pub` so the future
-/// background task can call it directly.
-pub async fn run_sync(state: &SharedState) -> Result<u64, ApiError> {
-    let reports = fetch_event_reports(state, 100).await?;
-    let mut inserted = 0u64;
-
-    for r in reports {
-        let target_id = r.event_id.clone().unwrap_or_default();
-        let reason = r.reason.clone().unwrap_or_else(|| "(none)".to_string());
-
-        let id = mm_db::moderation_db::insert_report(
-            &state.db_pool,
-            &mm_db::moderation_db::NewReport {
-                source: "matrix",
-                target_type: "event",
-                target_id: &target_id,
-                room_id: r.room_id.as_deref(),
-                reported_user_id: r.sender.as_deref(),
-                reporter_id: r.user_id.as_deref(),
-                reason: &reason,
-                details: None,
-                synapse_report_id: Some(r.id),
-            },
-        )
-        .await
-        .map_err(|e| MMError::Internal(format!("insert_report: {e}")))?;
-
-        if id.is_some() {
-            inserted += 1;
-        }
-    }
-
-    Ok(inserted)
-}
-
-/// `POST /moderation/reports/sync` — pull Matrix-native event reports.
+/// `POST /moderation/reports/sync` — fetch what is new in Synapse's lists now.
 async fn sync_reports(
     admin: AdminAuth,
     State(state): State<SharedState>,
 ) -> Result<Json<Value>, ApiError> {
     require_operator(&admin)?;
-    let inserted = run_sync(&state).await?;
+    let inserted = crate::reports::run_sync(&state).await?;
     Ok(Json(json!({ "ok": true, "inserted": inserted })))
 }
 
@@ -495,6 +443,8 @@ async fn carry_out(
     }
     let op = operator_id(&admin, &state);
     let mut metadata = json!({});
+    // What is left to do although the action took effect here.
+    let mut unfinished: Vec<String> = Vec::new();
 
     match req.action_type.as_str() {
         "force_stop_stream" => {
@@ -508,8 +458,8 @@ async fn carry_out(
             state.db.set_recording_hidden(&req.target_id, false).await?;
         }
         "delete_recording" => actuate_delete_recording(&state, &req.target_id).await?,
+        // Here first: it must not depend on the homeserver whether somebody can go on.
         "suspend_user" => {
-            synapse_set_suspended(&state, &req.target_id, true).await?;
             mm_db::moderation_db::set_user_suspended(
                 &state.db_pool,
                 &req.target_id,
@@ -519,9 +469,15 @@ async fn carry_out(
             )
             .await
             .map_err(|e| MMError::Internal(format!("set_user_suspended: {e}")))?;
+            metadata = end_broadcasts(&state, &req.target_id, &mut unfinished).await;
+            if is_from_elsewhere(&state, &req.target_id) {
+                metadata["other_server"] = json!(true);
+            } else if let Err(e) = synapse_set_suspended(&state, &req.target_id, true).await {
+                metadata["homeserver_error"] = json!(e.0.to_string());
+                unfinished.push(format!("In Matrix the account is not suspended: {}.", e.0));
+            }
         }
         "unsuspend_user" => {
-            synapse_set_suspended(&state, &req.target_id, false).await?;
             mm_db::moderation_db::set_user_suspended(
                 &state.db_pool,
                 &req.target_id,
@@ -531,6 +487,21 @@ async fn carry_out(
             )
             .await
             .map_err(|e| MMError::Internal(format!("set_user_suspended: {e}")))?;
+            // Here first, too: a homeserver that never agrees must not keep them out for good.
+            if !is_from_elsewhere(&state, &req.target_id)
+                && let Err(e) = synapse_set_suspended(&state, &req.target_id, false).await
+            {
+                metadata["homeserver_error"] = json!(e.0.to_string());
+                unfinished.push(format!("In Matrix the account may still be suspended: {}.", e.0));
+            }
+        }
+        "deactivate_user" if is_from_elsewhere(&state, &req.target_id) => {
+            return Err(MMError::api(
+                ErrorCode::InvalidRequest,
+                "This account belongs to another Matrix server, and only that one can close it. \
+                 Suspend it: that keeps it out of MatrixMedia here.",
+            )
+            .into());
         }
         "deactivate_user" => {
             actuate_deactivate_user(&state, &req.target_id).await?;
@@ -545,7 +516,8 @@ async fn carry_out(
             )
             .await
             .map_err(|e| MMError::Internal(format!("set_user_suspended: {e}")))?;
-            metadata = json!({ "erase": true });
+            metadata = end_broadcasts(&state, &req.target_id, &mut unfinished).await;
+            metadata["erase"] = json!(true);
         }
         _ => return Err(MMError::api(ErrorCode::InvalidRequest, "unknown action").into()),
     }
@@ -565,7 +537,8 @@ async fn carry_out(
     .await
     .map_err(|e| MMError::Internal(format!("append_action: {e}")))?;
 
-    if let Some(rid) = req.report_id {
+    // With something left to do the report stays open.
+    if let Some(rid) = req.report_id.filter(|_| unfinished.is_empty()) {
         let _ = mm_db::moderation_db::set_report_status(&state.db_pool, rid, "actioned", &op)
             .await
             .map_err(|e| MMError::Internal(format!("set_report_status: {e}")))?;
@@ -575,6 +548,18 @@ async fn carry_out(
     // never fails). Last, so a slow reconcile cannot cancel the audit write.
     crate::catalogue::on_moderation(&state, &req.action_type, &req.target_id).await;
 
+    if !unfinished.is_empty() {
+        let now = match req.action_type.as_str() {
+            "unsuspend_user" => "is let into MatrixMedia again",
+            _ => "is kept out of MatrixMedia",
+        };
+        return Err(MMError::Homeserver(format!(
+            "{} {now}. {} Try again.",
+            req.target_id,
+            unfinished.join(" ")
+        ))
+        .into());
+    }
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -646,7 +631,7 @@ mod tests {
 
     #[test]
     fn valid_target_types_accepted() {
-        for t in ["stream", "recording", "user"] {
+        for t in ["stream", "recording", "user", "room"] {
             assert!(MM_REPORT_TARGETS.contains(&t));
         }
     }

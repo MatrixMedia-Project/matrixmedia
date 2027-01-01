@@ -27,7 +27,6 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, FromRequestParts, State};
@@ -658,7 +657,7 @@ fn format_alert_text(p: &AlertmanagerPayload) -> String {
 
 /// Post a plaintext message to a Matrix room as the appservice bot (AS token
 /// impersonation). The bot must already be a member of the room.
-async fn post_to_matrix_room(config: &Config, room: &str, text: &str) -> Result<(), String> {
+pub(crate) async fn post_to_matrix_room(config: &Config, room: &str, text: &str) -> Result<(), String> {
     let cfg = &config.matrix;
     if cfg.as_token.is_empty() {
         return Err("matrix.as_token not configured".into());
@@ -667,7 +666,9 @@ async fn post_to_matrix_room(config: &Config, room: &str, text: &str) -> Result<
         return Err("matrix.server_name not configured".into());
     }
     let bot = format!("@{}:{}", cfg.bot_localpart, cfg.server_name);
-    let txn = format!("mmalert{}", TXN.fetch_add(1, Ordering::Relaxed));
+    // Never the same twice, also after a restart: Synapse remembers the numbers for half an hour
+    // and takes a second message with a known one for the first, without an error.
+    let txn = uuid::Uuid::new_v4();
     let url = format!(
         "{}/_matrix/client/v3/rooms/{}/send/m.room.message/{}",
         cfg.homeserver_url,
@@ -687,8 +688,6 @@ async fn post_to_matrix_room(config: &Config, room: &str, text: &str) -> Result<
     }
     Ok(())
 }
-
-static TXN: AtomicU64 = AtomicU64::new(0);
 
 /// LiveKit webhook receiver: verify, log, count, answer 200. Nothing else.
 ///

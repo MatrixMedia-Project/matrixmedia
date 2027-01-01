@@ -63,7 +63,7 @@ describe('the address of a frame', () => {
   });
 
   it('has the same rule in the proxy', () => {
-    const rules = [...proxy.matchAll(/PathRegexp\(`([^`]+)`\)/g)].map((m) => m[1]);
+    const rules = [...proxy.matchAll(/PathRegexp\(`([^`]*frame[^`]*)`\)/g)].map((m) => m[1]);
     // The brackets that take the name out are only needed here.
     expect(rules).toEqual([FRAME.source.replace(/\\\//g, '/').replace(/\/\((.*)\)\$$/, '/$1$')]);
   });

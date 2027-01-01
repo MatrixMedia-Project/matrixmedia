@@ -30,6 +30,7 @@ export interface QueueRow {
   reason: string;
   status: ModerationReportStatus;
   createdAt: string;
+  childSafety: boolean;
 }
 
 /** Flattens a report into the columns shown in the queue table. */
@@ -42,7 +43,20 @@ export function buildQueueRow(report: ModerationReport): QueueRow {
     reason: report.reason,
     status: report.status,
     createdAt: report.created_at,
+    childSafety: report.child_safety,
   };
+}
+
+/** Open reports about the safety of a child first, then the newest. */
+export function byUrgency(a: ModerationReport, b: ModerationReport): number {
+  const urgent = (r: ModerationReport) => Number(r.child_safety && r.status === 'open');
+  return urgent(b) - urgent(a) || b.created_at.localeCompare(a.created_at);
+}
+
+/** What a sync brought. */
+export function syncWords(inserted: number): string {
+  if (inserted === 0) return 'Nothing new.';
+  return inserted === 1 ? '1 new report.' : `${inserted} new reports.`;
 }
 
 /** A button definition in the detail panel: either an action POST or a dismiss. */
@@ -167,7 +181,10 @@ function truncateId(id: string | null | undefined, max = 28): string {
   return `${id.slice(0, max - 4)}...`;
 }
 
-
+/** Stands out in the queue and on the open report. */
+function ChildSafetyMark() {
+  return <strong className="mm-child-safety">⚠ Child safety</strong>;
+}
 
 // ---------------------------------------------------------------------------
 // Action dialog — requires a non-empty reason before confirming.
@@ -254,8 +271,7 @@ export function Moderation() {
   const fetchReports = useCallback(async () => {
     try {
       const data = await listReports(statusFilter);
-      // Newest first.
-      data.sort((a, b) => b.created_at.localeCompare(a.created_at));
+      data.sort(byUrgency);
       setReports(data);
       setError('');
     } catch (err) {
@@ -297,7 +313,7 @@ export function Moderation() {
     setMessage('');
     try {
       const res = await syncReports();
-      setMessage(`Sync complete — ${res.ingested} new report(s) ingested.`);
+      setMessage(syncWords(res.inserted));
       await fetchReports();
     } catch (err) {
       setMessage(err instanceof Error ? err.message : 'Sync failed');
@@ -349,7 +365,7 @@ export function Moderation() {
     <div>
       <PageHeader
         title="Moderation"
-        description="Abuse reports from Matrix and MatrixMedia. Triage the queue, then act on the reported stream, recording, or user. Every action records a reason."
+        description="Abuse reports from Matrix and MatrixMedia. Triage the queue, then act on the reported stream, recording, or user. Reports about the safety of a child come first. Every action records a reason."
       />
 
       {/* Toolbar: status tabs + sync */}
@@ -459,7 +475,10 @@ export function Moderation() {
                       {truncateId(row.subject)}
                     </span>
                   </td>
-                  <td>{row.reason}</td>
+                  <td>
+                    {row.childSafety && <ChildSafetyMark />}
+                    {row.reason}
+                  </td>
                   <td>
                     <StatusPill status={row.status} />
                   </td>
@@ -482,6 +501,7 @@ export function Moderation() {
               <span className="mm-detail-status">
                 <StatusPill status={detailReport.status} />
               </span>
+              {detailReport.child_safety && <ChildSafetyMark />}
             </div>
 
             <dl

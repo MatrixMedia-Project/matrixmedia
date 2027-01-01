@@ -488,8 +488,11 @@ fn build_cors(config: ConfigHandle) -> CorsLayer {
         X_REQUEST_ID.clone(),
         X_MM_CLIENT.clone(),
     ];
-    let allow = AllowOrigin::predicate(move |origin: &HeaderValue, _: &http::request::Parts| {
-        origin_allowed(&config.load().server.cors_origins, origin)
+    // A Matrix app in a browser may run on any site, and Synapse answers them all. So do the calls
+    // that are taken over from it; they go by the token alone.
+    let allow = AllowOrigin::predicate(move |origin: &HeaderValue, req: &http::request::Parts| {
+        crate::reports::is_matrix_report(req.uri.path())
+            || origin_allowed(&config.load().server.cors_origins, origin)
     });
 
     // SECURITY(L4): `allow_credentials(true)` is required so browsers send

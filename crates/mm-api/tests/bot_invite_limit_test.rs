@@ -7,6 +7,8 @@
 mod api_server;
 #[path = "support/stub_homeserver.rs"]
 mod stub_homeserver;
+#[path = "support/stub_sfu.rs"]
+mod stub_sfu;
 
 use std::time::Duration;
 
@@ -16,11 +18,8 @@ use mm_api::stream_lifecycle::{MarkerContext, finalize_stream_marker};
 use mm_core::types::StreamId;
 use mm_db::models::Stream;
 use mm_db::{Database, ingest_db};
-use mm_sfu::{
-    CreateRoomRequest, ParticipantInfo, ParticipantPermissions, RoomStats, SfuAdapter, SfuError,
-    SfuRoom, SfuToken,
-};
 use serde_json::{Value, json};
+use stub_sfu::StubSfu;
 
 const BOT: &str = "@bot:example.org";
 const TOKEN: &str = "internal-token";
@@ -28,46 +27,6 @@ const LEGACY: &str = "com.matrixmedia.stream";
 const CURRENT: &str = "dev.matrixmedia.stream";
 const STARTED: &str = "feed.broadcast.started";
 const ENDED: &str = "feed.broadcast.ended";
-
-struct StubSfu;
-
-#[async_trait::async_trait]
-impl SfuAdapter for StubSfu {
-    fn name(&self) -> &str {
-        "stub"
-    }
-    async fn health_check(&self) -> Result<(), SfuError> {
-        Ok(())
-    }
-    async fn create_room(&self, req: CreateRoomRequest) -> Result<SfuRoom, SfuError> {
-        Ok(SfuRoom { sfu_room_id: req.name.clone(), name: req.name, num_participants: 0 })
-    }
-    async fn delete_room(&self, _: &str) -> Result<(), SfuError> {
-        Ok(())
-    }
-    async fn generate_token(
-        &self,
-        _: &SfuRoom,
-        _: &ParticipantInfo,
-        _: ParticipantPermissions,
-    ) -> Result<SfuToken, SfuError> {
-        Ok(SfuToken { token: "t".into(), url: "ws://stub".into() })
-    }
-    async fn remove_participant(&self, _: &str, _: &str) -> Result<(), SfuError> {
-        Ok(())
-    }
-    async fn list_participants(&self, _: &str) -> Result<Vec<ParticipantInfo>, SfuError> {
-        Ok(vec![])
-    }
-    async fn room_stats(&self, id: &str) -> Result<RoomStats, SfuError> {
-        Ok(RoomStats {
-            sfu_room_id: id.to_string(),
-            num_participants: 0,
-            num_publishers: 0,
-            num_subscribers: 0,
-        })
-    }
-}
 
 /// A creator in a channel without the bot, and a homeserver that takes no invitation of it now.
 struct Rig {

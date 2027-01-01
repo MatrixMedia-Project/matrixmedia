@@ -684,7 +684,7 @@ async fn remove_stale(
 }
 
 /// The server part of an MXID (`@ana:example.org:8448` -> `example.org:8448`).
-fn server_part(user_id: &str) -> Option<&str> {
+pub(crate) fn server_part(user_id: &str) -> Option<&str> {
     user_id.strip_prefix('@')?.split_once(':').map(|(_, server)| server)
 }
 

@@ -101,6 +101,21 @@ probe_cert() {
     || { warn "smoke: certificate for $host does not validate — ACME issuance failed (check Traefik logs: mmctl logs traefik)"; return 1; }
 }
 
+# probe_reports DOMAIN -- do reports of channels and people arrive at mm-core? Without the rule in
+# the proxy Synapse takes them and nobody ever sees them, without an error anywhere. Nobody is
+# signed in here, so nothing is reported; mm-core refuses in words of its own. Only a warning,
+# because everything else works and an upgrade should not fail over somebody's own proxy.
+probe_reports() {
+  local domain="$1" what answer
+  for what in rooms users; do
+    answer="$(curl -ksS -m 10 -X POST "https://matrix.$domain/_matrix/client/v3/$what/smoke/report" 2>/dev/null || true)"
+    [[ "$answer" == *"Sign in to report to MatrixMedia"* ]] || {
+      warn "smoke: reports of channels and people do not reach MatrixMedia, nobody will see them: the proxy sends /_matrix/client/v3/$what/{id}/report to the homeserver. The rule it needs is in docs/moderation/reports.md"
+      return 1
+    }
+  done
+}
+
 # self_smoke DOMAIN ADMIN_TOKEN -- run all probes; die if any critical one fails.
 self_smoke() {
   local domain="$1" admin_token="$2" fail=0
@@ -144,6 +159,8 @@ self_smoke() {
   # accepts both.
   probe_http "https://matrix.$domain/_mm/recordings/mm-smoke-check.webm" 403 \
     || { warn "smoke: recordings are not checked before they are sent: ${MM_ROOT:-/opt/mm}/config/nginx.conf is an old one. If there is an nginx.conf.mm-new beside it, take that over and run mmctl upgrade again; otherwise re-run install.sh"; fail=1; }
+
+  probe_reports "$domain" || true
 
   # Advisory: never fails the install, but it is the only probe that answers "can the rest
   # of Matrix actually reach me?"

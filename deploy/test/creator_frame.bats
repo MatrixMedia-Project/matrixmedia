@@ -107,7 +107,7 @@ get() {
 
 @test "the viewer and the proxy have one rule for the frame" {
   # Here too, because a change of deploy/ alone runs no test of the viewer.
-  proxy="$(sed -n 's/.*PathRegexp(`\([^`]*\)`).*/\1/p' "$DEPLOY_ROOT/templates/traefik-dynamic.tmpl.yaml")"
+  proxy="$(sed -n 's/.*PathRegexp(`\([^`]*frame[^`]*\)`).*/\1/p' "$DEPLOY_ROOT/templates/traefik-dynamic.tmpl.yaml")"
   viewer="$(sed -n 's/^export const FRAME = \/\(.*\)\/;$/\1/p' "$DEPLOY_ROOT/../web/packages/mm-viewer/src/frameAddress.ts" |
     sed -e 's#\\/#/#g' -e 's#/(\(.*\))\$$#/\1$#')"
   [ -n "$proxy" ] && [ "$proxy" = "$viewer" ] || { echo "proxy $proxy"; echo "viewer $viewer"; false; }

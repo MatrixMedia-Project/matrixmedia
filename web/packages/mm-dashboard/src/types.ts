@@ -160,6 +160,8 @@ export interface ModerationReport {
   created_at: string;
   resolved_by?: string | null;
   resolved_at?: string | null;
+  /** About the safety of a child: open ones come first. */
+  child_safety: boolean;
 }
 
 export interface ModerationAction {
@@ -185,7 +187,7 @@ export interface ModerationReportDetailResponse {
 
 export interface ModerationSyncResponse {
   ok: true;
-  ingested: number;
+  inserted: number;
 }
 
 export interface ModerationActionListResponse {

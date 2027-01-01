@@ -4,9 +4,11 @@
 //! matching the modern feature-module pattern (signups/feed_db/announcements).
 //! Postgres-only; the moderation tables are never created in SQLite.
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::{FromRow, PgPool};
+use sqlx::{FromRow, PgConnection, PgPool};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, FromRow)]
@@ -26,6 +28,15 @@ pub struct ModerationReport {
     pub updated_at: DateTime<Utc>,
     pub resolved_by: Option<String>,
     pub resolved_at: Option<DateTime<Utc>>,
+    /// Somebody may be harmed who is a child ([`is_child_safety`]).
+    pub child_safety: bool,
+}
+
+/// One of Synapse's two lists of reports. Each has numbers of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SynapseList {
+    Messages,
+    People,
 }
 
 pub struct NewReport<'a> {
@@ -37,38 +48,109 @@ pub struct NewReport<'a> {
     pub reporter_id: Option<&'a str>,
     pub reason: &'a str,
     pub details: Option<&'a str>,
-    pub synapse_report_id: Option<i64>,
+    /// Its list and number in Synapse, when it was fetched from there.
+    pub in_synapse: Option<(SynapseList, i64)>,
 }
 
-/// Insert a report. Idempotent for Matrix-synced rows via the partial unique
-/// index on (source, synapse_report_id). Returns the new row id, or None when
-/// a conflict skipped the insert.
+/// Is this about the safety of a child? The apps send "Child safety / CSAE" for the reason of that
+/// name. Free text counts by its words, rather once too often: it only decides what is looked at
+/// first.
+pub fn is_child_safety(reason: &str, details: Option<&str>) -> bool {
+    const WORDS: [&str; 18] = [
+        "child", "childs", "children", "childrens", "kid", "kids", "minor", "minors", "underage",
+        "underaged", "csae", "csam", "pedo", "pedophile", "pedophilia", "paedo", "paedophile",
+        "paedophilia",
+    ];
+    [Some(reason), details]
+        .into_iter()
+        .flatten()
+        .flat_map(|text| text.split(|c: char| !c.is_alphanumeric()))
+        .any(|word| WORDS.iter().any(|w| word.eq_ignore_ascii_case(w)))
+}
+
+/// Insert a report, and with it the note that somebody has to be told ([`take_untold`]). One that
+/// was fetched from Synapse before is not inserted again. Returns the new row id, or None for such
+/// a one.
 pub async fn insert_report(pool: &PgPool, r: &NewReport<'_>) -> sqlx::Result<Option<Uuid>> {
-    let row: Option<(Uuid,)> = sqlx::query_as(
-        "INSERT INTO mm_moderation_reports
-           (source, target_type, target_id, room_id, reported_user_id, reporter_id, reason, details, synapse_report_id)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-         ON CONFLICT (source, synapse_report_id) WHERE synapse_report_id IS NOT NULL DO NOTHING
-         RETURNING id",
+    let number_in = |list| r.in_synapse.and_then(|(l, id)| (l == list).then_some(id));
+    sqlx::query_scalar(
+        "WITH report AS (
+             INSERT INTO mm_moderation_reports
+               (source, target_type, target_id, room_id, reported_user_id, reporter_id, reason, details,
+                synapse_report_id, synapse_user_report_id, child_safety)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+             ON CONFLICT DO NOTHING
+             RETURNING id
+         )
+         INSERT INTO mm_moderation_untold (report_id) SELECT id FROM report RETURNING report_id",
     )
     .bind(r.source).bind(r.target_type).bind(r.target_id).bind(r.room_id)
     .bind(r.reported_user_id).bind(r.reporter_id).bind(r.reason).bind(r.details)
-    .bind(r.synapse_report_id)
+    .bind(number_in(SynapseList::Messages)).bind(number_in(SynapseList::People))
+    .bind(is_child_safety(r.reason, r.details))
     .fetch_optional(pool)
-    .await?;
-    Ok(row.map(|t| t.0))
+    .await
 }
 
+/// Which of the reports `ids` of Synapse's `list` are here already.
+pub async fn known_from_synapse(
+    pool: &PgPool, list: SynapseList, ids: &[i64],
+) -> sqlx::Result<HashSet<i64>> {
+    let sql = match list {
+        SynapseList::Messages => {
+            "SELECT synapse_report_id FROM mm_moderation_reports
+              WHERE source = 'matrix' AND synapse_report_id = ANY($1)"
+        }
+        SynapseList::People => {
+            "SELECT synapse_user_report_id FROM mm_moderation_reports
+              WHERE synapse_user_report_id = ANY($1)"
+        }
+    };
+    let known: Vec<i64> = sqlx::query_scalar(sql).bind(ids).fetch_all(pool).await?;
+    Ok(known.into_iter().collect())
+}
+
+/// What a message about a new report says of it.
+#[derive(Debug, Clone, FromRow)]
+pub struct Untold {
+    pub target_type: String,
+    pub target_id: String,
+    pub room_id: Option<String>,
+    pub reported_user_id: Option<String>,
+    pub child_safety: bool,
+}
+
+/// Takes the reports nobody was told about, child safety first. They count as told when the
+/// transaction is committed. What another server has taken meanwhile is left to it, and what a
+/// moderator has dealt with is no news any more.
+pub async fn take_untold(tx: &mut PgConnection) -> sqlx::Result<Vec<Untold>> {
+    sqlx::query_as(
+        "WITH taken AS (
+             DELETE FROM mm_moderation_untold WHERE report_id IN
+                 (SELECT report_id FROM mm_moderation_untold FOR UPDATE SKIP LOCKED)
+             RETURNING report_id
+         )
+         SELECT r.target_type, r.target_id, r.room_id, r.reported_user_id, r.child_safety
+           FROM mm_moderation_reports r JOIN taken ON taken.report_id = r.id
+          WHERE r.status = 'open'
+          ORDER BY r.child_safety DESC, r.created_at, r.id",
+    )
+    .fetch_all(tx)
+    .await
+}
+
+/// The queue: open reports about the safety of a child first, then the newest.
 pub async fn list_reports(
     pool: &PgPool, status: Option<&str>, limit: i64, offset: i64,
 ) -> sqlx::Result<Vec<ModerationReport>> {
     match status {
         Some(s) => sqlx::query_as::<_, ModerationReport>(
             "SELECT * FROM mm_moderation_reports WHERE status = $1
-             ORDER BY created_at DESC LIMIT $2 OFFSET $3",
+             ORDER BY (status = 'open' AND child_safety) DESC, created_at DESC LIMIT $2 OFFSET $3",
         ).bind(s).bind(limit).bind(offset).fetch_all(pool).await,
         None => sqlx::query_as::<_, ModerationReport>(
-            "SELECT * FROM mm_moderation_reports ORDER BY created_at DESC LIMIT $1 OFFSET $2",
+            "SELECT * FROM mm_moderation_reports
+             ORDER BY (status = 'open' AND child_safety) DESC, created_at DESC LIMIT $1 OFFSET $2",
         ).bind(limit).bind(offset).fetch_all(pool).await,
     }
 }
@@ -76,14 +158,6 @@ pub async fn list_reports(
 pub async fn get_report(pool: &PgPool, id: Uuid) -> sqlx::Result<Option<ModerationReport>> {
     sqlx::query_as::<_, ModerationReport>("SELECT * FROM mm_moderation_reports WHERE id = $1")
         .bind(id).fetch_optional(pool).await
-}
-
-/// Largest ingested synapse_report_id (sync cursor); 0 when none yet.
-pub async fn max_synapse_report_id(pool: &PgPool) -> sqlx::Result<i64> {
-    let row: Option<(Option<i64>,)> = sqlx::query_as(
-        "SELECT MAX(synapse_report_id) FROM mm_moderation_reports WHERE source = 'matrix'",
-    ).fetch_optional(pool).await?;
-    Ok(row.and_then(|t| t.0).unwrap_or(0))
 }
 
 pub async fn set_report_status(
@@ -211,4 +285,20 @@ pub async fn shut_out(
 pub async fn get_user_moderation(pool: &PgPool, user_id: &str) -> sqlx::Result<Option<UserModeration>> {
     sqlx::query_as::<_, UserModeration>("SELECT * FROM mm_user_moderation WHERE user_id = $1")
         .bind(user_id).fetch_optional(pool).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_child_safety;
+
+    #[test]
+    fn child_safety_is_known_by_the_words_of_the_apps_and_by_free_text() {
+        for reason in ["Child safety / CSAE", "CSAM", "she is a minor", "that's a child's picture"] {
+            assert!(is_child_safety(reason, None), "{reason}");
+        }
+        assert!(is_child_safety("Something else", Some("looks underage")));
+        for reason in ["Spam", "Harassment / abuse", "childish jokes", "a minority", ""] {
+            assert!(!is_child_safety(reason, None), "{reason}");
+        }
+    }
 }

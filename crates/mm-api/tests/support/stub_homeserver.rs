@@ -19,6 +19,9 @@ use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
+#[path = "stub_chat.rs"]
+pub mod chat;
+
 #[derive(Debug, Clone)]
 pub struct Recorded {
     pub method: String,
@@ -143,6 +146,8 @@ pub struct StubHomeserver {
     /// The reports in Synapse's admin lists (`event_reports`, `user_reports`), oldest first. A
     /// list that is not here is not known, as in an older Synapse.
     report_lists: Mutex<HashMap<String, Vec<Value>>>,
+    /// Channels with messages and files (`open_chat`).
+    chat: Mutex<Option<chat::Chat>>,
 }
 
 impl StubHomeserver {
@@ -225,6 +230,15 @@ impl StubHomeserver {
             invites_left,
             retry_after_ms,
         });
+    }
+
+    /// From now on there are channels with messages and files, empty at first.
+    pub fn open_chat(&self, bot: &str) {
+        *self.chat.lock().unwrap() = Some(chat::Chat::new(bot));
+    }
+
+    pub fn with_chat<T>(&self, f: impl FnOnce(&mut chat::Chat) -> T) -> T {
+        f(self.chat.lock().unwrap().as_mut().expect("open_chat was called"))
     }
 
     /// Adds to Synapse's admin list `list`, which exists from now on.
@@ -329,6 +343,10 @@ async fn handle(State(stub): State<Arc<StubHomeserver>>, req: Request<Body>) -> 
             .into_response()
     } else if let Some((status, body)) =
         stub.doors.lock().unwrap().as_mut().and_then(|doors| doors.answer(&rec))
+    {
+        (status, axum::Json(body)).into_response()
+    } else if let Some((status, body)) =
+        stub.chat.lock().unwrap().as_mut().and_then(|chat| chat.answer(&rec))
     {
         (status, axum::Json(body)).into_response()
     } else if method == "POST"

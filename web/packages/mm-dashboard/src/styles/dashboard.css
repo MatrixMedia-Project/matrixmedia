@@ -180,6 +180,22 @@ body {
 .mm-detail-status { margin-left: auto; }
 /* A report about the safety of a child, in the queue and on the open report. */
 .mm-child-safety { color: var(--mm-color-error); margin-right: 0.5em; white-space: nowrap; }
+/* What a reported message says, on the open report. */
+.mm-reported { margin-bottom: var(--mm-space-md); font-size: 0.875rem; }
+.mm-reported h3 { font-size: 0.9rem; margin-bottom: var(--mm-space-xs); }
+.mm-reported .mm-reported-note { color: var(--mm-color-text-secondary); margin: 0; }
+.mm-reported blockquote {
+  margin: 0 0 var(--mm-space-xs);
+  padding-left: var(--mm-space-sm);
+  border-left: 3px solid var(--mm-color-border);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 12em;
+  overflow-y: auto;
+}
+.mm-reported ul { margin: 0 0 var(--mm-space-xs); padding-left: 1.2em; overflow-wrap: anywhere; }
+.mm-action-result { margin-bottom: var(--mm-space-md); }
+.mm-action-reason { flex-basis: 100%; }
 /* Stream detail header: back button + title on the left, Force Stop on the right. */
 .mm-detail-head {
   display: flex;

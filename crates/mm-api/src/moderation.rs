@@ -1,7 +1,8 @@
 //! Content moderation (E3): our own report route, operator queue, takedown actions,
 //! append-only audit. New tables via `mm_db::moderation_db` (raw PgPool on
 //! `state.db_pool`); Synapse admin calls reuse the Bearer-token pattern.
-//! What comes in through Matrix, and who is told, is in [`crate::reports`].
+//! What comes in through Matrix, and who is told, is in [`crate::reports`]. How a message and its
+//! files are taken away is in [`crate::takedown`].
 
 use axum::{
     extract::{Path, Query, State},
@@ -128,7 +129,7 @@ async fn agreed(resp: reqwest::Response) -> Result<(), ApiError> {
 }
 
 /// Is this an account of another Matrix server? Synapse can neither suspend nor close it.
-fn is_from_elsewhere(state: &SharedState, user_id: &str) -> bool {
+pub(crate) fn is_from_elsewhere(state: &SharedState, user_id: &str) -> bool {
     let config = state.config();
     let here = config.matrix.server_name.as_str();
     !here.is_empty() && crate::catalogue::server_part(user_id).is_some_and(|server| server != here)
@@ -330,16 +331,34 @@ async fn get_report(
 ) -> Result<Json<Value>, ApiError> {
     require_operator(&admin)?;
 
-    let report = mm_db::moderation_db::get_report(&state.db_pool, id)
-        .await
-        .map_err(|e| MMError::Internal(format!("get_report: {e}")))?
-        .ok_or_else(|| MMError::api(ErrorCode::NotFound, "report not found"))?;
-
+    let report = known_report(&state, id).await?;
     let actions = mm_db::moderation_db::list_actions_for_report(&state.db_pool, id)
         .await
         .map_err(|e| MMError::Internal(format!("list_actions_for_report: {e}")))?;
 
     Ok(Json(json!({ "report": report, "actions": actions })))
+}
+
+/// `GET /moderation/reports/{id}/content` — what a reported message says, what kind of files came
+/// with it, and whether it can be deleted from here.
+async fn report_content(
+    admin: AdminAuth,
+    State(state): State<SharedState>,
+    Path(id): Path<uuid::Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    require_operator(&admin)?;
+    let report = known_report(&state, id).await?;
+    Ok(Json(crate::takedown::describe(&state, &report).await?))
+}
+
+async fn known_report(
+    state: &SharedState,
+    id: uuid::Uuid,
+) -> Result<mm_db::moderation_db::ModerationReport, ApiError> {
+    Ok(mm_db::moderation_db::get_report(&state.db_pool, id)
+        .await
+        .map_err(|e| MMError::Internal(format!("get_report: {e}")))?
+        .ok_or_else(|| MMError::api(ErrorCode::NotFound, "report not found"))?)
 }
 
 #[derive(Debug, Deserialize)]
@@ -372,13 +391,19 @@ async fn update_status(
         return Err(MMError::api(ErrorCode::NotFound, "report not found").into());
     }
 
-    if req.status == "dismissed" {
+    let action = match req.status.as_str() {
+        "dismissed" => Some("dismiss_report"),
+        // Dealt with in another way than by the buttons, which set the status themselves.
+        "actioned" => Some("resolve_report"),
+        _ => None,
+    };
+    if let Some(action_type) = action {
         let id_str = id.to_string();
         mm_db::moderation_db::append_action(
             &state.db_pool,
             &mm_db::moderation_db::NewAction {
                 report_id: Some(id),
-                action_type: "dismiss_report",
+                action_type,
                 target_type: "report",
                 target_id: &id_str,
                 operator_id: &op,
@@ -442,6 +467,30 @@ async fn apply_action(
         .map_err(|e| MMError::Internal(format!("moderation action: {e}")))?
 }
 
+/// The report of the message that `req` is about. Nothing else can be taken away.
+async fn reported_message(
+    state: &SharedState,
+    req: &ApplyActionRequest,
+) -> Result<mm_db::moderation_db::ModerationReport, ApiError> {
+    let no = |why: &str| MMError::api(ErrorCode::InvalidRequest, why.to_owned());
+    let id = req.report_id.ok_or_else(|| no("report_id required"))?;
+    let report = known_report(state, id).await?;
+    if (report.target_type.as_str(), &report.target_id) != ("event", &req.target_id) {
+        return Err(no("the report is not about this message").into());
+    }
+    Ok(report)
+}
+
+/// Is a copy of the message kept? When anybody has reported it because of the safety of a child, or
+/// the moderator now says so.
+async fn must_be_kept(state: &SharedState, req: &ApplyActionRequest) -> Result<bool, ApiError> {
+    use mm_db::moderation_db::{is_child_safety, is_child_safety_target};
+    let reported = is_child_safety_target(&state.db_pool, "event", &req.target_id)
+        .await
+        .map_err(|e| MMError::Internal(format!("is_child_safety_target: {e}")))?;
+    Ok(reported || is_child_safety(&req.reason, None))
+}
+
 async fn carry_out(
     admin: AdminAuth,
     state: SharedState,
@@ -456,6 +505,9 @@ async fn carry_out(
     let mut metadata = json!({});
     // What is left to do although the action took effect here.
     let mut unfinished: Vec<String> = Vec::new();
+    let mut note = None;
+    // Whether the report is dealt with when nothing is left to do.
+    let mut closes = true;
 
     match req.action_type.as_str() {
         "force_stop_stream" => {
@@ -530,9 +582,42 @@ async fn carry_out(
             metadata = end_broadcasts(&state, &req.target_id, &mut unfinished).await;
             metadata["erase"] = json!(true);
         }
+        "delete_message" | "lock_files" | "unlock_files" | "lock_user_files" => {
+            use crate::takedown;
+            let done = match req.action_type.as_str() {
+                "delete_message" => {
+                    let report = reported_message(&state, &req).await?;
+                    let keep = must_be_kept(&state, &req).await?;
+                    takedown::delete_message(&state, &report, keep).await?
+                }
+                "lock_files" => {
+                    let report = reported_message(&state, &req).await?;
+                    let keep = must_be_kept(&state, &req).await?;
+                    takedown::lock_files(&state, &report, keep).await?
+                }
+                "unlock_files" => {
+                    closes = false;
+                    takedown::unlock_files(&state, &reported_message(&state, &req).await?).await?
+                }
+                _ => {
+                    // A message that was reported is still there.
+                    closes = match req.report_id {
+                        Some(id) => known_report(&state, id).await?.target_type == "user",
+                        None => false,
+                    };
+                    takedown::lock_user_files(&state, &req.target_id).await?
+                }
+            };
+            metadata = done.metadata;
+            unfinished = done.unfinished;
+            note = done.note;
+        }
         _ => return Err(MMError::api(ErrorCode::InvalidRequest, "unknown action").into()),
     }
 
+    if !unfinished.is_empty() {
+        metadata["unfinished"] = json!(unfinished);
+    }
     mm_db::moderation_db::append_action(
         &state.db_pool,
         &mm_db::moderation_db::NewAction {
@@ -549,7 +634,7 @@ async fn carry_out(
     .map_err(|e| MMError::Internal(format!("append_action: {e}")))?;
 
     // With something left to do the report stays open.
-    if let Some(rid) = req.report_id.filter(|_| unfinished.is_empty()) {
+    if let Some(rid) = req.report_id.filter(|_| unfinished.is_empty() && closes) {
         let _ = mm_db::moderation_db::set_report_status(&state.db_pool, rid, "actioned", &op)
             .await
             .map_err(|e| MMError::Internal(format!("set_report_status: {e}")))?;
@@ -560,18 +645,20 @@ async fn carry_out(
     crate::catalogue::on_moderation(&state, &req.action_type, &req.target_id).await;
 
     if !unfinished.is_empty() {
+        let who = &req.target_id;
         let now = match req.action_type.as_str() {
-            "unsuspend_user" => "is let into MatrixMedia again",
-            _ => "is kept out of MatrixMedia",
+            "suspend_user" | "deactivate_user" => format!("{who} is kept out of MatrixMedia."),
+            "unsuspend_user" => format!("{who} is let into MatrixMedia again."),
+            _ => "Not everything worked.".to_owned(),
         };
-        return Err(MMError::Homeserver(format!(
-            "{} {now}. {} Try again.",
-            req.target_id,
-            unfinished.join(" ")
-        ))
-        .into());
+        let left = unfinished.join(" ");
+        return Err(MMError::Homeserver(format!("{now} {left} Try again.")).into());
     }
-    Ok(Json(json!({ "ok": true })))
+    let mut answer = json!({ "ok": true });
+    if let Some(note) = note {
+        answer["note"] = note.into();
+    }
+    Ok(Json(answer))
 }
 
 #[derive(Debug, Deserialize)]
@@ -630,6 +717,7 @@ pub fn admin_routes(state: SharedState) -> Router {
         .route("/moderation/reports/sync", post(sync_reports))
         .route("/moderation/reports/tell-test", post(tell_test))
         .route("/moderation/reports/{id}", get(get_report))
+        .route("/moderation/reports/{id}/content", get(report_content))
         .route("/moderation/reports/{id}/status", put(update_status))
         .route("/moderation/actions", post(apply_action))
         .route("/moderation/audit", get(list_audit))

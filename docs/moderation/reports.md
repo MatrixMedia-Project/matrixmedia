@@ -84,6 +84,47 @@ curl -X POST https://matrix.example.org/_matrix/client/v3/rooms/check/report
 **Going back to an mm-core from before this** (0.13 or older): take the rule out first. That version does not know the two
 addresses, and the apps would say that a report was not sent.
 
+## Deleting a message and its files
+
+A report of a message shows its words and the kind and size of its files, never a picture. It shows the edits too, and where
+apps show different texts of one message, all of them. **Delete message and its files** does this, in this order:
+
+1. Locks the files, the small previews and those of every edit, also of edits that the author has deleted. Synapse calls it
+   quarantine: nobody can load them from your server any more, nor the same file sent again. They are still on your disk.
+2. Deletes the message and its edits for everybody in the channel. Other Matrix servers follow, but keep a file that
+   somebody there has loaded before.
+3. Asks Synapse whether it is really gone. What is not is named, there and in the list of actions, and the report stays open.
+
+**Look at who uploaded a file.** A message can show a file of somebody else, for example their own picture. Locking it locks
+it for them, too. The page warns of that.
+
+**Unlock its files** gives back what was locked because of this message. Synapse unlocks the same file everywhere. So a file
+stays locked when it was locked before, when it is also part of another message that was reported for the safety of a child, or
+when all files of its owner were locked.
+
+**When the author has written very much** in the channel after the message (more than 10,000 messages, or 1,000 deleted ones),
+older edits can be missed. The page and the answer say so, and the report stays open until you choose *Done*.
+
+| In the channel | Who deletes | Not possible, and the page says so |
+|---|---|---|
+| the MatrixMedia bot, with the right to delete | the bot, whatever it is and whoever wrote it | |
+| no bot, or without the right | Synapse, in the author's name (1.157 or newer) | messages of people from other Matrix servers · polls, stickers and the like · in a channel of version 10 or older: while the author is suspended |
+
+Where the message has to stay, **Lock its files** still works for every file that is on your server.
+
+**Encrypted chats.** The server cannot read the message and does not see which files belong to it. **Lock all their files** on
+the person reaches them: everything that account has ever uploaded to your server, also its own picture. No button undoes
+that, also not "Unlock its files" on one of their messages. Only an admin of the Matrix server can, file by file.
+
+**What is kept.** The list of actions names the message, its author, the channel, the time and the addresses of the files, never
+the words. Synapse forgets the words of a deleted message after seven days (`redaction_retention_period`). If a report of the
+message is about the safety of a child, or the reason you type says so, a copy of the message is kept before it is deleted, in the
+table `mm_moderation_kept_messages`. Nothing deletes it by itself. **How long you must or may keep it, and who may see it, is
+for a lawyer.** For the same reason no button deletes a file for good.
+
+**Done or Dismiss?** *Dismiss*: there was nothing wrong. *Done*: the report was right, and it is dealt with in another way, for
+example by the team of the channel. Both are in the list of actions with your reason.
+
 ## Good to know
 
 - These reports are kept in MatrixMedia only. They do not appear in tools that read Synapse's own lists.

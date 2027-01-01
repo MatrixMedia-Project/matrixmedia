@@ -82,6 +82,7 @@ pub mod stripe_accounts;
 pub mod switch_pool;
 pub mod switch_proxy;
 pub mod viewer_access;
+mod takedown;
 mod tip_rail;
 pub mod wellknown;
 pub mod widget;

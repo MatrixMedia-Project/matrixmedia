@@ -41,6 +41,8 @@ import type {
   MockUsersResponse,
   ModerationSyncResponse,
   ModerationActionListResponse,
+  ModerationActionResponse,
+  ReportedContent,
   ApplyModerationActionBody,
   SettingsState,
   SettingsPatchBody,
@@ -69,6 +71,8 @@ const ADMIN_BASE = '/_mm/admin/v1';
 
 /** Default request timeout in milliseconds. */
 const REQUEST_TIMEOUT_MS = 20_000;
+/** A message with many edits or files takes longer, and the server goes on in any case. */
+const MODERATION_TIMEOUT_MS = 180_000;
 
 export class AdminApiError extends Error {
   public readonly code: string;
@@ -131,6 +135,7 @@ export function forceLogout(): void {
 async function request<T>(
   path: string,
   options: RequestInit = {},
+  timeoutMs = REQUEST_TIMEOUT_MS,
 ): Promise<T> {
   const token = getToken();
   const headers: Record<string, string> = {
@@ -148,7 +153,7 @@ async function request<T>(
   }
 
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
   let res: Response;
   try {
@@ -720,7 +725,7 @@ export async function syncReports(): Promise<ModerationSyncResponse> {
   });
 }
 
-/** Set a report's status (e.g. dismiss). Reason is required. */
+/** Set a report's status: done (`actioned`) or dismissed. Reason is required. */
 export async function setReportStatus(
   id: string,
   status: ModerationReportStatus,
@@ -735,14 +740,24 @@ export async function setReportStatus(
   );
 }
 
+/** What a reported message says and which files came with it. */
+export async function getReportedContent(id: string): Promise<ReportedContent> {
+  return request<ReportedContent>(
+    `/moderation/reports/${encodeURIComponent(id)}/content`,
+    {},
+    MODERATION_TIMEOUT_MS,
+  );
+}
+
 /** Apply a moderation action against a report's target. Reason is required. */
 export async function applyAction(
   body: ApplyModerationActionBody,
-): Promise<OkResponse> {
-  return request<OkResponse>('/moderation/actions', {
-    method: 'POST',
-    body: JSON.stringify(body),
-  });
+): Promise<ModerationActionResponse> {
+  return request<ModerationActionResponse>(
+    '/moderation/actions',
+    { method: 'POST', body: JSON.stringify(body) },
+    MODERATION_TIMEOUT_MS,
+  );
 }
 
 /** List the audit trail of actions taken against a specific target. */

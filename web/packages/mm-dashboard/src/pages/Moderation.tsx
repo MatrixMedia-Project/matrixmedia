@@ -5,10 +5,12 @@ import type {
   ModerationReportStatus,
   ModerationActionType,
   ModerationTargetType,
+  ReportedContent,
 } from '../types';
 import {
   listReports,
   getReport,
+  getReportedContent,
   syncReports,
   setReportStatus,
   applyAction,
@@ -16,6 +18,7 @@ import {
 import { PageHeader } from '../components/PageHeader';
 import { DataTable } from '../components/studio/DataTable';
 import { StatusPill } from '../components/studio/StatusPill';
+import { ReportedMessage } from './ReportedMessage';
 
 // ---------------------------------------------------------------------------
 // Pure helpers (unit-tested in Moderation.test.ts)
@@ -59,7 +62,7 @@ export function syncWords(inserted: number): string {
   return inserted === 1 ? '1 new report.' : `${inserted} new reports.`;
 }
 
-/** A button definition in the detail panel: either an action POST or a dismiss. */
+/** A button definition in the detail panel: an action POST, or the end of the report. */
 export type ModerationActionDef =
   | {
       kind: 'action';
@@ -68,10 +71,13 @@ export type ModerationActionDef =
       targetType: ModerationTargetType;
       targetId: string;
       danger?: boolean;
+      /** What it does to people, where the name does not say it. */
+      hint?: string;
     }
   | {
-      kind: 'dismiss';
+      kind: 'done' | 'dismiss';
       label: string;
+      hint: string;
     };
 
 /**
@@ -79,11 +85,60 @@ export type ModerationActionDef =
  * (and reported_user_id). Mirrors the backend contract:
  *   - stream     → Force-stop
  *   - recording  → Hide / Unhide / Delete
- *   - user (or any report carrying a reported_user_id) → Suspend / Unsuspend / Deactivate
- *   - any        → Dismiss
+ *   - event      → Delete message, Lock / Unlock its files: what `content` says is possible
+ *   - user (or any report carrying a reported_user_id) → Suspend / Unsuspend / Lock files / Deactivate
+ *   - any        → Done / Dismiss
  */
-export function actionsForReport(report: ModerationReport): ModerationActionDef[] {
+export function actionsForReport(
+  report: ModerationReport,
+  content?: ReportedContent | null,
+): ModerationActionDef[] {
   const defs: ModerationActionDef[] = [];
+
+  if (report.target_type === 'event' && content) {
+    const on = { kind: 'action', targetType: 'event', targetId: report.target_id } as const;
+    const has = (state: string) => content.files.some((file) => file.state === state);
+    const others = content.files.filter(
+      (file) => file.uploaded_by && file.uploaded_by !== report.reported_user_id,
+    ).length;
+    const careful =
+      others > 0
+        ? ` Careful: ${others} of them ${others === 1 ? 'was' : 'were'} uploaded by somebody else, and for them it is locked too.`
+        : '';
+    if (content.can_delete) {
+      defs.push({
+        ...on,
+        label: content.files.length > 0 ? 'Delete message and its files' : 'Delete message',
+        actionType: 'delete_message',
+        danger: true,
+        hint:
+          'The message goes for everybody in the channel, also on other servers. This cannot be undone. ' +
+          'Its files are locked: nobody can load them from this server, but they are still there and can be unlocked.' +
+          careful,
+      });
+    } else if (has('open') || has('unknown')) {
+      defs.push({
+        ...on,
+        label: 'Lock its files',
+        actionType: 'lock_files',
+        danger: true,
+        hint:
+          'Nobody can load them from this server any more, also where the same file was sent elsewhere. ' +
+          'They are still there and can be unlocked.' +
+          careful,
+      });
+    }
+    if (has('locked')) {
+      defs.push({
+        ...on,
+        label: 'Unlock its files',
+        actionType: 'unlock_files',
+        hint:
+          'People can load them again, also where the same file was sent elsewhere. ' +
+          'A deleted message does not come back.',
+      });
+    }
+  }
 
   if (report.target_type === 'stream') {
     defs.push({
@@ -145,6 +200,17 @@ export function actionsForReport(report: ModerationReport): ModerationActionDef[
       },
       {
         kind: 'action',
+        label: 'Lock all their files',
+        actionType: 'lock_user_files',
+        targetType: 'user',
+        targetId: userTarget,
+        danger: true,
+        hint:
+          'Everything this account has ever uploaded to this server, also its own picture and files in ' +
+          'encrypted chats. No button here undoes that. Only for accounts of this server.',
+      },
+      {
+        kind: 'action',
         label: 'Deactivate user',
         actionType: 'deactivate_user',
         targetType: 'user',
@@ -154,8 +220,11 @@ export function actionsForReport(report: ModerationReport): ModerationActionDef[
     );
   }
 
-  // Dismiss is always available.
-  defs.push({ kind: 'dismiss', label: 'Dismiss report' });
+  // These two are always available.
+  defs.push(
+    { kind: 'done', label: 'Done', hint: 'The report was right, and it is dealt with.' },
+    { kind: 'dismiss', label: 'Dismiss report', hint: 'There was nothing wrong.' },
+  );
 
   return defs;
 }
@@ -203,21 +272,17 @@ function ActionDialog({
 }) {
   const [reason, setReason] = useState('');
   const trimmed = reason.trim();
-  const title = def.kind === 'dismiss' ? 'Dismiss report' : def.label;
 
   return (
     <div className="dialog-overlay" onClick={onCancel}>
       <div className="dialog" style={{ maxWidth: 460 }} onClick={(e) => e.stopPropagation()}>
-        <h2>{title}</h2>
-        <p style={{ color: 'var(--mm-color-text-secondary)' }}>
-          {def.kind === 'action' ? (
-            <>
-              Target: <code>{def.targetType}</code> · <code>{truncateId(def.targetId, 40)}</code>
-            </>
-          ) : (
-            'Mark this report as dismissed.'
-          )}
-        </p>
+        <h2>{def.label}</h2>
+        {def.kind === 'action' && (
+          <p style={{ color: 'var(--mm-color-text-secondary)' }}>
+            Target: <code>{def.targetType}</code> · <code>{truncateId(def.targetId, 40)}</code>
+          </p>
+        )}
+        {def.hint && <p>{def.hint}</p>}
         <label style={{ display: 'block', marginBottom: 'var(--mm-space-xs)', fontWeight: 600 }}>
           Reason (required)
         </label>
@@ -263,6 +328,8 @@ export function Moderation() {
   const [detailActions, setDetailActions] = useState<ModerationAction[]>([]);
   const [detailReport, setDetailReport] = useState<ModerationReport | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  // By report, so that a slow answer never stands at another one.
+  const [reported, setReported] = useState<Record<string, ReportedContent | Error>>({});
 
   // Action dialog
   const [pendingAction, setPendingAction] = useState<ModerationActionDef | null>(null);
@@ -290,7 +357,13 @@ export function Moderation() {
     setSelectedId(report.id);
     setDetailReport(report);
     setDetailActions([]);
+    setReported(({ [report.id]: _, ...others }) => others);
     setDetailLoading(true);
+    if (report.target_type === 'event') {
+      getReportedContent(report.id)
+        .catch((err: unknown) => (err instanceof Error ? err : new Error('no answer')))
+        .then((content) => setReported((all) => ({ ...all, [report.id]: content })));
+    }
     try {
       const detail = await getReport(report.id);
       setDetailReport(detail.report);
@@ -328,35 +401,39 @@ export function Moderation() {
       setActionBusy(true);
       setMessage('');
       try {
-        if (pendingAction.kind === 'dismiss') {
-          await setReportStatus(detailReport.id, 'dismissed', reason);
-        } else {
-          await applyAction({
+        let note: string | undefined;
+        if (pendingAction.kind === 'action') {
+          const answer = await applyAction({
             action_type: pendingAction.actionType,
             target_type: pendingAction.targetType,
             target_id: pendingAction.targetId,
             report_id: detailReport.id,
             reason,
           });
+          note = answer.note;
+        } else {
+          const status = pendingAction.kind === 'done' ? 'actioned' : 'dismissed';
+          await setReportStatus(detailReport.id, status, reason);
         }
-        setMessage('Action applied.');
-        setPendingAction(null);
-        // Refresh queue + detail.
-        await fetchReports();
-        await openDetail(detailReport);
+        setMessage(note ?? 'Action applied.');
       } catch (err) {
         setMessage(err instanceof Error ? err.message : 'Action failed');
-      } finally {
-        setActionBusy(false);
       }
+      // Also after a failure: a part of it may have been done.
+      setPendingAction(null);
+      await fetchReports();
+      await openDetail(detailReport);
+      setActionBusy(false);
     },
     [pendingAction, detailReport, fetchReports, openDetail],
   );
 
   const rows = useMemo(() => reports.map(buildQueueRow), [reports]);
+  const content = (detailReport && reported[detailReport.id]) ?? null;
+  const shownContent = content instanceof Error ? null : content;
   const detailActionDefs = useMemo(
-    () => (detailReport ? actionsForReport(detailReport) : []),
-    [detailReport],
+    () => (detailReport ? actionsForReport(detailReport, shownContent) : []),
+    [detailReport, shownContent],
   );
 
   const COLS = 6;
@@ -365,7 +442,7 @@ export function Moderation() {
     <div>
       <PageHeader
         title="Moderation"
-        description="Abuse reports from Matrix and MatrixMedia. Triage the queue, then act on the reported stream, recording, or user. Reports about the safety of a child come first. Every action records a reason."
+        description="Abuse reports from Matrix and MatrixMedia. Triage the queue, then act on the reported message, stream, recording, or user. Reports about the safety of a child come first. Every action records a reason."
       />
 
       {/* Toolbar: status tabs + sync */}
@@ -400,7 +477,7 @@ export function Moderation() {
         </button>
       </div>
 
-      {message && (
+      {message && !selectedId && (
         <div className="card" style={{ marginBottom: 'var(--mm-space-md)' }}>
           {message}
         </div>
@@ -459,6 +536,7 @@ export function Moderation() {
                   key={row.id}
                   onClick={() => {
                     const r = reports.find((x) => x.id === row.id);
+                    setMessage('');
                     if (r) void openDetail(r);
                   }}
                   style={{
@@ -545,12 +623,23 @@ export function Moderation() {
               <dd style={{ margin: 0 }}>{formatTimestamp(detailReport.created_at)}</dd>
             </dl>
 
+            {detailReport.target_type === 'event' && (
+              <ReportedMessage content={content} author={detailReport.reported_user_id} />
+            )}
+
+            {/* The drawer covers the page, so what came of an action is said here. */}
+            {message && (
+              <p role="status" className="card mm-action-result">
+                {message}
+              </p>
+            )}
+
             {/* Action buttons */}
             <div style={{ display: 'flex', gap: 'var(--mm-space-sm)', flexWrap: 'wrap', marginBottom: 'var(--mm-space-md)' }}>
               {detailActionDefs.map((def) => (
                 <button
-                  key={def.kind === 'action' ? `${def.actionType}` : 'dismiss'}
-                  className={`btn btn-sm ${def.kind === 'action' && def.danger ? 'btn-danger' : def.kind === 'dismiss' ? 'btn-ghost' : ''}`}
+                  key={def.kind === 'action' ? def.actionType : def.kind}
+                  className={`btn btn-sm ${def.kind === 'action' && def.danger ? 'btn-danger' : def.kind !== 'action' ? 'btn-ghost' : ''}`}
                   onClick={() => setPendingAction(def)}
                 >
                   {def.label}
@@ -586,7 +675,15 @@ export function Moderation() {
                     <span style={{ marginLeft: 'auto', color: 'var(--mm-color-text-secondary)' }}>
                       {formatTimestamp(a.created_at)}
                     </span>
-                    <span style={{ flexBasis: '100%' }}>{a.reason}</span>
+                    <span className="mm-action-reason">
+                      {a.reason}
+                      {a.metadata?.kept_copy === true && ' (A copy of the message is kept.)'}
+                    </span>
+                    {Array.isArray(a.metadata?.unfinished) && (
+                      <span className="mm-action-reason">
+                        <strong>Not everything worked:</strong> {a.metadata.unfinished.join(' ')}
+                      </span>
+                    )}
                   </li>
                 ))}
               </ul>

@@ -208,6 +208,48 @@ pub async fn set_report_status(
     Ok(res.rows_affected() > 0)
 }
 
+/// Has anybody reported this because of the safety of a child?
+pub async fn is_child_safety_target(
+    pool: &PgPool, target_type: &str, target_id: &str,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM mm_moderation_reports
+                         WHERE target_type = $1 AND target_id = $2 AND child_safety)",
+    ).bind(target_type).bind(target_id).fetch_one(pool).await
+}
+
+/// Must a file stay locked, whatever becomes of the message `but_not`? Yes, when the same file (by its
+/// content or its address) is part of another message that was about the safety of a child, or when
+/// all files of its `owner` were locked. Both are in the list of actions.
+pub async fn must_stay_locked(
+    pool: &PgPool, uri: &str, hash: Option<&str>, owner: Option<&str>, but_not: &str,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM mm_moderation_actions
+              WHERE target_type = 'event' AND target_id <> $4 AND metadata @> '{\"child_safety\": true}'
+                AND (metadata @> jsonb_build_object('hashes', jsonb_build_array($2::text))
+                     OR metadata @> jsonb_build_object('files', jsonb_build_array($1::text))
+                     OR metadata @> jsonb_build_object('files_unclear', jsonb_build_array($1::text))
+                     OR metadata @> jsonb_build_object('files_locked_before', jsonb_build_array($1::text)))
+             UNION ALL
+             SELECT 1 FROM mm_moderation_actions
+              WHERE target_type = 'user' AND target_id = $3 AND action_type = 'lock_user_files')",
+    ).bind(uri).bind(hash).bind(owner).bind(but_not).fetch_one(pool).await
+}
+
+/// Keeps a message as it was before it is deleted. What is kept already stays as it is: after the
+/// deletion the homeserver may know less of it.
+pub async fn keep_message(
+    pool: &PgPool, event_id: &str, room_id: &str, author: &str, event: &str,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO mm_moderation_kept_messages (event_id, room_id, author, event)
+         VALUES ($1, $2, $3, $4) ON CONFLICT (event_id) DO NOTHING",
+    ).bind(event_id).bind(room_id).bind(author).bind(event).execute(pool).await?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, FromRow)]
 pub struct ModerationAction {
     pub id: Uuid,

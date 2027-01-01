@@ -244,6 +244,7 @@ fn denied_reads() -> Vec<Route> {
         get("/server-requests"),
         get("/moderation/reports"),
         get("/moderation/reports/5b1e7c2d-0000-4000-8000-0000000000aa"),
+        get("/moderation/reports/5b1e7c2d-0000-4000-8000-0000000000aa/content"),
         get("/moderation/audit?target_type=stream&target_id=x"),
         get("/moderation/users/@someone:example.org"),
     ]

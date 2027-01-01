@@ -65,6 +65,23 @@ http:
         certResolver: production
       priority: 100
 
+    # ── Frame of a creator, for other websites ───────────────────────────────
+    # The only address that other sites may show inside their own pages. The viewer draws
+    # nothing but the frame there, and only when it reads the address by this same rule
+    # (web/packages/mm-viewer/src/frameAddress.ts): change both or none. Plain characters of
+    # a Matrix name only, and not dots alone, so that no spelling of a path leads past it.
+    mm-creator-frame:
+      rule: "Host(`matrix.${MM_DOMAIN}`) && PathRegexp(`^/_mm/viewer/frame/[.]*[A-Za-z0-9_=+-][A-Za-z0-9._=+-]*$`)"
+      entryPoints:
+      - websecure
+      service: mm-web
+      middlewares:
+      - creator-frame
+      - security-headers
+      tls:
+        certResolver: production
+      priority: 150
+
     # ── Landing page redirect ─────────────────────────────────────────────────
     mm-landing:
       rule: "Host(`matrix.${MM_DOMAIN}`) && Path(`/`)"
@@ -248,6 +265,16 @@ http:
         contentTypeNosniff: true
         # Other sites learn the name of this server, never the full address of a page.
         referrerPolicy: strict-origin-when-cross-origin
+
+    # Before security-headers in the list, so that it has the last word on the answer: takes
+    # back the one header that forbids frames, and lets the frame load nothing but scripts,
+    # styles, pictures and answers of this server. There is no frame-ancestors on purpose:
+    # every site may show it. The frame knows nobody and its buttons only open pages.
+    creator-frame:
+      headers:
+        customResponseHeaders:
+          X-Frame-Options: ""
+        contentSecurityPolicy: "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'"
 
     lnbits-strip:
       stripPrefix:

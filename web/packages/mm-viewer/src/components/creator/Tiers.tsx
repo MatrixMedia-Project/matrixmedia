@@ -6,6 +6,9 @@ export function price(cents: number, currency: string): string {
   return (cents / 100).toLocaleString('en-US', money);
 }
 
+/** What a stranger has. */
+export const NOTHING: Mine = { member: null, elsewhere: [], asked: [] };
+
 /** What stands beside a tier for whoever looks at it. */
 export type Standing =
   /** `unknown`: somebody is signed in, and what they have could not be read (yet). */

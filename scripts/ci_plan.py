@@ -82,6 +82,8 @@ RULES = [
     # A fresh copy has to start
     (r"infra/docker/.*|justfile|\.nvmrc|scripts/dev\.sh|\.gitmodules|demo/.*", {"fresh-clone"}),
     (r"\.github/workflows/stream-changed\.yml", {"stream"}),
+    # Has a workflow of its own, like all of deploy/, and a test of the viewer reads the proxy's rule
+    (r"deploy/templates/.*", {"web-test"}),
     # Has a workflow of its own, with its own paths
     (r"\.github/.*|deploy/.*|infra/helm/.*|deny\.toml|\.cargo/audit\.toml|tools/stream-test/.*", set()),
     # Nothing runs or reads these in a check (what does is found in the code, see readers())

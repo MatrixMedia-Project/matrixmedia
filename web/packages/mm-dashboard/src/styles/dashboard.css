@@ -716,6 +716,11 @@ a.link:hover {
 .my-page-card .checkbox-row + .cc-desc { margin-bottom: var(--mm-space-sm); }
 .my-page-address { flex-wrap: wrap; margin-bottom: var(--mm-space-sm); }
 .my-page-address code { overflow-wrap: anywhere; }
+.my-page-frame { margin: var(--mm-space-lg) 0 0; padding: 0; border: 0; min-width: 0; }
+.my-page-frame legend { padding: 0; font-weight: 600; }
+.my-page-frame .cc-row { flex-wrap: wrap; gap: var(--mm-space-sm) var(--mm-space-md); }
+.my-page-frame .checkbox-row { margin: 0; }
+.my-page-line { display: block; margin: var(--mm-space-sm) 0; padding: var(--mm-space-sm) var(--mm-space-md); border: 1px solid var(--mm-color-border); border-radius: var(--mm-radius); overflow-wrap: anywhere; user-select: all; }
 .form-choices { display: grid; gap: 0.35rem; margin: 0; padding: 0; border: 0; }
 .form-choices label { display: flex; gap: 0.5rem; align-items: baseline; }
 .cc-card.ask-card { max-width: 720px; margin: var(--mm-space-md) 0; }

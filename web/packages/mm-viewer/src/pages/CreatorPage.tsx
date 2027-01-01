@@ -14,47 +14,24 @@ import {
   takeBack,
   type CreatorPageData,
   type Mine,
-  type ShownItem,
   type Tier,
 } from '../api/creatorPage';
 import { ApiError } from '../api/ViewerApiClient';
 import { AskSheet } from '../components/creator/AskSheet';
 import { ChangeSheet } from '../components/creator/ChangeSheet';
+import { Screen } from '../components/creator/Screen';
 import { said } from '../components/creator/Sheet';
 import { SignInSheet } from '../components/creator/SignInSheet';
 import { SupportSheet } from '../components/creator/SupportSheet';
-import { isPaid, standing, Tiers } from '../components/creator/Tiers';
+import { isPaid, NOTHING, standing, Tiers } from '../components/creator/Tiers';
+import { day, forWhom, span } from '../components/creator/words';
 import '../styles/creator-page.css';
 
 /** What a visitor wanted before signing in. Nothing happens by the sign-in alone. */
 type Wish = { kind: 'join' | 'ask'; tier: Tier } | { kind: 'report' } | null;
 type Open = 'sign-in' | 'support' | 'ask' | 'change' | 'report' | null;
 
-const NOTHING: Mine = { member: null, elsewhere: [], asked: [] };
 const isSignedOut = (e: unknown) => e instanceof ApiError && e.status === 401;
-
-/** `40 minutes`, `1 hour 12 minutes`. */
-export function span(secs: number): string {
-  const minutes = Math.max(1, Math.round(secs / 60));
-  const part = (n: number, word: string) => (n ? [`${n} ${word}${n === 1 ? '' : 's'}`] : []);
-  return [...part(Math.floor(minutes / 60), 'hour'), ...part(minutes % 60, 'minute')].join(' ');
-}
-
-/** For whom something is, in the words of the page. */
-export function forWhom(item: ShownItem, tiers: Tier[]): string {
-  if (item.tier_level) {
-    const level = item.tier_level;
-    const lowest = tiers.filter((t) => t.tier_level >= level).sort((a, b) => a.tier_level - b.tier_level)[0];
-    return lowest ? `For “${lowest.name}”.` : 'For people with a tier.';
-  }
-  return item.channel ? `For everybody in “${item.channel}”.` : 'For everybody in the channel.';
-}
-
-function day(secs: number): string {
-  const then = new Date(secs * 1000);
-  const isThisYear = then.getFullYear() === new Date().getFullYear();
-  return then.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', ...(isThisYear ? {} : { year: 'numeric' }) });
-}
 
 /** The page of a creator, for everybody: who they are, what is on, who may see what. */
 export function CreatorPage() {
@@ -346,7 +323,7 @@ export function CreatorPage() {
           <section>
             <h2>Last recording</h2>
             <div className="cp-recording">
-              <Screen page={page} item={recording} />
+              <Screen page={page} item={recording} isSmall />
               <div>
                 <h3>{recording.title ?? 'A broadcast'}</h3>
                 <p className="cp-quiet">
@@ -423,34 +400,5 @@ function Face({ page }: { page: CreatorPageData }) {
     <span className="cp-face" aria-hidden="true">
       {[...page.name][0]?.toUpperCase()}
     </span>
-  );
-}
-
-/** Where a broadcast would play: a picture from it, or else the creator's own, out of focus. */
-function Screen({ page, item, isLive = false }: { page: CreatorPageData; item: ShownItem; isLive?: boolean }) {
-  const [broken, setBroken] = useState<string[]>([]);
-  const own = [item.picture].find((src) => src && !broken.includes(src));
-  const src = own ?? (page.picture && !broken.includes(page.picture) ? page.picture : null);
-  const inside = (
-    <>
-      {src && (
-        <img
-          className={own ? undefined : 'cp-screen__far'}
-          src={src}
-          alt=""
-          onError={() => setBroken((all) => [...all, src])}
-        />
-      )}
-      {isLive && <span className="cp-live">Live</span>}
-      {item.watch && <span className="cp-watch">Watch</span>}
-    </>
-  );
-  const className = isLive ? 'cp-screen' : 'cp-screen cp-screen--small';
-  return item.watch ? (
-    <a className={className} href={item.watch} aria-label={`Watch ${item.title ?? 'it'}`}>
-      {inside}
-    </a>
-  ) : (
-    <div className={className}>{inside}</div>
   );
 }

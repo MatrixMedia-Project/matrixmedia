@@ -8,7 +8,7 @@ vi.mock('../api/CreatorApiClient', async (importOriginal) => {
 
 import * as api from '../api/CreatorApiClient';
 import { CreatorApiError } from '../api/CreatorApiClient';
-import { MY_PAGE_COPY, MyPageCard } from './MyPageCard';
+import { frameLine, MY_PAGE_COPY, MyPageCard } from './MyPageCard';
 
 const m = vi.mocked(api);
 const OFF = { shown: false, watch_links: false, about: '', address: 'https://mm.example/_mm/viewer/creator/nova' };
@@ -90,5 +90,35 @@ describe('MyPageCard', () => {
     await waitFor(() => expect(screen.getByRole('alert').textContent).toBe(MY_PAGE_COPY.loadFailed));
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     await waitFor(() => expect(box(MY_PAGE_COPY.shown)).toBeTruthy());
+  });
+
+  it('gives the line for a website of one\'s own, dark or light, only while the page is on', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    await loaded();
+    expect(screen.queryByText(MY_PAGE_COPY.frame)).toBeNull();
+    fireEvent.click(box(MY_PAGE_COPY.shown));
+    await waitFor(() => expect(screen.getByText(MY_PAGE_COPY.frame)).toBeTruthy());
+
+    const line = (src: string) =>
+      `<iframe src="${src}" title="nova on MatrixMedia" loading="lazy" ` +
+      'style="width:100%;height:640px;border:0;border-radius:12px"></iframe>';
+    const dark = line('https://mm.example/_mm/viewer/frame/nova');
+    expect(screen.getByText(dark)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Copy the line' }));
+    await waitFor(() => expect(screen.getByText('Copied.')).toBeTruthy());
+    expect(writeText).toHaveBeenLastCalledWith(dark);
+
+    fireEvent.click(screen.getByRole('radio', { name: 'Light' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Copy the line' }));
+    await waitFor(() => expect(writeText).toHaveBeenLastCalledWith(line('https://mm.example/_mm/viewer/frame/nova?light')));
+    expect(m.putMyPage).toHaveBeenCalledTimes(1);
+    vi.unstubAllGlobals();
+  });
+
+  it('gives no line for a name that the proxy does not open to other sites, and none that breaks out of it', () => {
+    const at = (name: string) => frameLine(`https://mm.example/_mm/viewer/creator/${encodeURIComponent(name)}`, false);
+    expect(at('a=b+c')).toContain('src="https://mm.example/_mm/viewer/frame/a=b+c" title="a=b+c on MatrixMedia"');
+    for (const name of ['...', 'a/b', 'a"b', '<b>', 'a b', 'нова']) expect(at(name), name).toBeNull();
   });
 });

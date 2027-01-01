@@ -21,6 +21,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `docs/troubleshooting.md`, "First broadcasts are announced late"). The installer does it, also with
   `mmctl upgrade --to`. Without it everything works, but after 5 new channels in a short time the first broadcasts
   of others are announced late.
+- **With a proxy of your own in front of MatrixMedia:** the new frame for other websites (below) needs one address,
+  `/_mm/viewer/frame/{name}`, without `X-Frame-Options`. Everything else should keep it. Until you change that, the
+  frame stays empty on other sites and nothing else is different. The route and its headers are in
+  `deploy/templates/traefik-dynamic.tmpl.yaml` (`mm-creator-frame`, `creator-frame`); take the rule as it is there,
+  because the viewer reads the address by the same one. The installer's own proxy gets it with the upgrade.
+- **The viewer's pages no longer open inside other sites, also when your proxy allows it.** Only the new frame and the
+  player of the share button (`/_mm/viewer/embed/{id}`) still do. With the installer's proxy nothing changes, because
+  it forbids frames for all of them, the player included. With a proxy of your own or the all-in-one image: if a site
+  shows `/_mm/viewer/watch/…` or `/_mm/viewer/recording/…` in a frame, link to it instead.
 
 ### Added
 - **Nothing is sold to people whose app was installed from Google Play, until you allow it**
@@ -65,6 +74,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`POST /creators/{name}/support`): the server asks the creator's Lightning address for an invoice, passes it on
   and keeps nothing of it, so it is not among the earnings. New routes: `GET/PUT /me/page`,
   `GET /creators/{name}/page` and `…/page/picture`. The page goes with a closed Matrix account.
+- **A frame for a creator's own website.** With the page switched on, Creator Studio → Profile → My page gives one
+  line of HTML, dark or light. It shows on any site what the page shows: what is live or else the last recording, the
+  tiers, and "Support". Every button opens the page on this server in a new tab. Nobody signs in or pays inside the
+  frame, and it runs no script on the other site. `/_mm/viewer/frame/{name}` is the only address the installer's proxy
+  lets other sites show; everything else stays forbidden there.
 - **A web page in the profile.** Everybody can name a page of their own, on whatever site it is (Creator Studio →
   Profile; `GET/PUT /me/web-page`). Apps read it without a sign-in (`GET /creators/{user_id}/web-page`: the
   address, and the name of the site to show for it). Only `https://` addresses, without a name or password in them,

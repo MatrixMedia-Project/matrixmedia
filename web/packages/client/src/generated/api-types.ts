@@ -5155,9 +5155,18 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
+            /** @description The stream costs something, as a join says it. */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /**
-             * @description `MM_TV_STOPPED`, only without `hash`: the person has no TV, or nobody
-             *     has heard of it for a while. The phone has to open it again. The other
+             * @description `MM_TV_STOPPED`, only without `hash`: the person has no TV, or none that
+             *     could go on to this stream. The phone has to open it again. The other
              *     codes are those of a join.
              */
             403: {
@@ -5168,6 +5177,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            404: components["responses"]["StreamNotFound"];
             /**
              * @description `MM_TV_CANNOT_SHOW`: a TV cannot show this stream, for example one from
              *     OBS. `MM_ROOM_FULL`: every seat is taken.
@@ -5180,8 +5190,30 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description `MM_STREAM_ENDED`: the stream is over. */
+            410: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            429: components["responses"]["RateLimited"];
             /** @description Watching on a TV is switched off on this server. */
             501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /**
+             * @description `MM_SFU_UNAVAILABLE`: the stored settings of this server do not count at
+             *     the moment. Ask again.
+             */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
